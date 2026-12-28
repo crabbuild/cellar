@@ -1,7 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 import { useQuery } from "@tanstack/react-query"
-import { ApiError, fleetPath } from "@/lib/api"
+import { ApiError, fleetPath, send, useLive, type ReadOptions } from "@/lib/api"
 import { useSession } from "@/lib/session"
 
 export type RaftNodeState =
@@ -150,20 +150,11 @@ export async function raftRequest<T>(
   path: string,
   options: RequestInit = {}
 ): Promise<T> {
-  const response = await fetch(`/api/v1${fleetPath(fleet, `/raft${path}`)}`, {
-    ...options,
-    headers: {
-      "Content-Type": "application/json",
-      ...options.headers,
-      Authorization: `Bearer ${token}`,
-    },
-  })
-  const data = await response.json().catch(() => {
-    throw new ApiError(
-      "The console returned an unreadable response.",
-      response.status
-    )
-  })
+  const { response, data } = await send(
+    token,
+    fleetPath(fleet, `/raft${path}`),
+    options
+  )
   if (!response.ok || data?.error) {
     const error = data?.error
     if (error && typeof error === "object" && "message" in error)
@@ -171,20 +162,26 @@ export async function raftRequest<T>(
     throw new ApiError(
       typeof error === "string"
         ? error
-        : `Request failed (${response.status}).`,
+        : `Request failed (HTTP ${response.status}).`,
       response.status
     )
   }
   return data as T
 }
 
-export function useRaft<T>(fleet: string, path: string, enabled = true) {
+export function useRaft<T>(
+  fleet: string,
+  path: string,
+  { enabled = true, live = false }: ReadOptions = {}
+) {
   const { token } = useSession()
-  return useQuery({
+  return useQuery<T>({
     queryKey: ["raft", fleet, path],
-    queryFn: ({ signal }) => raftRequest<T>(token, fleet, path, { signal }),
+    queryFn: ({ signal }) => raftRequest(token, fleet, path, { signal }),
     enabled,
     staleTime: 10_000,
+    refetchInterval: useLive(live),
+    refetchOnWindowFocus: live,
     retry: false,
   })
 }
@@ -192,20 +189,19 @@ export function useRaft<T>(fleet: string, path: string, enabled = true) {
 /** Fleet status doubles as the capability probe: fleets without a Raft
  * management backend answer 501 and keep the Raft pages hidden. */
 export function useRaftAvailable(fleet: string) {
-  const status = useRaft<RaftStatus>(fleet, "/status", Boolean(fleet))
+  const status = useRaft<RaftStatus>(fleet, "/status", {
+    enabled: Boolean(fleet),
+  })
+  const { data, error } = status
+  const absent = error instanceof ApiError && [404, 501].includes(error.status)
   return {
-    available: status.isSuccess,
+    // A failed refresh does not turn a Raft fleet into another kind of fleet.
+    available: data !== undefined,
     pending: status.isPending,
+    /** Neither answer: the probe itself failed. */
+    unknown: data === undefined && Boolean(error) && !absent,
     status,
   }
-}
-
-/** Fresh nonzero 128-bit operator ID in the canonical lowercase form. */
-export function newId() {
-  const bytes = new Uint8Array(16)
-  do crypto.getRandomValues(bytes)
-  while (bytes.every((b) => b === 0))
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")
 }
 
 /** The node hosting a group's leader, known only where the console node's

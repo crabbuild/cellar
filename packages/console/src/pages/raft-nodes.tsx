@@ -1,7 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-import { useState } from "react"
-import { useParams } from "react-router-dom"
+import { useEffect, useRef } from "react"
+import { useParams, useSearchParams } from "react-router-dom"
 import {
   Ban,
   CheckCheck,
@@ -14,6 +14,7 @@ import {
   Trash2,
   Wrench,
 } from "lucide-react"
+import { Button } from "@/components/ui/button"
 import {
   Card,
   CardAction,
@@ -39,8 +40,8 @@ import {
   Status,
 } from "@/components/console-ui"
 import { RaftAction } from "@/components/raft-action"
+import { newId } from "@/lib/ids"
 import {
-  newId,
   nodeTone,
   short,
   useRaft,
@@ -51,7 +52,8 @@ import {
 export default function RaftNodes() {
   const { fleet = "" } = useParams()
   const inventory = useRaft<RaftInventory>(fleet, "/inventory?limit=1024")
-  const [selected, setSelected] = useState<string | null>(null)
+  const [search, setSearch] = useSearchParams()
+  const selected = search.get("node")
   const data = inventory.data
   const node = data?.nodes.find((n) => n.node === selected)
   return (
@@ -68,6 +70,7 @@ export default function RaftNodes() {
             title="Register a node"
             description="Enrol a trusted host identity. The node must then boot, be qualified with a capacity attestation and be activated before it can hold replicas."
             permission="fleet_register"
+            size="default"
             path="/nodes"
             template={() => ({
               catalog_id: data.catalog_id,
@@ -90,14 +93,14 @@ export default function RaftNodes() {
           busy={inventory.isFetching}
         />
       </PageHeading>
-      <Feedback loading={inventory.isPending} error={inventory.error}>
+      <Feedback query={inventory}>
         {data ? (
           <Card>
             <CardHeader>
               <CardTitle>Enrolled nodes</CardTitle>
               <CardDescription>
-                Catalog revision {data.observed_revision}. Select a node to
-                inspect it and run lifecycle operations.
+                Catalog revision {data.observed_revision.toLocaleString()}.
+                Select a node to inspect it and run lifecycle operations.
               </CardDescription>
             </CardHeader>
             <CardContent>
@@ -119,23 +122,31 @@ export default function RaftNodes() {
                     {data.nodes.map((n) => (
                       <TableRow
                         key={n.node}
-                        className="cursor-pointer"
                         data-state={
                           selected === n.node ? "selected" : undefined
                         }
-                        onClick={() =>
-                          setSelected(selected === n.node ? null : n.node)
-                        }
                       >
-                        <TableCell className="font-medium">{n.label}</TableCell>
+                        <TableCell>
+                          <Button
+                            variant="link"
+                            className="h-auto p-0"
+                            onClick={() =>
+                              setSearch({ node: n.node }, { replace: true })
+                            }
+                          >
+                            {n.label}
+                          </Button>
+                        </TableCell>
                         <TableCell className="font-mono text-xs">
                           {short(n.node)}
                         </TableCell>
                         <TableCell>
-                          <Status label={n.state} tone={nodeTone(n.state)} />
-                          {n.isolated ? (
-                            <Status label="Isolated" tone="error" />
-                          ) : null}
+                          <div className="flex flex-wrap gap-1">
+                            <Status label={n.state} tone={nodeTone(n.state)} />
+                            {n.isolated ? (
+                              <Status label="Isolated" tone="error" />
+                            ) : null}
+                          </div>
                         </TableCell>
                         <TableCell>{n.epoch}</TableCell>
                         <TableCell>{n.voters}</TableCell>
@@ -158,6 +169,7 @@ export default function RaftNodes() {
         ) : null}
         {data && node ? (
           <NodeControls
+            key={node.node}
             fleet={fleet}
             node={node}
             catalog={data.catalog_id}
@@ -180,6 +192,12 @@ function NodeControls({
   catalog: string
   revision: number
 }) {
+  const card = useRef<HTMLDivElement>(null)
+  // It opens below a list that can be long.
+  useEffect(() => {
+    card.current?.scrollIntoView({ block: "nearest" })
+    card.current?.focus({ preventScroll: true })
+  }, [])
   const path = (suffix: string) => `/nodes/${node.node}${suffix}`
   const operation = (operation_id = node.operation ?? newId()) => ({
     catalog_id: catalog,
@@ -194,7 +212,13 @@ function NodeControls({
     attestation: "Paste the capacity attestation JSON for this exact boot",
   })
   return (
-    <Card>
+    <Card
+      ref={card}
+      role="region"
+      aria-label={node.label}
+      tabIndex={-1}
+      className="arrival"
+    >
       <CardHeader>
         <CardTitle>{node.label}</CardTitle>
         <CardDescription>

@@ -6,10 +6,9 @@ import { Search } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
-import { Feedback, Status } from "@/components/console-ui"
+import { Feedback, Status, Time } from "@/components/console-ui"
 import { resourceRequest, type ResourceTarget } from "@/lib/resource"
 import { useSession } from "@/lib/session"
-import { date } from "@/lib/api"
 import type { WorkflowEvent } from "@/components/workflow-visual"
 
 type SearchPage = {
@@ -91,7 +90,7 @@ export function WorkflowHistorySearch({
           </Button>
         </FieldGroup>
       </form>
-      <Feedback loading={search.isPending} error={search.error}>
+      <Feedback query={search}>
         {search.data ? (
           <>
             <p className="workspace-caption">
@@ -113,7 +112,7 @@ export function WorkflowHistorySearch({
                   </Button>
                   <Status label={event.type.replaceAll("_", " ")} />
                   <small>
-                    {date(event.timestamp)} ·{" "}
+                    <Time value={event.timestamp} /> ·{" "}
                     {event.generation ?? "Legacy generation"}
                   </small>
                 </li>

@@ -2,8 +2,14 @@
 
 import { useMemo, useState } from "react"
 import { useQuery } from "@tanstack/react-query"
-import { Link, useParams, useSearchParams } from "react-router-dom"
-import { ArrowUp, Download, File as FileIcon, Folder, FolderOpen } from "lucide-react"
+import { Link, useLocation, useParams, useSearchParams } from "react-router-dom"
+import {
+  ArrowUp,
+  Download,
+  File as FileIcon,
+  Folder,
+  FolderOpen,
+} from "lucide-react"
 import {
   Card,
   CardAction,
@@ -16,6 +22,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Field, FieldLabel } from "@/components/ui/field"
+import { Input } from "@/components/ui/input"
 import { Progress } from "@/components/ui/progress"
 import {
   Select,
@@ -39,10 +46,10 @@ import {
   Nothing,
   PageHeading,
   Refresh,
+  Time,
 } from "@/components/console-ui"
 import {
   bytes,
-  date,
   fleetPath,
   useApi,
   type Application,
@@ -71,7 +78,9 @@ export default function Filesystem() {
   const [params, setParams] = useSearchParams()
   const cls = params.get("class") ?? ""
   const scope = params.get("cell") ?? ""
-  const path = params.get("path") ?? "/"
+  // A path can name a customer's file. So, like a blob folder, it is an entry in this
+  // tab's history, and never a part of the address.
+  const { path = "/" } = (useLocation().state ?? {}) as { path?: string }
   const canRead = session.grants[fleet]?.includes("data_read") ?? false
   const apps = useApi<Page<Application>>(fleetPath(fleet, "/applications"))
   const classes = useMemo(
@@ -79,12 +88,12 @@ export default function Filesystem() {
       [...new Set(apps.data?.items.flatMap((app) => app.classes) ?? [])].sort(),
     [apps.data]
   )
-  const update = (next: Record<string, string | null>) => {
+  const update = (next: Record<string, string | null>, path?: string) => {
     const merged = new URLSearchParams(params)
     for (const [key, value] of Object.entries(next))
       if (value === null) merged.delete(key)
       else merged.set(key, value)
-    setParams(merged)
+    setParams(merged, { state: path ? { path } : null })
   }
   return (
     <div className="page-stack">
@@ -103,38 +112,71 @@ export default function Filesystem() {
           </AlertDescription>
         </Alert>
       ) : null}
-      <Feedback loading={apps.isPending} error={apps.error}>
+      <Feedback query={apps}>
         <Card>
           <CardHeader>
-            <CardTitle>Cell class</CardTitle>
+            <CardTitle>Choose a cell</CardTitle>
             <CardDescription>
-              Classes declared by applications on this page of the inventory.
-              Only classes with a filesystem policy hold files.
+              Open a cell by its exact name, or list the cells of a class. Only
+              classes with a filesystem policy hold files.
             </CardDescription>
           </CardHeader>
           <CardContent>
-            <Field>
-              <FieldLabel htmlFor="filesystem-class">Class</FieldLabel>
-              <Select
-                value={cls}
-                onValueChange={(value) =>
-                  update({ class: value, cell: null, path: null, cursor: null })
-                }
-              >
-                <SelectTrigger id="filesystem-class" className="w-72">
-                  <SelectValue placeholder="Choose a class" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectGroup>
-                    {classes.map((name) => (
-                      <SelectItem key={name} value={name}>
-                        {name}
-                      </SelectItem>
-                    ))}
-                  </SelectGroup>
-                </SelectContent>
-              </Select>
-            </Field>
+            <form
+              className="find-cells"
+              onSubmit={(event) => {
+                event.preventDefault()
+                const typed = new FormData(event.currentTarget).get("cell")
+                const cell = String(typed ?? "").trim()
+                if (!cell) return
+                update({
+                  cell,
+                  class:
+                    classes.find((name) => cell.startsWith(`${name}:`)) ?? null,
+                  cursor: null,
+                })
+              }}
+            >
+              <Field>
+                <FieldLabel htmlFor="filesystem-class">Class</FieldLabel>
+                <Select
+                  value={cls}
+                  onValueChange={(value) =>
+                    update({ class: value, cell: null, cursor: null })
+                  }
+                >
+                  <SelectTrigger id="filesystem-class">
+                    <SelectValue placeholder="Choose a class" />
+                  </SelectTrigger>
+                  <SelectContent position="popper">
+                    <SelectGroup>
+                      {classes.map((name) => (
+                        <SelectItem key={name} value={name}>
+                          {name}
+                        </SelectItem>
+                      ))}
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+              </Field>
+              <Field>
+                <FieldLabel htmlFor="filesystem-cell">Cell</FieldLabel>
+                <Input
+                  key={scope}
+                  id="filesystem-cell"
+                  name="cell"
+                  required
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="Customer:alpha"
+                  defaultValue={scope}
+                />
+              </Field>
+              <Button type="submit" variant="outline" disabled={!canRead}>
+                <FolderOpen data-icon="inline-start" />
+                Open cell
+              </Button>
+            </form>
           </CardContent>
         </Card>
         {cls ? (
@@ -144,8 +186,8 @@ export default function Filesystem() {
             cls={cls}
             selected={scope}
             cursor={params.get("cursor")}
-            onCursor={(cursor) => update({ cursor })}
-            onSelect={(cell) => update({ cell, path: null })}
+            onCursor={(cursor) => update({ cursor }, path)}
+            onSelect={(cell) => update({ cell })}
           />
         ) : null}
         {scope && canRead ? (
@@ -154,7 +196,7 @@ export default function Filesystem() {
             fleet={fleet}
             scope={scope}
             path={path}
-            onPath={(next) => update({ path: next === "/" ? null : next })}
+            onPath={(next) => update({}, next)}
           />
         ) : null}
       </Feedback>
@@ -197,7 +239,7 @@ function CellPicker({
         </CardAction>
       </CardHeader>
       <CardContent>
-        <Feedback loading={cells.isPending} error={cells.error}>
+        <Feedback query={cells}>
           {cells.data?.scopes.length ? (
             <div className="flex flex-wrap gap-2">
               {cells.data.scopes.map((scope) => (
@@ -205,7 +247,8 @@ function CellPicker({
                   key={scope}
                   size="sm"
                   variant={scope === selected ? "default" : "outline"}
-                  className="font-mono"
+                  // A long name wraps, because names often differ only at the end.
+                  className="h-auto max-w-full py-1 text-left font-mono break-all whitespace-normal"
                   onClick={() => onSelect(scope)}
                 >
                   {scope.slice(cls.length + 1)}
@@ -293,7 +336,7 @@ function CellFilesystem({
           </CardAction>
         </CardHeader>
         <CardContent>
-          <Feedback loading={usage.isPending} error={usage.error}>
+          <Feedback query={usage}>
             <Refused reply={reply} />
             {reply?.op === "usage" && !reply.usage ? (
               <Nothing
@@ -412,7 +455,7 @@ function Browser({
         </CardAction>
       </CardHeader>
       <CardContent>
-        <Feedback loading={listing.isPending} error={listing.error}>
+        <Feedback query={listing}>
           <Refused reply={reply} />
           {reply?.op === "list" && isFile ? (
             <FileViewer
@@ -494,7 +537,9 @@ function EntryRow({
         {entry.kind === "directory" ? "d" : "-"}
         {permissions(entry.mode)}
       </TableCell>
-      <TableCell>{date(entry.mtime_ms)}</TableCell>
+      <TableCell>
+        <Time value={entry.mtime_ms} />
+      </TableCell>
       <TableCell className="font-mono text-xs">{entry.inode}</TableCell>
     </TableRow>
   )
@@ -530,10 +575,10 @@ function FileViewer({
         <Badge variant="outline">{bytes(size)}</Badge>
         <span className="font-mono text-xs">
           -{permissions(entry.mode)} · inode {entry.inode} · version{" "}
-          {entry.version} · {date(entry.mtime_ms)}
+          {entry.version} · <Time value={entry.mtime_ms} />
         </span>
       </div>
-      <Feedback loading={read.isPending} error={read.error}>
+      <Feedback query={read}>
         <Refused reply={reply} />
         {data ? (
           <>
@@ -565,9 +610,7 @@ function FileViewer({
               <Button
                 size="sm"
                 variant="ghost"
-                onClick={() =>
-                  download(name, data, "application/octet-stream")
-                }
+                onClick={() => download(name, data, "application/octet-stream")}
               >
                 <Download data-icon="inline-start" />
                 Download this range

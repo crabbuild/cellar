@@ -21,25 +21,19 @@ import {
   ResizablePanelGroup,
 } from "@/components/ui/resizable"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog"
 import { CodeEditor, type CodeEditorHandle } from "@/components/code-editor"
+import { ConfirmDialog } from "@/components/confirm-dialog"
 import { SqlBrowser, type SchemaObject } from "@/components/sql-browser"
 import { isSqlResult, SqlResults } from "@/components/sql-results"
+import { useWarnBeforeUnload } from "@/components/unsaved-changes"
+import { newId } from "@/lib/ids"
 import {
   resourceRequest,
   useResourceAction,
   type ResourceTarget,
 } from "@/lib/resource"
 import { useSession } from "@/lib/session"
+import { useKept } from "@/lib/workspaces"
 
 type QueryTab = {
   id: string
@@ -56,10 +50,14 @@ type Run = {
   readonly: boolean
   at: number
   duration?: number
-  status: "succeeded" | "failed" | "unknown"
+  status: "running" | "succeeded" | "failed" | "unknown"
 }
 const initialSql =
   "SELECT name, type FROM sqlite_schema\nWHERE name NOT GLOB '__sys_*' AND name NOT GLOB 'sqlite_*'\nORDER BY name LIMIT 100;"
+const initialTabs: QueryTab[] = [
+  { id: "query-1", name: "Query 1", sql: initialSql },
+]
+const noRuns: Run[] = []
 const schemaSql =
   "SELECT name, type, sql FROM sqlite_schema WHERE name NOT GLOB '__sys_*' AND name NOT GLOB 'sqlite_*' ORDER BY name LIMIT 100;\nSELECT m.name, p.name, p.type, p.pk FROM (SELECT name FROM sqlite_schema WHERE type IN ('table','view') AND name NOT GLOB '__sys_*' AND name NOT GLOB 'sqlite_*' ORDER BY name LIMIT 100) AS m JOIN pragma_table_info(m.name) AS p ORDER BY m.name, p.cid LIMIT 1000;"
 
@@ -75,22 +73,23 @@ export default function SqlWorkbench({
   const [target] = useState(currentTarget)
   const targetChanged = currentTarget.identity !== target.identity
   const { token } = useSession()
-  const [tabs, setTabs] = useState<QueryTab[]>([
-    { id: "query-1", name: "Query 1", sql: initialSql },
-  ])
-  const [active, setActive] = useState("query-1")
+  const kept = JSON.stringify(["sql", target])
+  const [tabs, setTabs] = useKept(`${kept} tabs`, initialTabs)
+  const [active, setActive] = useKept(`${kept} active`, initialTabs[0].id)
+  const [opened, setOpened] = useKept(`${kept} opened`, 1)
+  const [history, setHistory] = useKept(`${kept} history`, noRuns)
+  // Coming back always starts without write access.
   const [mode, setMode] = useState("read")
-  const [history, setHistory] = useState<Run[]>([])
   const [historyOpen, setHistoryOpen] = useState(false)
   const [confirmation, setConfirmation] = useState<{
     tab: string
     sql: string
   } | null>(null)
   const editor = useRef<CodeEditorHandle>(null)
-  const sequence = useRef(1)
   const running = useRef(false)
   const action = useResourceAction(target)
   const current = tabs.find((tab) => tab.id === active) ?? tabs[0]
+  useWarnBeforeUnload(tabs.some(({ sql }) => sql.trim() && sql !== initialSql))
   const schemaQuery = useQuery({
     queryKey: [
       "sql-schema",
@@ -150,12 +149,22 @@ export default function SqlWorkbench({
     )
       return
     running.current = true
-    const id = crypto.randomUUID()
+    const id = newId()
     const at = Date.now()
+    const settle = (outcome: Partial<Run>) =>
+      setHistory((items) =>
+        items.map((item) => (item.id === id ? { ...item, ...outcome } : item))
+      )
     setTabs((tabs) =>
       tabs.map((item) =>
         item.id === tab ? { ...item, error: undefined } : item
       )
+    )
+    setHistory((items) =>
+      [
+        { id, tab, sql, readonly, at, status: "running" } satisfies Run,
+        ...items,
+      ].slice(0, 40)
     )
     try {
       const reply = await action.mutateAsync({ action: "sql", sql, readonly })
@@ -168,22 +177,10 @@ export default function SqlWorkbench({
           item.id === tab ? { ...item, result: reply.result, runId: id } : item
         )
       )
-      setHistory((items) =>
-        [
-          {
-            id,
-            tab,
-            sql,
-            readonly,
-            at,
-            status: "succeeded",
-            duration: isSqlResult(reply.result)
-              ? reply.result.duration
-              : undefined,
-          } satisfies Run,
-          ...items,
-        ].slice(0, 40)
-      )
+      settle({
+        status: "succeeded",
+        duration: isSqlResult(reply.result) ? reply.result.duration : undefined,
+      })
       if (!readonly) {
         toast.success("SQL changes applied")
         void schemaQuery.refetch()
@@ -198,19 +195,7 @@ export default function SqlWorkbench({
           item.id === tab ? { ...item, error: message } : item
         )
       )
-      setHistory((items) =>
-        [
-          {
-            id,
-            tab,
-            sql,
-            readonly,
-            at,
-            status: readonly ? "failed" : "unknown",
-          } satisfies Run,
-          ...items,
-        ].slice(0, 40)
-      )
+      settle({ status: readonly ? "failed" : "unknown" })
     } finally {
       running.current = false
     }
@@ -226,7 +211,8 @@ export default function SqlWorkbench({
       )
       return
     }
-    const number = ++sequence.current
+    const number = opened + 1
+    setOpened(number)
     const id = `query-${number}`
     setTabs((tabs) => [...tabs, { id, name: name ?? `Query ${number}`, sql }])
     setActive(id)
@@ -431,8 +417,8 @@ export default function SqlWorkbench({
               </Button>
             </div>
             <p className="workspace-caption">
-              Last 40 runs in this workspace. Cleared when the page reloads or
-              you disconnect.
+              Last 40 runs in this workspace. Your tabs and this history stay
+              while you move between pages. A reload or signing out clears them.
             </p>
             {history.length ? (
               <ol>
@@ -466,35 +452,29 @@ export default function SqlWorkbench({
           </section>
         ) : null}
       </div>
-      <AlertDialog
+      <ConfirmDialog
         open={confirmation !== null}
-        onOpenChange={(open) => {
-          if (!open) setConfirmation(null)
+        onClose={() => setConfirmation(null)}
+        title="Execute SQL"
+        description="The database applies this at once, and a change to its data cannot be undone from here."
+        facts={[
+          ["Database", `${target.application} / ${target.binding}`],
+          ["Identity", target.identity],
+        ]}
+        confirm="Confirm operation"
+        onConfirm={() => {
+          if (confirmation) void run(confirmation.tab, confirmation.sql, false)
+          setConfirmation(null)
         }}
       >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Execute SQL</AlertDialogTitle>
-            <AlertDialogDescription>
-              Fleet: {target.fleet} · {target.application} / {target.binding}.
-              Review the selected SQL before applying changes.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <pre className="query-confirmation">{confirmation?.sql}</pre>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              onClick={() => {
-                if (confirmation)
-                  void run(confirmation.tab, confirmation.sql, false)
-                setConfirmation(null)
-              }}
-            >
-              Confirm operation
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+        <pre
+          className="query-confirmation"
+          tabIndex={0}
+          aria-label="SQL to run"
+        >
+          {confirmation?.sql}
+        </pre>
+      </ConfirmDialog>
     </section>
   )
 }

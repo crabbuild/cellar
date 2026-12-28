@@ -18,8 +18,14 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import { Feedback, Nothing, Refresh, Status } from "@/components/console-ui"
-import { bytes, date, fleetPath, useApi } from "@/lib/api"
+import {
+  Feedback,
+  Nothing,
+  Refresh,
+  Status,
+  Time,
+} from "@/components/console-ui"
+import { bytes, fleetPath, useApi } from "@/lib/api"
 
 type WebSocketSession = {
   id: string
@@ -70,7 +76,7 @@ export function CellWebSockets({
         </CardAction>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
-        <Feedback loading={page.isPending} error={page.error}>
+        <Feedback query={page}>
           {data ? (
             <>
               <dl className="detail-grid">
@@ -126,7 +132,9 @@ export function CellWebSockets({
                             {session.owner_node.slice(0, 12)}
                           </code>
                         </TableCell>
-                        <TableCell>{date(session.opened_ms)}</TableCell>
+                        <TableCell>
+                          <Time value={session.opened_ms} />
+                        </TableCell>
                         <TableCell>{bytes(session.attachment_bytes)}</TableCell>
                       </TableRow>
                     ))}

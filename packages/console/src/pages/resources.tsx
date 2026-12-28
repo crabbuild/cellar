@@ -29,13 +29,12 @@ import { Field, FieldLabel } from "@/components/ui/field"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
-  Coverage,
   Feedback,
-  NextPage,
   Nothing,
   PageHeading,
   Refresh,
 } from "@/components/console-ui"
+import { Pager } from "@/components/pager"
 import { fleetPath, useApi, type Application, type Page } from "@/lib/api"
 
 const definitions = {
@@ -158,7 +157,7 @@ function ResourceList({ kind }: { kind: keyof typeof definitions }) {
           <FleetEventInventory fleet={fleet} />
         </TabsContent>
         <TabsContent value="bindings">
-          <Feedback loading={data.isPending} error={data.error}>
+          <Feedback query={data}>
             {resources.length ? (
               <div className="table-toolbar">
                 <Field>
@@ -248,10 +247,11 @@ function ResourceList({ kind }: { kind: keyof typeof definitions }) {
                 </CardContent>
               </Card>
             )}
-            <Coverage page={data.data} />
-            <NextPage
-              cursor={data.data?.next_cursor}
-              onNext={(cursor) => setParams({ cursor })}
+            <Pager
+              page={data.data}
+              cursor={params.get("cursor")}
+              noun="application"
+              onMove={(cursor) => setParams(cursor ? { cursor } : {})}
             />
           </Feedback>
         </TabsContent>

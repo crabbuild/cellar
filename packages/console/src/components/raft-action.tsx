@@ -16,6 +16,7 @@ import {
 } from "@/components/ui/dialog"
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field"
 import { Textarea } from "@/components/ui/textarea"
+import { ChangeTarget } from "@/components/confirm-dialog"
 import { JsonView } from "@/components/console-ui"
 import type { Permission } from "@/lib/api"
 import { RaftError, raftRequest } from "@/lib/raft"
@@ -37,6 +38,7 @@ export function RaftAction({
   destructive,
   disabled,
   variant = "outline",
+  size = "sm",
 }: {
   fleet: string
   label: string
@@ -50,6 +52,7 @@ export function RaftAction({
   destructive?: boolean
   disabled?: boolean
   variant?: "outline" | "default" | "destructive" | "ghost"
+  size?: "sm" | "default"
 }) {
   const { token, session } = useSession()
   const cache = useQueryClient()
@@ -73,7 +76,7 @@ export function RaftAction({
     <>
       <Button
         variant={variant}
-        size="sm"
+        size={size}
         disabled={disabled || !granted}
         title={granted ? undefined : `Requires the ${permission} permission`}
         onClick={() => {
@@ -92,6 +95,7 @@ export function RaftAction({
             <DialogTitle>{title}</DialogTitle>
             <DialogDescription>{description}</DialogDescription>
           </DialogHeader>
+          {method === "POST" ? <ChangeTarget facts={[]} /> : null}
           {template ? (
             <Field>
               <FieldLabel htmlFor="raft-action-body">Request</FieldLabel>

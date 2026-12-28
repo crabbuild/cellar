@@ -23,15 +23,14 @@ import {
   CardTitle,
 } from "@/components/ui/card"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { JsonView, Nothing, Status } from "@/components/console-ui"
-import { date } from "@/lib/api"
+import { JsonView, Nothing, Status, Time } from "@/components/console-ui"
 import { cn } from "@/lib/utils"
 import {
   latestOccurrence,
   stepInterval,
   workflowGroupKey,
 } from "@/lib/workflow-inspection"
-import { elapsed } from "@/components/queue-message"
+import { elapsed } from "@/lib/time"
 import { WorkflowHistorySearch } from "@/components/workflow-search"
 import { WorkflowComparison } from "@/components/workflow-comparison"
 import type { ResourceTarget } from "@/lib/resource"
@@ -646,7 +645,8 @@ export function WorkflowExecution({
                   <p className="workspace-caption">
                     {pinned?.instance ?? history.instanceId} ·{" "}
                     {selectedEvent.generation ?? "Legacy generation"} ·{" "}
-                    {interval.label}: {elapsed(interval.ms)}
+                    {interval.label}
+                    {interval.ms === null ? "" : `: ${elapsed(interval.ms)}`}
                   </p>
                   <div className="flex flex-col gap-1">
                     <h3 className="text-base font-semibold">
@@ -654,7 +654,7 @@ export function WorkflowExecution({
                     </h3>
                     <p className="text-xs text-muted-foreground">
                       Event {selectedEvent.eventId} ·{" "}
-                      {date(selectedEvent.timestamp)}
+                      <Time value={selectedEvent.timestamp} />
                     </p>
                   </div>
                   {selectedEvent.inspectionOmitted?.length ? (
@@ -692,7 +692,7 @@ export function WorkflowExecution({
                       <div className="mt-3" key={event.eventId}>
                         <p className="text-xs">
                           #{event.eventId} · {event.type.replaceAll("_", " ")} ·{" "}
-                          {date(event.timestamp)}
+                          <Time value={event.timestamp} />
                         </p>
                         <JsonView value={event} />
                       </div>
@@ -717,9 +717,9 @@ export function WorkflowExecution({
                     label={event.type.replaceAll("_", " ")}
                     tone={tone(event.type)}
                   />
-                  <time className="text-xs text-muted-foreground">
-                    {date(event.timestamp)}
-                  </time>
+                  <span className="text-xs text-muted-foreground">
+                    <Time value={event.timestamp} />
+                  </span>
                 </div>
                 <p className="my-2 text-sm">
                   #{event.eventId}

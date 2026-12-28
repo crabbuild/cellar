@@ -1,8 +1,9 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-import { useEffect, useState } from "react"
-import { Status } from "@/components/console-ui"
-import { date } from "@/lib/api"
+import { Status, Time } from "@/components/console-ui"
+import { bytes } from "@/lib/api"
+import { words } from "@/lib/status"
+import { elapsed, useNow } from "@/lib/time"
 
 type Source = "fleet" | "bucket" | "unknown"
 type Totals = {
@@ -23,6 +24,7 @@ export type DurabilitySample = {
     assignment_changes?: number
     reduced_width_ms?: number
     receiver_declines?: number
+    /** Of the last 5 seconds: disk share, bytes/s, p99 fsync in µs, appends now. */
     receiver_pressure?: number[] | null
     installed: number
     eligible: number
@@ -40,10 +42,15 @@ export type DurabilitySample = {
 }
 
 const sources: Source[] = ["fleet", "bucket", "unknown"]
-const count = (value?: number | null) =>
+type Reading = number | null | undefined
+const reading = (value: Reading, print: (value: number) => string) =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0
-    ? value.toLocaleString()
+    ? print(value)
     : "Unknown"
+const count = (value: Reading) =>
+  reading(value, (value) => value.toLocaleString())
+const size = (value: Reading) => reading(value, bytes)
+const time = (ms: Reading) => reading(ms, elapsed)
 
 export function NodeDurability({
   sample,
@@ -54,11 +61,7 @@ export function NodeDurability({
   generation: string
   current: boolean
 }) {
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000)
-    return () => window.clearInterval(timer)
-  }, [])
+  const now = useNow()
   if (!sample || !Number.isSafeInteger(sample.sampled_ms)) {
     return <p>Durability sample unavailable</p>
   }
@@ -80,13 +83,13 @@ export function NodeDurability({
         )}
       </div>
       <p className="text-sm break-all text-muted-foreground">
-        {date(sample.sampled_ms)} · Generation {sample.generation}
+        <Time value={sample.sampled_ms} /> · Generation {sample.generation}
       </p>
       <dl className="detail-grid">
         <dt>Owner policy</dt>
         <dd>
           {owner
-            ? [owner.mode, owner.reason?.replaceAll("_", " ")].join(" · ")
+            ? [owner.mode, owner.reason].filter(Boolean).map(words).join(" · ")
             : "Unknown"}
         </dd>
         <dt>Installed / eligible followers</dt>
@@ -97,31 +100,43 @@ export function NodeDurability({
         <dd>
           {count(owner?.minimum)} / {count(owner?.target)}
         </dd>
-        <dt>Distinct domains</dt>
+        <dt>Distinct failure domains</dt>
         <dd>{count(owner?.distinct_domains)}</dd>
-        <dt>Assignment changes / reduced width (ms)</dt>
+        <dt>Time below target</dt>
+        <dd>{time(owner?.reduced_width_ms)}</dd>
+        <dt>Follower changes</dt>
+        <dd>{count(owner?.assignment_changes)}</dd>
+        <dt>Rows waiting for the bucket</dt>
         <dd>
-          {count(owner?.assignment_changes)} / {count(owner?.reduced_width_ms)}
+          {count(owner?.outstanding_rows)} · {size(owner?.outstanding_bytes)}
         </dd>
-        <dt>Receiver declines</dt>
+        <dt>Oldest waiting row</dt>
+        <dd>{time(owner?.oldest_ms)}</dd>
+        <dt>Received from other nodes</dt>
+        <dd>
+          {reading(
+            owner?.receiver_pressure?.[1],
+            (value) => `${bytes(value)} per second`
+          )}
+        </dd>
+        <dt>Slowest disk flushes (p99)</dt>
+        <dd>
+          {reading(owner?.receiver_pressure?.[2], (value) =>
+            elapsed(value / 1000)
+          )}
+        </dd>
+        <dt>Appends refused for others</dt>
         <dd>{count(owner?.receiver_declines)}</dd>
-        <dt>Incoming bytes/s / p99 fsync (µs)</dt>
-        <dd>
-          {count(owner?.receiver_pressure?.[1])} /{" "}
-          {count(owner?.receiver_pressure?.[2])}
-        </dd>
+        <dt>Send buffer in use</dt>
+        <dd>{size(owner?.reserved_bytes)}</dd>
         <dt>Last coverage</dt>
         <dd>{count(owner?.last_coverage)}</dd>
-        <dt>Outstanding rows / bytes</dt>
-        <dd>
-          {count(owner?.outstanding_rows)} / {count(owner?.outstanding_bytes)}
-        </dd>
-        <dt>Oldest row (ms)</dt>
-        <dd>{count(owner?.oldest_ms)}</dd>
-        <dt>Reserved bytes</dt>
-        <dd>{count(owner?.reserved_bytes)}</dd>
         <dt>Blocked recovery phase</dt>
-        <dd>{owner?.blocked_recovery_phase ?? "Unknown"}</dd>
+        <dd>
+          {owner?.blocked_recovery_phase
+            ? words(owner.blocked_recovery_phase)
+            : "Unknown"}
+        </dd>
         <dt>Adapter waits / errors</dt>
         <dd>
           {count(sample.adapter?.started)} / {count(sample.adapter?.errors)}

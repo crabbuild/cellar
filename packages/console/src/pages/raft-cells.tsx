@@ -75,7 +75,7 @@ export default function RaftCells() {
   const page = useRaft<RaftCellPage>(
     fleet,
     `/groups/${encodeURIComponent(group)}/cells?start=${start}&limit=${PAGE}`,
-    Boolean(group)
+    { enabled: Boolean(group), live: true }
   )
   const selected = live.find((g) => g.group === group)
   const items =
@@ -100,7 +100,7 @@ export default function RaftCells() {
           }}
         />
       </PageHeading>
-      <Feedback loading={inventory.isPending} error={inventory.error}>
+      <Feedback query={inventory}>
         <Card>
           <CardHeader>
             <CardTitle>
@@ -151,7 +151,7 @@ export default function RaftCells() {
             {!live.length ? (
               <Nothing description="This fleet catalog has no live cell group yet." />
             ) : (
-              <Feedback loading={page.isPending} error={page.error}>
+              <Feedback query={page}>
                 {items.length ? (
                   <Table>
                     <TableHeader>

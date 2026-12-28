@@ -146,7 +146,7 @@ export default function Outboxes() {
                   </Button>
                 )}
               </form>
-              <Feedback loading={data.isPending} error={data.error}>
+              <Feedback query={data}>
                 {cells.length ? (
                   <Table>
                     <TableHeader>

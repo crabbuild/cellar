@@ -17,16 +17,6 @@ import { Textarea } from "@/components/ui/textarea"
 import { Field, FieldLabel, FieldDescription } from "@/components/ui/field"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog"
-import {
   Table,
   TableBody,
   TableCell,
@@ -34,8 +24,11 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import { Feedback, Status } from "@/components/console-ui"
-import { date, fleetPath, request, useApi, type Page } from "@/lib/api"
+import { ConfirmDialog } from "@/components/confirm-dialog"
+import { Feedback, Status, Time } from "@/components/console-ui"
+import { UnsavedChanges } from "@/components/unsaved-changes"
+import { fleetPath, request, useApi, type Page } from "@/lib/api"
+import { newId } from "@/lib/ids"
 import { useSession } from "@/lib/session"
 
 type Configuration = {
@@ -83,7 +76,7 @@ export function CronConfiguration({
         {
           method: "POST",
           body: JSON.stringify({
-            operation_id: crypto.randomUUID(),
+            operation_id: newId(),
             deployment_revision: selected.base.deployment_revision,
             expected_revision: selected.base.revision,
             expressions: selected.text
@@ -126,7 +119,7 @@ export function CronConfiguration({
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          <Feedback loading={current.isPending} error={current.error}>
+          <Feedback query={current}>
             {current.data ? (
               <>
                 <div className="flex flex-wrap items-center gap-3">
@@ -275,7 +268,7 @@ export function CronConfiguration({
               </Button>
             ) : null}
           </div>
-          <Feedback loading={observations.isPending} error={observations.error}>
+          <Feedback query={observations}>
             {observations.data ? (
               <>
                 <Table>
@@ -311,7 +304,7 @@ export function CronConfiguration({
                           />
                         </TableCell>
                         <TableCell className="text-xs">
-                          {date(node.observed_at)}
+                          <Time value={node.observed_at} />
                         </TableCell>
                       </TableRow>
                     ))}
@@ -324,13 +317,10 @@ export function CronConfiguration({
                 ) : null}
                 <p className="text-xs text-muted-foreground">
                   Coverage: {observations.data.coverage}. Observed{" "}
-                  {date(observations.data.observed_at)}.
+                  <Time value={observations.data.observed_at} />.
                 </p>
                 {observations.data.warnings.map((warning, i) => (
-                  <p
-                    className="text-xs text-amber-700 dark:text-amber-400"
-                    key={i}
-                  >
+                  <p className="text-xs text-warning" key={i}>
                     {warning}
                   </p>
                 ))}
@@ -339,37 +329,31 @@ export function CronConfiguration({
           </Feedback>
         </CardContent>
       </Card>
-      <AlertDialog open={confirmation} onOpenChange={setConfirmation}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Save these schedules?</AlertDialogTitle>
-            <AlertDialogDescription>
-              Fleet: {fleet}
-              <br />
-              Application: {application}
-              <br />
-              Deployment revision: {draft?.base.deployment_revision}
-              <br />
-              The server rejects a stale revision. Nodes adopt independently;
-              this does not run a scheduled handler immediately.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <pre className="max-h-40 overflow-auto rounded-md bg-muted p-3 text-xs">
-            {draft?.text.trim() || "Disable all application scheduled handlers"}
-          </pre>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              onClick={() => {
-                if (draft) save.mutate(draft)
-                setConfirmation(false)
-              }}
-            >
-              Confirm schedule change
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ConfirmDialog
+        open={confirmation}
+        onClose={() => setConfirmation(false)}
+        title="Save these schedules?"
+        description="Nodes take over the new schedule one by one, and saving runs no handler by itself. If the deployment or its schedule changed in the meantime, nothing is saved."
+        facts={[
+          ["Application", application],
+          ["Deployment", draft?.base.deployment_revision],
+        ]}
+        confirm="Confirm schedule change"
+        onConfirm={() => {
+          if (draft) save.mutate(draft)
+          setConfirmation(false)
+        }}
+      >
+        <pre className="query-confirmation">
+          {draft?.text.trim() || "Disable all application scheduled handlers"}
+        </pre>
+      </ConfirmDialog>
+      <UnsavedChanges
+        when={
+          draft !== null && draft.text !== draft.base.expressions.join("\n")
+        }
+        what="Your changes to the schedule are not saved."
+      />
     </>
   )
 }

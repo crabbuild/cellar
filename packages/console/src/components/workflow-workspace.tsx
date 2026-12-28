@@ -1,33 +1,63 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
+import { useId, useRef, useState, type FormEvent, type ReactNode } from "react"
 import { useSearchParams } from "react-router-dom"
-import { useState } from "react"
+import { useInfiniteQuery, useMutation, useQuery } from "@tanstack/react-query"
 import {
-  WorkflowExecution,
-  type ExecutionHistory,
-} from "@/components/workflow-visual"
-import {
-  List,
-  Play,
-  Search,
   History,
+  List,
   Pause,
+  Play,
   RotateCcw,
+  Search,
   Send,
   Square,
 } from "lucide-react"
-import { toast } from "sonner"
+import { ChangeOutcome } from "@/components/change-outcome"
+import { ChangeTarget, ConfirmDialog } from "@/components/confirm-dialog"
+import {
+  CopyValue,
+  Feedback,
+  JsonView,
+  Nothing,
+  Status,
+  Time,
+} from "@/components/console-ui"
+import { SortHead } from "@/components/sort-head"
 import { Button } from "@/components/ui/button"
 import {
   Card,
+  CardAction,
   CardContent,
   CardDescription,
   CardHeader,
   CardTitle,
 } from "@/components/ui/card"
+import { Checkbox } from "@/components/ui/checkbox"
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog"
+import {
+  Field,
+  FieldContent,
+  FieldDescription,
+  FieldError,
+  FieldLabel,
+} from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
-import { Textarea } from "@/components/ui/textarea"
-import { Field, FieldGroup, FieldLabel } from "@/components/ui/field"
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
 import {
   Table,
   TableBody,
@@ -36,363 +66,849 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import { date } from "@/lib/api"
-import { JsonView, Status } from "@/components/console-ui"
+import { Textarea } from "@/components/ui/textarea"
+import {
+  WorkflowDefinition,
+  WorkflowExecution,
+  type Definition,
+  type ExecutionHistory,
+} from "@/components/workflow-visual"
+import type { Page } from "@/lib/api"
+import { parseJson } from "@/lib/json"
+import {
+  resourceRequest,
+  useResourceAction,
+  type ResourceTarget,
+} from "@/lib/resource"
+import { useSession } from "@/lib/session"
+import { sorted, type Sort } from "@/lib/sort"
+import { workflowStatus } from "@/lib/status"
+import { mergeHistory } from "@/lib/workflow-inspection"
 
-type Command = Record<string, unknown>
 type Instance = {
   instanceId: string
   status: string
-  createdMs: number
+  /** Changes with every restart. A change names the one it was decided on. */
   generation: string
+  createdMs?: number
+  endedMs?: number | null
+  expiresMs?: number | null
+  retention_expired?: boolean
+  error?: unknown
+  output?: unknown
+  params?: unknown
+  rollback?: unknown
 }
+type Control = "pause" | "resume" | "restart" | "terminate"
+
+const ended = (status: string) =>
+  ["complete", "errored", "terminated"].includes(status)
+const paused = (status: string) =>
+  ["paused", "waitingForPause"].includes(status)
+
+const controls: Record<
+  Control,
+  {
+    label: string
+    icon: typeof Pause
+    /** Whether the owning cell accepts it in this status. */
+    fits: (status: string) => boolean
+    description: string
+    done: string
+  }
+> = {
+  pause: {
+    label: "Pause",
+    icon: Pause,
+    fits: (status) => !ended(status) && !paused(status),
+    description:
+      "A running step finishes first. Then the instance stands still, with its timers, until you resume it.",
+    done: "The instance is pausing",
+  },
+  resume: {
+    label: "Resume",
+    icon: Play,
+    fits: paused,
+    description:
+      "The instance goes on from where it paused. Its timers move by the time that it stood still.",
+    done: "The instance is running again",
+  },
+  restart: {
+    label: "Restart",
+    icon: RotateCcw,
+    fits: () => true,
+    description:
+      "The instance starts again from its first step, with the same parameters. Steps that already ran will run again, with their effects outside Cellar.",
+    done: "The instance started again",
+  },
+  terminate: {
+    label: "Terminate",
+    icon: Square,
+    fits: (status) => !ended(status),
+    description:
+      "The instance ends now, and its remaining steps do not run. You can restart it later, but not resume it.",
+    done: "The instance is ending",
+  },
+}
+
+/** Lists, opens and controls the instances of one workflow. Every read contacts the
+ * cells that own the instances and starts them, so each one waits for a click. */
 export function WorkflowWorkspace({
+  target,
+  definition,
   canRead,
   canWrite,
-  pending,
-  result,
-  execute,
-  confirm,
 }: {
+  target: ResourceTarget
+  definition?: Definition | null
   canRead: boolean
   canWrite: boolean
-  pending: boolean
-  result: unknown
-  execute: (command: Command) => void
-  confirm: (title: string, description: string, command: Command) => void
 }) {
-  const [search] = useSearchParams()
-  const [instance, setInstance] = useState(() => search.get("instance") ?? "")
-  const [params, setParams] = useState("{}")
-  const [eventType, setEventType] = useState("")
-  const [cursor, setCursor] = useState("0")
-  const reply =
-    result && typeof result === "object"
-      ? (result as Record<string, unknown>)
-      : undefined
-  const instances = Array.isArray(reply?.items)
-    ? (reply.items as Instance[])
-    : undefined
-  const generation =
-    reply?.instanceId === instance && typeof reply.generation === "string"
-      ? reply.generation
-      : null
-  const command = (operation: string, fields: Command = {}) => ({
-    action: "workflow",
-    instance,
-    ...(!["status", "history", "start"].includes(operation)
-      ? { expected_generation: generation }
-      : {}),
-    command: { operation, ...fields },
+  const { token } = useSession()
+  const section = useRef<HTMLDivElement>(null)
+  const [search, setSearch] = useSearchParams()
+  const opened = search.get("instance") ?? ""
+  const [typed, setTyped] = useState(opened)
+  const [after, setAfter] = useState("0")
+  const [asked, setAsked] = useState<Control | null>(null)
+  const [form, setForm] = useState<"start" | "event" | null>(null)
+  const [rollback, setRollback] = useState(false)
+  const [history, setHistory] = useState<ExecutionHistory | null>(null)
+
+  const instance = useQuery({
+    queryKey: ["workflow", target, "status", opened],
+    queryFn: async ({ signal }) => {
+      const reply = await resourceRequest(
+        token,
+        target,
+        {
+          action: "workflow",
+          instance: opened,
+          command: { operation: "status" },
+        },
+        signal
+      )
+      const found = reply.result as Instance | null
+      if (typeof found?.status !== "string")
+        throw new Error("The owning cell did not report this instance.")
+      return found
+    },
+    enabled: canRead && Boolean(opened),
+    staleTime: Infinity,
+    retry: false,
   })
-  const json = () => {
-    try {
-      return JSON.parse(params)
-    } catch {
-      toast.error("Enter valid JSON in the payload field.")
-      return undefined
-    }
+  const load = useMutation({
+    mutationFn: async ({ id, cursor }: { id: string; cursor: number }) => {
+      const reply = await resourceRequest(token, target, {
+        action: "workflow",
+        instance: id,
+        command: { operation: "history", cursor },
+      })
+      const page = reply.result as ExecutionHistory
+      if (!Array.isArray(page?.events))
+        throw new Error("The owning cell did not return a history.")
+      return page
+    },
+    retry: false,
+    onSuccess: (page) => setHistory((previous) => mergeHistory(previous, page)),
+  })
+  const change = useResourceAction(target)
+
+  const open = (id: string) => {
+    setTyped(id)
+    if (id === opened) void instance.refetch()
+    else
+      setSearch(
+        (current) => {
+          const next = new URLSearchParams(current)
+          next.set("instance", id)
+          return next
+        },
+        { replace: true }
+      )
   }
+  /** The list can be long, and what it opens is shown above it. */
+  const arrive = () => {
+    section.current?.scrollIntoView({ block: "start" })
+    section.current?.focus({ preventScroll: true })
+  }
+  const loadHistory = (id: string, cursor: number) =>
+    load.mutate({ id, cursor })
+  const send = (id: string, command: Record<string, unknown>) => {
+    const { operation } = command
+    change.mutate(
+      {
+        action: "workflow",
+        instance: id,
+        ...(operation === "start"
+          ? {}
+          : { expected_generation: instance.data?.generation ?? null }),
+        command,
+      },
+      {
+        onSuccess: () => canRead && open(id),
+        onError: () => canRead && open(id),
+      }
+    )
+  }
+  const current =
+    instance.data?.instanceId === typed ? instance.data : undefined
+  const failure =
+    load.error && load.variables
+      ? { id: load.variables.id, error: load.error }
+      : null
+  const shown =
+    history && (!load.variables || history.instanceId === load.variables.id)
+      ? history
+      : null
   return (
     <>
-      <Card>
+      <ChangeOutcome change={change}>
+        {describe(change.variables)}
+      </ChangeOutcome>
+      <Card
+        ref={section}
+        role="region"
+        aria-label="Instance"
+        tabIndex={-1}
+        className="arrival"
+      >
         <CardHeader>
-          <CardTitle>Instances</CardTitle>
+          <CardTitle>Instance</CardTitle>
           <CardDescription>
-            Inspect retained instances from the owning cells. A page scans up to
-            20 application workflow cells.
+            Open one instance by its exact ID to see its state and control it.
           </CardDescription>
+          <CardAction>
+            <Button
+              variant="outline"
+              disabled={!canWrite || change.isPending}
+              title={
+                canWrite ? undefined : "Requires the data_write permission"
+              }
+              onClick={() => setForm("start")}
+            >
+              <Play data-icon="inline-start" />
+              Start instance…
+            </Button>
+          </CardAction>
         </CardHeader>
-        <CardContent className="space-y-4">
-          <Button
-            variant="outline"
-            disabled={!canRead || pending}
-            onClick={() => execute({ action: "workflow_list", cursor: null })}
+        <CardContent className="flex flex-col gap-5">
+          <form
+            className="instance-form"
+            onSubmit={(event) => {
+              event.preventDefault()
+              if (typed.trim()) open(typed.trim())
+            }}
           >
-            <List data-icon="inline-start" />
-            Load instances
-          </Button>
-          {instances ? (
-            <>
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>Instance</TableHead>
-                    <TableHead>Status</TableHead>
-                    <TableHead>Created</TableHead>
-                    <TableHead>Execution</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {instances.map((item) => (
-                    <TableRow key={item.instanceId}>
-                      <TableCell>
-                        <Button
-                          variant="link"
-                          onClick={() => {
-                            setInstance(item.instanceId)
-                            execute({
-                              action: "workflow",
-                              instance: item.instanceId,
-                              command: { operation: "status" },
-                            })
-                          }}
-                        >
-                          {item.instanceId}
-                        </Button>
-                      </TableCell>
-                      <TableCell>
-                        <Status label={item.status} />
-                      </TableCell>
-                      <TableCell>{date(item.createdMs)}</TableCell>
-                      <TableCell>
-                        <Button
-                          variant="link"
-                          disabled={pending || !canRead}
-                          aria-label={`View execution of ${item.instanceId}`}
-                          onClick={() => {
-                            setInstance(item.instanceId)
-                            setCursor("0")
-                            execute({
-                              action: "workflow",
-                              instance: item.instanceId,
-                              command: { operation: "history", cursor: 0 },
-                            })
-                          }}
-                        >
-                          <History data-icon="inline-start" />
-                          View execution
-                        </Button>
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-              <p className="text-xs text-muted-foreground">
-                {instances.length} matching instances ·{" "}
-                {String(reply?.coverage ?? "partial")} coverage
-              </p>
-              {Array.isArray(reply?.warnings) && reply.warnings.length > 0 ? (
-                <JsonView value={reply.warnings} />
-              ) : null}
-              {typeof reply?.next_cursor === "string" ? (
-                <Button
-                  variant="outline"
-                  disabled={pending}
-                  onClick={() =>
-                    execute({
-                      action: "workflow_list",
-                      cursor: reply.next_cursor,
-                    })
-                  }
-                >
-                  Next page
-                </Button>
-              ) : null}
-            </>
-          ) : null}
-        </CardContent>
-      </Card>
-      <Card>
-        <CardHeader>
-          <CardTitle>Instance controls</CardTitle>
-          <CardDescription>
-            Use an exact instance ID. Pause takes effect at a workflow
-            checkpoint; inspect its status after the request.
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <FieldGroup>
             <Field>
               <FieldLabel htmlFor="instance-id">Instance ID</FieldLabel>
               <Input
                 id="instance-id"
-                value={instance}
-                onChange={(e) => setInstance(e.target.value)}
+                value={typed}
+                onChange={(event) => setTyped(event.target.value)}
                 placeholder="order-1042"
                 maxLength={256}
+                autoComplete="off"
+                spellCheck={false}
               />
             </Field>
-            <p className="text-xs text-muted-foreground">
-              {generation
-                ? `Observed execution: ${generation}`
-                : "Inspect the instance before changing its execution."}
-            </p>
-            <div className="flex flex-wrap gap-2">
-              <Button
-                variant="outline"
-                disabled={pending || !canRead || !instance}
-                onClick={() => execute(command("status"))}
-              >
-                <Search data-icon="inline-start" />
-                Inspect instance
-              </Button>
-              {[
-                { operation: "pause", icon: Pause, label: "Pause" },
-                { operation: "resume", icon: Play, label: "Resume" },
-                { operation: "restart", icon: RotateCcw, label: "Restart" },
-                { operation: "terminate", icon: Square, label: "Terminate" },
-              ].map(({ operation, icon: Icon, label }) => (
-                <Button
-                  key={operation}
-                  variant={
-                    operation === "terminate" ? "destructive" : "outline"
-                  }
-                  disabled={pending || !canWrite || !instance || !generation}
-                  onClick={() =>
-                    confirm(
-                      `${label} instance`,
-                      `${label} workflow instance ${instance}. ${operation === "restart" ? "A new execution generation will begin." : operation === "terminate" ? "Running work will stop without compensation." : ""}`,
-                      command(operation)
-                    )
-                  }
-                >
-                  <Icon data-icon="inline-start" />
-                  {label}
-                </Button>
-              ))}
-            </div>
+            <Button
+              type="submit"
+              variant="outline"
+              disabled={!canRead || !typed.trim() || instance.isFetching}
+            >
+              <Search data-icon="inline-start" />
+              Inspect instance
+            </Button>
             <Field>
               <FieldLabel htmlFor="history-cursor">
-                History after event ID
+                History after event
               </FieldLabel>
               <Input
                 id="history-cursor"
                 inputMode="numeric"
-                value={cursor}
-                onChange={(e) => setCursor(e.target.value)}
+                value={after}
+                onChange={(event) => setAfter(event.target.value)}
               />
             </Field>
             <Button
-              className="w-fit"
+              type="button"
               variant="outline"
               disabled={
-                pending || !canRead || !instance || !/^\d+$/.test(cursor)
+                !canRead ||
+                !typed.trim() ||
+                load.isPending ||
+                !/^\d{1,15}$/.test(after)
               }
-              onClick={() =>
-                execute(command("history", { cursor: Number(cursor) }))
-              }
+              onClick={() => loadHistory(typed.trim(), Number(after))}
             >
               <History data-icon="inline-start" />
               Load history
             </Button>
-            <Field>
-              <FieldLabel htmlFor="workflow-payload">JSON payload</FieldLabel>
-              <Textarea
-                id="workflow-payload"
-                value={params}
-                onChange={(e) => setParams(e.target.value)}
-                className="min-h-32 font-mono"
-              />
-            </Field>
-            <Button
-              className="w-fit"
-              disabled={pending || !canWrite || !instance}
-              onClick={() => {
-                const payload = json()
-                if (payload !== undefined)
-                  confirm(
-                    "Start workflow",
-                    `Create instance ${instance} using the configured workflow and retention policy.`,
-                    command("start", { params: payload })
-                  )
-              }}
-            >
-              <Play data-icon="inline-start" />
-              Start instance
-            </Button>
-            <Field>
-              <FieldLabel htmlFor="workflow-event">Event type</FieldLabel>
-              <Input
-                id="workflow-event"
-                value={eventType}
-                onChange={(e) => setEventType(e.target.value)}
-                placeholder="approval"
-              />
-            </Field>
-            <Button
-              className="w-fit"
-              variant="outline"
-              disabled={
-                pending || !canWrite || !instance || !eventType || !generation
-              }
-              onClick={() => {
-                const payload = json()
-                if (payload !== undefined)
-                  confirm(
-                    "Send workflow event",
-                    `Send ${eventType} to ${instance} with the JSON payload above.`,
-                    command("send_event", { event_type: eventType, payload })
-                  )
-              }}
-            >
-              <Send data-icon="inline-start" />
-              Send event
-            </Button>
-          </FieldGroup>
+          </form>
+          {opened && typed === opened ? (
+            <Feedback query={instance}>
+              {current ? (
+                <InstanceState
+                  instance={current}
+                  busy={!canWrite || change.isPending || instance.isFetching}
+                  title={
+                    canWrite ? undefined : "Requires the data_write permission"
+                  }
+                  onControl={(control) => {
+                    setRollback(false)
+                    setAsked(control)
+                  }}
+                  onEvent={() => setForm("event")}
+                />
+              ) : null}
+            </Feedback>
+          ) : null}
         </CardContent>
       </Card>
+      {shown || load.isPending || failure ? (
+        <Card>
+          <CardContent className="flex flex-col gap-4">
+            {failure ? (
+              <Feedback
+                query={{
+                  data: shown ?? undefined,
+                  error: failure.error,
+                  isPending: false,
+                }}
+              />
+            ) : null}
+            {load.isPending && !shown ? (
+              <p role="status" className="text-sm text-muted-foreground">
+                Loading the history of {load.variables?.id}…
+              </p>
+            ) : null}
+            {shown ? (
+              <WorkflowExecution
+                key={shown.scope ?? shown.instanceId}
+                target={target}
+                history={shown}
+                pending={load.isPending}
+                onNext={(cursor) => loadHistory(shown.instanceId, cursor)}
+              />
+            ) : null}
+          </CardContent>
+        </Card>
+      ) : null}
+      <Instances
+        target={target}
+        canRead={canRead}
+        onOpen={(id) => {
+          open(id)
+          arrive()
+        }}
+        onHistory={(id) => {
+          setAfter("0")
+          open(id)
+          loadHistory(id, 0)
+          arrive()
+        }}
+      />
+      <WorkflowDefinition definition={definition} />
+      {asked && current ? (
+        <ConfirmDialog
+          open
+          onClose={() => setAsked(null)}
+          title={`${controls[asked].label} this instance?`}
+          description={controls[asked].description}
+          facts={[
+            ["Instance", current.instanceId],
+            ["Workflow", `${target.application} / ${target.binding}`],
+            ["Status", workflowStatus(current.status).label],
+            ["Execution", current.generation],
+          ]}
+          confirm={`${controls[asked].label} instance`}
+          destructive={asked === "terminate"}
+          onConfirm={() => {
+            send(current.instanceId, {
+              operation: asked,
+              ...(asked === "terminate" && rollback ? { rollback } : {}),
+            })
+            setAsked(null)
+          }}
+        >
+          {asked === "terminate" ? (
+            <Field orientation="horizontal">
+              <Checkbox
+                id="workflow-rollback"
+                checked={rollback}
+                onCheckedChange={(checked) => setRollback(checked === true)}
+              />
+              <FieldContent>
+                <FieldLabel htmlFor="workflow-rollback">
+                  Roll back finished steps first
+                </FieldLabel>
+                <FieldDescription>
+                  Runs the rollback of every finished step that has one, the
+                  newest step first.
+                </FieldDescription>
+              </FieldContent>
+            </Field>
+          ) : null}
+        </ConfirmDialog>
+      ) : null}
+      {form === "start" ? (
+        <PayloadDialog
+          title="Start an instance"
+          description="Creates an instance with the workflow’s own retention. The ID must not belong to an instance that is still kept."
+          facts={[["Workflow", `${target.application} / ${target.binding}`]]}
+          name={{
+            label: "ID",
+            placeholder: "order-1042",
+            help: "Up to 100 letters, digits, hyphens and underscores, not starting with a hyphen.",
+            pattern: /^[A-Za-z0-9_][A-Za-z0-9_-]{0,99}$/,
+          }}
+          payload="Parameters"
+          confirm="Start instance"
+          onClose={() => setForm(null)}
+          onConfirm={(id, params) => send(id, { operation: "start", params })}
+        />
+      ) : form === "event" && current ? (
+        <PayloadDialog
+          title="Send an event"
+          description="A step that waits for this type of event receives the payload and goes on."
+          facts={[
+            ["Instance", current.instanceId],
+            ["Workflow", `${target.application} / ${target.binding}`],
+            ["Execution", current.generation],
+          ]}
+          name={{ label: "Event type", placeholder: "approval" }}
+          payload="Payload"
+          confirm="Send event"
+          onClose={() => setForm(null)}
+          onConfirm={(event_type, payload) =>
+            send(current.instanceId, {
+              operation: "send_event",
+              event_type,
+              payload,
+            })
+          }
+        />
+      ) : null}
     </>
   )
 }
 
-export function WorkflowResults({
-  value,
-  pending,
-  onNext,
-  target,
-}: {
-  value: unknown
-  pending: boolean
-  onNext: (cursor: number) => void
-  target?: import("@/lib/resource").ResourceTarget
-}) {
-  const result =
-    value && typeof value === "object"
-      ? (value as Record<string, unknown>)
-      : null
-  if (Array.isArray(result?.events)) {
-    return (
-      <WorkflowExecution
-        key={
-          (value as ExecutionHistory).scope ??
-          (value as ExecutionHistory).instanceId
-        }
-        target={target}
-        history={value as ExecutionHistory}
-        pending={pending}
-        onNext={onNext}
-      />
-    )
-  }
+function describe(variables: Record<string, unknown> | undefined): string {
+  const { operation } = (variables?.command ?? {}) as { operation?: string }
+  if (operation === "start") return `${String(variables?.instance)} was started`
+  if (operation === "send_event") return "The event was sent"
+  return operation && operation in controls
+    ? controls[operation as Control].done
+    : "The change was made"
+}
 
-  if (typeof result?.status === "string")
-    return (
-      <div className="space-y-4">
-        <dl className="detail-grid">
-          <dt>Instance</dt>
-          <dd>{String(result.instanceId)}</dd>
-          <dt>Status</dt>
-          <dd>
-            <Status label={result.status} />
-          </dd>
-          <dt>Execution generation</dt>
-          <dd className="font-mono text-xs">{String(result.generation)}</dd>
-          <dt>Created</dt>
-          <dd>{date(Number(result.createdMs))}</dd>
-          <dt>Ended</dt>
-          <dd>{result.endedMs ? date(Number(result.endedMs)) : "Not ended"}</dd>
-          <dt>Retention</dt>
-          <dd>
-            {result.retention_expired
-              ? "Expired; retained until cleanup"
-              : result.expiresMs
-                ? date(Number(result.expiresMs))
-                : "No expiry recorded"}
-          </dd>
-        </dl>
-        <JsonView value={value} />
+type Column = "instance" | "status" | "created" | "ended"
+const values: Record<Column, (item: Instance) => string | number | null> = {
+  instance: (item) => item.instanceId,
+  status: (item) => workflowStatus(item.status).label,
+  created: (item) => item.createdMs ?? null,
+  ended: (item) => item.endedMs ?? null,
+}
+
+function Instances({
+  target,
+  canRead,
+  onOpen,
+  onHistory,
+}: {
+  target: ResourceTarget
+  canRead: boolean
+  onOpen: (instance: string) => void
+  onHistory: (instance: string) => void
+}) {
+  const { token } = useSession()
+  // Each new round starts again at the first page.
+  const [round, setRound] = useState(0)
+  const [status, setStatus] = useState("all")
+  const [text, setText] = useState("")
+  const [sort, setSort] = useState<Sort<Column>>({ by: "created", down: true })
+  const list = useInfiniteQuery({
+    queryKey: ["workflow", target, "instances", round],
+    queryFn: async ({ pageParam, signal }) => {
+      const reply = await resourceRequest(
+        token,
+        target,
+        { action: "workflow_list", cursor: pageParam },
+        signal
+      )
+      return reply.result as Page<Instance>
+    },
+    initialPageParam: null as string | null,
+    getNextPageParam: (page) => page.next_cursor,
+    enabled: canRead && round > 0,
+    staleTime: Infinity,
+    retry: false,
+  })
+  const pages = list.data?.pages ?? []
+  const items = [
+    ...new Map(
+      pages.flatMap((page) => page.items).map((item) => [item.instanceId, item])
+    ).values(),
+  ]
+  const warnings = pages.flatMap((page) => page.warnings)
+  const found = new Map<string, number>()
+  for (const item of items)
+    found.set(item.status, (found.get(item.status) ?? 0) + 1)
+  // A status can leave the list when it is loaded again.
+  const wanted = found.has(status) ? status : "all"
+  const rows = sorted(
+    items.filter(
+      (item) =>
+        (wanted === "all" || item.status === wanted) &&
+        item.instanceId.toLowerCase().includes(text.trim().toLowerCase())
+    ),
+    sort,
+    values
+  )
+  const head = { sort, onSort: setSort }
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Instances</CardTitle>
+        <CardDescription>
+          The instances that Cellar still keeps. Each step of the list asks up
+          to 20 workflow cells of this application, and starts the ones that are
+          not running.
+        </CardDescription>
+        <CardAction>
+          <Button
+            variant="outline"
+            disabled={!canRead || list.isFetching}
+            onClick={() => setRound(round + 1)}
+          >
+            <List data-icon="inline-start" />
+            {round ? "Load again" : "Load instances"}
+          </Button>
+        </CardAction>
+      </CardHeader>
+      {!canRead ? (
+        <CardContent>
+          <Nothing
+            title="Data access required"
+            description="Instances and their history need the data_read permission."
+          />
+        </CardContent>
+      ) : round ? (
+        <CardContent>
+          <Feedback query={list}>
+            {items.length ? (
+              <>
+                <div className="table-toolbar">
+                  <Field>
+                    <FieldLabel htmlFor="instance-filter">
+                      Filter loaded instances
+                    </FieldLabel>
+                    <Input
+                      id="instance-filter"
+                      type="search"
+                      placeholder="Part of an ID"
+                      value={text}
+                      onChange={(event) => setText(event.target.value)}
+                    />
+                  </Field>
+                  <Select value={wanted} onValueChange={setStatus}>
+                    <SelectTrigger aria-label="Status">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent position="popper" align="end">
+                      <SelectGroup>
+                        <SelectItem value="all">
+                          All statuses ({items.length})
+                        </SelectItem>
+                        {[...found].map(([value, count]) => (
+                          <SelectItem key={value} value={value}>
+                            {workflowStatus(value).label} ({count})
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
+                </div>
+                {rows.length ? (
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <SortHead column="instance" {...head}>
+                          Instance
+                        </SortHead>
+                        <SortHead column="status" {...head}>
+                          Status
+                        </SortHead>
+                        <SortHead column="created" largestFirst {...head}>
+                          Created
+                        </SortHead>
+                        <SortHead column="ended" largestFirst {...head}>
+                          Ended
+                        </SortHead>
+                        <TableHead>Execution</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {rows.map((item) => (
+                        <TableRow key={item.instanceId}>
+                          <TableCell>
+                            <Button
+                              variant="link"
+                              className="h-auto p-0"
+                              onClick={() => onOpen(item.instanceId)}
+                            >
+                              {item.instanceId}
+                            </Button>
+                          </TableCell>
+                          <TableCell>
+                            <Status {...workflowStatus(item.status)} />
+                          </TableCell>
+                          <TableCell>
+                            <Time value={item.createdMs} relative />
+                          </TableCell>
+                          <TableCell>
+                            <Time value={item.endedMs} relative fallback="—" />
+                          </TableCell>
+                          <TableCell>
+                            <Button
+                              variant="link"
+                              className="h-auto p-0"
+                              aria-label={`View execution of ${item.instanceId}`}
+                              onClick={() => onHistory(item.instanceId)}
+                            >
+                              <History data-icon="inline-start" />
+                              View execution
+                            </Button>
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                ) : (
+                  <Nothing
+                    title="No loaded instance matches"
+                    description="Clear the filter, or load more instances."
+                  />
+                )}
+              </>
+            ) : (
+              <Nothing
+                title="No instances found so far"
+                description={
+                  list.hasNextPage
+                    ? "The cells asked so far belong to other workflows of this application. Load more to go on."
+                    : "This workflow has no instance that Cellar still keeps."
+                }
+              />
+            )}
+            <div className="pager">
+              <div className="observation">
+                <span>
+                  {items.length.toLocaleString()} loaded
+                  {list.hasNextPage ? " · more follow" : " · the complete list"}
+                </span>
+                {warnings.map((warning) => (
+                  <span key={warning}>{warning}</span>
+                ))}
+              </div>
+              {list.hasNextPage ? (
+                <Button
+                  variant="outline"
+                  disabled={list.isFetching}
+                  onClick={() => void list.fetchNextPage()}
+                >
+                  {list.isFetchingNextPage ? "Loading…" : "Load more"}
+                </Button>
+              ) : null}
+            </div>
+          </Feedback>
+        </CardContent>
+      ) : null}
+    </Card>
+  )
+}
+
+function InstanceState({
+  instance,
+  busy,
+  title,
+  onControl,
+  onEvent,
+}: {
+  instance: Instance
+  busy: boolean
+  title?: string
+  onControl: (control: Control) => void
+  onEvent: () => void
+}) {
+  const values: [string, unknown][] = [
+    ["Error", instance.error],
+    ["Output", instance.output],
+    ["Rollback", instance.rollback],
+    ["Parameters", instance.params],
+  ]
+  return (
+    <div className="flex flex-col gap-4">
+      <dl className="detail-grid">
+        <dt>Status</dt>
+        <dd>
+          <Status {...workflowStatus(instance.status)} />
+        </dd>
+        <dt>Execution</dt>
+        <dd className="flex items-center gap-1">
+          <code>{instance.generation}</code>
+          <CopyValue value={instance.generation} />
+        </dd>
+        <dt>Created</dt>
+        <dd>
+          <Time value={instance.createdMs} />
+        </dd>
+        <dt>Ended</dt>
+        <dd>
+          <Time value={instance.endedMs} fallback="Not yet" />
+        </dd>
+        <dt>Kept until</dt>
+        <dd>
+          {instance.retention_expired ? (
+            "Expired, and removed at the next clean-up"
+          ) : (
+            <Time
+              value={instance.expiresMs}
+              fallback={
+                ended(instance.status) ? "No expiry recorded" : "It has ended"
+              }
+            />
+          )}
+        </dd>
+      </dl>
+      <div className="flex flex-wrap gap-2">
+        {(Object.keys(controls) as Control[])
+          .filter((control) => controls[control].fits(instance.status))
+          .map((control) => {
+            const { label, icon: Icon } = controls[control]
+            return (
+              <Button
+                key={control}
+                variant={control === "terminate" ? "destructive" : "outline"}
+                disabled={busy}
+                title={title}
+                onClick={() => onControl(control)}
+              >
+                <Icon data-icon="inline-start" />
+                {label}
+              </Button>
+            )
+          })}
+        {ended(instance.status) ? null : (
+          <Button
+            variant="outline"
+            disabled={busy}
+            title={title}
+            onClick={onEvent}
+          >
+            <Send data-icon="inline-start" />
+            Send event…
+          </Button>
+        )}
       </div>
-    )
-  return <JsonView value={value} />
+      {values
+        .filter(([, value]) => value !== undefined && value !== null)
+        .map(([label, value]) => (
+          <details key={label} open={label === "Error"} className="value-fold">
+            <summary>{label}</summary>
+            <JsonView value={value} />
+          </details>
+        ))}
+    </div>
+  )
+}
+
+/** Asks for a name and a JSON payload, beside the target that will receive them. */
+function PayloadDialog({
+  title,
+  description,
+  facts,
+  name,
+  payload,
+  confirm,
+  onClose,
+  onConfirm,
+}: {
+  title: string
+  description: string
+  facts: [string, ReactNode][]
+  name: { label: string; placeholder: string; help?: string; pattern?: RegExp }
+  payload: string
+  confirm: string
+  onClose: () => void
+  onConfirm: (name: string, payload: unknown) => void
+}) {
+  const id = useId()
+  const [text, setText] = useState("")
+  const [json, setJson] = useState("{}")
+  const [submitted, setSubmitted] = useState(false)
+  const parsed = parseJson(json)
+  const nameError = !text.trim()
+    ? "Enter a value."
+    : name.pattern && !name.pattern.test(text.trim())
+      ? name.help
+      : undefined
+  const submit = (event: FormEvent) => {
+    event.preventDefault()
+    setSubmitted(true)
+    if (nameError || parsed.error !== undefined) return
+    onConfirm(text.trim(), parsed.value)
+    onClose()
+  }
+  return (
+    <Dialog open onOpenChange={(open) => (open ? null : onClose())}>
+      <DialogContent className="confirm-dialog">
+        <form className="grid gap-4" noValidate onSubmit={submit}>
+          <DialogHeader>
+            <DialogTitle>{title}</DialogTitle>
+            <DialogDescription>{description}</DialogDescription>
+          </DialogHeader>
+          <ChangeTarget facts={facts} />
+          <Field data-invalid={submitted && Boolean(nameError)}>
+            <FieldLabel htmlFor={`${id}-name`}>{name.label}</FieldLabel>
+            <Input
+              id={`${id}-name`}
+              value={text}
+              placeholder={name.placeholder}
+              autoComplete="off"
+              spellCheck={false}
+              aria-invalid={submitted && Boolean(nameError)}
+              onChange={(event) => setText(event.target.value)}
+            />
+            {submitted && nameError ? (
+              <FieldError>{nameError}</FieldError>
+            ) : name.help ? (
+              <FieldDescription>{name.help}</FieldDescription>
+            ) : null}
+          </Field>
+          <Field data-invalid={submitted && parsed.error !== undefined}>
+            <FieldLabel htmlFor={`${id}-payload`}>{payload} (JSON)</FieldLabel>
+            <Textarea
+              id={`${id}-payload`}
+              className="min-h-32 font-mono"
+              spellCheck={false}
+              value={json}
+              aria-invalid={submitted && parsed.error !== undefined}
+              onChange={(event) => setJson(event.target.value)}
+            />
+            {submitted && parsed.error !== undefined ? (
+              <FieldError>{parsed.error}</FieldError>
+            ) : null}
+          </Field>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={onClose}>
+              Cancel
+            </Button>
+            <Button type="submit">{confirm}</Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  )
 }

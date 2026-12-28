@@ -30,8 +30,8 @@ import {
   Status,
 } from "@/components/console-ui"
 import { RaftAction } from "@/components/raft-action"
+import { newId } from "@/lib/ids"
 import {
-  newId,
   short,
   useRaft,
   type RaftInventory,
@@ -85,7 +85,7 @@ export default function RaftOperations() {
           busy={status.isFetching || inventory.isFetching}
         />
       </PageHeading>
-      <Feedback loading={status.isPending} error={status.error}>
+      <Feedback query={status}>
         {status.data ? (
           <TopologyStatus fleet={fleet} status={status.data} inventory={data} />
         ) : null}
@@ -209,7 +209,10 @@ function LookupCard({ fleet }: { fleet: string }) {
   const [kind, setKind] = useState<Lookup>("operation")
   const [id, setId] = useState("")
   const [path, setPath] = useState<string | null>(null)
-  const result = useRaft<unknown>(fleet, path ?? "", Boolean(path))
+  const result = useRaft<unknown>(fleet, path ?? "", {
+    enabled: Boolean(path),
+    live: true,
+  })
   return (
     <Card>
       <CardHeader>
@@ -260,7 +263,7 @@ function LookupCard({ fleet }: { fleet: string }) {
           </FieldGroup>
         </form>
         {path ? (
-          <Feedback loading={result.isPending} error={result.error}>
+          <Feedback query={result}>
             {result.data !== undefined ? (
               <JsonView value={result.data} />
             ) : null}

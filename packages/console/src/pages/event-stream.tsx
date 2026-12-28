@@ -57,6 +57,7 @@ import {
   EventReview,
   EventOutcome,
   EventAudit,
+  EventTime,
 } from "@/components/event-ui"
 import { useApi, fleetPath, type Application, type Binding } from "@/lib/api"
 import { useSession } from "@/lib/session"
@@ -65,7 +66,6 @@ import {
   useEvent,
   eventRequest,
   exact,
-  eventTime,
   age,
   receiptResult,
   type Resource,
@@ -96,7 +96,7 @@ export default function EventStreamWorkspace() {
         title={binding}
         description={`${application} · ${declaration?.event?.resource.name ?? "Event stream binding"}`}
       />
-      <Feedback loading={app.isPending} error={app.error}>
+      <Feedback query={app}>
         {app.data &&
           (declaration?.event ? (
             <ResolvedStream
@@ -135,7 +135,7 @@ function ResolvedStream({
     cursor: string | null
   }>(
     `${path}/resources?limit=50${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`,
-    !selected
+    { enabled: !selected }
   )
   const candidates =
     catalog.data?.records.filter(
@@ -163,7 +163,7 @@ function ResolvedStream({
           activation state; the deployed binding’s current grant authorizes
           subsequent operations.
         </EventNotice>
-        <Feedback loading={catalog.isPending} error={catalog.error}>
+        <Feedback query={catalog}>
           <Card>
             <CardHeader>
               <CardTitle>Resolve {event.resource.name}</CardTitle>
@@ -342,7 +342,7 @@ function StreamView({
               description="This binding may read events, but stream statistics and subscription inventory require its administer capability."
             />
           ) : (
-            <Feedback loading={stats.isPending} error={stats.error}>
+            <Feedback query={stats}>
               {stats.data && (
                 <div className="space-y-5">
                   <EventMetrics
@@ -372,7 +372,7 @@ function StreamView({
                       <CardTitle>Retention and delivery</CardTitle>
                       <CardDescription>
                         Owner observation ·{" "}
-                        {eventTime(stats.data.observation.observed_ms)}
+                        <EventTime value={stats.data.observation.observed_ms} />
                       </CardDescription>
                     </CardHeader>
                     <CardContent className="space-y-4">
@@ -559,7 +559,7 @@ function EventReader({ path, resource }: { path: string; resource: string }) {
             Include payloads for this page
           </Button>
         </div>
-        <Feedback loading={data.isPending} error={data.error}>
+        <Feedback query={data}>
           {data.data &&
             (data.data.records.length ? (
               <Table>
@@ -769,7 +769,7 @@ function Subscriptions({
         </CardHeader>
         <CardContent className="space-y-4">
           <Refresh busy={data.isFetching} onClick={() => void data.refetch()} />
-          <Feedback loading={data.isPending} error={data.error}>
+          <Feedback query={data}>
             {data.data &&
               (data.data.records.length ? (
                 <Table>
@@ -909,8 +909,8 @@ function Subscriptions({
             <SheetHeader>
               <SheetTitle>{selected.identity.name}</SheetTitle>
               <SheetDescription>
-                Observed {eventTime(selected.observation.observed_ms)}. Lease
-                summaries do not expose acknowledgment tokens.
+                Observed <EventTime value={selected.observation.observed_ms} />.
+                Lease summaries do not expose acknowledgment tokens.
               </SheetDescription>
             </SheetHeader>
             <SubscriptionDetails
@@ -932,6 +932,10 @@ function Subscriptions({
                 ? "Deletion retains a tombstone and can release required retention protection. An active lease rejects deletion unless force is explicitly selected."
                 : "The inspected subscription UUID and generation guard this change. Refresh after a conflict; do not repeat an operation whose outcome is unknown."
           }
+          facts={[
+            ["Stream", resource],
+            ["Subscription", change.subscription.identity.name],
+          ]}
           pending={write.isPending}
           valid={change.kind !== "reset" || validOffset}
           onCancel={() => setChange(null)}
@@ -1015,7 +1019,7 @@ function Producers({
       </CardHeader>
       <CardContent className="space-y-4">
         <Refresh busy={data.isFetching} onClick={() => void data.refetch()} />
-        <Feedback loading={data.isPending} error={data.error}>
+        <Feedback query={data}>
           {data.data &&
             (data.data.records.length ? (
               <Table>

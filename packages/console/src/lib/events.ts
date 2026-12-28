@@ -2,6 +2,7 @@
 
 import { useQuery } from "@tanstack/react-query"
 import { request, fleetPath, type Operation } from "@/lib/api"
+import { newId } from "@/lib/ids"
 import { useSession } from "@/lib/session"
 
 export type Resource = {
@@ -157,7 +158,6 @@ export type AuditPage = {
   next_after?: string | null
   has_more?: boolean
 }
-export const newOperation = () => crypto.randomUUID().replaceAll("-", "")
 export const cellEventsPath = (fleet: string, scope: string) =>
   fleetPath(fleet, `/cells/${encodeURIComponent(scope)}`)
 export const streamPath = (
@@ -175,7 +175,7 @@ export async function eventRequest<T>(
   path: string,
   action: OutboxAction | StreamAction,
   resource?: string,
-  operation = newOperation(),
+  operation = newId(),
   signal?: AbortSignal,
   resume = false
 ) {
@@ -237,12 +237,6 @@ export function exact(value: string | null | undefined) {
   } catch {
     return value
   }
-}
-export function eventTime(value: string | null | undefined) {
-  if (!value || !/^\d+$/.test(value)) return "Not observed"
-  const ms = BigInt(value)
-  if (ms > 8_640_000_000_000_000n) return exact(value) + " ms"
-  return new Date(Number(ms)).toLocaleString()
 }
 export function age(value: string | null | undefined) {
   if (value == null) return "—"

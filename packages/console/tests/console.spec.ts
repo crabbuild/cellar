@@ -351,7 +351,9 @@ test("node details separate sandbox failures from nonzero exits", async ({
   )
   await page.getByRole("link", { name: /node-vancouver-01/ }).click()
   const value = (label: string) =>
-    page.getByText(label, { exact: true }).locator("xpath=following-sibling::dd[1]")
+    page
+      .getByText(label, { exact: true })
+      .locator("xpath=following-sibling::dd[1]")
   await expect(value("Sandbox calls in flight / finished")).toHaveText("2 / 20")
   await expect(value("Mean sandbox call time")).toHaveText("9.0 ms")
   await expect(value("Nonzero exits / fenced or missing")).toHaveText("4 / 3")
@@ -633,12 +635,16 @@ test("workflow controls identify the exact instance and confirm mutations", asyn
           ]),
         },
       })
+    else if (request.command.command.operation === "pause")
+      await route.fulfill({
+        json: { result: null, operation: { status: "succeeded" } },
+      })
     else
       await route.fulfill({
         json: {
           result: {
             instanceId: request.command.instance,
-            status: "paused",
+            status: "waiting",
             generation: "run-1",
           },
         },
@@ -652,7 +658,7 @@ test("workflow controls identify the exact instance and confirm mutations", asyn
   await page.getByRole("button", { name: "Pause", exact: true }).click()
   await expect(page.getByRole("alertdialog")).toContainText("order-42")
   const sent = page.waitForRequest((r) => r.url().endsWith("/resources/action"))
-  await page.getByRole("button", { name: "Confirm operation" }).click()
+  await page.getByRole("button", { name: "Pause instance" }).click()
   const payload = (await sent).postDataJSON()
   expect(payload.application).toBe("commerce-api")
   expect(payload.binding).toBe("CHECKOUT")
@@ -2118,9 +2124,22 @@ test("KV conflict recovery refuses an oversized latest value", async ({
 test("queue details preserve binary payloads and expose lease and provenance snapshots", async ({
   page,
 }) => {
-  const reads: unknown[] = []
+  const reads: { operation: string }[] = []
   await page.route("**/resources/action", async (route) => {
-    reads.push(route.request().postDataJSON().command)
+    const { command } = route.request().postDataJSON()
+    reads.push(command)
+    if (command.operation === "info")
+      return route.fulfill({
+        json: {
+          result: {
+            backlogCount: 1,
+            backlogBytes: 3,
+            oldestMessageTimestamp: now - 120000,
+            stored: 1,
+            paused: false,
+          },
+        },
+      })
     await route.fulfill({
       json: {
         result: {
@@ -2154,7 +2173,13 @@ test("queue details preserve binary payloads and expose lease and provenance sna
   })
   await page.getByRole("link", { name: "Queues", exact: true }).click()
   await page.getByRole("link", { name: "Open workspace" }).click()
-  await page.getByRole("button", { name: "Peek", exact: true }).click()
+  // Payloads stay unread until the operator asks for them.
+  await expect(page.getByText("Backlog size", { exact: true })).toBeVisible()
+  expect(new Set(reads.map((read) => read.operation))).toEqual(
+    new Set(["info"])
+  )
+  reads.length = 0
+  await page.getByRole("button", { name: "Peek messages", exact: true }).click()
   await page
     .getByRole("button", { name: "message-binary", exact: true })
     .click()

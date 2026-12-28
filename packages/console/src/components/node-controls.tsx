@@ -19,19 +19,11 @@ import {
   CardTitle,
 } from "@/components/ui/card"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog"
-import { JsonView, Status } from "@/components/console-ui"
-import { date, fleetPath, request, type Node } from "@/lib/api"
-import { useSession } from "@/lib/session"
+import { ConfirmDialog } from "@/components/confirm-dialog"
+import { JsonView, Status, Time } from "@/components/console-ui"
+import { fleetPath, request, type Node } from "@/lib/api"
+import { newId } from "@/lib/ids"
+import { useCan, useSession } from "@/lib/session"
 
 type Live = {
   durability?: DurabilitySample | null
@@ -51,11 +43,11 @@ const labels: Record<Action, string> = {
   reload: "Reload deployment",
 }
 export function NodeControls({ fleet, node }: { fleet: string; node: Node }) {
-  const { token, session } = useSession()
+  const { token } = useSession()
+  const can = useCan(fleet)
   const cache = useQueryClient()
   const [live, setLive] = useState<Live | null>(null)
   const [confirmation, setConfirmation] = useState<Action | null>(null)
-  const canOperate = session.grants[fleet]?.includes("operate") ?? false
   const mutation = useMutation({
     mutationFn: (action: Action) =>
       request<{ result: unknown; replayed?: boolean }>(
@@ -66,7 +58,7 @@ export function NodeControls({ fleet, node }: { fleet: string; node: Node }) {
           body: JSON.stringify({
             generation: node.generation,
             action,
-            operation_id: crypto.randomUUID(),
+            operation_id: newId(),
           }),
         }
       ),
@@ -93,7 +85,7 @@ export function NodeControls({ fleet, node }: { fleet: string; node: Node }) {
   })
   const observed = live?.generation === node.generation ? live : null
   return (
-    <Card className="mt-5">
+    <Card>
       <CardHeader>
         <CardTitle>Live state and controls</CardTitle>
         <CardDescription>
@@ -122,7 +114,7 @@ export function NodeControls({ fleet, node }: { fleet: string; node: Node }) {
               key={action}
               variant="outline"
               disabled={
-                !canOperate ||
+                !can("operate") ||
                 mutation.isPending ||
                 !node.lease_current ||
                 !observed?.authoritative ||
@@ -154,7 +146,9 @@ export function NodeControls({ fleet, node }: { fleet: string; node: Node }) {
             <dt>Deployment</dt>
             <dd>{observed.deployment?.version ?? "No application runtime"}</dd>
             <dt>Observed at</dt>
-            <dd>{date(observed.observed_at)}</dd>
+            <dd>
+              <Time value={observed.observed_at} />
+            </dd>
             {!observed.capabilities.reload ? (
               <>
                 <dt>Reload</dt>
@@ -201,44 +195,27 @@ export function NodeControls({ fleet, node }: { fleet: string; node: Node }) {
             node.lease_current
           }
         />
-        <AlertDialog
+        <ConfirmDialog
           open={confirmation !== null}
-          onOpenChange={(open) => {
-            if (!open) setConfirmation(null)
+          onClose={() => setConfirmation(null)}
+          title={confirmation ? `${labels[confirmation]}?` : ""}
+          description={
+            confirmation === "pause_balancing"
+              ? "One paused node stops every donor in the fleet from balancing. Resume from this same node to clear its preference."
+              : confirmation === "resume_balancing"
+                ? "Clear this node’s pause preference. Another paused node can keep fleet balancing paused."
+                : "Ask this host to load its current deployment pointer. The existing generation continues serving if the new deployment fails to load."
+          }
+          facts={[
+            ["Node", node.id],
+            ["Generation", node.generation],
+          ]}
+          confirm="Confirm node action"
+          onConfirm={() => {
+            if (confirmation) mutation.mutate(confirmation)
+            setConfirmation(null)
           }}
-        >
-          <AlertDialogContent>
-            <AlertDialogHeader>
-              <AlertDialogTitle>
-                {confirmation ? labels[confirmation] : "Node action"}
-              </AlertDialogTitle>
-              <AlertDialogDescription>
-                {confirmation === "pause_balancing"
-                  ? "One paused node stops every donor in the fleet from balancing. Resume from this same node to clear its preference."
-                  : confirmation === "resume_balancing"
-                    ? "Clear this node’s pause preference. Another paused node can keep fleet balancing paused."
-                    : "Ask this host to load its current deployment pointer. The existing generation continues serving if the new deployment fails to load."}
-                <br />
-                Fleet: {fleet}
-                <br />
-                Node: {node.id}
-                <br />
-                Generation: {node.generation}
-              </AlertDialogDescription>
-            </AlertDialogHeader>
-            <AlertDialogFooter>
-              <AlertDialogCancel>Cancel</AlertDialogCancel>
-              <AlertDialogAction
-                onClick={() => {
-                  if (confirmation) mutation.mutate(confirmation)
-                  setConfirmation(null)
-                }}
-              >
-                Confirm node action
-              </AlertDialogAction>
-            </AlertDialogFooter>
-          </AlertDialogContent>
-        </AlertDialog>
+        />
       </CardContent>
     </Card>
   )

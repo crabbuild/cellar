@@ -32,7 +32,9 @@ import {
   Nothing,
   Status,
   CopyValue,
+  Time,
 } from "@/components/console-ui"
+import { ChangeTarget } from "@/components/confirm-dialog"
 import { useSession } from "@/lib/session"
 import {
   eventRequest,
@@ -44,6 +46,15 @@ import {
   cleanupPending,
   receiptResult,
 } from "@/lib/events"
+
+/** A time in milliseconds, as the event API sends it: a decimal string. */
+export function EventTime({ value }: { value: string | null | undefined }) {
+  if (!value || !/^\d+$/.test(value)) return <>Not observed</>
+  const ms = BigInt(value)
+  // Later than any date the browser can show.
+  if (ms > 8_640_000_000_000_000n) return <>{exact(value)} ms</>
+  return <Time value={Number(ms)} fallback="Not observed" />
+}
 
 export function EventMetrics({
   items,
@@ -85,6 +96,7 @@ export function EventNotice({ children }: { children: ReactNode }) {
 export function EventReview({
   title,
   description,
+  facts,
   children,
   pending,
   onCancel,
@@ -93,6 +105,8 @@ export function EventReview({
 }: {
   title: string
   description: string
+  /** What the change reaches, beside the fleet. */
+  facts: [string, ReactNode][]
   children?: ReactNode
   pending: boolean
   valid?: boolean
@@ -107,11 +121,12 @@ export function EventReview({
         if (!open && !pending) onCancel()
       }}
     >
-      <AlertDialogContent className="max-h-[calc(100svh-2rem)] overflow-y-auto">
+      <AlertDialogContent className="confirm-dialog">
         <AlertDialogHeader>
           <AlertDialogTitle>{title}</AlertDialogTitle>
           <AlertDialogDescription>{description}</AlertDialogDescription>
         </AlertDialogHeader>
+        <ChangeTarget facts={facts} />
         {children}
         <Field>
           <FieldLabel htmlFor="event-reason">Reason</FieldLabel>
@@ -222,7 +237,7 @@ export function EventOutcome({
         </AlertDescription>
       </Alert>
       {check.error && check.variables === id && (
-        <Feedback error={check.error}>{null}</Feedback>
+        <Feedback query={check}>{null}</Feedback>
       )}
       {check.data !== undefined && check.variables === id && (
         <JsonView value={check.data} />
@@ -320,7 +335,7 @@ export function EventAudit({
             </Button>
           </form>
           {lookup.variables === operation.trim() && (
-            <Feedback loading={lookup.isPending} error={lookup.error}>
+            <Feedback query={lookup}>
               {lookup.isSuccess && (
                 <>
                   <Status
@@ -360,7 +375,7 @@ export function EventAudit({
                 Load history
               </Button>
             </div>
-            <Feedback loading={read.isPending} error={read.error}>
+            <Feedback query={read}>
               {read.data &&
                 (read.data.records.length ? (
                   <div className="divide-y rounded-lg border">
@@ -410,7 +425,7 @@ function ResumeSourceCleanup({
   receipt: unknown
 }) {
   const { token, session } = useSession()
-  const { fleet = "" } = useParams()
+  const { fleet = "", id: scope = "" } = useParams()
   const allowed =
     session.grants[fleet]?.includes("operate") &&
     session.grants[fleet]?.includes("data_write")
@@ -474,7 +489,7 @@ function ResumeSourceCleanup({
             if (!open && !write.isPending) setReview(false)
           }}
         >
-          <AlertDialogContent className="max-h-[calc(100svh-2rem)] overflow-y-auto">
+          <AlertDialogContent className="confirm-dialog">
             <AlertDialogHeader>
               <AlertDialogTitle>
                 Resume recorded source destruction?
@@ -486,6 +501,7 @@ function ResumeSourceCleanup({
                 does not start a new destruction operation.
               </AlertDialogDescription>
             </AlertDialogHeader>
+            <ChangeTarget facts={[["Cell", scope]]} />
             <AlertDialogFooter>
               <AlertDialogCancel disabled={write.isPending || !allowed}>
                 Cancel

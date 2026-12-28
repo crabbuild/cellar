@@ -144,6 +144,7 @@ export function SourceLifecycle({
               ? "Submitting closes business admission immediately and fences existing handlers and handles. Cleanup waits for terminal destination retirement evidence, then permanently removes business state. This action cannot be undone."
               : "The backend requires completed destruction. Recreation starts empty with a fresh producer incarnation; retired state is not restored."
           }
+          facts={[["Source cell", scope]]}
           pending={write.isPending}
           valid={
             /^[a-f0-9]{32}$/.test(expected) &&
@@ -329,7 +330,7 @@ export function StreamLifecycle({
           >
             Verify terminal retirement
           </Button>
-          <Feedback loading={proof.isPending} error={proof.error}>
+          <Feedback query={proof}>
             {proof.data != null && <JsonView value={proof.data} />}
           </Feedback>
         </CardContent>
@@ -337,7 +338,11 @@ export function StreamLifecycle({
       {review && (
         <EventReview
           title="Retire this stream?"
-          description={`Stream ${resource} · captured revision ${captured}. This permanently closes this UUID. Name reuse creates a different resource.`}
+          description="This permanently closes this UUID. Name reuse creates a different resource."
+          facts={[
+            ["Stream", resource],
+            ["Captured revision", captured],
+          ]}
           pending={write.isPending}
           valid={confirmation === resource && bounded(attestation, 512)}
           onCancel={() => setReview(false)}

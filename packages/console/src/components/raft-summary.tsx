@@ -1,15 +1,13 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 import { Link } from "react-router-dom"
+import { ArrowRight, Box, Database, Layers3, Server } from "lucide-react"
 import {
-  ArrowUpRight,
-  Box,
-  Database,
-  Layers3,
-  Network,
-  Server,
-} from "lucide-react"
-import { Badge } from "@/components/ui/badge"
+  Attention,
+  Metrics,
+  reviewIssue,
+  type Issue,
+} from "@/components/attention"
 import { Button } from "@/components/ui/button"
 import {
   Card,
@@ -33,7 +31,14 @@ import { leaderOf, nodeTone, short, type RaftInventory } from "@/lib/raft"
 
 /** Overview of a Raft fleet: catalog nodes with their replica and leader
  * placement, and each namespace's applied cells. */
-export function RaftSummary({ data }: { data: RaftInventory }) {
+export function RaftSummary({
+  data,
+  review,
+}: {
+  data: RaftInventory
+  /** Recorded operations that someone should check. */
+  review: number
+}) {
   const live = data.groups.filter((g) => g.state === "live")
   const cells = live.reduce((sum, g) => sum + (g.local?.cells ?? 0), 0)
   const size = live.reduce((sum, g) => sum + (g.local?.logical_bytes ?? 0), 0)
@@ -46,77 +51,73 @@ export function RaftSummary({ data }: { data: RaftInventory }) {
   for (const g of live)
     for (const r of g.replicas)
       replicas.set(r.node, (replicas.get(r.node) ?? 0) + 1)
-  const attention = data.nodes.filter(
-    (n) => n.state !== "Active" || n.isolated
+  const isolated = data.nodes.filter((node) => node.isolated).length
+  const moving = data.nodes.filter(
+    (node) => !node.isolated && nodeTone(node.state) === "warning"
   ).length
   const unready = live.filter((g) => g.local && !g.local.ready).length
+  const issues: Issue[] = [
+    {
+      tone: "error" as const,
+      label: "Isolated nodes",
+      count: isolated,
+      to: "../raft/nodes",
+    },
+    {
+      tone: "warning" as const,
+      label: "Nodes in maintenance",
+      count: moving,
+      to: "../raft/nodes",
+    },
+    {
+      tone: "warning" as const,
+      label: "Groups not ready",
+      count: unready,
+      to: "../raft/topology",
+    },
+    ...reviewIssue(review),
+  ].filter(({ count }) => count > 0)
   return (
     <>
-      <div className="fleet-summary">
-        <div className="summary-signal">
-          <Network />
-          <div>
-            <span className="eyebrow">Raft cell groups</span>
-            <h2>
-              {!data.nodes.length
-                ? "Ready for your first voter"
-                : attention
-                  ? `${attention} node${attention === 1 ? " needs" : "s need"} attention`
-                  : unready
-                    ? `${unready} group${unready === 1 ? " is" : "s are"} not ready`
-                    : "Your quorum fleet, at a glance"}
-            </h2>
-            <p>
-              Catalog revision {data.observed_revision.toLocaleString()} ·
-              replicas separated by {data.replica_separation.replace("_", " ")}
-            </p>
-          </div>
-        </div>
-        <Badge variant="outline">
-          {data.live_samples ? "Live replica samples" : "Catalog only"}
-        </Badge>
-      </div>
-      <div className="metric-grid">
-        {[
+      <Attention
+        issues={issues}
+        calm={
+          data.nodes.length
+            ? "Nothing needs attention"
+            : "Ready for the first voter"
+        }
+        observed={`Catalog revision ${data.observed_revision.toLocaleString()} · replicas on separate ${data.replica_separation.replace("_", " ")}${data.live_samples ? "" : " · no live samples"}`}
+      />
+      <Metrics
+        items={[
           {
             label: "Active nodes",
-            value: data.nodes.filter((n) => n.state === "Active").length,
-            sub: `${data.nodes.length} registered in the fleet catalog`,
+            value: data.nodes
+              .filter((node) => node.state === "Active")
+              .length.toLocaleString(),
+            note: `Of ${data.nodes.length} in the fleet catalog`,
             icon: Server,
           },
           {
             label: "Live groups",
-            value: live.length,
-            sub: `Across ${data.namespaces.length} namespaces`,
+            value: live.length.toLocaleString(),
+            note: `Across ${data.namespaces.length} ${data.namespaces.length === 1 ? "namespace" : "namespaces"}`,
             icon: Layers3,
           },
           {
             label: "Applied cells",
             value: cells.toLocaleString(),
-            sub: "On replicas hosted by the console node",
+            note: "On the console node’s replicas",
             icon: Box,
           },
           {
             label: "Logical state",
             value: bytes(size),
-            sub: "Applied cell bytes on sampled replicas",
+            note: "On the console node’s replicas",
             icon: Database,
           },
-        ].map(({ label, value, sub, icon: Icon }) => (
-          <Card key={label}>
-            <CardHeader>
-              <CardDescription>{label}</CardDescription>
-              <CardAction>
-                <Icon className="metric-icon" />
-              </CardAction>
-            </CardHeader>
-            <CardContent>
-              <div className="metric-value">{value}</div>
-              <p className="metric-caption">{sub}</p>
-            </CardContent>
-          </Card>
-        ))}
-      </div>
+        ]}
+      />
       <Card>
         <CardHeader>
           <CardTitle>Replica placement</CardTitle>
@@ -128,7 +129,7 @@ export function RaftSummary({ data }: { data: RaftInventory }) {
             <Button asChild variant="ghost" size="sm">
               <Link to="../raft/topology">
                 View groups
-                <ArrowUpRight data-icon="inline-end" />
+                <ArrowRight data-icon="inline-end" />
               </Link>
             </Button>
           </CardAction>
@@ -151,7 +152,10 @@ export function RaftSummary({ data }: { data: RaftInventory }) {
                   return (
                     <TableRow key={node.node}>
                       <TableCell>
-                        <Link className="entity-link" to="../raft/nodes">
+                        <Link
+                          className="entity-link"
+                          to={`../raft/nodes?node=${encodeURIComponent(node.node)}`}
+                        >
                           <span className="entity-icon">
                             <Server />
                           </span>
@@ -166,9 +170,7 @@ export function RaftSummary({ data }: { data: RaftInventory }) {
                       <TableCell>
                         <Status
                           label={node.isolated ? "Isolated" : node.state}
-                          tone={
-                            node.isolated ? "warning" : nodeTone(node.state)
-                          }
+                          tone={node.isolated ? "error" : nodeTone(node.state)}
                         />
                       </TableCell>
                       <TableCell>

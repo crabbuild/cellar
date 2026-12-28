@@ -1,7 +1,8 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 import { useMutation, useQueryClient } from "@tanstack/react-query"
-import { fleetPath, request } from "@/lib/api"
+import { fleetPath, request, type Operation } from "@/lib/api"
+import { newId } from "@/lib/ids"
 import { useSession } from "@/lib/session"
 
 export type ResourceTarget = {
@@ -12,7 +13,7 @@ export type ResourceTarget = {
 }
 export type ResourceReply = {
   result?: unknown
-  operation?: { status: string }
+  operation?: Operation
   replayed?: boolean
 }
 
@@ -32,7 +33,7 @@ export function resourceRequest(
         application: target.application,
         binding: target.binding,
         expected_identity: target.identity,
-        operation_id: crypto.randomUUID(),
+        operation_id: newId(),
         command,
       }),
     }

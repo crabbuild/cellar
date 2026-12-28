@@ -44,9 +44,11 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
 import { CodeEditor } from "@/components/code-editor"
+import { ConfirmDialog } from "@/components/confirm-dialog"
 import { DateTimePicker } from "@/components/date-time-picker"
-import { CopyValue, Feedback } from "@/components/console-ui"
-import { ApiError, bytes, date } from "@/lib/api"
+import { CopyValue, Feedback, Time } from "@/components/console-ui"
+import { UnsavedChanges } from "@/components/unsaved-changes"
+import { ApiError, bytes } from "@/lib/api"
 import {
   download,
   resourceRequest,
@@ -384,7 +386,13 @@ export default function KvWorkspace({
             List keys
           </Button>
         </FieldGroup>
-        <Feedback loading={list.isPending && !keys} error={list.error}>
+        <Feedback
+          query={{
+            data: keys ?? undefined,
+            error: list.error,
+            isPending: list.isPending,
+          }}
+        >
           {keys ? (
             <>
               <p className="workspace-caption">
@@ -410,9 +418,11 @@ export default function KvWorkspace({
                     >
                       <code>{item.name}</code>
                       <small>
-                        {item.expiration == null
-                          ? "No expiration"
-                          : date(item.expiration)}
+                        {item.expiration == null ? (
+                          "No expiration"
+                        ) : (
+                          <Time value={item.expiration} />
+                        )}
                       </small>
                     </button>
                   </li>
@@ -855,48 +865,45 @@ export default function KvWorkspace({
           </span>
         </footer>
       </div>
-      <AlertDialog
-        open={review !== null}
-        onOpenChange={(open) => {
-          if (!open) setReview(null)
-        }}
-      >
-        <AlertDialogContent className="sm:max-w-3xl">
-          <AlertDialogHeader>
-            <AlertDialogTitle>
-              {review?.kind === "delete" ? "Delete key" : "Review key changes"}
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              Fleet: {target.fleet} · {target.application} / {target.binding} ·{" "}
-              {review?.kind === "save"
-                ? review.draft.key
-                : review?.snapshot.key}
-              . The owner will reject an intervening change.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          {review?.kind === "save" ? (
+      {review ? (
+        <ConfirmDialog
+          open
+          wide={review.kind === "save"}
+          onClose={() => setReview(null)}
+          title={review.kind === "delete" ? "Delete key" : "Review key changes"}
+          description={
+            review.kind === "delete"
+              ? "This removes the inspected key from the namespace. If somebody changed it in the meantime, nothing is deleted."
+              : "If somebody changed the key in the meantime, nothing is saved, and you can compare both versions."
+          }
+          facts={[
+            [
+              "Key",
+              review.kind === "save" ? review.draft.key : review.snapshot.key,
+            ],
+            ["Namespace", `${target.application} / ${target.binding}`],
+          ]}
+          confirm={
+            review.kind === "delete" ? "Delete inspected key" : "Save changes"
+          }
+          destructive={review.kind === "delete"}
+          onConfirm={() => {
+            void save(review)
+            setReview(null)
+          }}
+        >
+          {review.kind === "save" ? (
             <KvComparison
               original={review.draft.original}
               draft={review.draft}
             />
-          ) : (
-            <p>This removes the inspected key from the namespace.</p>
-          )}
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              onClick={() => {
-                if (review) void save(review)
-                setReview(null)
-              }}
-            >
-              {review?.kind === "delete"
-                ? "Delete inspected key"
-                : "Save changes"}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+          ) : null}
+        </ConfirmDialog>
+      ) : null}
+      <UnsavedChanges
+        when={dirty}
+        what={`Your draft of ${draft?.key || "a new key"} is not saved.`}
+      />
       <AlertDialog
         open={discard !== null}
         onOpenChange={(open) => {

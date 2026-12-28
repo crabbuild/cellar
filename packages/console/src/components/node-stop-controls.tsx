@@ -5,19 +5,11 @@ import { useMutation, useQueryClient } from "@tanstack/react-query"
 import { Power } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog"
+import { ConfirmDialog } from "@/components/confirm-dialog"
 import { StopReceiptView, type StopLocator } from "@/components/stop-receipt"
 import { fleetPath, request, type Node } from "@/lib/api"
-import { useSession } from "@/lib/session"
+import { newId } from "@/lib/ids"
+import { useCan, useSession } from "@/lib/session"
 
 type Mode = "handoff" | "preserve"
 export function NodeStopControls({
@@ -30,6 +22,7 @@ export function NodeStopControls({
   available: boolean
 }) {
   const { token, session } = useSession()
+  const can = useCan(fleet)
   const cache = useQueryClient()
   const [confirmation, setConfirmation] = useState<Mode | null>(null)
   const [tracking, setTracking] = useState<StopLocator | null>(null)
@@ -53,11 +46,7 @@ export function NodeStopControls({
       })
     },
   })
-  const allowed =
-    available &&
-    (session.grants[fleet]?.includes("operate") ?? false) &&
-    !tracking &&
-    !stop.isPending
+  const allowed = available && can("operate") && !tracking && !stop.isPending
   return (
     <div className="space-y-4 border-t pt-4">
       <div>
@@ -100,53 +89,39 @@ export function NodeStopControls({
         </Alert>
       ) : null}
       {tracking ? <StopReceiptView fleet={fleet} target={tracking} /> : null}
-      <AlertDialog
+      <ConfirmDialog
         open={confirmation !== null}
-        onOpenChange={(open) => {
-          if (!open) setConfirmation(null)
+        onClose={() => setConfirmation(null)}
+        title={
+          confirmation === "preserve"
+            ? "Stop for same-node restart?"
+            : "Drain and stop this node?"
+        }
+        description={
+          confirmation === "preserve"
+            ? "Drain admitted work and preserve local ownership for restarting this same node at its existing address. This request does not start a replacement process."
+            : "Drain admitted work, release cell ownership for other nodes, and stop this node. Remaining fleet capacity must serve the workload."
+        }
+        facts={[
+          ["Node", node.id],
+          ["Generation", node.generation],
+        ]}
+        confirm="Confirm node stop"
+        destructive
+        onConfirm={() => {
+          if (confirmation) {
+            const operation = newId()
+            setTracking({
+              node: node.id,
+              generation: node.generation,
+              actor: session.user,
+              operation,
+            })
+            stop.mutate({ mode: confirmation, operation })
+          }
+          setConfirmation(null)
         }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>
-              {confirmation === "preserve"
-                ? "Stop for same-node restart?"
-                : "Drain and stop this node?"}
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              {confirmation === "preserve"
-                ? "Drain admitted work and preserve local ownership for restarting this same node at its existing address. This request does not start a replacement process."
-                : "Drain admitted work, release cell ownership for other nodes, and stop this node. Remaining fleet capacity must serve the workload."}
-              <br />
-              Fleet: {fleet}
-              <br />
-              Node: {node.id}
-              <br />
-              Generation: {node.generation}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              onClick={() => {
-                if (confirmation) {
-                  const operation = crypto.randomUUID()
-                  setTracking({
-                    node: node.id,
-                    generation: node.generation,
-                    actor: session.user,
-                    operation,
-                  })
-                  stop.mutate({ mode: confirmation, operation })
-                }
-                setConfirmation(null)
-              }}
-            >
-              Confirm node stop
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      />
     </div>
   )
 }

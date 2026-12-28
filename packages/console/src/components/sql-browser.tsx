@@ -101,7 +101,13 @@ export function SqlBrowser({
         />
       </Field>
       <div className="schema-tree">
-        <Feedback loading={pending && objects.length === 0} error={error}>
+        <Feedback
+          query={{
+            data: objects.length ? objects : undefined,
+            error,
+            isPending: pending,
+          }}
+        >
           {filtered.map((object) => (
             <details key={object.name} className="schema-object">
               <summary>
@@ -214,7 +220,7 @@ export function SqlBrowser({
           >
             Load migration history
           </Button>
-          <Feedback error={action.error}>
+          <Feedback query={action}>
             {history ? (
               <>
                 <p className="workspace-caption">

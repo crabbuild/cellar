@@ -2,20 +2,7 @@
 
 import { useState } from "react"
 import { Link } from "react-router-dom"
-import {
-  ArrowRight,
-  ArrowUpRight,
-  Box,
-  Boxes,
-  Braces,
-  ChevronRight,
-  Database,
-  HardDrive,
-  Layers3,
-  Network,
-  Workflow,
-  type LucideIcon,
-} from "lucide-react"
+import { ArrowRight, ArrowUpRight, Boxes, ChevronRight } from "lucide-react"
 import {
   Card,
   CardContent,
@@ -39,74 +26,7 @@ import {
   type Binding,
   type Cell,
 } from "@/lib/api"
-
-type ResourceGroup = "Storage" | "Background work" | "Other resources"
-type BindingType = {
-  label: string
-  icon: LucideIcon
-  group: ResourceGroup
-  route?: string
-}
-
-const bindingTypes: Record<string, BindingType> = {
-  event_stream: {
-    label: "Event stream",
-    icon: Network,
-    group: "Background work",
-    route: "streams",
-  },
-  sql: {
-    label: "SQL database",
-    icon: Database,
-    group: "Storage",
-    route: "sql",
-  },
-  kv: {
-    label: "Key-value namespace",
-    icon: Braces,
-    group: "Storage",
-    route: "kv",
-  },
-  blob_bucket: {
-    label: "Blob bucket",
-    icon: HardDrive,
-    group: "Storage",
-    route: "blobs",
-  },
-  queue: {
-    label: "Queue",
-    icon: Layers3,
-    group: "Background work",
-    route: "queues",
-  },
-  workflow: {
-    label: "Workflow",
-    icon: Workflow,
-    group: "Background work",
-    route: "workflows",
-  },
-  durable_object_namespace: {
-    label: "Cell namespace",
-    icon: Box,
-    group: "Other resources",
-  },
-  service: { label: "Service", icon: Network, group: "Other resources" },
-}
-const resourceGroups: ResourceGroup[] = [
-  "Storage",
-  "Background work",
-  "Other resources",
-]
-
-function bindingType(kind: string): BindingType {
-  return (
-    bindingTypes[kind] ?? {
-      label: kind.replaceAll("_", " "),
-      icon: Box,
-      group: "Other resources",
-    }
-  )
-}
+import { bindingPath, bindingType, resourceGroups } from "@/lib/bindings"
 
 function cellRelation(binding: Binding, cell: Cell) {
   if (binding.scope === cell.scope) return "Backing cell"
@@ -129,7 +49,8 @@ function BindingRow({
   binding: Binding
   relation?: string | null
 }) {
-  const { label, icon: Icon, route } = bindingType(binding.kind)
+  const { label, icon: Icon } = bindingType(binding.kind)
+  const path = bindingPath(fleet, app, binding)
   const content = (
     <>
       <span className="binding-icon" aria-hidden>
@@ -140,20 +61,20 @@ function BindingRow({
         <span className="binding-description">
           {label}
           <span aria-hidden> · </span>
-          {binding.identity}
+          {binding.identity || binding.event?.resource.name}
         </span>
       </span>
       {relation ? <Badge variant="secondary">{relation}</Badge> : null}
-      {route ? <ArrowRight className="binding-arrow" aria-hidden /> : null}
+      {path ? <ArrowRight className="binding-arrow" aria-hidden /> : null}
     </>
   )
   return (
     <li className="binding-row">
-      {route ? (
+      {path ? (
         <Link
           className="binding-resource-link"
           aria-label={`Open ${binding.name} ${label.toLowerCase()} workspace`}
-          to={`/fleets/${encodeURIComponent(fleet)}/${route}/${encodeURIComponent(app)}/${encodeURIComponent(binding.name)}`}
+          to={path}
         >
           {content}
         </Link>
@@ -161,6 +82,43 @@ function BindingRow({
         <div className="binding-resource">{content}</div>
       )}
     </li>
+  )
+}
+
+/** Bindings by what they are for. Each one links to the page that opens it. */
+export function BindingGroups({
+  fleet,
+  app,
+  bindings,
+}: {
+  fleet: string
+  app: string
+  bindings: Binding[]
+}) {
+  if (bindings.length === 0) return null
+  return (
+    <div className="binding-resource-groups">
+      {resourceGroups.map((group) => {
+        const members = bindings.filter(
+          (binding) => bindingType(binding.kind).group === group
+        )
+        return members.length ? (
+          <section key={group} className="binding-group" aria-label={group}>
+            <h4>{group}</h4>
+            <ul className="binding-list">
+              {members.map((binding) => (
+                <BindingRow
+                  key={binding.name}
+                  fleet={fleet}
+                  app={app}
+                  binding={binding}
+                />
+              ))}
+            </ul>
+          </section>
+        ) : null
+      })}
+    </div>
   )
 }
 
@@ -222,30 +180,7 @@ function ApplicationBindings({
           </ul>
         </section>
       ) : null}
-      {resources.length ? (
-        <div className="binding-resource-groups">
-          {resourceGroups.map((group) => {
-            const bindings = resources.filter(
-              (binding) => bindingType(binding.kind).group === group
-            )
-            return bindings.length ? (
-              <section key={group} className="binding-group" aria-label={group}>
-                <h4>{group}</h4>
-                <ul className="binding-list">
-                  {bindings.map((binding) => (
-                    <BindingRow
-                      key={binding.name}
-                      fleet={fleet}
-                      app={app.name}
-                      binding={binding}
-                    />
-                  ))}
-                </ul>
-              </section>
-            ) : null
-          })}
-        </div>
-      ) : null}
+      <BindingGroups fleet={fleet} app={app.name} bindings={resources} />
       {namespaces.length ? (
         <Collapsible className="binding-namespaces">
           <CollapsibleTrigger asChild>
@@ -296,7 +231,7 @@ export function CellBindings({ fleet, cell }: { fleet: string; cell: Cell }) {
         app.bindings.some((binding) => binding.scope === cell.scope)
     ) ?? []
   return (
-    <Card className="mt-5">
+    <Card>
       <CardHeader>
         <CardTitle>Application bindings</CardTitle>
         <CardDescription>
@@ -305,7 +240,7 @@ export function CellBindings({ fleet, cell }: { fleet: string; cell: Cell }) {
         </CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-5">
-        <Feedback loading={apps.isPending} error={apps.error}>
+        <Feedback query={apps}>
           {matches.map((app) => (
             <ApplicationBindings
               key={app.name}

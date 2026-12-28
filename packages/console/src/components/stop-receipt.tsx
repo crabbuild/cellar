@@ -4,8 +4,8 @@ import { useQuery } from "@tanstack/react-query"
 import { CheckCircle2, Clock3 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
-import { Status } from "@/components/console-ui"
-import { date, fleetPath, request } from "@/lib/api"
+import { Status, Time } from "@/components/console-ui"
+import { fleetPath, request } from "@/lib/api"
 import { useSession } from "@/lib/session"
 
 export type StopLocator = {
@@ -69,7 +69,11 @@ export function StopReceiptView({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <Status
           label={observed?.phase.replaceAll("_", " ") ?? "Awaiting receipt"}
-          tone={observed?.phase === "complete" && observed.domain_joined ? "good" : "warning"}
+          tone={
+            observed?.phase === "complete" && observed.domain_joined
+              ? "good"
+              : "warning"
+          }
         />
         <Button
           size="sm"
@@ -103,7 +107,7 @@ export function StopReceiptView({
                 key={label}
               >
                 {complete ? (
-                  <CheckCircle2 className="size-4 text-emerald-600" />
+                  <CheckCircle2 className="size-4 text-success" />
                 ) : (
                   <Clock3 className="size-4 text-muted-foreground" />
                 )}
@@ -139,7 +143,7 @@ export function StopReceiptView({
             </Alert>
           ) : null}
           <p className="text-xs text-muted-foreground">
-            Observed {date(observed.observed_at)}. This receipt remains
+            Observed <Time value={observed.observed_at} />. This receipt remains
             available after the node listener closes.
           </p>
         </>
