@@ -100,7 +100,7 @@ def run(arguments):
             "image compiler inputs differ")
     executable = docker(*isolated, "sha256sum", arguments.image, "/usr/local/bin/cellar-perf-primitives").split()[0]
     compiler = docker(*isolated, "cat", arguments.image, "/usr/local/bin/compiler.txt")
-    require("release: 1.98.1" in compiler, "unexpected measuring compiler")
+    require("release: 1.100.1" in compiler, "unexpected measuring compiler")
     inventory = docker("run", "--rm", "--network", "none", arguments.image, "--list")
     require(all(f"rustfs_perf_{name}: test" in inventory for name in ("sql", "kv", "queue")), "measuring cases absent")
     arguments.output.mkdir(parents=True, mode=0o700)

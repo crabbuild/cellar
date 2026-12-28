@@ -261,6 +261,8 @@ def prepare_context(destination, rust_image):
     shutil.copy2(ROOT / "Cargo.lock", destination / "Cargo.lock")
     (destination / "Cargo.toml").write_text(
         '[workspace]\nresolver = "2"\nmembers = ["crates/cellar-egress"]\n\n'
+        "[workspace.package]\n"
+        f"rust-version = {toml_value(workspace['package']['rust-version'])}\n\n"
         "[workspace.dependencies]\n"
         + "".join(
             f"{name} = {toml_value(workspace['dependencies'][name])}\n"
@@ -469,7 +471,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--context", required=True)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--rust-image", default="rust:1.98.1-bookworm")
+    parser.add_argument("--rust-image", default="rust:1.100.1-bookworm")
     parser.add_argument("--node-image", default="node:24.13.1-bookworm-slim")
     qualify(parser.parse_args())
 

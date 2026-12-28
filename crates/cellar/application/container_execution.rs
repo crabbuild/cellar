@@ -163,7 +163,7 @@ impl ExecutionGrant {
         let ordinal = context
             .state
             .provider_operation
-            .fetch_update(
+            .try_update(
                 std::sync::atomic::Ordering::AcqRel,
                 std::sync::atomic::Ordering::Acquire,
                 |n| n.checked_add(1),

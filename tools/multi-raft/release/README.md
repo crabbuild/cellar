@@ -17,7 +17,9 @@ each one has evidence that it can check again.
 ```
 
 `plan.py` never runs a test. It reads what the [test runners](../README.md) and the
-[performance tools](../../perf/cell_groups.md) recorded.
+[performance tools](../../perf/cell_groups.md) recorded. New commands use the Rust
+version pinned in `rust-toolchain.toml` and SDK CI. Recorded commands must match
+the SDK CI compiler and host package name at the tested revision.
 
 ## Check the contracts
 

@@ -25,6 +25,17 @@ class AnalysisFailureTests(unittest.TestCase):
             "completed": completed, "measurements": [], "recovery": [], "shutdown_outcomes": [],
         }))
 
+    def test_build_uses_the_recorded_image_toolchain(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            self.fixture(root, True)
+            self.assertIn("Rust version unrecorded", summarize(root)["workload"]["build"])
+            path = root / "metadata.json"
+            metadata = json.loads(path.read_text())
+            metadata["image_labels"] = {"cellar.rust.version": "1.99.0"}
+            path.write_text(json.dumps(metadata))
+            self.assertIn("Rust 1.99.0", summarize(root)["workload"]["build"])
+
     def test_failure_saved_before_load_raised_is_not_omitted(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)

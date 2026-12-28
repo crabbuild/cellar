@@ -67,7 +67,7 @@ pub(super) async fn invoke(cell: &AlarmCell, storage: &Storage, label: &str) -> 
     control.entered.notify_waiters();
     let failing = control
         .remaining
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
         .is_ok();
     if failing {
         storage.put_json("failure_checkpoint", &json!(1))?;

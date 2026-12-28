@@ -150,7 +150,7 @@ pub(crate) fn open_image(
         return Err(rusqlite::Error::InvalidQuery);
     }
     let sequence = NEXT_NAME
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
         .map_err(|_| sqlite_error(ffi::SQLITE_FULL))?;
     let context = Arc::new(ReadContext {
         name: format!("cellar-image-{sequence}.sqlite"),

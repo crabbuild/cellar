@@ -1319,7 +1319,7 @@ impl Context {
             use std::sync::atomic::Ordering;
             self.state
                 .workflow_backgrounds
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                     if count < 256 {
                         Some(count + 1)
                     } else {

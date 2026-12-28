@@ -114,7 +114,7 @@ async fn relay(
     // A successful status line means the server finished and committed.
     let lose = buffer[..first].starts_with(SUCCESS)
         && armed
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |armed| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |armed| {
                 armed.checked_sub(1)
             })
             .is_ok();

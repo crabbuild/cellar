@@ -29,8 +29,8 @@ one cell, and cells reach each other through calls or durable events.
 
 ## Quickstart
 
-You need [rustup](https://rustup.rs), native C/C++ build tools and curl. The
-checkout pins its own Rust toolchain. Start the counter application:
+You need [rustup](https://rustup.rs), native C/C++ build tools and curl. Cellar
+requires Rust 1.100.1 or later. The checkout pins 1.100.1. Start the counter application:
 
 ```sh
 cargo run -p cellar-main --bin cellar --locked -- \

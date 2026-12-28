@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import tomllib
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -15,10 +16,20 @@ import qualify
 
 class RustInputTests(unittest.TestCase):
     docker = ["docker", "--context", "owned-qualifier"]
-    requested = "rust:1.98.1-bookworm"
+    requested = "rust:1.100.1-bookworm"
     image_id = "sha256:" + "a" * 64
     digest = "rust@sha256:" + "b" * 64
     local_source = "cellar-egress-rust-input:owned-campaign"
+
+    @patch.object(qualify, "run")
+    def test_reduced_workspace_preserves_the_rust_minimum(self, run):
+        root = tomllib.loads((qualify.ROOT / "Cargo.toml").read_text())
+        with tempfile.TemporaryDirectory() as directory:
+            context = Path(directory)
+            qualify.prepare_context(context, self.requested)
+            reduced = tomllib.loads((context / "Cargo.toml").read_text())
+        self.assertEqual(reduced["workspace"]["package"]["rust-version"],
+                         root["workspace"]["package"]["rust-version"])
 
     def resolve(self, requested=None):
         return qualify.resolve_rust_image(

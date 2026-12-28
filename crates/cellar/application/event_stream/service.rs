@@ -47,7 +47,7 @@ impl Service {
 
     pub(crate) fn waiter(self: &Arc<Self>, limit: usize) -> Option<Waiter> {
         self.waiters
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                 if count < limit {
                     count.checked_add(1)
                 } else {

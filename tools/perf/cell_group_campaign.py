@@ -233,7 +233,7 @@ def image_build(settings, engine, binary_name='cellar-perf-raft'):
     build['source_revision'] = settings['source_revision']
     build['compiler'] = engine.invoke('run', '--rm', '--network', 'none', '--entrypoint', 'cat',
                                       settings['image'], '/usr/local/bin/raft-rustc.txt')
-    require(build['compiler'].startswith('rustc 1.98.1 '), 'benchmark compiler differs from the frozen toolchain')
+    require(build['compiler'].startswith('rustc 1.100.1 '), 'benchmark compiler differs from the frozen toolchain')
     build['command'] = engine.invoke('run', '--rm', '--network', 'none', '--entrypoint', 'cat',
                                      settings['image'], '/usr/local/bin/raft-build-command.txt')
     return build

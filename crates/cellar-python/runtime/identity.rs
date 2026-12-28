@@ -5,7 +5,7 @@ use anyhow::Result;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) fn reserve(next: &AtomicU64) -> Result<u64> {
-    next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+    next.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
         value.checked_add(1)
     })
     .map_err(|_| anyhow::anyhow!("Python runtime identity space exhausted"))

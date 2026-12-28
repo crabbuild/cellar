@@ -115,7 +115,7 @@ impl Registry {
             ));
         }
         let token = NEXT_HANDLE
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| Error::new(Errno::EMFILE, "filesystem handle identity exhausted"))?;
         let record = Arc::new(Descriptor {
             token,

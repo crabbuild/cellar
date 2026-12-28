@@ -28,8 +28,8 @@ jobs:
           node-version: '24'
       - name: Rust toolchain
         run: |
-          rustup toolchain install 1.98.1 --profile minimal --component clippy --component rustfmt
-          rustup default 1.98.1
+          rustup toolchain install 1.100.1 --profile minimal --component clippy --component rustfmt
+          rustup default 1.100.1
       - name: Locked npm build
         run: |
           npm ci --prefix tools/javascript --ignore-scripts

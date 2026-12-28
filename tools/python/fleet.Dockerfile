@@ -1,8 +1,9 @@
 # syntax=docker/dockerfile:1
 # Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
+ARG RUST_VERSION=1.100.1
 FROM ghcr.io/astral-sh/uv:0.11.19 AS uv
-FROM rust:1.98.1-bookworm AS build
+FROM rust:${RUST_VERSION}-bookworm AS build
 ARG TARGET_CACHE_ID=cellar-python-fleet-target
 ARG PYTHON_RUNTIME=3.14.5
 COPY --from=uv /uv /usr/local/bin/uv
@@ -26,6 +27,8 @@ RUN --mount=type=cache,id=cellar-python-fleet-registry,target=/usr/local/cargo/r
     cp target/release/examples/python-fleet /out/
 FROM debian:bookworm-slim
 ARG SOURCE_REVISION=unspecified
+ARG RUST_VERSION
+LABEL cellar.rust.version=${RUST_VERSION}
 ARG PYTHON_RUNTIME=3.14.5
 LABEL org.opencontainers.image.revision=${SOURCE_REVISION}
 LABEL cellar.python.runtime=${PYTHON_RUNTIME}

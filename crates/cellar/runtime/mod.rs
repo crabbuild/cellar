@@ -612,7 +612,7 @@ impl CellRequestAdmission {
     fn acquire(self: &Arc<Self>) -> Option<CellRequestPermit> {
         let admitted = self
             .in_flight
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
                 (held < self.limit).then_some(held + 1)
             })
             .is_ok();
@@ -3982,42 +3982,41 @@ async fn drive_cell_inner(
             }
             return Ok(None);
         }
-        match taken {
-            Some(taken) => break taken,
-            None => match waiting {
-                None => {}
-                Some(open) => match {
-                    match &rpc_cancellation {
-                        Some(cancellation) => {
-                            asyncrt::select_biased! { "cancelled RPCs leave a closed input gate";
-                                _ = cancellation.cancelled() => {
-                                    if let Some(job) = pending.take() {
-                                        job.fail(anyhow::Error::new(crate::application::rpc::Failure::new(crate::application::rpc::Code::Cancelled)));
-                                    }
-                                    return Ok(None);
-                                },
-                                opened = open => opened,
-                            }
-                        }
-                        None => open.await,
-                    }
-                } {
-                    // The gate opened normally; try for the isolate again.
-                    Ok(Ok(())) => {}
-                    // The critical section this event queued behind failed,
-                    // which reset the cell. Delivering now would run against
-                    // state that no longer exists, so refuse instead and say
-                    // why the caller is being refused.
-                    Ok(Err(failure)) => {
+        if let Some(taken) = taken {
+            break taken;
+        }
+        let Some(open) = waiting else {
+            continue;
+        };
+        let opened = match &rpc_cancellation {
+            Some(cancellation) => {
+                asyncrt::select_biased! { "cancelled RPCs leave a closed input gate";
+                    _ = cancellation.cancelled() => {
                         if let Some(job) = pending.take() {
-                            job.fail(anyhow!(failure));
+                            job.fail(anyhow::Error::new(crate::application::rpc::Failure::new(crate::application::rpc::Code::Cancelled)));
                         }
                         return Ok(None);
-                    }
-                    // The cell stopped while this event waited.
-                    Err(_) => return Ok(None),
-                },
-            },
+                    },
+                    opened = open => opened,
+                }
+            }
+            None => open.await,
+        };
+        match opened {
+            // The gate opened normally; try for the isolate again.
+            Ok(Ok(())) => {}
+            // The critical section this event queued behind failed,
+            // which reset the cell. Delivering now would run against
+            // state that no longer exists, so refuse instead and say
+            // why the caller is being refused.
+            Ok(Err(failure)) => {
+                if let Some(job) = pending.take() {
+                    job.fail(anyhow!(failure));
+                }
+                return Ok(None);
+            }
+            // The cell stopped while this event waited.
+            Err(_) => return Ok(None),
         }
     };
     // Delivered. Whatever the caller sent next may go.

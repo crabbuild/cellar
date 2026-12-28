@@ -4,7 +4,7 @@
 # Use the same interpreters as the primitive lab.
 FROM node:24.13.1-bookworm-slim@sha256:a81a03dd965b4052269a57fac857004022b522a4bf06e7a739e25e18bce45af2 AS node
 FROM python:3.14.5-slim-bookworm@sha256:a9bee15510a364124aa24692899d269835683b883de42f7ebec8c293cf679ccb AS python
-FROM rust:1.98.1-bookworm AS build
+FROM rust:1.100.1-bookworm AS build
 ARG BUILD_JOBS=3
 COPY --from=python /usr/local/ /usr/local/
 RUN ldconfig

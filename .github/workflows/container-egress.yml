@@ -14,13 +14,13 @@ jobs:
     # A cold build of the cellar test executable alone can exceed 20 minutes.
     timeout-minutes: 60
     env:
-      RUSTUP_TOOLCHAIN: "1.98.1"
+      RUSTUP_TOOLCHAIN: "1.100.1"
       CARGO_INCREMENTAL: "0"
       CARGO_TARGET_DIR: '${{ github.workspace }}/.cellar/target-egress-native'
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust
-        run: rustup toolchain install 1.98.1 --profile minimal
+        run: rustup toolchain install 1.100.1 --profile minimal
       - uses: actions/setup-python@v6
         with:
           python-version: "3.14"

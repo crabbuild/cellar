@@ -22,7 +22,7 @@ execute Linux commands and retrieve their results from SQLite after a restart.
 
 ## Configure the host
 
-Enable `cellar-container/unkernel-wasmtime` (Rust 1.98+). Fetch the [pinned kernel](../../tools/qualification/unkernel/fetch.py)
+Enable `cellar-container/unkernel-wasmtime` (Rust 1.100.1+). Fetch the [pinned kernel](../../tools/qualification/unkernel/fetch.py)
 at packaging time. Supply its bytes from a file or `include_bytes!`. Compile once
 and share the image. The native host runs without Node.js or Docker.
 

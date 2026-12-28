@@ -888,7 +888,7 @@ impl Registry {
     }
 
     pub(crate) fn increment(&self, counter: Counter, amount: u64) {
-        let _ = self.counters[counter as usize].fetch_update(
+        let _ = self.counters[counter as usize].try_update(
             Ordering::Relaxed,
             Ordering::Relaxed,
             |value| {

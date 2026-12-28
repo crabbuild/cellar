@@ -150,7 +150,7 @@ struct ForegroundWait(Arc<AtomicUsize>);
 impl ForegroundWait {
     fn new(waiting: Arc<AtomicUsize>) -> Result<Self> {
         waiting
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
             .map_err(|_| anyhow::anyhow!("provider lifecycle waiter limit exceeded"))?;
         Ok(Self(waiting))
     }

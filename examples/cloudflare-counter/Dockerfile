@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 # Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
-FROM --platform=$BUILDPLATFORM rust:1.98.1-bookworm AS build
+FROM --platform=$BUILDPLATFORM rust:1.100.1-bookworm AS build
 RUN apt-get update && apt-get install -y --no-install-recommends g++-x86-64-linux-gnu && rm -rf /var/lib/apt/lists/* && rustup target add x86_64-unknown-linux-gnu
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./

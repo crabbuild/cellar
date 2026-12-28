@@ -407,7 +407,7 @@ fn entry(value: fs::DirEntry) -> Value {
 impl Session {
     fn insert(&self, handle: Handle) -> Result<Value> {
         let token = NEXT_TOKEN
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 value.checked_add(1)
             })
             .map_err(|_| anyhow::anyhow!("filesystem guest token identity exhausted"))?

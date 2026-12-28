@@ -2,7 +2,7 @@
 
 # Every checkout builds with the compiler CI qualifies. Another compiler misses
 # every shared build-cache entry and can change Clippy and rustfmt results.
-# Change this together with RUST_VERSION and the other toolchain pins in
-# .github/workflows/ and the Dockerfile; SDK CI checks that they agree.
+# Keep the minimum in Cargo.toml and the pins in CI and Docker in sync.
+# SDK CI checks that this channel matches RUST_VERSION.
 [toolchain]
-channel = "1.98.1"
+channel = "1.100.1"

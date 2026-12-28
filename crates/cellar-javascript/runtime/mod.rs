@@ -184,7 +184,7 @@ impl Runtime {
     pub fn id(&self) -> Result<u64> {
         // IDs cross JSON and JavaScript Number; never allocate an inexact integer.
         self.next
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
                 (v < 9_007_199_254_740_991).then_some(v + 1)
             })
             .map_err(|_| anyhow::anyhow!("JavaScript identity space exhausted"))

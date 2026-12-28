@@ -275,7 +275,7 @@ impl CounterApi {
     fn query_id(&self, owner: &RaftCells) -> Result<ProposalId> {
         let sequence = self
             .next_query
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
                 next.checked_add(1)
             })
             .map_err(|_| anyhow::anyhow!("query identity exhausted"))?;

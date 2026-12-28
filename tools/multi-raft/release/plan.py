@@ -23,6 +23,7 @@ PROFILE_MANIFEST = (PACKAGE_PATH / "profiles.json").as_posix()
 RELEASE_VALIDATION_FILES = [(PACKAGE_PATH / name).as_posix()
                             for name in ("baseline.json", "plan.py", "profiles.json")]
 HOST_MANIFEST = "crates/cellar/Cargo.toml"
+SDK_WORKFLOW = ".github/workflows/native-sdk.yml"
 STATUSES = {"TODO", "IN_PROGRESS", "BLOCKED", "DONE"}
 SHA256 = re.compile(r"[0-9a-f]{64}")
 REVISION = re.compile(r"[0-9a-f]{40}")
@@ -184,6 +185,12 @@ def cargo(toolchain, *args):
     return ["cargo", f"+{toolchain}", *args]
 
 
+def sdk_toolchain(content):
+    versions = re.findall(rb"^  RUST_VERSION: ([0-9]+\.[0-9]+\.[0-9]+)$", content, re.M)
+    require(len(versions) == 1, "Expected one pinned Rust version in SDK CI")
+    return versions[0].decode()
+
+
 def read_host_package(content):
     name = tomllib.loads(content.decode())["package"]["name"]
     require(nonempty(name), "Missing host Cargo package at evidence source")
@@ -287,7 +294,9 @@ def validate_contract(manifest, baseline, profiles, root):
     require(REVISION.fullmatch(manifest.get("planned_at", "")), "Missing planned-at revision")
     require(REVISION.fullmatch(baseline.get("source_revision", "")), "Missing reviewed source revision")
     require(nonempty(baseline.get("review_note")), "Missing baseline review note")
-    require(manifest.get("toolchain") == "1.98.1", "Review CI/toolchain contract before changing it")
+    channel = tomllib.loads((root / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+    require(manifest.get("toolchain") == channel == sdk_toolchain((root / SDK_WORKFLOW).read_bytes()),
+            "Review CI/toolchain contract before changing it")
     require(set(manifest.get("invariants", [])) == INVARIANTS, "Incomplete invariant inventory")
     anchors = baseline.get("anchors", {})
     require(isinstance(anchors, dict) and anchors, "Missing source anchors")
@@ -773,12 +782,14 @@ def check_evidence(task, record, manifest, baseline, profiles, profile_digest, r
         require(key not in outputs, "Duplicate command evidence")
         path = artifact(root, {"path": run.get("output"), "sha256": run.get("sha256")})
         outputs[key] = path
-    # Historical evidence uses the package selector from its source revision.
+    # SDK CI pinned Rust before rust-toolchain.toml existed. Validate recorded
+    # commands with the compiler and package name from the tested revision.
+    toolchain = sdk_toolchain(git_bytes(root, revision, SDK_WORKFLOW))
     host_package = read_host_package(git_bytes(root, revision, HOST_MANIFEST))
-    expected = commands_for(task, manifest, host_package)
+    expected = commands_for(task, {**manifest, "toolchain": toolchain}, host_package)
     require(all(tuple(command) in outputs for command in expected), "Missing required command evidence")
     for item in cohort:
-        prefix = test_command(item, manifest["toolchain"], host_package)
+        prefix = test_command(item, toolchain, host_package)
         inventory = outputs[tuple(prefix + ["--list"])].read_text()
         for case in item["test_cases"]:
             name = case["name"]
@@ -788,7 +799,7 @@ def check_evidence(task, record, manifest, baseline, profiles, profile_digest, r
             if item["id"] == "CG-13":
                 check_stores(output, name)
     if tid == "CG-16":
-        check_release_regressions(outputs, manifest["toolchain"], host_package)
+        check_release_regressions(outputs, toolchain, host_package)
     required_profiles = {p["id"] for p in profiles["profiles"] if p["required"]} if tid in {"CG-15", "CG-16"} else set()
     if tid == "CG-13":
         required_profiles.add("rustfs_disaster")
@@ -845,7 +856,7 @@ def brief(task, manifest, baseline, root):
              "history; disaster recovery fences old writers and creates fresh incarnations. No cross-cell",
              "transactions, old-format migration or quorum bypass is allowed.", "",
              "Read this repository's AGENTS.md and docs/design/multi-raft/README.md.",
-             "Use Rust 1.98.1, locked Cargo and a private writable workspace-volume CARGO_TARGET_DIR.",
+             f"Use Rust {manifest['toolchain']} and locked Cargo. Follow AGENTS.md for local builds.",
              "Keep cellar-logic pure; use execution-domain I/O/timers, typed failures and joined owners.",
              "Use leaf.rs with sibling leaf_tests.rs or component/mod.rs. Markers remain 1 with fresh domains.",
              "Use native_raft_snapshot.rs/support/raft_cluster.rs real-image fixtures, not stub markers.",

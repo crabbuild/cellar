@@ -209,7 +209,7 @@ done
                      "--build-arg", f"BUILD_JOBS={self.args.build_jobs}"]
         if self.args.image_mirror:
             arguments += ["--build-arg", f"BUILDKIT_SYNTAX={self.args.image_mirror}/docker/dockerfile:1"]
-            for argument, image in (("RUST_IMAGE", "rust:1.98.1-bookworm"), ("NODE_IMAGE", "node:24-bookworm-slim"),
+            for argument, image in (("RUST_IMAGE", "rust:1.100.1-bookworm"), ("NODE_IMAGE", "node:24-bookworm-slim"),
                                     ("RUNTIME_IMAGE", "debian:bookworm-slim")):
                 arguments += ["--build-arg", f"{argument}={mirrored(self.args.image_mirror, image)}"]
         if self.args.cargo_vendor:
