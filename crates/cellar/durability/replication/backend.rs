@@ -5287,10 +5287,14 @@ async fn sync_loop(
                 info!(event="fleet_exposure_transition",trip=?ledger.trip(),rows=ledger.rows(),bytes=ledger.bytes(),"Fleet coverage changed admission");
             }
         }
+        // Give the first fleet marker one flush interval to land. If it is
+        // still pending, race direct uploads against the blocked shipper
+        // instead of making every serial write wait for another bundle tick.
+        let monotonic = asyncrt::mono_ms();
         let paced = flush_ms > 0
-            && registered
-                .as_ref()
-                .is_some_and(|targets| targets.shipper.active());
+            && registered.as_ref().is_some_and(|targets| {
+                targets.shipper.active() && !targets.manager.activation_stalled(monotonic, flush_ms)
+            });
         // With an active bundle sink, the bundle loop owns paced tiering
         // entirely — one PUT per node-flush instead of one per cell. This
         // loop then serves only the unpaced (degraded) mode and the direct
@@ -5300,7 +5304,6 @@ async fn sync_loop(
                 .as_ref()
                 .is_some_and(|targets| targets.manager.bundle_active());
         let now = asyncrt::wall_ms().max(0) as u64;
-        let monotonic = asyncrt::mono_ms();
         let work = {
             let map = cells.lock().unwrap();
             scan.next_page(&map, |c| {
