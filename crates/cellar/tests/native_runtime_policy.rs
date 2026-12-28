@@ -450,6 +450,55 @@ async fn separate_hosts_enforce_cell_admission_and_cells_per_worker() -> Result<
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serial_callers_on_busy_cells_release_admission_after_reply() -> Result<()> {
+    // A caller can issue its next request before the previous driver's
+    // cleanup turn. Cleanup must keep up across all cells sharing a worker.
+    const CELLS: usize = 16;
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    domain
+        .services()
+        .configure_runtime(policy(4, CELLS, Duration::from_secs(10)))?;
+    let directory = tempfile::tempdir()?;
+    let path = directory.path();
+    let names = (0..CELLS)
+        .map(|i| format!("Waiting:{i}"))
+        .collect::<Vec<_>>();
+    for name in &names {
+        std::fs::create_dir_all(path.join(name).join("ltx/e1"))?;
+    }
+    let runtime = cells(&domain, signals().0, path.into()).await?;
+    domain
+        .run(async {
+            let mut worker = None;
+            for name in &names {
+                let (id, _) = runtime.start_cell(name.clone(), 1, false).await?;
+                assert_eq!(*worker.get_or_insert(id), id);
+                runtime.publish_cell(name, 1)?;
+            }
+            let callers = names.iter().map(|name| {
+                let runtime = runtime.clone();
+                async move {
+                    for _ in 0..64 {
+                        let response = runtime
+                            .fetch_cell(name.clone(), None, request("read"), None)
+                            .await?;
+                        assert_eq!(response.status, 200, "one active caller on {name}");
+                    }
+                    Ok::<_, anyhow::Error>(())
+                }
+            });
+            futures_util::future::try_join_all(callers).await?;
+            for name in &names {
+                runtime.swap_out_cell(name, 1).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+    domain.shutdown().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn runtime_policy_rejects_invalid_limits_and_reconfiguration() -> Result<()> {
     let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
