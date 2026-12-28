@@ -1826,6 +1826,9 @@ td {
   gap: 10px;
   margin: 15px 0 22px;
 }
+.demo-switch:enabled:hover {
+  color: #a9c8ff;
+}
 .demo-switch span {
   width: 36px;
   border: 1px solid #7895bf;
