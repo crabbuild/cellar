@@ -367,6 +367,13 @@ jobs:
           cargo build --locked -p cellar-main -p cellar-container --features cellar-container/unkernel-component-probe --example unkernel-component \
             --bin cellar --bin cellar-sandboxd --example unkernel-sandbox --example unkernel-worker
           cargo build --locked -p cellar-admin --bin cellar-dashboard
+      - name: Require delivery of an admitted TLS response during node drain
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p cellar-container --features unkernel-wasmtime --bin cellar-sandboxd -- \
+            --exact server::tls::tests::tls_forwards_a_response_after_listener_shutdown | tee "$RUNNER_TEMP/tls-drain.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/tls-drain.log"
       - name: Verify per-cell tokens, live rotation and restart with supervised guests
         run: env -u CELLAR_COMPONENT_PROBE python3 examples/native-unkernel/sandbox_smoke.py --host target/debug/cellar-sandboxd --worker target/debug/examples/unkernel-worker
       - name: Verify sandbox CLI recovery after graceful restart and forced host exit
