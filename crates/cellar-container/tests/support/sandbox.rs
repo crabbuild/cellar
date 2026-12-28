@@ -62,26 +62,49 @@ impl Cell for Activation {
                         .take()
                         .context("session lost between fetches")?;
                     ensure!(!live.quiescent());
-                    stream.write_all(&ctx, b"-second").await?;
+                    stream
+                        .write_all(&ctx, b"-second")
+                        .await
+                        .context("resume guest TCP write")?;
                     let mut data = Vec::new();
                     while data.len() < 12 {
-                        let chunk = process.stdout(&ctx).await?;
+                        let chunk = process
+                            .stdout(&ctx)
+                            .await
+                            .context("read both guest TCP messages from nc")?;
                         ensure!(!chunk.is_empty());
                         data.extend(chunk);
                     }
                     ensure!(data == b"first-second");
-                    process.write_stdin(&ctx, b"ack").await?;
+                    process
+                        .write_stdin(&ctx, b"ack")
+                        .await
+                        .context("send acknowledgement to nc")?;
+                    // Finish both producers explicitly. Do not drop the CONNECT
+                    // relay until it delivers the response and the peer's FIN.
+                    process.close_stdin(&ctx).await.context("finish nc input")?;
                     let mut ack = Vec::new();
                     while ack.len() < 3 {
-                        let chunk = stream.read_chunk(&ctx).await?;
+                        let chunk = stream
+                            .read_chunk(&ctx)
+                            .await
+                            .context("receive acknowledgement from nc")?;
                         ensure!(!chunk.is_empty());
                         ack.extend(chunk);
                     }
                     ensure!(ack == b"ack");
-                    stream.shutdown_write(&ctx).await?;
+                    stream
+                        .shutdown_write(&ctx)
+                        .await
+                        .context("half-close guest TCP")?;
                     ensure!(stream.write_all(&ctx, b"late").await.is_err());
+                    ensure!(stream
+                        .read_chunk(&ctx)
+                        .await
+                        .context("receive guest TCP EOF")?
+                        .is_empty());
+                    ensure!(process.wait(&ctx).await.context("reap nc after TCP EOF")? == 0);
                     stream.close();
-                    ensure!(process.wait(&ctx).await? == 0);
                     ensure!(live.quiescent());
                     live.abort().await?;
                 }
