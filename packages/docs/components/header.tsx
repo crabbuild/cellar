@@ -167,6 +167,7 @@ function SearchBox({ close }: { close: () => void }) {
 }
 export function Header() {
   const pathname = usePathname();
+  const home = pathname === "/";
   const { resolvedTheme, setTheme } = useTheme();
   const dialog = useRef<HTMLDialogElement>(null);
   const [searching, search] = useState(false);
@@ -199,8 +200,18 @@ export function Header() {
     search(true);
     dialog.current?.showModal();
   };
+  const themeToggle = (
+    <InteractiveButton
+      className="icon"
+      aria-label="Toggle theme"
+      onClick={() => setTheme(resolvedTheme === "dark" ? "light" : "dark")}
+    >
+      <Moon size={19} className="moon" />
+      <Sun size={19} className="sun" />
+    </InteractiveButton>
+  );
   return (
-    <header className="site-header">
+    <header className="site-header" data-home={home}>
       <div className="bar">
         <Link prefetch={false} className="brand" href="/">
           <svg width="32" height="32" aria-hidden>
@@ -235,6 +246,7 @@ export function Header() {
             <span>Search docs</span>
             <kbd aria-hidden="true">⌘ K</kbd>
           </InteractiveButton>
+          {home && themeToggle}
           <a className="github icon" href={repo} aria-label="Cellar on GitHub">
             <svg
               width="20"
@@ -245,17 +257,9 @@ export function Header() {
             >
               <path d="M12 1.3a11 11 0 0 0-3.48 21.44c.55.1.75-.24.75-.53v-2.05c-3.06.66-3.7-1.3-3.7-1.3-.5-1.27-1.22-1.61-1.22-1.61-1-.69.08-.67.08-.67 1.1.08 1.68 1.13 1.68 1.13.99 1.68 2.58 1.2 3.21.92.1-.71.39-1.2.7-1.47-2.44-.28-5.01-1.22-5.01-5.45 0-1.2.43-2.2 1.13-2.97-.11-.27-.49-1.4.11-2.93 0 0 .93-.3 3.03 1.13a10.6 10.6 0 0 1 5.53 0c2.1-1.43 3.02-1.13 3.02-1.13.6 1.53.22 2.66.11 2.93.71.77 1.14 1.76 1.14 2.97 0 4.24-2.58 5.17-5.03 5.44.4.35.75 1.02.75 2.06v3.87c0 .3.2.64.76.53A11 11 0 0 0 12 1.3Z" />
             </svg>
+            {home && <span>GitHub</span>}
           </a>
-          <InteractiveButton
-            className="icon"
-            aria-label="Toggle theme"
-            onClick={() =>
-              setTheme(resolvedTheme === "dark" ? "light" : "dark")
-            }
-          >
-            <Moon size={19} className="moon" />
-            <Sun size={19} className="sun" />
-          </InteractiveButton>
+          {!home && themeToggle}
           <InteractiveButton
             aria-label="Navigation"
             aria-haspopup="dialog"

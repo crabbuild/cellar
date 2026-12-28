@@ -69,8 +69,7 @@
 .home-views .view-links a {
   padding: 14px 5px;
 }
-.home-views .start-panel,
-.home-views .use-cases {
+.home-views .start-panel {
   padding-block: 36px;
 }
 .doc-views :is(.lab, .intro-heading, .filters, .source-example):first-child {
@@ -359,8 +358,7 @@
   .home-views .view-links a {
     padding: 6px 0;
   }
-  .home-views .start-panel,
-  .home-views .use-cases {
+  .home-views .start-panel {
     padding-block: 30px;
   }
   .counter-demo h2 {
@@ -535,8 +533,7 @@
 .flow button {
   min-height: 44px;
 }
-.docs-shell h1,
-.hero h1 {
+.docs-shell h1 {
   text-wrap: balance;
 }
 .summary {

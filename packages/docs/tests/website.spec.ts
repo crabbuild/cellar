@@ -28,6 +28,37 @@ test("home, independent group failures, publication and theme", async ({
     "dev examples/native-counter",
   );
 });
+test("homepage routes named cells to examples and the identity demo", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/");
+  const search = page.getByRole("button", { name: "Search docs" });
+  await expect(search).toBeEnabled();
+  const network = page.getByRole("navigation", {
+    name: "Explore example cells",
+  });
+  for (const [name, slug] of [
+    ["account/42", "multi-tenant"],
+    ["order/81", "durable-streams"],
+    ["agent/03", "durable-agent"],
+    ["room/07", "wsecho"],
+  ]) {
+    const link = network.getByRole("link", { name });
+    await expect(link).toBeInViewport({ ratio: 0.95 });
+    await expect(link).toHaveAttribute("href", "/docs/examples/" + slug + "/");
+  }
+  await network.getByRole("link", { name: "Try routing requests" }).click();
+  await expect(page).toHaveURL(/\/#cells$/);
+  await expect(
+    page.locator("#cells").getByRole("button", { name: "Increment alpha" }),
+  ).toBeInViewport();
+  await page.goBack();
+  await expect(page.locator("#use-cases")).toBeVisible();
+  await network.getByRole("link", { name: "room/07" }).click();
+  await expect(page).toHaveURL(/\/docs\/examples\/wsecho\/$/);
+});
+
 test("multi-raft election and loss of quorum", async ({ page }) => {
   await page.goto("/docs/architecture/multi-raft/");
   const status = page.getByRole("status");

@@ -4,6 +4,8 @@ import {
   ArrowRight,
   ArrowUpRight,
   Box,
+  LayoutGrid,
+  Boxes,
   Database,
   Layers,
   Network,
@@ -13,6 +15,8 @@ import {
 import { IdentityDemo, ReplicationDemo } from "@/components/home-labs";
 import { UseCases } from "@/components/use-cases";
 import { DiagramSources } from "@/components/diagram-sources";
+import { CellNetwork } from "@/components/cell-network";
+import "./home.css";
 import { FleetMap } from "@/components/fleet-map";
 import { href } from "@/lib/model";
 import { getArticle } from "@/lib/source";
@@ -27,6 +31,8 @@ const paths = [
     "Core concepts",
     "Choose which changes belong in one cell.",
     Box,
+    LayoutGrid,
+    Boxes,
   ],
   [
     "architecture/multi-raft",
@@ -64,43 +70,39 @@ const examples = [
 ];
 export default function Home() {
   return (
-    <main id="main">
-      <div className="hero-bg">
-        <div className="hero wrap">
-          <div className="hero-copy">
+    <main id="main" className="landing">
+      <section className="hero" aria-labelledby="headline">
+        <div className="hero-copy">
+          <Link
+            prefetch={false}
+            href="/docs/concepts/cellularization/"
+            className="architecture-link"
+          >
+            <Boxes size={17} /> Cell-based architecture{" "}
+            <ArrowUpRight size={14} />
+          </Link>
+          <h1 id="headline">
+            One database <em>per cell.</em>
+          </h1>
+          <p>
+            Give every account, room, or agent its own SQLite database. Write
+            your logic in Rust. Cellar handles routing and recovery.
+          </p>
+          <div className="row ctas">
             <Link
               prefetch={false}
-              href="/docs/concepts/cellularization/"
-              className="kicker"
+              className="button primary-btn"
+              href="/docs/start/quickstart/"
             >
-              <span className="pulse" /> Cell-based architecture{" "}
-              <ArrowUpRight size={14} />
+              Get started <ArrowRight size={17} />
             </Link>
-            <h1>
-              One database <em>per cell.</em>
-            </h1>
-            <p>
-              Give each account, room or job a name. Cellar routes requests to
-              the Rust code that owns its SQLite database.
-            </p>
-            <div className="row ctas">
-              <Link
-                prefetch={false}
-                className="button primary-btn"
-                href="/docs/start/quickstart/"
-              >
-                Get started <ArrowRight size={18} />
-              </Link>
-              <a className="button" href="#use-cases">
-                Explore use cases
-              </a>
-            </div>
+            <a className="button" href="#use-cases">
+              <LayoutGrid size={16} /> Explore use cases
+            </a>
           </div>
-          <FleetMap>
-            <DiagramSources topic="raft" />
-          </FleetMap>
         </div>
-      </div>
+        <CellNetwork />
+      </section>
       <Views
         home
         views={[
@@ -230,6 +232,29 @@ export default function Home() {
           },
         ]}
       />
+      <section
+        className="fleet-section"
+        id="fleet"
+        aria-labelledby="fleet-title"
+      >
+        <div className="wrap fleet-layout">
+          <div className="fleet-intro">
+            <span className="eyebrow">Interactive simulation</span>
+            <h2 id="fleet-title">Test a server outage</h2>
+            <p>Turn off a server. Which groups can still commit a write?</p>
+            <Link
+              className="text-link"
+              href="/docs/architecture/multi-raft/"
+              prefetch={false}
+            >
+              Explore Multi-Raft <ArrowRight size={16} />
+            </Link>
+          </div>
+          <FleetMap>
+            <DiagramSources topic="raft" />
+          </FleetMap>
+        </div>
+      </section>
       <ArticleTools />
     </main>
   );

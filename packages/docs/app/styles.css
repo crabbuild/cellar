@@ -406,20 +406,6 @@ body:has(dialog[open]) {
   width: min(1180px, 88%);
   margin: auto;
 }
-.hero-bg {
-  background:
-    radial-gradient(ellipse at 78% 46%, var(--soft), transparent 49%),
-    linear-gradient(var(--paper), var(--panel));
-  border-bottom: 1px solid var(--line);
-  overflow: hidden;
-}
-.hero {
-  display: grid;
-  grid-template-columns: 44% 56%;
-  align-items: center;
-  padding: clamp(36px, 3.5vw, 60px) 0;
-}
-.kicker,
 .eyebrow {
   display: inline-flex;
   align-items: center;
@@ -427,37 +413,11 @@ body:has(dialog[open]) {
   font: 13px/1.5 var(--mono);
   color: var(--blue);
 }
-.pulse {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--blue);
-  box-shadow: 0 0 0 5px var(--soft);
-  margin-left: 5px;
-}
-.hero h1 {
-  font-size: clamp(3rem, 5.3vw, 4.625rem);
-  font-weight: 660;
-  line-height: 1.04;
-  letter-spacing: -0.048em;
-  margin: 14px 0 18px;
-}
-.hero h1 em {
-  display: block;
-  font-style: normal;
-  color: var(--blue);
-}
-.hero-copy p,
 .start-panel p {
   color: var(--muted);
   font-size: clamp(18px, 1.5vw, 21px);
   line-height: 1.47;
   max-width: 42ch;
-}
-.ctas {
-  margin-top: 24px;
-  gap: 12px;
-  flex-wrap: wrap;
 }
 .button {
   justify-content: center;
@@ -556,7 +516,6 @@ body:has(dialog[open]) {
   border-bottom: 1px solid var(--line);
 }
 .start-panel h2,
-.use-cases h2,
 .library h2 {
   font-size: clamp(32px, 3vw, 44px);
   letter-spacing: -0.054em;
@@ -1396,9 +1355,6 @@ td {
     border-left: 1px solid var(--line);
     padding: 5px 15px;
   }
-  .hero {
-    grid-template-columns: 46% 54%;
-  }
   .bar {
     padding-inline: 3vw;
     gap: 26px;
@@ -1429,17 +1385,6 @@ td {
     margin: auto;
     max-width: 795px;
     padding-inline: 5%;
-  }
-  .hero {
-    grid-template-columns: 1fr;
-    padding: 36px 0 30px;
-    max-width: 660px;
-  }
-  .hero h1 {
-    font-size: clamp(51px, 8.9vw, 76px);
-  }
-  .hero-copy p {
-    max-width: 49ch;
   }
   .cell-scene {
     margin: 20px -2% 0;
@@ -1491,19 +1436,6 @@ td {
   .search-btn svg {
     width: 20px;
     height: 20px;
-  }
-  .hero {
-    padding-top: 28px;
-  }
-  .hero h1 {
-    font-size: clamp(38px, 11.75vw, 64px);
-  }
-  .hero-copy p {
-    font-size: 18px;
-  }
-  .ctas {
-    gap: 8px;
-    margin-top: 22px;
   }
   .button {
     font-size: 15px;
@@ -2214,67 +2146,10 @@ article .home-model p {
   }
 }
 
-.use-cases {
-  display: grid;
-  grid-template-columns: 36% minmax(0, 58%);
-  align-items: start;
-  justify-content: space-between;
-  padding: 62px 0;
-  border-bottom: 1px solid var(--line);
-}
-.scenario-picker {
-  display: grid;
-  gap: 5px;
-  margin-top: 25px;
-}
-.scenario-picker button {
-  display: flex;
-  align-items: center;
-  gap: 13px;
-  color: var(--muted);
-  padding: 12px 15px;
-  border-radius: 9px;
-  font-weight: 600;
-  text-align: left;
-}
-.scenario-picker button svg:last-child {
-  margin-left: auto;
-}
-.scenario-picker button:hover {
-  background: var(--shade);
-}
-.scenario-picker button[aria-pressed="true"] {
-  color: var(--blue);
-  background: var(--soft);
-}
-.scenario h3 {
-  font-size: clamp(24px, 2vw, 29px);
-  line-height: 1.2;
-  letter-spacing: -0.035em;
-}
-.scenario p,
-.scenario dd,
 .fit-summary {
   color: var(--muted);
   font-size: 18px;
   line-height: 1.5;
-}
-.scenario p {
-  margin: 10px 0 20px;
-}
-.scenario dl {
-  margin-bottom: 16px;
-}
-.scenario dl div {
-  display: grid;
-  grid-template-columns: 100px 1fr;
-  gap: 16px;
-  padding: 15px 0;
-  border-top: 1px solid var(--line);
-}
-.scenario dt {
-  font: 14px/1.9 var(--mono);
-  color: var(--blue);
 }
 .fit-summary {
   max-width: 69ch;
@@ -2285,41 +2160,7 @@ article .home-model p {
 .cell-scene figcaption {
   min-height: 121px;
 }
-@media (max-width: 930px) {
-  .use-cases {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 26px;
-    max-width: 660px;
-    padding: 42px 0;
-  }
-  .scenario-picker {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 5px;
-    margin-top: 16px;
-  }
-  .scenario-picker button {
-    font-size: 15px;
-    gap: 6px;
-    padding: 8px;
-  }
-  .scenario-picker button svg:last-child {
-    display: none;
-  }
-}
 @media (max-width: 620px) {
-  .scenario-picker {
-    display: grid;
-  }
-  .scenario-picker button svg:last-child {
-    display: block;
-  }
-  .scenario dl div {
-    grid-template-columns: 1fr;
-    gap: 3px;
-  }
-  .scenario p,
-  .scenario dd,
   .fit-summary {
     font-size: 17px;
   }

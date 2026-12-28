@@ -63,7 +63,7 @@ export function Views({
         if (id === key) {
           root.current
             ?.querySelector("nav")
-            ?.scrollIntoView({ block: "nearest" });
+            ?.scrollIntoView({ block: home ? "start" : "nearest" });
           pane.focus({ preventScroll: true });
         } else {
           const destination = target.closest("summary") ?? target;
@@ -97,7 +97,7 @@ export function Views({
       window.removeEventListener("hashchange", follow);
       document.removeEventListener("click", repeat);
     };
-  }, [views]);
+  }, [views, home]);
   return (
     <div ref={root} className={home ? "home-views" : "doc-views"}>
       <nav
