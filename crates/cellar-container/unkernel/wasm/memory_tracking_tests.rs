@@ -87,7 +87,12 @@ fn write_guest(
     let mut code = CodeSection::new();
     let raw = f.into_raw_body();
     let body = wasmparser::FunctionBody::new(wasmparser::BinaryReader::new(&raw, 0));
-    dirty::instrument(body, 0, paired, &mut code)?;
+    let marks = if paired {
+        dirty::Marks::Paired
+    } else {
+        dirty::Marks::Exact
+    };
+    dirty::instrument(body, 0, marks, &mut code)?;
     module.section(&code);
     let module = Module::new(engine, module.finish())?;
     let mut store = Store::new(engine, ());

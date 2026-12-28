@@ -28,13 +28,15 @@ const SIGNAL: u8 = 6;
 const STDERR: u8 = 8;
 
 fn frame(kind: u8, data: &[u8]) -> Result<Bytes> {
-    let mut buf = vec![kind, u8::from(kind == SIGNAL)];
-    buf.extend_from_slice(&u16::try_from(data.len())?.to_le_bytes());
+    let size = u16::try_from(data.len())?;
+    let mut buf = Vec::with_capacity(4 + data.len());
+    buf.extend_from_slice(&[kind, u8::from(kind == SIGNAL)]);
+    buf.extend_from_slice(&size.to_le_bytes());
     buf.extend_from_slice(data);
     Ok(buf.into())
 }
 
-async fn receive(s: &mut Stream) -> Result<(u8, Vec<u8>)> {
+async fn receive(s: &mut Stream) -> Result<(u8, Bytes)> {
     let h = s.read(4).await?;
     let len = u16::from_le_bytes([h[2], h[3]]) as usize;
     let data = s.read(len).await?;
@@ -178,9 +180,9 @@ pub(super) async fn output(
                         anyhow::bail!("guest output exceeds limit");
                     }
                     if kind == DATA {
-                        out.extend(data);
+                        out.extend_from_slice(&data);
                     } else {
-                        err.extend(data);
+                        err.extend_from_slice(&data);
                     }
                 }
                 EXIT => return Ok((out, err, exit(&data)?)),
@@ -198,8 +200,8 @@ pub(in crate::unkernel) struct Process {
     writer: Writer,
     closed: AtomicBool,
     released: CancellationToken,
-    out: Mutex<mpsc::Receiver<Vec<u8>>>,
-    err: Mutex<mpsc::Receiver<Vec<u8>>>,
+    out: Mutex<mpsc::Receiver<Bytes>>,
+    err: Mutex<mpsc::Receiver<Bytes>>,
     end: watch::Receiver<Option<i64>>,
 }
 
@@ -272,7 +274,7 @@ impl Process {
             !buf.is_empty() || self.end.borrow().is_some(),
             "guest process lost"
         );
-        Ok(buf)
+        Ok(buf.into())
     }
 
     pub async fn wait(&self) -> Result<i64> {

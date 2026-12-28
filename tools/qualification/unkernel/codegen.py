@@ -1,5 +1,5 @@
 # Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
-"""Compare two portable kernel compiler profiles across real process restarts."""
+"""Compare portable kernel compiler profiles across real process restarts."""
 import argparse
 import json
 import os
@@ -61,6 +61,7 @@ def main():
         root = Path(tmp)
         reports = [measure(binary, kernel, root, profile, args.rounds, hit)
                    for profile, hit in [("portable", False), ("serial", False),
+                                        ("compute", False), ("compute", True),
                                         ("serial", True), ("portable", True)]]
     print(json.dumps(dict(host=platform.platform(), cpus=1, memory_mib=256,
                           kernel_sha256=digest(kernel), binary_sha256=digest(binary),

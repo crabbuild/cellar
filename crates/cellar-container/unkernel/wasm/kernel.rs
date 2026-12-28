@@ -30,6 +30,7 @@ pub(in crate::unkernel) const HASH: &str =
 enum Profile {
     Portable,
     Serial,
+    Compute,
     #[cfg(feature = "unkernel-hvf")]
     Hardware,
     #[cfg(feature = "unkernel-kvm")]
@@ -57,7 +58,6 @@ pub struct Image {
     rewrite_hit: bool,
     digest: &'static str,
     hardware_checkpoints: bool,
-    #[cfg(feature = "unkernel-hvf")]
     profile: Profile,
 }
 
@@ -111,6 +111,14 @@ impl Image {
         cpus: u32,
     ) -> Result<Self> {
         Self::load(bytes, Some(directory), cpus, Profile::Serial)
+    }
+
+    /// Optimize a single-CPU guest for long computations with infrequent
+    /// snapshots. Skip store instrumentation and scan RAM on each checkpoint.
+    /// Restore copies the saved pages. Use the same private cache precautions
+    /// as for `compile_cached`. The first compile can take longer.
+    pub fn compile_cached_compute(bytes: &[u8], directory: &std::path::Path) -> Result<Self> {
+        Self::load(bytes, Some(directory), 1, Profile::Compute)
     }
 
     /// Number of virtual CPUs required by this image.
@@ -224,7 +232,10 @@ impl Image {
         cpus: u32,
         profile: Profile,
     ) -> Result<Self> {
-        let hardware = !matches!(profile, Profile::Portable | Profile::Serial);
+        let hardware = !matches!(
+            profile,
+            Profile::Portable | Profile::Serial | Profile::Compute
+        );
 
         const SET_R: &str = "ffa97f46e8530b18dd949fd2c2df3ae2519d7ed8e3f4673e2ed754f82998db6c";
         let expected = if hardware { SET_R } else { HASH };
@@ -239,8 +250,10 @@ impl Image {
                 anyhow::bail!("native guest execution unavailable: {reason}");
             }
         }
-        // A paired mark conservatively dirties the next page. Use it only
-        // on the single-CPU speed profile, where no other CPU writes flags.
+        // Limit full scans to the single-CPU profile. Tracked SMP guests
+        // always use exact marks to avoid overlapping multi-byte writes.
+        let compute = profile == Profile::Compute;
+        ensure!(!compute || cpus == 1, "compute requires one virtual CPU");
         let paired_flags = profile == Profile::Serial && cpus == 1;
         let shared_init = cpus > 1 || hardware;
         ensure!((1..=16).contains(&cpus), "expected 1 to 16 virtual CPUs");
@@ -254,7 +267,7 @@ impl Image {
             .wasm_multi_memory(true)
             .wasm_threads(true)
             .epoch_interruption(true);
-        if profile == Profile::Serial {
+        if profile == Profile::Serial || compute {
             config
                 .parallel_compilation(false)
                 .cranelift_opt_level(wasmtime::OptLevel::Speed);
@@ -274,6 +287,7 @@ impl Image {
             let subtree = match profile {
                 Profile::Portable => "wasmtime",
                 Profile::Serial => "wasmtime-serial",
+                Profile::Compute => "wasmtime-compute",
                 #[cfg(feature = "unkernel-hvf")]
                 Profile::Hardware => "wasmtime-hvf",
                 #[cfg(feature = "unkernel-kvm")]
@@ -289,9 +303,14 @@ impl Image {
         config.cache(cache.clone());
         let engine = Engine::new(&config)?;
         // A hardware guest must never consume the portable profile's rewrite.
-        let path = directory
-            .filter(|_| !hardware)
-            .map(|dir| super::cache::path(dir, cpus > 1, paired_flags));
+        let path = directory.filter(|_| !hardware).map(|dir| {
+            let path = super::cache::path(dir, cpus > 1, paired_flags);
+            if compute {
+                path.with_extension("compute.wasm")
+            } else {
+                path
+            }
+        });
         let rewritten = path.as_deref().and_then(super::cache::load);
         let rewrite_hit = rewritten.is_some();
         let mut initrd = None;
@@ -345,7 +364,7 @@ impl Image {
                         }
                         RoundtripReencoder.parse_import(&mut imports, imp)?;
                     }
-                    {
+                    if !compute {
                         let pages = u64::from(super::dirty::PAGES);
                         imports.import(
                             "cellar",
@@ -391,7 +410,13 @@ impl Image {
                         super::dirty::instrument(
                             body,
                             params[code.len() as usize],
-                            paired_flags,
+                            if compute {
+                                super::dirty::Marks::FullScan
+                            } else if paired_flags {
+                                super::dirty::Marks::Paired
+                            } else {
+                                super::dirty::Marks::Exact
+                            },
                             &mut code,
                         )?;
                     }
@@ -423,9 +448,16 @@ impl Image {
                 }
             }
         }
-        drop(code);
+        drop((code, arities, params, exports, smp));
         let wasm = rewritten.unwrap_or_else(|| module.finish());
         let kernel = Module::from_binary(&engine, &wasm)?;
+        ensure!(
+            kernel
+                .imports()
+                .any(|i| i.module() == "cellar" && i.name() == "dirty")
+                != compute,
+            "unexpected kernel tracking profile"
+        );
         if let Some(path) = path.filter(|_| !rewrite_hit) {
             // Failure to populate an optional cache cannot fail a valid boot.
             let _ = super::cache::save(&path, &wasm);
@@ -447,7 +479,6 @@ impl Image {
             rewrite_hit,
             digest: expected,
             hardware_checkpoints: false,
-            #[cfg(feature = "unkernel-hvf")]
             profile,
             cache_hit: cache.is_some_and(|c| c.cache_hits() > 0),
         })
@@ -518,7 +549,7 @@ impl Image {
         ensure!(meter.sample(), "CPU budget exhausted");
         let memory = SharedMemory::new(&self.engine, MemoryType::shared(mib * 16, mib * 16)?)?;
         let mut host = Host::new(bus, stop.clone(), self.initrd.clone());
-        {
+        if self.profile != Profile::Compute {
             // Reserve one sentinel byte for a paired mark on the final page.
             let pages = (mib * 256 + u32::from(self.paired_flags)).div_ceil(65536);
             host.dirty = Some(SharedMemory::new(

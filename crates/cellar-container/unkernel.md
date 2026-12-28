@@ -31,6 +31,9 @@ Protect it like executable code. Cellar verifies the kernel on each load.
 The cache holds compiled code and checksummed Wasm keyed by kernel, CPU
 profile and rewriter. It excludes guest data.
 
+For long single-CPU jobs, `Image::compile_cached_compute(&bytes, directory)`
+trades store tracking for full checkpoint scans and copying restores.
+
 This example uses `anyhow` and reads `unkernel.wasm` from the working directory.
 Keep the provider in your application and pass the cell context to each job.
 
