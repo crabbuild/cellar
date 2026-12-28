@@ -7,7 +7,7 @@
 //! Persist intent before dispatch; interrupted calls remain outcome_unknown.
 
 use anyhow::{ensure, Context, Result};
-use cellar::fleet::management::Page;
+use cellar::fleet::management::{FailedChange, Page};
 use rusqlite::{params, params_from_iter, types::Value, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -36,6 +36,16 @@ pub struct Operation {
 pub enum Begin {
     Started(Operation),
     Existing(Operation),
+}
+
+/// The status of a change whose call failed. It is definite only when the error
+/// proves that nothing changed.
+pub(crate) fn failed(error: &anyhow::Error) -> &'static str {
+    match FailedChange::of(error) {
+        FailedChange::NotSubmitted => "not_submitted",
+        FailedChange::Refused => "rejected",
+        FailedChange::Unknown => "outcome_unknown",
+    }
 }
 
 /// Which records of a fleet to read, newest first.
@@ -146,6 +156,42 @@ impl AuditStore {
         }))
     }
 
+    /// Like `begin`, for a change that goes out again when it is repeated, because its
+    /// receiver knows it by its ID.
+    pub(crate) fn begin_attempt(
+        &self,
+        id: &str,
+        fleet: &str,
+        actor: &str,
+        target: &str,
+        action: &str,
+        fingerprint: &str,
+    ) -> Result<Begin> {
+        let begin = self.begin(id, fleet, actor, target, action, fingerprint)?;
+        if let Begin::Existing(operation) = &begin {
+            self.begin_again(operation)?;
+        }
+        Ok(begin)
+    }
+
+    /// Another attempt of a recorded change begins.
+    ///
+    /// After a refusal the record opens again, because this attempt decides alone what
+    /// becomes of the change. Otherwise an earlier attempt can have gone through, or can
+    /// still be under way, and then no refusal may close the record.
+    pub(crate) fn begin_again(&self, operation: &Operation) -> Result<()> {
+        self.connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("audit store unavailable"))?
+            .execute(
+                "UPDATE operations SET status='outcome_unknown',finished_at=CASE WHEN finished_at IS NULL THEN ? END WHERE fleet=? AND actor=? AND id=? AND (finished_at IS NULL OR status IN ('rejected','not_submitted'))",
+                params![now(), operation.fleet, operation.actor, operation.id],
+            )?;
+        Ok(())
+    }
+
+    /// Records what became of one attempt. A refusal says nothing about the other
+    /// attempts, so it never replaces what one of them left.
     pub fn finish(&self, operation: &mut Operation, status: &str) -> Result<()> {
         let finished = now();
         let connection = self
@@ -153,7 +199,7 @@ impl AuditStore {
             .lock()
             .map_err(|_| anyhow::anyhow!("audit store unavailable"))?;
         connection.execute(
-                "UPDATE operations SET status=?,finished_at=? WHERE fleet=? AND actor=? AND id=? AND (action NOT IN ('stop','outbox_retry','subscription_change','outbox_destroy','outbox_recreate','stream_retire') OR status NOT IN ('succeeded','incomplete','failed')) AND NOT (action IN ('raft_topology','raft_topology_cancel','raft_node_register','raft_node_qualify','raft_node_activate','raft_node_evacuate','raft_node_prepare_removal','raft_node_stop','raft_node_remove','raft_node_cancel') AND status='accepted')",
+                "UPDATE operations SET status=?1,finished_at=?2 WHERE fleet=?3 AND actor=?4 AND id=?5 AND (finished_at IS NULL OR ?1 NOT IN ('rejected','not_submitted')) AND (action NOT IN ('stop','outbox_retry','subscription_change','outbox_destroy','outbox_recreate','stream_retire') OR status NOT IN ('succeeded','incomplete','failed')) AND NOT (action IN ('raft_topology','raft_topology_cancel','raft_node_register','raft_node_qualify','raft_node_activate','raft_node_evacuate','raft_node_prepare_removal','raft_node_stop','raft_node_remove','raft_node_cancel') AND status='accepted')",
                 params![
                     status,
                     finished,
@@ -726,6 +772,56 @@ mod lifecycle_tests {
             ("outbox_destroy", "digest"),
             "accepted"
         )?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_refusal_speaks_for_one_attempt_and_not_for_the_change() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = AuditStore::open(&dir.path().join("audit.sqlite"))?;
+        let (target, action) = ("outbox/Order:one", "outbox_destroy");
+        let begin = |id: &str| store.begin_attempt(id, "fleet", "alice", target, action, "digest");
+        let first = |id: &str| match begin(id)? {
+            Begin::Started(operation) => Ok(operation),
+            Begin::Existing(_) => anyhow::bail!("new change expected"),
+        };
+        let again = |id: &str| match begin(id)? {
+            Begin::Existing(operation) => Ok(operation),
+            Begin::Started(_) => anyhow::bail!("recorded change expected"),
+        };
+        for (left, result, status) in [
+            ("outcome_unknown", "rejected", "outcome_unknown"),
+            ("accepted", "not_submitted", "accepted"),
+            ("rejected", "rejected", "rejected"),
+            ("not_submitted", "accepted", "accepted"),
+            ("rejected", "outcome_unknown", "outcome_unknown"),
+        ] {
+            let id = format!("{left}-{result}");
+            store.finish(&mut first(&id)?, left)?;
+            let mut operation = again(&id)?;
+            store.finish(&mut operation, result)?;
+            assert_eq!(operation.status, status, "{id}");
+        }
+        // The first attempt ends after the second one began.
+        for (result, status) in [
+            ("accepted", "accepted"),
+            ("outcome_unknown", "outcome_unknown"),
+            ("rejected", "outcome_unknown"),
+        ] {
+            let mut late = first(result)?;
+            store.finish(&mut again(result)?, result)?;
+            store.finish(&mut late, "rejected")?;
+            assert_eq!(late.status, status, "{result}");
+        }
+        // The console stops in the middle of the second attempt.
+        store.finish(&mut first("stopped")?, "rejected")?;
+        again("stopped")?;
+        let Begin::Existing(operation) =
+            store.begin("stopped", "fleet", "alice", target, action, "digest")?
+        else {
+            anyhow::bail!("recorded change expected")
+        };
+        assert_eq!(operation.status, "outcome_unknown");
         Ok(())
     }
 

@@ -100,15 +100,10 @@ pub(crate) async fn action(
         .await;
     let result = match &mut operation {
         Some(operation) => {
-            let status = if result
-                .as_ref()
-                .is_ok_and(|value| value.get("propagation").is_some())
-            {
-                "accepted"
-            } else if result.is_ok() {
-                "succeeded"
-            } else {
-                "outcome_unknown"
+            let status = match &result {
+                Ok(value) if value.get("propagation").is_some() => "accepted",
+                Ok(_) => "succeeded",
+                Err(error) => crate::audit::failed(error),
             };
             console.audit.record(operation, status, result)
         }
@@ -202,6 +197,8 @@ pub(crate) async fn retirement(
     let result = client.retirement(&node, &principal.id, request).await;
     let result = match &mut audit {
         Some(operation) => {
+            // One attempt can have taken several steps, so the error of its last
+            // step says nothing about the ones before it.
             let status = if result.is_ok() {
                 "succeeded"
             } else {
@@ -211,7 +208,14 @@ pub(crate) async fn retirement(
         }
         None => result,
     };
-    Ok(Json(result?))
+    match (result, audit) {
+        (Ok(state), _) => Ok(Json(state)),
+        (Err(error), None) => Err(error.into()),
+        // An error status would say that nothing was sent.
+        (Err(error), operation) => Ok(Json(
+            json!({"error":error.to_string(),"operation":operation}),
+        )),
+    }
 }
 
 fn hex_digest(bytes: &[u8]) -> String {

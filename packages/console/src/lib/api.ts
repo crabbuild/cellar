@@ -144,6 +144,10 @@ export class ApiError extends Error {
   }
 }
 
+/** Whether the record of a change proves that the change was not made. */
+export const refused = (operation?: Operation | null) =>
+  operation != null && ["rejected", "not_submitted"].includes(operation.status)
+
 /** Whether a failed change can have happened anyway. Never offer to repeat it, or
  * call it undone, without this. */
 export function outcomeUnknown(error: Error) {
@@ -227,12 +231,7 @@ export async function request<T>(
     throw new ApiError(
       data?.error ?? `Request failed (HTTP ${response.status}).`,
       response.status,
-      operation && {
-        operation,
-        outcomeUnknown: !["rejected", "not_submitted"].includes(
-          operation.status
-        ),
-      }
+      operation && { operation, outcomeUnknown: !refused(operation) }
     )
   }
   return data as T

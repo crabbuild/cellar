@@ -64,13 +64,13 @@ fn intent(
 ) -> anyhow::Result<Begin> {
     operation_id(id)?;
     let fingerprint = fingerprint(body)?;
-    let started = console
-        .audit
-        .begin(id, fleet, &principal.id, target, action, &fingerprint)?;
+    // First, so that a request which cannot be kept leaves no record of a change.
     console
         .audit
         .remember_event(fleet, &principal.id, id, body)?;
-    Ok(started)
+    console
+        .audit
+        .begin(id, fleet, &principal.id, target, action, &fingerprint)
 }
 
 fn fingerprint(body: &impl Serialize) -> anyhow::Result<String> {
@@ -131,6 +131,7 @@ pub(crate) async fn outbox(
         )? {
             Begin::Started(operation) => Some(operation),
             Begin::Existing(operation) if resume && operation.status != "succeeded" => {
+                console.audit.begin_again(&operation)?;
                 Some(operation)
             }
             Begin::Existing(operation) => {
@@ -420,7 +421,7 @@ fn receipt_state(result: &anyhow::Result<Value>) -> &'static str {
             "accepted"
         }
         Ok(_) => "succeeded",
-        Err(_) => "outcome_unknown",
+        Err(error) => crate::audit::failed(error),
     }
 }
 

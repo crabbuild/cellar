@@ -16,6 +16,7 @@ use tower::ServiceExt;
 
 const TOKEN: &str = "test-console-token-with-32-or-more-bytes";
 const CONFIGURE_TOKEN: &str = "configure-test-token-with-32-or-more-bytes";
+const KEEPER_TOKEN: &str = "keeper-test-token-with-32-or-more-bytes";
 
 #[tokio::test]
 async fn filesystem_metrics_require_data_read_and_preserve_unavailability() {
@@ -143,6 +144,21 @@ async fn fixture_with_cells(
                         BTreeMap::from([(
                             "alpha".into(),
                             vec![Permission::DataRead, Permission::DataWrite],
+                        )]),
+                    )
+                    .unwrap(),
+                    Principal::new(
+                        "keeper".into(),
+                        KEEPER_TOKEN,
+                        BTreeMap::from([(
+                            "alpha".into(),
+                            vec![
+                                Permission::DataRead,
+                                Permission::DataWrite,
+                                Permission::Operate,
+                                Permission::FleetCancel,
+                                Permission::FleetRetire,
+                            ],
                         )]),
                     )
                     .unwrap(),
@@ -485,6 +501,7 @@ async fn cron_api_persists_acceptance_and_deduplicates_without_repeating_the_wri
         .as_str()
         .unwrap()
         .contains("configuration changed"));
+    assert_eq!(rejected["operation"]["status"], "not_submitted");
     assert_eq!(get(&app, path).await.1["revision"], after["revision"]);
     let (_, operations) = get(&app, "/api/v1/fleets/alpha/operations").await;
     assert_eq!(operations["items"].as_array().unwrap().len(), 2);
@@ -526,6 +543,25 @@ async fn a_change_whose_result_cannot_be_recorded_is_never_reported_as_refused()
     let error = reply["error"].as_str().unwrap();
     assert!(error.contains("configuration changed"), "{error}");
     assert!(error.contains("the disk is full"), "{error}");
+    domain.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_event_change_that_cannot_be_kept_leaves_no_record() {
+    let (dir, app, domain) = fixture().await;
+    rusqlite::Connection::open(dir.path().join("audit.sqlite"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER full BEFORE INSERT ON event_intents
+            BEGIN SELECT RAISE(ABORT, 'the disk is full'); END",
+        )
+        .unwrap();
+    let destroy = destruction(&"1".repeat(32), false);
+    let (status, reply) = event_request(&app, OUTBOX, KEEPER_TOKEN, destroy).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(reply, json!({"error":"the disk is full"}));
+    let (_, log) = get(&app, "/api/v1/fleets/alpha/operations").await;
+    assert_eq!(log["items"], json!([]));
     domain.shutdown().await;
 }
 
@@ -952,7 +988,7 @@ async fn event_permissions_and_bounds_apply_before_dispatch() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(first["operation"]["status"], "outcome_unknown");
+    assert_eq!(first["operation"]["status"], "not_submitted");
     assert!(first["failure"]
         .as_str()
         .unwrap()
@@ -1113,6 +1149,16 @@ async fn protected_fleet_retirement_needs_a_separate_grant() {
     let (status, _) =
         event_request(&app, endpoint, CONFIGURE_TOKEN, json!({"action":"status"})).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    // A retirement that failed can have taken its first steps.
+    let begin = json!({
+        "action":"begin", "operation_id":"retire", "disk":"a".repeat(32),
+        "generation":"old", "expected_revision":1
+    });
+    let (status, reply) = event_request(&app, endpoint, KEEPER_TOKEN, begin).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(reply["error"].is_string(), "{reply}");
+    assert_eq!(reply["operation"]["action"], "fleet_retire");
+    assert_eq!(reply["operation"]["status"], "outcome_unknown");
     domain.shutdown().await;
 }
 
@@ -1153,7 +1199,7 @@ async fn the_log_names_the_exact_queue_and_workflow_change() {
         assert!(reply["error"].is_string());
         assert_eq!(reply["operation"]["action"], action);
         assert_eq!(reply["operation"]["target"], target);
-        assert_eq!(reply["operation"]["status"], "outcome_unknown");
+        assert_eq!(reply["operation"]["status"], "not_submitted");
     }
     // A read leaves no record, and neither does an ID that no instance can have.
     let read = json!({"action":"queue","operation":"info","limit":100});
@@ -1167,6 +1213,242 @@ async fn the_log_names_the_exact_queue_and_workflow_change() {
     }
     let (_, log) = get(&app, "/api/v1/fleets/alpha/operations").await;
     assert_eq!(log["items"].as_array().unwrap().len(), 2);
+    domain.shutdown().await;
+}
+
+/// What the only node of a fleet does with the changes that reach it, in this order.
+type Replies = Vec<Option<(u16, Value)>>;
+
+/// Lets a node join the fleet `alpha`. It hangs up on a change that has no reply here.
+async fn join(dir: &tempfile::TempDir, replies: Replies) {
+    let listener = lease(dir).await;
+    tokio::spawn(async move {
+        for reply in replies {
+            let stream = receive(&listener).await;
+            if let Some((status, body)) = reply {
+                answer(stream, status, body).await;
+            }
+        }
+    });
+}
+
+/// Gives the fleet `alpha` a node, and returns where that node listens.
+async fn lease(dir: &tempfile::TempDir) -> tokio::net::TcpListener {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lease = json!({
+        "node":"node-1","generation":"generation-1","lineage":"0".repeat(31) + "1",
+        "addr":listener.local_addr().unwrap().to_string(),"probe_public_key":"",
+        "peer_protocol":cellar::peer_auth::PROTOCOL_VERSION,"paced_handoff":true,
+        "expires_ms":u64::MAX,
+    });
+    let store = cellar::dev::open_local_bucket(&dir.path().join("alpha.sqlite")).unwrap();
+    for (key, body) in [
+        (
+            "fleet/peer-auth.json",
+            json!({"version":1,"key":"0b".repeat(32)}),
+        ),
+        ("nodes/node-1.json", lease),
+    ] {
+        store
+            .put(key, serde_json::to_vec(&body).unwrap())
+            .await
+            .unwrap();
+    }
+    listener
+}
+
+/// Takes the next change, whose caller now waits for an answer.
+async fn receive(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
+    use tokio::io::AsyncReadExt;
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let mut request = Vec::new();
+    while !arrived(&request) {
+        assert_ne!(stream.read_buf(&mut request).await.unwrap(), 0);
+    }
+    stream
+}
+
+async fn answer(mut stream: tokio::net::TcpStream, status: u16, body: Value) {
+    use tokio::io::AsyncWriteExt;
+    let body = body.to_string();
+    let length = body.len();
+    let reply = format!(
+        "HTTP/1.1 {status} Test\r\nconnection: close\r\ncontent-length: {length}\r\n\r\n{body}"
+    );
+    stream.write_all(reply.as_bytes()).await.unwrap();
+}
+
+/// Whether a request is here with its whole JSON body.
+fn arrived(request: &[u8]) -> bool {
+    let head = request.windows(4).position(|end| end == b"\r\n\r\n");
+    head.is_some_and(|end| serde_json::from_slice::<Value>(&request[end + 4..]).is_ok())
+}
+
+#[tokio::test]
+async fn only_a_refusal_with_proof_is_recorded_as_rejected() {
+    let (dir, app, domain) = fixture().await;
+    let bindings = json!([
+        {"type":"queue","name":"JOBS","queue":"jobs"},
+        {"type":"kv","name":"KV","id":"namespace"}
+    ]);
+    domain.run(publish(&dir, bindings)).await.unwrap();
+    let full = json!({"error":"the queue is full"});
+    let mut refused = full.clone();
+    refused["outcome"] = json!("not_committed");
+    let replies = vec![
+        Some((400, refused)),
+        Some((400, full)),
+        None,
+        Some((200, json!({"result":{"deleted":3}}))),
+    ];
+    domain.run(join(&dir, replies)).await.unwrap();
+    let purge = json!({"action":"queue","operation":"purge","limit":100});
+    let garbled = json!({"action":"kv_put","key":"key","value_base64":"!"});
+    for (id, binding, command, status, reason) in [
+        // The console never sends this one, so the node still has all its replies.
+        ("garbled", "KV", &garbled, "not_submitted", "valid base64"),
+        ("refused", "JOBS", &purge, "rejected", "the queue is full"),
+        // A commit that failed, or a node from before the proof.
+        (
+            "open",
+            "JOBS",
+            &purge,
+            "outcome_unknown",
+            "the queue is full",
+        ),
+        (
+            "lost",
+            "JOBS",
+            &purge,
+            "outcome_unknown",
+            "the connection broke",
+        ),
+        ("done", "JOBS", &purge, "succeeded", ""),
+    ] {
+        let change =
+            json!({"application":"app","binding":binding,"operation_id":id,"command":command});
+        let path = "/api/v1/fleets/alpha/resources/action";
+        let editor = "editor-test-token-with-32-or-more-bytes";
+        let (_, reply) = event_request(&app, path, editor, change).await;
+        assert_eq!(reply["operation"]["status"], status, "{reply}");
+        let error = reply["error"].as_str().unwrap_or_default();
+        assert!(error.contains(reason), "{error}");
+        // A cause can name more than the operator should see.
+        assert!(!error.contains("error sending request"), "{error}");
+    }
+    let (_, log) = get(&app, "/api/v1/fleets/alpha/operations").await;
+    assert_eq!(
+        log["counts"],
+        json!({"not_submitted":1,"rejected":1,"outcome_unknown":2,"succeeded":1})
+    );
+    domain.shutdown().await;
+}
+
+const OUTBOX: &str = "/api/v1/fleets/alpha/cells/Customer:one/outbox";
+
+/// Destroys the outbox. `resume` continues what an earlier attempt began.
+fn destruction(id: &str, resume: bool) -> Value {
+    json!({"operation_id":id,"resume":resume,"action":{
+        "kind":"destroy","incarnation":"b".repeat(32),"reason":"remove test source",
+        "data_loss_acknowledgment":"discard test data",
+    }})
+}
+
+/// The refusal of a cell that can prove it.
+fn proven_refusal() -> Value {
+    json!({
+        "error":{"code":"ConfigConflict","message":"the source is closing"},
+        "outcome":"not_committed",
+    })
+}
+
+#[tokio::test]
+async fn a_continued_destruction_is_never_recorded_as_refused() {
+    let (dir, app, domain) = fixture().await;
+    let refused = Some((409, proven_refusal()));
+    let replies = vec![None, refused.clone(), refused];
+    domain.run(join(&dir, replies)).await.unwrap();
+    let (first, second) = ("1".repeat(32), "2".repeat(32));
+    for (id, resume, status) in [
+        // The answer is lost, so the destruction may go on.
+        (&first, false, "outcome_unknown"),
+        // This refusal speaks for the second request, not for the first one.
+        (&first, true, "outcome_unknown"),
+        (&second, false, "rejected"),
+    ] {
+        let change = destruction(id, resume);
+        let (_, reply) = event_request(&app, OUTBOX, KEEPER_TOKEN, change).await;
+        assert_eq!(reply["operation"]["status"], status, "{reply}");
+        assert!(reply["failure"].is_string(), "{reply}");
+    }
+    domain.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_late_refusal_does_not_hide_that_the_destruction_went_on() {
+    use sha2::{Digest, Sha256};
+    use tokio::sync::oneshot;
+    let (dir, app, domain) = fixture().await;
+    let listener = domain.run(lease(&dir)).await.unwrap();
+    let id = "1".repeat(32);
+    let accepted = json!({"result":{
+        "operation":id,"operator":format!("dashboard-{:x}", Sha256::digest(b"alpha:keeper")),
+        "source":"Customer:one","incarnation":"b".repeat(32),"generation":"1",
+        "reason":"remove test source","data_loss_acknowledgment":"discard test data",
+        "state":"checking","captured_rows":"0","captured_bytes":"0",
+        "discarded_rows":"0","discarded_bytes":"0",
+    }});
+    let (begun, first_begun) = oneshot::channel();
+    let (recorded, second_recorded) = oneshot::channel();
+    let node = async {
+        let first = receive(&listener).await;
+        begun.send(()).unwrap();
+        answer(receive(&listener).await, 200, accepted).await;
+        second_recorded.await.unwrap();
+        answer(first, 409, proven_refusal()).await;
+    };
+    let second = async {
+        first_begun.await.unwrap();
+        let change = destruction(&id, true);
+        let (_, reply) = event_request(&app, OUTBOX, KEEPER_TOKEN, change).await;
+        assert_eq!(reply["operation"]["status"], "accepted", "{reply}");
+        recorded.send(()).unwrap();
+    };
+    let first = event_request(&app, OUTBOX, KEEPER_TOKEN, destruction(&id, false));
+    let ((_, reply), (), ()) = tokio::join!(first, second, node);
+    assert!(reply["failure"].is_string(), "{reply}");
+    assert_eq!(reply["operation"]["status"], "accepted", "{reply}");
+    domain.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_refused_repeat_does_not_settle_a_raft_request() {
+    let (dir, app, domain) = fixture().await;
+    let path = format!(
+        "/api/v1/fleets/alpha/raft/operations/{}/cancel",
+        "1".repeat(32)
+    );
+    let cancel =
+        json!({"catalog_id":"a".repeat(64),"request_id":"2".repeat(32),"expected_revision":1});
+    // This console has no Raft connection, so it never sends the request.
+    let refuse = async || {
+        let (_, reply) = event_request(&app, &path, KEEPER_TOKEN, cancel.clone()).await;
+        assert_eq!(reply["error"]["outcome"], "not_submitted", "{reply}");
+        let store = AuditStore::open(&dir.path().join("audit.sqlite")).unwrap();
+        (store.list("alpha").unwrap().remove(0), store)
+    };
+    let first = refuse().await.0;
+    assert_eq!(first.status, "not_submitted");
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let (mut operation, store) = refuse().await;
+    assert_eq!(operation.status, "not_submitted");
+    assert!(
+        operation.finished_at > first.finished_at,
+        "the record speaks for the last attempt"
+    );
+    // Suppose that it did send one of them, and that the answer got lost.
+    store.finish(&mut operation, "outcome_unknown").unwrap();
+    assert_eq!(refuse().await.0.status, "outcome_unknown");
     domain.shutdown().await;
 }
 

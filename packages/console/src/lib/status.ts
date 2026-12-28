@@ -12,7 +12,7 @@ export const operationStatuses = {
     label: "Outcome unknown",
     tone: "warning",
     meaning:
-      "The console sent this change and got no answer it could record. It may or may not have happened. Inspect the target before you repeat it.",
+      "The console sent this change and got no answer that settles it. It may or may not have happened. Inspect the target before you repeat it.",
   },
   incomplete: {
     label: "Incomplete",
@@ -29,7 +29,7 @@ export const operationStatuses = {
   rejected: {
     label: "Rejected",
     tone: "error",
-    meaning: "The change was refused, so nothing was applied.",
+    meaning: "The change was refused, with proof that nothing changed.",
   },
   accepted: {
     label: "Accepted",
@@ -41,7 +41,7 @@ export const operationStatuses = {
     label: "Not submitted",
     tone: "neutral",
     meaning:
-      "The fleet refused the request before it recorded anything. Nothing changed.",
+      "The fleet never took this change. It was refused first, or no node could be reached. Nothing changed.",
   },
   succeeded: {
     label: "Succeeded",

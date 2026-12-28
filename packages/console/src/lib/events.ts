@@ -5,6 +5,7 @@ import {
   ApiError,
   fleetPath,
   outcomeUnknown,
+  refused,
   request,
   type Operation,
 } from "@/lib/api"
@@ -199,7 +200,11 @@ export async function eventRequest<T>(
       }),
       signal,
     })
-    return { ...reply, operation_id: operation }
+    return {
+      ...reply,
+      operation_id: operation,
+      refused: refused(reply.operation),
+    }
   } catch (error) {
     if (
       !["retry", "change", "destroy", "recreate", "retire"].includes(
@@ -211,7 +216,8 @@ export async function eventRequest<T>(
     return {
       operation_id: operation,
       failure: (error as Error).message,
-      refused: !outcomeUnknown(error as Error),
+      // A continuation that never went out says nothing about the first attempt.
+      refused: !resume && !outcomeUnknown(error as Error),
     } as EventReply<T>
   }
 }

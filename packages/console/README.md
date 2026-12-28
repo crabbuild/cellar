@@ -105,6 +105,7 @@ export default function NodeNames() {
 | --- | --- |
 | Keep the token in memory. Never write it to storage or a URL | Another page or a log could read it |
 | Never retry a change automatically | A lost reply does not say whether the change happened |
+| Call a change refused only if `refused(operation)` is true, or `outcomeUnknown(error)` is false | Then it never went out, or there is proof that nothing changed. The error text proves nothing |
 | Create the operation ID once, and resend it unchanged | A new ID can apply the change twice |
 | Ask with `ConfirmDialog`, then show the receipt | It names the fleet and the target. Accepted is not the same as finished |
 | Show a change with `ChangeOutcome`, or with `ChangePending` and `ChangeFailure` | It says what is under way, and tells a refusal from a change that may have happened |
