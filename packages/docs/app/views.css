@@ -62,16 +62,6 @@
 .directory:focus {
   outline: none;
 }
-.home-views .view-links {
-  justify-content: space-between;
-  margin-bottom: 0;
-}
-.home-views .view-links a {
-  padding: 14px 5px;
-}
-.home-views .start-panel {
-  padding-block: 36px;
-}
 .doc-views :is(.lab, .intro-heading, .filters, .source-example):first-child {
   margin-top: 0;
 }
@@ -320,15 +310,6 @@
   gap: 12px;
   padding: 16px var(--panel-space);
 }
-@media (max-width: 930px) {
-  .home-views .view-links {
-    justify-content: center;
-    gap: 0 16px;
-  }
-  .home-views .view-links a {
-    padding: 12px 0;
-  }
-}
 @media (max-width: 640px) {
   .pagination a {
     align-items: start;
@@ -350,16 +331,6 @@
   }
   .view-links .exercise {
     margin-left: 0;
-  }
-  .home-views .view-links {
-    gap: 4px 21px;
-    padding: 6px 0;
-  }
-  .home-views .view-links a {
-    padding: 6px 0;
-  }
-  .home-views .start-panel {
-    padding-block: 30px;
   }
   .counter-demo h2 {
     font-size: 21px;
@@ -548,7 +519,6 @@
     min-width: 44px;
   }
   .expand-code,
-  .scenario-picker button,
   .lab-range input,
   .vote-range input,
   .sub-links a,

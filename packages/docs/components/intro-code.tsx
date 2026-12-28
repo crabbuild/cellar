@@ -1,49 +1,42 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
-"use client";
-import { InteractiveButton } from "./interactive";
-import { useState } from "react";
 import { Terminal } from "lucide-react";
 import { CopyButton } from "./copy";
+
 const commands = [
   [
-    "Start",
+    "Start from the repository root",
     "cargo run -p cellar-main --bin cellar --locked -- " +
       String.fromCharCode(92) +
       "\n  dev examples/native-counter/project.json",
-    "Keep this process running on port 9876.",
+    "Wait for the server to print ready.",
   ],
   [
-    "Write",
+    "Write to alpha in a second terminal",
     "curl -sS -X POST http://127.0.0.1:9876/counters/alpha\ncurl -sS http://127.0.0.1:9876/counters/beta",
-    "Fresh state → alpha returns 1, beta returns 0.",
+    "With fresh state, alpha returns 1 and beta returns 0.",
   ],
   [
-    "Read",
+    "Restart the server and read alpha",
     "curl -sS http://127.0.0.1:9876/counters/alpha",
-    "After restart → alpha still returns 1.",
+    'After the restart, alpha still returns {"count":1}.',
   ],
 ];
+
 export function IntroCode() {
-  const [index, set] = useState(0);
   return (
-    <div className="terminal">
-      <div className="row">
-        <Terminal size={17} />
-        {commands.map(([label], i) => (
-          <InteractiveButton
-            key={i}
-            aria-pressed={i === index}
-            onClick={() => set(i)}
-          >
-            {label}
-          </InteractiveButton>
-        ))}
-        <CopyButton value={commands[index][1]} />
-      </div>
-      <pre>
-        <code>{commands[index][1]}</code>
-      </pre>
-      <p>{commands[index][2]}</p>
-    </div>
+    <ol className="terminal" aria-label="Run the native counter">
+      {commands.map(([label, command, detail]) => (
+        <li key={label}>
+          <div className="row">
+            <Terminal size={16} aria-hidden /> {label}
+            <CopyButton value={command} />
+          </div>
+          <pre>
+            <code>{command}</code>
+          </pre>
+          <p>{detail}</p>
+        </li>
+      ))}
+    </ol>
   );
 }

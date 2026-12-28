@@ -120,8 +120,11 @@ npm run check:browser
 Export checks cover routes, visuals, IDs, search and fragment destinations,
 local assets, metadata and size limits.
 
-The browser sweep limits each default page to three 360 × 800 phone screens.
-It opens every view, checks
+The browser sweep limits each default docs page to three 360 × 800 phone
+screens. The scrolling homepage has the same limit per section and a
+one-screen introduction. Its section links must match the reading order.
+
+The sweep checks every view and homepage section for
 horizontal overflow, runs axe on the expanded content, tries the second step
 of each explorer, decodes all illustrations and switches every diagram
 between its visual and text views.

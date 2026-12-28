@@ -37,21 +37,21 @@ export function IdentityDemo({ inGuide = false }: { inGuide?: boolean }) {
       aria-label="Cell identity simulator"
     >
       <div>
-        <span className="eyebrow">Core concepts</span>
+        <span className="eyebrow">
+          {inGuide ? "Core concepts" : "Cell identity"}
+        </span>
         <h2>
-          {inGuide
-            ? "Which cell gets the write?"
-            : "Give each object a stable identity."}
+          {inGuide ? "Which cell gets the write?" : "Same name, same cell?"}
         </h2>
         {!inGuide && (
           <p>
-            A cell keeps one object’s rules and SQLite data together. Callers
-            use the same name even when a new server takes over.
+            A class and a name identify one cell. Bindings that resolve to the
+            same pair share its SQLite state.
           </p>
         )}
         <p>
-          Increment alpha. Switch to COUNTER_ALIAS, then try another class or
-          name.
+          Increment alpha, switch to COUNTER_ALIAS, then try a different class
+          or name.
         </p>
         <div className="model-options">
           <label>
@@ -301,14 +301,14 @@ export function ReplicationDemo() {
   const ready = commit && archive;
   const result = raftProof(3, votes, commit, ready, s3);
   return (
-    <div className="proof-band">
-      <section
-        id="durability"
-        className="wrap start-panel proof-demo"
-        aria-label="Raft durability simulator"
-      >
+    <section
+      id="durability"
+      className="proof-band"
+      aria-label="Raft durability simulator"
+    >
+      <div className="wrap start-panel proof-demo">
         <div>
-          <span className="eyebrow">Multi-Raft · simulation</span>
+          <span className="eyebrow">Durability · Multi-Raft simulation</span>
           <h2>When can a write return?</h2>
           <p>
             One group, three voters. Compare the proof needed for a new command
@@ -511,7 +511,7 @@ export function ReplicationDemo() {
             verification when storage is available.
           </small>
         </figure>
-      </section>
-    </div>
+      </div>
+    </section>
   );
 }

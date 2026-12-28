@@ -526,65 +526,12 @@ body:has(dialog[open]) {
   font-size: 18px;
   margin-bottom: 15px;
 }
-.terminal {
-  border-radius: 16px;
-  overflow: hidden;
-  background: #12213b;
-  color: #edf4ff;
-  box-shadow: 0 16px 32px -15px #15254235;
-}
-.terminal .row {
-  padding: 0 20px;
-  height: 58px;
-  border-bottom: 1px solid #ffffff20;
-  gap: 20px;
-  color: #afc3e3;
-}
-.terminal button {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 15px;
-  height: 100%;
-}
-.terminal button[aria-pressed="true"] {
-  box-shadow: 0 2px #9abbff;
-  color: white;
-}
-.terminal button:hover {
-  color: white;
-}
-.terminal .copy {
-  margin-left: auto;
-}
-.terminal pre {
-  padding: 32px 22px 24px;
-  overflow: auto;
-  color: #cee3ff;
-  font-size: 16px;
-}
-.terminal code::before {
-  content: "$ ";
-  color: #92e0d3;
-}
-.terminal p {
-  color: #a8bbda;
-  margin: 0;
-  max-width: none;
-  padding: 0 22px 24px;
-  font-size: 15px;
-}
-.library {
-  padding: 70px 0;
-}
-.tiles,
 .dir-grid {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   gap: 15px;
   margin-top: 28px;
 }
-.tiles a,
 .dir-grid a {
   background: var(--panel);
   border: 1px solid var(--line);
@@ -592,12 +539,10 @@ body:has(dialog[open]) {
   padding: 25px;
   min-width: 0;
 }
-.tiles a:hover,
 .dir-grid a:hover {
   border-color: var(--blue);
   box-shadow: var(--shadow);
 }
-.tiles h3,
 .dir-grid strong {
   display: flex;
   align-items: flex-start;
@@ -605,11 +550,9 @@ body:has(dialog[open]) {
   gap: 10px;
   margin: 20px 0 8px;
 }
-.tiles svg,
 .dir-grid svg {
   color: var(--blue);
 }
-.tiles p,
 .dir-grid p {
   color: var(--muted);
   font-size: 16px;
@@ -1392,9 +1335,6 @@ td {
   .cell-scene figcaption {
     margin: -18px auto 0;
   }
-  .tiles {
-    grid-template-columns: repeat(2, 1fr);
-  }
   .start-panel {
     grid-template-columns: minmax(0, 1fr);
     gap: 28px;
@@ -1463,20 +1403,6 @@ td {
   .cell-scene strong {
     font-size: 16px;
   }
-  .terminal .row {
-    gap: 12px;
-    padding-inline: 12px;
-  }
-  .terminal pre {
-    font-size: 14px;
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-    padding: 20px 14px;
-  }
-  .terminal .row > svg {
-    display: none;
-  }
-  .tiles,
   .dir-grid {
     grid-template-columns: 1fr;
   }
@@ -2146,14 +2072,6 @@ article .home-model p {
   }
 }
 
-.fit-summary {
-  color: var(--muted);
-  font-size: 18px;
-  line-height: 1.5;
-}
-.fit-summary {
-  max-width: 69ch;
-}
 .cell-scene .row {
   flex-shrink: 0;
 }
@@ -2161,9 +2079,6 @@ article .home-model p {
   min-height: 121px;
 }
 @media (max-width: 620px) {
-  .fit-summary {
-    font-size: 17px;
-  }
   .cell-scene figcaption {
     min-height: 153px;
   }

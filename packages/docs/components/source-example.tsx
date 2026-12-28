@@ -1,22 +1,13 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 "use client";
-import { useState, useEffect } from "react";
+import { useState, useEffect, Fragment } from "react";
 import { ArrowUpRight, Code2, ChevronsUpDown, WrapText } from "lucide-react";
 import type { CodePanel } from "@/lib/model";
 import { InteractiveButton } from "./interactive";
 
-export function SourceExample({
-  panels,
-  anchor = "example-code",
-  guides,
-}: {
-  panels: CodePanel[];
-  anchor?: string;
-  guides?: string[];
-}) {
+export function useSourceSelection(panels: CodePanel[], anchor: string) {
   const [selected, select] = useState(0);
   const [wrap, setWrap] = useState(true);
-  const [open, expand] = useState(false);
   useEffect(() => {
     function follow() {
       const match = location.hash.match(new RegExp("^#" + anchor + "-(\\d+)$"));
@@ -26,14 +17,24 @@ export function SourceExample({
     window.addEventListener("hashchange", follow);
     return () => window.removeEventListener("hashchange", follow);
   }, [panels, anchor]);
-  const current = panels[selected];
-  const long = (current.html.match(/class="line"/g)?.length ?? 0) > 12;
+  function choose(index: number) {
+    select(index);
+    history.replaceState(null, "", "#" + anchor + "-" + index);
+  }
+  return { selected, choose, wrap, setWrap };
+}
+
+export function SourceExample({ panels }: { panels: CodePanel[] }) {
+  const { selected, choose, ...wrapping } = useSourceSelection(
+    panels,
+    "example-code",
+  );
   return (
     <section
-      id={anchor}
+      id="example-code"
       data-visual="source"
       className="source-example article-content"
-      aria-label={guides ? "Primitive recipes" : "Code example"}
+      aria-label="Code example"
     >
       <div
         className="source-tabs"
@@ -43,23 +44,46 @@ export function SourceExample({
         <Code2 size={17} />
         {panels.map((tab, index) => (
           <InteractiveButton
-            id={anchor + "-" + index}
+            id={"example-code-" + index}
             key={tab.label}
             aria-pressed={selected === index}
-            onClick={() => {
-              select(index);
-              expand(false);
-              history.replaceState(null, "", "#" + anchor + "-" + index);
-            }}
+            onClick={() => choose(index)}
           >
             {tab.label}
           </InteractiveButton>
         ))}
       </div>
+      <CodeExcerpt key={selected} current={panels[selected]} {...wrapping} />
+    </section>
+  );
+}
+
+export function CodeExcerpt({
+  current,
+  guide,
+  wrap,
+  setWrap,
+}: {
+  current: CodePanel;
+  guide?: string;
+  wrap: boolean;
+  setWrap: (value: boolean) => void;
+}) {
+  const [open, expand] = useState(false);
+  const long = (current.html.match(/class="line"/g)?.length ?? 0) > 12;
+  return (
+    <>
       <div className="code" data-wrap={wrap} data-expanded={open || !long}>
         <div className="codebar">
           <a href={current.link} title={current.path}>
-            {current.path}
+            <span>
+              {current.path.split(/(?<=\/)/).map((segment, i) => (
+                <Fragment key={i}>
+                  {i > 0 && <wbr />}
+                  {segment}
+                </Fragment>
+              ))}
+            </span>
             <ArrowUpRight size={14} />
           </a>
           <InteractiveButton
@@ -71,14 +95,11 @@ export function SourceExample({
           >
             <WrapText size={15} />
           </InteractiveButton>
-          <button type="button" key={selected} data-copy>
+          <button type="button" data-copy>
             Copy
           </button>
         </div>
-        <div
-          key={current.path + selected}
-          dangerouslySetInnerHTML={{ __html: current.html }}
-        />
+        <div dangerouslySetInnerHTML={{ __html: current.html }} />
         {long && (
           <InteractiveButton
             className="expand-code"
@@ -92,10 +113,8 @@ export function SourceExample({
       </div>
       <p aria-live="polite">
         {current.caption}{" "}
-        {guides && (
-          <a href={guides[selected]}>Try the {current.label} example</a>
-        )}
+        {guide && <a href={guide}>Try the {current.label} example</a>}
       </p>
-    </section>
+    </>
   );
 }

@@ -24,11 +24,9 @@ export type View = {
 // outline and other guides use the same fragments as the original Markdown.
 export function Views({
   views,
-  home = false,
   exercise = false,
 }: {
   views: View[];
-  home?: boolean;
   exercise?: boolean;
 }) {
   const root = useRef<HTMLDivElement>(null);
@@ -63,7 +61,7 @@ export function Views({
         if (id === key) {
           root.current
             ?.querySelector("nav")
-            ?.scrollIntoView({ block: home ? "start" : "nearest" });
+            ?.scrollIntoView({ block: "nearest" });
           pane.focus({ preventScroll: true });
         } else {
           const destination = target.closest("summary") ?? target;
@@ -97,13 +95,10 @@ export function Views({
       window.removeEventListener("hashchange", follow);
       document.removeEventListener("click", repeat);
     };
-  }, [views, home]);
+  }, [views]);
   return (
-    <div ref={root} className={home ? "home-views" : "doc-views"}>
-      <nav
-        className={home ? "wrap view-links" : "view-links"}
-        aria-label={home ? "Explore this page" : "Jump to content"}
-      >
+    <div ref={root} className="doc-views">
+      <nav className="view-links" aria-label="Jump to content">
         {views.map(({ id, label, icon }) => {
           const Icon = icon && icons[icon];
           return (

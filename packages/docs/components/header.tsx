@@ -1,6 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 "use client";
 import { InteractiveButton } from "./interactive";
+import { HomeIndex } from "./home-index";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useTheme } from "next-themes";
@@ -294,6 +295,7 @@ export function Header() {
                 <X size={20} />
               </button>
             </div>
+            {home && <HomeIndex close={() => menu.current?.close()} />}
             <nav aria-label="Mobile">
               {navGroups.map(([label, keys]) => (
                 <div key={label} className="nav-group">

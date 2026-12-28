@@ -11,6 +11,16 @@ import {
   Network,
   Terminal,
   Waypoints,
+  ArrowUp,
+  AlarmClock,
+  ListOrdered,
+  FileStack,
+  Radio,
+  Cable,
+  Braces,
+  Cog,
+  FileCode2,
+  FileJson2,
 } from "lucide-react";
 import { IdentityDemo, ReplicationDemo } from "@/components/home-labs";
 import { UseCases } from "@/components/use-cases";
@@ -20,9 +30,9 @@ import "./home.css";
 import { FleetMap } from "@/components/fleet-map";
 import { href } from "@/lib/model";
 import { getArticle } from "@/lib/source";
-import { SourceExample } from "@/components/source-example";
+import { HomeExamples } from "@/components/home-examples";
 import { ArticleTools } from "@/components/copy";
-import { Views } from "@/components/views";
+import { HomeIndex } from "@/components/home-index";
 import { IntroCode } from "@/components/intro-code";
 export const metadata = { alternates: { canonical: "/" } };
 const paths = [
@@ -31,8 +41,6 @@ const paths = [
     "Core concepts",
     "Choose which changes belong in one cell.",
     Box,
-    LayoutGrid,
-    Boxes,
   ],
   [
     "architecture/multi-raft",
@@ -61,17 +69,24 @@ const paths = [
   ],
 ] as const;
 const examples = [
-  ["alarms", "Alarms"],
-  ["queue", "Queues"],
-  ["transactions", "Transactions"],
-  ["websocket", "WebSockets"],
-  ["event-stream", "Events"],
-  ["filesystem", "Files"],
-];
+  ["alarms", "Alarms", "Schedule a wake-up", AlarmClock],
+  ["queue", "Queues", "Send a job", ListOrdered],
+  ["transactions", "Transactions", "Save a receipt", Braces],
+  ["websocket", "WebSockets", "Accept a socket", Cable],
+  ["event-stream", "Events", "Define a stream event", Radio],
+  ["filesystem", "Files", "Append to a file", FileStack],
+] as const;
+const languages = {
+  Rust: ["Native transaction", Cog],
+  Python: ["Snapshot check in CPython", FileCode2],
+  TypeScript: ["Snapshot check in JavaScript", FileJson2],
+} as const;
+
 export default function Home() {
   return (
     <main id="main" className="landing">
-      <section className="hero" aria-labelledby="headline">
+      <HomeIndex />
+      <section id="overview" className="hero" aria-labelledby="headline">
         <div className="hero-copy">
           <Link
             prefetch={false}
@@ -103,145 +118,81 @@ export default function Home() {
         </div>
         <CellNetwork />
       </section>
-      <Views
-        home
-        views={[
-          { id: "use-cases", label: "Use cases", content: <UseCases /> },
-          { id: "cells", label: "Cell identity", content: <IdentityDemo /> },
-          {
-            id: "quickstart",
-            label: "Quickstart",
-            content: (
-              <section className="wrap start-panel" id="quickstart">
-                <div>
-                  <span className="eyebrow">Quickstart</span>
-                  <h2>
-                    What survives
-                    <br />a restart?
-                  </h2>
-                  <p>
-                    Increment a counter, restart the process and read it again.
-                    The count survives.
-                  </p>
-                  <Link
-                    prefetch={false}
-                    className="text-link"
-                    href="/docs/start/quickstart/"
-                  >
-                    Open the walkthrough <ArrowRight size={16} />
-                  </Link>
-                </div>
-                <IntroCode />
-              </section>
-            ),
-          },
-          {
-            id: "handlers",
-            label: "Languages",
-            content: (
-              <section className="wrap start-panel" id="handlers">
-                <div>
-                  <span className="eyebrow">Inside a cell</span>
-                  <h2>Two writes arrive at once.</h2>
-                  <p>
-                    Both requests read 12. How do you keep one increment from
-                    overwriting the other? Compare a Rust transaction with
-                    checked writes in Python and TypeScript.
-                  </p>
-                  <Link
-                    prefetch={false}
-                    className="text-link"
-                    href="/docs/languages/"
-                  >
-                    Compare the handlers <ArrowRight size={16} />
-                  </Link>
-                </div>
-                <SourceExample panels={getArticle("languages").panels} />
-              </section>
-            ),
-          },
-          {
-            id: "durability",
-            label: "Durability",
-            content: <ReplicationDemo />,
-          },
-          {
-            id: "recipes",
-            label: "Primitives",
-            content: (
-              <section className="wrap start-panel" id="recipes">
-                <div>
-                  <span className="eyebrow">Primitive examples</span>
-                  <h2>Work that outlives a request.</h2>
-                  <p>
-                    Schedule a wake-up, queue a job or publish an event. Explore
-                    the SDK through working examples.
-                  </p>
-                  <Link
-                    prefetch={false}
-                    className="text-link"
-                    href="/docs/primitives/"
-                  >
-                    Browse all primitives <ArrowRight size={16} />
-                  </Link>
-                </div>
-                <SourceExample
-                  anchor="recipe"
-                  panels={examples.map(([id, label]) => ({
-                    ...getArticle("primitives/" + id).panels[0],
-                    label,
-                  }))}
-                  guides={examples.map(
-                    ([id]) => href("primitives/" + id) + "#try-it-locally",
-                  )}
-                />
-              </section>
-            ),
-          },
-          {
-            id: "guides",
-            label: "Guides",
-            content: (
-              <section className="wrap library" id="guides">
-                <h2>Is Cellar a good fit?</h2>
-                <p className="fit-summary">
-                  Keep each business rule and the data it needs in one cell.
-                  Changes across cells require coordination.{" "}
-                  <Link
-                    prefetch={false}
-                    href="/docs/concepts/modeling/"
-                    className="text-link"
-                  >
-                    Model your application <ArrowRight size={15} />
-                  </Link>
-                </p>
-                <div className="tiles">
-                  {paths.map(([url, name, text, Icon]) => (
-                    <a href={href(url)} key={name}>
-                      <Icon />
-                      <h3>
-                        {name}
-                        <ArrowUpRight size={17} />
-                      </h3>
-                      <p>{text}</p>
-                    </a>
-                  ))}
-                </div>
-              </section>
-            ),
-          },
-        ]}
-      />
+
+      <UseCases />
+      <IdentityDemo />
+
+      <section
+        className="handlers"
+        id="handlers"
+        aria-labelledby="handlers-title"
+      >
+        <HomeExamples
+          anchor="example-code"
+          panels={getArticle("languages").panels.map((panel) => {
+            const [detail, Icon] =
+              languages[panel.label as keyof typeof languages];
+            return { ...panel, detail, icon: <Icon size={21} /> };
+          })}
+          more={
+            <Link
+              prefetch={false}
+              href="/docs/languages/"
+              className="text-link"
+            >
+              Compare the handlers <ArrowRight size={16} />
+            </Link>
+          }
+        >
+          <span className="eyebrow">Handlers</span>
+          <h2 id="handlers-title">Two writes arrive at once.</h2>
+          <p>
+            Both callers want to increment the same counter. Read and write in
+            one transaction, or reject a write if its snapshot is stale.
+          </p>
+        </HomeExamples>
+      </section>
+
+      <section id="recipes" aria-labelledby="recipes-title">
+        <HomeExamples
+          anchor="recipe"
+          panels={examples.map(([id, label, detail, Icon]) => ({
+            ...getArticle("primitives/" + id).panels[0],
+            label,
+            icon: <Icon size={21} />,
+            detail,
+            guide: href("primitives/" + id) + "#try-it-locally",
+          }))}
+          more={
+            <Link
+              prefetch={false}
+              href="/docs/primitives/"
+              className="text-link"
+            >
+              Browse all primitives <ArrowRight size={16} />
+            </Link>
+          }
+        >
+          <span className="eyebrow">Primitives</span>
+          <h2 id="recipes-title">What can a cell do?</h2>
+          <p>Pick a task to see the Rust code from a working example.</p>
+        </HomeExamples>
+      </section>
+
+      <ReplicationDemo />
       <section
         className="fleet-section"
         id="fleet"
         aria-labelledby="fleet-title"
       >
-        <div className="wrap fleet-layout">
+        <div className="wrap start-panel fleet-layout">
           <div className="fleet-intro">
-            <span className="eyebrow">Interactive simulation</span>
-            <h2 id="fleet-title">Test a server outage</h2>
-            <p>Turn off a server. Which groups can still commit a write?</p>
+            <span className="eyebrow">Server outages</span>
+            <h2 id="fleet-title">Take a server offline.</h2>
+            <p>
+              Each group needs two of its three voters to commit. Turn off A and
+              B, then compare Carts with Rooms.
+            </p>
             <Link
               className="text-link"
               href="/docs/architecture/multi-raft/"
@@ -254,6 +205,64 @@ export default function Home() {
             <DiagramSources topic="raft" />
           </FleetMap>
         </div>
+      </section>
+
+      <section id="quickstart" aria-labelledby="start-title">
+        <div className="wrap start-panel">
+          <div>
+            <span className="eyebrow">Quickstart</span>
+            <h2 id="start-title">Try a restart on your machine.</h2>
+            <p>
+              Run the native counter from a checkout of Cellar. Stop it with
+              Ctrl-C, repeat the start command, then read the same cell.
+            </p>
+            <Link
+              prefetch={false}
+              className="text-link"
+              href="/docs/start/quickstart/"
+            >
+              Open the walkthrough <ArrowRight size={16} />
+            </Link>
+          </div>
+          <IntroCode />
+        </div>
+      </section>
+
+      <section
+        className="wrap library"
+        id="guides"
+        aria-labelledby="guides-title"
+      >
+        <div className="chapter-heading">
+          <span className="eyebrow">Guides</span>
+          <h2 id="guides-title">Where does a cell end?</h2>
+          <p>
+            Keep a business rule and the data it needs in one cell. Changes
+            across cells require coordination.
+          </p>
+          <Link
+            prefetch={false}
+            href="/docs/concepts/modeling/"
+            className="text-link"
+          >
+            Model your application <ArrowRight size={16} />
+          </Link>
+        </div>
+        <div className="tiles">
+          {paths.map(([url, name, text, Icon]) => (
+            <a key={url} href={href(url)}>
+              <Icon />
+              <h3>
+                {name}
+                <ArrowUpRight size={17} />
+              </h3>
+              <p>{text}</p>
+            </a>
+          ))}
+        </div>
+        <a href="#overview" className="text-link">
+          Back to top <ArrowUp size={15} />
+        </a>
       </section>
       <ArticleTools />
     </main>

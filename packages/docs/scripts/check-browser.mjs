@@ -38,26 +38,57 @@ async function check(routes) {
           }),
         );
       });
-      // A default visit should fit within three phone screens. Long
-      // references, source listings and complete records remain opt-in.
-      expect(
-        await page.evaluate(() => document.documentElement.scrollHeight),
-      ).toBeLessThanOrEqual(3 * 800);
-      const views = await page
-        .locator("[data-view]")
-        .evaluateAll((items) => items.map((item) => item.dataset.view));
+      // Docs have one default view. Home is a continuous walkthrough with
+      // the same reading budget for each chapter and a one-screen hero.
+      const home = path === "/";
+      let views;
+      if (home) {
+        const chapters = await page
+          .locator("main > section")
+          .evaluateAll((items) =>
+            items.map((item) => {
+              const { top, bottom, height } = item.getBoundingClientRect();
+              return { id: item.id, top, bottom, height };
+            }),
+          );
+        views = chapters.map((c) => c.id);
+        expect(views).toEqual(
+          await page
+            .locator(".chapter-rail a")
+            .evaluateAll((links) => links.map((link) => link.hash.slice(1))),
+        );
+        for (const [i, chapter] of chapters.entries()) {
+          expect(chapter.height, chapter.id).toBeGreaterThan(0);
+          expect(chapter.height, chapter.id).toBeLessThanOrEqual(
+            i ? 3 * 800 : 800,
+          );
+          if (i)
+            expect(chapter.top, chapter.id).toBeGreaterThanOrEqual(
+              chapters[i - 1].bottom,
+            );
+        }
+      } else {
+        expect(
+          await page.evaluate(() => document.documentElement.scrollHeight),
+        ).toBeLessThanOrEqual(3 * 800);
+        views = await page
+          .locator("[data-view]")
+          .evaluateAll((items) => items.map((item) => item.dataset.view));
+      }
       expect(views.length).toBeGreaterThan(0);
       const illustrations = await page
         .locator('img[src^="/library/"][src$=".svg"]')
         .count();
       let visited = 0;
       for (const view of views) {
-        const pane = page.locator('[data-view="' + view + '"]');
-        if (!(await pane.isVisible())) {
+        const selector = home ? "#" + view : '[data-view="' + view + '"]';
+        const pane = page.locator(selector);
+        if (!home && !(await pane.isVisible())) {
           await page.locator('.view-links a[href="#' + view + '"]').click();
         }
         await expect(pane).toBeVisible();
-        await expect(page.locator("[data-view]:visible")).toHaveCount(1);
+        if (!home)
+          await expect(page.locator("[data-view]:visible")).toHaveCount(1);
         expect(
           await page.evaluate(() => document.documentElement.scrollWidth),
           view,
@@ -65,7 +96,7 @@ async function check(routes) {
         const expand = pane.locator(".reading-choice");
         if (await expand.count()) await expand.click();
         const { violations } = await new AxeBuilder({ page })
-          .include('[data-view][data-active="true"]')
+          .include(home ? selector : '[data-view][data-active="true"]')
           .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
           .analyze();
         for (const { id, nodes } of violations)

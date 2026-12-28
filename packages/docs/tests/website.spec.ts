@@ -59,6 +59,66 @@ test("homepage routes named cells to examples and the identity demo", async ({
   await expect(page).toHaveURL(/\/docs\/examples\/wsecho\/$/);
 });
 
+test("homepage chapters stay in the document during keyboard navigation and scrolling", async ({
+  page,
+}) => {
+  await page.goto("/");
+  const index = page.getByRole("navigation", { name: "On this page" });
+  const handlers = index.getByRole("link", { name: "Handlers" });
+  await handlers.focus();
+  await handlers.press("Enter");
+  await expect(page).toHaveURL(/#handlers$/);
+  await expect(handlers).toHaveAttribute("aria-current", "location");
+  await expect(
+    page.getByRole("heading", { name: "Two writes arrive at once." }),
+  ).toBeInViewport();
+  await page
+    .locator("#handlers")
+    .getByRole("button", { name: "Python" })
+    .click();
+  await expect(page).toHaveURL(/#example-code-1$/);
+  await page.reload();
+  await expect(page.locator("#handlers pre")).toContainText("except Conflict");
+  await page.locator("#quickstart").evaluate((el) => el.scrollIntoView());
+  await expect(index.getByRole("link", { name: "Quickstart" })).toHaveAttribute(
+    "aria-current",
+    "location",
+  );
+  await expect(page.locator("#quickstart pre:visible")).toHaveCount(3);
+  await expect(page).toHaveURL(/#example-code-1$/);
+  await expect(
+    page
+      .locator("main > section:visible")
+      .evaluateAll((nodes) => nodes.map((n) => n.id)),
+  ).resolves.toEqual([
+    "overview",
+    "use-cases",
+    "cells",
+    "handlers",
+    "recipes",
+    "durability",
+    "fleet",
+    "quickstart",
+    "guides",
+  ]);
+  await page.getByRole("link", { name: "Back to top" }).click();
+  await expect(page.locator("h1")).toBeInViewport();
+});
+
+test("jump between homepage sections from the phone menu", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.goto("/#handlers");
+  await expect(page.locator("#handlers h2")).toBeInViewport();
+  await page.getByRole("button", { name: "Navigation" }).click();
+  const index = page.getByRole("navigation", { name: "On this page" });
+  await index.getByRole("link", { name: "Durability" }).click();
+  await expect(page.getByRole("dialog")).toBeHidden();
+  await expect(page).toHaveURL(/\/#durability$/);
+  await expect(page.locator("#durability h2")).toBeInViewport();
+  await page.goBack();
+  await expect(page.locator("#handlers h2")).toBeInViewport();
+});
+
 test("multi-raft election and loss of quorum", async ({ page }) => {
   await page.goto("/docs/architecture/multi-raft/");
   const status = page.getByRole("status");
@@ -184,6 +244,10 @@ test("phone, tablet, desktop and reduced motion", async ({ page }) => {
 });
 test("read without scripts", async ({ browser, baseURL }) => {
   const page = await browser.newPage({ javaScriptEnabled: false, baseURL });
+  await page.goto("/#handlers");
+  await expect(page.locator("main > section:visible")).toHaveCount(9);
+  await expect(page.locator("#handlers pre")).toContainText("transaction_sync");
+  await expect(page.locator("#quickstart pre:visible")).toHaveCount(3);
   await page.goto("/docs/");
   await expect(page.locator(".quick-steps")).toBeVisible();
   await expect(page.locator(".quick-steps")).toContainText(
@@ -303,6 +367,16 @@ test("copy exactly the displayed command", async ({ page }) => {
       },
     });
   });
+  await page.goto("/#quickstart");
+  const steps = page.locator("#quickstart li");
+  await expect(steps).toHaveCount(3);
+  for (const step of await steps.all()) {
+    await step.getByRole("button", { name: "Copy" }).click();
+    await expect(page.locator("body")).toHaveAttribute(
+      "data-copied",
+      await step.locator("code").innerText(),
+    );
+  }
   await page.goto("/docs/#quickstart-retries");
   const credit = page.locator("#quickstart .quick-command").nth(1);
   await expect(credit).toContainText("credit1");
@@ -443,7 +517,12 @@ test("change proof requirements and open a primitive exercise from home", async 
   await expect(proof.locator("figcaption")).toContainText("S3 proof satisfied");
   await proof.getByRole("slider").press("Home");
   await expect(proof.locator("figcaption")).toContainText("No majority");
-  await page.locator(".view-links a[href='#recipes']").click();
+  await page
+    .getByRole("navigation", { name: "On this page" })
+    .getByRole("link", { name: "Primitives" })
+    .click();
+  await expect(page.locator("#recipes")).toBeInViewport();
+  await expect(proof.locator("figcaption")).toContainText("No majority");
   await page.locator("#recipe").getByRole("button", { name: "Queues" }).click();
   await page.reload();
   await page.locator("#recipe").getByText("Try the Queues example").click();
@@ -521,19 +600,46 @@ test("business scenarios connect application responsibilities with runnable exam
   await page.goto("/");
   await page.getByRole("link", { name: "Explore use cases" }).click();
   const section = page.locator("#use-cases");
-  for (const [label, slug, detail] of [
-    ["Account updates", "multi-tenant", "receipt"],
-    ["Order processing", "durable-streams", "pending events"],
-    ["Long-running agents", "durable-agent", "checkpoint"],
+  await expect(section.getByRole("article")).toHaveCount(3);
+  for (const [label, slug, detail, action, result] of [
+    [
+      "Account updates",
+      "multi-tenant",
+      "receipt",
+      "Retry credit",
+      "Receipt found · balance 10",
+    ],
+    [
+      "Order processing",
+      "durable-streams",
+      "pending events",
+      "Deliver event",
+      "Stream offset 1 · outbox empty",
+    ],
+    [
+      "Long-running agents",
+      "durable-agent",
+      "checkpoint",
+      "Resume agent",
+      "Report saved · 2 steps complete",
+    ],
   ]) {
-    await section.getByRole("button", { name: label }).click();
-    await expect(section.locator("dl")).toContainText(detail);
-    await expect(section.getByRole("link")).toHaveAttribute(
+    const scenario = section.getByRole("article", { name: label });
+    await expect(scenario).toBeVisible();
+    await expect(scenario.locator("p")).toContainText(detail);
+    await scenario.getByRole("button", { name: action }).click();
+    await expect(scenario.getByRole("status")).toHaveText(result);
+    await expect(scenario.getByRole("link")).toHaveAttribute(
       "href",
       "/docs/examples/" + slug + "/",
     );
   }
-  await section.getByRole("link").click();
+  await expect(section.getByRole("button", { name: "Reset" })).toHaveCount(3);
+  const agent = section.getByRole("article", { name: "Long-running agents" });
+  await agent.getByRole("button", { name: "Reset" }).click();
+  await expect(agent.getByRole("status")).toContainText("Paused");
+  await expect(section.getByRole("button", { name: "Reset" })).toHaveCount(2);
+  await agent.getByRole("link").click();
   await expect(page).toHaveURL(/\/docs\/examples\/durable-agent\/$/);
 });
 
