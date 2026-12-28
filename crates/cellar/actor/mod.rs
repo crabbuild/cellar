@@ -810,15 +810,19 @@ impl Drop for IngressAbortGuard {
     }
 }
 
-/// One public HTTP request admitted before shutdown closed the gate. Peer
-/// requests do not hold this guard because the handoff must keep serving them.
+/// One request from a client or a peer. A stopping node waits for those that it
+/// admitted before the stop, refuses new clients and still serves its peers.
 pub struct PublicRequestGuard {
-    in_flight: Arc<AtomicUsize>,
+    in_flight: Option<Arc<AtomicUsize>>,
+    /// Counts a peer's request that came after a stop began.
+    _work: Option<crate::host_services::ApplicationWorkGuard>,
 }
 
 impl Drop for PublicRequestGuard {
     fn drop(&mut self) {
-        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        if let Some(in_flight) = &self.in_flight {
+            in_flight.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -1942,9 +1946,24 @@ impl AppHandle {
         self.draining.load(Ordering::SeqCst) || self.maintenance_closed()
     }
 
+    /// Admit a request from a peer, which a stopping node still serves.
+    ///
+    /// The stop waits until every counted request has ended. A request that
+    /// comes after it counts as an event instead: a stop does not wait for new
+    /// events, and would never end if it waited for as long as peers send them.
     pub(crate) fn admit_peer_application(&self) -> Option<PublicRequestGuard> {
         if self.maintenance_closed() {
             return None;
+        }
+        if self.is_draining() {
+            let work = self
+                .runtime
+                .as_ref()
+                .map(|runtime| runtime.host_services().application_work_registry().enter());
+            return Some(PublicRequestGuard {
+                in_flight: None,
+                _work: work,
+            });
         }
         self.public_in_flight.fetch_add(1, Ordering::SeqCst);
         if self.maintenance_closed() {
@@ -1952,7 +1971,8 @@ impl AppHandle {
             return None;
         }
         Some(PublicRequestGuard {
-            in_flight: self.public_in_flight.clone(),
+            in_flight: Some(self.public_in_flight.clone()),
+            _work: None,
         })
     }
 
@@ -1973,7 +1993,8 @@ impl AppHandle {
             return None;
         }
         Some(PublicRequestGuard {
-            in_flight: self.public_in_flight.clone(),
+            in_flight: Some(self.public_in_flight.clone()),
+            _work: None,
         })
     }
 

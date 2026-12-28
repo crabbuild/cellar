@@ -276,21 +276,14 @@ where
     let mut queue_calls: FuturesUnordered<DoCallFuture> = FuturesUnordered::new();
     let mut facet_calls: FuturesUnordered<DoCallFuture> = FuturesUnordered::new();
     let mut asset_calls: FuturesUnordered<AssetCallFuture> = FuturesUnordered::new();
+    // The calls that a stop waits for, whichever set held them before.
+    let mut accepted_calls: FuturesUnordered<DoCallFuture> = FuturesUnordered::new();
     let application_work = crate::asyncrt::services().application_work_registry();
-    // Queued requests are work too: a channel receive and the future it
-    // creates must not expose an empty interval to the shutdown barrier.
-    macro_rules! pending_dispatches {
+    macro_rules! queued_dispatches {
         () => {
-            ingress_calls.len()
-                + external_ingress
-                    .as_ref()
-                    .map_or(0, |receiver| receiver.len())
-                + do_calls.len()
-                + gate_calls.len()
-                + service_calls.len()
-                + queue_calls.len()
-                + facet_calls.len()
-                + asset_calls.len()
+            external_ingress
+                .as_ref()
+                .map_or(0, |receiver| receiver.len())
                 + do_call_rx.len()
                 + gate_rx.len()
                 + rpc_call_rx.len()
@@ -299,6 +292,21 @@ where
                 + queue_dispatch_rx.len()
                 + facet_rx.len()
                 + asset_call_rx.len()
+        };
+    }
+    // Queued requests are work too: a channel receive and the future it
+    // creates must not expose an empty interval to the shutdown barrier.
+    macro_rules! pending_dispatches {
+        () => {
+            ingress_calls.len()
+                + do_calls.len()
+                + gate_calls.len()
+                + service_calls.len()
+                + queue_calls.len()
+                + facet_calls.len()
+                + asset_calls.len()
+                + accepted_calls.len()
+                + queued_dispatches!()
         };
     }
     let mut websockets: FuturesUnordered<WebSocketFuture> = FuturesUnordered::new();
@@ -575,6 +583,28 @@ where
     // cells outside the current batch must remain reachable during handoff.
     app.draining
         .store(true, std::sync::atomic::Ordering::SeqCst);
+    // Peers keep sending requests, so a loaded node never has an idle instant
+    // to wait for. It waits for a closed set of work instead: first for what
+    // it had accepted, then once more for what began in the meantime, such as
+    // background work of a nested call. The core settles anything newer cell
+    // by cell, because it admits no request to a cell that it hands off.
+    macro_rules! close_running_work {
+        () => {{
+            for calls in [
+                &mut ingress_calls,
+                &mut do_calls,
+                &mut gate_calls,
+                &mut service_calls,
+                &mut queue_calls,
+                &mut facet_calls,
+                &mut asset_calls,
+            ] {
+                accepted_calls.extend(std::mem::take(calls));
+            }
+            application_work.close_cohort()
+        }};
+    }
+    let mut accepted_events = close_running_work!();
     let stall_window = std::time::Duration::from_millis(drain_ms);
     // New drain-time connections need a fresh watch version. A receiver cloned
     // from `connection_drain` after its signal would close immediately, before
@@ -717,6 +747,12 @@ where
         let mut pre_drain_deadline = bounded_stall_deadline(stall_window, handoff_deadline);
         let mut pre_drain_tick = tokio::time::interval(std::time::Duration::from_millis(5));
         let mut admitted = None;
+        // Set while the stop waits the second time, which must not use up the
+        // time that the handoff needs.
+        let mut settle_deadline = None;
+        // A call that was queued when the stop began has been received once
+        // the queues were empty.
+        let mut queues_received = false;
         let mut token_finished = false;
         let mut previous_work = application_work.snapshot();
         let mut previous_public = app.public_in_flight();
@@ -762,14 +798,12 @@ where
             previous_work = work;
             previous_public = public;
             previous_dispatches = dispatches;
-            let quiescent = public == 0 && work.pending_events == 0 && dispatches == 0;
-            // Peers remain served while waiting for the drain token. Recheck
-            // quiescence if they introduce work after the prior idle sample.
-            if admitted == Some(true) && !quiescent {
-                admitted = None;
-                pre_drain_deadline = bounded_stall_deadline(stall_window, handoff_deadline);
-            }
-            if admitted.is_none() && quiescent {
+            queues_received |= queued_dispatches!() == 0;
+            let finished = public == 0
+                && queues_received
+                && application_work.cohort_pending(accepted_events) == 0
+                && accepted_calls.is_empty();
+            if admitted.is_none() && finished {
                 admitted = Some(true);
             }
             if let Some(admitted_drained) = admitted {
@@ -777,7 +811,20 @@ where
                 #[cfg(all(test, cellar_internal_tests))]
                 let token_ready = token_ready && shutdown_accept_failure_recovered_for_test;
                 if token_ready {
-                    break admitted_drained;
+                    if !admitted_drained {
+                        break false;
+                    }
+                    let now = tokio::time::Instant::now();
+                    match settle_deadline {
+                        None => {
+                            accepted_events = close_running_work!();
+                            let left = handoff_deadline.saturating_duration_since(now);
+                            settle_deadline = Some(now + left / 2);
+                            continue;
+                        }
+                        Some(deadline) if finished || now >= deadline => break true,
+                        Some(_) => {}
+                    }
                 }
             }
             crate::asyncrt::select! {
@@ -805,6 +852,7 @@ where
                     let _ = connection.received.send(());
                 }
                 Some(_) = drain_connections.next(), if !drain_connections.is_empty() => {}
+                Some(()) = accepted_calls.next(), if !accepted_calls.is_empty() => {}
                 call = receive_ingress(&mut external_ingress), if external_ingress.is_some() => {
                     match call {
                         Some(call) => ingress_calls.push(on_runtime(call.dispatch(app.clone()))),
@@ -895,6 +943,8 @@ where
             tracing::warn!(
                 event = "shutdown_pre_drain_forced",
                 public_in_flight = app.public_in_flight(),
+                accepted_events = application_work.cohort_pending(accepted_events),
+                accepted_calls = accepted_calls.len(),
                 application_events = application_work.snapshot().pending_events,
                 do_calls = do_calls.len(),
                 gate_calls = gate_calls.len(),
@@ -1039,6 +1089,7 @@ where
                     let _ = connection.received.send(());
                 }
                 Some(_) = drain_connections.next(), if !drain_connections.is_empty() => {}
+                Some(()) = accepted_calls.next(), if !accepted_calls.is_empty() => {}
                 call = receive_ingress(&mut external_ingress), if external_ingress.is_some() => {
                     match call {
                         Some(call) => ingress_calls.push(on_runtime(call.dispatch(app.clone()))),

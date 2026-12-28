@@ -42,32 +42,63 @@ pub struct ApplicationWorkSnapshot {
     pub retired_events: u64,
 }
 
+/// Events in two cohorts, of which one is open to new events.
+///
+/// A stopping node still serves its peers, so it may never see an instant
+/// without events. It closes a cohort and waits for that one to end.
 #[derive(Default)]
 pub(crate) struct ApplicationWork {
-    pending: AtomicUsize,
+    pending: [AtomicUsize; 2],
+    /// The cohort that new events join.
+    open: AtomicUsize,
     retired: AtomicU64,
 }
 
 impl ApplicationWork {
     pub(crate) fn enter(self: &Arc<Self>) -> ApplicationWorkGuard {
-        self.pending.fetch_add(1, Ordering::SeqCst);
-        ApplicationWorkGuard(self.clone())
+        loop {
+            let cohort = self.open.load(Ordering::SeqCst);
+            self.pending[cohort].fetch_add(1, Ordering::SeqCst);
+            // If the cohort closed in between, a stop may have seen it empty
+            // already. Join the open one, so a closed cohort never grows.
+            if self.open.load(Ordering::SeqCst) == cohort {
+                return ApplicationWorkGuard {
+                    work: self.clone(),
+                    cohort,
+                };
+            }
+            self.pending[cohort].fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Close the open cohort and return it. Later events join the other one,
+    /// so the cohort that was closed before must have ended.
+    pub(crate) fn close_cohort(&self) -> usize {
+        self.open.fetch_xor(1, Ordering::SeqCst)
+    }
+
+    /// Events of one cohort that have not ended.
+    pub(crate) fn cohort_pending(&self, cohort: usize) -> usize {
+        self.pending[cohort].load(Ordering::SeqCst)
     }
 
     pub(crate) fn snapshot(&self) -> ApplicationWorkSnapshot {
         ApplicationWorkSnapshot {
-            pending_events: self.pending.load(Ordering::SeqCst),
+            pending_events: self.cohort_pending(0) + self.cohort_pending(1),
             retired_events: self.retired.load(Ordering::SeqCst),
         }
     }
 }
 
-pub(crate) struct ApplicationWorkGuard(Arc<ApplicationWork>);
+pub(crate) struct ApplicationWorkGuard {
+    work: Arc<ApplicationWork>,
+    cohort: usize,
+}
 
 impl Drop for ApplicationWorkGuard {
     fn drop(&mut self) {
-        self.0.retired.fetch_add(1, Ordering::SeqCst);
-        self.0.pending.fetch_sub(1, Ordering::SeqCst);
+        self.work.retired.fetch_add(1, Ordering::SeqCst);
+        self.work.pending[self.cohort].fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -930,6 +961,64 @@ fn clock_ticks_per_second() -> u64 {
 #[cfg(not(unix))]
 fn clock_ticks_per_second() -> u64 {
     100
+}
+
+#[cfg(test)]
+mod application_work_tests {
+    use super::{ApplicationWork, ApplicationWorkSnapshot, Arc, Ordering};
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn a_closed_cohort_ends_while_newer_events_run() {
+        let work = Arc::new(ApplicationWork::default());
+        let accepted = work.enter();
+        let first = work.close_cohort();
+        let meanwhile = work.enter();
+        assert_eq!(work.cohort_pending(first), 1);
+        assert_eq!(work.snapshot().pending_events, 2);
+        drop(accepted);
+        assert_eq!(work.cohort_pending(first), 0);
+
+        let second = work.close_cohort();
+        let newest = work.enter();
+        assert_eq!(work.cohort_pending(second), 1);
+        drop(meanwhile);
+        assert_eq!(work.cohort_pending(second), 0);
+        assert_eq!(
+            work.snapshot(),
+            ApplicationWorkSnapshot {
+                pending_events: 1,
+                retired_events: 2,
+            }
+        );
+        drop(newest);
+        assert_eq!(work.snapshot().pending_events, 0);
+    }
+
+    /// An event that starts on another thread while a cohort closes joins the
+    /// open one, so a stop that saw the closed cohort empty can rely on it.
+    #[test]
+    fn no_event_joins_a_cohort_after_it_closed() {
+        for _ in 0..200 {
+            let work = Arc::new(ApplicationWork::default());
+            let closed = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                for _ in 0..3 {
+                    scope.spawn(|| {
+                        for _ in 0..200 {
+                            let late = closed.load(Ordering::SeqCst);
+                            let event = work.enter();
+                            assert!(!late || event.cohort == 1, "joined a closed cohort");
+                        }
+                    });
+                }
+                assert_eq!(work.close_cohort(), 0);
+                closed.store(true, Ordering::SeqCst);
+            });
+            assert_eq!((work.cohort_pending(0), work.cohort_pending(1)), (0, 0));
+            assert_eq!(work.snapshot().retired_events, 600);
+        }
+    }
 }
 
 #[cfg(all(test, not(cellar_internal_tests)))]

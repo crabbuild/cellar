@@ -77,6 +77,9 @@ curl -X POST http://10.0.1.11:8081/shutdown
 While it drains, the node answers new public requests with 503, `Retry-After` and
 `Connection: close`, so your load balancer moves on.
 
+- **A stop waits for accepted work.** The node finishes the requests that it accepted
+  before the stop, within its drain budget. It answers its peers until it has handed
+  off the cells that they call.
 - **Handoff needs a receiver.** Keep at least one ready node that is not draining.
   If every node stops at once, the last one waits for a successor that never comes.
 - **Preserve keeps ownership.** No other node takes the cells, so start the same

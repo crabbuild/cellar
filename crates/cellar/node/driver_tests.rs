@@ -423,6 +423,100 @@ async fn caller_stops_drain_admitted_cells_and_facets_without_exiting_or_stoppin
     Ok(())
 }
 
+/// Hold a request inside its handler and stop the node, which must wait for it.
+/// Return the request once the node refuses new ones.
+async fn stop_with_an_accepted_request(
+    client: &reqwest::Client,
+    label: &'static str,
+    data_dir: &std::path::Path,
+) -> anyhow::Result<(
+    Host,
+    tokio::task::JoinHandle<reqwest::Result<reqwest::Response>>,
+)> {
+    let mut host = host(label, data_dir).await?;
+    let request = client.post(format!("{}/hold", host.origin)).send();
+    let accepted = tokio::spawn(request);
+    tokio::time::timeout(Duration::from_secs(3), host.entered.recv())
+        .await?
+        .context("held application entry observer closed")?;
+    let (unused, _) = oneshot::channel();
+    std::mem::replace(&mut host.stop, unused)
+        .send(ShutdownMode::Handoff)
+        .map_err(|_| anyhow::anyhow!("the driver does not listen for a stop"))?;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !host.app.is_draining() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    Ok((host, accepted))
+}
+
+/// Wait until the stopping node has handed off its cells.
+async fn cells_left(app: &AppHandle) {
+    while app.drain_status().await.occupied > 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_steady_load_from_peers_does_not_delay_the_handoff() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let client = client()?;
+    let (host, accepted) =
+        stop_with_an_accepted_request(&client, "loaded", directory.path()).await?;
+    // Each request begins before the previous one ends, so the node never has
+    // an instant without work. Peers go on until the cells have left.
+    let app = host.app.clone();
+    let load = host.domain.spawn(async move {
+        let mut running = app.admit_peer_application();
+        while app.drain_status().await.occupied > 0 {
+            let next = app.admit_peer_application();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            running = next;
+        }
+        drop(running);
+    })?;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let status = host.app.drain_status().await;
+    assert_eq!(
+        (status.occupied, status.quiescing),
+        (1, 0),
+        "the stop did not wait for the request that it had accepted"
+    );
+    host.signals.release.add_permits(1);
+    assert_eq!(accepted.await??.text().await?, "loaded:1");
+    tokio::time::timeout(Duration::from_secs(3), load)
+        .await
+        .context("later requests from peers held up the handoff")??;
+    stopped(host.task, ShutdownMode::Handoff).await?;
+    host.domain.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_request_from_a_peer_leaves_time_for_the_handoff() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let client = client()?;
+    let (host, accepted) = stop_with_an_accepted_request(&client, "long", directory.path()).await?;
+    let app = host.app.clone();
+    let late = host
+        .domain
+        .run(async move { app.admit_peer_application() })
+        .await?
+        .context("a stopping node refused a request from a peer")?;
+    host.signals.release.add_permits(1);
+    assert_eq!(accepted.await??.text().await?, "long:1");
+    // The stop has five seconds and gives such a request half of the rest.
+    tokio::time::timeout(Duration::from_secs(4), cells_left(&host.app))
+        .await
+        .context("a request that came after the stop used up the time of the handoff")?;
+    drop(late);
+    stopped(host.task, ShutdownMode::Handoff).await?;
+    host.domain.shutdown().await;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fencing_core_failure_and_cancellation_return_control_and_close_admission(
 ) -> anyhow::Result<()> {
