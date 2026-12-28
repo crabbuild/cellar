@@ -434,19 +434,7 @@ async fn cron_writes_require_configuration_permission_before_application_lookup(
 #[tokio::test]
 async fn cron_api_persists_acceptance_and_deduplicates_without_repeating_the_write() {
     let (dir, app, domain) = fixture().await;
-    domain.run(async {
-        let store = cellar::dev::open_local_bucket(&dir.path().join("alpha.sqlite")).unwrap();
-        let config: cellar::native_deploy::ApplicationConfig = serde_json::from_value(json!({"script_name":"scheduler","application_version":"v1","crons":["0 * * * *"]})).unwrap();
-        let manifest = config.manifest(vec![cellar::protocol::NativeArtifact {
-            target: cellar::native_deploy::current_target().into(), sha256: "a".repeat(64), bytes: 1,
-        }]).unwrap();
-        let prefix = format!("deploy/scheduler/{}", manifest.version);
-        store.put(&format!("{prefix}/manifest.json"), serde_json::to_vec(&manifest).unwrap()).await.unwrap();
-        let pointer = json!({"script_name":"scheduler","version":manifest.version,"prefix":prefix,"rollout":{"percent":100}});
-        for key in ["deploy/scheduler/current.json", "deploy/current.json"] {
-            store.put(key,serde_json::to_vec(&pointer).unwrap()).await.unwrap();
-        }
-    }).await.unwrap();
+    domain.run(publish_scheduler(&dir)).await.unwrap();
     let path = "/api/v1/fleets/alpha/applications/scheduler/cron";
     let (_, before) = get(&app, path).await;
     let mut body = json!({"operation_id":"save-cron","deployment_revision":before["deployment_revision"],"expected_revision":null,"expressions":[]});
@@ -500,6 +488,44 @@ async fn cron_api_persists_acceptance_and_deduplicates_without_repeating_the_wri
     assert_eq!(get(&app, path).await.1["revision"], after["revision"]);
     let (_, operations) = get(&app, "/api/v1/fleets/alpha/operations").await;
     assert_eq!(operations["items"].as_array().unwrap().len(), 2);
+    domain.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_change_whose_result_cannot_be_recorded_is_never_reported_as_refused() {
+    let (dir, app, domain) = fixture().await;
+    domain.run(publish_scheduler(&dir)).await.unwrap();
+    let path = "/api/v1/fleets/alpha/applications/scheduler/cron";
+    let (_, before) = get(&app, path).await;
+    // The console can still record what it is about to do, but not what came of it.
+    rusqlite::Connection::open(dir.path().join("audit.sqlite"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER full BEFORE UPDATE ON operations
+            BEGIN SELECT RAISE(ABORT, 'the disk is full'); END",
+        )
+        .unwrap();
+    let mut change = json!({"operation_id":"save-cron","deployment_revision":before["deployment_revision"],
+        "expected_revision":null,"expressions":["30 * * * *"]});
+    let (status, reply) = event_request(&app, path, CONFIGURE_TOKEN, change.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let error = reply["error"].as_str().unwrap();
+    assert!(error.contains("The change was sent"), "{error}");
+    assert!(error.contains("the disk is full"), "{error}");
+    assert_eq!(reply["operation"]["status"], "outcome_unknown");
+    // It did happen, and the log leads the operator to it.
+    assert_eq!(
+        get(&app, path).await.1["expressions"],
+        json!(["30 * * * *"])
+    );
+    let (_, log) = get(&app, "/api/v1/fleets/alpha/operations").await;
+    assert_eq!(log["items"][0]["status"], "outcome_unknown");
+    // A change that failed by itself, here on a stale revision, keeps its own reason.
+    change["operation_id"] = json!("stale-cron");
+    let (_, reply) = event_request(&app, path, CONFIGURE_TOKEN, change).await;
+    let error = reply["error"].as_str().unwrap();
+    assert!(error.contains("configuration changed"), "{error}");
+    assert!(error.contains("the disk is full"), "{error}");
     domain.shutdown().await;
 }
 
@@ -688,6 +714,34 @@ async fn invalid_conditional_kv_inputs_are_rejected_before_dispatch_or_audit() {
     let (_, operations) = get(&app, "/api/v1/fleets/alpha/operations").await;
     assert_eq!(operations["items"], json!([]));
     domain.shutdown().await;
+}
+
+/// Publishes `scheduler`, which runs hourly, as the primary application of `alpha`.
+async fn publish_scheduler(dir: &tempfile::TempDir) {
+    let store = cellar::dev::open_local_bucket(&dir.path().join("alpha.sqlite")).unwrap();
+    let config: cellar::native_deploy::ApplicationConfig = serde_json::from_value(
+        json!({"script_name":"scheduler","application_version":"v1","crons":["0 * * * *"]}),
+    )
+    .unwrap();
+    let artifact = cellar::protocol::NativeArtifact {
+        target: cellar::native_deploy::current_target().into(),
+        sha256: "a".repeat(64),
+        bytes: 1,
+    };
+    let manifest = config.manifest(vec![artifact]).unwrap();
+    let prefix = format!("deploy/scheduler/{}", manifest.version);
+    let pointer = json!({"script_name":"scheduler","version":manifest.version,"prefix":prefix,"rollout":{"percent":100}});
+    let manifest = serde_json::to_vec(&manifest).unwrap();
+    store
+        .put(&format!("{prefix}/manifest.json"), manifest)
+        .await
+        .unwrap();
+    for key in ["deploy/scheduler/current.json", "deploy/current.json"] {
+        store
+            .put(key, serde_json::to_vec(&pointer).unwrap())
+            .await
+            .unwrap();
+    }
 }
 
 /// Publishes the application `app` to the fleet `alpha`. No node runs it, so a change
@@ -1228,7 +1282,9 @@ fn the_process_reports_health_and_stops_cleanly_on_sigterm() {
         process::{Command, Stdio},
         time::{Duration, Instant},
     };
+
     struct Running(std::process::Child);
+
     impl Drop for Running {
         fn drop(&mut self) {
             let _ = self.0.kill();

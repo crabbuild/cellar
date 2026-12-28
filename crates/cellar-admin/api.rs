@@ -647,20 +647,21 @@ pub(crate) async fn resource_action(
             fleet.client.blob_delete(&binding.identity, &key).await
         }
     };
-    if let Some(operation) = &mut operation {
-        // Transport errors can follow committed writes. Until the protocol
-        // supplies a definite rejection, preserve ambiguity rather than retry.
-        console.audit.finish(
-            operation,
-            if result.as_ref().is_ok_and(|value| value["conflict"] == true) {
+    let result = match &mut operation {
+        Some(operation) => {
+            // Transport errors can follow committed writes. Until the protocol
+            // supplies a definite rejection, preserve ambiguity rather than retry.
+            let status = if result.as_ref().is_ok_and(|value| value["conflict"] == true) {
                 "rejected"
             } else if result.is_ok() {
                 "succeeded"
             } else {
                 "outcome_unknown"
-            },
-        )?;
-    }
+            };
+            console.audit.record(operation, status, result)
+        }
+        None => result,
+    };
     match result {
         Ok(value) if value["conflict"] == true => Err(ApiError(StatusCode::CONFLICT, "This key changed or expired after it was inspected. Reload the latest value before saving or deleting.".into())),
         Ok(value) => Ok(Json(json!({"result": value, "operation": operation}))),

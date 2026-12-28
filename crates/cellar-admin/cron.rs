@@ -123,15 +123,12 @@ pub(crate) async fn update(
             request.expressions,
         )
         .await;
-    console.audit.finish(
-        &mut operation,
-        if result.is_ok() {
-            "accepted"
-        } else {
-            "outcome_unknown"
-        },
-    )?;
-    match result {
+    let status = if result.is_ok() {
+        "accepted"
+    } else {
+        "outcome_unknown"
+    };
+    match console.audit.record(&mut operation, status, result) {
         Ok(configuration) => Ok(Json(
             json!({"configuration":configuration,"operation":operation,"propagation":"pending"}),
         )),

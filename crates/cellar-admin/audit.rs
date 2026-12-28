@@ -171,6 +171,29 @@ impl AuditStore {
         Ok(())
     }
 
+    /// Records what became of a change that was already sent, and passes its result on.
+    ///
+    /// A log that cannot be written must not read as a refusal, because the change may
+    /// have happened. The result then becomes a failure that says so, and the record
+    /// stays at `outcome_unknown`.
+    pub(crate) fn record<T>(
+        &self,
+        operation: &mut Operation,
+        status: &str,
+        result: Result<T>,
+    ) -> Result<T> {
+        match (self.finish(operation, status), result) {
+            (Ok(()), result) => result,
+            (Err(log), Ok(_)) => Err(anyhow::anyhow!(
+                "The change was sent, but its result could not be recorded: {log:#}"
+            )),
+            (Err(log), Err(error)) => {
+                let both = format!("{error}; its result could not be recorded either: {log:#}");
+                Err(error.context(both))
+            }
+        }
+    }
+
     pub(crate) fn reconcile_stop(
         &self,
         fleet: &str,
