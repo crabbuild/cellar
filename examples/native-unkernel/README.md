@@ -190,7 +190,7 @@ The [end-to-end check](pdf/smoke.py) builds in a temporary directory, checks
 corruption detection and retries the job with an empty host `PATH`.
 Run `python3 examples/native-unkernel/pdf/smoke.py` after building both binaries.
 
-For hardware user code on Apple Silicon, see the [HVF example](hvf.md).
+See the [Apple HVF](hvf.md) and [experimental ARM64 KVM loop](kvm.rs) examples.
 
 ## Run a packaged OCI image
 

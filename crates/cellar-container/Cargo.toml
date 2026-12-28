@@ -15,6 +15,7 @@ path = "lib.rs"
 
 [features]
 unkernel = ["tokio/process"]
+unkernel-kvm = ["unkernel-wasmtime", "dep:wasmkernel-lane", "dep:kvm-bindings", "dep:kvm-ioctls"]
 unkernel-hvf = ["unkernel-wasmtime", "dep:wasmkernel-lane"]
 unkernel-wasmtime = ["tokio/process", "dep:tempfile", "dep:smoltcp", "dep:hickory-proto", "dep:ring", "dep:flate2", "dep:wasmtime", "wasmtime/cache", "dep:wasmparser", "dep:wasm-encoder"]
 unkernel-component = ["unkernel-wasmtime", "wasmtime/component-model"]
@@ -58,6 +59,10 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["sync", "net", "io-util"] }
 
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
+kvm-bindings = { workspace = true, optional = true }
+kvm-ioctls = { workspace = true, optional = true }
+
 [dev-dependencies]
 aes-gcm.workspace = true
 rcgen.workspace = true
@@ -100,6 +105,11 @@ required-features = ["unkernel-wasmtime"]
 name = "unkernel-compare"
 path = "../../examples/native-unkernel/compare.rs"
 required-features = ["unkernel-wasmtime"]
+
+[[example]]
+name = "unkernel-kvm"
+path = "../../examples/native-unkernel/kvm.rs"
+required-features = ["unkernel-kvm"]
 
 [[example]]
 name = "unkernel-hvf"
