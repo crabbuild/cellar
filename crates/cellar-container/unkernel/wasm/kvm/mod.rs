@@ -7,7 +7,7 @@
 mod driver;
 
 use super::host::{get, put, Host};
-use anyhow::{ensure, Context as _, Result};
+use anyhow::{ensure, Result};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
