@@ -380,6 +380,39 @@ impl Cell for Root {
                         .run(&context, Job::new(["test", "!", "-e", "/mnt/input/binary"]))
                         .await?;
                     ensure!(clean.exit_code == 0);
+                    #[cfg(unix)]
+                    {
+                        let dir = tempfile::tempdir()?;
+                        let file = dir.path().join("granted");
+                        std::fs::write(&file, b"old-data")?;
+                        std::fs::write(dir.path().join("other"), b"unlisted")?;
+                        let root = std::fs::File::open(dir.path())?;
+                        let job=Job::new(["sh","-ec",
+                            "test ! -e /mnt/input/other; test $(cat /mnt/input/granted) = old-data; printf new >/mnt/input/granted"])
+                            .host_files(&root,&["granted".into()],true)?;
+                        ensure!(self
+                            .0
+                            .run_once(&context, "live", job.clone())
+                            .await
+                            .is_err());
+                        let out = self.0.run(&context, job).await?;
+                        ensure!(
+                            out.exit_code == 0 && std::fs::read(file)? == b"new",
+                            "{out:?}"
+                        );
+                        ensure!(std::fs::read(dir.path().join("other"))? == b"unlisted");
+                    }
+                    for (cmd, status) in [
+                        ("printf retained >/mnt/input/report", 0),
+                        ("printf lost >/mnt/input/report; exit 7", 7),
+                        ("test $(cat /mnt/input/report) = retained", 0),
+                    ] {
+                        let out = self
+                            .0
+                            .run_shared(&context, "reports", Job::new(["sh", "-ec", cmd]))
+                            .await?;
+                        ensure!(out.exit_code == status, "{out:?}");
+                    }
                 }
                 #[cfg(feature = "unkernel-wasmtime")]
                 phase @ ("volume-seed" | "volume-reopen") => {

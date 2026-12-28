@@ -97,6 +97,18 @@ Already delivered bytes can outlive a failed command. Wait for
 the final result before assuming a commit. Use buffered output with `run_once`.
 Command deadlines include pipe backpressure and exclude setup and persistence.
 
+## Shared guest files
+
+`Job::read_only_inputs` supplies immutable files at `/mnt/input`.
+For a writable flat directory use `Unkernel::run_shared(context, name, job)`.
+The cell publishes at most 128 files and 8 MiB after a successful command
+and unmount. A concurrent generation change refuses publication.
+
+On Unix, `Job::host_files` accepts an open directory and explicit existing
+regular file names. The host pins each descriptor before launch.
+Writable host grants are live. Changes can survive cancellation and failure.
+Keep host grants out of receipts, templates, workers and portable workspaces.
+
 ## Commit and ownership
 
 A zero exit publishes a compressed, encrypted VM checkpoint and advances the
