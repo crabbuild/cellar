@@ -1,5 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
-use super::super::{AppendReq, Entry, FollowerStore};
+use super::super::{AppendReq, DurabilityOwner, Entry, FollowerStore, LogOptions, LogTransport};
+use super::super::{NodeLogManager, OwnLog, LEASE_CHANGED, OPEN_ATTEMPTS};
 use super::*;
 use crate::ownership_store::{now_ms, NodeLogWire};
 use futures_util::stream::BoxStream;
@@ -63,6 +64,20 @@ fn deployment_of(followers: &[&str]) -> anyhow::Result<(Profile, NodeLeaseWire)>
     Ok((profile, lease))
 }
 
+/// The record of a new epoch, before anything is reserved for it.
+fn epoch(epoch: u64, followers: &[&str]) -> NodeLogWire {
+    NodeLogWire {
+        epoch,
+        state: "open".into(),
+        ensemble: followers.iter().map(|&node| node.into()).collect(),
+        binding: None,
+        tiered: 0,
+        may_have_fleet_acks: false,
+        claimant: None,
+        claimed_ms: None,
+    }
+}
+
 /// Open epoch 7 of node "a"'s log in this bucket. Returns the name under which
 /// "a" leads it.
 async fn open_log(bucket: &Bucket, followers: &[&str]) -> anyhow::Result<(Arc<Profile>, String)> {
@@ -88,16 +103,7 @@ async fn open_log(bucket: &Bucket, followers: &[&str]) -> anyhow::Result<(Arc<Pr
     bucket
         .put("nodes/a.json", serde_json::to_vec(&owner)?)
         .await?;
-    let mut log = NodeLogWire {
-        epoch: 7,
-        state: "open".into(),
-        ensemble: followers.iter().map(|&node| node.into()).collect(),
-        binding: None,
-        tiered: 0,
-        may_have_fleet_acks: false,
-        claimant: None,
-        claimed_ms: None,
-    };
+    let mut log = epoch(7, followers);
     crate::fleet_admission::prepare(bucket, &profile, "a", &owner.generation, &mut log).await?;
     owner.log = Some(log);
     bucket
@@ -129,6 +135,18 @@ struct PairedReads {
     store: Arc<dyn ObjectStore>,
     paths: std::sync::Mutex<Vec<String>>,
     pair: tokio::sync::Barrier,
+}
+
+impl PairedReads {
+    fn of(bucket: &mut Bucket) -> Arc<Self> {
+        let reads = Arc::new(Self {
+            store: bucket.store.clone(),
+            paths: Default::default(),
+            pair: tokio::sync::Barrier::new(2),
+        });
+        bucket.store = reads.clone();
+        reads
+    }
 }
 
 impl std::fmt::Display for PairedReads {
@@ -196,12 +214,7 @@ async fn an_append_reads_the_record_of_its_leader_once() -> anyhow::Result<()> {
         .run(async {
             let mut bucket = Bucket::open_dev(&directory.path().join("objects.sqlite"))?;
             let (profile, leader) = open_log(&bucket, &["b", "c"]).await?;
-            let reads = Arc::new(PairedReads {
-                store: bucket.store.clone(),
-                paths: Default::default(),
-                pair: tokio::sync::Barrier::new(2),
-            });
-            bucket.store = reads.clone();
+            let reads = PairedReads::of(&mut bucket);
             let store = FollowerStore::new(directory.path(), Some(Arc::new(bucket)), "b")
                 .with_profile(Some(&profile));
             let disk =
@@ -219,6 +232,196 @@ async fn an_append_reads_the_record_of_its_leader_once() -> anyhow::Result<()> {
                 assert_eq!(paths, expected);
             }
             anyhow::Ok(())
+        })
+        .await;
+    domain.shutdown().await;
+    result?
+}
+
+/// The next renewal of the leader's lease ends a reservation. Its store
+/// requests must not add up with the followers.
+#[tokio::test]
+async fn an_opening_reserves_its_followers_side_by_side() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let domain = crate::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain
+        .run(async {
+            let mut bucket = Bucket::open_dev(&directory.path().join("objects.sqlite"))?;
+            let (profile, _) = open_log(&bucket, &["b", "c"]).await?;
+            PairedReads::of(&mut bucket);
+            let mut next = epoch(8, &["b", "c"]);
+            let reserved =
+                crate::fleet_admission::prepare(&bucket, &profile, "a", "generation", &mut next);
+            let limit = std::time::Duration::from_secs(10);
+            crate::asyncrt::timeout(limit, reserved)
+                .await
+                .context("one follower waited for the reservation of the other")??;
+            ensure!(next.binding.is_some());
+            Ok(())
+        })
+        .await;
+    domain.shutdown().await;
+    result?
+}
+
+struct NoFollower;
+
+impl LogTransport for NoFollower {
+    fn post<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+        _: Vec<u8>,
+        _: Option<std::time::Duration>,
+    ) -> futures_util::future::BoxFuture<'a, anyhow::Result<bytes::Bytes>> {
+        Box::pin(async { anyhow::bail!("an opening asks no follower") })
+    }
+}
+
+/// A renewal of the leader's lease ends the reservation of its followers. With
+/// a slow store the next pass only meets the next renewal, so one pass has to
+/// start over by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_opening_that_a_renewal_overtakes_starts_over_at_once() -> anyhow::Result<()> {
+    use crate::fleet_admission::Registry;
+    use crate::ltx_replication::Replication;
+    use crate::ownership_store::BucketOwnership;
+    use crate::sdk::{ReplicaStorage, ReplicaStorageOptions, ReplicationOptions};
+    use cellar_logic::{CasGuard, LeaseCasOutcome, NodeLeaseRecord};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn renew(
+        ownership: &BucketOwnership,
+        guard: CasGuard,
+        record: &NodeLeaseRecord,
+    ) -> anyhow::Result<String> {
+        let renewed = ownership.cas_node_lease(guard, record, &mut None).await;
+        match renewed.map_err(|error| error.into_error())? {
+            LeaseCasOutcome::Applied { etag } => Ok(etag),
+            LeaseCasOutcome::Rejected => anyhow::bail!("the lease write was rejected"),
+        }
+    }
+
+    let directory = tempfile::tempdir()?;
+    let domain = crate::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain
+        .run(async {
+            let bucket = Arc::new(Bucket::open_dev(&directory.path().join("objects.sqlite"))?);
+            let (profile, lease) = deployment_of(&["b", "c"])?;
+            let mut policy = profile.policy;
+            policy.observation_ms = 60_000;
+            policy.provision(&bucket).await?;
+            let digest = policy.digest()?;
+            for node in ["b", "c"] {
+                let mut lease = lease.clone();
+                lease.node = node.into();
+                lease.lineage = policy.nodes[node].disk.clone();
+                lease.profile = Some(digest.clone());
+                lease.expires_ms = u64::MAX;
+                lease.load.sampled_ms = now_ms();
+                let key = format!("nodes/{node}.json");
+                bucket.put(&key, serde_json::to_vec(&lease)?).await?;
+            }
+
+            // An operator writes the identity of a disk before the node starts.
+            #[allow(clippy::disallowed_methods)]
+            let provisioned =
+                std::fs::write(directory.path().join("fleet-disk"), &policy.nodes["a"].disk);
+            provisioned?;
+            let ownership = Arc::new(BucketOwnership::new(
+                (*bucket).clone(),
+                (*bucket).clone(),
+                "a".into(),
+                "generation".into(),
+            ));
+            ownership
+                .bind_profile(directory.path(), Some(policy.clone()), false)
+                .await?;
+            let record = NodeLeaseRecord {
+                lineage: Some(ownership.prepare_lineage().await?.to_owned()),
+                node: "a".into(),
+                addr: "leader".into(),
+                expires_ms: now_ms() + 60_000,
+                peer_protocol: crate::peer_auth::PROTOCOL_VERSION,
+                generation: "generation".into(),
+                log_state: None,
+                etag: String::new(),
+            };
+            let mut etag = renew(&ownership, CasGuard::Absent, &record).await?;
+
+            // The writer of the lease. As often as asked, an ordinary renewal
+            // lands between the reservation and the write that would use it.
+            let overtaken = Arc::new(AtomicUsize::new(0));
+            let (nudge, mut nudged) = tokio::sync::mpsc::unbounded_channel();
+            let writer = (ownership.clone(), bucket.clone(), overtaken.clone());
+            crate::asyncrt::spawn(async move {
+                let (ownership, bucket, overtaken) = writer;
+                while nudged.recv().await.is_some() {
+                    if overtaken.load(Ordering::SeqCst) > 0 {
+                        overtaken.fetch_sub(1, Ordering::SeqCst);
+                        let (body, _) = bucket.get("nodes/a.json").await?.context("lease")?;
+                        let mut wire: NodeLeaseWire = serde_json::from_slice(&body)?;
+                        wire.expires_ms += 1;
+                        let body = serde_json::to_vec(&wire)?;
+                        let renewed = bucket.put_cas("nodes/a.json", body, Some(&etag)).await?;
+                        etag = renewed.context("the renewal lost its guard")?;
+                    }
+                    etag = renew(&ownership, CasGuard::Match(etag), &record).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .detach();
+
+            let replica = Replication::start(
+                &directory.path().join("replicas"),
+                ReplicaStorage::new(
+                    bucket.store.clone(),
+                    ReplicaStorageOptions {
+                        prefix: bucket.prefix.clone(),
+                        ..Default::default()
+                    },
+                )?,
+                ReplicationOptions {
+                    compaction: None,
+                    ..Default::default()
+                },
+            )?;
+            let manager = Arc::new(NodeLogManager::new(
+                &ownership.log_session()?,
+                bucket.clone(),
+                Arc::new(OwnLog {
+                    ownership,
+                    nudge: Box::new(move || {
+                        let _ = nudge.send(());
+                    }),
+                    write_lock: tokio::sync::Mutex::new(()),
+                }),
+                replica.ltx(),
+                Arc::new(NoFollower),
+                LogOptions::default(),
+            )?);
+            let mut owner = DurabilityOwner::new(manager.clone(), false);
+            let result = async {
+                overtaken.store(OPEN_ATTEMPTS, Ordering::SeqCst);
+                let refused = manager.maintain().await.map_err(|error| error.to_string());
+                ensure!(refused == Err(LEASE_CHANGED.into()), "{refused:?}");
+                ensure!(manager.ensemble_width() == 0);
+                ensure!(overtaken.load(Ordering::SeqCst) == 0);
+
+                overtaken.store(OPEN_ATTEMPTS - 1, Ordering::SeqCst);
+                manager.maintain().await?;
+                ensure!(manager.ensemble_width() == 2);
+                for node in ["b", "c"] {
+                    let disk = &policy.nodes[node].disk;
+                    let (registry, _) = Registry::read(&bucket, node, disk, &digest).await?;
+                    ensure!(registry.incoming.len() == 1, "an ended reservation stayed");
+                }
+                Ok(())
+            }
+            .await;
+            owner.shutdown_local().await;
+            result
         })
         .await;
     domain.shutdown().await;
@@ -313,16 +516,7 @@ async fn protected_fleet_freeze_races_delayed_publication_and_requires_exclusion
             bucket
                 .put("nodes/a.json", serde_json::to_vec(&owner)?)
                 .await?;
-            let mut log = NodeLogWire {
-                epoch: 1,
-                state: "open".into(),
-                ensemble: vec!["b".into()],
-                binding: None,
-                tiered: 0,
-                may_have_fleet_acks: false,
-                claimant: None,
-                claimed_ms: None,
-            };
+            let mut log = epoch(1, &["b"]);
             let (_, first) = admission::root(&bucket, "a").await?;
             admission::prepare(&bucket, &profile, "a", "generation", &mut log).await?;
             // A renewal cancels the first request even when its reply was lost.

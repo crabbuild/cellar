@@ -294,8 +294,13 @@ pub(crate) async fn prepare(
         })
         .collect::<Result<_>>()?;
     let request = Reservation::make(&wire, log.epoch, guard, targets)?;
-    for target in request.binding.targets.keys() {
-        Registry::grant(bucket, target, &profile.digest, &request).await?;
+    // The next renewal of the owner's lease ends this reservation, so the
+    // targets do not wait for each other. Take every answer: a grant that is
+    // dropped can still land.
+    let targets = request.binding.targets.keys();
+    let grants = targets.map(|target| Registry::grant(bucket, target, &profile.digest, &request));
+    for granted in futures_util::future::join_all(grants).await {
+        granted?;
     }
     log.binding = Some(request.binding);
     Ok(())

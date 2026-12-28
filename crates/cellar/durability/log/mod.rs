@@ -336,6 +336,12 @@ const POSTURE_TICK_MS: u64 = 250;
 /// The posture watch's retry interval while a repair can still make progress.
 const REPAIR_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// How often one pass tries to open an ensemble that a renewal of the lease
+/// keeps overtaking.
+const OPEN_ATTEMPTS: usize = 3;
+
+const LEASE_CHANGED: &str = "owner guard changed before log publication";
+
 /// The longest the posture watch waits between ensemble passes that found no
 /// peer to recruit. Equal to the maintenance tick, which also runs a pass, and
 /// far below the default eviction quarantine.
@@ -839,11 +845,13 @@ pub struct OwnLog {
 }
 
 impl OwnLog {
+    /// Answers false if the lease changed after `log` was reserved against it.
+    /// The write then only renewed the lease, with the log that it had before.
     async fn write(
         &self,
         log: Option<crate::ownership_store::NodeLogWire>,
         timeout: std::time::Duration,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let _serialized = self.write_lock.lock().await;
         let mut rx = self.ownership.applied_log();
         let seq = self.ownership.set_own_log(log.clone());
@@ -852,11 +860,7 @@ impl OwnLog {
             .saturating_add(crate::replication_options::duration_ms(timeout));
         loop {
             if rx.borrow_and_update().1 >= seq {
-                anyhow::ensure!(
-                    self.current() == log,
-                    "owner guard changed before log publication"
-                );
-                return Ok(());
+                return Ok(self.current() == log);
             }
             crate::asyncrt::select_biased! {
                 "an applied-log change wins a tie so a completed write does not time out";
@@ -952,6 +956,15 @@ impl LiveLogTransition<'_> {
     }
 
     async fn write(&self, log: Option<crate::ownership_store::NodeLogWire>) -> anyhow::Result<()> {
+        anyhow::ensure!(self.publish(log).await?, LEASE_CHANGED);
+        Ok(())
+    }
+
+    /// Like `write`, but answers false if the lease changed first.
+    async fn publish(
+        &self,
+        log: Option<crate::ownership_store::NodeLogWire>,
+    ) -> anyhow::Result<bool> {
         self.transitions
             .own_log
             .write(log, self.transitions.publish_timeout)
@@ -6918,29 +6931,39 @@ impl NodeLogManager {
         // the remote write. A pass stopped before this point cannot publish.
         // A write admitted here can finish after fallback, so dead-session
         // recovery remains responsible for that remote Open record.
-        if self.task_stop.is_stopped() {
-            return Ok(());
-        }
-        if eligible_until <= crate::ownership_store::now_ms() {
-            return Ok(());
-        }
-        let mut opening = log_to_wire(&record, false);
-        if let Some(profile) = profile {
-            crate::fleet_admission::prepare(
-                &self.bucket,
-                profile,
-                &self.node,
-                self.ownership
-                    .process_generation()
-                    .context("missing protected generation")?,
-                &mut opening,
-            )
-            .await?;
-            if self.task_stop.is_stopped() || eligible_until <= crate::ownership_store::now_ms() {
+        let ended =
+            || self.task_stop.is_stopped() || eligible_until <= crate::ownership_store::now_ms();
+        let mut attempts = 0;
+        loop {
+            if ended() {
                 return Ok(());
             }
+            let mut opening = log_to_wire(&record, false);
+            if let Some(profile) = profile {
+                crate::fleet_admission::prepare(
+                    &self.bucket,
+                    profile,
+                    &self.node,
+                    self.ownership
+                        .process_generation()
+                        .context("missing protected generation")?,
+                    &mut opening,
+                )
+                .await?;
+                if ended() {
+                    return Ok(());
+                }
+            }
+            if transition.publish(Some(opening)).await? {
+                break;
+            }
+            // A renewal ended the reservation. The write that found out has
+            // renewed the lease again, so the next renewal is as far away as
+            // it can be. A later pass would meet it halfway: with a slow
+            // store, reserving takes about as long as the time between two.
+            attempts += 1;
+            anyhow::ensure!(attempts < OPEN_ATTEMPTS, LEASE_CHANGED);
         }
-        transition.write(Some(opening)).await?;
         #[cfg(all(test, cellar_internal_tests))]
         self.pause_maintenance_install_for_world().await;
         info!(
