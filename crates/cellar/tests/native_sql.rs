@@ -454,6 +454,22 @@ async fn operator(runtime: &RuntimeManager, bytes: Vec<u8>) -> Result<HttpRespon
         .await
 }
 
+/// The body of a refused command.
+async fn refused(runtime: &RuntimeManager, body: Value) -> Result<Value> {
+    let reply = operator(runtime, serde_json::to_vec(&body)?).await?;
+    let text = String::from_utf8_lossy(&reply.body);
+    anyhow::ensure!(reply.status == 400, "accepted {body}: {text}");
+    Ok(serde_json::from_str(&text)?)
+}
+
+/// The first column of the first row.
+async fn first(runtime: &RuntimeManager, sql: &str) -> Result<Value> {
+    let query = json!({"console":{"sql":sql,"readonly":true}});
+    let reply = operator(runtime, serde_json::to_vec(&query)?).await?;
+    let reply: Value = serde_json::from_slice(&reply.body)?;
+    Ok(reply["result"]["results"][0]["rows"][0][0].clone())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn raft_sql_service_refuses_fleet_activation() -> Result<()> {
     let domain = cellar::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
@@ -772,13 +788,26 @@ async fn run_native_sql_test() -> Result<()> {
         response.status, 200,
         "a bounded read must release its progress handler"
     );
-    let response = operator(&runtime, serde_json::to_vec(&json!({"console":{"sql":"CREATE TABLE console_rollback(x); SELECT * FROM missing_table","readonly":false}}))?).await?;
-    assert_eq!(response.status, 400);
-    let response = operator(&runtime, serde_json::to_vec(&json!({"console":{"sql":"SELECT count(*) FROM sqlite_schema WHERE name = 'console_rollback'","readonly":true}}))?).await?;
+    // A console script that fails rolls back whole.
+    let write = |sql: &str| json!({"console":{"sql":sql,"readonly":false}});
+    let missing = refused(
+        &runtime,
+        write("CREATE TABLE console_rollback(x); SELECT * FROM missing_table"),
+    )
+    .await?;
+    let text = missing["error"].as_str().unwrap();
+    assert!(text.contains("no such table: missing_table"), "{text}");
     assert_eq!(
-        serde_json::from_slice::<Value>(&response.body)?["result"]["results"][0]["rows"],
-        json!([[0]])
+        first(
+            &runtime,
+            "SELECT count(*) FROM sqlite_schema WHERE name = 'console_rollback'"
+        )
+        .await?,
+        0
     );
+    let cut = refused(&runtime, write("SELECT 1; SELECT 'open")).await?;
+    let text = cut["error"].as_str().unwrap();
+    assert!(text.contains("incomplete statement"), "{text}");
 
     let migrated = operator(
         &runtime,
