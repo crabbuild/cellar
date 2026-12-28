@@ -31,6 +31,7 @@ wasmparser = { workspace = true, optional = true }
 wasm-encoder = { workspace = true, optional = true }
 wasmtime = { workspace = true, optional = true }
 rand.workspace = true
+reqwest.workspace = true
 chrono.workspace = true
 sha1.workspace = true
 sha2.workspace = true
@@ -64,12 +65,16 @@ tar.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 async-trait.workspace = true
-reqwest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["full"] }
 
 [lints.clippy]
 disallowed_macros = "forbid"
+
+[[bin]]
+name = "cellar-sandboxd"
+path = "sandboxd/main.rs"
+required-features = ["unkernel-wasmtime"]
 
 [[example]]
 name = "native-unkernel"
