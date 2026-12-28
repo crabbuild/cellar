@@ -897,6 +897,40 @@ struct LiveLogTransitions {
     own_log: Arc<OwnLog>,
     lifecycle: tokio::sync::Mutex<NodeLogLifecycle>,
     publish_timeout: std::time::Duration,
+    activation_started_ms: std::sync::atomic::AtomicU64,
+}
+
+/// The lifecycle guard serializes marker publications. Clear the pacing hint
+/// on cancellation as well as success or failure, before releasing that guard.
+struct ActivationWait<'a>(&'a std::sync::atomic::AtomicU64);
+
+impl<'a> ActivationWait<'a> {
+    fn start(slot: &'a std::sync::atomic::AtomicU64, now_ms: u64) -> Self {
+        slot.store(now_ms, Ordering::Relaxed);
+        Self(slot)
+    }
+
+    fn stalled(slot: &std::sync::atomic::AtomicU64, now_ms: u64, flush_ms: u64) -> bool {
+        now_ms.saturating_sub(slot.load(Ordering::Relaxed)) >= flush_ms
+    }
+}
+
+impl Drop for ActivationWait<'_> {
+    fn drop(&mut self) {
+        self.0.store(u64::MAX, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn only_an_outstanding_marker_can_unpace_bucket_uploads() {
+    let slot = std::sync::atomic::AtomicU64::new(u64::MAX);
+    assert!(!ActivationWait::stalled(&slot, 5000, 2000));
+    let wait = ActivationWait::start(&slot, 5000);
+    assert!(!ActivationWait::stalled(&slot, 4999, 2000));
+    assert!(!ActivationWait::stalled(&slot, 6999, 2000));
+    assert!(ActivationWait::stalled(&slot, 7000, 2000));
+    drop(wait);
+    assert!(!ActivationWait::stalled(&slot, 7001, 2000));
 }
 
 struct LiveLogTransition<'a> {
@@ -909,6 +943,7 @@ impl LiveLogTransitions {
         Self {
             own_log,
             publish_timeout,
+            activation_started_ms: std::sync::atomic::AtomicU64::new(u64::MAX),
             lifecycle: tokio::sync::Mutex::new(NodeLogLifecycle::Running),
         }
     }
@@ -934,6 +969,7 @@ impl LiveLogTransitions {
         }
         let mut activated = log_to_wire(expected, true);
         activated.binding = current.binding;
+        let _waiting = ActivationWait::start(&self.activation_started_ms, mono_ms());
         transition.write(Some(activated)).await?;
         Ok(true)
     }
@@ -8419,6 +8455,12 @@ impl NodeLogManager {
                 BundleOutcome::Retry
             }
         }
+    }
+
+    /// Scheduling hint only. While the first marker is stuck in the lease
+    /// writer, even confirmed appends cannot release a fleet reply.
+    pub(crate) fn activation_stalled(&self, now_ms: u64, flush_ms: u64) -> bool {
+        ActivationWait::stalled(&self.live_log.activation_started_ms, now_ms, flush_ms)
     }
 
     pub(crate) fn bundle_active(&self) -> bool {
