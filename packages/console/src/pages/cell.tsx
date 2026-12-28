@@ -1,6 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-import type { ReactNode } from "react"
+import { Fragment, type ReactNode } from "react"
 import { Link, useParams, useSearchParams } from "react-router-dom"
 import { CellBindings } from "@/components/cell-bindings"
 import { CellControls } from "@/components/cell-controls"
@@ -104,8 +104,10 @@ export default function CellPage() {
                 }
                 failure={owner.error}
               />
-              <CellBindings key={key} fleet={fleet} cell={cell} />
-              <CellControls key={key} fleet={fleet} cell={cell} />
+              <Fragment key={key}>
+                <CellBindings fleet={fleet} cell={cell} />
+                <CellControls fleet={fleet} cell={cell} />
+              </Fragment>
             </TabsContent>
             <TabsContent value="outbox">
               {inside(

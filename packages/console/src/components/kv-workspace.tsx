@@ -54,6 +54,7 @@ import {
   download,
   resourceRequest,
   useResourceAction,
+  useShown,
   type ResourceTarget,
 } from "@/lib/resource"
 import {
@@ -116,6 +117,7 @@ export default function KvWorkspace({
   const readSequence = useRef(0)
   const mutationBusy = useRef(false)
   const action = useResourceAction(target)
+  const shown = useShown()
   const list = useMutation({
     mutationFn: async (range: KeyRange) => {
       const reply = await resourceRequest(token, target, {
@@ -266,6 +268,7 @@ export default function KvWorkspace({
     setError(null)
     try {
       const reply = await action.mutateAsync(command)
+      if (!shown.current) return
       if (reply.replayed) {
         setError(
           "This operation was already recorded. Inspect Operations to reconcile its outcome."

@@ -96,7 +96,8 @@ export default function NodeNames() {
 
 1. Add the file under `src/pages/`, and a lazy route in `src/routes.tsx`.
 2. Add its link in `src/components/navigation.ts`. The search box finds it there too.
-3. Add a test in `tests/` with a fixture for each API call.
+3. Add a test in `tests/` with a fixture for each API call. Import `test` from
+   `tests/fixtures.ts`: it also fails when the page logs an error.
 
 ## Follow these rules
 
@@ -107,7 +108,8 @@ export default function NodeNames() {
 | Create the operation ID once, and resend it unchanged | A new ID can apply the change twice |
 | Ask with `ConfirmDialog`, then show the receipt | It names the fleet and the target. Accepted is not the same as finished |
 | Show a change with `ChangeOutcome`, or with `ChangePending` and `ChangeFailure` | It says what is under way, and tells a refusal from a change that may have happened |
-| Send a change with `useResourceAction`, or give it `useMissedFailure` | An operator who left the page would take a failed change for done |
+| Send a change with `useResourceAction`, or give it `useMissedFailure` (for events, `useMissedReply`) | An operator who left the page would take a failed change for done |
+| Name the target in a message that can appear on another page, and show none when `workspaces.open` is false | The operator can be on another fleet by then, and the next person must not read it |
 | Set `live` only on fleet metadata | A read that looks inside a cell starts it, so nothing may repeat it |
 | Keep keys, file paths and SQL out of the URL and the history state | They can hold customer data, and the browser remembers both after sign-out. Use `usePlace` |
 | Guard a draft with `UnsavedChanges`, or with `useKept` if it outlives the page | One wrong click must not lose it |
@@ -116,7 +118,9 @@ export default function NodeNames() {
 | Treat a hidden button as a convenience | The server checks every permission |
 
 Pages for Raft cell groups appear only when the server has a Raft connection. Wrap a
-page in `RaftAware` when it needs a different view for those fleets.
+page in `RaftAware` when it needs a different view for those fleets. Put `RaftRequests`
+around a page with a `RaftAction`, and `RaftUnsettled` below its heading: a request can
+take its own button away, and its outcome must stay in reach.
 
 ## Style it
 

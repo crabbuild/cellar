@@ -1235,6 +1235,18 @@ kbd {
 .change-target dd {
   overflow-wrap: anywhere;
 }
+.unsettled-requests {
+  display: grid;
+  gap: var(--space-2);
+  margin-top: var(--space-1);
+}
+.unsettled-requests > li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-4);
+}
 .operation-target {
   min-width: 22ch;
   max-width: 44ch;

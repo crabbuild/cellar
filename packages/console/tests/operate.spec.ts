@@ -4,7 +4,8 @@
 // change, and not losing work to an expired token or a wrong click.
 
 import { readFileSync } from "node:fs"
-import { expect, test, type Page, type Request } from "@playwright/test"
+import type { Page, Request } from "@playwright/test"
+import { expect, test } from "./fixtures"
 
 const now = Date.now()
 const minute = 60_000
@@ -321,6 +322,35 @@ test("an exported log holds every page and no live formula", async ({
   )
 })
 
+test("an export ends at sign-out, and saves nothing for the next person", async ({
+  page,
+}) => {
+  const answer = hold()
+  const pages: (string | null)[] = []
+  await open(page, "/fleets/main/operations", {
+    "/operations": async (_: Request, url: URL) => {
+      const reply = { ...pageOf([operation(1)], "second"), counts: {} }
+      if (url.searchParams.get("limit") !== "100") return reply
+      pages.push(url.searchParams.get("cursor"))
+      await answer.released
+      return reply
+    },
+  })
+  const downloads: string[] = []
+  page.on("download", (file) => downloads.push(file.suggestedFilename()))
+  const asked = page.waitForRequest(/limit=100/)
+  await page.getByRole("button", { name: "Export CSV" }).click()
+  const late = await asked
+  await page.getByRole("button", { name: "Sign out" }).click()
+  await expect(page.getByLabel("Dashboard access token")).toBeVisible()
+  answer.release()
+  await (await late.response())!.finished()
+  await drawn(page)
+  expect(pages).toEqual([null])
+  expect(downloads).toEqual([])
+  expect(await page.getByText(/^Exported/).count()).toBe(0)
+})
+
 test("an unknown outcome is explained and leads to the exact instance", async ({
   page,
 }) => {
@@ -520,6 +550,16 @@ test("a write that still runs is not offered again after coming back", async ({
   await expect(heading(page, "Queues")).toBeVisible()
   await page.goBack()
   await expect(running).toBeDisabled()
+  // The keyboard does not offer it either, and says why.
+  await page.getByLabel("Query mode").click()
+  await page.getByRole("option", { name: "Read and write" }).click()
+  await page
+    .getByLabel("SQL statement", { exact: true })
+    .press("ControlOrMeta+Enter")
+  await expect(
+    page.getByText("Another statement is still running.")
+  ).toBeVisible()
+  await expect(page.getByRole("alertdialog")).toHaveCount(0)
   write.release()
   // The database can have the change, so the console does not call it a failure.
   await expect(page.getByLabel("Query results")).toContainText(
@@ -716,14 +756,24 @@ test("a slow change says that it is under way, and then what to do about it", as
 test("a change that fails after the operator left is reported, but not after sign-out", async ({
   page,
 }) => {
-  const answers = [hold(), hold()]
+  const refusal = () => refuse(403, "The queue belongs to another team.")
+  const replies = [
+    refusal,
+    () => ({
+      error: "reach the queue at http://east-1.internal:9000",
+      operation: operation(1, { status: "outcome_unknown" }),
+    }),
+    refusal,
+  ]
+  const answers = replies.map(() => hold())
   let changes = 0
   await open(page, "/fleets/main/queues/shop/EMAILS", {
     "/resources/action": async (request: Request) => {
       if (request.postDataJSON().command.operation === "info")
         return { result: { backlogCount: 7, backlogBytes: 900 } }
-      await answers[changes++].released
-      return refuse(403, "The queue belongs to another team.")
+      const index = changes++
+      await answers[index].released
+      return replies[index]()
     },
   })
   const change = async () => {
@@ -735,13 +785,31 @@ test("a change that fails after the operator left is reported, but not after sig
     await page.getByRole("alertdialog").getByRole("button", pause).click()
     return sent
   }
-  const report = page.getByText("shop / EMAILS: your change was not made")
+  const report = page.getByText(
+    "shop / EMAILS in fleet main: your change was not made"
+  )
   await change()
   await page.getByRole("link", { name: "Nodes", exact: true }).click()
   await expect(heading(page, "Nodes")).toBeVisible()
   answers[0].release()
   await expect(report).toBeVisible()
   await expect(page.getByText("belongs to another team")).toBeVisible()
+
+  // A node that did not answer can have made the change.
+  await page.goBack()
+  await change()
+  await page.getByRole("link", { name: "Nodes", exact: true }).click()
+  await expect(heading(page, "Nodes")).toBeVisible()
+  answers[1].release()
+  await expect(
+    page.getByText(
+      "shop / EMAILS in fleet main: the outcome of your change is not known"
+    )
+  ).toBeVisible()
+  // Alone, these words would read like advice to open that address.
+  await expect(
+    page.getByText("Error: reach the queue at http://east-1.internal:9000.")
+  ).toBeVisible()
 
   // Whoever uses this browser next learns nothing about it.
   await page.goBack()
@@ -750,10 +818,38 @@ test("a change that fails after the operator left is reported, but not after sig
   await expect(page.getByLabel("Dashboard access token")).toBeVisible()
   // A message goes by itself after a while, so these do not wait for that.
   await expect(report).toHaveCount(0, { timeout: 1000 })
-  answers[1].release()
+  answers[2].release()
   await (await late.response())!.finished()
   await drawn(page)
   expect(await report.count()).toBe(0)
+})
+
+test("a SQL write that fails unseen is reported, and its tab keeps the failure", async ({
+  page,
+}) => {
+  const write = hold()
+  await open(page, "/fleets/main/sql/shop/DATABASE", {
+    "/resources/action": async (request: Request) => {
+      if (request.postDataJSON().command.readonly)
+        return { result: { results: [] } }
+      await write.released
+      return refuse(403, "This database takes no changes from you.")
+    },
+  })
+  await page.getByLabel("Query mode").click()
+  await page.getByRole("option", { name: "Read and write" }).click()
+  await page.getByRole("button", { name: "Run statement" }).click()
+  await page.getByRole("button", { name: "Confirm operation" }).click()
+  await page.getByRole("link", { name: "Nodes", exact: true }).click()
+  await expect(heading(page, "Nodes")).toBeVisible()
+  write.release()
+  await expect(
+    page.getByText("shop / DATABASE in fleet main: your change was not made")
+  ).toBeVisible()
+  await page.goBack()
+  await expect(page.getByLabel("Query results")).toContainText(
+    "This database takes no changes from you."
+  )
 })
 
 test("purging a queue needs its name, and terminating can roll back", async ({
@@ -944,19 +1040,20 @@ test("an address that leads nowhere says so and offers a way on", async ({
   await expect(heading(page, "Fleet overview")).toBeVisible()
 })
 
-test("a page that cannot load leaves the rest of the console usable", async ({
-  page,
-}) => {
-  await page.route("**/pages/settings.tsx*", (route) => route.abort())
-  await open(page, "/")
-  await page.getByRole("link", { name: "Fleet settings" }).click()
-  const alert = page.getByRole("alert")
-  await expect(alert).toContainText("This page did not load")
-  await expect(
-    alert.getByRole("button", { name: "Reload the console" })
-  ).toBeVisible()
-  await page.getByRole("link", { name: "Nodes", exact: true }).click()
-  await expect(page.getByRole("link", { name: /east-1/ })).toBeVisible()
+test.describe("with a page that cannot load", () => {
+  test.use({ breaks: true })
+  test("the rest of the console stays usable", async ({ page }) => {
+    await page.route("**/pages/settings.tsx*", (route) => route.abort())
+    await open(page, "/")
+    await page.getByRole("link", { name: "Fleet settings" }).click()
+    const alert = page.getByRole("alert")
+    await expect(alert).toContainText("This page did not load")
+    await expect(
+      alert.getByRole("button", { name: "Reload the console" })
+    ).toBeVisible()
+    await page.getByRole("link", { name: "Nodes", exact: true }).click()
+    await expect(page.getByRole("link", { name: /east-1/ })).toBeVisible()
+  })
 })
 
 test("what could not be read is named, and never passes for good news", async ({
@@ -1159,6 +1256,85 @@ test("a cell is reread with its owner, and its eviction stays explained", async 
   await expect(page.getByRole("alert")).toHaveText(
     "The cell was not running, so there was nothing to evict."
   )
+})
+
+test("a cell never shows the bindings of the cell before", async ({ page }) => {
+  const cell = (scope: string) => ({
+    scope,
+    class: scope.split(":")[0],
+    kind: "application",
+    owner: "east-1",
+    epoch: 3,
+    observed_at: now,
+    error: null,
+  })
+  await open(page, "/fleets/main/cells/Order%3A1", {
+    "/applications": pageOf([
+      {
+        ...shop,
+        bindings: [
+          { ...binding("ORDERS", "sql"), scope: "Order:1" },
+          { ...binding("CUSTOMERS", "sql"), scope: "Customer:1" },
+        ],
+      },
+    ]),
+    "/nodes/east-1": node("east-1"),
+    "/cells/Order:1": cell("Order:1"),
+    "/cells/Customer:1": cell("Customer:1"),
+  })
+  const bindings = page.getByRole("region", { name: "Bindings for this cell" })
+  await expect(heading(page, "Order:1")).toBeVisible()
+  await expect(bindings).toContainText("ORDERS")
+  await page.keyboard.press("ControlOrMeta+k")
+  await page
+    .getByRole("combobox", { name: "Search the console" })
+    .fill("Customer:1")
+  await page.keyboard.press("Enter")
+  await expect(heading(page, "Customer:1")).toBeVisible()
+  await expect(bindings).toContainText("CUSTOMERS")
+  await page.goBack()
+  await expect(heading(page, "Order:1")).toBeVisible()
+  await expect(bindings).toHaveCount(1)
+  await expect(bindings).toContainText("ORDERS")
+})
+
+test("a failed probe says so, and a late one says nothing on another node's page", async ({
+  page,
+}) => {
+  const answer = hold()
+  await open(page, "/fleets/main/nodes/east-1", {
+    "/nodes/east-1": node("east-1"),
+    "/nodes/west-1": node("west-1"),
+    "/nodes/west-1/probe": refuse(400, "reach the node at http://west-1"),
+    "/nodes/east-1/probe": async () => {
+      await answer.released
+      return {}
+    },
+  })
+  const probe = page.getByRole("button", { name: "Run signed probe" })
+  const visit = async (name: string) => {
+    await page.keyboard.press("ControlOrMeta+k")
+    await page.getByRole("combobox", { name: "Search the console" }).fill(name)
+    await page.getByRole("option", { name }).click()
+    await expect(heading(page, name)).toBeVisible()
+  }
+  await expect(heading(page, "east-1")).toBeVisible()
+  // After this, the console knows both nodes and shows either at once.
+  await visit("west-1")
+  await probe.click()
+  await expect(page.getByText("The signed probe failed")).toBeVisible()
+  await expect(page.getByText("Error: reach the node at")).toBeVisible()
+
+  await visit("east-1")
+  const asked = page.waitForRequest(/east-1\/probe$/)
+  await probe.click()
+  const late = await asked
+  await visit("west-1")
+  await expect(probe).toBeEnabled()
+  answer.release()
+  await (await late.response())!.finished()
+  await drawn(page)
+  expect(await page.getByText(/confirmed this node/).count()).toBe(0)
 })
 
 test("a button in a search form does only what it says", async ({ page }) => {
@@ -1489,6 +1665,8 @@ const operators = {
         "fleet_maintenance",
         "fleet_capacity",
         "fleet_topology",
+        "fleet_evacuate",
+        "fleet_cancel",
       ],
     },
   },
@@ -1584,7 +1762,15 @@ test("a refused Raft request says so, and waking repeats the plan of the park", 
     "The change was not made"
   )
   await expect(dialog.getByRole("alert")).toContainText("revision_changed")
-  await dialog.getByRole("button", { name: "Start a new request" }).click()
+  // The log knows the request by its ID, and would refuse another text for it.
+  const text = dialog.getByLabel("Request (JSON)")
+  const built = await text.inputValue()
+  await text.fill(built.replace("12345", "12346"))
+  await expect(dialog).toContainText("it also needs a new request_id")
+  await text.fill(built)
+  // It is settled, so the next one is built from what the page shows by then.
+  await page.keyboard.press("Escape")
+  await page.getByRole("button", { name: "Park", exact: true }).click()
   await dialog.getByRole("button", { name: "Submit" }).click()
   await expect(dialog).toContainText("parked")
   expect(parked[1]).not.toEqual(parked[0])
@@ -1593,4 +1779,149 @@ test("a refused Raft request says so, and waking repeats the plan of the park", 
   await page.getByRole("button", { name: "Wake", exact: true }).click()
   await dialog.getByRole("button", { name: "Submit" }).click()
   await expect(dialog).toContainText('"live"')
+})
+
+test("a later refusal does not settle a Raft request whose reply got lost", async ({
+  page,
+}) => {
+  const sent: string[] = []
+  await open(page, `/fleets/main/nodes?node=${id("2")}`, {
+    ...operators,
+    // The first try went through, so this node cannot be evacuated once more.
+    "/raft/inventory": () => ({
+      ...raft["/raft/inventory"],
+      nodes: [
+        raftNode("1"),
+        raftNode("2", sent.length ? { state: "Draining" } : {}),
+      ],
+    }),
+    [`/raft/nodes/${id("2")}/evacuate`]: (request: Request) => {
+      sent.push(request.postData() ?? "")
+      if (sent.length === 1) return lost
+      return token(request) === "Bearer renewed"
+        ? { phase: "draining" }
+        : refuse(401, "invalid token")
+    },
+  })
+  const evacuate = page.getByRole("button", { name: "Evacuate", exact: true })
+  const dialog = page.getByRole("dialog", { name: "Evacuate node" })
+  const failure = dialog.getByRole("alert")
+  await evacuate.click()
+  await dialog.getByRole("button", { name: "Submit" }).click()
+  await expect(failure).toContainText("The outcome is not known")
+  await dialog.getByRole("button", { name: "Retry unchanged" }).click()
+  const again = page.getByRole("dialog", { name: "Sign in again" })
+  await again.getByLabel("Dashboard access token").fill("renewed")
+  await again.getByRole("button", { name: "Continue" }).click()
+  await expect(again).toHaveCount(0)
+  await expect(failure).toContainText("The outcome is not known")
+  await expect(failure).toContainText("an earlier one may have gone through")
+  // Another text under the same IDs could not find out what happened.
+  await expect(dialog.getByLabel("Request (JSON)")).not.toBeEditable()
+  await expect(dialog).toContainText("The request stays as you sent it")
+
+  await page.keyboard.press("Escape")
+  await expect(evacuate).toBeDisabled()
+  await page.getByRole("button", { name: "Sign out" }).click()
+  const ask = page.getByRole("alertdialog", {
+    name: "Sign out without saving?",
+  })
+  await expect(ask).toContainText("“Evacuate node” was sent")
+  await ask.getByRole("button", { name: "Stay signed in" }).click()
+  await page
+    .getByRole("button", { name: "Open the request “Evacuate node”" })
+    .click()
+  await dialog.getByRole("button", { name: "Retry unchanged" }).click()
+  await expect(dialog).toContainText("draining")
+  expect(sent).toEqual([sent[0], sent[0], sent[0]])
+})
+
+test("the outcome of a Raft change stays when the change takes its button away", async ({
+  page,
+}) => {
+  let tries = 0
+  await open(page, "/fleets/main/raft/operations", {
+    ...operators,
+    "/raft/status": () => ({
+      ...raft["/raft/status"],
+      active: tries
+        ? null
+        : {
+            operation_id: id("7"),
+            phase: "running",
+            principal: "builder",
+            keep: [id("1"), id("2")],
+            converged: false,
+            terminal: null,
+            admitted_movements: 1,
+            applied_revision: 12001,
+            observed_revision: 12345,
+          },
+    }),
+    [`/raft/operations/${id("7")}/cancel`]: () =>
+      ++tries === 1 ? lost : { phase: "cancelled" },
+  })
+  const dialog = page.getByRole("dialog", { name: "Cancel topology operation" })
+  await page.getByRole("button", { name: "Cancel operation" }).click()
+  await dialog.getByRole("button", { name: "Submit" }).click()
+  await expect(page.getByText("No active topology operation")).toBeVisible()
+  await expect(dialog.getByRole("alert")).toContainText(
+    "The outcome is not known"
+  )
+  await page.keyboard.press("Escape")
+  await expect(dialog).toHaveCount(0)
+  await expect(
+    page.getByRole("button", { name: "Cancel operation" })
+  ).toHaveCount(0)
+  const notice = page
+    .getByRole("alert")
+    .filter({ hasText: "The outcome of a request is not known" })
+  await expect(notice).toContainText(`Operation: ${id("7")}`)
+  await notice.getByRole("button").click()
+  await dialog.getByRole("button", { name: "Retry unchanged" }).click()
+  await expect(dialog).toContainText("cancelled")
+  await page.keyboard.press("Escape")
+  await expect(dialog).toHaveCount(0)
+  await expect(notice).toHaveCount(0)
+})
+
+test("a Raft change that ends unseen is reported, but not after sign-out", async ({
+  page,
+}) => {
+  const answers = [hold(), hold()]
+  let tries = 0
+  await open(page, `/fleets/main/nodes?node=${id("2")}`, {
+    ...operators,
+    [`/raft/nodes/${id("2")}/evacuate`]: async () => {
+      await answers[tries++].released
+      return refuse(502, "The console got no answer.")
+    },
+  })
+  const dialog = page.getByRole("dialog", { name: "Evacuate node" })
+  const report = page.getByText(/^Evacuate node in fleet main: /)
+  await page.getByRole("button", { name: "Evacuate", exact: true }).click()
+  await dialog.getByRole("button", { name: "Submit" }).click()
+  await page.keyboard.press("Escape")
+  await page.getByRole("link", { name: "Groups & replicas" }).click()
+  await expect(heading(page, "Cell groups")).toBeVisible()
+  answers[0].release()
+  await expect(report).toHaveText(/the outcome is not known$/)
+
+  await page.goBack()
+  await page
+    .getByRole("button", { name: "Open the request “Evacuate node”" })
+    .click()
+  const asked = page.waitForRequest(/evacuate$/)
+  await dialog.getByRole("button", { name: "Retry unchanged" }).click()
+  const late = await asked
+  await page.keyboard.press("Escape")
+  await page.getByRole("button", { name: "Sign out" }).click()
+  await page.getByRole("button", { name: "Discard and sign out" }).click()
+  await expect(page.getByLabel("Dashboard access token")).toBeVisible()
+  // A message goes by itself after a while, so these do not wait for that.
+  await expect(report).toHaveCount(0, { timeout: 1000 })
+  answers[1].release()
+  await (await late.response())!.finished()
+  await drawn(page)
+  expect(await report.count()).toBe(0)
 })

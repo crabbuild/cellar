@@ -87,17 +87,8 @@ export function CronConfiguration({
           }),
         }
       ),
-    onSuccess: (reply) => {
-      toast.info(
-        reply.replayed
-          ? "Already recorded. Inspect Operations before retrying."
-          : "Schedule saved. Check node adoption below."
-      )
-      setDraft(null)
-      observations.reset()
-      void cache.invalidateQueries({ queryKey: [path] })
-    },
-    onError: useMissedFailure(`Schedule of ${application}`),
+    onSuccess: () => void cache.invalidateQueries({ queryKey: [path] }),
+    onError: useMissedFailure(fleet, `Schedule of ${application}`),
     onSettled: () =>
       void cache.invalidateQueries({
         queryKey: [fleetPath(fleet, "/operations")],
@@ -342,7 +333,19 @@ export function CronConfiguration({
         ]}
         confirm="Confirm schedule change"
         onConfirm={() => {
-          if (draft) save.mutate(draft)
+          if (draft)
+            save.mutate(draft, {
+              // Not after the operator left, because it speaks of this page.
+              onSuccess: (reply) => {
+                toast.info(
+                  reply.replayed
+                    ? "Already recorded. Inspect Operations before retrying."
+                    : "Schedule saved. Check node adoption below."
+                )
+                setDraft(null)
+                observations.reset()
+              },
+            })
           setConfirmation(false)
         }}
       >

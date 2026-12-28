@@ -1,8 +1,15 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 import { useQuery } from "@tanstack/react-query"
-import { request, fleetPath, type Operation } from "@/lib/api"
+import {
+  ApiError,
+  fleetPath,
+  outcomeUnknown,
+  request,
+  type Operation,
+} from "@/lib/api"
 import { newId } from "@/lib/ids"
+import { useMissedFailure } from "@/lib/resource"
 import { useSession } from "@/lib/session"
 
 export type Resource = {
@@ -150,6 +157,8 @@ export type EventReply<T = unknown> = {
   result?: T
   operation?: Operation | null
   failure?: string
+  /** The change was certainly not made, so it has no receipt. */
+  refused?: boolean
   replayed?: boolean
 }
 export type AuditPage = {
@@ -201,8 +210,27 @@ export async function eventRequest<T>(
     // Keep the client-chosen ID after a lost HTTP response. Never automatically resubmit a write.
     return {
       operation_id: operation,
-      failure: error instanceof Error ? error.message : "Write response lost",
+      failure: (error as Error).message,
+      refused: !outcomeUnknown(error as Error),
     } as EventReply<T>
+  }
+}
+/** Whether the reply to a change does not show that the change was made. */
+export const unproven = ({ failure, operation, result }: EventReply) =>
+  Boolean(failure) ||
+  (operation
+    ? !["succeeded", "accepted"].includes(operation.status)
+    : result == null)
+/** Like `useMissedFailure`, but for the reply to a change of an outbox or a stream. */
+export function useMissedReply(fleet: string, target: string) {
+  const missed = useMissedFailure(fleet, target)
+  return (reply: EventReply) => {
+    if (unproven(reply))
+      missed(
+        new ApiError(reply.failure ?? "No durable receipt came back.", 0, {
+          outcomeUnknown: !reply.refused,
+        })
+      )
   }
 }
 

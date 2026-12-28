@@ -29,7 +29,12 @@ import {
   Refresh,
   Status,
 } from "@/components/console-ui"
-import { RaftAction, RaftRead } from "@/components/raft-action"
+import {
+  RaftAction,
+  RaftRead,
+  RaftRequests,
+  RaftUnsettled,
+} from "@/components/raft-action"
 import { newId } from "@/lib/ids"
 import {
   catalogFact,
@@ -70,6 +75,14 @@ const transitionSteps = [
 
 export default function RaftOperations() {
   const { fleet = "" } = useParams()
+  return (
+    <RaftRequests fleet={fleet}>
+      <FleetWork fleet={fleet} />
+    </RaftRequests>
+  )
+}
+
+function FleetWork({ fleet }: { fleet: string }) {
   const status = useRaft<RaftStatus>(fleet, "/status")
   const inventory = useRaft<RaftInventory>(fleet, "/inventory?limit=1024")
   const data = inventory.data
@@ -87,9 +100,10 @@ export default function RaftOperations() {
           busy={status.isFetching || inventory.isFetching}
         />
       </PageHeading>
+      <RaftUnsettled />
       <Feedback query={status}>
         {status.data ? (
-          <TopologyStatus fleet={fleet} status={status.data} inventory={data} />
+          <TopologyStatus status={status.data} inventory={data} />
         ) : null}
       </Feedback>
       <LookupCard fleet={fleet} />
@@ -127,11 +141,9 @@ function OperationSummary({ value }: { value: RaftOperation }) {
 }
 
 function TopologyStatus({
-  fleet,
   status,
   inventory,
 }: {
-  fleet: string
   status: RaftStatus
   inventory?: RaftInventory
 }) {
@@ -152,7 +164,6 @@ function TopologyStatus({
             <h3 className="text-sm font-medium">Active operation</h3>
             <OperationSummary value={status.active} />
             <RaftAction
-              fleet={fleet}
               label="Cancel operation"
               icon={<Ban data-icon="inline-start" />}
               title="Cancel topology operation"
@@ -184,7 +195,6 @@ function TopologyStatus({
           </section>
         ) : null}
         <RaftAction
-          fleet={fleet}
           label="Begin topology operation"
           icon={<Play data-icon="inline-start" />}
           variant="default"
@@ -402,7 +412,6 @@ function NamespaceWork({
             {(["reserve", "publish", "archive"] as const).map((step) => (
               <RaftAction
                 key={step}
-                fleet={fleet}
                 label={step[0].toUpperCase() + step.slice(1)}
                 icon={<Sprout data-icon="inline-start" />}
                 title={`First group: ${step}`}
@@ -461,7 +470,6 @@ function NamespaceWork({
               ).map(([action, Icon, permission]) => (
                 <RaftAction
                   key={action}
-                  fleet={fleet}
                   label={action[0].toUpperCase() + action.slice(1)}
                   icon={<Icon data-icon="inline-start" />}
                   title={`Group ${short(target.group)}: ${action}`}
@@ -525,7 +533,6 @@ function NamespaceWork({
             {transitionSteps.map((step) => (
               <RaftAction
                 key={step}
-                fleet={fleet}
                 label={step}
                 icon={<Workflow data-icon="inline-start" />}
                 title={`Transition step: ${step}`}

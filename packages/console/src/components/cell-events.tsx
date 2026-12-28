@@ -53,6 +53,7 @@ import {
   exact,
   age,
   receiptResult,
+  useMissedReply,
   type Outbox,
   type Lane,
   type EventReply,
@@ -76,6 +77,7 @@ export function CellOutbox({ fleet, scope }: { fleet: string; scope: string }) {
     undefined,
     view === "lanes"
   )
+  const missed = useMissedReply(fleet, `Outbox of ${scope}`)
   const write = useMutation({
     mutationFn: ({ lane, reason }: { lane: Lane; reason: string }) =>
       eventRequest(
@@ -86,6 +88,7 @@ export function CellOutbox({ fleet, scope }: { fleet: string; scope: string }) {
         newId()
       ),
     onSuccess: (reply) => {
+      missed(reply)
       setOutcome(reply)
       setRetry(null)
       void page.refetch()

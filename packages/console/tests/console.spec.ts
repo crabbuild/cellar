@@ -1,7 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 import { readFileSync } from "node:fs"
-import { test, expect } from "@playwright/test"
+import { expect, test } from "./fixtures"
 
 const now = Date.now()
 const pageOf = (items: unknown[]) => ({

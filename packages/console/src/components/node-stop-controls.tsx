@@ -9,6 +9,7 @@ import { ConfirmDialog } from "@/components/confirm-dialog"
 import { StopReceiptView, type StopLocator } from "@/components/stop-receipt"
 import { fleetPath, request, type Node } from "@/lib/api"
 import { newId } from "@/lib/ids"
+import { useMissedFailure } from "@/lib/resource"
 import { useCan, useSession } from "@/lib/session"
 import { sentence } from "@/lib/status"
 
@@ -41,6 +42,7 @@ export function NodeStopControls({
           }),
         }
       ),
+    onError: useMissedFailure(fleet, `Stop of node ${node.id}`),
     onSettled: () => {
       void cache.invalidateQueries({
         queryKey: [fleetPath(fleet, "/operations")],

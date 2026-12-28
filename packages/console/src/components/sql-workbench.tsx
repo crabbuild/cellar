@@ -78,7 +78,7 @@ export default function SqlWorkbench({
 }) {
   const [target] = useState(currentTarget)
   const targetChanged = currentTarget.identity !== target.identity
-  const { token } = useSession()
+  const { token, workspaces } = useSession()
   const kept = JSON.stringify(["sql", target])
   const [tabs, setTabs] = useKept(`${kept} tabs`, initialTabs, unsentSql)
   const [active, setActive] = useKept(`${kept} active`, initialTabs[0].id)
@@ -146,13 +146,18 @@ export default function SqlWorkbench({
     [schemaQuery.data]
   )
   const busy = history.some(({ status }) => status === "running")
+  /** The keyboard and the browser beside the editor can ask while a statement runs. */
+  const occupied = () => {
+    if (!running.current && !busy) return false
+    toast.info("Another statement is still running. Run this one when it ends.")
+    return true
+  }
   const run = async (tab: string, sql: string, readonly: boolean) => {
     if (
-      running.current ||
-      busy ||
       targetChanged ||
       !sql.trim() ||
-      !(readonly ? canRead : canRead && canWrite)
+      !(readonly ? canRead : canRead && canWrite) ||
+      occupied()
     )
       return
     running.current = true
@@ -188,8 +193,11 @@ export default function SqlWorkbench({
         status: "succeeded",
         duration: isSqlResult(reply.result) ? reply.result.duration : undefined,
       })
-      if (!readonly) {
-        toast.success("SQL changes applied")
+      // The operator can be on another database's page by now.
+      if (!readonly && workspaces.open) {
+        toast.success(
+          `SQL changes applied to ${target.application} / ${target.binding} in fleet ${target.fleet}`
+        )
         void schemaQuery.refetch()
       }
     } catch (thrown) {
@@ -208,7 +216,7 @@ export default function SqlWorkbench({
   }
   const requestRun = (query: string) => {
     if (mode === "read") void run(current.id, query, true)
-    else setConfirmation({ tab: current.id, sql: query })
+    else if (!occupied()) setConfirmation({ tab: current.id, sql: query })
   }
   const createTab = (name?: string, sql = "", execute = false) => {
     if (tabs.length >= 10) {

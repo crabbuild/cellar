@@ -43,10 +43,8 @@ export function resourceRequest(
   )
 }
 
-/** Tells an operator who has left the page that a change they made there failed.
- * Otherwise they would take it for done. Pass the result to `onError`. */
-export function useMissedFailure(target: string) {
-  const { workspaces } = useSession()
+/** Whether the page is still there when an answer comes. */
+export function useShown() {
   const shown = useRef(false)
   useEffect(() => {
     shown.current = true
@@ -54,26 +52,43 @@ export function useMissedFailure(target: string) {
       shown.current = false
     }
   }, [])
+  return shown
+}
+
+/** Tells an operator who has left the page that a change they made there failed.
+ * Otherwise they would take it for done. Pass the result to `onError`. */
+export function useMissedFailure(fleet: string, target: string) {
+  const { workspaces } = useSession()
+  const shown = useShown()
   return (error: Error) => {
-    if (!shown.current && workspaces.open)
+    if (shown.current || !workspaces.open) return
+    const reason = sentence(error.message)
+    if (outcomeUnknown(error))
       toast.error(
-        `${target}: ${outcomeUnknown(error) ? "the outcome of your change is not known" : "your change was not made"}`,
-        { description: sentence(error.message) }
+        `${target} in fleet ${fleet}: the outcome of your change is not known`,
+        { description: `Error: ${reason}` }
       )
+    else
+      toast.error(`${target} in fleet ${fleet}: your change was not made`, {
+        description: reason,
+      })
   }
 }
 
 export function useResourceAction(target: ResourceTarget) {
   const { token } = useSession()
   const cache = useQueryClient()
-  const missed = useMissedFailure(`${target.application} / ${target.binding}`)
+  const missed = useMissedFailure(
+    target.fleet,
+    `${target.application} / ${target.binding}`
+  )
   return useMutation({
     mutationFn: (command: Record<string, unknown>) =>
       resourceRequest(token, target, command),
     retry: false,
-    // A query tab keeps its own result until the operator comes back.
+    // A failed query changed nothing, and its tab keeps the failure.
     onError: (error, command) => {
-      if (command.action !== "sql") missed(error)
+      if (!command.readonly) missed(error)
     },
     onSettled: () =>
       void cache.invalidateQueries({

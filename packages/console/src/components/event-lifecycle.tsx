@@ -32,6 +32,7 @@ import {
   cellEventsPath,
   eventRequest,
   receiptResult,
+  useMissedReply,
   type EventReply,
   type OutboxAction,
   type StreamAction,
@@ -61,9 +62,11 @@ export function SourceLifecycle({
   const allowed =
     session.grants[fleet]?.includes("operate") &&
     session.grants[fleet]?.includes("data_write")
+  const missed = useMissedReply(fleet, `Event source ${scope}`)
   const write = useMutation({
     mutationFn: (action: OutboxAction) => eventRequest(token, path, action),
     onSuccess: (reply) => {
+      missed(reply)
       setOutcome(reply)
       setKind(null)
       onChanged()
@@ -234,10 +237,12 @@ export function StreamLifecycle({
     administer &&
     session.grants[fleet]?.includes("operate") &&
     session.grants[fleet]?.includes("data_write")
+  const missed = useMissedReply(fleet, `Stream ${resource}`)
   const write = useMutation({
     mutationFn: (action: StreamAction) =>
       eventRequest(token, path, action, resource),
     onSuccess: (reply) => {
+      missed(reply)
       setOutcome(reply)
       setReview(false)
       onChanged()

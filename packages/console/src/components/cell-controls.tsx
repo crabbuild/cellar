@@ -53,7 +53,7 @@ export function CellControls({ fleet, cell }: { fleet: string; cell: Cell }) {
           }),
         }
       ),
-    onError: useMissedFailure(`Eviction of ${cell.scope}`),
+    onError: useMissedFailure(fleet, `Eviction of ${cell.scope}`),
     // A lost reply says nothing, so look at the cell again in any case.
     onSettled: () => {
       void cache.invalidateQueries({

@@ -1,5 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
+import { Fragment } from "react"
 import { useMutation } from "@tanstack/react-query"
 import { useParams, useSearchParams } from "react-router-dom"
 import { Radio } from "lucide-react"
@@ -29,7 +30,7 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { bytes, fleetPath, request, useApi, type Node } from "@/lib/api"
 import { useCan, useSession } from "@/lib/session"
-import { nodeConditions } from "@/lib/status"
+import { nodeConditions, sentence } from "@/lib/status"
 
 export default function NodePage() {
   const { fleet = "", id = "" } = useParams()
@@ -69,25 +70,20 @@ export default function NodePage() {
               <TabsTrigger value="observation">Raw record</TabsTrigger>
             </TabsList>
             <TabsContent value="overview" className="page-stack">
-              <Condition
-                fleet={fleet}
-                node={node}
-                observedAt={data.dataUpdatedAt}
-              />
-              <Load node={node} />
-              {node.load.linux_runtime ? (
-                <LinuxLoad load={node.load.linux_runtime} />
-              ) : null}
-              <NodeControls
-                key={`${node.id}@${node.generation}`}
-                fleet={fleet}
-                node={node}
-              />
-              <NodeCells
-                key={`cells:${node.id}@${node.generation}`}
-                fleet={fleet}
-                node={node}
-              />
+              {/* An answer about one process may not show under another. */}
+              <Fragment key={`${node.id}@${node.generation}`}>
+                <Condition
+                  fleet={fleet}
+                  node={node}
+                  observedAt={data.dataUpdatedAt}
+                />
+                <Load node={node} />
+                {node.load.linux_runtime ? (
+                  <LinuxLoad load={node.load.linux_runtime} />
+                ) : null}
+                <NodeControls fleet={fleet} node={node} />
+                <NodeCells fleet={fleet} node={node} />
+              </Fragment>
             </TabsContent>
             <TabsContent value="events">
               {can("data_read") ? (
@@ -130,9 +126,6 @@ function Condition({
         fleetPath(fleet, `/nodes/${encodeURIComponent(node.id)}/probe`),
         { method: "POST" }
       ),
-    onSuccess: () =>
-      toast.success("Signed probe confirmed this node is reachable"),
-    onError: (error: Error) => toast.error(error.message),
   })
   return (
     <Card>
@@ -146,7 +139,19 @@ function Condition({
           <Button
             variant="outline"
             disabled={probe.isPending}
-            onClick={() => probe.mutate()}
+            onClick={() =>
+              // Not after the operator left, because it speaks of this node.
+              probe.mutate(undefined, {
+                onSuccess: () =>
+                  toast.success(
+                    "Signed probe confirmed this node is reachable"
+                  ),
+                onError: (error) =>
+                  toast.error("The signed probe failed", {
+                    description: `Error: ${sentence(error.message)}`,
+                  }),
+              })
+            }
           >
             <Radio data-icon="inline-start" />
             {probe.isPending ? "Probing…" : "Run signed probe"}

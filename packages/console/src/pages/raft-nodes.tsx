@@ -39,7 +39,12 @@ import {
   Refresh,
   Status,
 } from "@/components/console-ui"
-import { RaftAction, RaftRead } from "@/components/raft-action"
+import {
+  RaftAction,
+  RaftRead,
+  RaftRequests,
+  RaftUnsettled,
+} from "@/components/raft-action"
 import { newId } from "@/lib/ids"
 import {
   catalogFact,
@@ -52,6 +57,14 @@ import {
 
 export default function RaftNodes() {
   const { fleet = "" } = useParams()
+  return (
+    <RaftRequests fleet={fleet}>
+      <EnrolledNodes fleet={fleet} />
+    </RaftRequests>
+  )
+}
+
+function EnrolledNodes({ fleet }: { fleet: string }) {
   const inventory = useRaft<RaftInventory>(fleet, "/inventory?limit=1024")
   const [search, setSearch] = useSearchParams()
   const selected = search.get("node")
@@ -65,7 +78,6 @@ export default function RaftNodes() {
       >
         {data ? (
           <RaftAction
-            fleet={fleet}
             label="Register node"
             icon={<Plus data-icon="inline-start" />}
             title="Register a node"
@@ -95,6 +107,7 @@ export default function RaftNodes() {
           busy={inventory.isFetching}
         />
       </PageHeading>
+      <RaftUnsettled />
       <Feedback query={inventory}>
         {data ? (
           <Card>
@@ -263,7 +276,6 @@ function NodeControls({
           <h3 className="text-sm font-medium">Capacity</h3>
           <div className="flex flex-wrap gap-2">
             <RaftAction
-              fleet={fleet}
               label="Qualify"
               icon={<ShieldCheck data-icon="inline-start" />}
               title="Qualify node capacity"
@@ -275,7 +287,6 @@ function NodeControls({
               disabled={!node.process}
             />
             <RaftAction
-              fleet={fleet}
               label="Activate"
               icon={<CheckCheck data-icon="inline-start" />}
               title="Activate node"
@@ -292,7 +303,6 @@ function NodeControls({
           <h3 className="text-sm font-medium">Maintenance</h3>
           <div className="flex flex-wrap gap-2">
             <RaftAction
-              fleet={fleet}
               label="Prepare maintenance"
               icon={<Wrench data-icon="inline-start" />}
               title="Prepare planned maintenance"
@@ -309,7 +319,6 @@ function NodeControls({
               disabled={!node.process}
             />
             <RaftAction
-              fleet={fleet}
               label="Maintenance step"
               icon={<CirclePower data-icon="inline-start" />}
               title="Advance maintenance"
@@ -332,7 +341,6 @@ function NodeControls({
               disabled={!node.operation}
             />
             <RaftAction
-              fleet={fleet}
               label="Cancel maintenance"
               icon={<Ban data-icon="inline-start" />}
               title="Cancel maintenance"
@@ -349,7 +357,6 @@ function NodeControls({
           <h3 className="text-sm font-medium">Evacuation and removal</h3>
           <div className="flex flex-wrap gap-2">
             <RaftAction
-              fleet={fleet}
               label="Evacuate"
               icon={<LogOut data-icon="inline-start" />}
               title="Evacuate node"
@@ -362,7 +369,6 @@ function NodeControls({
               disabled={node.state !== "Active"}
             />
             <RaftAction
-              fleet={fleet}
               label="Cancel evacuation"
               icon={<Ban data-icon="inline-start" />}
               title="Cancel evacuation"
@@ -378,7 +384,6 @@ function NodeControls({
               disabled={!node.operation}
             />
             <RaftAction
-              fleet={fleet}
               label="Prepare removal"
               icon={<ShieldCheck data-icon="inline-start" />}
               title="Prepare removal"
@@ -390,7 +395,6 @@ function NodeControls({
               disabled={!node.operation}
             />
             <RaftAction
-              fleet={fleet}
               label="Stop"
               icon={<Power data-icon="inline-start" />}
               title="Stop the finalized node"
@@ -406,7 +410,6 @@ function NodeControls({
               disabled={!node.operation}
             />
             <RaftAction
-              fleet={fleet}
               label="Remove"
               icon={<Trash2 data-icon="inline-start" />}
               title="Remove node"

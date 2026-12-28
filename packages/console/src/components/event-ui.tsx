@@ -45,6 +45,8 @@ import {
   exact,
   cleanupPending,
   receiptResult,
+  unproven,
+  useMissedReply,
 } from "@/lib/events"
 
 /** A time in milliseconds, as the event API sends it: a decimal string. */
@@ -178,25 +180,22 @@ export function EventOutcome({
   const accepted =
     cleanupPending(verified ? check.data : reply?.result) ||
     (!verified && reply?.operation?.status === "accepted")
-  const unknown =
-    !verified &&
-    (reply?.failure ||
-      (reply?.operation
-        ? !["succeeded", "accepted"].includes(reply.operation.status)
-        : reply?.result == null))
+  // Only a change that never went out ends in an error. A lost reply has an ID.
+  const refused = !reply || Boolean(reply.refused)
+  const unknown = !refused && !verified && unproven(reply)
   return (
     <div className="space-y-3" aria-live="polite">
       <Alert
         variant={
-          !verified && (error || reply?.failure) ? "destructive" : "default"
+          refused || (!verified && reply.failure) ? "destructive" : "default"
         }
       >
-        {unknown || error ? <AlertCircle /> : <CheckCircle2 />}
+        {refused || unknown ? <AlertCircle /> : <CheckCircle2 />}
         <AlertTitle>
-          {unknown
-            ? "Outcome needs verification"
-            : error
-              ? "Request could not be verified"
+          {refused
+            ? "The change was not made"
+            : unknown
+              ? "Outcome needs verification"
               : accepted
                 ? "Change accepted · cleanup in progress"
                 : "Change confirmed"}
@@ -211,7 +210,7 @@ export function EventOutcome({
                 (reply?.replayed
                   ? "This operation was already recorded. It was not dispatched again."
                   : "The owning cell returned a durable receipt."))}
-          {id && (
+          {id && !refused && (
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <code className="break-all">{id}</code>
               <CopyValue value={id} />
@@ -430,6 +429,7 @@ function ResumeSourceCleanup({
     session.grants[fleet]?.includes("operate") &&
     session.grants[fleet]?.includes("data_write")
   const [review, setReview] = useState(false)
+  const missed = useMissedReply(fleet, `Event source ${scope}`)
   const write = useMutation({
     mutationFn: async () => {
       const value = receipt as Record<string, unknown>
@@ -457,7 +457,10 @@ function ResumeSourceCleanup({
         true
       )
     },
-    onSuccess: () => setReview(false),
+    onSuccess: (reply) => {
+      missed(reply)
+      setReview(false)
+    },
   })
   if (
     !cleanupPending(receipt) ||

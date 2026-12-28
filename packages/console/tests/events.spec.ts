@@ -1,6 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-import { test, expect, type Page } from "@playwright/test"
+import type { Page } from "@playwright/test"
+import { expect, test } from "./fixtures"
 
 const resource = {
   tenant: "team",
@@ -664,6 +665,75 @@ test("an expired outbox cursor has a first-page recovery action", async ({
   expect(
     calls.filter((call) => call.body.action.cursor === "lane-page-2")
   ).toHaveLength(1)
+})
+
+test("a later page that fails keeps the way back to the first one", async ({
+  page,
+}) => {
+  await setup(page)
+  await page.route("**/streams/orders/EVENTS/action", async (route) => {
+    const { action } = route.request().postDataJSON()
+    if (!["subscriptions", "sources", "read"].includes(action.kind))
+      await route.fallback()
+    else if (action.cursor)
+      await route.fulfill({ status: 400, json: { error: "Expired cursor" } })
+    else
+      await route.fulfill({
+        json: { result: { records: [], cursor: "later", next: "2", end: "9" } },
+      })
+  })
+  const failed = page.getByRole("alert").filter({ hasText: "Expired cursor" })
+  for (const [view, next, first] of [
+    ["subscriptions", "Next subscriptions", "First page"],
+    ["sources", "Next producers", "First page"],
+    ["events", "Next events", "Earliest page"],
+  ]) {
+    await open(page, `/fleets/main/streams/orders/EVENTS?view=${view}`)
+    await page.getByRole("button", { name: next }).click()
+    await expect(failed).toBeVisible()
+    await page.getByRole("button", { name: first }).click()
+    await expect(failed).toHaveCount(0)
+    await expect(page.getByRole("button", { name: next })).toBeEnabled()
+  }
+})
+
+test("a refused event change is not called unknown, and one that fails unseen is reported", async ({
+  page,
+}) => {
+  await setup(page)
+  let answer = () => {}
+  let tries = 0
+  await page.route("**/cells/Order%3Aone/outbox", async (route) => {
+    if (route.request().postDataJSON().action.kind !== "retry")
+      return route.fallback()
+    if (++tries === 2) await new Promise<void>((resolve) => (answer = resolve))
+    await route.fulfill({ status: 403, json: { error: "Not permitted." } })
+  })
+  await open(page, "/fleets/main/outboxes")
+  await page.getByRole("link", { name: "Order:one", exact: true }).click()
+  const retry = async () => {
+    await page.getByRole("button", { name: "Retry lane" }).click()
+    await page.getByLabel("Reason", { exact: true }).fill("Grant restored")
+    await page.getByRole("button", { name: "Apply change" }).click()
+  }
+  await retry()
+  const outcome = page.getByRole("alert").filter({ hasText: "Not permitted." })
+  await expect(outcome).toContainText("The change was not made")
+  // Nothing went out, so there is no receipt to look for.
+  await expect(page.getByRole("button", { name: "Check receipt" })).toHaveCount(
+    0
+  )
+
+  await retry()
+  await expect.poll(() => tries).toBe(2)
+  await page.goBack()
+  await expect(outcome).toHaveCount(0)
+  answer()
+  await expect(
+    page.getByText(
+      "Outbox of Order:one in fleet main: your change was not made"
+    )
+  ).toBeVisible()
 })
 
 test("stream backing cells expose event state without an unsupported source outbox", async ({

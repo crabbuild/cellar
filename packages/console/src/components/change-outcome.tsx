@@ -26,13 +26,15 @@ export function ChangePending() {
 /** Why a change failed, and whether it can have happened anyway. */
 export function ChangeFailure({
   error,
+  unknown = outcomeUnknown(error),
   children,
 }: {
   error: Error
+  /** Set it if an earlier try of the same change can have happened. */
+  unknown?: boolean
   /** How to go on, when there is something better than to look at the result. */
   children?: ReactNode
 }) {
-  const unknown = outcomeUnknown(error)
   const record = error instanceof ApiError ? error.operation : undefined
   return (
     <Alert variant="destructive">

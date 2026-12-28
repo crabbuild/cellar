@@ -68,6 +68,7 @@ import {
   exact,
   age,
   receiptResult,
+  useMissedReply,
   type Resource,
   type Stats,
   type Subscription,
@@ -163,16 +164,16 @@ function ResolvedStream({
           activation state; the deployed binding’s current grant authorizes
           subsequent operations.
         </EventNotice>
-        <Feedback query={catalog}>
-          <Card>
-            <CardHeader>
-              <CardTitle>Resolve {event.resource.name}</CardTitle>
-              <CardDescription>
-                {event.resource.tenant} / {event.resource.application} · up to
-                50 catalog entries per page
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-4">
+        <Card>
+          <CardHeader>
+            <CardTitle>Resolve {event.resource.name}</CardTitle>
+            <CardDescription>
+              {event.resource.tenant} / {event.resource.application} · up to 50
+              catalog entries per page
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <Feedback query={catalog}>
               {candidates.length ? (
                 candidates.map((entry) => (
                   <div
@@ -205,29 +206,29 @@ function ResolvedStream({
                   description="Continue through the catalog, or check deployment activation and the declared name. A declaration alone does not prove that a stream is active."
                 />
               )}
-              <div className="flex gap-2">
-                <Button
-                  variant="outline"
-                  disabled={!cursor}
-                  onClick={() => setCursor(null)}
-                >
-                  First page
-                </Button>
-                <Button
-                  variant="outline"
-                  disabled={!catalog.data?.cursor}
-                  onClick={() => setCursor(catalog.data!.cursor)}
-                >
-                  Next catalog page
-                </Button>
-                <Refresh
-                  busy={catalog.isFetching}
-                  onClick={() => void catalog.refetch()}
-                />
-              </div>
-            </CardContent>
-          </Card>
-        </Feedback>
+            </Feedback>
+            <div className="flex gap-2">
+              <Button
+                variant="outline"
+                disabled={!cursor}
+                onClick={() => setCursor(null)}
+              >
+                First page
+              </Button>
+              <Button
+                variant="outline"
+                disabled={!catalog.data?.cursor}
+                onClick={() => setCursor(catalog.data!.cursor)}
+              >
+                Next catalog page
+              </Button>
+              <Refresh
+                busy={catalog.isFetching}
+                onClick={() => void catalog.refetch()}
+              />
+            </div>
+          </CardContent>
+        </Card>
       </div>
     )
   return (
@@ -619,33 +620,33 @@ function EventReader({ path, resource }: { path: string; resource: string }) {
                 description="Try the earliest retained page. A cursor before the retention boundary is rejected; no checkpoint is advanced."
               />
             ))}
-          <div className="flex flex-wrap gap-2">
-            <Button
-              variant="outline"
-              disabled={!cursor}
-              onClick={() => {
-                setCursor(null)
-                setInput("")
-                setPayload(false)
-                setSelected(null)
-              }}
-            >
-              Earliest page
-            </Button>
-            <Button
-              variant="outline"
-              disabled={!data.data || data.data.next === data.data.end}
-              onClick={() => {
-                setCursor(data.data!.cursor)
-                setInput(data.data!.cursor)
-                setPayload(false)
-                setSelected(null)
-              }}
-            >
-              Next events
-            </Button>
-          </div>
         </Feedback>
+        <div className="flex flex-wrap gap-2">
+          <Button
+            variant="outline"
+            disabled={!cursor}
+            onClick={() => {
+              setCursor(null)
+              setInput("")
+              setPayload(false)
+              setSelected(null)
+            }}
+          >
+            Earliest page
+          </Button>
+          <Button
+            variant="outline"
+            disabled={!data.data || data.data.next === data.data.end}
+            onClick={() => {
+              setCursor(data.data!.cursor)
+              setInput(data.data!.cursor)
+              setPayload(false)
+              setSelected(null)
+            }}
+          >
+            Next events
+          </Button>
+        </div>
         {selected && (
           <Sheet
             open
@@ -718,6 +719,7 @@ function Subscriptions({
     { kind: "subscriptions", cursor, limit: 25 },
     resource
   )
+  const missed = useMissedReply(fleet, `Stream ${resource}`)
   const write = useMutation({
     mutationFn: ({
       action,
@@ -735,6 +737,7 @@ function Subscriptions({
         resource
       ),
     onSuccess: (reply) => {
+      missed(reply)
       setOutcome(reply)
       setChange(null)
       setSelected(null)
@@ -879,23 +882,23 @@ function Subscriptions({
                   description="Subscriptions are declared and created by the application’s stream configuration."
                 />
               ))}
-            <div className="flex gap-2">
-              <Button
-                variant="outline"
-                disabled={!cursor}
-                onClick={() => setCursor(null)}
-              >
-                First page
-              </Button>
-              <Button
-                variant="outline"
-                disabled={!data.data?.cursor}
-                onClick={() => setCursor(data.data!.cursor)}
-              >
-                Next subscriptions
-              </Button>
-            </div>
           </Feedback>
+          <div className="flex gap-2">
+            <Button
+              variant="outline"
+              disabled={!cursor}
+              onClick={() => setCursor(null)}
+            >
+              First page
+            </Button>
+            <Button
+              variant="outline"
+              disabled={!data.data?.cursor}
+              onClick={() => setCursor(data.data!.cursor)}
+            >
+              Next subscriptions
+            </Button>
+          </div>
         </CardContent>
       </Card>
       {selected && (
@@ -1072,23 +1075,23 @@ function Producers({
                 description="A producer appears after this destination accepts its first event."
               />
             ))}
-          <div className="flex gap-2">
-            <Button
-              variant="outline"
-              disabled={!cursor}
-              onClick={() => setCursor(null)}
-            >
-              First page
-            </Button>
-            <Button
-              variant="outline"
-              disabled={!data.data?.cursor}
-              onClick={() => setCursor(data.data!.cursor)}
-            >
-              Next producers
-            </Button>
-          </div>
         </Feedback>
+        <div className="flex gap-2">
+          <Button
+            variant="outline"
+            disabled={!cursor}
+            onClick={() => setCursor(null)}
+          >
+            First page
+          </Button>
+          <Button
+            variant="outline"
+            disabled={!data.data?.cursor}
+            onClick={() => setCursor(data.data!.cursor)}
+          >
+            Next producers
+          </Button>
+        </div>
       </CardContent>
     </Card>
   )

@@ -60,7 +60,7 @@ export function NodeControls({ fleet, node }: { fleet: string; node: Node }) {
   const cache = useQueryClient()
   const [live, setLive] = useState<Live | null>(null)
   const [confirmation, setConfirmation] = useState<Action | null>(null)
-  const missed = useMissedFailure(node.id)
+  const missed = useMissedFailure(fleet, `Node ${node.id}`)
   const mutation = useMutation({
     mutationFn: (action: Action) =>
       request<ResourceReply>(

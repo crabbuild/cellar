@@ -70,7 +70,7 @@ const EXPORT_LIMIT = 5000
 export default function Operations() {
   const { fleet = "" } = useParams()
   const phone = useIsMobile()
-  const { token } = useSession()
+  const { token, workspaces } = useSession()
   const [params, setParams] = useSearchParams()
   const [selected, setSelected] = useState<Operation | null>(null)
   const view = views.find((item) => item.id === params.get("view")) ?? views[0]
@@ -126,11 +126,13 @@ export default function Operations() {
         )
         all.push(...reply.items)
         next = reply.next_cursor
-      } while (next && all.length < EXPORT_LIMIT)
+      } while (next && all.length < EXPORT_LIMIT && workspaces.open)
       // The operator can be on another fleet's page by the time this ends.
       return { name: `${fleet}-operations.csv`, all, more: next !== null }
     },
     onSuccess: ({ name, all, more }) => {
+      // Whoever sits here after a sign-out must not get the file.
+      if (!workspaces.open) return
       download(name, operationsCsv(all), "text/csv")
       toast.success(
         more
@@ -138,7 +140,9 @@ export default function Operations() {
           : `Exported ${counted(all.length, "operation")}`
       )
     },
-    onError: (error) => toast.error(`Export failed. ${error.message}`),
+    onError: (error) => {
+      if (workspaces.open) toast.error(`Export failed. ${error.message}`)
+    },
   })
 
   return (

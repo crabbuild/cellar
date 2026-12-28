@@ -109,7 +109,7 @@ because it can return rows.
 | Wrong target | Node controls name the process they were shown for. A restarted node refuses them. |
 | Acceptance | `accepted` means that a node took the request. Only a final receipt means that the work is done. |
 | Change under way | The page says so until the result arrives. A change that fails after the operator left the page is reported on the page they are on. |
-| Lost reply | The page says that the outcome is not known, and links to the operation log. It never calls the change a failure. |
+| Lost reply | The page says that the outcome is not known, links to the operation log, and never calls the change a failure. A Raft request stays on its page, ready to retry unchanged. |
 | Failed read | The page says that it could not load, and names the records that it could not read. It never shows a gap as an empty fleet. |
 | Auto-refresh | Off until you choose it. It repeats only fleet records, so an open page never starts a cold cell. |
 | Credentials | The browser keeps the token in memory only. The console stores a hash. |
