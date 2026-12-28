@@ -1734,10 +1734,14 @@ pub(crate) async fn recover_selected(
         .store
         .fail_recovery_record_confirmation
         .store(true, Ordering::Release);
-    let unknown = Box::pin(
-        recovery_control
-            .fence_selected_transition_recovery(principal, &portable, &authority, TIMEOUT),
-    )
+    // This call also runs the fence program, stops every node and deletes its
+    // disk. A busy machine needs more time for that than for one operation.
+    let unknown = Box::pin(recovery_control.fence_selected_transition_recovery(
+        principal,
+        &portable,
+        &authority,
+        TIMEOUT * 4,
+    ))
     .await;
     ensure!(
         matches!(&unknown, Err(failure) if failure.code == RaftFleetFailureCode::Unavailable)
