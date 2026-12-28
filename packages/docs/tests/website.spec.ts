@@ -178,7 +178,8 @@ test("read without scripts", async ({ browser, baseURL }) => {
   );
   await page.close();
 });
-test("accessibility scan", async ({ page }) => {
+// Give each axe scan its own timeout and failure trace on slower CI runners.
+test.describe("accessibility scan", () => {
   for (const path of [
     "/",
     "/docs/",
@@ -191,16 +192,16 @@ test("accessibility scan", async ({ page }) => {
     "/docs/architecture/multi-raft/",
     "/docs/examples/",
   ]) {
-    await page.goto(path);
-    const { violations } = await new AxeBuilder({ page })
-      .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"])
-      .analyze();
-    expect
-      .soft(
+    test(path, async ({ page }) => {
+      await page.goto(path);
+      const { violations } = await new AxeBuilder({ page })
+        .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"])
+        .analyze();
+      expect(
         violations.map((v) => [v.id, v.nodes.map((n) => n.target).slice(0, 4)]),
         path,
-      )
-      .toEqual([]);
+      ).toEqual([]);
+    });
   }
 });
 
