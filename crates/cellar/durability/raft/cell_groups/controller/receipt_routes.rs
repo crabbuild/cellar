@@ -64,13 +64,17 @@ pub(super) async fn execute(
         };
         match result {
             Ok(response) => return Ok(response),
+            // A full replica is still the right one, on this node as on a remote
+            // leader. Immediate retries would spend every attempt before its
+            // admitted work releases capacity.
             Err(error)
                 if routed
                     && ordinal < invocation.maximum_attempts()
-                    && matches!(
-                        error.refusal(),
-                        Some(CommandFailure::NotLeader { .. } | CommandFailure::Overloaded)
-                    ) =>
+                    && (error.is_overloaded()
+                        || matches!(
+                            error.refusal(),
+                            Some(CommandFailure::NotLeader { .. } | CommandFailure::Overloaded)
+                        )) =>
             {
                 invocation
                     .retry_leader(shared.limits.retry_interval_ms)
