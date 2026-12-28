@@ -180,6 +180,24 @@ impl SyncInfo {
     }
 }
 
+/// Whether the chain can miss a commit from before the read lock was last taken.
+///
+/// The WAL keeps every later commit for the next cut. Under that lock SQLite
+/// restarts it at most once, and only while it has nothing newer than the lock.
+#[derive(Clone, Copy)]
+enum Gap {
+    /// Only a look at the WAL can tell. This process has not captured yet, or a
+    /// seed has replaced its last cut.
+    Unknown,
+    /// It can, if the WAL no longer has this header. The lock was given up since.
+    /// Another connection can have copied the commit into the database and
+    /// restarted the WAL. The WAL then has no trace of it, and only a whole
+    /// image covers it.
+    Open([u8; WAL_HEADER_SIZE]),
+    /// It cannot. If the WAL restarted, it has everything since the last cut.
+    Closed,
+}
+
 /// Databases larger than this many pages (4 MiB at 4 KiB) must outgrow
 /// themselves in the WAL before a TRUNCATE checkpoint, since the checkpoint
 /// ends in a boundary image of the whole database. Smaller ones keep the
@@ -461,11 +479,7 @@ pub struct Db {
     /// kept counting, so a Queue owner paid a writer barrier, a sealing
     /// write, and a fresh LTX per round until a restart succeeded.
     checkpointed_wal_offset: i64,
-    /// The WAL header from before the read lock was last given up, for as long
-    /// as a commit from that time may lack a cut. Another connection can copy
-    /// such a commit into the database and restart the WAL. The WAL then has no
-    /// trace of it, and only a whole image covers it.
-    unlocked_header: Option<[u8; WAL_HEADER_SIZE]>,
+    gap: Gap,
     /// The schema version `ensure_control_tables` last verified. The
     /// self-heal exists for a swept `sqlite_schema`, and any sweep bumps
     /// SQLite's schema version, so an unchanged version proves the tables
@@ -784,7 +798,7 @@ impl Db {
             last_synced_wal_offset: 0,
             last_db_pages: 0,
             checkpointed_wal_offset: 0,
-            unlocked_header: None,
+            gap: Gap::Unknown,
             verified_schema_version: None,
             last_l0_header: None,
             pos_cache: None,
@@ -1238,6 +1252,7 @@ impl Db {
         let sync = self.durability != CaptureDurability::Disposable;
         let _ = write_file_atomic(&self.host, &tmp_path, &local_path, data, sync)?;
         self.last_l0_header = None;
+        self.gap = Gap::Unknown;
         self.invalidate_pos_cache();
         Ok(())
     }
@@ -1286,6 +1301,7 @@ impl Db {
                 },
             ));
             self.pos_cache = Some(Pos::new(txid, 0));
+            self.gap = Gap::Unknown;
         } else {
             self.seed_l0_baseline(txid, txid, &baseline)?;
         }
@@ -1494,7 +1510,7 @@ impl Db {
         let phase = crate::host::telemetry_us();
         let synced = self.sync_inner(info, inline)?;
         if self.read_lock_held {
-            self.unlocked_header = None;
+            self.gap = Gap::Closed;
         }
         self.last_sync_timing.encode_write_us = crate::host::telemetry_us()
             .saturating_sub(phase)
@@ -1603,6 +1619,20 @@ impl Db {
         let salt1 = be_u32(&wal_hdr[16..]);
         let salt2 = be_u32(&wal_hdr[20..]);
         let salt_match = salt1 == hdr.wal_salt1 && salt2 == hdr.wal_salt2;
+
+        // The checks below infer from old frames whether a commit is missing. Here
+        // none is, even if a restarted WAL has overwritten those frames. Each
+        // restart adds one to the first salt.
+        let restarted_once = salt1 == hdr.wal_salt1.wrapping_add(1);
+        if matches!(self.gap, Gap::Closed) && (salt_match || restarted_once) {
+            if restarted_once {
+                info.offset = WAL_HEADER_SIZE as i64;
+                info.salt1 = salt1;
+                info.salt2 = salt2;
+            }
+            info.snapshotting = false;
+            return Ok(info);
+        }
 
         // Edge case: LTX represents the start of the WAL (WALOffset=32, WALSize=0).
         // Handle this before computing prev_wal_offset to avoid underflow
@@ -1952,7 +1982,7 @@ impl Db {
 
         // The read lock itself still allows one restart. So only a look after the
         // scan can tell that the WAL had every commit from before it.
-        if let Some(unlocked) = self.unlocked_header.filter(|_| !info.snapshotting) {
+        if let (Gap::Open(unlocked), false) = (self.gap, info.snapshotting) {
             let header = self.wal_header_bytes()?;
             if header != unlocked {
                 let reason = "WAL restarted during a failed checkpoint";
@@ -2445,7 +2475,7 @@ impl Db {
         let pragma = if mode == CheckpointMode::Passive {
             self.exec_passive_checkpoint_with_barrier(&mut hooks)?
         } else {
-            self.unlocked_header = Some(hdr);
+            self.gap = Gap::Open(hdr);
             self.exec_checkpoint(mode, hooks.unlocked.take())?
         };
         self.last_sync_timing.checkpoint_runs = 1;
@@ -2494,13 +2524,15 @@ impl Db {
                 db.sync_inner(info, None)?;
             } else {
                 // The checkpoint copied nothing that lacked a cut.
-                db.unlocked_header = None;
+                if let Gap::Open(_) = db.gap {
+                    db.gap = Gap::Unknown;
+                }
                 db.verify_and_sync(None, None)?;
             }
             Ok(())
         })?;
 
-        self.unlocked_header = None;
+        self.gap = Gap::Closed;
         self.synced_since_checkpoint = false;
         Ok(())
     }
@@ -2541,10 +2573,10 @@ impl Db {
             // Commits can land between the earlier sync and the barrier.
             db.verify_and_sync(None, None)?;
             run_hook(hooks.sealed.take());
-            // Only a read lock that does not come back leaves this set.
-            db.unlocked_header = Some(db.wal_header_bytes()?);
+            // Only a checkpoint that fails leaves the gap open.
+            db.gap = Gap::Open(db.wal_header_bytes()?);
             let pragma = db.exec_checkpoint(CheckpointMode::Passive, None)?;
-            db.unlocked_header = None;
+            db.gap = Gap::Closed;
             Ok(pragma)
         })
     }
