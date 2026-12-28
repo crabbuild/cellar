@@ -448,12 +448,15 @@ jobs:
           test "$(uname -m)" = "${{ matrix.arch }}"
           rustup toolchain install "$RUST_VERSION" --profile minimal
           python3 tools/qualification/unkernel/fetch.py
-          cargo test --release --locked -j2 -p cellar-container --features unkernel-wasmtime --test unkernel --no-run
+          # Serialize fat-LTO links for the integration harness and its binaries.
+          free -h
+          df -h .
+          /usr/bin/time -v cargo test --release --locked -j1 -p cellar-container --features unkernel-wasmtime --test unkernel --no-run
       - name: Check embedded files, managed handles and loopback gateway policy
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --release --locked -j2 -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+          cargo test --release --locked -j1 -p cellar-container --features unkernel-wasmtime --test unkernel -- \
             --ignored --exact --test-threads=1 embedded_wasmtime_without_node \
             gateway_dhcp_dns_tcp_udp_and_cell_policy workspaces::sandbox::sandbox_sdk_end_to_end \
             | tee "$RUNNER_TEMP/contracts.log"
@@ -462,7 +465,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --release --locked -j2 -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+          cargo test --release --locked -j1 -p cellar-container --features unkernel-wasmtime --test unkernel -- \
             --ignored --exact --nocapture workspaces::managed::load::managed_release_isolation_and_rollback \
             2>&1 | tee "$RUNNER_TEMP/managed.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/managed.log"
