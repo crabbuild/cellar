@@ -175,6 +175,43 @@ impl ManagedSession {
         self.0.slots.available_permits() == HANDLES
     }
 
+    /// Snapshot this offline VM into a new durable workspace without committing
+    /// or stopping the parent. A detached Linux task can continue independently
+    /// in each machine. Finish all host pipes and TCP handles before capture.
+    /// This also copies secrets and user-space random state. Only fork trusted
+    /// workloads. Inspect the destination after a lost acknowledgment.
+    pub async fn fork_live(&mut self, ctx: &Context, name: &str) -> Result<Workspace> {
+        super::super::volume::validate(name)?;
+        ensure!(self.quiescent(), "live process or TCP handle");
+        let live = &self.0;
+        let source = &live.workspace;
+        let commit = live
+            .checked(ctx, source.capture(ctx, &live.guest, live.base.clone()))
+            .await?;
+        // Revalidate after encoding. The source remains private and its
+        // committed generation stays untouched, even for a brand new session.
+        let authority = ctx.container_provider_authority()?;
+        authority.before_effect(ctx).await?;
+        let db = source.storage(ctx)?;
+        let head = source.head.fork_capture(&db, name, &commit)?;
+        db.sync().await?;
+        authority.check(ctx)?;
+        head.check(&db)?;
+        if let Some(g) = &source.provider.host.config.governor {
+            let mut metrics = g.metrics.lock().unwrap();
+            metrics.forks = metrics.forks.saturating_add(1);
+        }
+        Ok(Workspace {
+            provider: source.provider.clone(),
+            identity: source.identity.clone(),
+            domain: source.domain.clone(),
+            head,
+            warm: None,
+            stats: Some(commit.stats),
+            base: Arc::downgrade(&commit.base),
+        })
+    }
+
     /// Publish once. Failure consumes the private guest. After a lost
     /// acknowledgement, inspect the durable head before starting more work.
     pub async fn commit(self, ctx: &Context) -> Result<Workspace> {

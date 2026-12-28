@@ -159,6 +159,42 @@ pub(super) async fn invoke(provider: &Unkernel, ctx: &Context, phase: &str) -> R
             ensure!(sb.generation() == 2);
             sb.hibernate().await?;
         }
+        "sdk-live-fork" => {
+            let parent = provider.sandbox(ctx, "session-parent").await?;
+            let mut live = parent.session(Duration::from_secs(20)).await?;
+            let setup = r#"echo before >/tmp/state
+                VM_MARKER=live-fork sleep 3600 </dev/null >/dev/null 2>&1 &
+                echo $! >/tmp/pid"#;
+            let task = live.spawn(ctx, ["sh", "-ec", setup]).await?;
+            ensure!(live.fork_live(ctx, "session-child").await.is_err());
+            task.close_stdin(ctx).await?;
+            ensure!(task.wait(ctx).await? == 0);
+            let child = live.fork_live(ctx, "session-child").await?;
+            ensure!(child.generation() == 1 && !child.resident());
+            let change = live
+                .spawn(
+                    ctx,
+                    ["sh", "-ec", "kill $(cat /tmp/pid); echo after >/tmp/state"],
+                )
+                .await?;
+            ensure!(change.wait(ctx).await? == 0);
+            ensure!(live.fork_live(ctx, "session-child").await.is_err());
+            live.abort().await?;
+            let parent = provider.sandbox(ctx, "session-parent").await?;
+            ensure!(parent.generation() == 0);
+            parent.delete().await?;
+        }
+        "sdk-live-restart" => {
+            let mut child = provider.workspace(ctx, "session-child").await?;
+            ensure!(child.generation() == 1);
+            let check = r#"pid=$(cat /tmp/pid)
+                kill -0 "$pid"
+                tr '\000' '\n' <"/proc/$pid/environ" | grep -qx VM_MARKER=live-fork
+                cat /tmp/state"#;
+            let out = child.run(ctx, shell(check)).await?;
+            ensure!(out.exit_code == 0 && out.stdout == b"before\n");
+            child.delete(ctx).await?;
+        }
         "sdk-batch" => {
             let mut group = provider.sandbox(ctx, "batch").await?;
             ensure!(group.run_parallel(Vec::new()).await.is_err());
@@ -387,11 +423,12 @@ async fn sandbox_sdk_end_to_end() -> Result<()> {
             "sdk-stream",
             "sdk-errors",
             "sdk-file",
+            "sdk-live-fork",
             "sdk-batch",
             "sdk-connect",
             "sdk-continue",
         ][..],
-        &["sdk-restart", "sdk-disposable"],
+        &["sdk-live-restart", "sdk-restart", "sdk-disposable"],
     ] {
         let provider = provider(image.clone(), Duration::from_secs(15))?;
         let fixture = Fixture {

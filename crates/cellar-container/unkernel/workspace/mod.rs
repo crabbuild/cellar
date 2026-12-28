@@ -139,8 +139,8 @@ impl Workspace {
         self.head.generation
     }
 
-    /// Last checkpoint acknowledged through this handle. Newly claimed and
-    /// forked handles have no local measurements.
+    /// Last checkpoint acknowledged through this handle. Opening an existing
+    /// head or copying a committed head does not perform a new capture.
     pub fn last_checkpoint(&self) -> Option<CheckpointStats> {
         self.stats
     }
