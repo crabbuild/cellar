@@ -315,3 +315,53 @@
 .diagram .drawing-links a:hover {
   text-decoration: underline;
 }
+
+/* Keep the arrows still when the selected link has a longer explanation. */
+.diagram[data-system] .connection-copy {
+  font-weight: 650;
+  font-size: 16px;
+}
+.connection-explanation {
+  width: 100%;
+  font-size: 15px;
+  line-height: 1.4;
+  color: var(--muted);
+  text-wrap: balance;
+}
+.diagram[data-system] .trace-bar > span {
+  align-content: center;
+  min-height: 76px;
+}
+.diagram[data-mode="text"] .connection-explanation {
+  display: none;
+}
+@media (max-width: 620px) {
+  .diagram[data-system][data-mode="image"] .trace-bar {
+    grid-template-columns: 44px 1fr 44px;
+    row-gap: 10px;
+    padding: 12px;
+  }
+  .diagram[data-system][data-mode="image"] .trace-bar > span {
+    display: contents;
+  }
+  .diagram[data-system][data-mode="image"] .connection-index {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: center;
+  }
+  .diagram[data-system][data-mode="image"] .connection-copy,
+  .diagram[data-system][data-mode="image"] .connection-explanation {
+    grid-column: 1/-1;
+    text-align: center;
+  }
+  .diagram[data-system][data-mode="image"] .connection-explanation {
+    min-height: 4.2em;
+  }
+  .diagram[data-system][data-mode="image"] [data-hop="1"] {
+    grid-row: 1;
+    grid-column: 3;
+  }
+  .diagram[data-system][data-mode="text"] .trace-bar > span {
+    min-height: 0;
+  }
+}

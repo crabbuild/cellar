@@ -26,8 +26,10 @@ function follow(figure: HTMLElement, delta: number) {
   const detail = row.querySelector(".diagram-detail")?.textContent;
   figure.querySelector(".connection-index")!.textContent =
     i + 1 + " / " + rows.length;
+  const explanation = figure.querySelector(".connection-explanation");
+  if (explanation) explanation.textContent = detail ?? "";
   figure.querySelector(".connection-copy")!.textContent =
-    label + (detail ? " · " + detail : "");
+    label + (detail && !explanation ? " · " + detail : "");
   const image = figure.querySelector("img")!;
   figure
     .querySelector<HTMLElement>(".trace-bar")!
@@ -66,6 +68,10 @@ export function DiagramViewer() {
               ? compact
               : target.querySelector("[data-zoom]")!.getAttribute("href")!;
             image.setAttribute("width", width);
+            image.setAttribute(
+              "height",
+              small ? image.dataset.tall! : image.dataset.height!,
+            );
             image.src = src + new URL(image.src).hash;
           }
         }
@@ -111,9 +117,27 @@ export function DiagramViewer() {
       area.scrollTo(0, 0);
       setScale(1.5);
     }
+    function key(event: KeyboardEvent) {
+      if (
+        !(event.target instanceof Element) ||
+        event.altKey ||
+        event.ctrlKey ||
+        event.metaKey
+      )
+        return;
+      const trigger = event.target.closest("[data-hop]");
+      if (!trigger || !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+      event.preventDefault();
+      follow(
+        trigger.closest<HTMLElement>(".diagram")!,
+        event.key === "ArrowRight" ? 1 : -1,
+      );
+    }
+    document.addEventListener("keydown", key);
     document.addEventListener("click", click);
     return () => {
       resize.disconnect();
+      document.removeEventListener("keydown", key);
       document.removeEventListener("click", click);
     };
   }, []);

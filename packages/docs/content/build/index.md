@@ -4,13 +4,8 @@ Build a handler that returns the original result when a client repeats a command
 
 ## Reproduce a lost response
 
-```mermaid
-flowchart TD
-    A[Credit request] --> B{Stored receipt?}
-    B -->|No| C[Commit credit and receipt]
-    B -->|Yes| D{Same amount?}
-    D -->|Yes| E[Replay result]
-    D -->|No| F[409 Conflict]
+```diagram
+credit
 ```
 
 Start the [multi-tenant example](../../../../examples/multi-tenant/README.md) on its default port. In another terminal, use the local test credential to send a credit three times.

@@ -374,7 +374,14 @@ export default async function Docs({ params }: Props) {
       content: <Directory items={directory} filters={directory.length > 15} />,
     });
   }
-  if (!quickstarts) {
+  if (slug === "architecture") {
+    chapters.unshift({
+      id: "walkthrough",
+      icon: Boxes,
+      title: "Control and data planes",
+      content: walkthrough,
+    });
+  } else if (!quickstarts) {
     chapters.push({
       id: "walkthrough",
       icon: visual ? Play : Boxes,

@@ -23,14 +23,8 @@ Expect `cellar-native-counter`, `dev`, `native-counter` and `v1`. Record the pro
 
 ## Choose a rollout path
 
-```mermaid
-flowchart TD
-    A[Build package] --> B[Publish artifact]
-    B --> C[Install and verify]
-    C --> D[Start and recover]
-    D --> E{Ready?}
-    E -->|Yes| F[Admit traffic]
-    E -->|No| G[Hold rollout]
+```diagram
+rollout
 ```
 
 - For your first node, [build, publish and install](first-deployment.md) in staging and prove a restart with the same data.

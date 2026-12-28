@@ -49,7 +49,7 @@ port 3000. Restart it after changes to imported guides or the content inventory.
   and links to its revision and lines. Review the snippet in context when
   markers change.
 - [prepare.ts](scripts/prepare.ts) imports GitHub-flavored Markdown, resolves
-  links, renders code and Mermaid, and generates article data and search
+  links, renders code and diagrams, and generates article data and search
   indexes. Fumadocs resolves routes and provides the theme.
 - Put the task in the opening paragraph of a local guide, the action in a
   primitive definition or [the route introduction](content/introductions.ts)
@@ -57,19 +57,22 @@ port 3000. Restart it after changes to imported guides or the content inventory.
   titles and symbols on demand, then full text for the chosen section.
 - Register concept simulations in [visuals.tsx](components/visuals.tsx) or add
   an accessible, zoomable SVG in [diagrams.ts](content/diagrams.ts).
-- [The renderer](scripts/diagrams.ts) derives a text alternative from the
-  graph or sequence. For custom SVGs, write a title and description that
-  explain the decision. Narrow figures open in text mode when labels would
-  shrink below 12 pixels.
+- Describe component groups and directed connections in
+  [systems.ts](content/systems.ts). The SVG and the text alternative share
+  an ordered list of steps. Put the decision or condition in the step text.
+  Narrow figures open in text mode when labels would shrink below 12 pixels.
 - Use [the explorer](components/explorer.tsx) and
   [the offline flow definitions](../../tools/docs/build.py) for lifecycle
   diagrams with failure branches. Keep failure assumptions visible.
 
 ### Keep guides easy to scan
 
-Lead with a concrete task, a short explanation and an example. Use Mermaid
-fences for relationships and sequences. Diagrams are built as local SVGs and
-can be enlarged. Keep paths and labels short enough for a phone.
+Lead with a task and an example. Reserve Mermaid for sequences.
+
+- For local guides, put a key from [inline-flows.ts](content/inline-flows.ts)
+  or [systems.ts](content/systems.ts) in a `diagram` fence.
+- Match imported flows in source order in [article-flows.ts](content/article-flows.ts).
+  Preparation checks the source labels.
 
 [Reading layout](scripts/reading.ts) runs after indexing. It splits long
 paragraphs at sentence boundaries, groups extra detail, and adds filters to
@@ -82,7 +85,7 @@ diagrams, guide and source examples in reading order. Derive both
 static document so readers can follow links without JavaScript.
 
 The order, placement and limit diagrams have [dedicated layouts](scripts/feature-flows.ts).
-Keep labels and connections in the Mermaid source. The generator checks the
+Keep labels and connections in the flow definitions. The generator checks the
 endpoints and renders both screen sizes with the same step order.
 
 ### Simulations

@@ -182,8 +182,8 @@ test("illustrations target real pages and cover distinct primitive contracts", (
     assert.ok(diagram, slug);
     assert.ok(diagram.every(Boolean), slug);
     if (slug.startsWith("primitives/")) {
-      assert.ok(!charts.has(diagram[2]), slug);
-      charts.add(diagram[2]);
+      assert.ok(!charts.has(JSON.stringify(diagram[2])), slug);
+      charts.add(JSON.stringify(diagram[2]));
     }
   }
 });

@@ -8,14 +8,8 @@ The exact replica policy and disk placement determine what failures the deployme
 
 SQLite commits locally. Cellar captures the changes in LTX and tracks the required log position.
 
-```mermaid
-flowchart TD
-  A[Owner log] --> B[Installed followers]
-  A --> C[Bucket upload]
-  B -->|All required disks synced| D[Peer proof]
-  C -->|Position covered| E[Verify owner and epoch]
-  E -->|Match| F[Bucket proof]
-  E -->|Mismatch| G[Withhold success]
+```diagram
+fleet-proof
 ```
 
 Either proof can satisfy durability. The owner still needs authority to reply. The bucket upload continues even after a follower-backed reply.

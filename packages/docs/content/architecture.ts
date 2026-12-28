@@ -13,15 +13,6 @@ export const architecture: Record<string, Drawing> = {
       ["OTHER_COUNTERS", "OtherCounter · alice", "Separate count"],
     ],
   },
-  "decision-loop": {
-    columns: ["Input", "Executor", "Output"],
-    paths: [
-      ["Mailbox or timer", "Actor step", "Event"],
-      ["State + Event", "on_event", "State + effects"],
-      ["Effect", "Host adapter", "I/O completion"],
-      ["Completion + op ID", "Actor mailbox", "Next event"],
-    ],
-  },
   "workspace-crates": {
     columns: ["Integration", "Boundary", "Responsibility"],
     paths: [
@@ -59,15 +50,6 @@ export const architecture: Record<string, Drawing> = {
       ["Named cell", "Current owner", "Output gate"],
     ],
   },
-  "fleet-topology": {
-    columns: ["Origin", "Network path", "Destination"],
-    paths: [
-      ["Public request", "Ingress", "Any live node"],
-      ["Node A", "Peer forwarding", "Owner B"],
-      ["Owner B", "LTX append", "Follower C"],
-      ["Owner B", "Object upload", "Shared bucket"],
-    ],
-  },
   "team-delivery": {
     columns: ["Stage", "Check", "Handoff"],
     paths: [
@@ -75,16 +57,6 @@ export const architecture: Record<string, Drawing> = {
       ["Implementation", "Failure cases", "Qualification"],
       ["Qualification", "Release gates", "Staged rollout"],
       ["Live traffic", "Observe outcomes", "Review contract"],
-    ],
-  },
-  "event-delivery": {
-    columns: ["Component", "Durable action", "Result"],
-    paths: [
-      ["Source cell", "State + outbox", "Commit intent"],
-      ["Dispatcher", "Append event", "Stream record"],
-      ["Subscription", "Lease a batch", "Checkpoint held"],
-      ["Consumer cell", "Inbox + projection", "Sync storage"],
-      ["Proven effect", "ACK batch receipt", "Advance cursor"],
     ],
   },
   "filesystem-contract": {
@@ -104,15 +76,6 @@ export const architecture: Record<string, Drawing> = {
       ["JavaScript", "V8 adapter", "Bundled handler"],
       ["Node.js", "Node bridge", "Node handler"],
       ["Host call", "Event context", "Output gate"],
-    ],
-  },
-  "management-requests": {
-    columns: ["Actor", "Check", "Next boundary"],
-    paths: [
-      ["Browser", "Console session", "Management API"],
-      ["Management API", "Fleet permission", "Operation intent"],
-      ["Resource request", "Owner route", "Peer authentication"],
-      ["Current owner", "Cell authority", "Local state"],
     ],
   },
   "cell-group-architecture": {

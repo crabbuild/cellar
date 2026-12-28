@@ -13,12 +13,8 @@ Trace one request through logs, health checks and storage evidence to decide how
 
 ## Read a shutdown report
 
-```mermaid
-flowchart TD
-    A[Stop ingress] --> B[Drain accepted work]
-    B --> C[Quiesce the log]
-    C --> D[Close local durability]
-    D --> E[Check shutdown report]
+```diagram
+stop
 ```
 
 Start the [embedded host](../../../../examples/embedded-node/README.md), increment its counter, wait for the response, then stop with Ctrl-C. Find the following fields in the final output.

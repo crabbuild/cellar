@@ -86,6 +86,13 @@ for (const route of routes) {
     )
       errors.add("Navigation loops back to " + route);
   }
+  $("figure > details").each((_, el) => {
+    if (
+      $(el).children("summary").text() === "Diagram source" &&
+      !/^sequenceDiagram\b/.test($(el).find("code").text().trim())
+    )
+      errors.add("Only sequences may use Mermaid on " + route);
+  });
   $('img[src^="/library/"][src$=".svg"]').each((_, element) => {
     const img = $(element);
     const src = img.attr("src");

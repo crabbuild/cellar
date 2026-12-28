@@ -1,16 +1,35 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 // Rendered to static SVG by the content build. Share only where an example
 // demonstrates the same contract as its primitive.
-type Diagram = [caption: string, alt: string, source: string];
+import { systems, type SystemMap } from "./systems.ts";
+export type Connection = [
+  from: string,
+  to: string,
+  label?: string,
+  direction?: "↔" | "←" | "—",
+];
+export type Flow = Connection[];
+export type Sequence = `sequenceDiagram${string}`;
+type Diagram = [
+  caption: string,
+  alt: string,
+  source: Sequence | Flow | SystemMap,
+];
 const guides: Record<string, Diagram> = {
+  architecture: [
+    systems.runtime.title,
+    "Ownership and liveness govern admission. The owner runs the handler and holds the response until a proof covers the write.",
+    systems.runtime,
+  ],
   "primitives/cell-queue": [
     "One cell owns both the job and its result",
     "The order and job commit together. Expiring a lease permits another attempt. Acknowledgement commits with the invoice.",
-    `graph TD
- A[Order transaction] -->|enqueue_at| B[Pending job]
- B --> C[Lease pending job]
- C -->|Lease expires| B
- C --> D[Save invoice and acknowledge]`,
+    [
+      ["Order transaction", "Pending job", "enqueue_at"],
+      ["Pending job", "Lease pending job"],
+      ["Lease pending job", "Pending job", "Lease expires"],
+      ["Lease pending job", "Save invoice and acknowledge"],
+    ],
   ],
   "primitives/handlers": [
     "How an event reaches application code",
@@ -24,27 +43,29 @@ const guides: Record<string, Diagram> = {
   "primitives/cells": [
     "Two aliases, one counter",
     "COUNTERS and COUNTER_ALIAS share the Counter named demo. OTHER_COUNTERS resolves demo in a separate class with its own SQLite count.",
-    `graph TD
- A[COUNTERS] --> C[Counter]
- B[COUNTER_ALIAS] --> C
- E[OTHER_COUNTERS] --> F[OtherCounter]
- C -->|get_by_name| D[Counter · demo]
- F -->|get_by_name| G[OtherCounter · demo]
- D --> H[(Shared count)]
- G --> I[(Separate count)]`,
+    [
+      ["COUNTERS", "Counter"],
+      ["COUNTER_ALIAS", "Counter"],
+      ["OTHER_COUNTERS", "OtherCounter"],
+      ["Counter", "Counter · demo", "get_by_name"],
+      ["OtherCounter", "OtherCounter · demo", "get_by_name"],
+      ["Counter · demo", "Shared count"],
+      ["OtherCounter · demo", "Separate count"],
+    ],
   ],
   "primitives/consensus": [
     "Commands change state. Queries pin a version.",
     "A command updates a private image. A reply requires publication and a matching receipt. A query runs against the version its read policy admits.",
-    `graph TD
- A[Command ID + input] --> B[on_command]
- B --> C[Propose private changes]
- C -->|Majority| D[Commit and apply]
- D --> E[Publish cell version]
- E --> F[Check receipt and proof]
- Q[Query + read policy] --> R[Check read authority]
- R --> S[Pin admitted image]
- S --> T[on_query]`,
+    [
+      ["Command ID + input", "on_command"],
+      ["on_command", "Propose private changes"],
+      ["Propose private changes", "Commit and apply", "Majority"],
+      ["Commit and apply", "Publish cell version"],
+      ["Publish cell version", "Check receipt and proof"],
+      ["Query + read policy", "Check read authority"],
+      ["Check read authority", "Pin admitted image"],
+      ["Pin admitted image", "on_query"],
+    ],
   ],
   "primitives/rpc": [
     "POST /rpc/alpha · counter example",
@@ -74,45 +95,39 @@ const guides: Record<string, Diagram> = {
   "primitives/limits": [
     "Where work meets a limit",
     "Host admission gates the invocation. Nested work can hit its own budget after a local change.",
-    `graph TD
- A{Request admitted?} -->|No| B[Overload]
- A -->|Yes| C[Handler changes state]
- C --> D{Subrequest budget?}
- D -->|Available| E[Call service]
- D -->|Exhausted| F[Check saved changes]`,
+    [
+      ["Request admitted?", "Overload", "No"],
+      ["Request admitted?", "Handler changes state", "Yes"],
+      ["Handler changes state", "Subrequest budget?"],
+      ["Subrequest budget?", "Call service", "Available"],
+      ["Subrequest budget?", "Check saved changes", "Exhausted"],
+    ],
   ],
   "primitives/storage": [
     "One activation owns the handle",
     "Key and SQL operations through local storage share the activation’s SQLite database.",
-    `graph TD
- A[Active cell] -->|context.storage| B[Storage handle]
- B -->|get_json| C[JSON values]
- B -->|sql| D[SQL rows]
- C --> E[(Cell SQLite)]
- D --> E`,
+    [
+      ["Active cell", "Storage handle", "context.storage"],
+      ["Storage handle", "JSON values", "get_json"],
+      ["Storage handle", "SQL rows", "sql"],
+      ["JSON values", "Cell SQLite"],
+      ["SQL rows", "Cell SQLite"],
+    ],
   ],
   "primitives/cell-storage": [
     "Which writes share a transaction?",
     "The cell transaction covers opted-in local KV and SQL. Bound storage has a separate owner.",
-    `graph TD
- H[Handler] --> T[Cell transaction]
- T -->|tx.kv| A[Local KV]
- T -->|tx.sql| B[Local SQL]
- T -->|tx.fs| F[Local files]
- F --> C
- A --> C[(Cell SQLite)]
- B --> C
- H --> D[Binding]
- D --> E[(External database)]`,
+    systems.storage,
   ],
   "primitives/event-log": [
     "Reading within retained history",
     "A valid cursor returns a bounded page and continuation. An expired cursor requires resynchronization.",
-    `graph TD
- A[Opaque cursor] -->|event_log| B{Inside retained history?}
- B -->|Yes| C[Read one page]
- C --> D[Next cursor]
- B -->|No| E[Resync from state]`,
+    [
+      ["Opaque cursor", "Inside retained history?", "event_log"],
+      ["Inside retained history?", "Read one page", "Yes"],
+      ["Read one page", "Next cursor"],
+      ["Inside retained history?", "Resync from state", "No"],
+    ],
   ],
   "primitives/filesystem": [
     "Files and records in one commit",
@@ -128,13 +143,14 @@ const guides: Record<string, Diagram> = {
   "primitives/sql": [
     "Choose a statement contract",
     "Bind parameters before running the statement. A result limit does not turn a write into a read.",
-    `graph TD
- Q[Query and parameters] --> R{Intent}
- R -->|Read only| S[prepare_read_only]
- R -->|Mutation| W[Prepare write]
- S --> A[Bind and read rows]
- W -->|bind_json| B[Execute statement]
- B --> C[Check rows and metadata]`,
+    [
+      ["Query and parameters", "Intent"],
+      ["Intent", "prepare_read_only", "Read only"],
+      ["Intent", "Prepare write", "Mutation"],
+      ["prepare_read_only", "Bind and read rows"],
+      ["Prepare write", "Execute statement", "bind_json"],
+      ["Execute statement", "Check rows and metadata"],
+    ],
   ],
   "primitives/kv": [
     "Listing keys before expiry",
@@ -160,22 +176,24 @@ const guides: Record<string, Diagram> = {
   "primitives/background": [
     "A reply can precede completion",
     "An event tracks wait_until work after the response. A process failure can interrupt it.",
-    `graph TD
- A[Handler] --> B[Reply to caller]
- A -->|wait_until| C[Tracked future]
- C --> D{Process survives?}
- D -->|Yes| E[Finish and drain]
- D -->|No| F[Work can be lost]`,
+    [
+      ["Handler", "Reply to caller"],
+      ["Handler", "Tracked future", "wait_until"],
+      ["Tracked future", "Process survives?"],
+      ["Process survives?", "Finish and drain", "Yes"],
+      ["Process survives?", "Work can be lost", "No"],
+    ],
   ],
   "primitives/cron": [
     "One increment per scheduled occurrence",
     "The handler combines the cron expression and scheduled time. A retry sends the same key to the cron-ticks cell.",
-    `graph TD
- A[Invocation · Scheduled] --> B[cron + scheduled_ms]
- B -->|increment_once| C[Counter · cron-ticks]
- C --> D{Key recorded?}
- D -->|Yes| E[Keep current count]
- D -->|No| F[Commit key and count]`,
+    [
+      ["Invocation · Scheduled", "cron + scheduled_ms"],
+      ["cron + scheduled_ms", "Counter · cron-ticks", "increment_once"],
+      ["Counter · cron-ticks", "Key recorded?"],
+      ["Key recorded?", "Keep current count", "Yes"],
+      ["Key recorded?", "Commit key and count", "No"],
+    ],
   ],
   "primitives/cell-workflow": [
     "A revision protects the transition",
@@ -191,25 +209,27 @@ const guides: Record<string, Diagram> = {
   "primitives/workflow": [
     "Resume from the journal",
     "A report checkpoints progress and waits durably. A resumed run reuses the completed step.",
-    `stateDiagram-v2
- [*] --> Started
- Started --> Checkpointed: prepare-report
- Checkpointed --> Waiting: delivery-delay
- Waiting --> Publishing: publish-report
- Publishing --> Complete: Save result
- Complete --> [*]`,
+    [
+      ["Start", "Started"],
+      ["Started", "Checkpointed", "prepare-report"],
+      ["Checkpointed", "Waiting", "delivery-delay"],
+      ["Waiting", "Publishing", "publish-report"],
+      ["Publishing", "Complete", "Save result"],
+      ["Complete", "End"],
+    ],
   ],
   "primitives/event-stream": [
     "Subscribers advance independently",
     "Two subscribers track their own positions. An inspection read leaves both unchanged.",
-    `graph TD
- D[Source transaction] -->|emit| E[Typed event stream]
- E --> S[Subscriber A]
- E --> T[Subscriber B]
- E --> U[Inspect page]
- S --> A[Through event 8]
- T --> B[Through event 5]
- U --> C[No settlement]`,
+    [
+      ["Source transaction", "Typed event stream", "emit"],
+      ["Typed event stream", "Subscriber A"],
+      ["Typed event stream", "Subscriber B"],
+      ["Typed event stream", "Inspect page"],
+      ["Subscriber A", "Through event 8"],
+      ["Subscriber B", "Through event 5"],
+      ["Inspect page", "No settlement"],
+    ],
   ],
   "primitives/subscriptions": [
     "What makes a batch safe to acknowledge?",
@@ -227,32 +247,35 @@ const guides: Record<string, Diagram> = {
   "primitives/http": [
     "Bound both sides of a fetch",
     "Check method and body size on ingress. Outbound policy and deadlines also cover response consumption.",
-    `graph TD
- A[HTTP request] --> B{Method allowed?}
- B -->|No| C[Reject]
- B -->|Yes| D[Read bounded body]
- D --> E[Fetch under policy]
- E --> F[Consume or cancel body]`,
+    [
+      ["HTTP request", "Method allowed?"],
+      ["Method allowed?", "Reject", "No"],
+      ["Method allowed?", "Read bounded body", "Yes"],
+      ["Read bounded body", "Fetch under policy"],
+      ["Fetch under policy", "Consume or cancel body"],
+    ],
   ],
   "primitives/events": [
     "What cancellation releases",
     "The abort signal cancels pending readers and work. A prior commit still needs reconciliation.",
-    `graph TD
- A[Disconnect] --> C[Request abort signal]
- B[Timeout] --> C
- C --> D[Cancel readers]
- C --> E[Stop pending work]
- C --> F[Check prior writes]`,
+    [
+      ["Disconnect", "Request abort signal"],
+      ["Timeout", "Request abort signal"],
+      ["Request abort signal", "Cancel readers"],
+      ["Request abort signal", "Stop pending work"],
+      ["Request abort signal", "Check prior writes"],
+    ],
   ],
   "primitives/websocket": [
     "Connection and cell lifetimes",
     "A connection upgrades, exchanges frames and can hibernate. On reconnect the client resumes from durable state.",
-    `stateDiagram-v2
- [*] --> Open: websocket_pair
- Open --> Hibernating: Idle after accept_hibernating
- Hibernating --> Open: Message
- Open --> Closed: Disconnect
- Closed --> Open: Reconnect`,
+    [
+      ["Start", "Open", "websocket_pair"],
+      ["Open", "Hibernating", "Idle after accept_hibernating"],
+      ["Hibernating", "Open", "Message"],
+      ["Open", "Closed", "Disconnect"],
+      ["Closed", "Open", "Reconnect"],
+    ],
   ],
   "primitives/sockets": [
     "Two directions on one connection",
@@ -268,12 +291,13 @@ const guides: Record<string, Diagram> = {
   "primitives/assets": [
     "Which handler serves a path?",
     "An asset-first example serves manifest matches directly. On a miss, the worker can choose a fallback.",
-    `graph TD
- A[Asset-first route] --> B{Manifest match?}
- B -->|Yes| C[Static asset]
- B -->|No| D[Worker route]
- D -->|fetch| E[ASSETS binding]
- D --> F[Dynamic response]`,
+    [
+      ["Asset-first route", "Manifest match?"],
+      ["Manifest match?", "Static asset", "Yes"],
+      ["Manifest match?", "Worker route", "No"],
+      ["Worker route", "ASSETS binding", "fetch"],
+      ["Worker route", "Dynamic response"],
+    ],
   ],
   "primitives/cache": [
     "A cache put drains the response",
@@ -301,31 +325,34 @@ const guides: Record<string, Diagram> = {
   "primitives/values": [
     "What crosses a codec boundary?",
     "Encoded data crosses the boundary. The receiver validates sizes and decodes new owned values.",
-    `graph LR
- A[Value] --> B[Encode]
- B --> C[Bytes]
- C --> D{Valid?}
- D -->|Yes| E[Owned value]
- D -->|No| F[Typed error]`,
+    [
+      ["Value", "Encode"],
+      ["Encode", "Bytes"],
+      ["Bytes", "Valid?"],
+      ["Valid?", "Owned value", "Yes"],
+      ["Valid?", "Typed error", "No"],
+    ],
   ],
   "primitives/loader": [
     "Inputs to a worker instance",
     "The host supplies compiled code, selected bindings and startup properties within its loader budget.",
-    `graph TD
- A[Compiled worker] --> D[Host loader]
- B[Allowed bindings] --> D
- C[Startup properties] --> D
- D -->|load| E[Worker instance]
- E --> F[Resolve cell_class]`,
+    [
+      ["Compiled worker", "Host loader"],
+      ["Allowed bindings", "Host loader"],
+      ["Startup properties", "Host loader"],
+      ["Host loader", "Worker instance", "load"],
+      ["Worker instance", "Resolve cell_class"],
+    ],
   ],
   "primitives/facets": [
     "A parent owns its children",
     "The same parent can host different child identities. Each facet is tied to that parent’s lifecycle.",
-    `graph TD
- A[Parent cell] -->|facets.get| B[Child alpha]
- A -->|facets.get| C[Child beta]
- D[Registered class] --> B
- D --> C`,
+    [
+      ["Parent cell", "Child alpha", "facets.get"],
+      ["Parent cell", "Child beta", "facets.get"],
+      ["Registered class", "Child alpha"],
+      ["Registered class", "Child beta"],
+    ],
   ],
   "primitives/containers": [
     "Forward traffic after readiness",
@@ -342,22 +369,24 @@ const guides: Record<string, Diagram> = {
   "primitives/sandbox": [
     "Match work to a provider",
     "A workload needs a compatible provider. Execution stays separate from the cell journal.",
-    `graph TD
- A[Process and file needs] --> C{Provider supports both?}
- B[Network requirements] --> C
- C -->|No| D[Reject workload]
- C -->|Yes| E[Run bounded work]
- E --> F[Journal result in cell]`,
+    [
+      ["Process and file needs", "Provider supports both?"],
+      ["Network requirements", "Provider supports both?"],
+      ["Provider supports both?", "Reject workload", "No"],
+      ["Provider supports both?", "Run bounded work", "Yes"],
+      ["Run bounded work", "Journal result in cell"],
+    ],
   ],
   "start/overview": [
     "From application code to a fleet",
     "A stable name resolves through placement to the serving node. Different cells can run on different nodes.",
-    `graph TD
- A[Application] -->|Cart 42| B[Resolve cell]
- A -->|Cart 91| B
- C[Control plane] -->|Placement| B
- B --> D[Cart 42 on node A]
- B --> E[Cart 91 on node B]`,
+    [
+      ["Application", "Resolve cell", "Cart 42"],
+      ["Application", "Resolve cell", "Cart 91"],
+      ["Control plane", "Resolve cell", "Placement"],
+      ["Resolve cell", "Cart 42 on node A"],
+      ["Resolve cell", "Cart 91 on node B"],
+    ],
   ],
   "concepts/modeling": [
     "Reserve inventory across orders",
@@ -383,57 +412,48 @@ const guides: Record<string, Diagram> = {
   "build/event-delivery": [
     "Two local transactions and a delivery",
     "The source commits an order with its outbox. A subscriber commits its own projection and receipt before settlement.",
-    `graph TD
- A[Order transaction] --> B[Order and receipt]
- A --> C[Outbox]
- C -->|Dispatch| D[Event stream]
- D -->|Batch lease| E[Subscriber transaction]
- E --> F[Projection and inbox]
- F --> G[Prove with db.sync]
- G -->|batch.ack| H[Advance checkpoint]`,
+    systems.delivery,
   ],
   "build/streaming": [
     "Choose a response channel",
     "One-way progress can use HTTP server-sent events. Bidirectional sessions can upgrade to WebSocket.",
-    `graph TD
- A{Communication pattern} -->|One way| B[HTTP stream]
- B -->|Await writes| C[Progress events]
- A -->|Two way| D[WebSocket upgrade]
- D -->|Accept socket| E[Exchange frames]`,
+    [
+      ["Communication pattern", "HTTP stream", "One way"],
+      ["HTTP stream", "Progress events", "Await writes"],
+      ["Communication pattern", "WebSocket upgrade", "Two way"],
+      ["WebSocket upgrade", "Exchange frames", "Accept socket"],
+    ],
   ],
   "deploy/first-deployment": [
     "Prove a release before sending traffic",
     "A package moves from a local run through staging. A failed readiness or write check stops promotion.",
-    `graph TD
- L[Run locally] --> A[Build package]
- A --> B[Install in staging]
- B --> C{Ready?}
- C -->|No| D[Hold rollout]
- C -->|Yes| E{Write and read back?}
- E -->|No| D
- E -->|Yes| F[Review for promotion]`,
+    [
+      ["Run locally", "Build package"],
+      ["Build package", "Install in staging"],
+      ["Install in staging", "Ready?"],
+      ["Ready?", "Hold rollout", "No"],
+      ["Ready?", "Write and read back?", "Yes"],
+      ["Write and read back?", "Hold rollout", "No"],
+      ["Write and read back?", "Review for promotion", "Yes"],
+    ],
   ],
   "deploy/topology": [
     "Separate application and fleet traffic",
     "The public route enters the application. The nodes exchange internal traffic and share a configured storage backend.",
-    `graph TD
- P[Public ingress] --> A[Application on A]
- P --> B[Application on B]
- A <-->|Fleet traffic| B
- A --> C[(Recovery storage)]
- B --> C`,
+    systems.topology,
   ],
   "examples/raft-counter": [
     "Two counters share one log",
     "One leader orders both counters and replicates to two followers. Each counter retains a separate image and receipt history.",
-    `graph TD
- A[Counter one] --> L[Group leader]
- B[Counter two] --> L
- L -->|Replicate log| C[Follower 1]
- L -->|Replicate log| D[Follower 2]
- L -->|2 of 3 voters| E[Commit group entry]
- E --> F[Apply to target cell]
- F --> G[Publish image and receipt]`,
+    [
+      ["Counter one", "Group leader"],
+      ["Counter two", "Group leader"],
+      ["Group leader", "Follower 1", "Replicate log"],
+      ["Group leader", "Follower 2", "Replicate log"],
+      ["Group leader", "Commit group entry", "2 of 3 voters"],
+      ["Commit group entry", "Apply to target cell"],
+      ["Apply to target cell", "Publish image and receipt"],
+    ],
   ],
   "examples/raft-effects": [
     "A retry after leader replacement",
@@ -464,15 +484,16 @@ const guides: Record<string, Diagram> = {
   "examples/transactional-outbox": [
     "Recover a send interrupted by a crash",
     "A pending SQL row and its alarm commit together. A crash after send can repeat the same job ID. The consumer must deduplicate it.",
-    `graph TD
- A[Order + pending row] -->|tx.set_alarm| B[Alarm handler]
- B --> C[Rearm and read up to 20]
- C -->|Stable job ID| D[Send to JOBS]
- D -->|Crash before update| B
- D -->|Success| E[Mark order sent]
- E --> F{Pending rows?}
- F -->|No| G[Delete alarm]
- F -->|Yes| B`,
+    [
+      ["Order + pending row", "Alarm handler", "tx.set_alarm"],
+      ["Alarm handler", "Rearm and read up to 20"],
+      ["Rearm and read up to 20", "Send to JOBS", "Stable job ID"],
+      ["Send to JOBS", "Alarm handler", "Crash before update"],
+      ["Send to JOBS", "Mark order sent", "Success"],
+      ["Mark order sent", "Pending rows?"],
+      ["Pending rows?", "Delete alarm", "No"],
+      ["Pending rows?", "Alarm handler", "Yes"],
+    ],
   ],
   "examples/distributed-fleet": [
     "What the failure drill compares",
@@ -488,32 +509,35 @@ const guides: Record<string, Diagram> = {
   "examples/repository": [
     "Commit issue activity with its receipt",
     "A fresh operation records the issue and activity together. A retry checks the saved input.",
-    `graph TD
- A[Repository command] -->|Hash normalized input| B{Known ID?}
- B -->|New| C[Issue, activity and receipt]
- B -->|Known| D{Same input?}
- D -->|Yes| E[Reuse result]
- D -->|No| F[Conflict]`,
+    [
+      ["Repository command", "Known ID?", "Hash normalized input"],
+      ["Known ID?", "Issue, activity and receipt", "New"],
+      ["Known ID?", "Same input?", "Known"],
+      ["Same input?", "Reuse result", "Yes"],
+      ["Same input?", "Conflict", "No"],
+    ],
   ],
   "design/multi-raft/cell-groups": [
     "What shares a failure boundary?",
     "The group orders multiple logical cells. Each cell keeps its own image, versions and receipts.",
-    `graph TD
- A[Shared Raft log] --> B[Cell alpha]
- A --> C[Cell beta]
- B -->|Version A| D[Alpha image and receipts]
- C -->|Version B| E[Beta image and receipts]`,
+    [
+      ["Shared Raft log", "Cell alpha"],
+      ["Shared Raft log", "Cell beta"],
+      ["Cell alpha", "Alpha image and receipts", "Version A"],
+      ["Cell beta", "Beta image and receipts", "Version B"],
+    ],
   ],
   "design/multi-raft": [
     "Independent replication groups",
     "Two overlapping groups share node B. Each group needs its own majority for a new command.",
-    `graph TD
- G[Group 1 · 2 of 3] --> A[Node A]
- G --> B[Node B]
- G --> C[Node C]
- H[Group 2 · 2 of 3] --> B
- H --> D[Node D]
- H --> E[Node E]`,
+    [
+      ["Group 1 · 2 of 3", "Node A"],
+      ["Group 1 · 2 of 3", "Node B"],
+      ["Group 1 · 2 of 3", "Node C"],
+      ["Group 2 · 2 of 3", "Node B"],
+      ["Group 2 · 2 of 3", "Node D"],
+      ["Group 2 · 2 of 3", "Node E"],
+    ],
   ],
 };
 

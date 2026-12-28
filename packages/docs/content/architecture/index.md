@@ -2,22 +2,17 @@
 
 Trace where a request runs, who owns its cell and what the host must prove before replying.
 
-The serving path routes work to the current owner, executes the operation and checks the required proof before replying.
+The **control plane** records who can serve the cell. The **data plane** forwards calls to the owner, runs the handler and holds output until it is safe to reply.
+
+[Explore the SDK, host and decision core](../../../../docs/03-architecture.md).
 
 ## From business key to fleet
 
-```mermaid
-flowchart TD
-    C[Fleet catalog] -->|Placement| R[Resolve cell name]
-    C -->|Membership| G[Raft group]
-    A[Cart request] --> R
-    R -->|Multi-Raft command| L[Ready leader]
-    L --> G
-    G -->|Commit| I[Publish image and receipt]
-    I --> P[Check output conditions]
+```diagram
+raft-command
 ```
 
-A node can host replicas for many groups. A group can order commands for many cells. [Cellularization](../concepts/cellularization.md) explains these boundaries. The diagram follows the [Multi-Raft](multi-raft.md) command path. Ordinary owner writes use the selected [durability model](../durability/index.md).
+The experimental [Multi-Raft](multi-raft.md) path orders commands for many cells in one group. Each cell keeps its own SQLite state. Ordinary owner writes follow their [durability model](../durability/index.md).
 
 ## Trace a counter increment
 
@@ -31,16 +26,20 @@ A node can host replicas for many groups. A group can order commands for many ce
 
 ## Follow a completion into the decision core
 
-```mermaid
-flowchart LR
-    A[Request] --> B[Decision core]
-    B -->|Effects| C[Host adapters]
-    C -->|Completion events| B
-    B -->|Proof satisfied| D[Reply]
+```diagram
+actor-loop
 ```
 
 1. An event enters the [decision core](../../../../docs/03-architecture.md). The actor updates state and returns effects.
 2. Host adapters perform I/O and return completion events.
 3. The actor checks the operation, activation and epoch. A cell may have moved while the adapter was working.
 
-For a Raft command, follow [the shared log](multi-raft.md). The leader proposes the result. Followers apply committed state.
+## Recover a failed owner
+
+An expired lease stops the old owner from serving. The replacement must recover the predecessor’s log before it can take over.
+
+```diagram
+recovery
+```
+
+[Trace recovery and startup](https://cellule.dev/docs/architecture/recovery-flow/) or [inspect Fleet proof paths](../durability/fleet.md).

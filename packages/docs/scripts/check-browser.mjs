@@ -29,6 +29,11 @@ async function check(routes) {
       await expect(page.locator(".search-btn")).toBeEnabled();
       const visual = page.locator("main [data-visual]").first();
       await expect(visual).toBeVisible();
+      // The first ResizeObserver callback swaps in the compact SVG. Decoding
+      // the desktop resource during that swap aborts the browser's decode.
+      await page.waitForFunction(
+        () => !document.querySelector(".diagram:not([data-mode])"),
+      );
       await page.evaluate(async () => {
         await document.fonts.ready;
         await Promise.all(

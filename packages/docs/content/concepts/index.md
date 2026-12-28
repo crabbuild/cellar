@@ -17,12 +17,8 @@ An item, a discount and a checkout receipt can all change when the buyer checks 
 
 ## Recognize a second owner
 
-```mermaid
-flowchart LR
-    A[Cart checkout] --> B[Cart and receipt]
-    A --> C[Pending shipment]
-    C -->|Delivery| D[Shipment cell]
-    D --> E[Dispatch receipt]
+```diagram
+checkout
 ```
 
 A shipment can outlive the cart. It has separate dispatch rules, carrier receipts and cancellation deadlines. Give it its own durable state. Persist the request to ship with the cart update, then deduplicate the request at the shipment. A timeout between those steps leaves a pending obligation.

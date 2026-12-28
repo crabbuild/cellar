@@ -1,36 +1,30 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
-import { drawFlow } from "./feature-flows.ts";
+import { flowFigure } from "./connections.ts";
+import { systemFigure } from "./system-map.ts";
+import type { SystemMap } from "../content/systems.ts";
+import type { Flow } from "../content/diagrams.ts";
 import { illustrate, glyph } from "./diagram-art.ts";
 import type { DiagramReference } from "./diagram-references.ts";
 import { load } from "cheerio";
 import { renderMermaidSVG } from "beautiful-mermaid";
-import type { Scene } from "../lib/model.ts";
 
 type Row = { path: string; detail?: string };
-type Illustration = {
+export type Illustration = {
+  system?: boolean;
   svg: string;
   width: number;
   height: number;
   smallest: number;
   title: string;
   original?: string;
-  compact?: { width: number; svg: string };
+  compact?: { width: number; height: number; svg: string };
   rows: Row[];
   kind: "sequence" | "flow" | "illustration";
 };
 
-// The five standalone offline explorers expect scripts. Rebuild their static
-// equivalents from the same decisions so no inert controls reach the site.
-export function flowSource(scene: Scene): string {
-  const edges = scene.steps.map(
-    ({ label }, i) =>
-      (i ? "n" + (i - 1) + " --> " : "") + "n" + i + '["' + label + '"]',
-  );
-  edges.push("n" + scene.failAt + ' -.-> stop["' + scene.failure!.label + '"]');
-  return ["flowchart TD", ...edges].join("\n");
-}
-
 export function render(code: string) {
+  if (!/^sequenceDiagram\b/.test(code.trim()))
+    throw Error("Mermaid is reserved for sequence diagrams");
   return renderMermaidSVG(code, {
     // SVG images cannot use the page's web fonts. Avoid the varying
     // system-ui metrics that let long transition labels touch adjacent edges.
@@ -43,24 +37,18 @@ export function render(code: string) {
     line: "#385dac",
     muted: "#354d72",
     padding: 18,
-    layerSpacing: 24,
   })
     .replace(/@import url\([^)]+\);/g, "")
     .replace(
       "</style>",
       `
-    .actor rect, .node[data-shape="rectangle"] rect {
-      rx: 6px; ry: 6px; stroke-width: 1.1px;
-    }
-    .actor rect, .node[data-origin] rect {
+    .actor rect {
       fill: var(--origin, #e6eeff); stroke: var(--accent);
     }
-    .node text, .actor text { font-weight: 500; }
-    .edge, .message line { stroke-width: 1.3px; stroke-linejoin: round; }
+    .message line { stroke-width: 1.3px; stroke-linejoin: round; }
     .lifeline { stroke: var(--border); stroke-dasharray: 3 4; }
     .message[data-line-style="dashed"] line { stroke: var(--return, #096c58); }
-    .edge-label rect { stroke: none; rx: 5px; ry: 5px; }
-    .message text, .edge-label text {
+    .message text {
       paint-order: stroke fill; stroke: var(--bg); stroke-width: 3px;
       stroke-linejoin: round;
     }
@@ -116,11 +104,7 @@ function themeIllustration(svg: string) {
   );
 }
 
-export function describe(
-  svg: string,
-  name: string,
-  featured?: string,
-): Illustration {
+export function describe(svg: string, name: string): Illustration {
   if (/<script|\son\w+=|<foreignObject/i.test(svg))
     throw Error("Unsupported SVG " + name);
   const $ = load(svg, { xml: true });
@@ -129,7 +113,7 @@ export function describe(
     .split(/\s+/)
     .map(Number);
   const labels = new Map<string, string>();
-  $(".node, .actor").each((_, node) => {
+  $(".actor").each((_, node) => {
     const id = $(node).attr("data-id");
     if (id)
       labels.set(
@@ -143,22 +127,7 @@ export function describe(
     return value;
   };
   const rows: Row[] = [];
-  const destinations = new Set<string>();
-  // Use the layout's actual endpoints and branch labels. Note and block
-  // elements are painted in separate layers, so restore their reading order.
-  $(".edge[data-from]").each((_, el) => {
-    $(el).attr("id", "link-" + rows.length);
-    const a = el.attribs;
-    const start = a["data-arrow-start"] === "true";
-    const end = a["data-arrow-end"] === "true";
-    if (end) destinations.add(a["data-to"]);
-    if (start) destinations.add(a["data-from"]);
-    const arrow = start ? (end ? " ↔ " : " ← ") : end ? " → " : " — ";
-    rows.push({
-      path: label(a["data-from"]) + arrow + label(a["data-to"]),
-      detail: a["data-label"],
-    });
-  });
+  // Restore reading order across separate message, note and block layers.
   const messages = $(".message text, .note text, .block text").toArray();
   messages.sort((a, b) => Number($(a).attr("y")) - Number($(b).attr("y")));
   for (const el of messages) {
@@ -195,10 +164,6 @@ export function describe(
   if (!width || !height || !rows.length)
     throw Error("Incomplete diagram " + name);
   if (!authored) {
-    $(".node[data-id]").each((_, node) => {
-      if (!destinations.has(node.attribs["data-id"]))
-        $(node).attr("data-origin", "true");
-    });
     root.attr("role", "img").attr("aria-labelledby", "title desc");
     root.prepend('<title id="title"/><desc id="desc"/>');
     $("#title").text(title);
@@ -208,24 +173,14 @@ export function describe(
         .join(". "),
     );
   }
-  let compact;
-  if (featured) {
-    const narrow = load($.xml(), { xml: true });
-    drawFlow(narrow, featured, true);
-    compact = {
-      width: Number(narrow("svg").first().attr("width")),
-      svg: narrow.xml(),
-    };
-    drawFlow($, featured, false);
-  } else if (!authored) illustrate($, width, height, messages.length > 0);
+  if (!authored) illustrate($, width, height);
   const sizes = $("text")
     .toArray()
     .map((el) => Number($(el).attr("font-size")))
     .filter(Boolean);
   return {
-    compact,
     svg: authored ? themeIllustration($.xml()) : $.xml(),
-    kind: authored ? "illustration" : messages.length ? "sequence" : "flow",
+    kind: authored ? "illustration" : "sequence",
     width: authored ? Math.ceil(width) : Number(root.attr("width")),
     height: authored ? Math.ceil(height) : Number(root.attr("height")),
     smallest: Math.min(authored && !$(".lane").length ? 11 : 14, ...sizes),
@@ -268,13 +223,15 @@ export function reader(
     .join("");
   // Avoid scaling a three-step sketch up to poster size. The cap still
   // gives a 10px label 14px at full width, above the text-view threshold.
-  const maxHeight = Math.min(540, Math.ceil(height * 1.4));
+  const maxHeight = image.compact
+    ? Math.max(height, image.compact.height, 540)
+    : Math.min(540, Math.ceil(height * 1.4));
   const unit =
     kind === "sequence" ? "message" : kind === "flow" ? "connection" : "path";
-  return `<span class="diagram" data-kind="${kind}" data-min-font="${smallest}" style="--figure-height:${maxHeight}px">
+  return `<span class="diagram" data-kind="${kind}"${image.system ? ' data-system="true"' : ""} data-min-font="${smallest}" style="--figure-height:${maxHeight}px">
     <a href="${escape(src)}" data-zoom aria-haspopup="dialog" aria-label="Enlarge diagram · ${escape(description)}">
       <span class="diagram-open">Enlarge <span aria-hidden="true">↗</span></span>
-      <img loading="lazy" ${compactSrc && image.compact ? `data-compact="${escape(compactSrc)}" data-narrow="${image.compact.width}" data-wide="${width}"` : ""} src="${escape(src)}" alt="${escape(description)}" width="${width}" height="${height}">
+      <img loading="lazy" ${compactSrc && image.compact ? `data-compact="${escape(compactSrc)}" data-narrow="${image.compact.width}" data-wide="${width}" data-tall="${image.compact.height}" data-height="${height}"` : ""} src="${escape(src)}" alt="${escape(description)}" width="${width}" height="${height}">
     </a>
     <button type="button" data-switch hidden>Read as text</button>
     <span class="diagram-lines" role="list" aria-label="${escape(title)}" tabindex="0">${lines}</span>
@@ -282,7 +239,8 @@ export function reader(
       <button type="button" data-hop="-1" aria-label="Previous ${unit}">←</button>
       <span aria-live="polite" aria-atomic="true">
         <span class="connection-index">1 / ${rows.length}</span>
-        <span class="connection-copy">${escape(first.path)}${first.detail ? " · " + escape(first.detail) : ""}</span>
+        <span class="connection-copy">${escape(first.path)}${first.detail && !image.system ? " · " + escape(first.detail) : ""}</span>
+        ${image.system ? '<span class="connection-explanation">' + escape(first.detail ?? "") + "</span>" : ""}
       </span>
       <button type="button" data-hop="1" aria-label="Next ${unit}">→</button>
     </span>
@@ -297,18 +255,12 @@ export function reader(
   </span>`;
 }
 
-// A long left-to-right chain can make the labels smaller than the surrounding
-// code. Prefer a vertical layout when it increases the fitted type size.
-export function layout(code: string, title: string, featured?: string) {
-  const original = describe(render(code), title, featured);
-  if (featured) return original;
-  const vertical = code.replace(/^(\s*(?:graph|flowchart)\s+)LR\b/, "$1TD");
-  if (vertical === code || original.width <= 3 * original.height)
-    return original;
-  const stacked = describe(render(vertical), title);
-  if (JSON.stringify(original.rows) !== JSON.stringify(stacked.rows))
-    throw Error("Reflow changed the connections in " + title);
-  const font = (diagram: Illustration) =>
-    diagram.smallest * Math.min(320 / diagram.width, 540 / diagram.height);
-  return font(stacked) > font(original) ? stacked : original;
+export function layout(
+  source: string | Flow | SystemMap,
+  title: string,
+  featured?: string,
+): Illustration {
+  if (typeof source === "string") return describe(render(source), title);
+  if (Array.isArray(source)) return flowFigure(title, source, featured);
+  return systemFigure(source);
 }

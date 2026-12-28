@@ -421,86 +421,145 @@
   text-decoration: underline;
 }
 
-.flow-picture {
-  font: 600 19px var(--display);
-  fill: var(--ink);
-  max-width: 500px;
-  display: block;
-  width: 100%;
-  margin: 0 auto 16px;
+.flow-layout {
+  container-type: inline-size;
 }
 .flow-choices {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 6px;
-  margin: 10px auto 18px;
+  position: relative;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-rows: repeat(2, 1fr);
+  margin: 0 -12px 6px;
 }
 .flow-choices button {
+  margin: 16px;
+  min-height: 126px;
+  min-width: 0;
   display: flex;
-  align-items: center;
-  gap: 8px;
+  position: relative;
+  flex-direction: column;
   text-align: left;
-  line-height: 1.2;
-  border: 1px solid var(--line);
-  border-radius: 9px;
-  padding: 7px 10px;
+  justify-content: flex-start;
+  gap: 4px;
+  border: 1px solid var(--dot);
+  color: var(--ink);
   background: var(--paper);
-  font-size: 15px;
-  min-height: 41px;
+  border-radius: 13px;
+  padding: 14px;
+  font: 620 16px/1.25 var(--body);
+  text-wrap: pretty;
+  transition:
+    background-color 0.18s,
+    border-color 0.18s;
+}
+.flow-choices #step-3 {
+  grid-area: 2/3;
+}
+.flow-choices #step-4 {
+  grid-area: 2/2;
+}
+.flow-choices #step-5 {
+  grid-area: 2/1;
 }
 .flow-choices button small {
-  display: block;
   color: var(--muted);
-  font: 500 13px/1.2 var(--body);
-  margin-bottom: 3px;
+  font: 500 14px/1.25 var(--body);
 }
-.flow-choices .stage-index {
+.stage-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  margin-bottom: 5px;
   color: var(--blue);
-  font: 14px var(--mono);
-  flex: none;
-  display: grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 50%;
-  background: var(--soft);
 }
-.flow-choices button[aria-pressed="true"] .stage-index {
-  background: var(--blue);
-  color: var(--paper);
+.stage-index {
+  font: 500 13px var(--mono);
 }
-.flow-choices[data-error="true"] button[aria-pressed="true"] {
-  border-color: var(--warning);
+.flow-choices button:hover {
+  border-color: var(--blue);
 }
-.flow-choices[data-error="true"] button[aria-pressed="true"] .stage-index {
-  background: var(--warning);
+.flow-choices button[data-complete="true"] {
+  border-color: color-mix(in srgb, var(--green) 48%, var(--paper));
 }
-@media (max-width: 430px) {
-  .flow-choices button {
-    align-items: flex-start;
-    overflow-wrap: anywhere;
-  }
-  .flow-choices .stage-index {
-    width: 19px;
-    height: 19px;
-    font-size: 12px;
-  }
+.flow-choices [data-complete="true"] .stage-head {
+  color: var(--green);
 }
-.flow-choices button:hover,
 .flow-choices button[aria-pressed="true"] {
   border-color: var(--blue);
   background: var(--soft);
+  box-shadow: 0 0 0 1px var(--blue);
 }
-@media (max-width: 540px) {
+.flow-choices[data-error="true"] button[aria-pressed="true"] {
+  border-color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 9%, var(--paper));
+  box-shadow: 0 0 0 1px var(--warning);
+}
+.flow-choices[data-error="true"] button[aria-pressed="true"] .stage-head {
+  color: var(--warning);
+}
+.flow-picture {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  stroke: var(--muted);
+  stroke-width: 1.6;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+.flow-picture .pending path:first-child {
+  stroke: var(--dot);
+}
+.flow-picture .traced {
+  stroke: var(--green);
+  stroke-width: 2;
+}
+.flow-picture .blocked {
+  stroke: var(--warning);
+  stroke-width: 2;
+}
+.flow-picture .portrait {
+  display: none;
+}
+@container (max-width:545px) {
+  .flow-choices {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: repeat(3, 1fr);
+    margin-inline: -9px;
+  }
   .flow-choices button {
-    font-size: 14px;
-    padding: 6px;
-    gap: 5px;
+    margin: 14px 11px;
+    padding: 10px;
+    font-size: 15px;
+    min-height: 116px;
+    overflow-wrap: anywhere;
+  }
+  .flow-choices button small {
+    font-size: 13px;
+  }
+  .flow-choices #step-2 {
+    grid-area: 2/2;
+  }
+  .flow-choices #step-3 {
+    grid-area: 2/1;
+  }
+  .flow-choices #step-4 {
+    grid-area: 3/1;
+  }
+  .flow-choices #step-5 {
+    grid-area: 3/2;
+  }
+  .flow-picture .portrait {
+    display: block;
+  }
+  .flow-picture .landscape {
+    display: none;
   }
 }
 
 @media (max-width: 375px) {
-  .flow-picture,
   .concept .lab-body > svg,
   .archive-chart {
     font:

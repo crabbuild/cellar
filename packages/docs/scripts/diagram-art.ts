@@ -5,6 +5,8 @@ import type { Drawing } from "../content/architecture.ts";
 import type { CheerioAPI } from "cheerio";
 import {
   Archive,
+  Crown,
+  KeyRound,
   Blocks,
   Box,
   Braces,
@@ -31,6 +33,10 @@ import {
 
 // Decorative glyphs never determine the endpoints, order or outcome.
 const glyphs: [RegExp, LucideIcon][] = [
+  [/^leader$/, Crown],
+  [/^key$/, KeyRound],
+  [/^clock$/, Clock3],
+  [/^code$/, Braces],
   [/sqlite|database|^db$|kv\b|sql\b|storage/i, Database],
   [/timeout|timer|lease|alarm|deadline|wait|sleep|delay|schedul/i, Clock3],
   [/receipt|checkpoint|cursor/i, ReceiptText],
@@ -89,17 +95,12 @@ export const paper = `
   <rect width="100%" height="100%" fill="url(#grid)"/>
 `;
 
-// Keep the renderer’s topology, including back edges, notes and branch boxes.
+// Keep sequence lifelines, notes and branch boxes in their original order.
 // Enlarge the geometry while keeping all label and icon aspect ratios intact.
-export function illustrate(
-  $: CheerioAPI,
-  width: number,
-  height: number,
-  sequence: boolean,
-) {
+export function illustrate($: CheerioAPI, width: number, height: number) {
   const svg = $("svg").first();
-  const sx = sequence ? 1.14 : 1.4,
-    sy = sequence ? 1.08 : 1.23;
+  const sx = 1.14,
+    sy = 1.08;
   const w = Math.ceil(width * sx),
     h = Math.ceil(height * sy);
   svg.attr({ width: String(w), height: String(h), viewBox: `0 0 ${w} ${h}` });
@@ -115,35 +116,11 @@ export function illustrate(
     if (!size || !Number.isFinite(x + y) || text.attr("transform")) return;
     const parent = text.parent();
     const box = parent.children("rect").first();
-    const icon =
-      parent.hasClass("node") &&
-      box.length &&
-      parent.children("text").length === 1 &&
-      Number(box.attr("width")) >= 52;
-    const next =
-      icon || parent.hasClass("actor")
-        ? 14
-        : Math.max(size, sequence ? 13 : 12);
+    const next = parent.hasClass("actor") ? 14 : Math.max(size, 13);
     text.attr({
       "font-size": String(next),
-      transform: `translate(${x + (icon ? 10 / sx : 0)} ${y}) scale(${1 / sx} ${1 / sy}) translate(${-x} ${-y})`,
+      transform: `translate(${x} ${y}) scale(${1 / sx} ${1 / sy}) translate(${-x} ${-y})`,
     });
-    if (icon) {
-      const left = Number(box.attr("x")) + 17 / sx;
-      parent.append(
-        '<g transform="translate(' +
-          left +
-          " " +
-          y +
-          ") scale(" +
-          1 / sx +
-          " " +
-          1 / sy +
-          ')">' +
-          stamp(text.text(), 0, 0, 0.91) +
-          "</g>",
-      );
-    }
     if (parent.hasClass("actor") && box.length) {
       const top = Number(box.attr("y"));
       parent.append(
@@ -161,41 +138,17 @@ export function illustrate(
       );
     }
   });
-  const origins = new Set(
-    $(".edge")
-      .toArray()
-      .map((e) => e.attribs["data-from"]),
-  );
-  group.find(".node, .actor").each((_, node) => {
-    const el = $(node);
-    const id = el.attr("data-id")!;
-    const leaf = !origins.has(id);
-    el.attr(
-      "data-tone",
-      el.hasClass("actor") || el.attr("data-origin")
-        ? "start"
-        : el.attr("data-shape") === "diamond"
-          ? "decision"
-          : leaf
-            ? "end"
-            : "middle",
-    );
-  });
   svg.append(`<style>
-    :root{--decision:#7041bc;--decision-bg:#f3edff;--end:#096957;--end-bg:#e5f7f0}
-    [data-tone]{color:var(--accent)}
-    [data-tone="end"]{color:var(--end)}
-    [data-tone="decision"]{color:var(--decision)}
-    .node rect,.actor rect {rx:8px;ry:8px;stroke-width:1}
-    .node[data-tone="decision"] polygon {fill:var(--decision-bg);stroke:var(--decision)}
-    .node[data-tone="end"] rect {stroke:var(--end);fill:var(--end-bg)}
-    .actor text,.node text {fill:var(--fg);font-weight:600}
-    .message text,.edge-label text{fill:var(--fg);stroke-width:4px}
+    :root{--end:#096957}
+    .actor{color:var(--accent)}
+    .actor rect {rx:8px;ry:8px;stroke-width:1}
+    .actor text {fill:var(--fg);font-weight:600}
+    .message text{fill:var(--fg);stroke-width:4px}
     .message[data-line-style="dashed"] text {fill:var(--end)}
-    text:target,.message:target text,.edge-label:target text {font-weight:700;fill:var(--accent)}
-    .edge:target,.message:target line,.message:target path{stroke:var(--accent);stroke-width:2.2}
+    text:target,.message:target text {font-weight:700;fill:var(--accent)}
+    .message:target line,.message:target path{stroke:var(--accent);stroke-width:2.2}
     .note:target rect,.block:target rect{stroke:var(--accent);stroke-width:2}
-    @media(prefers-color-scheme:dark){:root{--decision:#c8afff;--decision-bg:#31274c;--end:#82e5cc;--end-bg:#123832}}
+    @media(prefers-color-scheme:dark){:root{--end:#82e5cc}}
   </style>`);
 }
 

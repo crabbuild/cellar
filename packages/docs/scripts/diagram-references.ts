@@ -28,11 +28,16 @@ const references: Record<string, Reference> = {
     "fn confirm(&self, context: &Context, event:",
   ],
   "start/overview": ["crates/cellar-logic/lib.rs", "fn begin_cold_route("],
+  "primitives/cell-storage": [
+    app + "storage/transaction.rs",
+    "pub fn kv(&self) -> cell_storage::Result<cell_storage::Kv>",
+  ],
   "primitives/limits": [
     "crates/cellar/runtime/invocation/context/mod.rs",
     "fn charge_subrequest(",
   ],
   "contribute/delivery": [".github/workflows/native-sdk.yml"],
+  architecture: ["crates/cellar-logic/lib.rs", "fn begin_cold_route("],
   "architecture/overview": actor,
   "architecture/multi-raft": [
     "crates/cellar-logic/raft_command.rs",
@@ -250,6 +255,17 @@ const references: Record<string, Reference> = {
 
 // Multi-topic pages need different source anchors for different drawings.
 const byImage: Record<string, Reference> = {
+  "actor-loop": actor,
+  recovery: ["crates/cellar-logic/lib.rs", "fn begin_cold_route("],
+  components: ["crates/cellar/actor/mod.rs", "pub fn step("],
+  "raft-command": ["crates/cellar-logic/raft_command.rs", "pub fn finish("],
+  "docs-diagrams-management-requests.svg": admin,
+  "docs-diagrams-decision-loop.svg": actor,
+  "docs-diagrams-event-delivery.svg": [
+    app + "event_stream/subscription.rs",
+    "pub async fn ack(&self, context: &Context, receipt:",
+  ],
+  "docs-diagrams-fleet-topology.svg": ["crates/cellar/fleet/ownership.rs"],
   "docs-diagrams-workspace-crates.svg": ["Cargo.toml"],
   "docs-diagrams-write-flow.svg": gate,
   "docs-diagrams-deployment-flow.svg": ["crates/cellar/cli/deploy/mod.rs"],

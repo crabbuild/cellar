@@ -19,7 +19,11 @@ import stringify from "rehype-stringify";
 import { visit } from "unist-util-visit";
 import { toString } from "hast-util-to-string";
 import { createHighlighter } from "shiki";
-import { describe, flowSource, layout, render, reader } from "./diagrams.ts";
+import { describe, layout, reader } from "./diagrams.ts";
+import { sceneFlow } from "./connections.ts";
+import { systems } from "../content/systems.ts";
+import { articleFlows } from "../content/article-flows.ts";
+import { inlineFlows } from "../content/inline-flows.ts";
 import { formatReading, groupTopics, expandable } from "./reading.ts";
 import { quickstarts } from "./quickstarts.ts";
 import { panels } from "./code.ts";
@@ -102,13 +106,25 @@ function asset(name: string) {
   if (name.endsWith(".svg")) {
     const flow = name.match(/^docs\/diagrams\/(\w+)-flow\.svg$/)?.[1];
     const scene = flow && flows[flow];
-    const spec = architecture[name.split("/").pop()!.slice(0, -4)];
+    const id = name.split("/").pop()!.slice(0, -4);
+    const spec = architecture[id];
+    const system = (
+      {
+        "decision-loop": systems["actor-loop"],
+        "management-requests": systems.management,
+        "event-delivery": systems.settlement,
+        "fleet-topology": systems.network,
+      } as Record<string, (typeof systems)[string]>
+    )[id];
     const title =
       data.toString().match(/<title[^>]*>([^<]+)<\/title>/)?.[1] ?? name;
-    if (!scene && !spec) throw Error("Missing web drawing for " + name);
-    const image = scene
-      ? describe(render(flowSource(scene)), scene.name)
-      : describe(architectureSvg(title, spec), title);
+    if (!scene && !spec && !system)
+      throw Error("Missing web drawing for " + name);
+    const image = system
+      ? layout(system, title)
+      : scene
+        ? layout(sceneFlow(scene), scene.name)
+        : describe(architectureSvg(title, spec), title);
     image.original = repo + "/blob/" + sha + "/" + name;
     illustrations.set(dest, image);
     writeFileSync("public" + dest, image.svg);
@@ -242,7 +258,7 @@ function storeDiagram(svg: string) {
   return src;
 }
 function draw(
-  code: string,
+  code: Parameters<typeof layout>[0],
   title: string,
   reference?: DiagramReference,
   alt?: string,
@@ -264,7 +280,13 @@ async function processPage(e: Entry) {
     steps: Step[] = [];
   const rows: Step[] = [],
     paragraphs: Step[] = [];
-  const tree = processor.runSync(processor.parse(e.md));
+  // The repository guide opens with a monospace diagram of the four layers.
+  // Keep its table and source links alongside the responsive component map.
+  const markdown =
+    e.slug === "architecture/overview"
+      ? e.md.replace(/```text\s+┌[\s\S]*?```/, "```diagram\ncomponents\n```")
+      : e.md;
+  const tree = processor.runSync(processor.parse(markdown));
   // The page header already displays the summary. Keep any remaining
   // introduction, including inline links and code, in the article.
   const lead = tree.children.find((node) => node.type === "element");
@@ -290,6 +312,7 @@ async function processPage(e: Entry) {
   let section: Heading | undefined;
   let caption = e.title;
   const captions: string[] = [];
+  const imported = [...(articleFlows[e.slug] ?? [])];
   let foundTitle = false;
   const body: SearchEntry[] = [];
   let part: SearchEntry = {
@@ -305,7 +328,8 @@ async function processPage(e: Entry) {
     if (
       node.tagName === "code" &&
       Array.isArray(attr.className) &&
-      attr.className.includes("language-mermaid")
+      (attr.className.includes("language-mermaid") ||
+        attr.className.includes("language-diagram"))
     )
       captions.push(caption);
     if (
@@ -452,7 +476,13 @@ async function processPage(e: Entry) {
     .replace(/<img [^>]*src="([^"]+)"[^>]*>/g, (tag, src) => {
       const image = illustrations.get(src);
       return image
-        ? reader(src, image, undefined, referenceFor(e, sourcePanels, src))
+        ? reader(
+            src,
+            image,
+            undefined,
+            referenceFor(e, sourcePanels, src),
+            image.compact && storeDiagram(image.compact.svg),
+          )
         : tag;
     })
     .replace(
@@ -466,16 +496,42 @@ async function processPage(e: Entry) {
           .replaceAll("&gt;", ">")
           .replaceAll("&amp;", "&")
           .trimEnd();
-        if (lang === "mermaid") {
+        if (lang === "diagram" || lang === "mermaid") {
+          const title = captions.shift() ?? e.title;
+          if (lang === "diagram") {
+            const source = systems[code] ?? inlineFlows[code];
+            if (!source) throw Error("Unknown SVG diagram " + code);
+            return (
+              "<figure>" +
+              draw(
+                source,
+                title,
+                referenceFor(e, sourcePanels, code),
+                undefined,
+                code === "order" ? code : undefined,
+              ) +
+              "</figure>"
+            );
+          }
+          if (!code.trimStart().startsWith("sequenceDiagram")) {
+            const flow = imported.shift();
+            if (!flow) throw Error("Add a website SVG for " + title);
+            const source = code
+              .replaceAll(/<br\s*\/?>/gi, " ")
+              .replaceAll(/\s+/g, " ");
+            for (const label of flow.flat()) {
+              if (
+                label &&
+                !["Start", "End", "↔", "←", "—"].includes(label) &&
+                !source.includes(label)
+              )
+                throw Error("Review SVG for " + title + " · " + label);
+            }
+            return "<figure>" + draw(flow, title, reference) + "</figure>";
+          }
           return (
             "<figure>" +
-            draw(
-              code,
-              captions.shift() ?? e.title,
-              reference,
-              undefined,
-              e.slug === "" ? "order" : undefined,
-            ) +
+            draw(code, title, reference) +
             "<details><summary>Diagram source</summary><pre><code>" +
             encoded +
             "</code></pre></details></figure>"
@@ -520,6 +576,7 @@ async function processPage(e: Entry) {
         return rows ? expandable(block, rows + " rows") : block;
       },
     );
+  if (imported.length) throw Error("Unused SVG for " + e.slug);
   const scene = graph(e, steps, rows, paragraphs);
   if (scene.name === "Section explorer") {
     for (const step of scene.steps) {

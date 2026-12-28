@@ -1,9 +1,9 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
-import type { CheerioAPI } from "cheerio";
+import type { Flow } from "../content/diagrams.ts";
+import { picture } from "./system-map.ts";
 import { stamp, paper } from "./diagram-art.ts";
 
-// Coordinates describe the drawing only. Labels, branch names, ordering and
-// accessible descriptions all come from the parsed Mermaid graph.
+// Place the three irregular branch layouts with explicit connection ports.
 type Node = [
   x: number,
   y: number,
@@ -139,30 +139,36 @@ function lines(label: string, width: number) {
   return choices.sort((a, b) => balance(a) - balance(b))[0] ?? [label];
 }
 
-export function drawFlow($: CheerioAPI, key: string, compact: boolean) {
+export function drawFlow(
+  title: string,
+  flow: Flow,
+  key: string,
+  compact: boolean,
+) {
   const width = compact ? 320 : 624;
   const scale = width / 624;
   const spec = drawings[key];
   if (!spec) throw Error("Unknown diagram layout " + key);
-  const root = $("svg").first();
-  const edges = $(".edge[data-from]").toArray();
-  if (
-    edges.length !== spec.paths.length ||
-    $(".node[data-id]").length !== Object.keys(spec.nodes).length
-  )
-    throw Error("Review nodes and edges in " + key);
+  if (flow.length !== spec.paths.length) throw Error("Review links in " + key);
+  const labels = new Map<string, string>();
+  const rows = flow.map(([from, to, detail]) => ({
+    path: from + " → " + to,
+    detail,
+  }));
   const links = spec.paths.map(([from, to, d, label], i) => {
-    const attrs = edges[i].attribs;
-    const detail = attrs["data-label"];
-    if (
-      attrs["data-from"] !== from ||
-      attrs["data-to"] !== to ||
-      attrs["data-arrow-end"] !== "true" ||
-      !!detail !== !!label
-    )
-      throw Error("Review edge " + i + " in " + key);
+    const [a, b, detail, dir] = flow[i];
+    if (dir || !!detail !== !!label)
+      throw Error("Review branch " + i + " in " + key);
+    for (const [id, name] of [
+      [from, a],
+      [to, b],
+    ]) {
+      if (!spec.nodes[id] || (labels.has(id) && labels.get(id) !== name))
+        throw Error("Review edge " + i + " in " + key);
+      labels.set(id, name);
+    }
     let badge = "";
-    if (label) {
+    if (label && detail) {
       const [cx, y] = label;
       const x = cx * scale;
       const width = Math.max(46, detail.length * 7.5 + (compact ? 14 : 24));
@@ -172,7 +178,7 @@ export function drawFlow($: CheerioAPI, key: string, compact: boolean) {
   });
   const nodes = Object.entries(spec.nodes).map(
     ([id, [x, y, w, icon, tone]]) => {
-      const name = $('.node[data-id="' + id + '"]').attr("data-label");
+      const name = labels.get(id);
       if (!name) throw Error("Missing " + key + " node " + id);
       const left = (x - w / 2) * scale;
       const caption = compact ? lines(name, w * scale) : [name];
@@ -183,18 +189,20 @@ export function drawFlow($: CheerioAPI, key: string, compact: boolean) {
     </g>`;
     },
   );
-  root.children().not("title,desc").remove();
-  root
-    .removeAttr("style")
-    .attr({
-      width: String(width),
-      height: String(spec.height),
-      viewBox: `0 0 ${width} ${spec.height}`,
-    });
-  root.append(skin, paper, links.join(""), nodes.join(""));
-  if (compact)
-    $("marker")
-      .attr("markerWidth", "12")
-      .attr("markerHeight", "17")
-      .attr("preserveAspectRatio", "none");
+  const style = compact
+    ? skin.replaceAll(
+        /markerWidth="\d+" markerHeight="\d+"/g,
+        'markerWidth="12" markerHeight="17" preserveAspectRatio="none"',
+      )
+    : skin;
+  return {
+    ...picture(
+      title,
+      rows,
+      width,
+      spec.height,
+      style + paper + links.join("") + nodes.join(""),
+    ),
+    rows,
+  };
 }

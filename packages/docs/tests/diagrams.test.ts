@@ -2,17 +2,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { load } from "cheerio";
-import {
-  describe,
-  render,
-  reader,
-  flowSource,
-  layout,
-} from "../scripts/diagrams.ts";
+import { describe, render, reader, layout } from "../scripts/diagrams.ts";
 import { readFileSync } from "node:fs";
 import { diagrams } from "../content/diagrams.ts";
 import { architecture } from "../content/architecture.ts";
 import { architectureSvg } from "../scripts/diagram-art.ts";
+import { sceneFlow } from "../scripts/connections.ts";
+import { systems } from "../content/systems.ts";
+import { inlineFlows } from "../content/inline-flows.ts";
 import { flows } from "../scripts/inventory.ts";
 
 test("message text preserves aliases, reply direction and intervening notes", () => {
@@ -34,7 +31,7 @@ test("message text preserves aliases, reply direction and intervening notes", ()
 
 test("offline failure edges leave the same step as the interactive path", () => {
   for (const scene of Object.values(flows)) {
-    const { rows } = describe(render(flowSource(scene)), scene.name);
+    const { rows } = layout(sceneFlow(scene), scene.name);
     assert.equal(rows.length, scene.steps.length);
     assert.equal(
       rows.at(-1)?.path,
@@ -58,13 +55,22 @@ test("authored descriptions survive as text, including markup characters", () =>
 });
 
 test("wide paths reflow without losing their branch labels", () => {
-  const code =
-    "flowchart LR\nA[Order] --> B[Payment]\nB -->|Accepted| C[Receipt]\nC --> D[Delivery]";
-  const original = describe(render(code), "Order");
-  const stacked = layout(code, "Order");
-  assert.ok(stacked.width < original.width);
-  assert.deepEqual(stacked.rows, original.rows);
-  assert.equal(stacked.rows[1].detail, "Accepted");
+  const flow = layout(
+    [
+      ["Order", "Payment"],
+      ["Payment", "Receipt", "Accepted"],
+      ["Receipt", "Delivery"],
+    ],
+    "Order",
+  );
+  assert.ok(flow.compact && flow.compact.width < flow.width);
+  assert.equal(flow.rows[1].detail, "Accepted");
+  for (const svg of [flow.svg, flow.compact.svg]) {
+    const $ = load(svg, { xml: true });
+    assert.equal($("#link-1 text").text().includes("Accepted"), true);
+    assert.equal($(".link").length, 3);
+  }
+  assert.throws(() => render("graph TD\nA --> B"), /reserved for sequence/);
 });
 
 test("only ordered exchanges use a numbered reading view", () => {
@@ -73,7 +79,10 @@ test("only ordered exchanges use a numbered reading view", () => {
     "Request",
   );
   const flow = layout(
-    "graph TD\nA[Client] --> B[Server]\nA --> C[Cache]",
+    [
+      ["Client", "Server"],
+      ["Client", "Cache"],
+    ],
     "Lookup",
   );
   assert.equal(
@@ -89,7 +98,7 @@ test("only ordered exchanges use a numbered reading view", () => {
     nodes("[data-origin]")
       .map((_, node) => nodes(node).attr("data-id"))
       .get(),
-    ["A"],
+    ["Client"],
   );
 });
 
@@ -154,17 +163,18 @@ test("the read diagram covers the consistency choices in the decision code", () 
 });
 
 test("compact flows preserve the authored branches and fit phone widths", () => {
-  const order = readFileSync("content/index.md", "utf8")
-    .split("```mermaid")[1]
-    .split("```")[0]
-    .trim();
+  const order = inlineFlows.order;
   for (const [name, code] of [
     ["order", order],
     ["limits", diagrams["primitives/limits"]![2]],
     ["placement", diagrams["start/overview"]![2]],
-  ]) {
+  ] as const) {
+    assert.ok(Array.isArray(code));
     const drawing = layout(code, name, name);
-    const rows = describe(render(code), name).rows;
+    const rows = code.map(([from, to, detail]) => ({
+      path: from + " → " + to,
+      detail,
+    }));
     assert.deepEqual(drawing.rows, rows);
     assert.ok(drawing.compact);
     assert.ok((280 / drawing.compact.width) * drawing.smallest >= 12);
@@ -187,7 +197,38 @@ test("compact flows preserve the authored branches and fit phone widths", () => 
     }
   }
   assert.throws(
-    () => layout(order.replace("B --> D", "A --> D"), "Changed order", "order"),
+    () =>
+      layout(
+        order.map((row, i) => (i === 2 ? ["Confirm order", row[1]] : row)),
+        "Changed order",
+        "order",
+      ),
     /Review edge/,
   );
+});
+
+test("system diagrams keep each connection, component and identifier in both layouts", () => {
+  for (const spec of Object.values(systems)) {
+    const drawing = layout(spec, spec.title);
+    assert.ok(drawing.compact);
+    assert.equal(drawing.rows.length, spec.links.length);
+    for (const { svg } of [drawing, drawing.compact]) {
+      const $ = load(svg, { xml: true });
+      const boxes = $(".node");
+      const names = new Set(boxes.map((_, n) => $(n).attr("data-id")).get());
+      assert.equal(boxes.length, names.size);
+      assert.equal(names.size, spec.bands.flatMap((b) => b.rows.flat()).length);
+      const seen = new Set<string>();
+      spec.links.forEach(([from, to, action], i) => {
+        const step = $("#link-" + i);
+        assert.equal(step.attr("data-from"), from);
+        assert.equal(step.attr("data-to"), to);
+        assert.ok(names.has(from) && names.has(to));
+        seen.add(from);
+        seen.add(to);
+        assert.equal(drawing.rows[i].detail, action);
+      });
+      assert.deepEqual(seen, names);
+    }
+  }
 });

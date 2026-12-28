@@ -6,15 +6,8 @@ Cellar is a Rust framework for distributed applications. Each named cell runs yo
 
 Give each order a stable name. Cellar routes requests to the machine that owns that cell. One transaction saves the order and queues its event in the outbox.
 
-```mermaid
-flowchart TD
-    A[Confirm order] --> B[Order transaction]
-    B --> C[Order record]
-    B --> D[Outbox entry]
-    C --> E[Reply after proof]
-    D --> F[Stream]
-    F --> G[Projection and inbox]
-    G --> H[Acknowledge batch]
+```diagram
+order
 ```
 
 | Decision | Where to look |

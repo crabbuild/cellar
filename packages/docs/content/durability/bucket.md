@@ -8,14 +8,8 @@ A local SQLite commit alone leaves the output gate closed.
 
 Cellar captures SQLite’s write-ahead log as LTX. Success waits for storage coverage and an ownership check.
 
-```mermaid
-flowchart TD
-  A[Local commit] --> B[Capture LTX]
-  B --> C{Bucket covers write?}
-  C -->|No| D[Hold reply]
-  C -->|Yes| E{Same owner and epoch?}
-  E -->|Yes| F[Release after gate checks]
-  E -->|No| G[Refuse success]
+```diagram
+bucket-proof
 ```
 
 ## Before using a store

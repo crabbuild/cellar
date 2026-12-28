@@ -218,6 +218,12 @@ test("flow failure branches and direct step links", async ({ page }) => {
   await page.getByText("Normal path").click();
   await page.getByRole("button", { name: "Next", exact: true }).click();
   await expect(page.locator("#step-4")).toHaveAttribute("aria-pressed", "true");
+  await page.locator(".flow-choices #step-1").press("Enter");
+  await expect(page.locator(".flow-choices #step-1")).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect(page).toHaveURL(/#step-1$/);
 });
 test("missing paths and clean redirects", async ({ request }) => {
   expect((await request.get("/docs/does-not-exist/")).status()).toBe(404);
@@ -1206,4 +1212,24 @@ test("the limits diagram keeps the chosen branch across phone, text and desktop 
   await expect(image).toBeVisible();
   await figure.getByRole("button", { name: "Next connection" }).click();
   await expect(figure.locator(".connection-index")).toHaveText("1 / 5");
+});
+
+test("architecture keeps the selected control-plane check across screen sizes", async ({
+  page,
+}) => {
+  await page.goto("/docs/architecture/");
+  const map = page.locator("#walkthrough .diagram[data-system]");
+  const detail = map.locator(".connection-explanation");
+  await expect(detail).toContainText("Resolve the cell name");
+  await map
+    .getByRole("button", { name: "Next connection" })
+    .press("ArrowRight");
+  await expect(detail).toContainText("ownership record");
+  const image = map.locator("img");
+  await expect(image).toHaveAttribute("src", /#link-1$/);
+  await page.setViewportSize({ width: 320, height: 760 });
+  const compact = await image.getAttribute("data-compact");
+  await expect(image).toHaveAttribute("src", compact + "#link-1");
+  await map.getByRole("button", { name: "Read as text" }).click();
+  await expect(map.locator("[aria-current]")).toContainText("ownership record");
 });
