@@ -20,6 +20,7 @@ on:
           - checkpoint-transfer
           - linux-governor
           - linux-scale
+          - linux-io-endurance
           - linux-kvm
           - linux-coverage
           - linux-contracts
@@ -512,6 +513,47 @@ jobs:
         with:
           name: governed-warm-release
           path: ${{ runner.temp }}/governed-warm.json
+  unkernel_io_endurance:
+    if: inputs.mode == 'linux-io-endurance'
+    name: Sustained guest storage and dual-stack gateway traffic
+    runs-on: ubuntu-22.04
+    timeout-minutes: 210
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify a GiB of writes, snapshot recycling and connection lifetimes
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          python3 tools/qualification/unkernel/fetch.py
+          export CELLAR_UNKERNEL_TEST_DISK="$RUNNER_TEMP/pressure.kw"
+          python3 tools/qualification/unkernel/data_disk.py 32 "$CELLAR_UNKERNEL_TEST_DISK"
+          cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+            --ignored --exact --test-threads=1 --nocapture \
+            workspaces::scale::pressure::persistent_io_endurance gateway_resume::pressure::gateway_endurance \
+            2>&1 | tee "$RUNNER_TEMP/io-endurance.log"
+          grep -F 'test result: ok. 2 passed;' "$RUNNER_TEMP/io-endurance.log"
+          sed -n 's/.*large_volume //p' "$RUNNER_TEMP/io-endurance.log" > "$RUNNER_TEMP/large-volume.json"
+          jq -se 'length == 1 and .[0].initial >= 1073741824 and
+            .[0].changed >= .[0].initial + 67108864 and .[0].restored == .[0].initial' "$RUNNER_TEMP/large-volume.json"
+          sed -n 's/.*volume_rotation //p' "$RUNNER_TEMP/io-endurance.log" > "$RUNNER_TEMP/rotation.json"
+          jq -se 'length == 1 and .[0].seconds >= 900 and .[0].writes >= 16' "$RUNNER_TEMP/rotation.json"
+          sed -n 's/.*gateway_load //p' "$RUNNER_TEMP/io-endurance.log" > "$RUNNER_TEMP/gateway.jsonl"
+          jq -se 'length == 2 and (map(.bind) | unique | length == 2) and
+            all(.seconds >= 600 and .verified_bytes >= 33554432 and .connections >= 128 and
+                .udp_exchanges >= 32)' "$RUNNER_TEMP/gateway.jsonl"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: linux-io-endurance
+          path: |
+            ${{ runner.temp }}/io-endurance.log
+            ${{ runner.temp }}/large-volume.json
+            ${{ runner.temp }}/rotation.json
+            ${{ runner.temp }}/gateway.jsonl
+          if-no-files-found: error
   unkernel_scale:
     if: inputs.mode == 'linux-scale' || inputs.mode == 'linux-release' || inputs.mode == 'qualification' || inputs.mode == 'linux-coverage'
     name: Linux worker, scale and failure campaign

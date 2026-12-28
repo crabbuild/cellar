@@ -34,6 +34,7 @@ pub(super) async fn invoke(root: &Root, context: &Context, phase: &str) -> Resul
         Ok(())
     };
     match action {
+        "heartbeat" => return Box::pin(pressure::heartbeat(provider, context, tcp)).await,
         "pressure" => return Box::pin(pressure::invoke(provider, context, tcp, udp)).await,
         "template" => {
             let template = provider
