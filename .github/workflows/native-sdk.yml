@@ -524,7 +524,7 @@ jobs:
         run: |
           set -euo pipefail
           test_bin=$(cargo test --locked -p cellar-container --features unkernel-wasmtime \
-            --test unkernel --no-run --message-format=json | \
+            --test unkernel --no-run --message-format=json-render-diagnostics | \
             jq -ser '[.[] | select(.target.name == "unkernel" and .executable != null)] |
               if length == 1 then .[0].executable else error("missing unkernel harness") end')
           cp "$test_bin" target/debug/examples/workspace-test
