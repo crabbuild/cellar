@@ -179,6 +179,83 @@ async fn bundle_only_handoff_materializes_a_visible_prefix_and_still_refuses_los
     result
 }
 
+#[tokio::test]
+async fn a_cell_that_a_cut_reported_gets_its_checkpoint() -> anyhow::Result<()> {
+    let domain = asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain
+        .run(async {
+            let dir = tempfile::tempdir()?;
+            let backend = LtxRepl::start(
+                dir.path(),
+                ReplicaStorage::new(
+                    Arc::new(object_store::memory::InMemory::new()),
+                    Default::default(),
+                )?,
+                ReplicationOptions::default(),
+            )?;
+            let cell = "Account:reported";
+            let active = backend
+                .activate(ActivationOptions {
+                    cell,
+                    epoch: 1,
+                    fresh: true,
+                    took_over: false,
+                    resume_local: false,
+                    prior: None,
+                })
+                .await?;
+            // Without its place in the map, no other loop visits this cell.
+            let key = (cell.to_owned(), 1);
+            let handle = backend.cells.lock().unwrap().remove(&key).unwrap();
+            let pages = {
+                let mut replica = handle.replica.lock().unwrap();
+                managed_db_mut(&mut replica).unwrap().min_checkpoint_page_n
+            };
+            let path = active.path.clone();
+            backend
+                .ltx_host
+                .run_blocking(move || {
+                    let writer = rusqlite::Connection::open(path)?;
+                    writer.execute_batch("CREATE TABLE data(n)")?;
+                    writer.execute("INSERT INTO data VALUES (zeroblob(?1))", [pages * 4096])
+                })
+                .await??;
+            let runs = |handle: &CellHandle| {
+                let mut replica = handle.replica.lock().unwrap();
+                let db = managed_db_mut(&mut replica).unwrap();
+                db.last_sync_timing().checkpoint_runs
+            };
+            {
+                let mut replica = handle.replica.lock().unwrap();
+                let db = managed_db_mut(&mut replica).unwrap();
+                let (_, _, is_due) = db.capture_before_checkpoint(0)?;
+                assert!(is_due);
+            }
+            assert_eq!(runs(&handle), 0);
+
+            let (checkpoints, due) = mpsc::channel(1);
+            let stop = StopToken::new();
+            let visit = async {
+                checkpoints.send(handle.clone()).await?;
+                while runs(&handle) == 0 {
+                    asyncrt::sleep(Duration::from_millis(1)).await;
+                }
+                stop.request_stop();
+                anyhow::Ok(())
+            };
+            let visits = maintenance_loop(Arc::default(), due, stop.clone());
+            let (visited, ()) = asyncrt::timeout(Duration::from_secs(30), async {
+                futures_util::future::join(visit, visits).await
+            })
+            .await
+            .map_err(|_| anyhow!("no checkpoint followed the report"))?;
+            visited
+        })
+        .await?;
+    domain.shutdown().await;
+    result
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn saturation_keeps_small_uploads_live_and_preserves_cancelled_cuts() -> anyhow::Result<()> {
     use crate::ltx_replication::Replication;
