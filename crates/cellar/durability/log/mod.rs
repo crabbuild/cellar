@@ -34,6 +34,7 @@ use std::sync::Mutex;
 
 use anyhow::anyhow;
 use anyhow::Context;
+use cellar_logic::log_evict::Search;
 use cellar_logic::log_tier;
 use cellar_logic::log_tier::LogState;
 use tracing::info;
@@ -3546,10 +3547,10 @@ fn resolve_append(
         write_ms,
         "append round trip completed"
     );
-    let last = batch.last_seq();
+    let (epoch, last) = (batch.first.req.epoch, batch.last_seq());
     let outcome = match resp {
-        AppendSend::Answered(resp) if append_confirms(batch.first.req.epoch, last, &resp) => {
-            health.lock().unwrap().append_confirmed(&member.node);
+        AppendSend::Answered(resp) if append_confirms(epoch, last, &resp) => {
+            health.lock().unwrap().append_confirmed(&member.node, epoch);
             Some(resp.end)
         }
         AppendSend::Incapable(error) => {
@@ -3574,7 +3575,7 @@ fn resolve_append(
             health
                 .lock()
                 .unwrap()
-                .append_failed(policy, &member.node, done);
+                .append_failed(policy, &member.node, epoch, done);
             None
         }
     };
@@ -4779,13 +4780,6 @@ pub struct NodeLogManager {
     /// the quarantine out. Outlives every shipper swap.
     health: Arc<Mutex<cellar_logic::log_evict::FollowerHealth>>,
     policy: Arc<cellar_logic::log_evict::EvictionPolicy>,
-    /// A correlated member stall latched self-suspicion: every ensemble
-    /// member stuck at once means our own connectivity is the suspect,
-    /// so recruitment parks — no reopen CAS churn into a partition —
-    /// until any peer answers anything successfully. Cleared by a probe
-    /// or append Ok; 37 doomed epochs in one 45 s partition taught the
-    /// alternative.
-    suspect_self: Arc<std::sync::atomic::AtomicBool>,
     /// When we last said that the fleet posture is requested and not
     /// achieved. `maintain` runs on a ticker and used to return silently
     /// whenever it found no peer to recruit, so a fleet that never formed an
@@ -5217,16 +5211,11 @@ impl crate::ltx_repl::Shipper for NodeLogManager {
             .as_ref()
             .filter(|shipper| shipper.epoch == expected_epoch)
             .map(|shipper| shipper.ship_batch(batch, covered_seq));
-        let suspect_self = self.suspect_self.clone();
         Box::pin(async move {
-            let shipped = match round {
+            match round {
                 Some(round) => round.await,
                 None => crate::ltx_repl::ShipCompletion::unreserved(None),
-            };
-            if shipped.last_seq().is_some() {
-                suspect_self.store(false, Ordering::SeqCst);
             }
-            shipped
         })
     }
 
@@ -5423,7 +5412,6 @@ impl NodeLogManager {
             )),
             policy: Arc::new(options.eviction.clone()),
             options,
-            suspect_self: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shortfall_logged_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             peer_shortfall: std::sync::atomic::AtomicBool::new(false),
             peer_shortfall_at_ms: std::sync::atomic::AtomicU64::new(0),
@@ -5525,8 +5513,8 @@ impl NodeLogManager {
         // without quarantining anyone, so the pool is intact the moment
         // connectivity returns.
         if health.correlated_stall(&self.policy, &members, now) {
+            health.suspect_self(now);
             drop(health);
-            self.suspect_self.store(true, Ordering::SeqCst);
             shipper.degrade("correlated member stall; suspecting ourselves");
             return true;
         }
@@ -5593,7 +5581,6 @@ impl NodeLogManager {
             let shipper = shipper.clone();
             let node = member.node.clone();
             let health = self.health.clone();
-            let suspect_self = self.suspect_self.clone();
             let stop = self.task_stop.clone();
             self.child_tasks
                 .spawn_owned("node_log_follower_probe", async move {
@@ -5629,9 +5616,7 @@ impl NodeLogManager {
                     // would — an idle ensemble must not keep a 0.2.x member
                     // recruit-eligible just because no writes arrive.
                     match outcome {
-                        AppendSend::Answered(_) => {
-                            suspect_self.store(false, Ordering::SeqCst);
-                        }
+                        AppendSend::Answered(_) => health.lock().unwrap().answered(),
                         AppendSend::Incapable(error) => {
                             warn!(
                                 member = node,
@@ -5647,6 +5632,34 @@ impl NodeLogManager {
                     }
                 });
         }
+    }
+
+    /// Which of these nodes answer an empty append to the ensemble that `ended`.
+    /// It changes nothing, and a node that was no member refuses it.
+    async fn answering(&self, ended: &FleetShipper, nodes: Vec<Member>) -> Vec<Member> {
+        let req = AppendReq {
+            leader: ended.node.clone(),
+            epoch: ended.epoch,
+            truncate_to: 0,
+            entries: Vec::new(),
+        };
+        let asked = nodes.iter().map(|node| ended.post_append(node, &req));
+        let answers = futures_util::future::join_all(asked).await;
+        let now = mono_ms();
+        let mut health = self.health.lock().unwrap();
+        let mut answering = Vec::new();
+        for (node, answer) in nodes.into_iter().zip(answers) {
+            match answer {
+                AppendSend::Answered(_) => answering.push(node),
+                AppendSend::Incapable(_) => {
+                    health.append_incapable(&self.policy, &node.node, now);
+                }
+                AppendSend::Failed(_) => {
+                    health.stayed_silent(&self.policy, &node.node, ended.epoch, now);
+                }
+            }
+        }
+        answering
     }
 
     async fn post<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
@@ -6739,13 +6752,14 @@ impl NodeLogManager {
         if profile.is_none() && self.healthy() && self.ensemble_width() >= self.followers.target() {
             return Ok(());
         }
-        // Self-suspicion parks recruitment: opening epochs into our own
-        // partition churns records and proves nothing. Any successful
-        // peer response lifts it.
-        if self.suspect_self.load(Ordering::SeqCst) {
-            return Ok(());
+        let search = self.health.lock().unwrap().search(mono_ms());
+        let hanging = match search {
+            Search::Nobody => return Ok(()),
+            Search::Others => self.inner.lock().unwrap().clone(),
+            Search::Anyone => None,
         }
-        let peers = self.ownership.read_capacity_leases().await?;
+        .filter(|ended| !ended.is_active());
+        let mut peers = self.ownership.read_capacity_leases().await?;
         let now = crate::ownership_store::now_ms();
         let mono = mono_ms();
         let mut eligible_until = u64::MAX;
@@ -6757,7 +6771,14 @@ impl NodeLogManager {
             .iter()
             .filter(|peer| peer.node != self.node && peer.expires_ms > now)
             .count();
-        let members: Vec<Member> = if let Some(profile) = profile {
+        if let Some(hanging) = &hanging {
+            // Their probes tell when they are back.
+            peers.retain(|peer| {
+                let same = |member: &Member| member.node == peer.node && member.addr == peer.addr;
+                !hanging.members.iter().any(same)
+            });
+        }
+        let mut members: Vec<Member> = if let Some(profile) = profile {
             let owner = peers.iter().find(|wire| {
                 wire.node == self.node
                     && Some(wire.generation.as_str()) == self.ownership.process_generation()
@@ -6807,6 +6828,11 @@ impl NodeLogManager {
             let health = self.health.lock().unwrap();
             recruitment::choose(&self.node, &peers, self.followers, &health, now, mono)
         };
+        let mut asked = None;
+        if let Some(hanging) = &hanging {
+            asked = Some(members.len());
+            members = self.answering(hanging, members).await;
+        }
         // Peer discovery is intentionally outside the transition guard.
         // Recheck the lifecycle after that await, then keep the snapshot,
         // publication, and successor installation in one critical section.
@@ -6867,7 +6893,14 @@ impl NodeLogManager {
             }
         }
         if !self.followers.permits(members.len()) {
-            self.note_peer_shortfall();
+            match asked {
+                // Only some of them are silent, so the next pass asks others.
+                Some(asked) if (1..asked).contains(&members.len()) => {}
+                // Not a shortfall for the watch, which would then be slow to
+                // see that a member answers again.
+                Some(_) => self.health.lock().unwrap().suspect_self(mono_ms()),
+                None => self.note_peer_shortfall(),
+            }
             self.report_fleet_shortfall(live_peers, mono);
             return Ok(());
         }
@@ -6969,7 +7002,7 @@ impl NodeLogManager {
             "log ensemble open; fleet acks enabled"
         );
         self.balance.lock().unwrap().installed(mono_ms());
-        self.health.lock().unwrap().reset();
+        self.health.lock().unwrap().reset(record.epoch);
         let hedge = self.options.hedge;
         // Local shutdown publishes stop before it takes `inner`. Keep the
         // stop recheck and successor installation under that same mutex: an
@@ -8140,6 +8173,9 @@ fn spawn_maintenance(
         let mut repair_since: Option<u64> = None;
         let mut last_repair_try = mono_ms().saturating_sub(2_000);
         let mut repair_interval = REPAIR_RETRY;
+        // When a follower that rests may come back. That is worth a pass,
+        // however long the interval has grown.
+        let mut next_return = None;
         loop {
             crate::asyncrt::select_biased! {
                 "a stop signal that ties the posture tick prevents another repair attempt";
@@ -8193,12 +8229,16 @@ fn spawn_maintenance(
             } else {
                 last_repair_try
             };
-            if mono_ms().saturating_sub(last_try) >= repair_interval.as_millis() as u64 {
-                last_repair_try = mono_ms();
+            let now = mono_ms();
+            if now.saturating_sub(last_try) >= repair_interval.as_millis() as u64
+                || next_return.is_some_and(|at| at <= now)
+            {
+                last_repair_try = now;
                 let epoch_before = crate::ltx_repl::Shipper::epoch(&*watcher);
                 if let Err(error) = watcher.maintain().await {
                     warn!(%error, "posture repair failed");
                 }
+                next_return = watcher.health.lock().unwrap().next_return(now);
                 let stepped = crate::ltx_repl::Shipper::epoch(&*watcher) != epoch_before;
                 repair_interval = if watcher.peer_shortfall.load(Ordering::SeqCst) {
                     // No live peer would improve the ensemble: a lone node,

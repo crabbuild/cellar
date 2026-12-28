@@ -143,6 +143,7 @@ stateDiagram-v2
 
 A new follower starts empty, so the owner first uploads everything it has shipped. While
 others serve, one that failed sits out for 2 s, and for up to a minute if it keeps failing.
+If both hang at once, the owner may be cut off itself, so it takes others only if they answer.
 
 ## When the owner is lost
 
@@ -173,9 +174,8 @@ No node can claim a cell until its previous owner's log is sealed.
 | Object store unreachable past the node lease (`CELLAR_TTL_MS`) | Nodes fence themselves. No acknowledged write is lost | Same |
 | Object-store data lost | Restore from a [backup](../18-recovery-backup.md) | Same |
 
-A blocked recovery writes a `log/…loss.json` record and keeps the affected cells
-unavailable. It continues if a follower returns with its disk. Never delete these
-records to make a cell start.
+A blocked recovery writes a `log/…loss.json` record and keeps the affected cells unavailable. It
+continues if a follower returns with its disk. Never delete these records to make a cell start.
 
 ## Guarantees
 

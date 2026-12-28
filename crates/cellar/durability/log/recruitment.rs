@@ -34,8 +34,15 @@ pub(super) fn choose(
             }
         }
     }
-    let suffice = |nodes: &BTreeSet<&str>| nodes.len() >= followers.minimum();
-    let ready = health.recruits(live().map(|peer| peer.node.as_str()), suffice, mono_ms);
+    let width = |nodes: &BTreeSet<&str>| {
+        let width = nodes.len().min(followers.target());
+        if followers.permits(width) {
+            width
+        } else {
+            0
+        }
+    };
+    let ready = health.recruits(live().map(|peer| peer.node.as_str()), width, mono_ms);
     let nodes = live()
         .filter(|peer| ready.contains(peer.node.as_str()))
         .map(|peer| Follower {
@@ -70,11 +77,11 @@ pub(super) fn candidates<'a>(
             .iter()
             .filter(|peer| peer.node != owner && profile.expiry(peer, now_ms).is_some())
     };
-    let suffice = |nodes: &BTreeSet<&'a str>| {
+    let width = |nodes: &BTreeSet<&'a str>| {
         let nodes = nodes.iter().map(|&node| (node, false));
-        !profile.select(owner, nodes).is_empty()
+        profile.select(owner, nodes).len()
     };
-    let mut ready = health.recruits(known().map(|peer| peer.node.as_str()), suffice, mono_ms);
+    let mut ready = health.recruits(known().map(|peer| peer.node.as_str()), width, mono_ms);
     // An idle ensemble confirms nothing, so a member that failed before it
     // opened can still look as if it had to rest.
     ready.extend(
@@ -178,7 +185,7 @@ mod tests {
         let policy = EvictionPolicy::default();
         let mut health = FollowerHealth::default();
         health.append_incapable(&policy, "a", NOW);
-        health.append_failed(&policy, "b", NOW);
+        health.append_failed(&policy, "b", 0, NOW);
         let peers = ["a", "b", "c", "d"].map(|name| lease(name, NOW + 1, &[]));
         assert_eq!(chosen(&peers, &health), ["c", "d"]);
         assert_eq!(chosen(&peers[..2], &health), ["b"]);

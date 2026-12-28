@@ -157,13 +157,17 @@ impl MemberHealth {
     }
 }
 
-/// How long a follower rests after a failed append. Each further failure in a
-/// row doubles the time.
+/// How long a follower rests after a failed append.
 const REST_MS: u64 = 2_000;
 /// The longest rest while others can serve.
 const LONGEST_REST_MS: u64 = 60_000;
 /// The longest rest of a follower that no ensemble can open without.
 const LONGEST_REST_NEEDED_MS: u64 = 10_000;
+
+/// The rest after this many failures in a row. Each one doubles it.
+fn rest_ms(failures: u32, longest_ms: u64) -> u64 {
+    (REST_MS << failures.saturating_sub(1).min(16)).min(longest_ms)
+}
 
 /// What its own appends say about a follower.
 #[derive(Clone, Copy, Debug, Default)]
@@ -189,22 +193,36 @@ enum Trust {
 }
 
 impl Doubt {
+    /// When its rest ends.
+    fn rested_at(&self) -> u64 {
+        self.failed_ms
+            .saturating_add(rest_ms(self.failures, LONGEST_REST_MS))
+    }
+
+    /// When its rest ends if no ensemble can open without it.
+    fn due_at(&self) -> u64 {
+        self.failed_ms
+            .saturating_add(rest_ms(self.failures, LONGEST_REST_NEEDED_MS))
+    }
+
     fn trust(&self, now_ms: u64) -> Trust {
-        let Some(repeated) = self.failures.checked_sub(1) else {
-            return Trust::Ready;
-        };
-        let rest_ms = REST_MS << repeated.min(16);
-        let rested_ms = now_ms.saturating_sub(self.failed_ms);
-        if rested_ms >= rest_ms.min(LONGEST_REST_MS) {
-            Trust::Ready
-        } else if repeated == 0 {
-            Trust::Stumbled
-        } else if rested_ms >= rest_ms.min(LONGEST_REST_NEEDED_MS) {
-            Trust::Due
-        } else {
-            Trust::Resting
+        match self.failures {
+            0 => Trust::Ready,
+            _ if now_ms >= self.rested_at() => Trust::Ready,
+            1 => Trust::Stumbled,
+            _ if now_ms >= self.due_at() => Trust::Due,
+            _ => Trust::Resting,
         }
     }
+}
+
+/// Which nodes an owner may take as followers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Search {
+    Anyone,
+    /// Those that answer it, apart from the members that hang.
+    Others,
+    Nobody,
 }
 
 /// The tracker for one ensemble's followers. Survives shipper swaps on the
@@ -216,18 +234,28 @@ pub struct FollowerHealth {
     quarantined_until: BTreeMap<NodeId, u64>,
     /// Members that failed an append or were evicted.
     doubts: BTreeMap<NodeId, Doubt>,
+    /// The epoch of the ensemble that `members` and `failed` are about.
+    epoch: u64,
     /// Members that failed in this ensemble. Several appends can fail for one
     /// reason, which counts once.
     failed: BTreeSet<NodeId>,
     last_swap_ms: Option<u64>,
+    /// How often in a row this owner had to suspect that it is cut off.
+    suspicions: u32,
+    /// When it last had to.
+    suspected_ms: u64,
+    /// The nodes that a search asked in vain, and when it last did.
+    silent: BTreeMap<NodeId, u64>,
 }
 
 impl FollowerHealth {
     /// A new ensemble: drop the members' windows, keep the quarantine and
     /// doubt ledgers — they are exactly the memory that stops flapping.
-    pub fn reset(&mut self) {
+    pub fn reset(&mut self, epoch: u64) {
+        self.epoch = epoch;
         self.members.clear();
         self.failed.clear();
+        self.silent.clear();
     }
 
     /// Return the completion time and latency for each recorded append.
@@ -362,7 +390,7 @@ impl FollowerHealth {
     /// more than slowness: see `recruits`.
     pub fn evicted(&mut self, policy: &EvictionPolicy, member: &str, now_ms: u64) {
         if self.hangs(policy, member, now_ms) {
-            self.append_failed(policy, member, now_ms);
+            self.append_failed(policy, member, self.epoch, now_ms);
         } else {
             self.doubt(policy, member, now_ms);
         }
@@ -373,7 +401,19 @@ impl FollowerHealth {
     /// An append to `member` failed, which ends its ensemble. The lease of a
     /// node that died looks live for some seconds more, and a rebuild that
     /// took the same node again would only fail again.
-    pub fn append_failed(&mut self, policy: &EvictionPolicy, member: &str, now_ms: u64) {
+    ///
+    /// The lane of an ensemble that ended still sends what was queued. Its
+    /// answers say nothing about the ensemble of another `epoch`.
+    pub fn append_failed(
+        &mut self,
+        policy: &EvictionPolicy,
+        member: &str,
+        epoch: u64,
+        now_ms: u64,
+    ) {
+        if epoch != self.epoch {
+            return;
+        }
         let counted = !self.failed.insert(member.to_string());
         let doubt = self.doubt(policy, member, now_ms);
         if !counted {
@@ -384,11 +424,54 @@ impl FollowerHealth {
 
     /// `member` confirmed an append, which ends its row of failures. One that
     /// failed in the same ensemble is no better for it.
-    pub fn append_confirmed(&mut self, member: &str) {
+    pub fn append_confirmed(&mut self, member: &str, epoch: u64) {
+        self.answered();
+        if epoch != self.epoch || self.failed.contains(member) {
+            return;
+        }
         if let Some(doubt) = self.doubts.get_mut(member) {
-            if !self.failed.contains(member) {
-                doubt.failures = 0;
-            }
+            doubt.failures = 0;
+        }
+    }
+
+    /// A follower answered, so its owner is not cut off.
+    pub fn answered(&mut self) {
+        self.suspicions = 0;
+        self.silent.clear();
+    }
+
+    /// Every member hangs at once, see `correlated_stall`, or a search found
+    /// nobody. Until a member answers, the suspect is the owner's own
+    /// connection.
+    pub fn suspect_self(&mut self, now_ms: u64) {
+        self.suspicions = self.suspicions.saturating_add(1);
+        self.suspected_ms = now_ms;
+    }
+
+    /// A search asked `node` in vain. It asks the others before it asks this
+    /// one again: see `recruits`.
+    pub fn stayed_silent(&mut self, policy: &EvictionPolicy, node: &str, epoch: u64, now_ms: u64) {
+        self.append_failed(policy, node, epoch, now_ms);
+        if self.suspicions > 0 && epoch == self.epoch {
+            self.silent.insert(node.to_string(), now_ms);
+        }
+    }
+
+    /// Whom may the owner take as a follower now?
+    ///
+    /// Opening ensembles into its own partition proves nothing, and each one
+    /// holds up writes until it has failed: 37 of them in one partition of 45
+    /// seconds taught that. But followers that are gone for good never answer
+    /// either. So it asks others first, after a pause that doubles each time
+    /// that nobody answers.
+    pub fn search(&self, now_ms: u64) -> Search {
+        let pause_ms = rest_ms(self.suspicions, LONGEST_REST_NEEDED_MS);
+        if self.suspicions == 0 {
+            Search::Anyone
+        } else if now_ms < self.suspected_ms.saturating_add(pause_ms) {
+            Search::Nobody
+        } else {
+            Search::Others
         }
     }
 
@@ -419,8 +502,18 @@ impl FollowerHealth {
         self.doubt_of(candidate, now_ms).is_some()
     }
 
-    /// Which of these live nodes a rebuild may take now. `suffice` tells
-    /// whether an ensemble can open with no others than the given ones.
+    /// When the next follower that rests may come back, if one does.
+    pub fn next_return(&self, now_ms: u64) -> Option<u64> {
+        let resting = self.doubts.values().filter(|doubt| doubt.failures > 0);
+        resting
+            .flat_map(|doubt| [doubt.due_at(), doubt.rested_at()])
+            .filter(|at| *at > now_ms)
+            .min()
+    }
+
+    /// Which of these live nodes a rebuild may take now. `width` tells how many
+    /// followers an ensemble gets from no others than the given ones, which is
+    /// none if it cannot open.
     ///
     /// An ensemble closes as soon as an append to one member fails, and its
     /// writes wait for the bucket until the next one is open. The lease of a
@@ -435,10 +528,10 @@ impl FollowerHealth {
     pub fn recruits<'a>(
         &self,
         candidates: impl IntoIterator<Item = &'a str>,
-        suffice: impl Fn(&BTreeSet<&'a str>) -> bool,
+        width: impl Fn(&BTreeSet<&'a str>) -> usize,
         now_ms: u64,
     ) -> BTreeSet<&'a str> {
-        let trusted: Vec<(Trust, &str)> = candidates
+        let mut trusted: Vec<(Trust, &str)> = candidates
             .into_iter()
             .filter(|candidate| !self.quarantined(candidate, now_ms))
             .map(|candidate| {
@@ -446,7 +539,22 @@ impl FollowerHealth {
                 let trust = doubt.map_or(Trust::Ready, |doubt| doubt.trust(now_ms));
                 (trust, candidate)
             })
+            .filter(|(trust, _)| *trust <= Trust::Due)
             .collect();
+        if !self.silent.is_empty() {
+            // The choice among these nodes can be the same each time. So leave
+            // out those that a search asked last, as far as it can do without.
+            trusted.sort_by_key(|(_, node)| self.silent.get(*node));
+            let first = |count: usize| -> BTreeSet<&str> {
+                let nodes = trusted[..count].iter();
+                nodes.map(|(_, candidate)| *candidate).collect()
+            };
+            let all = trusted.len();
+            let unasked = trusted.partition_point(|(_, node)| !self.silent.contains_key(*node));
+            let widest = width(&first(all));
+            let count = (unasked..all).find(|&count| width(&first(count)) == widest);
+            trusted.truncate(count.unwrap_or(all));
+        }
         let up_to = |limit: Trust| -> BTreeSet<&str> {
             let nodes = trusted.iter().filter(|(trust, _)| *trust <= limit);
             nodes.map(|(_, candidate)| *candidate).collect()
@@ -454,7 +562,7 @@ impl FollowerHealth {
         [Trust::Ready, Trust::Stumbled]
             .into_iter()
             .map(up_to)
-            .find(|nodes| suffice(nodes))
+            .find(|nodes| width(nodes) > 0)
             .unwrap_or_else(|| up_to(Trust::Due))
     }
 

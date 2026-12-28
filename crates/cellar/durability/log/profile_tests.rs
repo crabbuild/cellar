@@ -1,6 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
-use super::super::{recruitment, Member, NodeLogManager, OwnLog, LEASE_CHANGED, OPEN_ATTEMPTS};
-use super::super::{AppendReq, DurabilityOwner, Entry, FollowerStore, LogOptions, LogTransport};
+use super::super::{recruitment, LogTransport, Member, NodeLogManager, OwnLog};
+use super::super::{AppendReq, AppendResp, DurabilityOwner, Entry, FollowerStore, LogOptions};
+use super::super::{LEASE_CHANGED, OPEN_ATTEMPTS};
 use super::*;
 use crate::ownership_store::{now_ms, NodeLogWire};
 use cellar_logic::log_evict::{EvictionPolicy, FollowerHealth};
@@ -15,9 +16,9 @@ fn deployment() -> anyhow::Result<(Profile, NodeLeaseWire)> {
     deployment_of(&["b"])
 }
 
-/// Node "a" with these followers, and the lease of node "b".
+/// Node "a", which may take each of these followers, and the lease of node "b".
 fn deployment_of(followers: &[&str]) -> anyhow::Result<(Profile, NodeLeaseWire)> {
-    let width = followers.len();
+    let width = followers.len().min(2);
     let policy = FleetDurabilityPolicy {
         revision: 1,
         minimum_followers: width,
@@ -267,18 +268,34 @@ async fn an_opening_reserves_its_followers_side_by_side() -> anyhow::Result<()> 
     result?
 }
 
-struct NoFollower;
+/// How long an append of [`Leader`] may hang.
+const BACKSTOP_MS: u64 = 100;
 
-impl LogTransport for NoFollower {
+/// The other nodes. They refuse every append, apart from those that are silent.
+#[derive(Default)]
+struct Peers {
+    silent: std::sync::Mutex<BTreeSet<String>>,
+}
+
+impl LogTransport for Peers {
     fn post<'a>(
         &'a self,
-        _: &'a str,
+        node: &'a str,
         _: &'a str,
         _: &'a str,
         _: Vec<u8>,
         _: Option<std::time::Duration>,
     ) -> futures_util::future::BoxFuture<'a, anyhow::Result<bytes::Bytes>> {
-        Box::pin(async { anyhow::bail!("an opening asks no follower") })
+        let silent = self.silent.lock().unwrap().contains(node);
+        Box::pin(async move {
+            ensure!(!silent, "{node} does not answer");
+            let refusal = AppendResp {
+                ok: false,
+                end: 0,
+                epoch: None,
+            };
+            Ok(serde_json::to_vec(&refusal)?.into())
+        })
     }
 }
 
@@ -290,6 +307,7 @@ struct Leader {
     /// As often as this says, an ordinary renewal of the lease lands between
     /// the reservation of the followers and the write that would use it.
     overtaken: Arc<AtomicUsize>,
+    peers: Arc<Peers>,
 }
 
 /// Run a check on a leader that wants two followers and needs `minimum`. Only
@@ -321,7 +339,7 @@ async fn with_leader<Check: Future<Output = anyhow::Result<()>>>(
     let result = domain
         .run(async {
             let bucket = Arc::new(Bucket::open_dev(&directory.path().join("objects.sqlite"))?);
-            let (profile, lease) = deployment_of(&["b", "c"])?;
+            let (profile, lease) = deployment_of(&["b", "c", "d", "e", "f"])?;
             let mut policy = profile.policy;
             policy.minimum_followers = minimum;
             policy.observation_ms = 60_000;
@@ -400,6 +418,7 @@ async fn with_leader<Check: Future<Output = anyhow::Result<()>>>(
                     ..Default::default()
                 },
             )?;
+            let peers = Arc::new(Peers::default());
             let manager = Arc::new(NodeLogManager::new(
                 &ownership.log_session()?,
                 bucket.clone(),
@@ -411,8 +430,14 @@ async fn with_leader<Check: Future<Output = anyhow::Result<()>>>(
                     write_lock: tokio::sync::Mutex::new(()),
                 }),
                 replica.ltx(),
-                Arc::new(NoFollower),
-                LogOptions::default(),
+                peers.clone(),
+                LogOptions {
+                    eviction: EvictionPolicy {
+                        backstop_ms: BACKSTOP_MS,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
             )?);
             let mut owner = DurabilityOwner::new(manager.clone(), false);
             let result = check(Leader {
@@ -420,6 +445,7 @@ async fn with_leader<Check: Future<Output = anyhow::Result<()>>>(
                 policy,
                 manager,
                 overtaken,
+                peers,
             })
             .await;
             owner.shutdown_local().await;
@@ -443,6 +469,7 @@ async fn an_opening_that_a_renewal_overtakes_starts_over_at_once() -> anyhow::Re
             policy,
             manager,
             overtaken,
+            ..
         } = leader;
         overtaken.store(OPEN_ATTEMPTS, Ordering::SeqCst);
         let refused = manager.maintain().await.map_err(|error| error.to_string());
@@ -475,6 +502,62 @@ async fn a_pass_that_keeps_a_short_ensemble_does_not_slow_the_watch() -> anyhow:
             ensure!(leader.manager.ensemble_width() == 1);
             ensure!(!leader.manager.peer_shortfall.load(Ordering::SeqCst));
         }
+        Ok(())
+    })
+    .await
+}
+
+/// If all followers hang, the leader may be cut off itself, and it waits for
+/// one of them to answer. Followers that are gone for good never do, so it
+/// takes others, but only those that answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leader_whose_followers_all_vanish_takes_others() -> anyhow::Result<()> {
+    takes_others(1, &["b", "c", "d", "e"]).await
+}
+
+/// The policy names the silent one of them first, however often it is asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leader_that_needs_two_others_asks_until_both_answer() -> anyhow::Result<()> {
+    takes_others(2, &["b", "c", "d", "e", "f"]).await
+}
+
+/// Both followers of a leader vanish, and one of the others is silent as well.
+async fn takes_others(minimum: usize, live: &'static [&'static str]) -> anyhow::Result<()> {
+    with_leader(minimum, live, |leader| async move {
+        let Leader { manager, peers, .. } = leader;
+        let members = || {
+            let current = manager.inner.lock().unwrap().clone();
+            let members = current.iter().flat_map(|current| &current.members);
+            members
+                .map(|member| member.node.clone())
+                .collect::<BTreeSet<_>>()
+        };
+        manager.maintain().await?;
+        let lost = members();
+        ensure!(lost.len() == 2);
+        let mut others: BTreeSet<_> = live.iter().map(|node| node.to_string()).collect();
+        others.retain(|node| !lost.contains(node));
+        peers.silent.lock().unwrap().extend(lost.clone());
+        peers.silent.lock().unwrap().extend(others.pop_first());
+        for node in &lost {
+            manager.health.lock().unwrap().append_started(node, 0);
+        }
+        crate::asyncrt::sleep(std::time::Duration::from_millis(BACKSTOP_MS)).await;
+        ensure!(manager.evict_gray_followers());
+        manager.maintain().await?;
+        ensure!(members() == lost, "it did not wait for an answer");
+
+        let search = async {
+            while members() == lost {
+                crate::asyncrt::sleep(std::time::Duration::from_millis(50)).await;
+                manager.maintain().await?;
+            }
+            anyhow::Ok(())
+        };
+        crate::asyncrt::timeout(std::time::Duration::from_secs(20), search)
+            .await
+            .context("it still waits for its lost followers")??;
+        ensure!(members() == others);
         Ok(())
     })
     .await
@@ -527,14 +610,14 @@ fn a_follower_that_fails_rests_if_the_policy_can_do_without() -> anyhow::Result<
     let policy = EvictionPolicy::default();
     let mut health = FollowerHealth::default();
     assert_eq!(names(&[], &health, 1_000), ["b", "c", "d"]);
-    health.append_failed(&policy, "c", 1_000);
+    health.append_failed(&policy, "c", 0, 1_000);
     assert_eq!(names(&[], &health, 1_000), ["b", "d"]);
     // Nobody can replace "b". It gets one more try at once, then every few
     // seconds.
-    health.append_failed(&policy, "b", 3_000);
+    health.append_failed(&policy, "b", 0, 3_000);
     assert_eq!(names(&[], &health, 3_000), ["b", "c", "d"]);
-    health.reset();
-    health.append_failed(&policy, "b", 4_000);
+    health.reset(1);
+    health.append_failed(&policy, "b", 1, 4_000);
     assert_eq!(names(&[], &health, 4_000), ["c", "d"]);
     assert_eq!(names(&[], &health, 8_000), ["b", "c", "d"]);
     // A follower that serves stays, unless it cannot take appends at all.

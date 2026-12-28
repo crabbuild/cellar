@@ -14,6 +14,9 @@ use tokio::sync::{mpsc, oneshot};
 
 const FOLLOWER: &str = "follower";
 
+/// The epoch of every round.
+const EPOCH: u64 = 1;
+
 /// Long enough that a busy machine does not turn a served round into a late one.
 const BACKSTOP_MS: u64 = 1_500;
 
@@ -164,7 +167,7 @@ fn submit_one(jobs: &mpsc::UnboundedSender<LaneJob>, seq: u64, size: usize) -> R
     let job = LaneJob {
         req: Arc::new(AppendReq {
             leader: "leader/00000000000000000000000000000001/generation".into(),
-            epoch: 1,
+            epoch: EPOCH,
             truncate_to: 0,
             entries: vec![entry],
         }),
@@ -199,7 +202,9 @@ fn lane(backstop_ms: u64, hedge: HedgeMode, followers: &[Follower]) -> anyhow::R
         backstop_ms,
         ..Default::default()
     });
-    let health = Arc::new(Mutex::new(FollowerHealth::default()));
+    let mut health = FollowerHealth::default();
+    health.reset(EPOCH);
+    let health = Arc::new(Mutex::new(health));
     let stop = crate::ltx_repl::StopToken::new();
     let (jobs, queue) = mpsc::unbounded_channel();
     let first = submit(&jobs, 1..=3);
@@ -373,13 +378,13 @@ async fn a_confirmed_round_ends_a_row_of_failures() -> anyhow::Result<()> {
         let first = std::mem::take(&mut lane.first);
         let fails_in_an_ensemble = || {
             let mut health = lane.health.lock().unwrap();
-            health.append_failed(&lane.policy, FOLLOWER, mono_ms());
-            health.reset();
+            health.append_failed(&lane.policy, FOLLOWER, EPOCH, mono_ms());
+            health.reset(EPOCH);
         };
         let rests = || {
             let health = lane.health.lock().unwrap();
-            let suffice = |nodes: &BTreeSet<&str>| !nodes.is_empty();
-            let ready = health.recruits([FOLLOWER], suffice, mono_ms());
+            let width = |nodes: &BTreeSet<&str>| nodes.len();
+            let ready = health.recruits([FOLLOWER], width, mono_ms());
             ready.is_empty()
         };
         fails_in_an_ensemble();

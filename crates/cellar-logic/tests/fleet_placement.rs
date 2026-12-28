@@ -2,7 +2,7 @@
 
 use cellar_logic::{
     fleet_placement::{select, spread, Candidate, Follower},
-    log_evict::{EvictionPolicy, FollowerHealth},
+    log_evict::{EvictionPolicy, FollowerHealth, Search},
     log_tier::FollowerPolicy,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -357,7 +357,7 @@ fn repairs_do_not_flock_to_nodes_that_just_died() {
 fn a_follower_that_failed_is_the_last_choice_but_still_one() {
     let policy = EvictionPolicy::default();
     let mut health = FollowerHealth::default();
-    health.append_failed(&policy, "a", 1_000);
+    health.append_failed(&policy, "a", 0, 1_000);
     health.evicted(&policy, "b", 1_000);
     let choose = |names: &[&'static str], now_ms| {
         let nodes = names.iter().map(|name| Follower {
@@ -374,40 +374,46 @@ fn a_follower_that_failed_is_the_last_choice_but_still_one() {
     assert_eq!(choose(&["a", "b"], 2_000), ["a", "b"]);
     assert_eq!(choose(&["a"], 2_000), ["a"]);
     // The doubt ends by itself, and a new ensemble does not end it.
-    health.reset();
+    health.reset(1);
     assert!(health.doubtful("a", 1_000 + policy.quarantine_ms - 1));
     assert!(!health.doubtful("a", 1_000 + policy.quarantine_ms));
     assert!(!health.quarantined("a", 2_000));
 }
 
 /// An owner whose followers "a" and "b" serve until `cut` is out of reach. It
-/// writes all the time and looks for followers every 100 ms. Returns how often
-/// an opening took a follower that failed at once, and for how long there was
-/// no ensemble.
+/// writes all the time. It looks for followers when an ensemble ends and when
+/// one may return. Returns how often an opening took a follower that failed at
+/// once, and for how long there was no ensemble.
 fn followers_out_of_reach(cut: &[&str], healed_ms: u64, end_ms: u64) -> (u32, u64, Vec<String>) {
     let policy = EvictionPolicy::default();
     let mut health = FollowerHealth::default();
     let mut members: BTreeSet<&str> = ["a", "b"].into();
-    let (mut doomed, mut without_ms) = (0, 0);
+    let (mut doomed, mut without_ms, mut epoch) = (0, 0, 0);
+    let mut look_at = Some(0);
     for now_ms in (0..end_ms).step_by(100) {
         let reached = |name: &str| now_ms >= healed_ms || !cut.contains(&name);
-        let may_take = health.recruits(["a", "b"], |nodes| !nodes.is_empty(), now_ms);
-        if may_take.len() > members.len() {
-            members = may_take;
-            health.reset();
-            doomed += u32::from(members.iter().any(|name| !reached(name)));
+        if look_at.is_some_and(|at| at <= now_ms) {
+            let may_take = health.recruits(["a", "b"], |nodes| nodes.len(), now_ms);
+            if may_take.len() > members.len() {
+                members = may_take;
+                epoch += 1;
+                health.reset(epoch);
+                doomed += u32::from(members.iter().any(|name| !reached(name)));
+            }
+            look_at = health.next_return(now_ms);
         }
         without_ms += if members.is_empty() { 100 } else { 0 };
         let failed: Vec<_> = members.iter().filter(|name| !reached(name)).collect();
         for name in members.iter().filter(|name| reached(name)) {
-            health.append_confirmed(name);
+            health.append_confirmed(name, epoch);
         }
         // Several appends were on their way.
         for name in failed.iter().chain(&failed) {
-            health.append_failed(&policy, name, now_ms);
+            health.append_failed(&policy, name, epoch, now_ms);
         }
         if !failed.is_empty() {
             members.clear();
+            look_at = Some(now_ms);
         }
     }
     let members = members.into_iter().map(str::to_owned).collect();
@@ -444,31 +450,38 @@ fn an_owner_that_lost_all_followers_keeps_trying() {
     }
 }
 
+/// How many followers an owner gets that wants two and needs `minimum`.
+fn width_of(minimum: usize) -> impl Fn(&BTreeSet<&str>) -> usize {
+    move |nodes| match nodes.len() {
+        len if len < minimum => 0,
+        len => len.min(2),
+    }
+}
+
 #[test]
 fn a_follower_that_worked_until_now_returns_at_once_if_nobody_else_serves() {
     let policy = EvictionPolicy::default();
     let mut health = FollowerHealth::default();
     let may_take = |health: &FollowerHealth, names: &[&'static str], minimum, now_ms| {
-        let suffice = |nodes: &BTreeSet<&str>| nodes.len() >= minimum;
-        let taken = health.recruits(names.iter().copied(), suffice, now_ms);
+        let taken = health.recruits(names.iter().copied(), width_of(minimum), now_ms);
         taken.into_iter().collect::<Vec<_>>()
     };
     // A two-node fleet whose only follower stumbles once a minute.
     for minute in 1..=20 {
         let now_ms = minute * 60_000;
-        health.append_failed(&policy, "b", now_ms);
+        health.append_failed(&policy, "b", minute - 1, now_ms);
         assert_eq!(may_take(&health, &["b"], 1, now_ms), ["b"]);
-        health.reset();
-        health.append_confirmed("b");
+        health.reset(minute);
+        health.append_confirmed("b", minute);
     }
     let now_ms = 21 * 60_000;
-    health.append_failed(&policy, "b", now_ms);
+    health.append_failed(&policy, "b", 20, now_ms);
     // Another one can serve, unless the policy needs both.
     assert_eq!(may_take(&health, &["a", "b"], 1, now_ms), ["a"]);
     assert_eq!(may_take(&health, &["a", "b"], 2, now_ms), ["a", "b"]);
     // The next ensemble fails for the same reason.
-    health.reset();
-    health.append_failed(&policy, "b", now_ms + 500);
+    health.reset(21);
+    health.append_failed(&policy, "b", 21, now_ms + 500);
     assert_eq!(
         may_take(&health, &["b"], 1, now_ms + 500),
         Vec::<&str>::new()
@@ -476,7 +489,7 @@ fn a_follower_that_worked_until_now_returns_at_once_if_nobody_else_serves() {
     assert_eq!(may_take(&health, &["a", "b"], 2, now_ms + 500), ["a"]);
     assert_eq!(may_take(&health, &["b"], 1, now_ms + 4_500), ["b"]);
     // A stumble of "a" does not bring back the one that keeps failing.
-    health.append_failed(&policy, "a", now_ms + 600);
+    health.append_failed(&policy, "a", 21, now_ms + 600);
     assert_eq!(may_take(&health, &["a", "b"], 1, now_ms + 600), ["a"]);
     // An incapable node is no choice at all.
     health.append_incapable(&policy, "a", now_ms + 700);
@@ -484,6 +497,91 @@ fn a_follower_that_worked_until_now_returns_at_once_if_nobody_else_serves() {
         may_take(&health, &["a", "b"], 1, now_ms + 700),
         Vec::<&str>::new()
     );
+}
+
+/// What was queued for a follower that hangs goes out when its ensemble has
+/// ended, and fails once the next one is open.
+#[test]
+fn a_late_answer_does_not_count_against_the_next_ensemble() {
+    let policy = EvictionPolicy::default();
+    let mut health = FollowerHealth::default();
+    let only = |health: &FollowerHealth, now_ms| {
+        let taken = health.recruits(["b"], |nodes| nodes.len(), now_ms);
+        !taken.is_empty()
+    };
+    health.reset(1);
+    health.append_failed(&policy, "b", 1, 1_000);
+    health.reset(2);
+    health.append_failed(&policy, "b", 1, 3_000);
+    assert!(only(&health, 3_000), "one hang is one failure");
+    health.append_failed(&policy, "b", 2, 4_000);
+    assert!(!only(&health, 4_000));
+    health.reset(3);
+    health.append_confirmed("b", 2);
+    assert!(
+        !only(&health, 4_000),
+        "that answer is older than the failure"
+    );
+    health.append_confirmed("b", 3);
+    assert!(only(&health, 4_000));
+}
+
+/// An owner whose followers all hang at once may be cut off itself, but they
+/// may also be gone for good.
+#[test]
+fn an_owner_that_hears_nobody_asks_others_more_and_more_rarely() {
+    let mut health = FollowerHealth::default();
+    assert_eq!(health.search(0), Search::Anyone);
+    health.suspect_self(1_000);
+    let mut asked = Vec::new();
+    for second in 1..=60 {
+        match health.search(second * 1_000) {
+            Search::Anyone => panic!("nobody answered"),
+            Search::Others => {
+                asked.push(second);
+                health.suspect_self(second * 1_000);
+            }
+            Search::Nobody => {}
+        }
+    }
+    assert_eq!(asked, [3, 7, 15, 25, 35, 45, 55]);
+    // The first answer ends it, whoever it is from.
+    health.append_confirmed("c", 7);
+    assert_eq!(health.search(60_000), Search::Anyone);
+    health.suspect_self(60_000);
+    assert_eq!(health.search(61_999), Search::Nobody);
+    assert_eq!(health.search(62_000), Search::Others);
+    health.answered();
+    assert_eq!(health.search(62_000), Search::Anyone);
+}
+
+/// The policy of a protected fleet chooses by name or load, so it would name
+/// the same silent nodes each time.
+#[test]
+fn a_search_asks_nobody_twice_before_the_others() {
+    let policy = EvictionPolicy::default();
+    for minimum in [1, 2] {
+        let mut health = FollowerHealth::default();
+        let next = |health: &FollowerHealth, now_ms| -> Vec<&str> {
+            let nodes = health.recruits(["d", "e", "f", "g", "h"], width_of(minimum), now_ms);
+            nodes.into_iter().take(2).collect()
+        };
+        health.suspect_self(0);
+        let mut asked = Vec::new();
+        for now_ms in (60_000..).step_by(60_000).take(5) {
+            let nodes = next(&health, now_ms);
+            for node in &nodes {
+                health.stayed_silent(&policy, node, 0, now_ms);
+            }
+            asked.push(nodes.concat());
+        }
+        assert_eq!(asked, ["de", "fg", "dh", "ef", "dg"]);
+        // An answer ends the search and with it the turns.
+        health.answered();
+        assert_eq!(next(&health, 360_000), ["d", "e"]);
+        health.stayed_silent(&policy, "d", 0, 360_000);
+        assert_eq!(next(&health, 420_000), ["d", "e"]);
+    }
 }
 
 /// The latency rule can judge a slow follower again, so it is not shut out by
@@ -500,7 +598,7 @@ fn a_slow_follower_does_not_rest_but_one_that_hangs_does() {
         }
         health.evicted(&policy, "b", evicted_ms);
         assert!(health.doubtful("b", evicted_ms));
-        let taken = health.recruits(["a", "b"], |nodes| !nodes.is_empty(), evicted_ms);
+        let taken = health.recruits(["a", "b"], |nodes| nodes.len(), evicted_ms);
         assert_eq!(taken.into_iter().collect::<Vec<_>>(), left);
     }
 }
