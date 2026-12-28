@@ -83,7 +83,7 @@ pub(super) async fn connect(client: &Client, port: u16) -> Result<Stream> {
     option(&mut buf, 134, &port.to_le_bytes())?;
     let (stream, features, _) = open(client, buf).await?;
     ensure!(features & 2 != 0, "guest does not support CONNECT");
-    Ok(stream)
+    Ok(stream.into_tcp())
 }
 
 pub(super) fn env(options: &Value) -> Result<Env> {
@@ -192,7 +192,7 @@ pub(super) async fn output(
     Ok(result)
 }
 
-pub(super) struct Process {
+pub(in crate::unkernel) struct Process {
     pub pid: u32,
     pub tty: bool,
     writer: Writer,
@@ -204,7 +204,12 @@ pub(super) struct Process {
 }
 
 impl Process {
-    pub async fn spawn(client: &Client, base: &Env, opts: &Value, main: bool) -> Result<Self> {
+    pub(super) async fn spawn(
+        client: &Client,
+        base: &Env,
+        opts: &Value,
+        main: bool,
+    ) -> Result<Self> {
         let (mut stream, pid) = launch(client, base, opts).await?;
         let writer = stream.writer();
         let (stdout, out) = mpsc::channel(8);

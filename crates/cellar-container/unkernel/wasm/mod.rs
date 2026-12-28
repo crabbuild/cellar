@@ -43,7 +43,9 @@ use std::{
 };
 use tokio::sync::{oneshot, watch, Semaphore};
 use tokio_util::sync::CancellationToken;
-use tty::{Env, Process};
+use tty::Env;
+pub(super) use tty::Process;
+pub(super) use vsock::Stream as TcpStream;
 
 #[derive(Clone, Default)]
 pub(super) struct Boot {
@@ -229,6 +231,16 @@ impl Guest {
             capacity: Arc::new(Semaphore::new(32)),
             pending: Semaphore::new(64),
         })
+    }
+
+    pub(super) async fn open_process(&self, options: &Value) -> Result<Process> {
+        Process::spawn(
+            &self.client,
+            self.env.get().context("guest not started")?,
+            options,
+            false,
+        )
+        .await
     }
 
     pub(super) fn check_cpu(&self) -> Result<()> {
