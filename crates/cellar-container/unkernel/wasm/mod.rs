@@ -23,6 +23,7 @@ mod memory;
 pub(super) use memory::Memory;
 mod port;
 mod share;
+mod tree;
 mod tty;
 mod vsock;
 

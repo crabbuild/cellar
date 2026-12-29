@@ -415,6 +415,10 @@ impl Cell for Root {
                         ensure!(std::fs::read(dir.path().join("other"))? == b"unlisted");
                     }
                     for (cmd, status) in [
+                        ("cd /mnt/input; mkdir -p src/nested; printf saved >src/nested/file; mv src dst", 0),
+                        ("cd /mnt/input; rm dst/nested/file; exit 7", 7),
+                        ("cd /mnt/input; test $(cat dst/nested/file) = saved; rm dst/nested/file; rmdir dst/nested", 0),
+                        ("cd /mnt/input; test -d dst; test ! -e dst/nested; rmdir dst", 0),
                         ("printf retained >/mnt/input/report", 0),
                         ("printf lost >/mnt/input/report; exit 7", 7),
                         ("test $(cat /mnt/input/report) = retained", 0),
