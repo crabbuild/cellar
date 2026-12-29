@@ -133,7 +133,8 @@ async fn long_connection(listener: &TcpListener) -> Result<()> {
 async fn pressure(image: Arc<Image>, bind: &str, endurance: bool) -> Result<()> {
     let listener = TcpListener::bind(bind).await?;
     let socket = UdpSocket::bind(bind).await?;
-    let gateway = Gateway::default().limits(16, 10 << 20, 10 << 20)?
+    let gateway = Gateway::default()
+        .limits(16, 10 << 20, 10 << 20)?
         .allow_http_host("checked.test", listener.local_addr()?)?
         .allow_tls_sni("secure.test", listener.local_addr()?)?;
     let gateway = match (listener.local_addr()?, socket.local_addr()?) {
