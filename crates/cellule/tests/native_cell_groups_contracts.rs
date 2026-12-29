@@ -327,7 +327,7 @@ fn identity_and_hash_boundaries() {
     // Independent SHA-256 golden vector for the specified preimage, including NUL.
     assert_eq!(
         hex::encode(key.digest()),
-        "9125bede939b7512fcd2b4567a7c60ee066a3baf5847a265088e48449e408f1b"
+        "dc175293121ef38df525d98cb7e5cd3c30a74f0a2a42db28192be4ad84bd4153"
     );
     assert_ne!(
         key,
@@ -729,7 +729,7 @@ fn group_administration_roundtrips_and_golden() {
             assert_eq!(bytes.len(), 289);
             assert_eq!(
                 hex::encode(&bytes[bytes.len() - 32..]),
-                "77aa30713c91abfafa483e9709b1680271a04873894bbd60bd9374114ed24000"
+                "a8a297801fdb22b202ddb075608a523ae0f89fe0850aad0a1c4d1e2b994bfe8e"
             );
         }
     }

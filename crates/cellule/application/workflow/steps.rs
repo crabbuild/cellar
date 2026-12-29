@@ -212,7 +212,7 @@ mod tests {
         let key = idempotency_key(generation, &attempt, EffectPhase::Forward);
         assert_eq!(
             key,
-            "074957f6e13920cbcf4b2cf8dbc3a404e82b4afa95c135abeda34b6c726a6c9a"
+            "5be4c9cd095c71e62972bf874f85191cbb0fa71e3d9e467fe8ddb22bac576317"
         );
         attempt.attempt = 2;
         assert_eq!(

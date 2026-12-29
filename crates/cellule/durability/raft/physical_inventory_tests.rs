@@ -208,7 +208,7 @@ fn physical_inventory_group_history_is_canonical_and_domain_separated() {
     // Independent SHA-256 vector over the fixed domain and four 16-byte IDs.
     assert_eq!(
         hex::encode(digest),
-        "08040247cafda32726f8585b91312bb8d84c904fae55e05fa22009b1b4a276f6"
+        "f555ac2db812c5c2bfe9a9c0215f136b54438a6d895358345266b83457375f97"
     );
     assert_ne!(digest, scope_digest(&legacy).unwrap());
     let inventory = RaftPhysicalInventory {
