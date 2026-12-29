@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """CG-17 primitive runner: plan executions, run them on a platform, check every cell.
 
@@ -113,7 +113,7 @@ def sha_file(path):
 def source_manifest(repository=ROOT, revision="HEAD"):
     """Hash the committed inputs copied into the primitive Docker image."""
     command = ["git", "archive", revision, "--", "Cargo.toml", "Cargo.lock", "crates", "vendor",
-               "examples", "tools", "packages/cellar-sdk"]
+               "examples", "tools", "packages/cellule-sdk"]
     inputs = {}
     links = {}
     with subprocess.Popen(command, cwd=repository, stdout=subprocess.PIPE) as archive:
@@ -128,7 +128,7 @@ def source_manifest(repository=ROOT, revision="HEAD"):
 
     def staged(name):
         path = Path(name)
-        return (not set(path.parts) & {".git", ".cellar", "node_modules", "__pycache__"}
+        return (not set(path.parts) & {".git", ".cellule", "node_modules", "__pycache__"}
                 and path.name != ".DS_Store" and path.suffix != ".pyc")
 
     for name in links:
@@ -884,12 +884,12 @@ def main():
     parser.add_argument("--voter-log", default="warn", help="run: the voters' RUST_LOG filter")
     development = parser.add_argument_group("development platform")
     development.add_argument("--voter", type=Path, help="the representative application's voter executable")
-    development.add_argument("--cli", type=Path, help="the compiled cellar CLI")
+    development.add_argument("--cli", type=Path, help="the compiled cellule CLI")
     development.add_argument("--test", type=Path, help=f"the {TEST} test executable")
     development.add_argument("--rustfs", default=shutil.which("rustfs") or "rustfs", help="native RustFS server")
     docker = parser.add_argument_group("Docker platform")
     docker.add_argument("--image", help="the primitive coverage image's immutable ID (sha256:...)")
-    docker.add_argument("--colima-profile", help="the dedicated cellar-multi-raft Colima profile")
+    docker.add_argument("--colima-profile", help="the dedicated cellule-multi-raft Colima profile")
     docker.add_argument("--replacement-profile", help="dedicated second Colima engine for managed disaster")
     docker.add_argument("--colima-home", type=Path, help="the Colima home that holds the profile")
     args = parser.parse_args()
@@ -1009,7 +1009,7 @@ def main():
             selection = {"ordinary": True} if ordinary else {}
             if compatibility:
                 queue_feature = lab.docker("image", "inspect", "--format",
-                                           '{{index .Config.Labels "io.cellar.primitive.queue-feature"}}', args.image)
+                                           '{{index .Config.Labels "io.cellule.primitive.queue-feature"}}', args.image)
                 require(queue_feature == feature, "CellQueue feature differs from the selected image")
             digests = preflight(lab, args.image, revision, manifest, voter_slots=max(3, voter_slots),
                                 feature=build_feature, **selection,

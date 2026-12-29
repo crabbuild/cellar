@@ -1,10 +1,10 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 // A plain JavaScript entry and generated JS client/registration. Business
 // messages cross the same wire contract as the independently generated TS API.
 import { Counter, dependentCaller, handler } from "./app.js";
-import { CounterClient, CounterRegistration } from "./fixtures/generated/javascript/counter_cellar.js";
-import { jsonResponse } from "@cellar/sdk";
+import { CounterClient, CounterRegistration } from "./fixtures/generated/javascript/counter_cellule.js";
+import { jsonResponse } from "@cellule/sdk";
 
 export const cells = {NodeCounter:Counter, RpcCaller:dependentCaller(CounterClient, "NODE")};
 export const rpc = {NodeCounter:CounterRegistration};

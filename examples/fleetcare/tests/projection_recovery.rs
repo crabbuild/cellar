@@ -1,12 +1,12 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Exercise real Queue/DLQ consumers and SQL bindings through the public SDK.
 //! Executor construction and socket clients belong to the caller test host.
 #![allow(clippy::disallowed_methods)]
 
 use anyhow::{ensure, Result};
-use cellar::bucket::Bucket;
-use cellar::sdk::*;
+use cellule::bucket::Bucket;
+use cellule::sdk::*;
 use fleetcare::{config::*, deployment};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
@@ -59,7 +59,7 @@ fn dead_lettered_projection_recovers_while_poison_stays_quarantined() -> Result<
         }, ActorOptions {
             core: ActorPolicy { max_resident: 32, max_cached_routes: 0,
                 max_activations: 8, max_evictions: 4, max_releases: 4, max_outbound_websockets: 8,
-                require_node_lease: true, peer_protocol: cellar::peer_auth::PROTOCOL_VERSION,
+                require_node_lease: true, peer_protocol: cellule::peer_auth::PROTOCOL_VERSION,
                 ownership_on_evict: OwnershipOnEvict::Sticky,
                 operation_deadline_ms: Some(5_000), owner_log_recovery_backoff_ms: 50,
                 owner_log_recovery_attempts: 3, alarm_resident_ms: 100,

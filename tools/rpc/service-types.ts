@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-import type { Context } from "@cellar/sdk";
-import { CounterClient as TypeScriptClient } from "./fixtures/generated/typescript/counter_cellar.js";
-import { CounterClient as JavaScriptClient } from "./fixtures/generated/javascript/counter_cellar.js";
+import type { Context } from "@cellule/sdk";
+import { CounterClient as TypeScriptClient } from "./fixtures/generated/typescript/counter_cellule.js";
+import { CounterClient as JavaScriptClient } from "./fixtures/generated/javascript/counter_cellule.js";
 import type { IncrementResponse } from "./fixtures/generated/typescript/counter_pb.js";
 import { AbortController } from "abort-controller";
 

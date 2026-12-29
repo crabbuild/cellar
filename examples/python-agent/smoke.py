@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Real HTTP, Python/PydanticAI, SQLite and pending-alarm process replacement."""
 import argparse
@@ -15,15 +15,15 @@ from python.smoke import check_report
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cellar", type=Path, required=True)
+    parser.add_argument("--cellule", type=Path, required=True)
     parser.add_argument("--project", type=Path, default=Path(__file__).with_name("project.json"))
     parser.add_argument("--expect-free-threaded", action="store_true")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="cellar-python-agent-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="cellule-python-agent-") as temporary:
         root = Path(temporary)
         project = private_project(args.project, root)
-        env = {"CELLAR_AGENT_MODEL": "demo", "CELLAR_SHUTDOWN_REPORT_JSON": "1"}
-        first = Host(args.cellar.resolve(), project, root, extra_env=env)
+        env = {"CELLULE_AGENT_MODEL": "demo", "CELLULE_SHUTDOWN_REPORT_JSON": "1"}
+        first = Host(args.cellule.resolve(), project, root, extra_env=env)
         try:
             origin = first.ready()
             health = request(origin, "/health")
@@ -44,7 +44,7 @@ def main():
             first.stop()
         check_report(first.log)
         first.log.rename(root / "first.log")
-        second = Host(args.cellar.resolve(), project, root, extra_env=env)
+        second = Host(args.cellule.resolve(), project, root, extra_env=env)
         try:
             origin = second.ready()
             completed = eventually(lambda: request(origin, "/agents/restart"),

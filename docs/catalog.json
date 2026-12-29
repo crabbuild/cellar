@@ -3,8 +3,8 @@
   "documents": [
     {
       "path": "01-overview.md",
-      "title": "Cellar overview",
-      "summary": "What a cell is, when Cellar fits, and what it provides.",
+      "title": "Cellule overview",
+      "summary": "What a cell is, when Cellule fits, and what it provides.",
       "roles": [
         "builder",
         "platform",
@@ -277,7 +277,7 @@
     },
     {
       "path": "README.md",
-      "title": "Cellar documentation",
+      "title": "Cellule documentation",
       "summary": "Every document, by task and by reader.",
       "roles": [
         "builder",
@@ -494,7 +494,7 @@
     {
       "path": "design/http-hosting.md",
       "title": "HTTP hosting and Axum",
-      "summary": "Serve one application definition from Cellar's own HTTP server or from your Axum server.",
+      "summary": "Serve one application definition from Cellule's own HTTP server or from your Axum server.",
       "roles": [
         "builder",
         "platform",
@@ -670,7 +670,7 @@
     {
       "id": "hosting-modes",
       "title": "Choose an HTTP host",
-      "summary": "Cellar-owned HTTP and external Axum ingress share the cell runtime.",
+      "summary": "Cellule-owned HTTP and external Axum ingress share the cell runtime.",
       "guide": "10-embedding.md"
     },
     {
@@ -683,7 +683,7 @@
       "id": "native-primitives",
       "title": "Values and runtime authority",
       "summary": "Owned Rust values and codecs stay separate from host lifecycle policy.",
-      "guide": "../crates/cellar-native/README.md"
+      "guide": "../crates/cellule-native/README.md"
     },
     {
       "id": "sdk-lifetimes",
@@ -713,7 +713,7 @@
       "id": "ltx-replication",
       "title": "Capture and restore SQLite",
       "summary": "WAL capture, LTX segments, replica storage and restored state.",
-      "guide": "../crates/cellar-ltx/README.md"
+      "guide": "../crates/cellule-ltx/README.md"
     }
   ],
   "flows": [

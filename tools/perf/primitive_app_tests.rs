@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use super::*;
 
@@ -82,15 +82,15 @@ fn all_public_bindings_validate_against_the_actual_raft_definitions() -> Result<
 fn queue_and_dead_letter_identities_pass_the_production_scope_gate() -> Result<()> {
     let options = options_for("queue", max_entities("queue"))?;
     for binding in &options.queue_bindings {
-        assert!(cellar_logic::cell::valid_cell_scope(&binding.queue));
+        assert!(cellule_logic::cell::valid_cell_scope(&binding.queue));
     }
     for consumer in &options.queue_consumers {
-        assert!(cellar_logic::cell::valid_cell_scope(&consumer.queue));
+        assert!(cellule_logic::cell::valid_cell_scope(&consumer.queue));
         let dead = consumer
             .dead_letter_queue
             .as_ref()
             .context("dead-letter queue")?;
-        assert!(cellar_logic::cell::valid_cell_scope(dead));
+        assert!(cellule_logic::cell::valid_cell_scope(dead));
         assert_ne!(dead, &consumer.queue);
     }
     Ok(())
@@ -98,7 +98,7 @@ fn queue_and_dead_letter_identities_pass_the_production_scope_gate() -> Result<(
 
 #[test]
 fn only_unentered_binding_calls_are_definite_refusals() -> Result<()> {
-    use cellar::sdk::consensus::{ClientId, CommandId};
+    use cellule::sdk::consensus::{ClientId, CommandId};
     let call = |ambiguous, cause| -> Result<anyhow::Error> {
         Ok(anyhow::Error::new(CellBindingCallError {
             command: CommandId::new(ClientId::new([7; 16])?, 1)?,
@@ -137,7 +137,7 @@ fn ordinary_cell_identities_match_the_exported_namespace_scope() -> Result<()> {
             cell_namespace(class(family)).id_from_name("c0").scope()
         );
         assert_ne!(first, identity(family, 1, false));
-        assert!(cellar_logic::cell::valid_cell_scope(&first));
+        assert!(cellule_logic::cell::valid_cell_scope(&first));
         // Each class owns its own cells, so no two families share one.
         assert!(seen.insert(first));
     }
@@ -159,15 +159,15 @@ fn ordinary_classes_declare_only_their_own_store() -> Result<()> {
 
 #[test]
 fn workflow_seeds_are_cells_of_the_scripts_workflow_class() -> Result<()> {
-    assert_eq!(class("workflow"), cellar::deploy::workflow_class(SCRIPT));
+    assert_eq!(class("workflow"), cellule::deploy::workflow_class(SCRIPT));
     let first = identity("workflow", 0, false);
     assert_eq!(
         first,
-        cellar::engine_api::workflow_cell_scope(SCRIPT, WORKFLOW_NAME, "seed-0")
+        cellule::engine_api::workflow_cell_scope(SCRIPT, WORKFLOW_NAME, "seed-0")
     );
     assert!(first.starts_with(&format!("{}:", class("workflow"))));
     assert_ne!(first, identity("workflow", 1, false));
-    assert!(cellar_logic::cell::valid_cell_scope(&first));
+    assert!(cellule_logic::cell::valid_cell_scope(&first));
     Ok(())
 }
 

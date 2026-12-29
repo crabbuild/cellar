@@ -1,11 +1,11 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Disposable real-package recovery drill. The provisioning tree must be private
 //! scratch data; no running host may share it. All filesystem/process work is
 //! owned by this qualification executable, outside node execution domains.
 #![allow(clippy::disallowed_methods)]
 use anyhow::{ensure, Context as _, Result};
-use cellar::{
+use cellule::{
     bucket::Bucket,
     native_deploy::{current_target, Package},
 };
@@ -73,7 +73,7 @@ impl Drop for Original {
             // temporary directory destructor erase the only original copy.
             if let Some(holder) = self.holder.take() {
                 let path = holder.keep();
-                let _ = cellar::cli_output::Output::new(cellar::cli_output::Format::Text).line(
+                let _ = cellule::cli_output::Output::new(cellule::cli_output::Format::Text).line(
                     format_args!(
                         "Qualification cleanup requires restoring original tree from {}",
                         path.display()
@@ -87,7 +87,7 @@ impl Drop for Original {
 fn main() -> Result<()> {
     let mut arguments = std::env::args().skip(1);
     let package = PathBuf::from(arguments.next().context(
-        "usage: python-package-qualification PACKAGE_DIR SCRATCH_PREFIX [NEXT_PACKAGE_DIR] [--supervisor CELLAR_EXECUTABLE] [--supervisor-only]",
+        "usage: python-package-qualification PACKAGE_DIR SCRATCH_PREFIX [NEXT_PACKAGE_DIR] [--supervisor CELLULE_EXECUTABLE] [--supervisor-only]",
     )?)
     .canonicalize()?;
     let scratch =
@@ -104,7 +104,7 @@ fn main() -> Result<()> {
                 PathBuf::from(
                     arguments
                         .next()
-                        .context("--supervisor requires the Cellar executable")?,
+                        .context("--supervisor requires the Cellule executable")?,
                 )
                 .canonicalize()?,
             );
@@ -159,7 +159,7 @@ fn main() -> Result<()> {
         .build()?;
     if supervisor_only {
         return runtime.block_on(async {
-            cellar::asyncrt::set_host_handle(tokio::runtime::Handle::current());
+            cellule::asyncrt::set_host_handle(tokio::runtime::Handle::current());
             supervised::qualify(
                 replacement.as_ref().context("watchdog package missing")?,
                 &scratch,
@@ -169,7 +169,7 @@ fn main() -> Result<()> {
         });
     }
     runtime.block_on(async {
-        cellar::asyncrt::set_host_handle(tokio::runtime::Handle::current());
+        cellule::asyncrt::set_host_handle(tokio::runtime::Handle::current());
         let store = work.path().join("bucket.sqlite");
         let bucket = Bucket::open_dev(&store)?;
         package_data.publish_staged(&bucket, &package).await?;
@@ -201,7 +201,7 @@ fn main() -> Result<()> {
             (Ok(()), Ok(())) => Ok(()),
         }
     })?;
-    cellar::cli_output::Output::new(cellar::cli_output::Format::Text).line(format_args!("PASS native Python package: bucket publication, original runtime removed, closure restored, clean-environment host, native libraries, receipt replay and joined shutdown"))?;
+    cellule::cli_output::Output::new(cellule::cli_output::Format::Text).line(format_args!("PASS native Python package: bucket publication, original runtime removed, closure restored, clean-environment host, native libraries, receipt replay and joined shutdown"))?;
     if let Some(replacement) = replacement.as_ref() {
         runtime.block_on(rolling::qualify(&package, replacement, &scratch))?;
     }
@@ -249,7 +249,7 @@ async fn run_installed(host: &Path, package: &Path, store: &Path, work: &Path) -
         );
     }
     // This drill has one owner and no handoff successor. Use the same
-    // preserving shutdown as `cellar dev`, then verify every native phase.
+    // preserving shutdown as `cellule dev`, then verify every native phase.
     // A real SIGTERM handoff without a successor correctly reported incomplete
     // in the initial drill; that evidence must not be relabelled as a drain.
     process.stop(&client, true).await?;

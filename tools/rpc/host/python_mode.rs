@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Observe the loaded interpreter after user/codec imports, never a subprocess.
 use anyhow::{ensure, Context as _, Result};
@@ -23,7 +23,7 @@ impl Mode {
     }
 
     pub(crate) fn compiled() -> Self {
-        if cellar_python::Interpreter::default()
+        if cellule_python::Interpreter::default()
             .soabi
             .starts_with("cpython-314t-")
         {

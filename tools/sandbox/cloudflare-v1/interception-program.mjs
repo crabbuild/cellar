@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 // Runs inside the matching Sandbox image. One agent retains one TCP connection
 // while the owning Durable Object installs and replaces its HTTP handler.

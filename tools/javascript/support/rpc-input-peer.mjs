@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
@@ -7,7 +7,7 @@ import { Serializer, Deserializer } from "node:v8";
 async function factory(name) {
   const source = await readFile(
     new URL(
-      `../../../crates/cellar-javascript/runtime/${name}.js`,
+      `../../../crates/cellule-javascript/runtime/${name}.js`,
       import.meta.url,
     ),
     "utf8",

@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Owned, non-atomic append/rewrite file censuses for reclamation experiments.
 
@@ -10,7 +10,7 @@ import json
 import re
 import time
 
-IDENTITY = '{"id":{{json .Id}},"owner":{{json (index .Config.Labels "io.cellar.mr14.run")}},"started":{{json .State.StartedAt}},"running":{{json .State.Running}},"paused":{{json .State.Paused}}}'
+IDENTITY = '{"id":{{json .Id}},"owner":{{json (index .Config.Labels "io.cellule.mr14.run")}},"started":{{json .State.StartedAt}},"running":{{json .State.Running}},"paused":{{json .State.Paused}}}'
 SCRIPT = "find /data/node/raft/log -ignore_readdir_race -maxdepth 1 -type f \\( -name '*.raftlog' -o -name '*.rewrite' \\) -printf '%f\\t%i\\t%s\\t%b\\n'"
 
 

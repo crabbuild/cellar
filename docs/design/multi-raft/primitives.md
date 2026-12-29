@@ -1,10 +1,10 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Primitives on cell groups
 
 Purpose: See what alarms, queues, streams, workflows, sockets and containers keep when a cell group changes its leader.
 
-Status: **Experimental** · [Usage](../../08-asynchronous-work.md) · [Example](../../../examples/fleetcare/src/application.rs) · [Code](../../../crates/cellar/application/consensus/class.rs)
+Status: **Experimental** · [Usage](../../08-asynchronous-work.md) · [Example](../../../examples/fleetcare/src/application.rs) · [Code](../../../crates/cellule/application/consensus/class.rs)
 
 One rule explains this page. **State in the cell's database moves with the
 [group](cell-groups.md). Anything that a process holds does not.** So a leader first
@@ -46,7 +46,7 @@ sequenceDiagram
     B->>V: Finish attempt 2, with the cell's changes
 ```
 
-Cellar cannot know whether the first charge went through, so it repeats the callback.
+Cellule cannot know whether the first charge went through, so it repeats the callback.
 Give every outside effect a key that stays the same for each attempt, such as the order
 ID. In a workflow, `Step::idempotency_key` builds one for you.
 
@@ -86,10 +86,10 @@ claims the container with a higher number, and the provider refuses lower ones.
 
 - A process stream or a port connection belongs to the invocation that opened it.
   Nothing reconnects to it later.
-- After a lost reply, Cellar asks for the saved result. It does not run the command
+- After a lost reply, Cellule asks for the saved result. It does not run the command
   again.
 
-The [fenced controller](../../../crates/cellar-container/controller.md) is such a
+The [fenced controller](../../../crates/cellule-container/controller.md) is such a
 provider for Docker.
 
 ## Use it
@@ -99,7 +99,7 @@ because every voter must agree on the contract. This is trimmed from
 [FleetCare](../../../examples/fleetcare/src/application.rs):
 
 ```rust
-let mut class = cellar::sdk::RaftClass::new(kind, 1, state::schema_digest(kind))?
+let mut class = cellule::sdk::RaftClass::new(kind, 1, state::schema_digest(kind))?
     .initializer(raft_digest(&format!("{kind}/initializer")), move |_, tx| {
         state::initialize(&tx.storage()?, kind)
     })?
@@ -134,9 +134,9 @@ A class without a `Cell`, built only from commands and queries, declares `alarms
 `outbox` or `inbox` instead. For alarms and an outbox, the host must also set
 `RaftHostOptions::effects`.
 
-## What Cellar refuses
+## What Cellule refuses
 
-A refusal comes before any effect, as `UnsupportedCapability` or a failed start. Cellar
+A refusal comes before any effect, as `UnsupportedCapability` or a failed start. Cellule
 never falls back to a single-owner cell.
 
 | You ask for | Use instead |
@@ -146,7 +146,7 @@ never falls back to a single-owner cell.
 | A WebSocket that does not hibernate | `accept_hibernating` |
 | A live RPC handle passed between cells | Plain values |
 | A response that streams while the cell still writes | An [SSE session](../../27-streaming-and-websockets.md#push-from-a-cell-group). `cell_fetch` collects the body first |
-| A container call that the adapter does not support | A provider that [supports it](../../../crates/cellar-container/compatibility.md) |
+| A container call that the adapter does not support | A provider that [supports it](../../../crates/cellule-container/compatibility.md) |
 | A facet class that is not declared, or a fourth level of facets | A declared class, or a separate cell |
 | Destroying a cell and creating it again | A new cell ID |
 
@@ -188,11 +188,11 @@ and commits nothing.
 
 | Concern | Source |
 | --- | --- |
-| Declarations and their checks | [class.rs](../../../crates/cellar/application/consensus/class.rs), [native_configuration.rs](../../../crates/cellar/application/consensus/native_configuration.rs) |
-| Callback claims and retries | [native_work.rs](../../../crates/cellar/application/consensus/native_work.rs), [effects](../../../crates/cellar/durability/raft/cell_groups/controller/effects/mod.rs) |
-| Outbox and inbox | [effect_outbox.rs](../../../crates/cellar/durability/raft/effect_outbox.rs), [effect_inbox.rs](../../../crates/cellar/durability/raft/effect_inbox.rs) |
-| Sockets | [websocket_shared](../../../crates/cellar/application/websocket_shared/mod.rs), [session_transport.rs](../../../crates/cellar/durability/raft/session_transport.rs) |
-| Facets | [facets_shared.rs](../../../crates/cellar/application/facets_shared.rs) |
-| Containers | [containers](../../../crates/cellar/application/containers/backend.rs), [container_controller](../../../crates/cellar/application/container_controller/mod.rs) |
-| Critical sections | [concurrency_shared.rs](../../../crates/cellar/application/concurrency_shared.rs) |
-| Tests | [native_cell_groups_primitives.rs](../../../crates/cellar/tests/native_cell_groups_primitives.rs) |
+| Declarations and their checks | [class.rs](../../../crates/cellule/application/consensus/class.rs), [native_configuration.rs](../../../crates/cellule/application/consensus/native_configuration.rs) |
+| Callback claims and retries | [native_work.rs](../../../crates/cellule/application/consensus/native_work.rs), [effects](../../../crates/cellule/durability/raft/cell_groups/controller/effects/mod.rs) |
+| Outbox and inbox | [effect_outbox.rs](../../../crates/cellule/durability/raft/effect_outbox.rs), [effect_inbox.rs](../../../crates/cellule/durability/raft/effect_inbox.rs) |
+| Sockets | [websocket_shared](../../../crates/cellule/application/websocket_shared/mod.rs), [session_transport.rs](../../../crates/cellule/durability/raft/session_transport.rs) |
+| Facets | [facets_shared.rs](../../../crates/cellule/application/facets_shared.rs) |
+| Containers | [containers](../../../crates/cellule/application/containers/backend.rs), [container_controller](../../../crates/cellule/application/container_controller/mod.rs) |
+| Critical sections | [concurrency_shared.rs](../../../crates/cellule/application/concurrency_shared.rs) |
+| Tests | [native_cell_groups_primitives.rs](../../../crates/cellule/tests/native_cell_groups_primitives.rs) |

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1330" role="img" aria-labelledby="title desc">
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 <title id="title">Multi-Raft on Cell Groups</title>
 <desc id="desc">Each colored row is a separate Raft group with one leader and two followers. Every replica contains the same individual cell SQLite databases. Leaders differ between groups. Replication arrows connect each leader directly to both followers through spacious routing lanes. Node workers, log storage and SQL pools are shared.</desc>
 <defs>

@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Key-value storage
 
@@ -8,7 +8,7 @@ listing.
 ## Run it
 
 ```sh
-cargo run -p cellar-main --bin cellar --locked -- \
+cargo run -p cellule --bin cellule --locked -- \
   dev examples/kv/project.json
 ```
 
@@ -69,7 +69,7 @@ namespace
 | --- | --- |
 | Data that changes together | Use [cell storage](../counter/README.md). Each KV call commits by itself. |
 | Expiry | Choose a TTL of at least 60 seconds. The default limits refuse a shorter one. |
-| Sizes | [`KvLimits`](../../crates/cellar/application/limits.rs) bounds keys, values, metadata and pages. Put large objects in [Blob](../blob/README.md). |
+| Sizes | [`KvLimits`](../../crates/cellule/application/limits.rs) bounds keys, values, metadata and pages. Put large objects in [Blob](../blob/README.md). |
 | Tenants | Check the caller, and put the tenant in the key. |
 
 Next: [shared KV, SQL and Blob](../../docs/06-storage-transactions.md#use-shared-kv-sql-and-blob).

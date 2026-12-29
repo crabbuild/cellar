@@ -1,15 +1,15 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import {
   jsonResponse,
   request,
   response,
   type Cell,
-  type CellarError,
+  type CelluleError,
   type Context,
   type FetchOutput,
   type Request,
-} from "@cellar/sdk";
+} from "@cellule/sdk";
 
 /** Each selected cell gets its own durable count, regardless of binding alias. */
 export class Counter implements Cell {
@@ -42,7 +42,7 @@ export class Counter implements Cell {
           puts: { count: count + 1 },
         });
       } catch (error) {
-        const failure = error as CellarError;
+        const failure = error as CelluleError;
 
         if (
           failure.code === "Conflict" &&

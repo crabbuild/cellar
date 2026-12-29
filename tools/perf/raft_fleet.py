@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Provision fresh managed Colima nodes; journal explicit operator requests.
 
@@ -23,7 +23,7 @@ from run import create_bucket
 from raft_groups import Layout, MAX_OCCUPANCY
 from raft_fleet_storage import Storage, TMPFS_BYTES, lab_profile, validate_storage
 
-LABEL = 'io.cellar.fleet.lab'
+LABEL = 'io.cellule.fleet.lab'
 
 
 def save_new(path, value):
@@ -121,7 +121,7 @@ def provision(args):
             and info['MemTotal'] >= (count * 3 + 4) * 1024**3, 'insufficient VM CPU/memory')
     build = verify_image(args.image, docker)
     root = args.output.resolve()
-    require('.cellar' not in root.parts and 'evidence' not in root.parts, 'use an external qualification directory')
+    require('.cellule' not in root.parts and 'evidence' not in root.parts, 'use an external qualification directory')
     root.mkdir(mode=0o700, parents=True, exist_ok=False)
     config = root / 'config'
     config.mkdir(mode=0o700)
@@ -131,13 +131,13 @@ def provision(args):
     for index in range(1, count + 1):
         (config / f'process{index}').write_bytes(secrets.token_bytes(16))
     for name in ('ca.der', 'server.der', 'key.der'):
-        shutil.copyfile(ROOT / 'crates/cellar/transport/tcp/fixtures' / name, config / name)
+        shutil.copyfile(ROOT / 'crates/cellule/transport/tcp/fixtures' / name, config / name)
     save_new(config / 'fleet.json', policy)
     save_new(config / 'layout.json', layout.json(initial))
     for path in config.iterdir():
         path.chmod(0o600)
     run_id = secrets.token_hex(12)
-    prefix = f'cellar-fleet-{run_id}'
+    prefix = f'cellule-fleet-{run_id}'
     label = f'{LABEL}={run_id}'
     report = {'format': 1, 'run_id': run_id, 'context': args.context, 'prefix': prefix,
               'build': build, 'policy': policy, 'port_base': args.port_base,
@@ -214,11 +214,11 @@ def provision(args):
             mounts = storage.node_mounts(index)
             node_id = bytes([index] * 16).hex()
             container = docker('create', '--name', name, '--label', label,
-                               '--label', f"io.cellar.fleet.owner={policy['owner']}",
-                               '--label', f"io.cellar.fleet.catalog={boot['catalog']}",
-                               '--label', f'io.cellar.fleet.node={node_id}',
-                               '--label', 'io.cellar.fleet.boot-mode=single-use',
-                               '--label', 'io.cellar.fleet.workers=contained',
+                               '--label', f"io.cellule.fleet.owner={policy['owner']}",
+                               '--label', f"io.cellule.fleet.catalog={boot['catalog']}",
+                               '--label', f'io.cellule.fleet.node={node_id}',
+                               '--label', 'io.cellule.fleet.boot-mode=single-use',
+                               '--label', 'io.cellule.fleet.workers=contained',
                                '--restart=no', '--ip', f'{network_prefix}.{index+10}', *common,
                                '--ulimit', 'nofile=65536:65536',
                                *mounts, '-v', '/var/run/docker.sock:/var/run/docker.sock',
@@ -281,12 +281,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='mode', required=True)
     setup = commands.add_parser('provision')
-    setup.add_argument('--context', default='colima-cellar-raft-perf')
+    setup.add_argument('--context', default='colima-cellule-raft-perf')
     setup.add_argument('--image', required=True)
     setup.add_argument('--policy', type=Path, required=True)
     setup.add_argument('--output', type=Path, required=True)
     setup.add_argument('--backing-disk', type=Path, default=Path.home()
-                       / '.colima/_lima/_disks/colima-cellar-raft-perf/datadisk')
+                       / '.colima/_lima/_disks/colima-cellule-raft-perf/datadisk')
     setup.add_argument('--host-backing', type=Path,
                        help='Existing directory mounted at the same guest path through virtiofs')
     setup.add_argument('--nodes-on-vm-root', action='store_true',

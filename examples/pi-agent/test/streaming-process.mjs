@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 // Opt-in: runs a paid model task through an already running local demo.
 import assert from "node:assert/strict";
@@ -7,11 +7,11 @@ import { writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 
 assert.equal(
-  process.env.CELLAR_PI_TEST_LIVE,
+  process.env.CELLULE_PI_TEST_LIVE,
   "1",
-  "Set CELLAR_PI_TEST_LIVE=1 to authorize paid live qualification",
+  "Set CELLULE_PI_TEST_LIVE=1 to authorize paid live qualification",
 );
-const origin = process.env.CELLAR_PI_DEMO_URL ?? "http://127.0.0.1:4317";
+const origin = process.env.CELLULE_PI_DEMO_URL ?? "http://127.0.0.1:4317";
 assert.equal(new URL(origin).hostname, "127.0.0.1");
 const config = await (await fetch(`${origin}/api/config`)).json();
 assert.equal(config.provider, "openai");
@@ -114,9 +114,9 @@ try {
       (m) => m.model === config.model && m.usage.totalTokens > 0,
     ),
   );
-  if (process.env.CELLAR_PI_TEST_REPORT)
+  if (process.env.CELLULE_PI_TEST_REPORT)
     await writeFile(
-      process.env.CELLAR_PI_TEST_REPORT,
+      process.env.CELLULE_PI_TEST_REPORT,
       JSON.stringify({ task, config, events, result }, null, 2),
     );
   console.log(

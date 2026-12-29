@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -6,7 +6,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 const make = (0, eval)(
-  `(${await readFile(new URL("../../crates/cellar-javascript/runtime/node/rejections.js", import.meta.url), "utf8")})`,
+  `(${await readFile(new URL("../../crates/cellule-javascript/runtime/node/rejections.js", import.meta.url), "utf8")})`,
 );
 function setup() {
   const scope = new AsyncLocalStorage();

@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 #[path = "../generated_client.rs"]
 mod client;
-#[path = "../../../crates/cellar-axum/tests/support/mod.rs"]
+#[path = "../../../crates/cellule-axum/tests/support/mod.rs"]
 mod support;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -13,7 +13,7 @@ async fn generated_client_uses_the_exported_counter_contract_on_both_hosts() -> 
             directory.path(),
             external,
             "",
-            cellar_axum_counter::definition,
+            cellule_axum_counter::definition,
         )
         .await?;
         let http = support::client()?;

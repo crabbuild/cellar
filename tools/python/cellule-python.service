@@ -1,0 +1,35 @@
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
+
+# Install only after the executable and its verified runtime prefix are present.
+# Configure fleet/listener settings in /etc/cellule/python.env.
+[Unit]
+Description=Cellule embedded Python application
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=3
+
+[Service]
+Type=exec
+User=cellule
+Group=cellule
+EnvironmentFile=/etc/cellule/python.env
+Environment=CELLULE_NATIVE_FLEET=1
+Environment=CELLULE_WATCH=/var/lib/cellule-python/runtime
+Environment=CELLULE_SHUTDOWN_REPORT_JSON=1
+StateDirectory=cellule-python
+WorkingDirectory=/var/lib/cellule-python
+ExecStart=/usr/local/bin/cellule supervise --json --health-url http://127.0.0.1:8080/health --startup-ms 30000 --probe-ms 2000 --interval-ms 1000 --failures 3 --shutdown-ms 35000 --restart-ms 1000 --max-restarts 3 -- /opt/cellule/python/current/host
+KillMode=mixed
+TimeoutStopSec=50
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/cellule-python
+PrivateTmp=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

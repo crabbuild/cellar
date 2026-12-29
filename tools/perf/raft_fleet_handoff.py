@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Read-only evidence of a leadership change in the five-node RF3 lab."""
 

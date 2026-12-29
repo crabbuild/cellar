@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 name: Documentation website
 on:
@@ -25,69 +25,69 @@ on:
       - examples/bindings/project-*.json
       - examples/streaming/project-*.json
       # Imported sources. Regenerate with npm run update:ci-paths in packages/docs.
-      - crates/cellar-admin/lib.rs
-      - crates/cellar-axum/service.rs
-      - crates/cellar-container/capabilities.rs
-      - crates/cellar-container/controller/docker/mod.rs
-      - crates/cellar-container/lib.rs
-      - crates/cellar-container/tests/providers.rs
-      - crates/cellar-container/unkernel/governor/mod.rs
-      - crates/cellar-container/vercel/supervision.rs
-      - crates/cellar-guest/lib.rs
-      - crates/cellar-logic/cell_group.rs
-      - crates/cellar-logic/consensus.rs
-      - crates/cellar-logic/durability.rs
-      - crates/cellar-logic/lib.rs
-      - crates/cellar-logic/output_gate.rs
-      - crates/cellar-logic/raft_command.rs
-      - crates/cellar-logic/types.rs
-      - crates/cellar-ltx/src/ltx.rs
-      - crates/cellar-ltx/src/wal.rs
-      - crates/cellar-native/cell_id.rs
-      - crates/cellar/actor/mod.rs
-      - crates/cellar/application/blob/mod.rs
-      - crates/cellar/application/cell_queue.rs
-      - crates/cellar/application/cell_storage.rs
-      - crates/cellar/application/cell_workflow.rs
-      - crates/cellar/application/cells.rs
-      - crates/cellar/application/consensus/class.rs
-      - crates/cellar/application/consensus/group_protocol/types.rs
-      - crates/cellar/application/container_bindings.rs
-      - crates/cellar/application/container_controller/mod.rs
-      - crates/cellar/application/container_supervision/mod.rs
-      - crates/cellar/application/containers/mod.rs
-      - crates/cellar/application/cron/types.rs
-      - crates/cellar/application/event_log.rs
-      - crates/cellar/application/event_stream/mod.rs
-      - crates/cellar/application/event_stream/subscription.rs
-      - crates/cellar/application/events.rs
-      - crates/cellar/application/facets.rs
-      - crates/cellar/application/filesystem/mod.rs
-      - crates/cellar/application/html_rewriter/mod.rs
-      - crates/cellar/application/loader/mod.rs
-      - crates/cellar/application/mod.rs
-      - crates/cellar/application/rpc/client.rs
-      - crates/cellar/application/sandbox_catalog/mod.rs
-      - crates/cellar/application/service/mod.rs
-      - crates/cellar/application/sockets/mod.rs
-      - crates/cellar/application/storage/mod.rs
-      - crates/cellar/application/storage/outbox.rs
-      - crates/cellar/application/storage/transaction.rs
-      - crates/cellar/application/streams.rs
-      - crates/cellar/application/websocket.rs
-      - crates/cellar/durability/log/mod.rs
-      - crates/cellar/durability/raft/archive/retention/mod.rs
-      - crates/cellar/durability/raft/catalog_inventory/mod.rs
-      - crates/cellar/durability/raft/cell_groups/directory/mod.rs
-      - crates/cellar/durability/raft/cell_groups/read_authority.rs
-      - crates/cellar/durability/raft/fleet_catalog/imports/mod.rs
-      - crates/cellar/durability/raft/fleet_catalog/mod.rs
-      - crates/cellar/durability/raft/fleet_catalog/namespaces/mod.rs
-      - crates/cellar/runtime/invocation/context/mod.rs
-      - crates/cellar/runtime/policy.rs
-      - crates/cellar/tests/native_cell_storage.rs
-      - crates/cellar/tests/native_event_log.rs
-      - crates/cellar/tests/native_events.rs
+      - crates/cellule-admin/lib.rs
+      - crates/cellule-axum/service.rs
+      - crates/cellule-container/capabilities.rs
+      - crates/cellule-container/controller/docker/mod.rs
+      - crates/cellule-container/lib.rs
+      - crates/cellule-container/tests/providers.rs
+      - crates/cellule-container/unkernel/governor/mod.rs
+      - crates/cellule-container/vercel/supervision.rs
+      - crates/cellule-guest/lib.rs
+      - crates/cellule-logic/cell_group.rs
+      - crates/cellule-logic/consensus.rs
+      - crates/cellule-logic/durability.rs
+      - crates/cellule-logic/lib.rs
+      - crates/cellule-logic/output_gate.rs
+      - crates/cellule-logic/raft_command.rs
+      - crates/cellule-logic/types.rs
+      - crates/cellule-ltx/src/ltx.rs
+      - crates/cellule-ltx/src/wal.rs
+      - crates/cellule-native/cell_id.rs
+      - crates/cellule/actor/mod.rs
+      - crates/cellule/application/blob/mod.rs
+      - crates/cellule/application/cell_queue.rs
+      - crates/cellule/application/cell_storage.rs
+      - crates/cellule/application/cell_workflow.rs
+      - crates/cellule/application/cells.rs
+      - crates/cellule/application/consensus/class.rs
+      - crates/cellule/application/consensus/group_protocol/types.rs
+      - crates/cellule/application/container_bindings.rs
+      - crates/cellule/application/container_controller/mod.rs
+      - crates/cellule/application/container_supervision/mod.rs
+      - crates/cellule/application/containers/mod.rs
+      - crates/cellule/application/cron/types.rs
+      - crates/cellule/application/event_log.rs
+      - crates/cellule/application/event_stream/mod.rs
+      - crates/cellule/application/event_stream/subscription.rs
+      - crates/cellule/application/events.rs
+      - crates/cellule/application/facets.rs
+      - crates/cellule/application/filesystem/mod.rs
+      - crates/cellule/application/html_rewriter/mod.rs
+      - crates/cellule/application/loader/mod.rs
+      - crates/cellule/application/mod.rs
+      - crates/cellule/application/rpc/client.rs
+      - crates/cellule/application/sandbox_catalog/mod.rs
+      - crates/cellule/application/service/mod.rs
+      - crates/cellule/application/sockets/mod.rs
+      - crates/cellule/application/storage/mod.rs
+      - crates/cellule/application/storage/outbox.rs
+      - crates/cellule/application/storage/transaction.rs
+      - crates/cellule/application/streams.rs
+      - crates/cellule/application/websocket.rs
+      - crates/cellule/durability/log/mod.rs
+      - crates/cellule/durability/raft/archive/retention/mod.rs
+      - crates/cellule/durability/raft/catalog_inventory/mod.rs
+      - crates/cellule/durability/raft/cell_groups/directory/mod.rs
+      - crates/cellule/durability/raft/cell_groups/read_authority.rs
+      - crates/cellule/durability/raft/fleet_catalog/imports/mod.rs
+      - crates/cellule/durability/raft/fleet_catalog/mod.rs
+      - crates/cellule/durability/raft/fleet_catalog/namespaces/mod.rs
+      - crates/cellule/runtime/invocation/context/mod.rs
+      - crates/cellule/runtime/policy.rs
+      - crates/cellule/tests/native_cell_storage.rs
+      - crates/cellule/tests/native_event_log.rs
+      - crates/cellule/tests/native_events.rs
       - examples/alarm/main.rs
       - examples/async/main.rs
       - examples/axum-counter/lib.rs
@@ -148,11 +148,11 @@ on:
       - examples/webapi/main.rs
       - examples/workflow/main.rs
       - examples/wsecho/main.rs
-      - packages/cellar-cloudflare/README.md
-      - packages/cellar-cloudflare/activation.js
-      - packages/cellar-cloudflare/previews.md
-      - packages/cellar-cloudflare/r2.md
-      - packages/cellar-sdk/README.md
+      - packages/cellule-cloudflare/README.md
+      - packages/cellule-cloudflare/activation.js
+      - packages/cellule-cloudflare/previews.md
+      - packages/cellule-cloudflare/r2.md
+      - packages/cellule-sdk/README.md
       - packages/console/README.md
       - packages/console/src/lib/api.ts
 permissions:
@@ -193,11 +193,11 @@ jobs:
           curl --retry 10 --retry-delay 1 --retry-connrefused --fail --silent --show-error http://127.0.0.1:8787/ -o /dev/null
           npm run check:browser
       - name: Package verified static assets
-        run: tar -czf "$RUNNER_TEMP/cellar-docs-$GITHUB_SHA.tar.gz" out wrangler.jsonc
+        run: tar -czf "$RUNNER_TEMP/cellule-docs-$GITHUB_SHA.tar.gz" out wrangler.jsonc
       - uses: actions/upload-artifact@v6
         with:
-          name: cellar-docs-${{ github.sha }}
-          path: ${{ runner.temp }}/cellar-docs-${{ github.sha }}.tar.gz
+          name: cellule-docs-${{ github.sha }}
+          path: ${{ runner.temp }}/cellule-docs-${{ github.sha }}.tar.gz
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@v6

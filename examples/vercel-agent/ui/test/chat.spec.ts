@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { test, expect, type Page } from "@playwright/test";
 
@@ -206,7 +206,7 @@ test("streamed Markdown, durable completion, reload, and follow-up preserve turn
 }) => {
   const server = await setup(page);
   await page.goto("/");
-  const input = page.getByRole("textbox", { name: "Message Cellar" });
+  const input = page.getByRole("textbox", { name: "Message Cellule" });
   await expect(
     page.getByRole("button", { name: "Send message", exact: true }),
   ).toBeDisabled();
@@ -251,7 +251,7 @@ test("failed submission retries the same durable ID and prompt", async ({
   server.rejectNext();
   await page.goto("/");
   await page
-    .getByRole("textbox", { name: "Message Cellar" })
+    .getByRole("textbox", { name: "Message Cellule" })
     .fill("Keep this request");
   await page.getByRole("button", { name: "Send message", exact: true }).click();
   await page.getByRole("button", { name: "Retry same turn" }).click();
@@ -285,7 +285,7 @@ test("responsive navigation, saved-work sheet, keyboard composer, and short view
     ).toBeVisible();
     await page.getByRole("button", { name: "Close", exact: true }).click();
   }
-  const input = page.getByRole("textbox", { name: "Message Cellar" });
+  const input = page.getByRole("textbox", { name: "Message Cellule" });
   await input.fill("Line one");
   await input.press("Shift+Enter");
   await input.press("b");

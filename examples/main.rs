@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Native Rust cookbook. See examples/README.md for commands and guarantees.
 
 use anyhow::Result;
-use cellar::sdk::{Application, Context, Host, Invocation, Output, Registry};
+use cellule::sdk::{Application, Context, Host, Invocation, Output, Registry};
 use std::sync::Arc;
 
 #[path = "durable-agent/main.rs"]
@@ -57,7 +57,7 @@ async fn dispatch(context: Context, invocation: Invocation) -> Result<Output> {
         Invocation::Queue(batch) => queues::consume(context, batch).await,
         Invocation::Scheduled(event) => {
             // Occurrences can retry: the sink deduplicates by cron + scheduled time.
-            let args = cellar::engine_api::RpcData::Json(
+            let args = cellule::engine_api::RpcData::Json(
                 serde_json::json!({ "key": format!("{}:{}", event.cron, event.scheduled_ms) })
                     .to_string(),
             );
@@ -143,7 +143,7 @@ fn application() -> Result<Arc<dyn Application>> {
         .cell("Repository", |_, _| {
             Ok(support::cell(repository::Repository))
         })?
-        .filesystem("Notebook", cellar::sdk::filesystem::Policy::default())?
+        .filesystem("Notebook", cellule::sdk::filesystem::Policy::default())?
         .workflow("Report", |context, event, steps| {
             Box::pin(workflow::run(context, event, steps))
         })?,

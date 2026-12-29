@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Run the reference SQL workload through the native Fleet or bucket output gate.
 
@@ -60,7 +60,7 @@ def main():
     parser.add_argument('--fault-profile', type=Path)
     parser.add_argument('--image', required=True)
     parser.add_argument('--output', required=True, type=Path)
-    parser.add_argument('--context', default='colima-cellar-multi-raft')
+    parser.add_argument('--context', default='colima-cellule-multi-raft')
     parser.add_argument('--port-base', type=port_base, default=20100)
     args = parser.parse_args()
     catalog = read_json(args.profile)
@@ -69,7 +69,7 @@ def main():
     profile = effective_profile(source, args.mode)
     args.fault_config = read_json(args.fault_profile) if args.fault_profile else None
     validate_store_scenario(args.scenario, args.fault_config, profile)
-    require(args.context.startswith('colima-cellar-multi-raft'), 'use the separate Cellar Colima profile')
+    require(args.context.startswith('colima-cellule-multi-raft'), 'use the separate Cellule Colima profile')
     require(args.port_base <= 65522, 'baseline reserves ports through base+13')
     require(not args.output.exists(), 'provide a new output directory')
     def docker(*command):
@@ -80,13 +80,13 @@ def main():
             raise ValueError(f'Docker {command[0]} timed out; outcome unknown (arguments and environment omitted)') from None
         require(result.returncode == 0, f'Docker {command[0]} failed (arguments and environment omitted)')
         return (result.stdout + (result.stderr if command[0] == 'logs' else '')).strip()
-    build = verify_image(args.image, docker, binary_name='cellar-perf-baseline')
+    build = verify_image(args.image, docker, binary_name='cellule-perf-baseline')
     build['source_revision'] = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()
     build['working_tree_dirty'] = bool(subprocess.check_output(['git', '-C', str(ROOT), 'status', '--porcelain'], text=True).strip())
     cpus = int(docker('info', '--format', '{{.NCPU}}'))
     memory = int(docker('info', '--format', '{{.MemTotal}}'))
     require(cpus >= 6 and memory >= 14 * 1024**3, 'insufficient dedicated VM resources')
-    # Refuse to add three more Cellar nodes to an active experiment in this VM.
+    # Refuse to add three more Cellule nodes to an active experiment in this VM.
     require(not docker('ps', '-q', '--filter', f'label={LABEL}'), 'stop the previous owned experiment before starting another')
     args.fault_engine = discover_fault_engine(docker, args.context) if args.fault_config is not None else None
     args.fault_capability = preflight_pause(docker, args.image, lambda node, owner: BoundContainer(**args.fault_engine, node=node, owner=owner)) if args.fault_config is not None else None
@@ -99,7 +99,7 @@ def run(args, source, profile, build, docker, cpus, memory):
     config = root / 'config'
     config.mkdir(mode=0o700)
     run_id = secrets.token_hex(12)
-    prefix = f'cellar-mr14-{run_id}'
+    prefix = f'cellule-mr14-{run_id}'
     owner = f'{LABEL}={run_id}'
     token, access, secret = [secrets.token_hex(32) for _ in range(3)]
     peer_key = base64.b64encode(secrets.token_bytes(32)).decode()
@@ -161,20 +161,20 @@ def run(args, source, profile, build, docker, cpus, memory):
                    '--cpus', '1', '--cpuset-cpus', str(index-1), '--memory', '3g', '--memory-swap', '3g',
                    '--ulimit', 'nofile=65536:65536', '-p', f'127.0.0.1:{args.port_base+index}:8080',
                    '-p', f'127.0.0.1:{args.port_base+10+index}:8081', '-v', node + ':/data',
-                   '-e', f'CELLAR_PERF_NODE=node{index}', '-e', 'CELLAR_PERF_DATA_DIR=/data/state',
-                   '-e', 'CELLAR_PERF_THREADS=1', '-e', 'CELLAR_PERF_MAX_RESIDENT=4096',
-                   '-e', 'CELLAR_PERF_MAX_CACHED_ROUTES=8192', '-e', 'CELLAR_PERF_MAX_REQUESTS=512',
-                   '-e', 'CELLAR_PERF_PEER_KEY=' + peer_key, '-e', 'CELLAR_PERF_DURABILITY=' + args.mode,
-                   '-e', 'CELLAR_PERF_TOKEN=' + token, '-e', 'CELLAR_PERF_RUN_ID=' + run_id,
+                   '-e', f'CELLULE_PERF_NODE=node{index}', '-e', 'CELLULE_PERF_DATA_DIR=/data/state',
+                   '-e', 'CELLULE_PERF_THREADS=1', '-e', 'CELLULE_PERF_MAX_RESIDENT=4096',
+                   '-e', 'CELLULE_PERF_MAX_CACHED_ROUTES=8192', '-e', 'CELLULE_PERF_MAX_REQUESTS=512',
+                   '-e', 'CELLULE_PERF_PEER_KEY=' + peer_key, '-e', 'CELLULE_PERF_DURABILITY=' + args.mode,
+                   '-e', 'CELLULE_PERF_TOKEN=' + token, '-e', 'CELLULE_PERF_RUN_ID=' + run_id,
                    '-e', 'AWS_ACCESS_KEY_ID=' + access, '-e', 'AWS_SECRET_ACCESS_KEY=' + secret,
-                   '--entrypoint', '/usr/local/bin/cellar-perf-baseline', args.image,
+                   '--entrypoint', '/usr/local/bin/cellule-perf-baseline', args.image,
                    '--bucket', 'baseline-perf', '--endpoint', 'http://rustfs:9000', '--region', 'us-east-1',
                    '--listen', '0.0.0.0:8080', '--internal-listen', '0.0.0.0:8081', '--advertise', f'node{index}:8081')
         deadline = time.monotonic() + profile['timing']['startup_seconds']
         for base in bases:
             while True:
                 try:
-                    code, _ = request(base, '/.well-known/cellar/health', token)
+                    code, _ = request(base, '/.well-known/cellule/health', token)
                     if code == 200:
                         break
                 except (OSError, ValueError):
@@ -239,7 +239,7 @@ def run(args, source, profile, build, docker, cpus, memory):
                     require(not report[phase]['ambiguous'] and not report[phase]['blocked_cells'], 'ambiguous history requires recovery before continuing')
         if args.scenario == FENCED_RECOVERY:
             report['restart'] = restart_nodes(root, report, docker,
-                lambda n, timeout: request(bases[n-1], '/.well-known/cellar/health', token, timeout=timeout)[0])
+                lambda n, timeout: request(bases[n-1], '/.well-known/cellule/health', token, timeout=timeout)[0])
             report['before_recovery'] = audit_before_retry(root, report, send)
         resolutions = []
         if args.scenario in ('s3-recovery', FENCED_RECOVERY):

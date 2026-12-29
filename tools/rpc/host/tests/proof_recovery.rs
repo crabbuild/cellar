@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! A recovery observation survives transport loss without replaying a mutation.
 #[path = "../proof/recovery.rs"]
@@ -10,11 +10,11 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 #[tokio::test]
 async fn recovery_reads_retry_disconnect_and_typed_refusal_inside_one_deadline() -> Result<()> {
-    let domain = cellar::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let domain = cellule::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
     let result = domain.run(async {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", listener.local_addr()?);
-    let server = cellar::asyncrt::spawn(async move {
+    let server = cellule::asyncrt::spawn(async move {
         for index in 0..3 {
             let (mut socket, _) = listener.accept().await?;
             let mut request = Vec::new();
@@ -34,7 +34,7 @@ async fn recovery_reads_retry_disconnect_and_typed_refusal_inside_one_deadline()
             let (status, body) = if index == 1 {
                 (
                     "503 Service Unavailable",
-                    "Worker failed: Cellar RPC Unavailable (Unknown)",
+                    "Worker failed: Cellule RPC Unavailable (Unknown)",
                 )
             } else {
                 ("200 OK", r#"{"value":"7"}"#)
@@ -45,7 +45,7 @@ async fn recovery_reads_retry_disconnect_and_typed_refusal_inside_one_deadline()
         Ok::<_, anyhow::Error>(())
     });
     let client = reqwest::Client::new();
-    let observed = cellar::asyncrt::timeout(
+    let observed = cellule::asyncrt::timeout(
         Duration::from_secs(1),
         recovery::read(&client, &url, "python"),
     )

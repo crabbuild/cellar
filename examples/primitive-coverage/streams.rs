@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! EventStream reads, subscription consumption and administration through
 //! probe `p0`'s binding of the first resource. Each operation is one
@@ -8,7 +8,7 @@
 //! command returns the same refusal and the driver can expect it.
 use crate::events::{self, Note, STREAM};
 use anyhow::{Context as _, Result};
-use cellar::sdk::{event_stream as stream, Context, EventLimits};
+use cellule::sdk::{event_stream as stream, Context, EventLimits};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};

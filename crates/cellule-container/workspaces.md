@@ -1,0 +1,370 @@
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
+
+# Durable Linux workspaces
+
+Run a sequence of Linux commands in a cell, fork the committed VM and
+recover it from SQLite when the host changes.
+
+```text
+workspace → successful command → cell SQLite → next owner
+                                      ├──────→ isolated fork
+                                      └──────→ reusable template
+```
+
+For automatic recovery, resource-aware node weights and the sandbox CLI, see
+[managed sandboxes](managed-sandboxes.md).
+
+## Create, fork and recover
+
+Configure the same secret random `Config::checkpoint_key`, pinned kernel,
+root image, CPU count and guest memory size on every eligible host. Keep one
+[workspace handle](unkernel/workspace/mod.rs) on the owning cell. Pass
+the current event context on each call. Use `create_workspace` once and
+`workspace` to recover after activation or ownership transfer.
+
+```rust,no_run
+use cellule::sdk::Context;
+use cellule_container::unkernel::{Job, Unkernel};
+
+async fn branch(compute: &Unkernel, context: &Context) -> anyhow::Result<()> {
+    let mut main = compute.create_workspace(context, "main").await?;
+    let setup = Job::new(["sh", "-ec", "echo ready > /tmp/state"]);
+    anyhow::ensure!(main.run(context, setup).await?.exit_code == 0);
+    main.save_template(context, "ready").await?;
+    let mut trial = main.fork(context, "trial").await?;
+    let edit = Job::new(["sh", "-ec", "echo changed > /tmp/state"]);
+    anyhow::ensure!(trial.run(context, edit).await?.exit_code == 0);
+    main.hibernate(context).await?;
+    let mut recovered = compute.workspace(context, "main").await?;
+    let read = Job::new(["cat", "/tmp/state"]);
+    anyhow::ensure!(recovered.run(context, read.clone()).await?.stdout == b"ready\n");
+    let template = compute.load_template(context, "ready").await?;
+    anyhow::ensure!(compute.run_prepared(context, &template, read).await?.exit_code == 0);
+    trial.delete(context).await?;
+    compute.delete_template(context, "ready").await?;
+    Ok(())
+}
+```
+
+For an event-scoped [sandbox](unkernel/workspace/sandbox.rs), use
+`sandbox(context, name)` to create or reclaim a workspace in one transaction.
+Reopening supersedes old handles. Use `into_workspace()` for warm reuse across
+events. File reads, metadata and listings leave the generation unchanged.
+A successful file write publishes a new generation.
+
+```rust,no_run
+use cellule::sdk::Context;
+use cellule_container::unkernel::{Job, OutputChunk, Unkernel};
+use std::time::Duration;
+
+async fn report(compute: &Unkernel, ctx: &Context) -> anyhow::Result<Vec<u8>> {
+    let mut sandbox = compute.sandbox(ctx, "report").await?;
+    sandbox.write_file("/tmp/name", b"Cellule").await?;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let job = Job::new(["sh", "-ec", "cat name; cat > note"])
+        .cwd("/tmp")
+        .stdin(b"saved")
+        .timeout(Duration::from_secs(5))
+        .stream_to(tx);
+    let drain = async {
+        while let Some(chunk) = rx.recv().await {
+            if let OutputChunk::Stdout(bytes) = chunk {
+                println!("{}", String::from_utf8_lossy(&bytes));
+            }
+        }
+    };
+    let (result, ()) = futures_util::future::join(sandbox.run(job), drain).await;
+    anyhow::ensure!(result?.exit_code == 0);
+    sandbox.read_file("/tmp/note", 4096).await
+}
+```
+
+The native [command options](unkernel/command.rs) also work with disposable
+and prepared jobs. Use `env` and `user` to set the guest environment and user.
+Stdin and input files share 1 MiB. Streamed frames keep the combined output
+budget and replace buffered output. Drain concurrently. Each pipe keeps its
+own ordering.
+
+For larger files, use `write_file_stream(path, length, receiver)` and
+`read_file_stream(path, maximum, sender)` with bounded Tokio channels of
+`Vec<u8>`. Pump the other end concurrently. Upload nonempty chunks up to
+1 MiB and drop all senders at EOF. Only the exact declared size commits.
+
+Downloads leave the generation unchanged. Discard partial results on error.
+The transfer cap is 256 MiB and guest filesystem capacity still applies.
+
+Already delivered bytes can outlive a failed command. Wait for
+the final result before assuming a commit. Use buffered output with `run_once`.
+Command deadlines include pipe backpressure and exclude setup and persistence.
+
+[Interactive sessions](unkernel/workspace/session.rs) support `session.terminal_with(ctx, argv, terminal)`.
+
+| Handle | Behavior |
+| --- | --- |
+| `Terminal::new(WindowSize::new(100, 30)?)` | Requests a Linux PTY with merged binary output. Use `resize_window` after opening. |
+| `session.console(ctx)` | Use `read` to poll or `next_output` to wait for the latest 64 KiB and loss count. `write_input` queues up to 4 KiB for the system console. `resize` sets rows and columns. |
+
+Managed processes accept Linux signal numbers 1–15 and 17–31 through `signal`.
+Input and resizing require `Config::allow_interactive_console()`. The base
+image runs a privileged guest shell on this device. Input may echo. Use a PTY
+for ordinary process interaction.
+
+Treat output as sensitive and untrusted. Provide fresh cell authority for
+every operation. Drain the PTY, wait for exit and drop the console handle
+before forking or committing. Dropping a running process discards the session.
+
+## Disposable WASI commands
+
+The [guest WASI service](unkernel/wasm/wasi/mod.rs) runs a trusted wasm32
+command through Linux kwwasi on a fresh base guest.
+
+```rust
+use cellule::sdk::{containers::ExecOutput, Context};
+use cellule_container::unkernel::{Unkernel, WasiProgram};
+
+async fn run(compute: &Unkernel, ctx: &Context, program: &WasiProgram) -> anyhow::Result<ExecOutput> {
+    compute.run_wasi(ctx, program, ["binary"], vec![0, 255, 10]).await
+}
+```
+
+Call `WasiProgram::compile` once during trusted host setup. Only Preview 1
+arguments, environment, standard I/O and exit are linked. No host descriptors,
+guest file imports, sockets or threads are available. Programs are limited to
+512 KiB of code, 16 MiB of memory, 50 million fuel units and 64 KiB of output.
+Linux CPU time governors are incompatible with this mode.
+
+For compute commands, `WasiProgram::compile_threaded` links `wasi.thread-spawn`
+and Preview 1 `proc_exit`. Up to three children share at most 4 MiB of fresh
+`env.memory` with the main instance. The caller schedules the four fibers
+cooperatively with 12.5 million fuel units each. A trap or process exit
+ends the group.
+
+This profile excludes blocking atomic waits, active data,
+start sections, argument imports and descriptors. The
+[example command](tests/support/wasi_command.rs) returns its sum as an exit code.
+
+## Shared guest files
+
+`Job::read_only_inputs` supplies immutable files at `/mnt/input`.
+Use relative paths for nested files. For a writable tree use `Unkernel::run_shared(context, name, job)`.
+The cell publishes at most 128 entries and 8 MiB after a successful command
+and unmount.
+
+Paths allow 32 components. Empty directories persist. Removed entries count
+until unmount. Concurrent generation changes prevent publication.
+
+- Private symbolic links cost up to 4095 UTF-8 bytes per target. Linux can
+  resolve them outside the share inside the guest. Cellule never follows them.
+- Hard links to private files or symlinks share one payload. Each name counts
+  toward the entry limit. Host grants exclude links and special files.
+
+On Unix, `Job::host_files` accepts an open directory and explicit existing
+regular file names. The host pins each descriptor before launch.
+Writable host grants are live. Changes can survive cancellation and failure.
+Keep host grants out of receipts, templates, workers and portable workspaces.
+
+## Commit and ownership
+
+A zero exit publishes a compressed, encrypted VM checkpoint and advances the
+generation in a single SQLite transaction. Cellule waits for storage sync.
+A nonzero exit discards the guest. A lost acknowledgement can follow a commit.
+Reopen and inspect the generation before considering a retry. Call outside
+storage transactions. Sync also covers earlier writes.
+
+Each open replaces the previous claim. Publication checks the cell, epoch,
+claim and generation. The fleet must fence writes to the authoritative cell
+database. A disconnected VM may still compute locally until stopped.
+
+Shared Ethernet, helper grants and writable volumes are excluded. Keep
+background processes quiescent between commands. Recovery restores the last
+committed command boundary.
+
+Set a [gateway policy](unkernel.md#policy-controlled-internet-gateway) for
+the cell **before creating the base**. Linux enumerates devices at first boot.
+A base created without a configured gateway needs rebuilding to gain eth0.
+Setup and each subsequent command must request access independently.
+
+```rust,no_run
+use cellule::sdk::Context;
+use cellule_container::unkernel::{Job, Unkernel};
+
+async fn prepare(compute: &Unkernel, ctx: &Context) -> anyhow::Result<()> {
+    let fetch = Job::new(["wget", "-O", "/tmp/input", "http://mirror.test/data"])
+        .gateway();
+    let template = compute.prepare(ctx, fetch.clone()).await?;
+    let offline = Job::new(["wc", "-c", "/tmp/input"]);
+    let result = compute.run_prepared(ctx, &template, offline).await?;
+    anyhow::ensure!(result.exit_code == 0);
+    let mut workspace = compute.create_workspace(ctx, "reports").await?;
+    anyhow::ensure!(workspace.run(ctx, fetch).await?.exit_code == 0);
+    Ok(())
+}
+```
+
+The example requires an explicit TCP pin for `mirror.test` on port 80.
+Only boot DHCP is serviced for an offline base. Each online command starts
+from committed state with a fresh switch, lease and current cell policy.
+The host closes its sockets and takes the guest link down before capture.
+Online workspace commands retire the VM.
+
+Remote effects can survive failure.
+Do not keep guest network clients, cached DNS results or credentials in
+templates. See the [restart and revocation test](tests/support/gateway_resume.rs).
+
+### Wisp relay routes
+
+`Gateway::allow_wisp_tcp` and `allow_wisp_udp` bind one guest DNS name and
+port to a fixed IP endpoint via a trusted Wisp v1 relay. Use a private WSS
+URL without credentials or query parameters. Plain WebSocket transport is
+limited to IPv4 loopback. The relay sees plaintext application traffic
+unless the guest uses its own end-to-end encryption.
+
+Each flow owns a WebSocket. TCP uses Wisp credit and a full close, with no
+half-close guarantee. UDP preserves datagrams. The existing per-cell flow
+and payload limits apply to guest data in both directions. WebSocket and
+Wisp framing bytes are excluded. Fragmented WebSocket messages and Wisp v2
+negotiation are unsupported. There is no direct connection fallback.
+
+## Hibernation and retention
+
+Idle guests retire after 30 seconds by default, on slot pressure or at the
+guest lifetime limit. Set `Config::workspace_idle_timeout` to zero for
+immediate retirement.
+
+Use `compute.sandbox_from_template(ctx, "trial", "base").await?` to start a
+durable sandbox from a template saved in the same cell. The destination
+must be new. A missing template or occupied name leaves existing claims
+unchanged. The sandbox starts at generation one. After a restart, reopen
+it with `compute.sandbox(ctx, "trial").await?`. First use checks the
+checkpoint before boot. Each online command uses the current policy.
+
+Use `main.fork_many(context, &["trial-a", "trial-b"]).await?` to create
+1–64 forks with one transaction and sync. The sandbox method takes only the
+names. All names must be distinct and unused. Forks and saved templates share
+the committed checkpoint until they diverge. Each guest gets private RAM.
+
+| Event | Storage and memory |
+| --- | --- |
+| Small write | One authenticated delta records changed and cleared 4 KiB pages against the immutable base. |
+| Large write | High churn, a delta over 1 MiB or no usable base triggers a new full checkpoint. Budget for full copies in SQLite and replicas. |
+| Recovery | Read one base and at most one delta. A resident VM can retain up to 64 MiB of sparse base pages for reuse across forks. |
+| Retention | `Config::workspace_retention(names, bytes)` caps workspace and template names together and sealed bytes per cell. Shared bases count once. Exceeding either limit rolls back publication. Remote effects may survive. Recovery and deletion remain available. |
+| Deletion | The last reference releases the stored data. Loaded templates remain valid until invalidated or dropped. |
+
+On Linux and macOS all CPUs and devices mark writes to 4 KiB pages.
+The boot CPU reads the shared map after the kernel parks its peers.
+
+Forks restore a private copy-on-write mapping and replay any
+delta. With a resident base, capture reuses clean pages. Unavailable
+backing storage and expired bases can require a full scan. The serialized
+format stays independent of host memory mappings.
+
+Use `last_checkpoint()` on a workspace or sandbox for the most recent
+acknowledged capture time, bytes read and nonzero bytes reused. Capture time
+excludes encoding and storage sync. See the [load test](tests/support/incremental.rs).
+
+Each explicit template load counts toward the provider’s [template RAM limits](unkernel.md#prepared-linux-templates).
+A refused load leaves the durable template intact.
+Cloning duplicates process state and secrets. Use trusted workloads.
+
+### Offline KWSNAP1 exchange
+
+For offline exchange, opt in for one trusted scope. Pick either
+[one-use checkpoints](unkernel/kwsnap/mod.rs) or
+[reusable templates](unkernel/kwsnap/templates.rs) per provider.
+
+| Operation | Boundary |
+| --- | --- |
+| `Config::kwsnap1` | The native checkpoint example uses `checkpoint kwsnap-save DATA_DIR FILE` and `checkpoint kwsnap-resume DATA_DIR FILE TRUSTED_DIGEST_FILE`. Provision the digest as 32 raw bytes. SQLite claims each digest before execution. |
+| `Config::trusted_template_exchange` | Enables reusable offline setups only. Workspace and gateway templates cannot be exported. |
+| `export_kwsnap1` | Returns replayable plaintext guest RAM. Keep it private. |
+| `import_kwsnap1` | Binds a template to the current cell. Pin its SHA-256 digest independently through a trusted publisher. Never accept the digest and file together from a tenant. |
+
+Use KWSNAP1 from the pinned one-CPU Wasmtime kernel with the base
+initramfs, matching RAM and Linux banner, default console and idle vsock. Disks, mounts,
+networking, open TTYs, queued input and other devices are refused.
+
+One-use checkpoints require raw bytes. Reusable templates also accept a single
+Zstandard frame with up to an 8 MiB window. Use `export_kwsnap1_zstd` for
+compressed export and pin the exact compressed bytes before import.
+The file carries no Cellule ownership records.
+Use authenticated Cellule checkpoints for durable recovery.
+
+The paired release check uses the same kernel on both sides. WasmKernel
+resumes a tagged Linux process and creates a successor. Cellule then resumes
+the successor from WasmKernel's snapshot. Both raw files stay on the runner.
+
+## Supervised process workers
+
+The [worker](../../examples/native-unkernel/worker.rs) starts a fresh process
+per command. Match `worker.with_profile(cpus, memory_mib)?` to the provider's
+base image. The default is one vCPU and 96 MiB. The maximum is 16 vCPUs and
+1 GiB. Budget for the checkpoint and private pipe buffers separately. Attached volumes and custom roots require embedded execution.
+
+```rust,no_run
+use cellule::sdk::Context;
+use cellule_container::unkernel::{IsolatedWorker, Job, Workspace};
+use tokio::sync::mpsc;
+
+async fn save(ctx: &Context, ws: &mut Workspace, worker: &IsolatedWorker,
+              size: usize, chunks: mpsc::Receiver<Vec<u8>>) -> anyhow::Result<()> {
+    let job = Job::new(["sh", "-ec", "cat >/tmp/value"]).stdin_stream(size, chunks)?;
+    let result = ws.run_isolated(ctx, worker, job).await?;
+    anyhow::ensure!(result.exit_code == 0);
+    Ok(())
+}
+```
+
+Send concurrently and close the sender at EOF. Drain `Job::stream_to`
+concurrently for live stdout and stderr. A sandbox can also use
+`write_file_stream_isolated` and `read_file_stream_isolated` for files up
+to 256 MiB. Discard partial output if the operation fails.
+
+Only zero exits can commit after an ownership check. The worker returns
+hibernated. External effects may survive failure. Avoid automatic retries.
+
+## Verify ownership transfer
+
+The [fleet test](tests/support/workspace_transfer.rs) expires the owner's lease.
+Each successor sets placement from its RAM and CPU budgets, restores a managed
+sandbox and a two-CPU VM, then rejects stale writes.
+
+To [fork across hosts](unkernel/workspace/fork.rs), authorize both endpoints.
+Call `source.export_fork(ctx, destination_scope, "trial")`, transfer the
+encrypted bytes, then call `provider.import_fork(ctx, "trial", source_scope,
+source_name, bytes)` in the destination cell. Await each call. Use distinct
+cells of the same class with the same deployment key and guest profile.
+
+The destination starts at generation one. SQLite records each consumed
+transfer even after workspace deletion. An export includes guest secrets
+and process state. Use trusted storage and rotate copied credentials.
+
+The [transfer harness](../../tools/qualification/unkernel/workspace_transfer.py)
+moves a synthetic replica and a separate sealed fork. The [fork test](tests/support/fork_transfer.rs)
+uses fresh databases. Concurrent cloud clients require separate qualification.
+
+See the [runnable example](../../examples/native-unkernel/README.md#fork-and-recover-a-linux-workspace)
+and [runtime options](unkernel.md#virtual-cpus).
+
+### Private sandbox service
+
+Build `cargo build --locked -p cellule-container --features unkernel-wasmtime --bin cellule-sandboxd --example unkernel-worker`.
+Run `cellule-sandboxd DATA_DIRECTORY` with these host settings for trusted workloads.
+
+| Setting | Purpose |
+| --- | --- |
+| `CELLULE_SANDBOX_KERNEL`, `CELLULE_UNKERNEL_CACHE` | Pinned Wasm file and private absolute compiler cache |
+| `CELLULE_SANDBOX_WORKER` | Absolute companion path, required for execution and file transfers |
+| `CELLULE_SANDBOX_KEY_FILE` | Durable checkpoint key as 64 hex digits |
+| `CELLULE_SANDBOX_GRANTS_FILE` | Absolute path to a private JSON array, reloaded for each request |
+| `CELLULE_SANDBOX_TLS_BIND` | Optional private IP and port for TLS 1.3, with PEM chain and key in `CELLULE_SANDBOX_TLS_CERT_FILE` and `CELLULE_SANDBOX_TLS_KEY_FILE` |
+
+Each grant has a `subject`, a `cell`, a `token_sha256` hex digest of a random bearer token and a `permissions` array.
+Choose from `create`, `inspect`, `execute`, `upload`, `download`, `fork`, `hibernate` and `destroy`.
+Execution can access every guest file. Grant it only to trusted users of the entire cell.
+Rotate by atomically replacing the file. Previously admitted operations may finish.
+
+Use the existing Rust client or `cellule sandbox --endpoint` with the printed URL, replacing `project` with the authorized cell.
+The service accepts POST at `/v1/{cell}` and reports liveness at `/healthz`.
+HTTP stays on numeric loopback. TLS proxies into that same authenticated local listener.
+The [smoke test](../../examples/native-unkernel/sandbox_smoke.py) exercises live rotation and process recovery.

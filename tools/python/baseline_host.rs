@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Same real node/fleet policy for both measured application implementations.
 use super::*;
-use cellar::sdk::*;
+use cellule::sdk::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct Controlled {
@@ -97,7 +97,7 @@ impl Application for Controlled {
         }
     }
 
-    fn validate_deployment(&self, deployment: &cellar::fleet::LoadedDeployment) -> Result<()> {
+    fn validate_deployment(&self, deployment: &cellule::fleet::LoadedDeployment) -> Result<()> {
         self.application.validate_deployment(deployment)
     }
 }
@@ -132,7 +132,7 @@ pub(super) async fn drive(
             max_outbound_websockets: 8,
             ownership_on_evict: OwnershipOnEvict::Sticky,
             require_node_lease: true,
-            peer_protocol: cellar::peer_auth::PROTOCOL_VERSION,
+            peer_protocol: cellule::peer_auth::PROTOCOL_VERSION,
             operation_deadline_ms: Some(5000),
             owner_log_recovery_backoff_ms: 50,
             owner_log_recovery_attempts: 3,
@@ -163,7 +163,7 @@ pub(super) async fn drive(
         // Isolate Python admission from the native pool's lower default cap.
         // Python Options remain unchanged; record the native fixture policy.
         config.runtime.max_stateless_requests =
-            Some(2 * cellar_python::Options::default().max_invocations);
+            Some(2 * cellule_python::Options::default().max_invocations);
         config.runtime.admission_wait = Duration::ZERO;
     }
     let runtime_policy = config.runtime;
@@ -180,7 +180,7 @@ pub(super) async fn drive(
     let fleet = if arguments.residency() {
         None
     } else {
-        let bucket = cellar::bucket::Bucket::open_dev(&arguments.directory.join("fleet.sqlite"))?;
+        let bucket = cellule::bucket::Bucket::open_dev(&arguments.directory.join("fleet.sqlite"))?;
         Some(NodeFleet {
             replica_storage: ReplicaStorage::new(
                 bucket.store.clone(),
@@ -241,7 +241,8 @@ pub(super) async fn drive(
     )
     .await?;
     #[cfg(feature = "embed")]
-    let python_poll_interval_ms = Some(cellar_python::Options::default().poll_interval.as_millis());
+    let python_poll_interval_ms =
+        Some(cellule_python::Options::default().poll_interval.as_millis());
     #[cfg(not(feature = "embed"))]
     let python_poll_interval_ms: Option<u128> = None;
     std::fs::write(
@@ -250,7 +251,7 @@ pub(super) async fn drive(
             "url":format!("http://{address}"), "mode":arguments.mode, "role":arguments.role,
             "before_runtime":arguments.before_runtime,
             "embed_compiled":cfg!(feature="embed"), "debug_assertions":cfg!(debug_assertions),
-            "os":std::env::consts::OS, "arch":std::env::consts::ARCH, "cellar_version":env!("CARGO_PKG_VERSION"),
+            "os":std::env::consts::OS, "arch":std::env::consts::ARCH, "cellule_version":env!("CARGO_PKG_VERSION"),
             "lease_ttl_ms":3000, "host_threads":4, "python_poll_interval_ms":python_poll_interval_ms,
             "durability":if arguments.residency() { "local-only" } else { "bucket" },
             "store":if arguments.residency() { "no fleet store" } else { "private SQLite development bucket" }, "memory_sample_interval_ms":200,
@@ -267,7 +268,7 @@ pub(super) async fn drive(
     tokio::pin!(serving);
     let mut interval = tokio::time::interval(Duration::from_millis(200));
     let outcome = loop {
-        cellar::asyncrt::select! {
+        cellule::asyncrt::select! {
             outcome = &mut serving => break outcome?,
             _ = interval.tick() => {
                 // The application supervisor samples outside node execution

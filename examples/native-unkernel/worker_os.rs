@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Extra restrictions inside the Linux namespace launcher. Install after
 //! exec and before reading any guest bytes or creating runtime threads.

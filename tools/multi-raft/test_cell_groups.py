@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Qualification campaigns preserve provenance and report their actual scope."""
 
@@ -37,15 +37,15 @@ class SqlCampaignTests(unittest.TestCase):
             target, cases, _, _ = cell_groups.SUITES[suite]
             # A Cargo fork keeps test executables in its build directory, apart
             # from the binaries that CARGO_BIN_EXE_* names in the target directory.
-            executable = root / f"build/debug/build/cellar-main/0123456789abcdef/out/{target}-abcdef"
+            executable = root / f"build/debug/build/cellule/0123456789abcdef/out/{target}-abcdef"
             executable.parent.mkdir(parents=True)
             executable.write_bytes(b"test executable fixture")
             binaries = root / ("stock-target" if stock_target else "target")
-            cli = binaries / "debug/cellar"
+            cli = binaries / "debug/cellule"
             cli.parent.mkdir(parents=True)
             cli.write_bytes(b"SQL CLI fixture")
             if suite == "cg13-recovery":
-                (cli.parent / "cellar-perf-cell-group").write_bytes(b"cold operator fixture")
+                (cli.parent / "cellule-perf-cell-group").write_bytes(b"cold operator fixture")
             output = root / "evidence"
             executed = []
             observed_prefixes = []
@@ -61,7 +61,7 @@ class SqlCampaignTests(unittest.TestCase):
                     return subprocess.CompletedProcess(
                         argv, 0, json.dumps({"target_directory": str(binaries)}))
                 self.assertEqual(argv[argv.index("--test") + 1], target)
-                package, features = cell_groups.ADAPTER_PACKAGES.get(suite, ("cellar-main", None))
+                package, features = cell_groups.ADAPTER_PACKAGES.get(suite, ("cellule", None))
                 if suite in ("binding-settlement", "binding-settlement-output-loss"):
                     features = "qualification-sql-reply-loss"
                 self.assertEqual(argv[argv.index("-p") + 1], package)
@@ -88,12 +88,12 @@ class SqlCampaignTests(unittest.TestCase):
                     self.assertIn("--show-output", argv)
                     self.assertNotIn("--nocapture", argv)
                 if suite in ("ordinary-sql-bindings", "ordinary-kv-bindings", "queue-primitives"):
-                    retained = Path(env[{"ordinary-sql-bindings": "CELLAR_CELL_GROUPS_SQL_CLI", "ordinary-kv-bindings": "CELLAR_CELL_GROUPS_KV_CLI", "queue-primitives": "CELLAR_CELL_GROUPS_QUEUE_CLI"}[suite]])
-                    self.assertEqual(retained, output / "cellar")
+                    retained = Path(env[{"ordinary-sql-bindings": "CELLULE_CELL_GROUPS_SQL_CLI", "ordinary-kv-bindings": "CELLULE_CELL_GROUPS_KV_CLI", "queue-primitives": "CELLULE_CELL_GROUPS_QUEUE_CLI"}[suite]])
+                    self.assertEqual(retained, output / "cellule")
                     self.assertNotEqual(retained, cli)
                     self.assertEqual(retained.read_bytes(), b"SQL CLI fixture")
                 executed.append(selection)
-                observed_prefixes.append(env["CELLAR_CELL_GROUPS_RUSTFS_PREFIX"])
+                observed_prefixes.append(env["CELLULE_CELL_GROUPS_RUSTFS_PREFIX"])
                 if fault == "tamper":
                     retained.write_bytes(b"changed after capture")
                 body = ("test result: ok. 0 passed; 0 failed; 0 ignored;\n" if fault == "zero"
@@ -127,8 +127,8 @@ class SqlCampaignTests(unittest.TestCase):
             def git(argv, **kwargs):
                 return "a" * 40 + "\n" if "rev-parse" in argv else b""
 
-            remote = {"owner": "cellar-multi-raft-" + "a" * 16,
-                      "profile": "cellar-multi-raft-fixture",
+            remote = {"owner": "cellule-multi-raft-" + "a" * 16,
+                      "profile": "cellule-multi-raft-fixture",
                       "endpoint": "http://127.0.0.1:1234"}
             credentials = {"RUSTFS_ACCESS_KEY": "access-fixture",
                            "RUSTFS_SECRET_KEY": "secret-fixture"}
@@ -144,7 +144,7 @@ class SqlCampaignTests(unittest.TestCase):
                   patch.object(cell_groups, "sources", return_value=[]),
                   patch.object(cell_groups, "probe", return_value={"fixture": True}),
                   patch.object(cell_groups, "docker_configuration", return_value={
-                      "context": "colima-cellar-multi-raft-fixture",
+                      "context": "colima-cellule-multi-raft-fixture",
                       "socket": "/owned/docker.sock", "image": "sha256:" + "b" * 64}),
                   patch.object(cell_groups.subprocess, "check_output", side_effect=git),
                   patch.object(cell_groups.subprocess, "run", side_effect=run),
@@ -223,7 +223,7 @@ class SqlCampaignTests(unittest.TestCase):
                         "rustfs_native_sandbox_start_shares_parent_output_proof": 2,
                     })
                 if suite in ("ordinary-sql-bindings", "ordinary-kv-bindings", "queue-primitives"):
-                    self.assertEqual(record["operator_cli"]["sha256"], cell_groups.sha(output / "cellar"))
+                    self.assertEqual(record["operator_cli"]["sha256"], cell_groups.sha(output / "cellule"))
                 else:
                     self.assertNotIn("operator_cli", record)
                     if suite == "immutable-payloads":
@@ -582,7 +582,7 @@ class JavaScriptWebSocketCampaignTests(unittest.TestCase):
             "rustfs_javascript_axum_websocket_sessions_survive_leader_moves",
             "rustfs_node_axum_websocket_sessions_survive_leader_moves",
         ))
-        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-javascript", "embed,node"))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellule-javascript", "embed,node"))
         self.campaign(suite=suite)
 
     def test_refuses_zero_selection(self):
@@ -599,7 +599,7 @@ class PythonWebSocketCampaignTests(unittest.TestCase):
         target, cases, _, _ = cell_groups.SUITES["python-websockets"]
         self.assertEqual(target, "shared_websockets")
         self.assertEqual(cases, ("rustfs_python_websocket_sessions_survive_leader_moves",))
-        self.assertEqual(cell_groups.ADAPTER_PACKAGES["python-websockets"], ("cellar-python", "embed"))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES["python-websockets"], ("cellule-python", "embed"))
         self.campaign(suite="python-websockets")
 
     def test_refuses_zero_selection(self):
@@ -610,7 +610,7 @@ class PythonWebSocketCampaignTests(unittest.TestCase):
         target, cases, _, _ = cell_groups.SUITES[suite]
         self.assertEqual(target, "shared_websockets")
         self.assertEqual(cases, ("rustfs_python_axum_websocket_sessions_survive_leader_moves",))
-        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-python", "embed"))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellule-python", "embed"))
         self.campaign(suite=suite)
 
 
@@ -627,7 +627,7 @@ class LanguageBindingCampaignTests(unittest.TestCase):
                 self.assertEqual(cases, tuple(
                     f"rustfs_{engine}_shared_service_bindings_survive_leader_transfer" for engine in engines))
                 features = "embed,node" if language == "javascript" else "embed"
-                self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], (f"cellar-{language}", features))
+                self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], (f"cellule-{language}", features))
                 self.campaign(suite=suite)
 
     def test_dependent_rpc_profile_selects_the_hosted_cpython_adapter(self):
@@ -635,7 +635,7 @@ class LanguageBindingCampaignTests(unittest.TestCase):
         target, cases, _, _ = cell_groups.SUITES[suite]
         self.assertEqual(target, "shared_typed_rpc")
         self.assertEqual(cases, ("rustfs_python_shared_dependent_typed_rpc_preserves_target_receipt",))
-        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-python", "embed"))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellule-python", "embed"))
         self.campaign(suite=suite)
 
     def test_queue_s3_suites_select_the_exact_hosted_cases(self):
@@ -649,7 +649,7 @@ class LanguageBindingCampaignTests(unittest.TestCase):
                 self.assertEqual(target, "shared_bindings")
                 self.assertEqual(cases, tuple(
                     f"rustfs_{engine}_shared_queue_isolated_extents_s3" for engine in engines))
-                self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], (f"cellar-{language}", features))
+                self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], (f"cellule-{language}", features))
                 self.campaign(suite=suite)
 
     def test_alarm_leader_selects_the_hosted_cpython_adapter(self):
@@ -657,7 +657,7 @@ class LanguageBindingCampaignTests(unittest.TestCase):
         target, cases, _, _ = cell_groups.SUITES[suite]
         self.assertEqual(target, "shared_alarm")
         self.assertEqual(cases, ("rustfs_python_shared_alarm_fires_after_its_leader_stops",))
-        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-python", "embed"))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellule-python", "embed"))
         self.campaign(suite=suite)
 
     def test_cron_leader_selects_the_hosted_cpython_adapter(self):
@@ -665,7 +665,7 @@ class LanguageBindingCampaignTests(unittest.TestCase):
         target, cases, _, _ = cell_groups.SUITES[suite]
         self.assertEqual(target, "shared_cron")
         self.assertEqual(cases, ("rustfs_python_shared_cron_declines_retry_after_leader_stop",))
-        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-python", "embed"))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellule-python", "embed"))
         self.campaign(suite=suite)
 
     def test_named_service_cancellation_selects_the_hosted_cpython_adapter(self):
@@ -673,7 +673,7 @@ class LanguageBindingCampaignTests(unittest.TestCase):
         target, cases, _, _ = cell_groups.SUITES[suite]
         self.assertEqual(target, "shared_named_service")
         self.assertEqual(cases, ("rustfs_python_shared_named_service_cancels_after_checkpoint",))
-        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-python", "embed"))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellule-python", "embed"))
         self.campaign(suite=suite)
 
     def test_filesystem_leader_selects_the_hosted_cpython_adapter(self):
@@ -681,7 +681,7 @@ class LanguageBindingCampaignTests(unittest.TestCase):
         target, cases, _, _ = cell_groups.SUITES[suite]
         self.assertEqual(target, "shared_filesystem")
         self.assertEqual(cases, ("rustfs_python_shared_filesystem_recovers_after_leader_stop",))
-        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-python", "embed"))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellule-python", "embed"))
         self.campaign(suite=suite)
 
     def test_filesystem_leader_selects_axum_v8_and_node(self):
@@ -692,7 +692,7 @@ class LanguageBindingCampaignTests(unittest.TestCase):
             "rustfs_javascript_axum_shared_filesystem_recovers_after_leader_stop",
             "rustfs_node_axum_shared_filesystem_recovers_after_leader_stop",
         ))
-        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-javascript", "embed,node"))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellule-javascript", "embed,node"))
         self.campaign(suite=suite)
 
     def test_guest_deadline_selects_the_packaged_cpython_adapter(self):
@@ -700,7 +700,7 @@ class LanguageBindingCampaignTests(unittest.TestCase):
         target, cases, _, _ = cell_groups.SUITES[suite]
         self.assertEqual(target, "primitive_guest_storage")
         self.assertEqual(cases, ("rustfs_python_packaged_storage_retires_expired_context",))
-        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-python", "embed"))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellule-python", "embed"))
         self.campaign(suite=suite)
 
     def test_guest_deadline_selects_packaged_v8_and_node(self):
@@ -711,7 +711,7 @@ class LanguageBindingCampaignTests(unittest.TestCase):
             "rustfs_v8_bundled_storage_retires_expired_context",
             "rustfs_node_packaged_storage_retires_expired_context",
         ))
-        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-javascript", "embed,node"))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellule-javascript", "embed,node"))
         self.campaign(suite=suite)
 
     def test_named_service_cancellation_selects_native_v8_and_axum_node(self):
@@ -722,7 +722,7 @@ class LanguageBindingCampaignTests(unittest.TestCase):
             "rustfs_javascript_shared_named_service_cancels_after_checkpoint",
             "rustfs_node_axum_shared_named_service_cancels_after_checkpoint",
         ))
-        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-javascript", "embed,node"))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellule-javascript", "embed,node"))
         self.campaign(suite=suite)
 
     def test_dependent_rpc_profiles_select_native_v8_and_axum_node(self):
@@ -733,7 +733,7 @@ class LanguageBindingCampaignTests(unittest.TestCase):
             "rustfs_javascript_shared_dependent_typed_rpc_preserves_target_receipt",
             "rustfs_node_axum_shared_dependent_typed_rpc_preserves_target_receipt",
         ))
-        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-javascript", "embed,node"))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellule-javascript", "embed,node"))
         self.campaign(suite=suite)
 
     def test_dependent_rpc_s3_profile_selects_axum_node_only(self):
@@ -743,7 +743,7 @@ class LanguageBindingCampaignTests(unittest.TestCase):
         self.assertEqual(cases, (
             "rustfs_node_axum_shared_dependent_typed_rpc_preserves_target_receipt_extents_s3",
         ))
-        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellar-javascript", "node"))
+        self.assertEqual(cell_groups.ADAPTER_PACKAGES[suite], ("cellule-javascript", "node"))
         self.campaign(suite=suite)
 
 
@@ -788,18 +788,18 @@ class NativeDockerConfigurationTests(unittest.TestCase):
                 first.bind(str(selected))
                 second.bind(str(other))
                 image = "sha256:" + "b" * 64
-                environment = {"CELLAR_DOCKER_BACKEND_SOCKET": str(other if mismatch else selected),
-                               "CELLAR_DOCKER_BACKEND_IMAGE": "busybox:latest" if unpinned else image}
+                environment = {"CELLULE_DOCKER_BACKEND_SOCKET": str(other if mismatch else selected),
+                               "CELLULE_DOCKER_BACKEND_IMAGE": "busybox:latest" if unpinned else image}
 
                 def command(argv):
                     if argv[1] == "context":
-                        self.assertEqual(argv[-1], "colima-cellar-multi-raft-fixture")
+                        self.assertEqual(argv[-1], "colima-cellule-multi-raft-fixture")
                         return json.dumps([{"Endpoints": {"docker": {"Host": "unix://" + str(selected)}}}])
-                    self.assertEqual(argv[1:3], ["--context", "colima-cellar-multi-raft-fixture"])
+                    self.assertEqual(argv[1:3], ["--context", "colima-cellule-multi-raft-fixture"])
                     return "sha256:" + "c" * 64 if changed_image else image
 
                 with patch.object(cell_groups, "command", side_effect=command):
-                    return cell_groups.docker_configuration("cellar-multi-raft-fixture", environment)
+                    return cell_groups.docker_configuration("cellule-multi-raft-fixture", environment)
 
     def test_accepts_the_selected_owned_socket_and_preinstalled_digest(self):
         selected = self.configuration()
@@ -819,7 +819,7 @@ class NativeDockerConfigurationTests(unittest.TestCase):
 
     def test_refuses_missing_explicit_configuration(self):
         with self.assertRaisesRegex(RuntimeError, "explicit"):
-            cell_groups.docker_configuration("cellar-multi-raft-fixture", {})
+            cell_groups.docker_configuration("cellule-multi-raft-fixture", {})
 
 
 if __name__ == "__main__":

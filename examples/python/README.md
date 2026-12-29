@@ -1,11 +1,11 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Python cells
 
 Serve HTTP, alarms, queue jobs and cron from one Python file. Pydantic and NumPy run
-inside the host, and Cellar keeps the data.
+inside the host, and Cellule keeps the data.
 
-[Python guide](../../crates/cellar-python/README.md) · [FastAPI service](../python-fastapi/README.md) · [Durable agent](../python-agent/README.md) · [app.py](app.py)
+[Python guide](../../crates/cellule-python/README.md) · [FastAPI service](../python-fastapi/README.md) · [Durable agent](../python-agent/README.md) · [app.py](app.py)
 
 ```mermaid
 flowchart LR
@@ -28,9 +28,9 @@ export PYO3_PYTHON="$(command -v python3.14)"
 "$PYO3_PYTHON" -m venv examples/python/.venv
 examples/python/.venv/bin/python -m pip install --require-hashes \
   --only-binary :all: -r examples/python/requirements.lock
-export CELLAR_PYTHON_SITE_PACKAGES="$(examples/python/.venv/bin/python -c \
+export CELLULE_PYTHON_SITE_PACKAGES="$(examples/python/.venv/bin/python -c \
   'import sysconfig; print(sysconfig.get_path("purelib"))')"
-cargo run --locked -p cellar-main --bin cellar -- dev examples/python/project.json --no-watch
+cargo run --locked -p cellule --bin cellule -- dev examples/python/project.json --no-watch
 ```
 
 For free-threaded Python, use `python3.14t` and a new virtual environment.
@@ -113,8 +113,8 @@ run the command again.
 Keep both variables from above:
 
 ```sh
-cargo build --locked -p cellar-main --bin cellar
-python3 examples/python/smoke.py --cellar target/debug/cellar
+cargo build --locked -p cellule --bin cellule
+python3 examples/python/smoke.py --cellule target/debug/cellule
 # PASS Python package: Pydantic, Python/native HTTP routing, shared cells, ...
 ```
 
@@ -129,4 +129,4 @@ the server, and checks the shutdown report. Add `--with-cron` to wait for the cr
 | Queue and cron | Both can repeat. [Key each effect](../../docs/08-asynchronous-work.md#expect-every-job-twice) by the message ID or the scheduled time. |
 | Receipts | The cell keeps them all. Delete one when its client can no longer retry. |
 | Packages | Change both requirements files, and the versions in `main.rs` and [descriptor.json](descriptor.json). |
-| Production | [Package CPython and the wheels](../../tools/python/README.md#package-an-environment) with the executable, and run it under [`cellar supervise`](../../tools/python/README.md#process-supervision). |
+| Production | [Package CPython and the wheels](../../tools/python/README.md#package-an-environment) with the executable, and run it under [`cellule supervise`](../../tools/python/README.md#process-supervision). |

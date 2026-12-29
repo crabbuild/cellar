@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Start binding examples in private state and verify real HTTP plus restart."""
 
@@ -30,7 +30,7 @@ BACKENDS = {
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cellar", type=Path, required=True)
+    parser.add_argument("--cellule", type=Path, required=True)
     parser.add_argument("--backend", choices=BACKENDS, action="append", required=True)
     parser.add_argument("--curl-demo", action="store_true",
                         help="print a sequential curl walkthrough instead of concurrent checks")
@@ -39,17 +39,17 @@ def main():
 
     for backend in args.backend:
         print(f"Starting {backend}: private state and automatic port", flush=True)
-        with tempfile.TemporaryDirectory(prefix=f"cellar-bindings-{backend}-") as temporary:
+        with tempfile.TemporaryDirectory(prefix=f"cellule-bindings-{backend}-") as temporary:
             root = Path(temporary)
             project = private_project(EXAMPLE / f"project-{BACKENDS[backend]}.json", root)
             environment = {}
             if backend.startswith("node-"):
                 entry = "app.js" if backend == "node-js" else "dist/app.js"
-                environment["CELLAR_NODE_ENTRY"] = str(EXAMPLE / entry)
+                environment["CELLULE_NODE_ENTRY"] = str(EXAMPLE / entry)
 
             expected = None
             for boot in range(1 if args.curl_demo else 2):
-                host = Host(args.cellar.resolve(), project, root, environment)
+                host = Host(args.cellule.resolve(), project, root, environment)
                 try:
                     origin = host.ready()
                     if expected is None:
@@ -74,7 +74,7 @@ def main():
                 if binding["name"] == "COUNTER_ALIAS":
                     binding["class_name"] = "OtherCounter"
             project.write_text(json.dumps(config))
-            rebound = Host(args.cellar.resolve(), project, root, environment)
+            rebound = Host(args.cellule.resolve(), project, root, environment)
             try:
                 origin = rebound.ready()
                 rebound_expected = {
@@ -104,7 +104,7 @@ def main():
                 if binding["name"] == "COUNTER_ALIAS":
                     binding["class_name"] = "Counter"
             project.write_text(json.dumps(config))
-            restored = Host(args.cellar.resolve(), project, root, environment)
+            restored = Host(args.cellule.resolve(), project, root, environment)
             try:
                 origin = restored.ready()
                 for (binding, name), snapshot in expected.items():

@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Bind a managed SDK fence request to the sole launcher's historical inventory.
 
@@ -21,7 +21,7 @@ from raft_run import decode_json, require
 
 INTENT_LIMIT = 4 * 1024 * 1024
 CHALLENGE_LIMIT = 2 * INTENT_LIMIT + 1024
-FENCE_DOMAIN = b'cellar-managed-transition-fence-1\0'
+FENCE_DOMAIN = b'cellule-managed-transition-fence-1\0'
 
 
 def identifier(value, size):

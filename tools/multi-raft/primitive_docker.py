@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """The CG-17 primitive runner's Docker platform, on a dedicated Colima lab.
 
@@ -32,39 +32,39 @@ from primitive_coverage import (
 )
 from primitive_lab import (CPU_MILLIS, GIB, INITIAL_VOTERS, MEMORY_BYTES, Operator, RESTARTS, RunnerError, TLS, evidence, free_ports, probe_bucket, redact, require, slot_configuration)
 
-LABEL = "io.cellar.primitive.run"
-ROLE = "io.cellar.primitive.role"
-SLOT = "io.cellar.primitive.slot"
-SLOT_ROLE = "io.cellar.primitive.slot-role"
+LABEL = "io.cellule.primitive.run"
+ROLE = "io.cellule.primitive.role"
+SLOT = "io.cellule.primitive.slot"
+SLOT_ROLE = "io.cellule.primitive.slot-role"
 RUSTFS_IMAGE = ("ghcr.io/rustfs/rustfs@sha256:"
                 "bffcab0c9d647aab0055d1c69d340b202d0909966b385932d4ead1aeb7602858")
-BINARIES = {"voter": "cellar-primitive-coverage", "cli": "cellar", "test": "native_cell_groups_primitives"}
-NODE_BINARIES = {"voter": "cellar-primitive-node-storage", "cli": "cellar", "test": "primitive_node_storage_test"}
-NODE_PREFIX = "/opt/cellar/primitive-node"
+BINARIES = {"voter": "cellule-primitive-coverage", "cli": "cellule", "test": "native_cell_groups_primitives"}
+NODE_BINARIES = {"voter": "cellule-primitive-node-storage", "cli": "cellule", "test": "primitive_node_storage_test"}
+NODE_PREFIX = "/opt/cellule/primitive-node"
 NODE_APP = f"{NODE_PREFIX}/app"
-V8_APP = "/opt/cellar/primitive-v8/app"
+V8_APP = "/opt/cellule/primitive-v8/app"
 V8_BUNDLE = f"{V8_APP}/app.bundle.js"
 V8_PACKAGE = "/usr/local/bin/v8-package"
-V8_BINARIES = {**NODE_BINARIES, "voter": "cellar-primitive-v8-storage"}
-PYTHON_BIN = "/opt/cellar/primitive-python/bin"
-PYTHON_APP = "/opt/cellar/primitive-python/app"
+V8_BINARIES = {**NODE_BINARIES, "voter": "cellule-primitive-v8-storage"}
+PYTHON_BIN = "/opt/cellule/primitive-python/bin"
+PYTHON_APP = "/opt/cellule/primitive-python/app"
 PYTHON_INVENTORY = f"{PYTHON_APP}/python-inventory.json"
-PYTHON_BINARIES = {**NODE_BINARIES, "voter": "cellar-primitive-python-storage"}
+PYTHON_BINARIES = {**NODE_BINARIES, "voter": "cellule-primitive-python-storage"}
 GUEST_BINARIES = {"Node": NODE_BINARIES, "V8": V8_BINARIES, "CPython": PYTHON_BINARIES}
 GUEST_FEATURES = {"Node": "javascript", "V8": "javascript", "CPython": "python"}
 GUEST_FILES = {"Node": NODE_STORAGE_FILES, "V8": V8_STORAGE_FILES, "CPython": PYTHON_STORAGE_FILES}
 GUEST_MOUNTS = {"Node": NODE_APP, "V8": V8_APP, "CPython": PYTHON_APP}
-GUEST_BINDING_ENV = {"guest_sql_binding": "CELLAR_PRIMITIVE_GUEST_SQL_BINDING",
-                     "guest_queue_binding": "CELLAR_PRIMITIVE_GUEST_QUEUE_BINDING",
-                     "guest_named_binding": "CELLAR_PRIMITIVE_GUEST_NAMED_BINDING"}
+GUEST_BINDING_ENV = {"guest_sql_binding": "CELLULE_PRIMITIVE_GUEST_SQL_BINDING",
+                     "guest_queue_binding": "CELLULE_PRIMITIVE_GUEST_QUEUE_BINDING",
+                     "guest_named_binding": "CELLULE_PRIMITIVE_GUEST_NAMED_BINDING"}
 GUEST_DRIVER = "tools/multi-raft/primitive_node_storage_test.sh"
 MANIFEST = "primitive-source.sha256"
-SQL_REPLY_LOSS_LABEL = "io.cellar.primitive.qualification-sql-reply-loss"
-CLOCK_DIRECTORY = "/run/cellar-primitive-clock"
-CLOCK_SHIM = "/usr/local/lib/cellar-primitive-clock.so"
+SQL_REPLY_LOSS_LABEL = "io.cellule.primitive.qualification-sql-reply-loss"
+CLOCK_DIRECTORY = "/run/cellule-primitive-clock"
+CLOCK_SHIM = "/usr/local/lib/cellule-primitive-clock.so"
 STANDBY_ENTRYPOINT = '''
-if [ ! -f "$CELLAR_PRIMITIVE_STANDBY_FLAG" ]; then
-    ready="$CELLAR_PRIMITIVE_STANDBY_FLAG.measuring"
+if [ ! -f "$CELLULE_PRIMITIVE_STANDBY_FLAG" ]; then
+    ready="$CELLULE_PRIMITIVE_STANDBY_FLAG.measuring"
     sleep infinity &
     child=$!
     trap 'kill "$child"; wait "$child" 2>/dev/null; rm -f "$ready"; exit 0' TERM INT
@@ -129,8 +129,8 @@ class Colima:
     """One dedicated Colima profile: its Docker context and its guest shell."""
 
     def __init__(self, profile, home):
-        require(re.fullmatch(r"cellar-multi-raft(?:-[a-z0-9-]+)?", profile) is not None,
-                "The lab must be a dedicated cellar-multi-raft Colima profile")
+        require(re.fullmatch(r"cellule-multi-raft(?:-[a-z0-9-]+)?", profile) is not None,
+                "The lab must be a dedicated cellule-multi-raft Colima profile")
         self.profile, self.home, self.context = profile, Path(home), "colima-" + profile
         require(self.home.is_absolute() and self.home.is_dir(), "An explicit existing Colima home is required")
 
@@ -362,7 +362,7 @@ class Docker:
             return
         config = shlex.quote(self.voters[0]["disk"] + "/config.json")
         code, output, errors = self.lab.guest(
-            f"export CELLAR_PRIMITIVE_COVERAGE={config} AWS_ACCESS_KEY_ID={self.secrets['access']} "
+            f"export CELLULE_PRIMITIVE_COVERAGE={config} AWS_ACCESS_KEY_ID={self.secrets['access']} "
             f"AWS_SECRET_ACCESS_KEY={self.secrets['secret']} AWS_REGION=us-east-1 "
             f"AWS_EC2_METADATA_DISABLED=true RUST_LOG={shlex.quote(self.log)}\n"
             f"exec {shlex.quote(self.binary_dir + '/voter')} provision {shlex.quote(self.root + '/provision')}\n",
@@ -380,13 +380,13 @@ class Docker:
             if self.deployment.get(profile):
                 environment[variable] = "1"
         if self.deployment.get("guest_alarm_probe"):
-            environment["CELLAR_PRIMITIVE_GUEST_ALARM"] = "1"
+            environment["CELLULE_PRIMITIVE_GUEST_ALARM"] = "1"
         if self.deployment.get("guest_admission_probe"):
-            environment["CELLAR_PRIMITIVE_GUEST_ADMISSION_PROBE"] = "1"
+            environment["CELLULE_PRIMITIVE_GUEST_ADMISSION_PROBE"] = "1"
         if self.runtime == "V8":
-            environment["CELLAR_PRIMITIVE_JAVASCRIPT_BUNDLE"] = V8_BUNDLE
+            environment["CELLULE_PRIMITIVE_JAVASCRIPT_BUNDLE"] = V8_BUNDLE
         elif self.runtime == "CPython":
-            environment["CELLAR_PRIMITIVE_PYTHON_INVENTORY_SHA256"] = self.python_inventory_digest()
+            environment["CELLULE_PRIMITIVE_PYTHON_INVENTORY_SHA256"] = self.python_inventory_digest()
         mount = f"type=bind,src={self.root}/application,dst={GUEST_MOUNTS[self.runtime]},readonly"
         return ["--mount", mount]
 
@@ -401,7 +401,7 @@ class Docker:
         self.lab.run(f"mkdir -m 700 {shlex.quote(directory)}")
         slot = self.voters[0]["disk"]
         environment = {**self.keys(), "AWS_REGION": "us-east-1", "AWS_EC2_METADATA_DISABLED": "true",
-                       "CELLAR_PRIMITIVE_COVERAGE": f"{slot}/config.json", "RUST_LOG": self.log}
+                       "CELLULE_PRIMITIVE_COVERAGE": f"{slot}/config.json", "RUST_LOG": self.log}
         application = self.guest_application(environment)
         env_options = [option for key in environment for option in ("--env", key)]
         container = self.lab.docker(
@@ -420,12 +420,12 @@ class Docker:
     def create(self, voter):
         disk, slot = voter["disk"], voter["slot"]
         environment = {**self.keys(), "AWS_REGION": "us-east-1", "AWS_EC2_METADATA_DISABLED": "true",
-                       "CELLAR_PRIMITIVE_COVERAGE": f"{disk}/config.json", "RUST_LOG": self.log,
-                       "CELLAR_NODE": voter["identity"]["label"], "CELLAR_TOKIO_THREADS": "2",
-                       "CELLAR_SHUTDOWN_TOTAL_MS": "10000", "CELLAR_SHUTDOWN_REPORT_JSON": "1"}
+                       "CELLULE_PRIMITIVE_COVERAGE": f"{disk}/config.json", "RUST_LOG": self.log,
+                       "CELLULE_NODE": voter["identity"]["label"], "CELLULE_TOKIO_THREADS": "2",
+                       "CELLULE_SHUTDOWN_TOTAL_MS": "10000", "CELLULE_SHUTDOWN_REPORT_JSON": "1"}
         role = voter.get("role", "voter")
         arguments = ["create", "--name", f"cprim-{self.ident}-slot-{slot}", *self.labels, "--label", f"{ROLE}=voter",
-                     "--label", f"io.cellar.primitive.slot={slot}", *self.attachments(10 + slot),
+                     "--label", f"io.cellule.primitive.slot={slot}", *self.attachments(10 + slot),
                      "--restart", "no", "--cpus", "1",
                      "--memory", str(MEMORY_BYTES), "--memory-swap", str(MEMORY_BYTES), "--cap-drop", "ALL",
                      "--security-opt", "no-new-privileges", "--read-only",
@@ -434,11 +434,11 @@ class Docker:
                      "--mount", f"type=bind,src={disk},dst={disk}"]
         if clock := voter.get("clock_directory"):
             environment.update(LD_PRELOAD=CLOCK_SHIM,
-                               CELLAR_PRIMITIVE_CLOCK_FILE=f"{CLOCK_DIRECTORY}/offset-ms")
+                               CELLULE_PRIMITIVE_CLOCK_FILE=f"{CLOCK_DIRECTORY}/offset-ms")
             arguments += ["--mount", f"type=bind,src={clock},dst={CLOCK_DIRECTORY},readonly"]
         arguments += ["--label", f"{SLOT_ROLE}={role}"]
         if role == "standby":
-            environment["CELLAR_PRIMITIVE_STANDBY_FLAG"] = f"{disk}/start-voter"
+            environment["CELLULE_PRIMITIVE_STANDBY_FLAG"] = f"{disk}/start-voter"
             arguments += ["--entrypoint", "/bin/sh"]
         elif self.feature != "native":
             arguments += ["--entrypoint", self.voter_executable()]
@@ -448,7 +448,7 @@ class Docker:
             arguments += ["--env", key]
         arguments.append(self.image)
         if role == "standby":
-            arguments += ["-c", STANDBY_ENTRYPOINT, "cellar-primitive-standby", self.voter_executable()]
+            arguments += ["-c", STANDBY_ENTRYPOINT, "cellule-primitive-standby", self.voter_executable()]
         arguments += ["--data-dir", f"{disk}/node", "--listen", self.address(slot, "public"),
                       "--internal-listen", self.address(slot, "internal"), "--bucket", f"s3://{self.bucket}/run/node",
                       "--endpoint", self.storage_endpoint(), "--region", "us-east-1"]
@@ -474,7 +474,7 @@ class Docker:
         if ready and self.deployment.get("target") == "events":
             # /observe can answer while the public listener is still gated on
             # initial activation. A failed activation closes the Raft service.
-            health = f"http://{self.address(voter['slot'], 'public')}/.well-known/cellar/health"
+            health = f"http://{self.address(voter['slot'], 'public')}/.well-known/cellule/health"
             curl_limit = "--noproxy '*' --max-time 2 "
             activation = f'''if [ "$code" = 200 ]; then
     code=$(curl {curl_limit}-s -o /dev/null -w '%{{http_code}}' {health} || true)
@@ -656,9 +656,9 @@ done''', timeout=20)
         disk = f"{self.root}/secrets/ordinary"
         uid, gid = self.lab.run("id -u && id -g").split()
         self.lab.run(f"mkdir -p -m 700 {shlex.quote(disk)}/tmp")
-        environment = {"CELLAR_QUEUE_BACKEND": self.deployment["backend"], "CELLAR_QUEUE_RUSTFS": "127.0.0.1:9000",
-                       "CELLAR_QUEUE_ACCESS": self.secrets["access"], "CELLAR_QUEUE_SECRET": self.secrets["secret"],
-                       "CELLAR_QUEUE_BUCKET": self.bucket, "TMPDIR": "/data/tmp"}
+        environment = {"CELLULE_QUEUE_BACKEND": self.deployment["backend"], "CELLULE_QUEUE_RUSTFS": "127.0.0.1:9000",
+                       "CELLULE_QUEUE_ACCESS": self.secrets["access"], "CELLULE_QUEUE_SECRET": self.secrets["secret"],
+                       "CELLULE_QUEUE_BUCKET": self.bucket, "TMPDIR": "/data/tmp"}
         # Share only the disposable store's network namespace. The node
         # harness requires loopback and never accepts an external endpoint.
         binary = "/usr/local/bin/native_node"
@@ -1090,9 +1090,9 @@ cat offset-ms
             mailbox = GuestMailbox(self.lab, f"{self.root}/secrets/control")
             control = serve_controls(self, mailbox)
             setting = f"{CONTROL_ENV}={shlex.quote(mailbox.directory)} "
-        script = (f"cd {shlex.quote(self.report)} && env CELLAR_PRIMITIVE_PLAN={shlex.quote(guest)}/plan.json "
-                  f"CELLAR_PRIMITIVE_REPORT={shlex.quote(self.report)} "
-                  f"CELLAR_PRIMITIVE_SECRETS={shlex.quote(self.root)}/secrets RUST_BACKTRACE=1 "
+        script = (f"cd {shlex.quote(self.report)} && env CELLULE_PRIMITIVE_PLAN={shlex.quote(guest)}/plan.json "
+                  f"CELLULE_PRIMITIVE_REPORT={shlex.quote(self.report)} "
+                  f"CELLULE_PRIMITIVE_SECRETS={shlex.quote(self.root)}/secrets RUST_BACKTRACE=1 "
                   + setting
                   + f"timeout --signal=TERM --kill-after=10s {int(timeout)} "
                   + " ".join(map(shlex.quote, argv))
@@ -1274,7 +1274,7 @@ def allocate_guest_run(lab):
     """Keep retained disks private to this invocation, including report resumes."""
     home = Path(lab.run('printf %s "$HOME"'))
     require(home.is_absolute(), "The Docker lab needs an absolute guest home")
-    parent = home / "cellar-primitive"
+    parent = home / "cellule-primitive"
     directory = Path(lab.run("set -eu\numask 077\n"
                              f"mkdir -p -- {shlex.quote(str(parent))}\n"
                              f"mktemp -d -- {shlex.quote(str(parent / 'run.XXXXXXXXXX'))}").rstrip("\n"))

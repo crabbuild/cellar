@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
@@ -120,7 +120,7 @@ impl AppConfig {
         );
         Ok(Self {
             profile,
-            node: std::env::var("CELLAR_NODE")
+            node: std::env::var("CELLULE_NODE")
                 .unwrap_or_else(|_| "fleetcare".into())
                 .into(),
             token,

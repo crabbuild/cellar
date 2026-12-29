@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -17,20 +17,20 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { recoveryStore } from "./recovery-store.mjs";
 
-const program = process.env.CELLAR_AI_HOST;
+const program = process.env.CELLULE_AI_HOST;
 assert.ok(
   program,
-  "CELLAR_AI_HOST must name the built cellar-vercel-agent-example executable",
+  "CELLULE_AI_HOST must name the built cellule-vercel-agent-example executable",
 );
-const live = process.env.CELLAR_AI_TEST_LIVE === "1";
+const live = process.env.CELLULE_AI_TEST_LIVE === "1";
 if (live) {
   assert.equal(
-    process.env.CELLAR_AI_PROVIDER,
+    process.env.CELLULE_AI_PROVIDER,
     "openai",
-    "live test requires CELLAR_AI_PROVIDER=openai",
+    "live test requires CELLULE_AI_PROVIDER=openai",
   );
   assert.ok(
-    process.env.OPENAI_API_KEY && process.env.CELLAR_AI_MODEL,
+    process.env.OPENAI_API_KEY && process.env.CELLULE_AI_MODEL,
     "live test needs a key and model",
   );
 }
@@ -39,7 +39,7 @@ const entry = fileURLToPath(new URL("./crash-fixture.mjs", import.meta.url));
 const productionEntry = fileURLToPath(
   new URL("../dist/app.js", import.meta.url),
 );
-const root = await mkdtemp(join(tmpdir(), "cellar-ai-"));
+const root = await mkdtemp(join(tmpdir(), "cellule-ai-"));
 const children = new Set();
 const stores = new Map();
 
@@ -71,21 +71,21 @@ async function start(boundary, generation) {
     {
       env: {
         ...store.env,
-        CELLAR_NODE_ENTRY: boundary === "concurrent" ? productionEntry : entry,
-        CELLAR_NODE_EXECUTABLE: process.execPath,
-        CELLAR_AI_PROVIDER: live ? "openai" : "fixture",
-        CELLAR_NODE: `ai-${boundary}-${generation}`,
-        CELLAR_TEST_DATA_DIR: data,
-        CELLAR_TOKIO_THREADS: "2",
-        CELLAR_PLACEMENT_WEIGHT: "1",
-        CELLAR_WAKER_TICK_MS: "250",
-        CELLAR_REBALANCE_INTERVAL_MS: "0",
-        CELLAR_HANDLER_BUDGET_S: "60",
-        CELLAR_SHUTDOWN_TOTAL_MS: "8000",
-        CELLAR_AI_PAUSE_AT: generation === 1 ? boundary : "",
-        CELLAR_AI_MARKER: join(root, `${boundary}.marker`),
-        CELLAR_AI_CALLS: join(root, `${boundary}.calls`),
-        CELLAR_AI_COMPLETIONS: join(root, `${boundary}.completed`),
+        CELLULE_NODE_ENTRY: boundary === "concurrent" ? productionEntry : entry,
+        CELLULE_NODE_EXECUTABLE: process.execPath,
+        CELLULE_AI_PROVIDER: live ? "openai" : "fixture",
+        CELLULE_NODE: `ai-${boundary}-${generation}`,
+        CELLULE_TEST_DATA_DIR: data,
+        CELLULE_TOKIO_THREADS: "2",
+        CELLULE_PLACEMENT_WEIGHT: "1",
+        CELLULE_WAKER_TICK_MS: "250",
+        CELLULE_REBALANCE_INTERVAL_MS: "0",
+        CELLULE_HANDLER_BUDGET_S: "60",
+        CELLULE_SHUTDOWN_TOTAL_MS: "8000",
+        CELLULE_AI_PAUSE_AT: generation === 1 ? boundary : "",
+        CELLULE_AI_MARKER: join(root, `${boundary}.marker`),
+        CELLULE_AI_CALLS: join(root, `${boundary}.calls`),
+        CELLULE_AI_COMPLETIONS: join(root, `${boundary}.completed`),
         RUST_LOG: "warn",
       },
       stdio: ["ignore", "pipe", "pipe"],
@@ -109,15 +109,16 @@ async function start(boundary, generation) {
     if (spawnError) throw spawnError;
     if (child.exitCode !== null || child.signalCode !== null)
       throw new Error(`Host exited: ${stdout}\n${stderr}`);
-    const ingress = /cellar listening on (\S+)/.exec(stdout)?.[1];
-    const internal = /cellar internal listening on (\S+)/.exec(stdout)?.[1];
+    const ingress = /cellule listening on (\S+)/.exec(stdout)?.[1];
+    const internal = /cellule internal listening on (\S+)/.exec(stdout)?.[1];
     return ingress && internal
       ? { ingress: `http://${ingress}`, internal: `http://${internal}` }
       : null;
   }, "host startup");
   await until(async () => {
     try {
-      return (await fetch(`${addresses.ingress}/.well-known/cellar/health`)).ok;
+      return (await fetch(`${addresses.ingress}/.well-known/cellule/health`))
+        .ok;
     } catch {
       return false;
     }
@@ -156,7 +157,7 @@ async function completed(url) {
 
 try {
   const boundaries =
-    live && process.env.CELLAR_AI_TEST_ALL_BOUNDARIES !== "1"
+    live && process.env.CELLULE_AI_TEST_ALL_BOUNDARIES !== "1"
       ? ["tool", "completed"]
       : ["accepted", "provider", "model", "tool", "final-model", "completed"];
   for (const boundary of boundaries) {
@@ -396,9 +397,9 @@ try {
       `PASS production entry: 16 concurrent tasks in ${elapsedMs} ms, cold recovery, 32 unchanged duplicate results`,
     );
   }
-  if (process.env.CELLAR_AI_TEST_REPORT) {
+  if (process.env.CELLULE_AI_TEST_REPORT) {
     await writeFile(
-      process.env.CELLAR_AI_TEST_REPORT,
+      process.env.CELLULE_AI_TEST_REPORT,
       JSON.stringify({ live, evidence }, null, 2),
     );
   }

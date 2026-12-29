@@ -1,11 +1,11 @@
 {
   "cargo_manifest": "../../Cargo.toml",
-  "package": "cellar-javascript",
-  "binary": "cellar-filesystem-agent-example",
+  "package": "cellule-javascript",
+  "binary": "cellule-filesystem-agent-example",
   "profile": "dev",
   "features": ["node"],
   "node_environment": {
-    "root": "../../.cellar/filesystem-agent-runtime",
+    "root": "../../.cellule/filesystem-agent-runtime",
     "executable": "bin/node",
     "entry": "app/app.js",
     "working_directory": "app"

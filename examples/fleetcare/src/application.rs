@@ -1,10 +1,10 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use crate::config::*;
 use crate::contracts::Command;
 use crate::{asynchronous, state};
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{
+use cellule::sdk::{
     http::Response, Application, Cell, Context, HandlerFuture, Invocation, Output, Registry,
 };
 use serde_json::{json, Value};
@@ -34,7 +34,7 @@ pub fn stub(
     tenant: usize,
     kind: &str,
     id: usize,
-) -> Result<cellar::sdk::cells::Stub> {
+) -> Result<cellule::sdk::cells::Stub> {
     context.exported_namespace(class(kind)?)?.get(
         &context
             .exported_namespace(class(kind)?)?
@@ -90,7 +90,7 @@ impl Cell for Entity {
                         &self.class,
                         self.tenant,
                         &scope,
-                        cellar::asyncrt::wall_ms(),
+                        cellule::asyncrt::wall_ms(),
                     )?;
                     self.notify(&context)?;
                     asynchronous::flush(&context, &self.config, self.tenant).await?;
@@ -98,12 +98,12 @@ impl Cell for Entity {
                         &storage,
                         &self.config,
                         &self.class,
-                        cellar::asyncrt::wall_ms(),
+                        cellule::asyncrt::wall_ms(),
                     )?;
                     Ok(Output::Done)
                 }
                 Invocation::CellRpc { method, args } => {
-                    let value = cellar::sdk::decode_rpc(&args)?.to_json()?;
+                    let value = cellule::sdk::decode_rpc(&args)?.to_json()?;
                     if method == "command" {
                         let command: Command = serde_json::from_value(value)?;
                         let (receipt, replay) = state::apply(
@@ -111,20 +111,20 @@ impl Cell for Entity {
                             &self.config,
                             key,
                             &command,
-                            cellar::asyncrt::wall_ms(),
+                            cellule::asyncrt::wall_ms(),
                         )?;
                         if receipt.accepted && !replay {
                             self.notify(&context)?;
                         }
-                        Ok(Output::Rpc(cellar::sdk::encode_rpc(
-                            &cellar::sdk::clone::StructuredValue::from_json(
+                        Ok(Output::Rpc(cellule::sdk::encode_rpc(
+                            &cellule::sdk::clone::StructuredValue::from_json(
                                 json!({"receipt": receipt, "replay": replay}),
                             )?,
                         )?))
                     } else {
                         ensure!(method == "read", "unknown RPC method");
-                        Ok(Output::Rpc(cellar::sdk::encode_rpc(
-                            &cellar::sdk::clone::StructuredValue::from_json(state::audit(
+                        Ok(Output::Rpc(cellule::sdk::encode_rpc(
+                            &cellule::sdk::clone::StructuredValue::from_json(state::audit(
                                 &storage,
                             )?)?,
                         )?))
@@ -161,7 +161,7 @@ impl Cell for Entity {
                             &self.config,
                             key,
                             &command,
-                            cellar::asyncrt::wall_ms(),
+                            cellule::asyncrt::wall_ms(),
                         )?;
                         if receipt.accepted && !replay {
                             self.notify(&context)?;
@@ -249,7 +249,7 @@ fn registry(config: Arc<AppConfig>, diagnostics: bool) -> Registry {
 async fn root_fetch(
     context: Context,
     config: Arc<AppConfig>,
-    request: cellar::sdk::Request,
+    request: cellule::sdk::Request,
     diagnostics: bool,
 ) -> Result<Output> {
     let allowed = request.headers.iter().any(|(key, value)| {
@@ -305,7 +305,7 @@ async fn root_fetch(
 fn entity(
     config: &Arc<AppConfig>,
     kind: &'static str,
-    identity: &cellar::sdk::CellIdentity,
+    identity: &cellule::sdk::CellIdentity,
     shared: bool,
 ) -> Result<Arc<dyn Cell>> {
     let name = identity
@@ -343,8 +343,8 @@ fn raft_digest(label: &str) -> [u8; 32] {
 /// One entity class on shared cell groups. Commands and reads are retained
 /// cell RPCs; HTTP requests are buffered fetch commands; deadlines and outbox
 /// retries are durable alarms; devices keep hibernating subscription sessions.
-pub fn raft_class(kind: &'static str) -> Result<cellar::sdk::RaftClass> {
-    let mut class = cellar::sdk::RaftClass::new(kind, 1, state::schema_digest(kind))?
+pub fn raft_class(kind: &'static str) -> Result<cellule::sdk::RaftClass> {
+    let mut class = cellule::sdk::RaftClass::new(kind, 1, state::schema_digest(kind))?
         .initializer(raft_digest(&format!("{kind}/initializer")), move |_, tx| {
             state::initialize(&tx.storage()?, kind)
         })?
@@ -356,7 +356,7 @@ pub fn raft_class(kind: &'static str) -> Result<cellar::sdk::RaftClass> {
         class = class.cell_websockets()?;
     }
     if kind == "Inventory" {
-        class = class.filesystem(cellar::sdk::filesystem::Policy::default())?;
+        class = class.filesystem(cellule::sdk::filesystem::Policy::default())?;
     }
     Ok(class)
 }
@@ -386,9 +386,9 @@ pub fn application(config: Arc<AppConfig>) -> Result<Arc<dyn Application>> {
     let mut registry = registry(config.clone(), true);
     registry = registry.entrypoint("Reports", |context, invocation| Box::pin(async move {
         match invocation {
-            Invocation::Fetch(request) => response(&context, json!({"service":"Reports", "props":cellar::sdk::clone::decode(&request.entrypoint.context("missing report entrypoint")?.props)?.to_json()?})),
-            Invocation::Rpc { .. } => Ok(Output::Bytes(cellar::sdk::clone::encode(
-                &cellar::sdk::clone::StructuredValue::from_json(json!({"service":"Reports"}))?)?)),
+            Invocation::Fetch(request) => response(&context, json!({"service":"Reports", "props":cellule::sdk::clone::decode(&request.entrypoint.context("missing report entrypoint")?.props)?.to_json()?})),
+            Invocation::Rpc { .. } => Ok(Output::Bytes(cellule::sdk::clone::encode(
+                &cellule::sdk::clone::StructuredValue::from_json(json!({"service":"Reports"}))?)?)),
             _ => anyhow::bail!("unsupported report service event"),
         }
     }))?;
@@ -425,16 +425,16 @@ fn manifest(context: &Context, config: &AppConfig) -> Result<Value> {
         }
         for partition in 0..3 {
             entries.push(json!({"kind": "sql", "tenant": tenant, "id": partition,
-                "scope": cellar::engine_api::sql_cell_scope(&sql_identity(tenant, partition)),
+                "scope": cellule::engine_api::sql_cell_scope(&sql_identity(tenant, partition)),
                 "path": format!("/system/sql/{tenant}/{partition}")}));
         }
         entries.push(json!({"kind": "kv", "tenant": tenant, "id": 0,
-            "scope": cellar::engine_api::kv_cell_scope(&kv_identity(tenant), 0),
+            "scope": cellule::engine_api::kv_cell_scope(&kv_identity(tenant), 0),
             "path": format!("/system/kv/{tenant}/0")}));
         for slot in 0..counts.workflows / counts.tenants {
             let id = workflow_id(tenant, slot);
             entries.push(json!({"kind": "workflow", "tenant": tenant, "id": slot,
-                "scope": cellar::engine_api::workflow_cell_scope(SCRIPT, "dispatch", &id),
+                "scope": cellule::engine_api::workflow_cell_scope(SCRIPT, "dispatch", &id),
                 "path": format!("/system/workflow/{tenant}/{slot}")}));
         }
     }
@@ -442,13 +442,13 @@ fn manifest(context: &Context, config: &AppConfig) -> Result<Value> {
         for dead in [false, true] {
             entries.push(
                 json!({"kind": if dead { "dlq" } else { "queue" }, "tenant": pair * 2, "id": pair,
-                "scope": cellar::engine_api::queue_cell_scope(&queue_identity(pair, dead)),
+                "scope": cellule::engine_api::queue_cell_scope(&queue_identity(pair, dead)),
                 "path": format!("/system/{}/{pair}/0", if dead { "dlq" } else { "queue" })}),
             );
         }
     }
     entries.push(json!({"kind": "cron", "tenant": 0, "id": 0,
-        "scope": cellar_logic::cron::reserved_cell(SCRIPT), "path": "/system/cron/0/0"}));
+        "scope": cellule_logic::cron::reserved_cell(SCRIPT), "path": "/system/cron/0/0"}));
     ensure!(entries.len() == counts.total(), "manifest count mismatch");
     Ok(json!({"profile": config.profile, "count": entries.len(), "cells": entries}))
 }

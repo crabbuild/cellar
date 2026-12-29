@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 // Inventory real published SDK input bytes without executing their code. This
 // proves fixture identity and import requirements, not runtime compatibility.

@@ -1,15 +1,15 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Opt-in service workloads. Keep the counter deployment free of background jobs.
 
 use anyhow::{bail, ensure, Context as _, Result};
-use cellar::engine_api::{QueueBinding, RequestBody, WorkflowBinding};
-use cellar::sdk::http::{Response, Url};
-use cellar::sdk::{
+use cellule::engine_api::{QueueBinding, RequestBody, WorkflowBinding};
+use cellule::sdk::http::{Response, Url};
+use cellule::sdk::{
     queue, workflow, Application, Cell, Context, DeploymentGraph, HandlerFuture, Invocation,
     Output, Registry, Request,
 };
-use cellar_native::clone::StructuredValue;
+use cellule_native::clone::StructuredValue;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -17,8 +17,8 @@ pub(super) fn graph() -> DeploymentGraph {
     let mut graph = super::deployment::graph();
     let options = &mut graph.primary.options;
     options.do_classes.extend([
-        cellar::deploy::QUEUE_CLASS.into(),
-        cellar::deploy::workflow_class("perf-cells"),
+        cellule::deploy::QUEUE_CLASS.into(),
+        cellule::deploy::workflow_class("perf-cells"),
     ]);
     options.queue_bindings.push(QueueBinding {
         environment: "JOBS".into(),
@@ -27,7 +27,7 @@ pub(super) fn graph() -> DeploymentGraph {
     });
     options
         .queue_consumers
-        .push(cellar::protocol::QueueConsumerConfig {
+        .push(cellule::protocol::QueueConsumerConfig {
             queue: "jobs".into(),
             max_batch_size: 8,
             max_batch_timeout: 0,
@@ -48,7 +48,7 @@ pub(super) fn graph() -> DeploymentGraph {
 pub(super) fn application(node: Arc<str>) -> Result<Arc<dyn Application>> {
     let registry = Registry::new(|context, invocation| Box::pin(handle(context, invocation)))
         .cell("Entity", move |_, _| Ok(Arc::new(Records(node.clone()))))?
-        .filesystem("Entity", cellar::sdk::filesystem::Policy::default())?
+        .filesystem("Entity", cellule::sdk::filesystem::Policy::default())?
         .workflow("Echo", |_, event, steps| {
             Box::pin(async move {
                 steps
@@ -262,6 +262,8 @@ impl Cell for Records {
 fn native_service_bindings_match_registry() -> Result<()> {
     let app = application("n1".into())?;
     assert!(app.filesystem_policy("Entity").is_some());
-    assert!(app.filesystem_policy(cellar::deploy::QUEUE_CLASS).is_none());
+    assert!(app
+        .filesystem_policy(cellule::deploy::QUEUE_CLASS)
+        .is_none());
     Ok(())
 }

@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Real PydanticAI, with a transactional storage double for failure injection."""
 import asyncio
@@ -11,10 +11,10 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "crates/cellar-python/python"))
+sys.path.insert(0, str(ROOT / "crates/cellule-python/python"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import app
-from cellar import Conflict, Request, Snapshot, ValidationError as CellarValidationError
+from cellule import Conflict, Request, Snapshot, ValidationError as CelluleValidationError
 
 
 class Storage:
@@ -62,12 +62,12 @@ class DurableAgentTests(unittest.IsolatedAsyncioTestCase):
         self.ctx = Context()
         self.agent = app.DurableAgent()
         self.start = Request("http://test/agents/demo", "POST", b'{"prompt":"remember coffee"}')
-        with patch.dict(app.os.environ, {"CELLAR_AGENT_MODEL": "demo"}):
+        with patch.dict(app.os.environ, {"CELLULE_AGENT_MODEL": "demo"}):
             self.assertEqual((await self.agent.fetch(self.start, self.ctx)).status, 202)
 
     async def tick(self, delivery=42):
         self.ctx.now = self.ctx.storage.alarm
-        with patch.dict(app.os.environ, {"CELLAR_AGENT_MODEL": "demo"}):
+        with patch.dict(app.os.environ, {"CELLULE_AGENT_MODEL": "demo"}):
             # Each delivery recreates the Python cell object: no in-memory state.
             await app.DurableAgent().alarm(delivery, self.ctx)
 
@@ -107,7 +107,7 @@ class DurableAgentTests(unittest.IsolatedAsyncioTestCase):
     async def test_lost_creation_ack_reconciles_same_request(self):
         self.ctx.storage = Storage()
         self.ctx.storage.lose_ack = True
-        with patch.dict(app.os.environ, {"CELLAR_AGENT_MODEL": "demo"}):
+        with patch.dict(app.os.environ, {"CELLULE_AGENT_MODEL": "demo"}):
             with self.assertRaisesRegex(RuntimeError, "outcome unknown"):
                 await self.agent.fetch(self.start, self.ctx)
         accepted = deepcopy(self.ctx.storage.state)
@@ -225,7 +225,7 @@ class DurableAgentTests(unittest.IsolatedAsyncioTestCase):
         current = await self.ctx.storage.read_json("agent")
         for padding in ("x" * 4000, "\U0001d11e" * 600):
             candidate = {**saved, "padding": padding}
-            with self.assertRaises(CellarValidationError):
+            with self.assertRaises(CelluleValidationError):
                 await app.checkpoint(self.ctx, current, candidate)
             self.assertEqual(self.ctx.storage.state, saved)
         await app.checkpoint(self.ctx, current, app.finish(deepcopy(saved), "failed", "checkpoint_limit"))

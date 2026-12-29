@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Web primitives
 
@@ -8,7 +8,7 @@ ordinary Rust crate.
 ## Run it
 
 ```sh
-cargo run -p cellar-main --bin cellar --locked -- \
+cargo run -p cellule --bin cellule --locked -- \
   dev examples/webapi/project.json
 ```
 
@@ -19,11 +19,11 @@ When it prints `ready`, open a second terminal.
 
 ```sh
 # The path in the reply leaves out the query string.
-curl -sS 'http://127.0.0.1:9876/webapi?name=cellar'
+curl -sS 'http://127.0.0.1:9876/webapi?name=cellule'
 # {"header":"rust","pathname":"/webapi","sha256":"c9c8eb8fa9d1b03bcf0b61ac478a66ed91a224bde86ade4297065c0d3cc5b3ca"}
 
 # The same digest from your shell.
-printf cellar | shasum -a 256
+printf cellule | shasum -a 256
 # c9c8eb8fa9d1b03bcf0b61ac478a66ed91a224bde86ade4297065c0d3cc5b3ca  -
 ```
 
@@ -41,7 +41,7 @@ pub fn fetch(context: &Context, request: Request) -> Result<Output> {
         serde_json::json!({
             "pathname": url.pathname(),
             "header": headers.get("x-example")?,
-            "sha256": format!("{:x}", Sha256::digest(b"cellar")),
+            "sha256": format!("{:x}", Sha256::digest(b"cellule")),
         }),
     )
 }
@@ -63,4 +63,4 @@ pub fn fetch(context: &Context, request: Request) -> Result<Output> {
 | Slow work | Move it out of the request. A handler holds its request slot until it finishes. See [background work](../async/README.md). |
 
 The [SDK guide](../../docs/05-sdk-and-lifetimes.md) covers handlers, and
-[`cellar-native`](../../crates/cellar-native/README.md) owns the web types.
+[`cellule-native`](../../crates/cellule-native/README.md) owns the web types.

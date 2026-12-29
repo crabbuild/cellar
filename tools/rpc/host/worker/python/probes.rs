@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use super::super::matrix::request;
 use anyhow::{ensure, Context as _, Result};
-use cellar_python::PythonApplication;
+use cellule_python::PythonApplication;
 use serde_json::{json, Value};
 use std::time::Duration;
 

@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Workflow
 
@@ -7,7 +7,7 @@ Build a report in named steps. After a crash, finished steps keep their results.
 ## Run it
 
 ```sh
-cargo run -p cellar-main --bin cellar --locked -- \
+cargo run -p cellule --bin cellule --locked -- \
   dev examples/workflow/project.json
 ```
 
@@ -17,16 +17,16 @@ When it prints `ready`, open a second terminal.
 ## Try it
 
 ```sh
-curl -sS http://127.0.0.1:9876/workflows/report1 -d '{"title":"Cellar report"}'
+curl -sS http://127.0.0.1:9876/workflows/report1 -d '{"title":"Cellule report"}'
 # {"id":"report1"}
 
 sleep 2
 curl -sS http://127.0.0.1:9876/workflows/report1
-# {"output":{"key":"report-report1","report":{"format":"json","report":{"title":"Cellar report"}}},"state":"Complete"}
+# {"output":{"key":"report-report1","report":{"format":"json","report":{"title":"Cellule report"}}},"state":"Complete"}
 
 # The last step stored the report in Blob.
 curl -sS http://127.0.0.1:9876/blobs/report-report1
-# {"format":"json","report":{"title":"Cellar report"}}
+# {"format":"json","report":{"title":"Cellule report"}}
 ```
 
 ## The key code

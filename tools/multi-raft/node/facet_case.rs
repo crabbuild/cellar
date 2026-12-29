@@ -1,15 +1,15 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Ordinary native SDK workload for the owned process and Docker/RustFS facet drill.
 
 use super::*;
-use cellar::engine_api::{HttpResponse, RequestBody, RpcData};
-use cellar::sdk::{
+use cellule::engine_api::{HttpResponse, RequestBody, RpcData};
+use cellule::sdk::{
     facets::{AbortError, Startup},
     Application, Cell, Context as Turn, HandlerFuture, Invocation, Output, Registry, Request,
     Storage,
 };
-use cellar_native::clone::StructuredValue;
+use cellule_native::clone::StructuredValue;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(super) fn application(class: RaftClass, commands: Arc<AtomicUsize>) -> Result<Arc<RaftClass>> {
@@ -50,7 +50,7 @@ pub(super) fn application(class: RaftClass, commands: Arc<AtomicUsize>) -> Resul
     Ok(registry.resolve_raft_class("DockerCounter")?)
 }
 
-fn get(context: &Turn, name: &str) -> Result<cellar::sdk::facets::Facet> {
+fn get(context: &Turn, name: &str) -> Result<cellule::sdk::facets::Facet> {
     open_class(context, name, "Ledger")
 }
 
@@ -58,7 +58,7 @@ fn open_class(
     context: &Turn,
     name: &str,
     class: &'static str,
-) -> Result<cellar::sdk::facets::Facet> {
+) -> Result<cellule::sdk::facets::Facet> {
     context.facets()?.get(context, name, move |context| {
         Box::pin(async move {
             Ok(Startup {
@@ -69,7 +69,7 @@ fn open_class(
     })
 }
 
-fn with_changed_props(context: &Turn, name: &str) -> Result<cellar::sdk::facets::Facet> {
+fn with_changed_props(context: &Turn, name: &str) -> Result<cellule::sdk::facets::Facet> {
     context.facets()?.get(context, name, |context| {
         Box::pin(async move {
             let props = StructuredValue::from_json(json!({"changed": true}))?;

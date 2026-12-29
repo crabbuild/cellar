@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -19,11 +19,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createDemoServer } from "../script/server.mjs";
 import { recoveryStore, workerState } from "./recovery-store.mjs";
 
-const host = process.env.CELLAR_AI_HOST;
-assert.ok(host, "set CELLAR_AI_HOST");
-const live = process.env.CELLAR_AI_TEST_LIVE === "1";
-if (live) assert.ok(process.env.OPENAI_API_KEY && process.env.CELLAR_AI_MODEL);
-const root = await mkdtemp(join(tmpdir(), "cellar-tool-recovery-"));
+const host = process.env.CELLULE_AI_HOST;
+assert.ok(host, "set CELLULE_AI_HOST");
+const live = process.env.CELLULE_AI_TEST_LIVE === "1";
+if (live) assert.ok(process.env.OPENAI_API_KEY && process.env.CELLULE_AI_MODEL);
+const root = await mkdtemp(join(tmpdir(), "cellule-tool-recovery-"));
 const evidence = [];
 const children = new Set();
 const prompt =
@@ -60,7 +60,7 @@ async function scenario(boundary) {
     backend: () => backend,
     token: () => token,
     provider: live ? "openai" : "fixture",
-    model: process.env.CELLAR_AI_MODEL ?? "fixture",
+    model: process.env.CELLULE_AI_MODEL ?? "fixture",
     restart: async () => {
       throw new Error("test owns restarts");
     },
@@ -84,30 +84,30 @@ async function scenario(boundary) {
       {
         env: {
           ...store.env,
-          CELLAR_NODE_ENTRY: fileURLToPath(
+          CELLULE_NODE_ENTRY: fileURLToPath(
             new URL("./tool-crash-fixture.mjs", import.meta.url),
           ),
-          CELLAR_NODE_EXECUTABLE: process.execPath,
-          CELLAR_NODE: `tools-${boundary}-${generation}`,
-          CELLAR_AI_PROVIDER: live ? "openai" : "fixture",
-          CELLAR_AI_MODEL: process.env.CELLAR_AI_MODEL ?? "gpt-6-luna",
-          CELLAR_AI_TEST_LIVE: filesystem ? "0" : live ? "1" : "0",
-          CELLAR_AI_FILESYSTEM: filesystem ? "1" : "0",
-          CELLAR_TEST_DATA_DIR: data,
-          CELLAR_TOKIO_THREADS: "2",
-          CELLAR_PLACEMENT_WEIGHT: "1",
-          CELLAR_REBALANCE_INTERVAL_MS: "0",
-          CELLAR_WAKER_TICK_MS: "250",
-          CELLAR_HANDLER_BUDGET_S: "120",
-          CELLAR_SHUTDOWN_TOTAL_MS: "8000",
-          CELLAR_AI_EVENTS_URL: `${origin}/internal/events`,
-          CELLAR_AI_EVENTS_TOKEN: token,
-          CELLAR_AI_SERVICES_URL: origin,
-          CELLAR_AI_SERVICES_TOKEN: token,
-          CELLAR_AI_CALLS: calls,
-          CELLAR_AI_COMPLETIONS: completions,
-          CELLAR_AI_MARKER: marker,
-          CELLAR_AI_PAUSE_AT:
+          CELLULE_NODE_EXECUTABLE: process.execPath,
+          CELLULE_NODE: `tools-${boundary}-${generation}`,
+          CELLULE_AI_PROVIDER: live ? "openai" : "fixture",
+          CELLULE_AI_MODEL: process.env.CELLULE_AI_MODEL ?? "gpt-6-luna",
+          CELLULE_AI_TEST_LIVE: filesystem ? "0" : live ? "1" : "0",
+          CELLULE_AI_FILESYSTEM: filesystem ? "1" : "0",
+          CELLULE_TEST_DATA_DIR: data,
+          CELLULE_TOKIO_THREADS: "2",
+          CELLULE_PLACEMENT_WEIGHT: "1",
+          CELLULE_REBALANCE_INTERVAL_MS: "0",
+          CELLULE_WAKER_TICK_MS: "250",
+          CELLULE_HANDLER_BUDGET_S: "120",
+          CELLULE_SHUTDOWN_TOTAL_MS: "8000",
+          CELLULE_AI_EVENTS_URL: `${origin}/internal/events`,
+          CELLULE_AI_EVENTS_TOKEN: token,
+          CELLULE_AI_SERVICES_URL: origin,
+          CELLULE_AI_SERVICES_TOKEN: token,
+          CELLULE_AI_CALLS: calls,
+          CELLULE_AI_COMPLETIONS: completions,
+          CELLULE_AI_MARKER: marker,
+          CELLULE_AI_PAUSE_AT:
             generation === 1 && (boundary === "external" || filesystem)
               ? boundary
               : "",
@@ -138,12 +138,12 @@ async function scenario(boundary) {
         if (error) throw error;
         if (child.exitCode !== null || child.signalCode !== null)
           throw new Error("host exited during startup");
-        const address = /cellar listening on (\S+)/.exec(output)?.[1];
+        const address = /cellule listening on (\S+)/.exec(output)?.[1];
         if (!address) return;
         try {
           if (
             (
-              await fetch(`http://${address}/.well-known/cellar/health`, {
+              await fetch(`http://${address}/.well-known/cellule/health`, {
                 signal: AbortSignal.timeout(1000),
               })
             ).ok
@@ -413,7 +413,7 @@ async function scenario(boundary) {
     }
     evidence.push({
       boundary,
-      model: process.env.CELLAR_AI_MODEL ?? "fixture",
+      model: process.env.CELLULE_AI_MODEL ?? "fixture",
       tickets,
       providerCalls: beforeCalls,
       result,
@@ -446,9 +446,9 @@ try {
   // A provider fixture can finish synchronously before a socket round trip.
   // Streaming interruption is qualified against the real provider only.
   if (live) await scenario("stream");
-  if (process.env.CELLAR_AI_TEST_REPORT)
+  if (process.env.CELLULE_AI_TEST_REPORT)
     await writeFile(
-      process.env.CELLAR_AI_TEST_REPORT,
+      process.env.CELLULE_AI_TEST_REPORT,
       JSON.stringify({ live, evidence }, null, 2),
     );
 } finally {

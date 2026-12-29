@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # WebSocket ownership in Rust
 
@@ -19,7 +19,7 @@ Both ends of each connection run in this process, so `curl` is all you need.
 ## Run it
 
 ```sh
-cargo run --locked -p cellar-main --bin cellar -- \
+cargo run --locked -p cellule --bin cellule -- \
   dev examples/native-websocket/project.json --no-watch
 ```
 
@@ -68,5 +68,5 @@ while let SocketEvent::Text(text) = socket.next(&context).await? {
 - `accept_websocket` works once for each response. To forward a connection to the client
   instead, return the response unchanged.
 - `/echo`, `/decline` and `/cells/<name>/connect` open connections to
-  `CELLAR_WEBSOCKET_PEER`. Set it to the `ws://` or `wss://` origin of another server when
+  `CELLULE_WEBSOCKET_PEER`. Set it to the `ws://` or `wss://` origin of another server when
   you start the host.

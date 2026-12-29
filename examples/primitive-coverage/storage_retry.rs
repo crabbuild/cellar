@@ -1,14 +1,14 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Exercise the native Storage API against the activity fixture. A separate
 //! checkpoint precedes each seed. The lost command must atomically publish
 //! its receipt, raw KV copies and SQL row alongside the scoped writes.
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{
+use cellule::sdk::{
     storage::{KvCursor, SqlCursorRefusal, SqlValue, StoredValue},
     Context, ListOptions, SqlLimits, Storage,
 };
-use cellar_native::clone::StructuredValue;
+use cellule_native::clone::StructuredValue;
 use serde_json::{json, Value};
 
 const ACTIVE: &str = "storage-retry";
@@ -104,7 +104,12 @@ fn read_copies(storage: &Storage, path: &str, receipt: &Value) -> Result<()> {
         for ((key, value), expected) in rows.into_iter().zip(&keys) {
             ensure!(key == *expected);
             ensure!(matches!(&value, StoredValue::Json(_)) == (key == keys[0]));
-            ensure!(cellar::sdk::StoredClone::try_from(value)?.value.to_json()? == *receipt);
+            ensure!(
+                cellule::sdk::StoredClone::try_from(value)?
+                    .value
+                    .to_json()?
+                    == *receipt
+            );
         }
     }
     let clones = storage.list_clone(&options)?;

@@ -1,17 +1,17 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! One small application over every data primitive, for the paired comparison
 //! with Cello. `cello/primitives/index.js` serves the same routes with the
 //! same tables, statements and transactions.
 
 use anyhow::{bail, ensure, Context as _, Result};
-use cellar::engine_api::{Compat, QueueBinding, WorkerConfigOptions, WorkflowBinding};
-use cellar::fleet::LoadedDeployment;
-use cellar::generation::DeploymentGraph;
-use cellar::protocol::QueueConsumerConfig;
-use cellar::sdk::http::{Response, Url};
-use cellar::sdk::primitives::clone::StructuredValue;
-use cellar::sdk::{
+use cellule::engine_api::{Compat, QueueBinding, WorkerConfigOptions, WorkflowBinding};
+use cellule::fleet::LoadedDeployment;
+use cellule::generation::DeploymentGraph;
+use cellule::protocol::QueueConsumerConfig;
+use cellule::sdk::http::{Response, Url};
+use cellule::sdk::primitives::clone::StructuredValue;
+use cellule::sdk::{
     blob, kv, queue, workflow, Cell, Context, HandlerFuture, Invocation, Output, Registry, Request,
 };
 use serde_json::{json, Value};
@@ -59,10 +59,10 @@ pub fn graph(retry_after: u32) -> DeploymentGraph {
     let queues = named("Q", QUEUES);
     let mut classes: Vec<String> = CLASSES.iter().map(|(_, class)| (*class).into()).collect();
     classes.extend([
-        cellar::deploy::KV_CLASS.into(),
-        cellar::deploy::SQL_CLASS.into(),
-        cellar::deploy::QUEUE_CLASS.into(),
-        cellar::deploy::workflow_class(SCRIPT),
+        cellule::deploy::KV_CLASS.into(),
+        cellule::deploy::SQL_CLASS.into(),
+        cellule::deploy::QUEUE_CLASS.into(),
+        cellule::deploy::workflow_class(SCRIPT),
     ]);
     DeploymentGraph::single(LoadedDeployment {
         event_streams: Vec::new(),
@@ -232,7 +232,7 @@ impl Cell for Timer {
                         let left = state["left"].as_u64().context("left")?.saturating_sub(1);
                         tx.put_json("state", &json!({"fired": fired, "left": left}))?;
                         if left > 0 {
-                            tx.set_alarm(cellar::asyncrt::wall_ms())?;
+                            tx.set_alarm(cellule::asyncrt::wall_ms())?;
                         }
                         Ok(())
                     })?;
@@ -244,7 +244,7 @@ impl Cell for Timer {
                         let state = tx.get_json("state")?.unwrap_or(json!({"fired": 0}));
                         let state = json!({"fired": state["fired"], "left": count});
                         tx.put_json("state", &state)?;
-                        tx.set_alarm(cellar::asyncrt::wall_ms())?;
+                        tx.set_alarm(cellule::asyncrt::wall_ms())?;
                         Ok(state)
                     })?;
                     reply(&context, &state)
@@ -466,7 +466,7 @@ async fn fetch(context: Context, request: Request) -> Result<Output> {
 /// Serve every route. The caller supplies the counter cell that both perf
 /// applications share.
 pub fn registry(entity: impl Fn() -> Arc<dyn Cell> + Send + Sync + 'static) -> Result<Registry> {
-    let table = |storage: cellar::sdk::Storage, schema: &str| -> Result<()> {
+    let table = |storage: cellule::sdk::Storage, schema: &str| -> Result<()> {
         storage.sql(schema, &[])?;
         Ok(())
     };

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Bounded offline-source capacity and slow-consumer recovery qualification."""
 import argparse
@@ -184,4 +184,4 @@ if __name__=="__main__":
     parser.add_argument("--consumer-delay",type=float,default=.1);parser.add_argument("--rustfs-image")
     args=parser.parse_args()
     if args.audit:print(json.dumps(audit_evidence(args.audit.resolve())),flush=True)
-    else:exercise(args.binary.resolve(),(args.output or Path(tempfile.mkdtemp(prefix="cellar-capacity-parent-"))/"evidence").resolve(),args.count,args.soak_seconds,args.consumer_delay,args.rustfs_image)
+    else:exercise(args.binary.resolve(),(args.output or Path(tempfile.mkdtemp(prefix="cellule-capacity-parent-"))/"evidence").resolve(),args.count,args.soak_seconds,args.consumer_delay,args.rustfs_image)

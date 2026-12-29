@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Binding aliases, named identities and separate class namespaces.
 
 use anyhow::{bail, ensure, Context as _, Result};
-use cellar::sdk::{
+use cellule::sdk::{
     http::Response, Cell, Context, HandlerFuture, Host, Invocation, Output, Registry, Request,
 };
 use serde_json::{json, Value};

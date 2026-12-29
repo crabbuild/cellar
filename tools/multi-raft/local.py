@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Prepare an isolated Colima/RustFS backend for local multi-Raft qualification.
 
-This is environment preparation, not a passing Cellar qualification run. Node
+This is environment preparation, not a passing Cellule qualification run. Node
 launch and correctness observations must be recorded separately. Credentials
 remain in the private run directory and never enter the public environment file.
 """
@@ -35,14 +35,14 @@ def required_resources(nodes, node_memory_gib=3):
         raise ValueError("choose one, three or five local nodes")
     if type(node_memory_gib) is not int or node_memory_gib not in (2, 3):
         raise ValueError("choose a two or three GiB voter limit")
-    # Each Cellar node: one CPU. RustFS: one CPU / 2 GiB.
+    # Each Cellule node: one CPU. RustFS: one CPU / 2 GiB.
     # Leave one CPU and at least 512 MiB for the guest and observation work.
     return nodes + 2, (nodes * node_memory_gib + 2) * GIB + GIB // 2
 
 
 def preflight(profile, nodes, node_memory_gib=3):
-    if not re.fullmatch(r"cellar-multi-raft(?:-[a-z0-9-]+)?", profile):
-        raise ValueError("use a separate cellar-multi-raft[-NAME] Colima profile")
+    if not re.fullmatch(r"cellule-multi-raft(?:-[a-z0-9-]+)?", profile):
+        raise ValueError("use a separate cellule-multi-raft[-NAME] Colima profile")
     context = "colima-" + profile
     docker = ["docker", "--context", context]
     info = json.loads(command(docker + ["info", "--format", "{{json .}} "]))
@@ -77,8 +77,8 @@ def prepare(args):
         raise ValueError("pin the RustFS image by repository digest")
     root = args.output.resolve()
     root.mkdir(mode=0o700, parents=True, exist_ok=False)
-    owner = "cellar-multi-raft-" + secrets.token_hex(8)
-    label = "cellar.multi-raft.run=" + owner
+    owner = "cellule-multi-raft-" + secrets.token_hex(8)
+    label = "cellule.multi-raft.run=" + owner
     record.update(format=1, owner=owner, completed=False, phase="preparing-backend",
                   rustfs_image=args.rustfs_image, network=owner, volume=owner + "-objects",
                   container=owner + "-rustfs")
@@ -131,11 +131,11 @@ def stop(args):
     record = json.loads((root / "environment.json").read_text())
     if record["profile"] != args.profile:
         raise ValueError("profile does not match the recorded environment")
-    if not re.fullmatch(r"cellar-multi-raft-[0-9a-f]{16}", record["owner"]):
+    if not re.fullmatch(r"cellule-multi-raft-[0-9a-f]{16}", record["owner"]):
         raise ValueError("invalid environment owner")
     docker = ["docker", "--context", "colima-" + args.profile]
     # Stop just this backend; retain the volume and credentials for recovery.
-    owner = command(docker + ["inspect", "--format", '{{index .Config.Labels "cellar.multi-raft.run"}}', record["container"]])
+    owner = command(docker + ["inspect", "--format", '{{index .Config.Labels "cellule.multi-raft.run"}}', record["container"]])
     if owner != record["owner"]:
         raise ValueError("container ownership does not match")
     command(docker + ["stop", "--time", "30", record["container"]])
@@ -152,15 +152,15 @@ def probe_store(args):
     bucket = record["owner"] + "-probe-" + secrets.token_hex(4)
     observations = probe(record["endpoint"], bucket, credentials["RUSTFS_ACCESS_KEY"], credentials["RUSTFS_SECRET_KEY"])
     record["s3_probe"] = {"bucket": bucket, "observations": observations,
-                          "scope": "object-store HTTP protocol only; no Cellar qualification"}
+                          "scope": "object-store HTTP protocol only; no Cellule qualification"}
     save(root, record)
-    print(json.dumps({"operations": len(observations), "passed": True, "cellar_qualified": False}))
+    print(json.dumps({"operations": len(observations), "passed": True, "cellule_qualified": False}))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("preflight", "prepare", "probe", "stop"))
-    parser.add_argument("--profile", default="cellar-multi-raft")
+    parser.add_argument("--profile", default="cellule-multi-raft")
     parser.add_argument("--nodes", type=int, choices=(1, 3, 5), default=3)
     parser.add_argument("--node-memory-gib", type=int, choices=(2, 3), default=3)
     parser.add_argument("--rustfs-image", default=RUSTFS_IMAGE)

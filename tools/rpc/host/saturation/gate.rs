@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Hold an admitted native driver before the original business handler enters.
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{rpc, *};
+use cellule::sdk::{rpc, *};
 use rpc::prost::Message;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -20,7 +20,7 @@ struct Arm {
 #[derive(Default)]
 pub(super) struct Gate {
     arm: Mutex<Option<Arm>>,
-    services: Mutex<std::collections::BTreeMap<String, Arc<cellar::host_services::HostServices>>>,
+    services: Mutex<std::collections::BTreeMap<String, Arc<cellule::host_services::HostServices>>>,
 }
 
 impl Gate {
@@ -42,11 +42,11 @@ impl Gate {
         Ok((waiting, release))
     }
 
-    pub fn services(&self) -> Result<Arc<cellar::host_services::HostServices>> {
+    pub fn services(&self) -> Result<Arc<cellule::host_services::HostServices>> {
         self.services_for(super::SOURCE)
     }
 
-    pub fn services_for(&self, node: &str) -> Result<Arc<cellar::host_services::HostServices>> {
+    pub fn services_for(&self, node: &str) -> Result<Arc<cellule::host_services::HostServices>> {
         self.services
             .lock()
             .unwrap()
@@ -55,7 +55,7 @@ impl Gate {
             .context("node services were not observed")
     }
 
-    pub fn observed_services(&self) -> Vec<Arc<cellar::host_services::HostServices>> {
+    pub fn observed_services(&self) -> Vec<Arc<cellule::host_services::HostServices>> {
         self.services.lock().unwrap().values().cloned().collect()
     }
 
@@ -90,7 +90,7 @@ pub(super) struct Application {
     pub gate: Arc<Gate>,
 }
 
-impl cellar::sdk::Application for Application {
+impl cellule::sdk::Application for Application {
     fn rpc_catalog(&self) -> Option<&rpc::Catalog> {
         self.inner.rpc_catalog()
     }
@@ -101,7 +101,7 @@ impl cellar::sdk::Application for Application {
 
     fn validate_configuration(
         &self,
-        options: &cellar::engine_api::WorkerConfigOptions,
+        options: &cellule::engine_api::WorkerConfigOptions,
     ) -> Result<()> {
         self.inner.validate_configuration(options)
     }
@@ -116,7 +116,7 @@ impl cellar::sdk::Application for Application {
     fn invoke(self: Arc<Self>, context: Context, invocation: Invocation) -> HandlerFuture<Output> {
         if let Some(node) = context.var("DOMAIN_MARKER") {
             let mut services = self.gate.services.lock().unwrap();
-            let current = cellar::asyncrt::services();
+            let current = cellule::asyncrt::services();
             if let Some(original) = services.get(node) {
                 assert!(
                     Arc::ptr_eq(original, &current),
@@ -140,7 +140,7 @@ impl Cell for HeldCell {
         Box::pin(async move {
             if let Some(arm) = self.gate.take(&context, &invocation)? {
                 let identity = context.identity().context("barrier lost cell identity")?;
-                let sample = cellar::storage::sync_sample(&identity.scope)?
+                let sample = cellule::storage::sync_sample(&identity.scope)?
                     .context("barrier has no storage")?;
                 ensure!(
                     !sample.in_transaction && sample.epoch == identity.epoch,

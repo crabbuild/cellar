@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Paired offline workloads. See tools/qualification/unkernel/compare.py.
 // Match the host while proving Send and Sync for the comparison cell.
@@ -7,8 +7,8 @@
 mod host;
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
-use cellar_container::{
+use cellule::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
+use cellule_container::{
     unkernel::{Config, Image, Job, Unkernel},
     Adapter, Limits, Operation, Ownership,
 };
@@ -29,7 +29,7 @@ struct Comparison {
     progress: Arc<Mutex<(usize, &'static str)>>,
 }
 
-fn check(out: cellar::sdk::containers::ExecOutput, expected: &[u8]) -> Result<()> {
+fn check(out: cellule::sdk::containers::ExecOutput, expected: &[u8]) -> Result<()> {
     ensure!(
         out.exit_code == 0 && out.stdout == expected && out.stderr.is_empty(),
         "unexpected guest response {out:?}"
@@ -63,12 +63,12 @@ impl Cell for Comparison {
             let mut warm = Vec::new();
             for round in 1..=self.rounds {
                 progress(round, "warm uname");
-                let start = cellar::asyncrt::instant();
+                let start = cellule::asyncrt::instant();
                 let result = call(Operation::ExecOutput, command.clone()).await?;
                 let uname = start.elapsed().as_micros();
                 ensure!(result == json!({"stdout":"TGludXgK","stderr":"","exit_code":0}));
                 progress(round, "shell loop");
-                let start = cellar::asyncrt::instant();
+                let start = cellule::asyncrt::instant();
                 let result = call(Operation::ExecOutput, arithmetic.clone()).await?;
                 let shell = start.elapsed().as_micros();
                 ensure!(result == json!({"stdout":"MTAwMAo=","stderr":"","exit_code":0}));
@@ -80,7 +80,7 @@ impl Cell for Comparison {
                 {
                     progress(round, name);
                     let command = json!({"options":{"cmd":["sh","-ec",script]},"max_bytes":64});
-                    let start = cellar::asyncrt::instant();
+                    let start = cellule::asyncrt::instant();
                     let out = call(Operation::ExecOutput, command).await?;
                     *time = start.elapsed().as_micros();
                     ensure!(
@@ -103,7 +103,7 @@ impl Cell for Comparison {
             for (warm_us, shell_us, [file, hash, compression]) in warm {
                 let round = samples.len() + 1;
                 progress(round, "restore prepared guest");
-                let start = cellar::asyncrt::instant();
+                let start = cellule::asyncrt::instant();
                 check(
                     self.runtime
                         .run_prepared(&ctx, &template, Job::new(["uname", "-s"]))
@@ -112,7 +112,7 @@ impl Cell for Comparison {
                 )?;
                 let prepared = start.elapsed().as_micros();
                 progress(round, "fork child and commit");
-                let start = cellar::asyncrt::instant();
+                let start = cellule::asyncrt::instant();
                 let mut child = parent.fork(&ctx, "child").await?;
                 let handle = start.elapsed().as_micros();
                 check(
@@ -126,7 +126,7 @@ impl Cell for Comparison {
                 child.hibernate(&ctx).await?;
                 drop(child);
                 progress(round, "reopen child and commit");
-                let start = cellar::asyncrt::instant();
+                let start = cellule::asyncrt::instant();
                 let mut saved = self.runtime.workspace(&ctx, "child").await?;
                 check(saved.run(&ctx, shell("cat /tmp/id")).await?, b"child\n")?;
                 let restore_commit = start.elapsed().as_micros();
@@ -217,7 +217,7 @@ fn main() -> Result<()> {
     } else {
         result
     };
-    cellar::cli_output::Output::new(cellar::cli_output::Format::Text)
+    cellule::cli_output::Output::new(cellule::cli_output::Format::Text)
         .line(format_args!("{result}"))?;
     Ok(())
 }

@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Qualification-only barriers at explicitly observed invocation boundaries.
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{rpc, Context, Invocation, Output};
+use cellule::sdk::{rpc, Context, Invocation, Output};
 use rpc::prost::Message;
 use serde_json::{json, Value};
 use std::{
@@ -156,7 +156,7 @@ impl Gate {
         if identity.class != arm.class {
             return Ok(());
         }
-        let sample = cellar::storage::sync_sample(&identity.scope)?
+        let sample = cellule::storage::sync_sample(&identity.scope)?
             .context("transaction connection is not installed")?;
         ensure!(
             sample.in_transaction && sample.epoch == identity.epoch,
@@ -218,7 +218,7 @@ impl Gate {
         let storage = context.storage()?;
         let count = storage.get_json("count")?.unwrap_or_else(|| json!("0"));
         let receipt = storage.get_json(&format!("receipt:{}", arm.operation_id))?;
-        let sample = cellar::storage::sync_sample(&identity.scope)?
+        let sample = cellule::storage::sync_sample(&identity.scope)?
             .context("barrier connection is not installed")?;
         ensure!(
             !sample.in_transaction && sample.epoch == identity.epoch,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Functional S3 recovery with local hosts; timings do not qualify fleet capacity.
 
@@ -109,14 +109,14 @@ class LocalFleet(Harness):
         self.generations[i] += 1
         path = self.output / f"process-{i + 1}-{self.generations[i]}.log"
         env = dict(os.environ, AWS_ACCESS_KEY_ID=self.access, AWS_SECRET_ACCESS_KEY=self.secret,
-                   CELLAR_PERF_NODE=f"node{i + 1}", CELLAR_PERF_DATA_DIR=str(self.output / f"state-{i + 1}"),
-                   CELLAR_PERF_THREADS="1", CELLAR_PERF_PEER_KEY=self.peer_key,
-                   CELLAR_PERF_MAX_RESIDENT=str(self.args.max_resident),
-                   CELLAR_PERF_MAX_CACHED_ROUTES=str(self.args.max_cached_routes),
-                   CELLAR_PERF_MAX_REQUESTS=str(self.args.max_requests),
-                   CELLAR_PERF_SHUTDOWN_MS=str(self.args.shutdown_ms), CELLAR_PERF_DURABILITY=durability)
-        env["CELLAR_PERF_PYTHON_PATH"] = self.args.python_path
-        for key in ("CELLAR_PYTHON_INVENTORY", "CELLAR_PERF_LOG_LEVEL"):
+                   CELLULE_PERF_NODE=f"node{i + 1}", CELLULE_PERF_DATA_DIR=str(self.output / f"state-{i + 1}"),
+                   CELLULE_PERF_THREADS="1", CELLULE_PERF_PEER_KEY=self.peer_key,
+                   CELLULE_PERF_MAX_RESIDENT=str(self.args.max_resident),
+                   CELLULE_PERF_MAX_CACHED_ROUTES=str(self.args.max_cached_routes),
+                   CELLULE_PERF_MAX_REQUESTS=str(self.args.max_requests),
+                   CELLULE_PERF_SHUTDOWN_MS=str(self.args.shutdown_ms), CELLULE_PERF_DURABILITY=durability)
+        env["CELLULE_PERF_PYTHON_PATH"] = self.args.python_path
+        for key in ("CELLULE_PYTHON_INVENTORY", "CELLULE_PERF_LOG_LEVEL"):
             env.pop(key, None)
         with path.open("w") as stream:
             placement = self.args.cpu_placement
@@ -136,7 +136,7 @@ class LocalFleet(Harness):
             if process.poll() is not None:
                 raise RuntimeError(f"node {i + 1} exited during startup; see {path.name}")
             try:
-                request(f"http://127.0.0.1:{self.ports[i][0]}/.well-known/cellar/health")
+                request(f"http://127.0.0.1:{self.ports[i][0]}/.well-known/cellule/health")
                 break
             except Exception:
                 if time.monotonic() >= deadline:

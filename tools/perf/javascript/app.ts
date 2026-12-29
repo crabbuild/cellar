@@ -1,7 +1,7 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 // One typed workload, compiled to both embedded V8 and Node.js JavaScript.
-import {jsonResponse, request, response, type Context, type Request, type CellarError} from '../../../packages/cellar-sdk/index.js';
+import {jsonResponse, request, response, type Context, type Request, type CelluleError} from '../../../packages/cellule-sdk/index.js';
 
 export class Counter {
   async fetch(req: Request, ctx: Context) {
@@ -11,7 +11,7 @@ export class Counter {
       try {
         await ctx.storage.apply({checks: {count: snapshot}, puts: {count: count + 1}});
       } catch (error) {
-        const failure = error as CellarError;
+        const failure = error as CelluleError;
         // Report only proven transaction refusals as conflicts. Never retry an
         // unknown submitted mutation or disguise it as a safe refusal.
         if (failure.code === 'Conflict' && failure.outcome === 'not_committed') {

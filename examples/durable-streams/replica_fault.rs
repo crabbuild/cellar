@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Opt-in process fixture: refuse real replica publication, never supply proof.
 
@@ -30,7 +30,7 @@ impl ReplicaFault {
         let directory = self.directory.clone();
         let path = path.to_string();
         let journal_lock = self.journal_lock.clone();
-        let refused = cellar::asyncrt::try_blocking(move || -> std::io::Result<bool> {
+        let refused = cellule::asyncrt::try_blocking(move || -> std::io::Result<bool> {
             match std::fs::metadata(directory.join("replica-block")) {
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),

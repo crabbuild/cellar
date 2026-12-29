@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Check placement through the CLI/native-child boundary used by benchmarks."""
 import copy
@@ -23,7 +23,7 @@ class Placement(unittest.TestCase):
             result = subprocess.run([
                 sys.executable, "-B", str(Path(__file__).with_name("offered_perf.py")),
                 "--client", "/nonexistent/client", "--client-profile", "lab",
-                "--cellar", "/nonexistent/cellar", "--project", "example=/nonexistent/project",
+                "--cellule", "/nonexistent/cellule", "--project", "example=/nonexistent/project",
                 "--output", str(output), "--host-cpus", "0",
             ], capture_output=True, text=True, timeout=5)
             self.assertNotEqual(result.returncode, 0)
@@ -54,7 +54,7 @@ thread = threading.Thread(target=worker)
 thread.start()
 thread.join()
 '''
-                cli = root / "cellar-fixture"
+                cli = root / "cellule-fixture"
                 cli.write_text(f'''#!{sys.executable}
 import signal, subprocess, sys, time
 from pathlib import Path
@@ -76,7 +76,7 @@ while True:
                 cli.chmod(0o755)
                 project = root / "project.json"
                 project.write_text(json.dumps(dict(cargo_manifest="Cargo.toml", primary={})))
-                args = SimpleNamespace(cellar=cli, project=project, rust_threads=2)
+                args = SimpleNamespace(cellule=cli, project=project, rust_threads=2)
                 if escape:
                     with self.assertRaisesRegex(RuntimeError, "measurement thread changed CPU affinity"):
                         start_host(args, root / "case", host_cpus=requested)
@@ -102,7 +102,7 @@ class UpdateRecovery(unittest.TestCase):
                     sys.executable, "-B", str(Path(__file__).with_name("offered_perf.py")),
                     "--resident-cells", limit,
                     "--client", "/nonexistent/client", "--client-profile", "lab",
-                    "--cellar", "/nonexistent/cellar", "--project", "example=/nonexistent/project",
+                    "--cellule", "/nonexistent/cellule", "--project", "example=/nonexistent/project",
                     "--output", str(output),
                 ], capture_output=True, text=True, timeout=5)
                 self.assertNotEqual(result.returncode, 0)
@@ -116,7 +116,7 @@ class UpdateRecovery(unittest.TestCase):
                 sys.executable, "-B", str(Path(__file__).with_name("offered_perf.py")),
                 "--operation", "update", "--rates", "100000", "--duration-ms", "1000",
                 "--client", "/nonexistent/client", "--client-profile", "lab",
-                "--cellar", "/nonexistent/cellar", "--project", "example=/nonexistent/project",
+                "--cellule", "/nonexistent/cellule", "--project", "example=/nonexistent/project",
                 "--output", str(output),
             ], capture_output=True, text=True, timeout=5)
             self.assertNotEqual(result.returncode, 0)

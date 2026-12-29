@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 "use client";
 
 import {
@@ -25,7 +25,7 @@ export function useLanguage() {
   return value;
 }
 
-const storageKey = "cellar.code-language";
+const storageKey = "cellule.code-language";
 
 function byName(key: string | null) {
   return languages.find((l) => l.name.toLowerCase() === key?.toLowerCase());

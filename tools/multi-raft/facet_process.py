@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Loopback development drill. Three independent voter processes, one RustFS.
 No cloud accounts, Docker, existing stores or existing voter paths are used.
@@ -19,7 +19,7 @@ import time
 from primitive_lab import Development, free_ports, probe_bucket, request, require
 
 ROOT = Path(__file__).resolve().parents[2]
-BINARY = ROOT / "target/debug/cellar-perf-cell-group"
+BINARY = ROOT / "target/debug/cellule-perf-cell-group"
 SLOTS = range(3)
 
 
@@ -71,22 +71,22 @@ def exercise(root, mode, minimum):
     try:
         endpoint = "http://" + address
         config = dict(keys, endpoint=endpoint, bucket=probe_bucket(endpoint, keys),
-                      prefix="cellar-cg-dr-" + secrets.token_hex(12),
+                      prefix="cellule-cg-dr-" + secrets.token_hex(12),
                       rooted=mode == "extents", facets=True, facet_minimum_s3=minimum == "s3",
                       fence_public=[0]*32, certificate=[], recovery=[],
                       peers=[[dict(host="127.0.0.1", disk=list(secrets.token_bytes(16)),
                                    process=list(secrets.token_bytes(16))) for _ in SLOTS] for _ in range(2)])
         path = root / "config.json"
         path.write_text(json.dumps(config))
-        env.update(CELLAR_GROUP_CONFIG=str(path), CELLAR_GROUP_DATA=str(root))
-        subprocess.run([BINARY], env=dict(env, CELLAR_GROUP_ACTION="init"), cwd=root,
+        env.update(CELLULE_GROUP_CONFIG=str(path), CELLULE_GROUP_DATA=str(root))
+        subprocess.run([BINARY], env=dict(env, CELLULE_GROUP_ACTION="init"), cwd=root,
                        timeout=60, check=True, capture_output=True)
 
         def launch(slot, retained=False):
             disk = root / f"voter-{slot}"
             disk.mkdir(exist_ok=retained)
-            child = dict(env, CELLAR_GROUP_NODE=str(slot), CELLAR_GROUP_DATA=str(disk),
-                         CELLAR_GROUP_RETAINED=str(retained).lower())
+            child = dict(env, CELLULE_GROUP_NODE=str(slot), CELLULE_GROUP_DATA=str(disk),
+                         CELLULE_GROUP_RETAINED=str(retained).lower())
             with (root / f"voter-{slot}.log").open("ab") as log:
                 voters[slot] = subprocess.Popen([BINARY], env=child, cwd=root,
                                                 stdout=log, stderr=subprocess.STDOUT)
@@ -184,11 +184,11 @@ def mixed(root):
         store = lab.start_rustfs()
         env = dict(os.environ, AWS_ACCESS_KEY_ID=lab.secrets["access"],
                    AWS_SECRET_ACCESS_KEY=lab.secrets["secret"], AWS_EC2_METADATA_DISABLED="true",
-                   CELLAR_CELL_GROUPS_RUSTFS_ENDPOINT=store["endpoint"],
-                   CELLAR_CELL_GROUPS_RUSTFS_BUCKET=store["bucket"],
-                   CELLAR_CELL_GROUPS_RUSTFS_PREFIX=store["prefix"], TMPDIR=str(root))
+                   CELLULE_CELL_GROUPS_RUSTFS_ENDPOINT=store["endpoint"],
+                   CELLULE_CELL_GROUPS_RUSTFS_BUCKET=store["bucket"],
+                   CELLULE_CELL_GROUPS_RUSTFS_PREFIX=store["prefix"], TMPDIR=str(root))
         case = "rustfs_mixed_facets_upgrade_across_all_three_runtimes"
-        command = ["cargo", "test", "--locked", "-p", "cellar-rpc-qualification",
+        command = ["cargo", "test", "--locked", "-p", "cellule-rpc-qualification",
                    "--features", "full", "--test", "mixed_facets", "--", case,
                    "--exact", "--ignored", "--test-threads=1"]
         run = subprocess.run(command, cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True)

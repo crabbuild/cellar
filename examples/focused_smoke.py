@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Run each focused project's documented Rust behavior with private fresh state."""
 import argparse
@@ -18,15 +18,15 @@ def exercise(name, origin, with_cron):
     # Returned reads must still match after preserving restart.
     persisted = []
     if name == "hello":
-        assert call("/hello") == {"hello": "Cellar", "language": "Rust"}
+        assert call("/hello") == {"hello": "Cellule", "language": "Rust"}
         call("/hello", method="POST", status=405)
     elif name == "webapi":
-        result = call("/webapi?name=cellar")
+        result = call("/webapi?name=cellule")
         assert result["pathname"] == "/webapi" and result["header"] == "rust"
         assert len(result["sha256"]) == 64
     elif name == "static-assets":
-        assert b"Assets served by Cellar" in call("/")
-        assert b"Assets served by Cellar" in call("/assets-binding/index.html")
+        assert b"Assets served by Cellule" in call("/")
+        assert b"Assets served by Cellule" in call("/assets-binding/index.html")
     elif name in ("counter", "router", "rpc", "team-services", "native-counter"):
         prefix = name if name in ("router", "rpc") else "counters"
         route = f"/{prefix}/alpha"
@@ -226,10 +226,10 @@ def exercise(name, origin, with_cron):
         else:
             print("cron: add --with-cron to verify a real scheduled occurrence", flush=True)
     elif name == "workflow":
-        call("/workflows/report1", method="POST", data={"title": "Cellar report"}, status=202)
+        call("/workflows/report1", method="POST", data={"title": "Cellule report"}, status=202)
         result = eventually(lambda: call("/workflows/report1"), lambda v: v["state"] == "Complete")
         assert result["output"]["key"] == "report-report1"
-        assert json.loads(call("/blobs/report-report1")) == {"format": "json", "report": {"title": "Cellar report"}}
+        assert json.loads(call("/blobs/report-report1")) == {"format": "json", "report": {"title": "Cellule report"}}
         persisted.append(("/workflows/report1", {}, result))
     elif name in ("wsecho", "wsclient"):
         assert call("/wsclient") == {"echo": "native Rust hello"}
@@ -281,9 +281,9 @@ def exercise(name, origin, with_cron):
     return persisted
 
 
-def run_one(cellar, entry, with_cron, profile=None):
+def run_one(cellule, entry, with_cron, profile=None):
     examples = Path(__file__).resolve().parent
-    with tempfile.TemporaryDirectory(prefix="cellar-focused-example-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="cellule-focused-example-") as temporary:
         root = Path(temporary)
         project = private_project(examples / entry["project"], root)
         config = json.loads(project.read_text())
@@ -291,7 +291,7 @@ def run_one(cellar, entry, with_cron, profile=None):
             config["profile"] = profile
             project.write_text(json.dumps(config))
         selected_profile = config.get("profile", "release")
-        host = Host(cellar, project, root)
+        host = Host(cellule, project, root)
         try:
             persisted = exercise(entry["name"], host.ready(), with_cron)
         except BaseException:
@@ -300,7 +300,7 @@ def run_one(cellar, entry, with_cron, profile=None):
         finally:
             host.stop()
         if persisted:
-            host = Host(cellar, project, root)
+            host = Host(cellule, project, root)
             try:
                 origin = host.ready()
                 for path, options, expected in persisted:
@@ -325,7 +325,7 @@ def run_one(cellar, entry, with_cron, profile=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cellar", type=Path, required=True)
+    parser.add_argument("--cellule", type=Path, required=True)
     parser.add_argument("--example", action="append", help="catalog name; repeat to select several (default: every local HTTP project)")
     parser.add_argument("--with-cron", action="store_true")
     parser.add_argument("--profile", choices=["dev", "release"], help="build profile for the staged application (default: its project profile)")
@@ -339,7 +339,7 @@ def main():
             parser.error(f"not a local HTTP project: {sorted(missing)}")
         entries = [e for e in entries if e["name"] in args.example]
     for entry in entries:
-        run_one(args.cellar.resolve(), entry, args.with_cron, args.profile)
+        run_one(args.cellule.resolve(), entry, args.with_cron, args.profile)
     print(f"PASS {len(entries)} focused Rust projects", flush=True)
 
 

@@ -1,17 +1,17 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Explicit owned recovery startup; evidence and physical archive replay remain mandatory.
 use super::*;
-use cellar::raft::hosting::{
+use cellule::raft::hosting::{
     CellGroupArchiveLimits, CellGroupArchiveTailLimits, CellGroupCheckpointLimits,
     FleetFailureDetectionOptions, FleetFailureRecoveryOptions, FleetGroupArchiveReplayOptions,
     FleetGroupArchiveVerifier, FleetMovementServiceOptions, FleetNodeState, ManifestLimits,
     RaftExtentLimits,
 };
-use cellar::raft::verification::cell_groups::{
+use cellule::raft::verification::cell_groups::{
     CellGroupApplyImages, CellGroupArchivePool, CellGroupArchiveTailPool, CellGroupCheckpointPool,
 };
-use cellar_ltx::{
+use cellule_ltx::{
     apply::ApplyLimits,
     generation::ReadServices,
     internal::{NodeExtentStore, EXTENT_BYTES},
@@ -114,7 +114,7 @@ impl Api {
             .managed
             .domain
             .blocking(move || -> Result<_> {
-                let filesystem: Arc<dyn cellar_ltx::FileSystem> = Arc::new(DirectFileSystem);
+                let filesystem: Arc<dyn cellule_ltx::FileSystem> = Arc::new(DirectFileSystem);
                 let base = PathBuf::from("/data/fleet-replay");
                 std::fs::create_dir_all(&base)?;
                 std::fs::File::open(&base)?.sync_all()?;
@@ -137,9 +137,9 @@ impl Api {
                     images,
                     limits,
                     services: ReadServices {
-                        now_unix_millis: Arc::new(cellar::asyncrt::wall_ms),
+                        now_unix_millis: Arc::new(cellule::asyncrt::wall_ms),
                         fill_random: Arc::new(|bytes| {
-                            cellar::asyncrt::rng("fleet-group-archive-read").fill_bytes(bytes)
+                            cellule::asyncrt::rng("fleet-group-archive-read").fill_bytes(bytes)
                         }),
                     },
                     cache_directory: base.join("cache"),

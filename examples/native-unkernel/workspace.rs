@@ -1,12 +1,12 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-//! Two process launches share only a Cellar directory and a checkpoint key.
+//! Two process launches share only a Cellule directory and a checkpoint key.
 use super::{host::CLASS, Host};
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{
+use cellule::sdk::{
     containers::ExecOutput, http::Response, Cell, Context, HandlerFuture, Invocation, Output,
 };
-use cellar_container::{
+use cellule_container::{
     unkernel::{Config, Image, Job, Unkernel},
     Ownership,
 };
@@ -76,7 +76,7 @@ impl Cell for Project {
     }
 }
 
-#[allow(clippy::disallowed_methods)] // Read application settings and files before starting Cellar.
+#[allow(clippy::disallowed_methods)] // Read application settings and files before starting Cellule.
 pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     const USAGE: &str = "usage: native-unkernel workspace (init|verify) DATA_DIR KEY_FILE [CPUS]";
     let init = match args.next().as_deref().and_then(|v| v.to_str()) {
@@ -105,7 +105,7 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         .unwrap_or(1);
     ensure!(args.next().is_none(), USAGE);
     let kernel = std::fs::read("tools/qualification/unkernel/unkernel.wasm")?;
-    let image = Arc::new(match std::env::var_os("CELLAR_UNKERNEL_CACHE") {
+    let image = Arc::new(match std::env::var_os("CELLULE_UNKERNEL_CACHE") {
         Some(path) => Image::compile_cached_with_cpus(&kernel, &PathBuf::from(path), cpus)?,
         None => Image::compile_with_cpus(&kernel, cpus)?,
     });
@@ -154,5 +154,6 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         host.shutdown().await?;
         outcome
     })?;
-    cellar::cli_output::Output::new(cellar::cli_output::Format::Text).line(format_args!("{result}"))
+    cellule::cli_output::Output::new(cellule::cli_output::Format::Text)
+        .line(format_args!("{result}"))
 }

@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Durable streams
 
@@ -13,7 +13,7 @@ one node on your machine, with a local SQLite file as its bucket.
 From the repository root:
 
 ```sh
-cargo run -p cellar-main --bin cellar-example-streams --locked
+cargo run -p cellule --bin cellule-example-streams --locked
 ```
 
 When it prints `{"ready":"http://127.0.0.1:9876"}`, open a second terminal. To choose a
@@ -89,8 +89,8 @@ sequenceDiagram
 ## Test it
 
 ```sh
-cargo build -p cellar-main --bin cellar-example-streams --locked
-python3 examples/durable-streams/smoke.py --binary target/debug/cellar-example-streams
+cargo build -p cellule --bin cellule-example-streams --locked
+python3 examples/durable-streams/smoke.py --binary target/debug/cellule-example-streams
 ```
 
 The test uses its own temporary data. Its last line starts with `PASS durable streams`.
@@ -102,8 +102,8 @@ it compares what survived with what the client was told:
 
 ```sh
 python3 examples/durable-streams/faults.py \
-  --binary target/debug/cellar-example-streams --output /tmp/cellar-stream-faults
-python3 examples/durable-streams/faults.py --audit /tmp/cellar-stream-faults/ledger.jsonl
+  --binary target/debug/cellule-example-streams --output /tmp/cellule-stream-faults
+python3 examples/durable-streams/faults.py --audit /tmp/cellule-stream-faults/ledger.jsonl
 ```
 
 The output directory must not exist. It keeps the ledger, the logs and `summary.json`.
@@ -128,7 +128,7 @@ The output directory must not exist. It keeps the ledger, the logs and `summary.
 | `--follower-only` | Refuses bucket uploads from the stream's node and deletes its disk, in `fleet_faults.py`, `fetch_faults.py` and `ack_faults.py`. |
 | `--restart-followers` | Also kills the followers, then recovers from their disks. |
 
-`census_smoke.py` always needs Docker, and `--cellar target/debug/cellar`.
+`census_smoke.py` always needs Docker, and `--cellule target/debug/cellule`.
 
 The drills run on one machine. They do not cover power loss, a network split between
 hosts, or the loss of the object store. They use test hooks in this binary, so never
@@ -139,7 +139,7 @@ point `--fault-harness` or `--fleet-fixture` at real data.
 Stop the host, then delete its orders, its stream and its fleet secret:
 
 ```sh
-rm -r examples/.cellar/durable-streams
+rm -r examples/.cellule/durable-streams
 ```
 
 ## Learn more

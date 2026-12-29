@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """The private fault refuses only the selected seal; it never supplies proof."""
 import http.server
@@ -23,8 +23,8 @@ class WitnessGateTests(unittest.TestCase):
             def do_POST(self):
                 body=self.rfile.read(int(self.headers["Content-Length"]))
                 requests.append((self.path,body,self.headers.get("x-private-fixture")))
-                if self.headers.get("Upgrade")=="cellar-log-stream":
-                    self.send_response(101);self.send_header("Connection","upgrade");self.send_header("Upgrade","cellar-log-stream");self.end_headers()
+                if self.headers.get("Upgrade")=="cellule-log-stream":
+                    self.send_response(101);self.send_header("Connection","upgrade");self.send_header("Upgrade","cellule-log-stream");self.end_headers()
                     self.wfile.write(b"\x00\xffserver");self.wfile.flush()
                     try:
                         data=self.rfile.read(14)
@@ -111,7 +111,7 @@ class WitnessGateTests(unittest.TestCase):
 
     def upgrade(self,payload=b""):
         connection=socket.create_connection(self.gate.address,timeout=2)
-        connection.sendall(b"POST /peer/log/tail HTTP/1.1\r\nHost: fixture\r\nContent-Length: 0\r\nConnection: upgrade\r\nUpgrade: cellar-log-stream\r\n\r\n"+payload)
+        connection.sendall(b"POST /peer/log/tail HTTP/1.1\r\nHost: fixture\r\nContent-Length: 0\r\nConnection: upgrade\r\nUpgrade: cellule-log-stream\r\n\r\n"+payload)
         stream=connection.makefile("rb")
         response=message(stream,response=True)
         self.assertEqual(response["first"].split()[1],b"101")

@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Task cancellation owns the native acknowledgement, even under repeated cancel."""
 import asyncio
@@ -8,8 +8,8 @@ from pathlib import Path
 import sys
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "crates/cellar-python/python"))
-from cellar import Context, _current_invocation
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "crates/cellule-python/python"))
+from cellule import Context, _current_invocation
 
 
 class Bridge:

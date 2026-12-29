@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Cloud deployment and autoscaling
 
@@ -6,14 +6,14 @@ Purpose: Add and remove machines for a fleet on any cloud, without risking the d
 
 Status: **Proposed** · [Fleet operations today](../17-operations.md) · [Packaging](../12-packaging-deployment.md) · [Containers](containers.md)
 
-Nothing on this page is built. You start and stop every machine yourself, and Cellar
+Nothing on this page is built. You start and stop every machine yourself, and Cellule
 contains no cloud compute client.
 
 ## The problem
 
 - A fixed number of machines is wrong most of the time. Sandbox jobs queue during a
   burst, and idle machines cost money afterward.
-- A cloud's own autoscaler watches processor load and picks its own victims. A Cellar
+- A cloud's own autoscaler watches processor load and picks its own victims. A Cellule
   node can hold the only extra copy of a recent write, a quorum vote or a running job.
 - Every cloud has its own API, and any of them can accept a request and lose the reply.
 
@@ -32,10 +32,10 @@ flowchart LR
 
 | Question | Answered by | How often |
 | --- | --- | --- |
-| Can this job start now? | Cellar. Placement picks a node, and that node accepts or refuses | Every job |
+| Can this job start now? | Cellule. Placement picks a node, and that node accepts or refuses | Every job |
 | How many machines should exist? | One controller for each pool, outside the pool | At a fixed interval |
 
-The controller never starts a job, and Cellar never waits for the controller. If the
+The controller never starts a job, and Cellule never waits for the controller. If the
 controller stops, the fleet keeps its current size.
 
 ## The control loop
@@ -43,7 +43,7 @@ controller stops, the fleet keeps its current size.
 ```mermaid
 sequenceDiagram
     participant P as Pool controller
-    participant F as Cellar fleet
+    participant F as Cellule fleet
     participant J as Operation journal
     participant A as Cloud adapter
     loop Each interval
@@ -95,12 +95,12 @@ If a step fails, the node stays protected and an operator is told.
 
 | Existing piece | What it gives |
 | --- | --- |
-| [Object storage](../../crates/cellar/storage/object/bucket.rs) | The same fleet storage on Amazon S3, Google Cloud Storage and Azure |
-| [Container admission](../../crates/cellar/containers/capacity.rs) | A proven refusal before a full node starts anything |
-| [Node leases](../../crates/cellar/fleet/ownership.rs) | Free sandbox slots for each class, which placement already uses |
+| [Object storage](../../crates/cellule/storage/object/bucket.rs) | The same fleet storage on Amazon S3, Google Cloud Storage and Azure |
+| [Container admission](../../crates/cellule/containers/capacity.rs) | A proven refusal before a full node starts anything |
+| [Node leases](../../crates/cellule/fleet/ownership.rs) | Free sandbox slots for each class, which placement already uses |
 | [Handoff](../17-operations.md#stop-a-node) | A drain that reports whether it finished |
-| [Protected retirement](../../crates/cellar/fleet/management/retirement.rs) | A resumable drain with a removal check, run by `tools/fleet_retire.py` |
-| [Quorum scale-in](../../crates/cellar/fleet/management/raft/scale_in.rs) | A Rust API that removes several quorum nodes in turn. The CLI handles one at a time, with `cellar raft fleet nodes` |
+| [Protected retirement](../../crates/cellule/fleet/management/retirement.rs) | A resumable drain with a removal check, run by `tools/fleet_retire.py` |
+| [Quorum scale-in](../../crates/cellule/fleet/management/raft/scale_in.rs) | A Rust API that removes several quorum nodes in turn. The CLI handles one at a time, with `cellule raft fleet nodes` |
 
 None of these creates or deletes a machine. The adapters would map one pool to each
 cloud's own group:
@@ -119,15 +119,15 @@ cloud's own group:
 | One controller, outside the pool it resizes | Two writers would undo each other | The cloud's own autoscaler |
 | One job size in each pool | A slot means the same to admission and to sizing | Mixed sizes in one group |
 | Ship fixed pools, then growth, then removal | Each step is useful alone, and the risky one comes last | Everything at once |
-| Keep cloud clients in adapters | `cellar-logic` stays free of I/O | Cloud calls in the decision core |
+| Keep cloud clients in adapters | `cellule-logic` stays free of I/O | Cloud calls in the decision core |
 
 ## Open questions
 
-- How do you stop an old controller after the cloud accepted its request? A Cellar lease
+- How do you stop an old controller after the cloud accepted its request? A Cellule lease
   cannot revoke that request.
 - Which group types can delete one exact machine without replacing it or moving others?
 - How does an application report its queue when its pool has no machines?
-- How does placement keep business cells off execution nodes? `CELLAR_PLACEMENT_WEIGHT`
+- How does placement keep business cells off execution nodes? `CELLULE_PLACEMENT_WEIGHT`
   can shrink a node's share, but not to zero.
 - Admission counts containers and memory. Each container's processor share is capped but
   not counted, and nothing limits its disk. Should either one refuse a start?

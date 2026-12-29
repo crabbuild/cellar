@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Public Docker Port diagnostics with independent RF3 voters.
 
@@ -26,10 +26,10 @@ from primitive_runner import source_manifest, source_revision
 
 IMAGE = re.compile(r"sha256:[0-9a-f]{64}")
 RESOURCE = re.compile(r"[0-9a-f]{64}")
-CONTROLLER_BINARY = "/usr/local/bin/cellar-primitive-port-controller"
+CONTROLLER_BINARY = "/usr/local/bin/cellule-primitive-port-controller"
 CONTROLLER_MANIFEST = "/usr/local/bin/port-controller-source.sha256"
 ENGINE_SOCKET = "/var/run/docker.sock"
-OWNER_LABEL = "cellar.execution.owner"
+OWNER_LABEL = "cellule.execution.owner"
 LISTENER = ("nc", "-lk", "-p", "8080", "-e", "/bin/sh", "/workspace/container-port-http")
 RELAY = ("/bin/busybox", "nc", "127.0.0.1", "8080")
 TCP_RELAY = ("/bin/busybox", "nc", "-v", "127.0.0.1", "8080")
@@ -227,7 +227,7 @@ class PortLab(Docker):
         require(RESOURCE.fullmatch(resource) is not None, "Invalid provider Engine resource")
         meta = self.lab.docker(
             "inspect", "--format",
-            '{{.Id}} {{.Image}} {{.State.Running}} {{.State.Pid}} {{index .Config.Labels "cellar.execution.owner"}}',
+            '{{.Id}} {{.Image}} {{.State.Running}} {{.State.Pid}} {{index .Config.Labels "cellule.execution.owner"}}',
             resource, timeout=timeout,
         ).split()
         require(len(meta) == 5 and meta[:2] == [resource, self.scaffold_image]
@@ -238,7 +238,7 @@ class PortLab(Docker):
     def listener(self, resource):
         require(RESOURCE.fullmatch(resource) is not None, "Invalid provider Engine resource")
         meta = self.lab.docker("inspect", "--format",
-                               '{{.Id}} {{.Image}} {{.State.Running}} {{index .Config.Labels "cellar.execution.owner"}}',
+                               '{{.Id}} {{.Image}} {{.State.Running}} {{index .Config.Labels "cellule.execution.owner"}}',
                                resource, timeout=15).split()
         require(meta == [resource, self.scaffold_image, "true", self.provider_owner],
                 "The Engine resource is not the running owned scaffold")
@@ -250,7 +250,7 @@ class PortLab(Docker):
         require(RESOURCE.fullmatch(resource) is not None, "Invalid provider Engine resource")
         meta = self.lab.docker(
             "inspect", "--format",
-            '{{.Id}} {{.Image}} {{.State.Running}} {{index .Config.Labels "cellar.execution.owner"}} {{.State.Pid}}',
+            '{{.Id}} {{.Image}} {{.State.Running}} {{index .Config.Labels "cellule.execution.owner"}} {{.State.Pid}}',
             resource, timeout=15,
         ).split()
         require(len(meta) == 5 and meta[:4] == [resource, self.scaffold_image, "true", self.provider_owner]

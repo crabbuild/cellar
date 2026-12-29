@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { build } from "esbuild";
 import { resolve } from "node:path";
@@ -15,12 +15,12 @@ for (const fixture of ["fixture", "gateways", "r2", "backups", "https"])
     target: "node24",
     plugins: [
       {
-        name: "cellar-workers",
+        name: "cellule-workers",
         setup(builder) {
           builder.onResolve({ filter: /^cloudflare:workers$/ }, () => ({
             path: resolve(
               root,
-              "../../../packages/cellar-cloudflare/workers.js",
+              "../../../packages/cellule-cloudflare/workers.js",
             ),
           }));
         },

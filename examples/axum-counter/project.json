@@ -1,7 +1,7 @@
 {
   "cargo_manifest": "Cargo.toml",
-  "package": "cellar-axum-counter",
-  "binary": "cellar-host",
+  "package": "cellule-axum-counter",
+  "binary": "cellule-host",
   "profile": "dev",
   "primary": {
     "script_name": "axum-counter",

@@ -1,6 +1,6 @@
 .git
 target
-**/.cellar
+**/.cellule
 **/node_modules
 .DS_Store
 examples/cloudflare-counter/public

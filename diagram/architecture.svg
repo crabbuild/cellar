@@ -1,8 +1,8 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 564" role="img" aria-labelledby="title description">
-  <title id="title">Cellar routes requests across a fleet</title>
-  <desc id="description">An application reaches either Cellar node. Node A owns alice and node B owns bob, each with local SQLite state. Nodes share object storage for ownership leases and LTX data, and replicate peer logs. Recovery must finish before a replacement owner serves.</desc>
+  <title id="title">Cellule routes requests across a fleet</title>
+  <desc id="description">An application reaches either Cellule node. Node A owns alice and node B owns bob, each with local SQLite state. Nodes share object storage for ownership leases and LTX data, and replicate peer logs. Recovery must finish before a replacement owner serves.</desc>
   <defs>
     <style>text { font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', monospace; }</style>
     <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
@@ -33,8 +33,8 @@
   <rect x="160" y="425" width="560" height="76" rx="12" fill="#30291d" stroke="#fbbf24" stroke-width="1.5" />
   <text x="440" y="127" fill="#e2e8f0" font-size="18" font-weight="600" text-anchor="middle">Your application</text>
   <text x="440" y="150" fill="#94a3b8" font-size="14" font-weight="400" text-anchor="middle">HTTP · SDK · Axum</text>
-  <text x="50" y="267" fill="#e2e8f0" font-size="20" font-weight="600" text-anchor="start">Cellar node A</text>
-  <text x="490" y="267" fill="#e2e8f0" font-size="20" font-weight="600" text-anchor="start">Cellar node B</text>
+  <text x="50" y="267" fill="#e2e8f0" font-size="20" font-weight="600" text-anchor="start">Cellule node A</text>
+  <text x="490" y="267" fill="#e2e8f0" font-size="20" font-weight="600" text-anchor="start">Cellule node B</text>
   <text x="220" y="317" fill="#e2e8f0" font-size="19" font-weight="600" text-anchor="middle">Owns alice</text>
   <text x="220" y="341" fill="#94a3b8" font-size="14" font-weight="400" text-anchor="middle">Cell code + SQLite state</text>
   <text x="660" y="317" fill="#e2e8f0" font-size="19" font-weight="600" text-anchor="middle">Owns bob</text>

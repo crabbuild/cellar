@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import net from 'node:net';
 import WebSocket from 'ws';
@@ -8,10 +8,10 @@ const CHUNK = 32 * 1024;
 
 export const stats = {opened: 0, closed: 0, active: 0, tx: 0, rx: 0, failures: 0};
 
-// Carry native Cellar peer bytes; ownership, framing and durability stay in Rust.
+// Carry native Cellule peer bytes; ownership, framing and durability stay in Rust.
 export function tunnel(tcp, target, {index, origin, token}) {
   // Small response fragments must leave immediately. Nagle on this accepted
-  // socket otherwise waits for delayed ACKs, even though Cellar's sockets and
+  // socket otherwise waits for delayed ACKs, even though Cellule's sockets and
   // the WebSocket connection already disable it.
   tcp.setNoDelay(true);
   if (target === index) {
@@ -26,7 +26,7 @@ export function tunnel(tcp, target, {index, origin, token}) {
 
   tcp.pause();
   const ws = new WebSocket(`${origin.replace('https:', 'wss:')}/peer/node${target}`, {
-    headers: {'User-Agent': 'cellar-counter-benchmark/1.0', Authorization: `Bearer ${token}`},
+    headers: {'User-Agent': 'cellule-counter-benchmark/1.0', Authorization: `Bearer ${token}`},
     perMessageDeflate: false,
     maxPayload: WINDOW,
     handshakeTimeout: 15000,

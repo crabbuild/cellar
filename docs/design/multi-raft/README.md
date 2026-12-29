@@ -1,10 +1,10 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Multi-Raft
 
 Purpose: Acknowledge writes from a majority of three nodes, without waiting for the object store.
 
-Status: **Experimental** · [Usage](#write-a-replicated-class) · [Example](../../../examples/raft-counter/README.md) · [Code](../../../crates/cellar/durability/raft/hosting.rs)
+Status: **Experimental** · [Usage](#write-a-replicated-class) · [Example](../../../examples/raft-counter/README.md) · [Code](../../../crates/cellule/durability/raft/hosting.rs)
 
 A replicated class keeps every cell on three nodes. A leader runs your code, and a
 majority stores the result on disk before the client gets a reply. If a node stops, the
@@ -28,7 +28,7 @@ Groups are independent: each has its own leader, log and voters.
 Choose quorum when a short failover and reads from several nodes are worth three full
 copies. Keep the default when you have many large cells, or want the simplest operation.
 
-> Interfaces and stored formats can change, and Cellar's authors have not qualified
+> Interfaces and stored formats can change, and Cellule's authors have not qualified
 > quorum durability for production.
 
 ## Write a replicated class
@@ -37,7 +37,7 @@ Register named commands and queries. A command is one synchronous SQLite transac
 that runs on the leader:
 
 ```rust
-use cellar::sdk::RaftClass;
+use cellule::sdk::RaftClass;
 
 let counter = RaftClass::new("Counter", 1, [21; 32])?
     .initializer([24; 32], |_, sql| {
@@ -140,7 +140,7 @@ You configure groups in Rust. There are no environment variables for them.
 
 1. Give each of three nodes a private address, a disk that survives restarts, and a
    TLS certificate for its Raft traffic.
-2. Register the class in your [`Application`](../../../crates/cellar/application/README.md).
+2. Register the class in your [`Application`](../../../crates/cellule/application/README.md).
 3. Fill in `RaftCellsConfig`: the namespace, its first groups, the peers and the limits.
 4. Call `NodeRaft::new(&node).start_raft_cells(config, services)` on each node.
 
@@ -165,8 +165,8 @@ is a starting point. To add and remove nodes in production, use a
 
 - Three full copies of each cell use three times the disk of one copy.
 - A transaction covers one cell, also when two cells share a group.
-- Cellar does not convert existing cells to Raft. A namespace has one durability mode.
-- Not every feature works on a group. [What a group refuses](primitives.md#what-cellar-refuses) lists
+- Cellule does not convert existing cells to Raft. A namespace has one durability mode.
+- Not every feature works on a group. [What a group refuses](primitives.md#what-cellule-refuses) lists
   them.
 
 ## Decisions
@@ -192,8 +192,8 @@ is a starting point. To add and remove nodes in production, use a
 
 | Concern | Source |
 | --- | --- |
-| Classes, commands and queries | [class.rs](../../../crates/cellar/application/consensus/class.rs) |
-| Handles, options and receipts | [group_client](../../../crates/cellar/application/consensus/group_client/mod.rs) |
-| Types for hosts and operators | [hosting.rs](../../../crates/cellar/durability/raft/hosting.rs) |
-| Consensus rules without I/O | [consensus.rs](../../../crates/cellar-logic/consensus.rs) |
-| Log, network and storage | [durability/raft](../../../crates/cellar/durability/raft/README.md) |
+| Classes, commands and queries | [class.rs](../../../crates/cellule/application/consensus/class.rs) |
+| Handles, options and receipts | [group_client](../../../crates/cellule/application/consensus/group_client/mod.rs) |
+| Types for hosts and operators | [hosting.rs](../../../crates/cellule/durability/raft/hosting.rs) |
+| Consensus rules without I/O | [consensus.rs](../../../crates/cellule-logic/consensus.rs) |
+| Log, network and storage | [durability/raft](../../../crates/cellule/durability/raft/README.md) |

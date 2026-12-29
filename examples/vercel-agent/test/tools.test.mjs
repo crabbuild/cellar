@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -92,7 +92,7 @@ test("read, calculation and local note tools checkpoint their exact results", as
 });
 
 test("downstream ticket idempotency survives service restart and rejects key reuse with changed arguments", async () => {
-  const root = await mkdtemp(join(tmpdir(), "cellar-ticket-"));
+  const root = await mkdtemp(join(tmpdir(), "cellule-ticket-"));
   const key = "a".repeat(64);
   try {
     let store = ticketStore(join(root, "tickets.sqlite"));

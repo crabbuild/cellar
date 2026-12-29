@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Store-outage evidence, lifecycle cleanup and shared runner regressions."""
 import copy
@@ -33,7 +33,7 @@ def fixture(adapter='raft', durability='s3'):
     config = {'format': 1, 'target': 'object-store', 'pause_ms': 10, 'max_pause_ms': 500,
               'interval_ms': 1000, 'start_after_seconds': 0, 'stop_before_seconds': 0, 'max_start_lateness_ms': 100}
     report = {'adapter': adapter, 'profile': profile, 'scenario': 's3-outage', 'fault_profile': config,
-              'fault_profile_sha256': input_digest(config), 'run_id': 'owned', 'prefix': 'cellar-mr14-owned',
+              'fault_profile_sha256': input_digest(config), 'run_id': 'owned', 'prefix': 'cellule-mr14-owned',
               'measurement': {'started_monotonic_seconds': 100, 'elapsed_seconds': 1},
               'store_recovery_verified_monotonic_seconds': 101.1}
     events = []
@@ -208,7 +208,7 @@ class Control:
         self.closed = False
 
     def __call__(self, *args):
-        assert args[-1] == 'cellar-mr14-owned-store'
+        assert args[-1] == 'cellule-mr14-owned-store'
         self.actions.append(args[0])
         if args[0] == 'inspect':
             return json.dumps(self.state)

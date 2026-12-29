@@ -1,6 +1,6 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-"""PydanticAI tool calls checkpointed by Cellar storage and durable alarms."""
+"""PydanticAI tool calls checkpointed by Cellule storage and durable alarms."""
 import asyncio
 from copy import deepcopy
 import json
@@ -10,8 +10,8 @@ import re
 import sys
 from typing import Annotated
 
-from cellar import Conflict, Response, ValidationError as CellarValidationError
-from cellar_filesystem_tools import FilesystemTools, filesystem_tool_refusal, validate_filesystem_checkpoint
+from cellule import Conflict, Response, ValidationError as CelluleValidationError
+from cellule_filesystem_tools import FilesystemTools, filesystem_tool_refusal, validate_filesystem_checkpoint
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from pydantic_ai import Agent, CallDeferred, DeferredToolRequests, DeferredToolResults
 from pydantic_ai.messages import (
@@ -161,7 +161,7 @@ def make_agent(model):
     @agent.tool_plain
     async def save_note(text: Annotated[str, Field(min_length=1, max_length=1000)]) -> str:
         """Save a note in this agent's durable notebook."""
-        # No side effect here. Cellar commits the intent before executing it.
+        # No side effect here. Cellule commits the intent before executing it.
         raise CallDeferred
 
     @agent.tool_plain
@@ -216,7 +216,7 @@ async def model_step(state):
         if model == "demo":
             return await make_agent(FunctionModel(demo_model)).run(prompt, **arguments)
         # Own and close the provider client inside this invocation. No global
-        # client, hidden event loop, background worker or retained Cellar context.
+        # client, hidden event loop, background worker or retained Cellule context.
         from openai import AsyncOpenAI
         from pydantic_ai.models.openai import OpenAIChatModel
         from pydantic_ai.providers.openai import OpenAIProvider
@@ -251,11 +251,11 @@ async def checkpoint(ctx, snapshot, state, *, filesystem_checks=(), filesystem_m
 
 async def fetch(request, ctx):
     if request.path == "/health" and request.method == "GET":
-        response = Response.json({"framework": "pydantic-ai", "model": os.environ.get("CELLAR_AGENT_MODEL", "demo"),
+        response = Response.json({"framework": "pydantic-ai", "model": os.environ.get("CELLULE_AGENT_MODEL", "demo"),
                                   "free_threaded": "t" in sys.abiflags, "gil_enabled": sys._is_gil_enabled()})
-        # `cellar supervise` accepts an answer only from the process it started.
-        if instance := os.environ.get("CELLAR_SUPERVISOR_INSTANCE"):
-            response.headers.append(("x-cellar-supervisor-instance", instance))
+        # `cellule supervise` accepts an answer only from the process it started.
+        if instance := os.environ.get("CELLULE_SUPERVISOR_INSTANCE"):
+            response.headers.append(("x-cellule-supervisor-instance", instance))
         return response
     parts = request.path.strip("/").split("/")
     if len(parts) != 2 or parts[0] != "agents" or not NAME.fullmatch(parts[1]):
@@ -281,7 +281,7 @@ class DurableAgent:
                 if snapshot.value["request"] != start:
                     return Response.json({"error": "name already used for a different request"}, 409)
             else:
-                model = os.environ.get("CELLAR_AGENT_MODEL", "demo")
+                model = os.environ.get("CELLULE_AGENT_MODEL", "demo")
                 state = {"format": 1, "configuration": configuration(model), "request": start, "model": model,
                          "phase": "model", "steps": 0, "attempts": 0,
                          "history": [], "calls": [], "results": {}, "notes": {},
@@ -376,7 +376,7 @@ class DurableAgent:
             except Exception as error:
                 refusal = filesystem_tool_refusal(error) if effects else None
                 if refusal is None:
-                    if isinstance(error, CellarValidationError):
+                    if isinstance(error, CelluleValidationError):
                         await checkpoint(ctx, snapshot, finish(deepcopy(snapshot.value), "failed", "checkpoint_limit"))
                         return
                     raise
@@ -384,7 +384,7 @@ class DurableAgent:
                 state["results"][call["id"]] = refusal
                 try:
                     await checkpoint(ctx, snapshot, state)
-                except CellarValidationError:
+                except CelluleValidationError:
                     # Even a refusal can exceed a full journal. Preserve its
                     # prior decisions/receipts and use the reserved terminal
                     # checkpoint instead of retrying this tool indefinitely.

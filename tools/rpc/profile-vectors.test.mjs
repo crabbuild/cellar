@@ -1,10 +1,10 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
 import { fromJson, toJson } from "@bufbuild/protobuf";
-import { ProfileRegistration } from "./fixtures/profile-generated/javascript/profile_cellar.js";
+import { ProfileRegistration } from "./fixtures/profile-generated/javascript/profile_cellule.js";
 import { canonical, corpus, schemas } from "./profile/vectors.mjs";
 
 test("the live-profile corpus exercises every generated method and codec", async () => {
@@ -13,7 +13,7 @@ test("the live-profile corpus exercises every generated method and codec", async
   assert.deepEqual(new Set(vectors.map(vector => vector.method)), new Set(Object.keys(schemas)));
   for (const vector of vectors) {
     const schema = schemas[vector.method];
-    const rule = ProfileRegistration.methods[`cellar.rpc.conformance.v1.Profile/${vector.method}`];
+    const rule = ProfileRegistration.methods[`cellule.rpc.conformance.v1.Profile/${vector.method}`];
     const input = fromJson(schema, vector.json);
     const bytes = rule.encodeRequest(input);
     assert.deepEqual([...bytes], vector.bytes, vector.id);

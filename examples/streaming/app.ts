@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import {
   jsonResponse,
@@ -12,7 +12,7 @@ import {
   type FetchOutput,
   type Request,
   type WebSocketMessage,
-} from "@cellar/sdk";
+} from "@cellule/sdk";
 
 /** A finite progress feed; each yield is one event, not a buffered response. */
 async function* progress() {
@@ -70,7 +70,7 @@ export class Room implements Cell {
 
 export const cells = { Room };
 
-/** Both embedded V8 and Node run these same Cellar SDK contracts. */
+/** Both embedded V8 and Node run these same Cellule SDK contracts. */
 export async function fetch(req: Request, ctx: Context): Promise<FetchOutput> {
   const path = req.url.split("?")[0].replace(/^https?:\/\/[^/]+/, "");
 

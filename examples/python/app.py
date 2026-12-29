@@ -1,6 +1,6 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-"""Durable Python counter. Cellar owns storage, routing and recovery."""
+"""Durable Python counter. Cellule owns storage, routing and recovery."""
 import hashlib
 import asyncio
 import os
@@ -8,7 +8,7 @@ import sys
 import numpy as np
 from typing_inspection.introspection import get_literal_values
 from typing import Literal
-from cellar import Conflict, Response
+from cellule import Conflict, Response
 from pydantic import BaseModel, Field, ValidationError
 
 
@@ -23,14 +23,14 @@ async def fetch(request, ctx):
             return (values @ values.T).tolist()
         matrix, checksum = await asyncio.gather(
             asyncio.to_thread(numerical_work),
-            asyncio.to_thread(lambda: hashlib.sha256(b"cellar").hexdigest()))
+            asyncio.to_thread(lambda: hashlib.sha256(b"cellule").hexdigest()))
         assert list(get_literal_values(Literal["durable", "python"])) == ["durable", "python"]
         return Response.json({"matrix": matrix, "sha256": checksum, "numpy": np.__version__})
     if request.path == "/health":
-        response = Response.json({"runtime": "cpython", "sha256": hashlib.sha256(b"cellar").hexdigest(),
+        response = Response.json({"runtime": "cpython", "sha256": hashlib.sha256(b"cellule").hexdigest(),
                                   "free_threaded": "t" in sys.abiflags, "gil_enabled": sys._is_gil_enabled()})
-        if instance := os.environ.get("CELLAR_SUPERVISOR_INSTANCE"):
-            response.headers.append(("x-cellar-supervisor-instance", instance))
+        if instance := os.environ.get("CELLULE_SUPERVISOR_INSTANCE"):
+            response.headers.append(("x-cellule-supervisor-instance", instance))
         return response
     if request.path.startswith("/counters/"):
         name = request.path.split("/")[2]

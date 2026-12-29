@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 """Drive the installed CLI against a private native host and restart the process."""
 
 import argparse
@@ -32,7 +32,7 @@ def serve(host, directory, env, *, crash=False):
                 if not poller.select(600):
                     raise TimeoutError("sandbox host did not start")
             url = process.stdout.readline().strip()
-            scheme = "https" if "CELLAR_SANDBOX_TLS_BIND" in env else "http"
+            scheme = "https" if "CELLULE_SANDBOX_TLS_BIND" in env else "http"
             if not url.startswith(f"{scheme}://127.0.0.1:"):
                 raise RuntimeError(f"expected loopback endpoint, got {url!r}")
             yield url
@@ -45,7 +45,7 @@ def serve(host, directory, env, *, crash=False):
                 expected_exit = -signal.SIGKILL
         finally:
             if not expected_exit and process.poll() is None:
-                process.send_signal(signal.SIGTERM if "CELLAR_SANDBOX_TOKEN_FILE" in env else signal.SIGINT)
+                process.send_signal(signal.SIGTERM if "CELLULE_SANDBOX_TOKEN_FILE" in env else signal.SIGINT)
             try:
                 process.wait(timeout=60)
             except subprocess.TimeoutExpired:
@@ -65,8 +65,8 @@ def check_tls(host, directory, node, root, token, rotate, full):
     ], check=True, capture_output=True, timeout=15)
     context = ssl.create_default_context(cafile=str(cert))
     context.minimum_version = ssl.TLSVersion.TLSv1_3
-    secure = dict(node, CELLAR_SANDBOX_TLS_BIND="127.0.0.1:0",
-                  CELLAR_SANDBOX_TLS_CERT_FILE=str(cert), CELLAR_SANDBOX_TLS_KEY_FILE=str(key))
+    secure = dict(node, CELLULE_SANDBOX_TLS_BIND="127.0.0.1:0",
+                  CELLULE_SANDBOX_TLS_CERT_FILE=str(cert), CELLULE_SANDBOX_TLS_KEY_FILE=str(key))
     with serve(host, directory, secure) as endpoint:
         url = urlsplit(endpoint)
 
@@ -109,13 +109,13 @@ def run(cli, host, root, worker):
     cache = root / "cache"
     cache.mkdir(mode=0o700)
     token = secrets.token_hex(32)
-    env = dict(os.environ, CELLAR_SANDBOX_TOKEN=token)
-    env.pop("CELLAR_SANDBOX_KEY", None)
-    env.pop("CELLAR_SANDBOX_WORKER", None)
-    node = dict(env, CELLAR_SANDBOX_KEY=secrets.token_hex(32), CELLAR_UNKERNEL_CACHE=str(cache))
+    env = dict(os.environ, CELLULE_SANDBOX_TOKEN=token)
+    env.pop("CELLULE_SANDBOX_KEY", None)
+    env.pop("CELLULE_SANDBOX_WORKER", None)
+    node = dict(env, CELLULE_SANDBOX_KEY=secrets.token_hex(32), CELLULE_UNKERNEL_CACHE=str(cache))
     if worker:
-        node["CELLAR_SANDBOX_WORKER"] = str(worker)
-    service = host.name == "cellar-sandboxd"
+        node["CELLULE_SANDBOX_WORKER"] = str(worker)
+    service = host.name == "cellule-sandboxd"
     def rotate(permissions, credential=token):
         grant = {"subject": "alice", "cell": "project",
                  "token_sha256": hashlib.sha256(credential.encode()).hexdigest(),
@@ -127,7 +127,7 @@ def run(cli, host, root, worker):
     if service:
         assert worker
         rotate(full)
-        node["CELLAR_SANDBOX_GRANTS_FILE"] = str(root / "grants")
+        node["CELLULE_SANDBOX_GRANTS_FILE"] = str(root / "grants")
     directory = root / "cells"
     data = bytes(range(256)) * 384
     source = root / "source"
@@ -137,7 +137,7 @@ def run(cli, host, root, worker):
         result = subprocess.run(
             [cli, "sandbox", "--endpoint", url, *args], cwd=ROOT,
             capture_output=True, text=True, timeout=100,
-            env=env if authorized else dict(env, CELLAR_SANDBOX_TOKEN="wrong"),
+            env=env if authorized else dict(env, CELLULE_SANDBOX_TOKEN="wrong"),
         )
         if refused:
             if result.returncode == 0:
@@ -148,7 +148,7 @@ def run(cli, host, root, worker):
         return json.loads(result.stdout)
 
     with serve(host, directory, node) as url:
-        if probe := os.environ.get("CELLAR_COMPONENT_PROBE"):
+        if probe := os.environ.get("CELLULE_COMPONENT_PROBE"):
             subprocess.run([probe, url], cwd=ROOT, env=env, check=True, timeout=120)
         call("create", "main", authorized=False, refused=True)
         first = call("create", "main")
@@ -184,19 +184,19 @@ def run(cli, host, root, worker):
     if worker:
         # A missing executable must not silently route any guest work to
         # the host process. Metadata and the committed generation survive.
-        unavailable = dict(node, CELLAR_SANDBOX_WORKER=str(root / "absent"))
+        unavailable = dict(node, CELLULE_SANDBOX_WORKER=str(root / "absent"))
         with serve(host, directory, unavailable) as url:
             call("exec", "main", "--", "true", refused=True)
             call("upload", "main", source, "/tmp/item", refused=True)
             call("download", "main", "/tmp/item", root / "lost", refused=True)
             assert not (root / "lost").exists()
             assert call("inspect", "main")["generation"] == 1
-    for key in ("CELLAR_SANDBOX_TOKEN", "CELLAR_SANDBOX_KEY"):
+    for key in ("CELLULE_SANDBOX_TOKEN", "CELLULE_SANDBOX_KEY"):
         path = root / key
         path.write_text(node.pop(key) + "\n")
         path.chmod(0o600)
         node[key + "_FILE"] = str(path)
-    node["CELLAR_SANDBOX_KERNEL"] = str(ROOT / "tools/qualification/unkernel/unkernel.wasm")
+    node["CELLULE_SANDBOX_KERNEL"] = str(ROOT / "tools/qualification/unkernel/unkernel.wasm")
     with serve(host, directory, node) as url:
         assert call("inspect", "main")["generation"] == 1
         for name, expected in [("main", data), ("branch", b"changed\n")]:
@@ -231,7 +231,7 @@ def run(cli, host, root, worker):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--cli", type=Path, default=ROOT / "target/debug/cellar")
+    parser.add_argument("--cli", type=Path, default=ROOT / "target/debug/cellule")
     parser.add_argument("--host", type=Path, default=ROOT / "target/debug/examples/unkernel-sandbox")
     parser.add_argument("--worker", type=Path, help="run in a fresh process per command and transfer")
     args = parser.parse_args()

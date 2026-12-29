@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Transactional outbox
 
@@ -7,7 +7,7 @@ Save an order and the promise to publish it in one transaction.
 ## Run it
 
 ```sh
-cargo run -p cellar-main --bin cellar --locked -- \
+cargo run -p cellule --bin cellule --locked -- \
   dev examples/transactional-outbox/project.json
 ```
 
@@ -80,6 +80,6 @@ sequenceDiagram
 | --- | --- |
 | Consumers | Deduplicate by the event's key. Delivery is at least once. |
 | Growth | Delete sent rows after your clients stop retrying. A retry after that creates the order again. |
-| Less code | [Durable streams](../durable-streams/README.md) commits events with `tx.emit`, and Cellar delivers them. |
+| Less code | [Durable streams](../durable-streams/README.md) commits events with `tx.emit`, and Cellule delivers them. |
 
 Read [event delivery](../../docs/26-event-delivery.md) for the guarantees.

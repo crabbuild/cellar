@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 """Closed-loop RF3 counter benchmark with a single writer per persistent cell."""
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, wait

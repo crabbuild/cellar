@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """The harness must reject a successful process exit without a drain proof."""
 
@@ -83,9 +83,9 @@ class CoreDiagnosticsTests(unittest.TestCase):
                 with mock.patch("run.command") as command:
                     harness.start_node(0, "private-bucket", "fleet")
                 arguments = command.call_args.args
-                self.assertIn(f"CELLAR_PERF_LOG_LEVEL={level}", arguments)
-                self.assertIn("CELLAR_PERF_DURABILITY=fleet", arguments)
-                self.assertEqual(arguments[arguments.index("--entrypoint") + 1], "cellar-perf-cells")
+                self.assertIn(f"CELLULE_PERF_LOG_LEVEL={level}", arguments)
+                self.assertIn("CELLULE_PERF_DURABILITY=fleet", arguments)
+                self.assertEqual(arguments[arguments.index("--entrypoint") + 1], "cellule-perf-cells")
 
 
 class ShutdownProofTests(unittest.TestCase):

@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Packaging must capture and deploy the same Cargo profile and Python ABI."""
 import contextlib
@@ -41,7 +41,7 @@ class PackageProfiles(unittest.TestCase):
                     root = Path(directory).resolve()
                     prefix, target = root / "environment", root / "target"
                     example = package_example.ROOT / "examples/python-fastapi"
-                    binary = "cellar-python-fastapi"
+                    binary = "cellule-python-fastapi"
                     selected = profile or "dev"
                     artifact = target / ("debug" if selected == "dev" else selected) / binary
                     interpreter = prefix / "runtime" / runtime / "python"
@@ -65,7 +65,7 @@ class PackageProfiles(unittest.TestCase):
                         if command[:2] == ["cargo", "build"] and binary in command:
                             self.assertEqual(command[command.index("--profile") + 1], selected)
                             self.assertEqual(kwargs["env"]["PYO3_PYTHON"], str(interpreter))
-                            self.assertNotIn("CELLAR_PYTHON_INVENTORY", kwargs["env"])
+                            self.assertNotIn("CELLULE_PYTHON_INVENTORY", kwargs["env"])
                             artifact.parent.mkdir(parents=True)
                             artifact.write_text(runtime)
                         elif len(command) > 2 and command[1].endswith("environment.py"):
@@ -80,7 +80,7 @@ class PackageProfiles(unittest.TestCase):
                                 Path(command[command.index("--output") + 1]).write_text("{}")
                             elif command[2] == "bundle":
                                 Path(command[command.index("--output") + 1]).write_bytes(b"archive")
-                        elif command[0] == str(target / "debug/cellar"):
+                        elif command[0] == str(target / "debug/cellule"):
                             config = json.loads(Path(command[2]).read_text())
                             self.assertEqual(config["profile"], selected)
                             self.assertEqual(config["primary"]["application_version"], "test-v2")
@@ -94,7 +94,7 @@ class PackageProfiles(unittest.TestCase):
                     if profile is not None:
                         argv.extend(["--profile", profile])
                     ignored = root / "ignored-target"
-                    with patch.dict(os.environ, CARGO_TARGET_DIR=str(ignored), CELLAR_PYTHON_INVENTORY="stale"), \
+                    with patch.dict(os.environ, CARGO_TARGET_DIR=str(ignored), CELLULE_PYTHON_INVENTORY="stale"), \
                             patch.object(sys, "argv", argv), \
                             patch.object(subprocess, "check_output", side_effect=output), \
                             patch.object(subprocess, "run", side_effect=run), contextlib.redirect_stdout(io.StringIO()):

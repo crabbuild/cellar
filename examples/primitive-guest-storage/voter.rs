@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::raft::hosting::{HostRaft, RaftNamespaceRegistration};
-use cellar::{
+use cellule::raft::hosting::{HostRaft, RaftNamespaceRegistration};
+use cellule::{
     engine_api::WorkerConfigOptions,
     fleet::LoadedDeployment,
     sdk::{
@@ -10,7 +10,7 @@ use cellar::{
         Application, DeploymentGraph, Host,
     },
 };
-use cellar_primitive_coverage::{
+use cellule_primitive_coverage::{
     configuration::{self, Config, Mode, Namespace, Target, INITIAL_VOTERS},
     guest_storage_observe::{self, AdmissionProbe, AdmissionUsage, BindingObservation},
     managed, queue, unmanaged,
@@ -39,10 +39,10 @@ enum Diagnostic {
 }
 
 const DIAGNOSTICS: [(&str, Diagnostic); 4] = [
-    ("CELLAR_PRIMITIVE_GUEST_SQL_BINDING", Diagnostic::Sql),
-    ("CELLAR_PRIMITIVE_GUEST_QUEUE_BINDING", Diagnostic::Queue),
-    ("CELLAR_PRIMITIVE_GUEST_NAMED_BINDING", Diagnostic::Named),
-    ("CELLAR_PRIMITIVE_GUEST_ALARM", Diagnostic::Alarm),
+    ("CELLULE_PRIMITIVE_GUEST_SQL_BINDING", Diagnostic::Sql),
+    ("CELLULE_PRIMITIVE_GUEST_QUEUE_BINDING", Diagnostic::Queue),
+    ("CELLULE_PRIMITIVE_GUEST_NAMED_BINDING", Diagnostic::Named),
+    ("CELLULE_PRIMITIVE_GUEST_ALARM", Diagnostic::Alarm),
 ];
 
 /// Every namespace the voter opens and the class that serves it.
@@ -161,7 +161,7 @@ impl Voter {
                 );
             }
         }
-        let admission_probe = probe_enabled("CELLAR_PRIMITIVE_GUEST_ADMISSION_PROBE")?;
+        let admission_probe = probe_enabled("CELLULE_PRIMITIVE_GUEST_ADMISSION_PROBE")?;
         ensure!(
             !admission_probe || diagnostic == Some(Diagnostic::Named),
             "the guest admission probe requires the named binding diagnostic"

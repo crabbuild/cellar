@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 import { ArrowRight, Box, Braces, Network, CodeXml } from "lucide-react";
 import { navGroups, type Scene } from "@/lib/model";
 

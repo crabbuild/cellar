@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 """Exercise a local restart or transfer a synthetic test cell between Linux runners."""
 
 import argparse
@@ -44,7 +44,7 @@ def check(binary, kernel, parent, export=None, restore=None, peer=None):
                 [binary, "checkpoint", action, storage, path, *material, kernel],
                 cwd=root, capture_output=True, timeout=300,
                 env={"PATH": str(empty), "TMPDIR": str(root),
-                     "CELLAR_UNKERNEL_CACHE": str(root / "cache")},
+                     "CELLULE_UNKERNEL_CACHE": str(root / "cache")},
             )
             if error:
                 if result.returncode == 0 or error not in result.stderr:
@@ -72,7 +72,7 @@ def check(binary, kernel, parent, export=None, restore=None, peer=None):
                 )
                 observed = json.loads(result.stdout)
                 if observed["original"] != marker:
-                    raise RuntimeError("WasmKernel did not recover Cellar's process")
+                    raise RuntimeError("WasmKernel did not recover Cellule's process")
                 new = observed["successor"]
                 if (new["pid"] <= 1 or new["pid"] == marker["pid"] or
                         not uuid.UUID(new["marker"]).int or new["marker"] == marker["marker"]):

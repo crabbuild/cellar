@@ -18,10 +18,10 @@ test("recovery bucket names stay within S3 limits and isolate scenarios", () => 
     assert.notEqual(first, second);
     assert.equal(
       storeEnvironment("data", {
-        CELLAR_AI_STORE: "s3",
-        CELLAR_BUCKET: first,
+        CELLULE_AI_STORE: "s3",
+        CELLULE_BUCKET: first,
         S3_ENDPOINT: "http://127.0.0.1:19000",
-      }).CELLAR_BUCKET,
+      }).CELLULE_BUCKET,
       first,
     );
   }
@@ -29,43 +29,45 @@ test("recovery bucket names stay within S3 limits and isolate scenarios", () => 
 
 test("local mode uses its private development store", () => {
   const env = storeEnvironment("data", {
-    CELLAR_INTERNAL_DEV_STORE: "/other/store",
+    CELLULE_INTERNAL_DEV_STORE: "/other/store",
   });
-  assert.equal(env.CELLAR_INTERNAL_DEV_STORE, resolve("data/bucket.sqlite"));
-  assert.equal(env.CELLAR_DURABILITY, "bucket");
+  assert.equal(env.CELLULE_INTERNAL_DEV_STORE, resolve("data/bucket.sqlite"));
+  assert.equal(env.CELLULE_DURABILITY, "bucket");
 });
 
 test("S3 mode removes an inherited local-store override and preserves credentials", () => {
   const source = {
-    CELLAR_AI_STORE: "s3",
-    CELLAR_BUCKET: "agent-test",
+    CELLULE_AI_STORE: "s3",
+    CELLULE_BUCKET: "agent-test",
     S3_ENDPOINT: "http://127.0.0.1:19000",
     AWS_ACCESS_KEY_ID: "test-access",
     AWS_SECRET_ACCESS_KEY: "test-secret",
-    CELLAR_INTERNAL_DEV_STORE: "/other/store",
+    CELLULE_INTERNAL_DEV_STORE: "/other/store",
   };
   const env = storeEnvironment("data", source);
-  assert.equal(Object.hasOwn(env, "CELLAR_INTERNAL_DEV_STORE"), false);
-  assert.equal(env.CELLAR_BUCKET, "agent-test");
+  assert.equal(Object.hasOwn(env, "CELLULE_INTERNAL_DEV_STORE"), false);
+  assert.equal(env.CELLULE_BUCKET, "agent-test");
   assert.equal(env.AWS_SECRET_ACCESS_KEY, source.AWS_SECRET_ACCESS_KEY);
   assert.equal(env.AWS_REGION, "us-east-1");
-  assert.equal(source.CELLAR_INTERNAL_DEV_STORE, "/other/store");
+  assert.equal(source.CELLULE_INTERNAL_DEV_STORE, "/other/store");
 });
 
 test("incomplete or invalid S3 configuration refuses to fall back to local storage", () => {
   for (const value of [
     {},
-    { CELLAR_BUCKET: "agent-test" },
-    { CELLAR_BUCKET: "../unsafe", S3_ENDPOINT: "http://127.0.0.1:19000" },
-    { CELLAR_BUCKET: "agent-test", S3_ENDPOINT: "file:///tmp/store" },
+    { CELLULE_BUCKET: "agent-test" },
+    { CELLULE_BUCKET: "../unsafe", S3_ENDPOINT: "http://127.0.0.1:19000" },
+    { CELLULE_BUCKET: "agent-test", S3_ENDPOINT: "file:///tmp/store" },
     {
-      CELLAR_BUCKET: "agent-test",
+      CELLULE_BUCKET: "agent-test",
       S3_ENDPOINT: "http://user:password@127.0.0.1:19000",
     },
   ]) {
     assert.throws(() =>
-      storeEnvironment("data", { CELLAR_AI_STORE: "s3", ...value }),
+      storeEnvironment("data", { CELLULE_AI_STORE: "s3", ...value }),
     );
   }
-  assert.throws(() => storeEnvironment("data", { CELLAR_AI_STORE: "unknown" }));
+  assert.throws(() =>
+    storeEnvironment("data", { CELLULE_AI_STORE: "unknown" }),
+  );
 });

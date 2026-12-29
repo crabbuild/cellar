@@ -1,18 +1,18 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
-<img src="packages/console/public/cellar-icon.png" alt="Cellar logo" width="72" height="72" />
+<img src="packages/console/public/cellule-icon.png" alt="Cellule logo" width="72" height="72" />
 
-# Cellar
+# Cellule
 
 Build applications around durable business cells.
 
 Give each account, cart, room or workflow its own SQLite state and its own code.
-You write the business logic. Cellar finds the cell's owner, proves its writes
+You write the business logic. Cellule finds the cell's owner, proves its writes
 durable, and recovers it on another node after a failure.
 
 [Quickstart](#quickstart) · [Write a cell](#write-a-cell) ·
-[How it works](#how-cellar-works) · [Examples](#explore-the-examples) ·
-[Documentation](docs/README.md)
+[How it works](#how-cellule-works) · [Examples](#explore-the-examples) ·
+[Documentation](docs/README.md) · [cellule.dev](https://cellule.dev)
 
 ![A namespace routes business names to separate cells, each with its own SQLite state.](diagram/cells.svg)
 
@@ -33,7 +33,7 @@ You need [rustup](https://rustup.rs), native C/C++ build tools and curl. The
 checkout pins its own Rust toolchain. Start the counter application:
 
 ```sh
-cargo run -p cellar-main --bin cellar --locked -- \
+cargo run -p cellule --bin cellule --locked -- \
   dev examples/native-counter/project.json
 ```
 
@@ -59,7 +59,7 @@ Inside a handler, the context gives access to this cell's storage. This helper
 increments a counter in one transaction:
 
 ```rust
-use cellar::sdk::Context;
+use cellule::sdk::Context;
 
 fn increment(context: &Context) -> anyhow::Result<u64> {
     let storage = context.storage()?;
@@ -81,7 +81,7 @@ Another handler calls the cell by name. The same name always reaches the same
 cell, even after its owner changes:
 
 ```rust
-use cellar::sdk::{Context, Invocation, Output, Registry};
+use cellule::sdk::{Context, Invocation, Output, Registry};
 
 let application = Registry::new(|context: Context, invocation| {
     Box::pin(async move {
@@ -102,12 +102,12 @@ The [complete counter](examples/native-counter/main.rs) also registers the cell.
 | Use | Start here |
 | --- | --- |
 | Rust | [Counter walkthrough](examples/native-counter/README.md) |
-| Python | [Embedded Python](crates/cellar-python/README.md), [FastAPI service](examples/python-fastapi/README.md) |
-| TypeScript or JavaScript | [TypeScript SDK](packages/cellar-sdk/README.md), [embedded V8 and Node.js](crates/cellar-javascript/README.md) |
-| Axum handlers, middleware and OpenAPI | [cellar-axum](crates/cellar-axum/README.md) |
+| Python | [Embedded Python](crates/cellule-python/README.md), [FastAPI service](examples/python-fastapi/README.md) |
+| TypeScript or JavaScript | [TypeScript SDK](packages/cellule-sdk/README.md), [embedded V8 and Node.js](crates/cellule-javascript/README.md) |
+| Axum handlers, middleware and OpenAPI | [cellule-axum](crates/cellule-axum/README.md) |
 | A node inside your own process | [Embedded node](examples/embedded-node/README.md) |
 
-## How Cellar works
+## How Cellule works
 
 | Concept | Meaning |
 | --- | --- |
@@ -118,17 +118,17 @@ The [complete counter](examples/native-counter/main.rs) also registers the cell.
 
 ### Route to the owner
 
-![An application reaches a fleet of Cellar nodes. Nodes route calls to the owner, replicate peer logs, and share object storage.](diagram/architecture.svg)
+![An application reaches a fleet of Cellule nodes. Nodes route calls to the owner, replicate peer logs, and share object storage.](diagram/architecture.svg)
 
-Each cell has one owner at a time. A request can arrive at any node, and Cellar
+Each cell has one owner at a time. A request can arrive at any node, and Cellule
 routes it to the owner. A replacement owner recovers the cell's state and log
 history before it serves the cell.
 
 ### Prove a write before replying
 
-![Cell code commits SQLite changes, Cellar proves durability through peer logs or bucket upload, and the output gate releases success.](diagram/durability.svg)
+![Cell code commits SQLite changes, Cellule proves durability through peer logs or bucket upload, and the output gate releases success.](diagram/durability.svg)
 
-Cellar captures SQLite writes as LTX segments, and an output gate holds the reply
+Cellule captures SQLite writes as LTX segments, and an output gate holds the reply
 until the write is proven durable:
 
 | Durability | A reply waits for |
@@ -142,7 +142,7 @@ A lost reply does not tell the caller whether the write happened. Use a
 
 ### Keep decisions separate from effects
 
-![Cellar's internal architecture: a native application uses the runtime; an actor owns the pure decision core, while adapters connect storage and fleet services to peer logs and object storage.](diagram/internal-architecture.svg)
+![Cellule's internal architecture: a native application uses the runtime; an actor owns the pure decision core, while adapters connect storage and fleet services to peer logs and object storage.](diagram/internal-architecture.svg)
 
 Inside a node, a serial actor owns a pure decision core with no I/O. Adapters run
 the effects it returns and report back. See
@@ -165,11 +165,11 @@ The [example catalog](examples/README.md) lists all of them.
 ## Package and deploy
 
 ```sh
-cargo run -p cellar-main --bin cellar --locked -- \
+cargo run -p cellule --bin cellule --locked -- \
   build examples/native-counter/project.json --output counter-package
 ```
 
-`cellar deploy` publishes the package, and `cellar install` downloads the verified
+`cellule deploy` publishes the package, and `cellule install` downloads the verified
 executable to a node. Follow [packaging and deployment](docs/12-packaging-deployment.md)
 for credentials, storage and rollout.
 
@@ -177,17 +177,17 @@ for credentials, storage and rollout.
 
 | Crate | Purpose |
 | --- | --- |
-| [cellar](crates/cellar/README.md) | Application SDK, production host and CLI |
-| [cellar-axum](crates/cellar-axum/README.md) | Axum handlers, external ingress and OpenAPI |
-| [cellar-python](crates/cellar-python/README.md) | Embedded CPython handlers |
-| [cellar-javascript](crates/cellar-javascript/README.md) | Embedded V8 and Node.js handlers |
-| [cellar-guest](crates/cellar-guest/README.md) | Invocation layer shared by the language adapters |
-| [cellar-container](crates/cellar-container/README.md) | Container and sandbox providers |
-| [cellar-egress](crates/cellar-egress/README.md) | Policy for outbound container traffic |
-| [cellar-admin](crates/cellar-admin/README.md) | Fleet management API and console |
-| [cellar-logic](crates/cellar-logic/README.md) | Pure runtime decisions and state transitions |
-| [cellar-native](crates/cellar-native/README.md) | Values, codecs and web primitives |
-| [cellar-ltx](crates/cellar-ltx/README.md) | SQLite capture, LTX replication and restore |
+| [cellule](crates/cellule/README.md) | Application SDK, production host and CLI |
+| [cellule-axum](crates/cellule-axum/README.md) | Axum handlers, external ingress and OpenAPI |
+| [cellule-python](crates/cellule-python/README.md) | Embedded CPython handlers |
+| [cellule-javascript](crates/cellule-javascript/README.md) | Embedded V8 and Node.js handlers |
+| [cellule-guest](crates/cellule-guest/README.md) | Invocation layer shared by the language adapters |
+| [cellule-container](crates/cellule-container/README.md) | Container and sandbox providers |
+| [cellule-egress](crates/cellule-egress/README.md) | Policy for outbound container traffic |
+| [cellule-admin](crates/cellule-admin/README.md) | Fleet management API and console |
+| [cellule-logic](crates/cellule-logic/README.md) | Pure runtime decisions and state transitions |
+| [cellule-native](crates/cellule-native/README.md) | Values, codecs and web primitives |
+| [cellule-ltx](crates/cellule-ltx/README.md) | SQLite capture, LTX replication and restore |
 
 ## Documentation
 
@@ -198,7 +198,20 @@ guides, runnable examples and interactive simulations.
 Open [docs/index.html](docs/index.html) from a checkout for interactive request,
 write, recovery and shutdown flows.
 
-Cellar is pre-1.0. A release may change configuration and stored formats without a
+### Moving from Cellar
+
+This version of Cellule succeeds Cellar. Use `cellule` for the Cargo package,
+Rust crate, Python module and CLI. JavaScript and TypeScript applications import
+`@cellule/sdk` or `@cellule/cloudflare`. Update project files, regenerate RPC
+bindings and rebuild all application packages together.
+
+Use `CELLULE_*` environment variables and `/.well-known/cellule/health` for
+health checks. Local development starts with fresh state in `.cellule/`.
+Storage identifiers and peer protocols have changed. Keep existing data separate
+and start a new fleet with an empty bucket. Mixed fleets and in-place upgrades
+from Cellar or the original Cellule are unsupported.
+
+Cellule is pre-1.0. A release may change configuration and stored formats without a
 migration path, so read its [release notes](.github/releases) before you upgrade, and
 [production readiness](docs/21-production-readiness.md) before you depend on it.
 

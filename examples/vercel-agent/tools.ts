@@ -1,13 +1,13 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { createHash } from "node:crypto";
 import { tool } from "ai";
 import { z } from "zod";
-import type { Batch, Context, Json } from "@cellar/sdk";
+import type { Batch, Context, Json } from "@cellule/sdk";
 import {
   createFilesystemTools,
   filesystemToolRefusal,
-} from "@cellar/sdk/filesystem-tools";
+} from "@cellule/sdk/filesystem-tools";
 
 const filePath = z.string().min(1).max(4096);
 const fileInteger = z
@@ -343,7 +343,7 @@ export function agentTools(
 
     lookup: tool({
       description:
-        "Read a short reference about Cellar durability, streaming, or tool execution.",
+        "Read a short reference about Cellule durability, streaming, or tool execution.",
       inputSchema: schemas.lookup,
       execute: (args, { toolCallId }) =>
         receipt("lookup", args, toolCallId, async () => ({
@@ -351,7 +351,7 @@ export function agentTools(
             topic: args.topic,
             text: {
               durability:
-                "Cellar checkpoints model decisions before tools. Local effects and receipts commit atomically. Alarms resume unfinished work.",
+                "Cellule checkpoints model decisions before tools. Local effects and receipts commit atomically. Alarms resume unfinished work.",
               streaming:
                 "Live text is provisional until checkpointed. Reloads read durable state. Reconnection does not start another agent.",
               tools:

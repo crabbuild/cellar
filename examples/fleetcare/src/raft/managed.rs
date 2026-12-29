@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Fleet-managed namespaces: provisioning, per-boot host preparation,
 //! capacity attestation, first-group startup and the operator console.
@@ -7,9 +7,9 @@ use super::configuration::{
 };
 use super::Namespace;
 use anyhow::{ensure, Context as _, Result};
-use cellar::fleet::management::*;
-use cellar::raft::hosting::*;
-use cellar::sdk::{consensus::*, Application, ExecutionDomain};
+use cellule::fleet::management::*;
+use cellule::raft::hosting::*;
+use cellule::sdk::{consensus::*, Application, ExecutionDomain};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
@@ -122,7 +122,7 @@ pub async fn prepare(
     let declarations = namespaces(&config, &fleet, native.application.as_ref())?;
     // A retained restart keeps its registered node and disk and publishes a
     // fresh process generation. Discovery fences the previous boot.
-    let generation = cellar::machine::random_process_generation();
+    let generation = cellule::machine::random_process_generation();
     let generation = generation
         .get(..32)
         .context("16-byte Raft process generation")?;
@@ -228,7 +228,7 @@ async fn inspect(service: &RaftCells, node: NodeId, revision: u64) -> Result<Raf
         {
             return Ok(observed.view);
         }
-        cellar::asyncrt::sleep(std::time::Duration::from_millis(25)).await;
+        cellule::asyncrt::sleep(std::time::Duration::from_millis(25)).await;
     }
 }
 
@@ -284,9 +284,9 @@ pub async fn console(
     domain: &Arc<ExecutionDomain>,
     service: &RaftCells,
     declarations: &[RaftNamespaceRegistration],
-    application: cellar::protocol::Manifest,
+    application: cellule::protocol::Manifest,
 ) -> Result<axum::Router> {
-    use cellar_admin::{AuditStore, Console, Fleet, FleetInfo, Permission, Principal};
+    use cellule_admin::{AuditStore, Console, Fleet, FleetInfo, Permission, Principal};
     let bucket = config.bucket()?;
     let control = RaftFleetControl::connect(
         domain,
@@ -313,7 +313,7 @@ pub async fn console(
         Permission::FleetStop,
         Permission::FleetMaintenance,
     ];
-    cellar_admin::router(Console {
+    cellule_admin::router(Console {
         domain: domain.clone(),
         fleets: BTreeMap::from([(
             FLEET.to_owned(),
@@ -360,7 +360,7 @@ pub async fn start(config: &Config, domain: &ExecutionDomain, service: &RaftCell
                 Err(error) if retry_group_start(&error) => {
                     // Reattach only the same catalog-authorized history after
                     // an unconfirmed result; each attempt revalidates it.
-                    cellar::asyncrt::sleep(std::time::Duration::from_millis(250)).await;
+                    cellule::asyncrt::sleep(std::time::Duration::from_millis(250)).await;
                 }
                 Err(error) => {
                     return Err(error)

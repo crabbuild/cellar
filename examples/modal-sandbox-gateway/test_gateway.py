@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import asyncio
 import unittest
@@ -10,7 +10,7 @@ import modal
 
 from gateway import PROFILE, Gateway, application
 
-NAME = "cellar-" + "1" * 32
+NAME = "cellule-" + "1" * 32
 PROOF = "2" * 64
 RESOURCE = "sb-test"
 START = {"labels": {}, "env": {}, "entrypoint": None, "internet": False, "lifetime_seconds": 300}
@@ -140,12 +140,12 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.http = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=application(Gateway(self.reservations), "test-key")),
             base_url="http://test", headers={
-                "Authorization": "Bearer test-key", "X-Cellar-Profile": PROFILE, "X-Cellar-Proof": PROOF,
+                "Authorization": "Bearer test-key", "X-Cellule-Profile": PROFILE, "X-Cellule-Proof": PROOF,
             },
         )
         self.addAsyncCleanup(self.http.aclose)
         self.path = f"/v1/sandboxes/{NAME}"
-        self.exact = {"X-Cellar-Resource": RESOURCE}
+        self.exact = {"X-Cellule-Resource": RESOURCE}
 
     async def test_lost_create_reconciles_original_id(self):
         self.api.lost_reply = True
@@ -168,7 +168,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         command = f"{self.path}/exec"
         self.assertEqual((await self.http.post(command, json=EXEC)).status_code, 400)
         self.assertEqual((await self.http.post(command, json=EXEC,
-            headers={"X-Cellar-Resource": "sb-unowned"})).status_code, 409)
+            headers={"X-Cellule-Resource": "sb-unowned"})).status_code, 409)
         self.assertEqual((await self.http.post(command, json=EXEC, headers=self.exact)).json(),
             {"stdout": "AP8=", "stderr": "eA==", "exit_code": 7})
         self.assertEqual(self.api.process.data, b"\0\xff")

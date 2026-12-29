@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Kill a repository owner and recover its activity through a second native node."""
 
@@ -25,24 +25,24 @@ def node(binary, root, name, bucket):
         process = subprocess.Popen(
             [str(binary), "--listen", "127.0.0.1:0", "--internal-listen", "127.0.0.1:0"],
             stdout=output, stderr=output, env={
-                "CELLAR_NATIVE_FLEET": "1",
-                "CELLAR_BUCKET": "cellar-dev",
-                "CELLAR_INTERNAL_DEV_STORE": str(bucket),
-                "CELLAR_TEST_DATA_DIR": str(directory / "runtime"),
-                "CELLAR_NODE": name,
-                "CELLAR_TTL_MS": "2000",
-                "CELLAR_DURABILITY": "bucket",
-                "CELLAR_REBALANCE_INTERVAL_MS": "0",
-                "CELLAR_READY_FLEET_GATE_MS": "0",
-                "CELLAR_TOKIO_THREADS": "2",
-                "CELLAR_SHUTDOWN_TOTAL_MS": "8000",
+                "CELLULE_NATIVE_FLEET": "1",
+                "CELLULE_BUCKET": "cellule-dev",
+                "CELLULE_INTERNAL_DEV_STORE": str(bucket),
+                "CELLULE_TEST_DATA_DIR": str(directory / "runtime"),
+                "CELLULE_NODE": name,
+                "CELLULE_TTL_MS": "2000",
+                "CELLULE_DURABILITY": "bucket",
+                "CELLULE_REBALANCE_INTERVAL_MS": "0",
+                "CELLULE_READY_FLEET_GATE_MS": "0",
+                "CELLULE_TOKIO_THREADS": "2",
+                "CELLULE_SHUTDOWN_TOTAL_MS": "8000",
                 "RUST_LOG": "warn",
             },
         )
 
         def read_origin():
             for line in log.read_text(errors="replace").splitlines():
-                if line.startswith("cellar listening on "):
+                if line.startswith("cellule listening on "):
                     return "http://" + line.split()[3]
             assert process.poll() is None, log.read_text(errors="replace")
             return None
@@ -63,16 +63,16 @@ def node(binary, root, name, bucket):
                     raise
 
 
-def exercise(cellar, binary, root):
+def exercise(cellule, binary, root):
     # The development supervisor stages the native deployment and initializes a
     # unique bucket. It stops before either test node has admitted a repository.
     project = private_project(EXAMPLES / "repository/project.json", root)
-    seed = Host(cellar, project, root)
+    seed = Host(cellule, project, root)
     try:
         seed.ready()
     finally:
         seed.stop()
-    bucket, = (root / ".cellar").glob("*/objects.sqlite3")
+    bucket, = (root / ".cellule").glob("*/objects.sqlite3")
 
     commands = "/repos/alpha/commands"
     activity = "/repos/alpha/activity"
@@ -107,11 +107,11 @@ def exercise(cellar, binary, root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cellar", type=Path, required=True)
+    parser.add_argument("--cellule", type=Path, required=True)
     parser.add_argument("--binary", type=Path, required=True)
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="cellar-repository-recovery-") as temporary:
-        exercise(args.cellar.resolve(), args.binary.resolve(), Path(temporary))
+    with tempfile.TemporaryDirectory(prefix="cellule-repository-recovery-") as temporary:
+        exercise(args.cellule.resolve(), args.binary.resolve(), Path(temporary))
     print("PASS repository activity and command receipt survived owner kill and bucket recovery")
 
 

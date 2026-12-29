@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Fault claims require owned physical injection, exact witnesses and recovery."""
 import json
@@ -25,21 +25,22 @@ def fixture():
               'fault_profile_sha256': input_digest(config), 'run_id': 'owned',
               'measurement': {'started_monotonic_seconds': 100, 'elapsed_seconds': 1}, 'replicas_verified_monotonic_seconds': 101.1}
     state = {'owner': 'owned', 'running': True, 'paused': False}
-    group = Layout(3, 1, 'Workload').group(0)
-    response = {'cell': 0, 'node': 1, 'leader': 1, 'role': 'Leader', 'term': 2,
+    # Cell 1 maps to the group led by node 1, with node 3 as the third voter.
+    group = Layout(3, 1, 'Workload').group(1)
+    response = {'cell': 1, 'node': 1, 'leader': 1, 'role': 'Leader', 'term': 2,
                 'replication': {'group': group['group'], 'incarnation': group['incarnation'], 'term': 2, 'committed': 5,
                                 'members': [{'member': n, 'matched': 3 if n == 3 else 5, 'voter': True} for n in (1, 2, 3)]}}
     events = [
         {'event': 'begin', 'monotonic_seconds': 100.01, 'scheduled_seconds': 0, 'state': state},
         {'event': 'held', 'monotonic_seconds': 100.02, 'state': {**state, 'paused': True}},
-        {'event': 'probe', 'monotonic_seconds': 100.15, 'started_monotonic_seconds': 100.14, 'cell': 0, 'status': 200, 'response': response},
+        {'event': 'probe', 'monotonic_seconds': 100.15, 'started_monotonic_seconds': 100.14, 'cell': 1, 'status': 200, 'response': response},
         {'event': 'release', 'monotonic_seconds': 100.16, 'state': {**state, 'paused': True}},
         {'event': 'released', 'monotonic_seconds': 100.18, 'state': state},
     ]
     events = [{**event, 'order': n, 'cycle': 0} for n, event in enumerate(events, 1)]
     operations = [
-        {'event': 'invoke', 'phase': 'measurement', 'id': 'm:0', 'cell': 0, 'operation': 'command', 'command_id': 'client:2', 'invoke_seconds': .03},
-        {'event': 'complete', 'phase': 'measurement', 'id': 'm:0', 'cell': 0, 'operation': 'command', 'status': 200, 'complete_seconds': .08,
+        {'event': 'invoke', 'phase': 'measurement', 'id': 'm:0', 'cell': 1, 'operation': 'command', 'command_id': 'client:2', 'invoke_seconds': .03},
+        {'event': 'complete', 'phase': 'measurement', 'id': 'm:0', 'cell': 1, 'operation': 'command', 'status': 200, 'complete_seconds': .08,
          'response': {'group': group['group'], 'group_incarnation': group['incarnation'], 'incarnation': '04' * 16, 'term': 2, 'index': 5}},
     ]
     return report, events, operations
@@ -49,7 +50,7 @@ class Profiles(unittest.TestCase):
     def test_bounded_schedule_and_probe_cohorts(self):
         report, _, _ = fixture()
         probes, offsets = validate_fault(report['fault_profile'], report['profile'])
-        self.assertEqual((probes, offsets), ([0], [0.0]))
+        self.assertEqual((probes, offsets), ([1], [0.0]))
         for key, value in [('node', 4), ('pause_ms', True), ('max_pause_ms', 5), ('interval_ms', 1),
                            ('start_after_seconds', 2), ('format', 2), ('unknown', 1)]:
             config = {**report['fault_profile'], key: value}
@@ -65,9 +66,9 @@ class Evidence(unittest.TestCase):
     def test_majority_progress_is_bound_to_the_observed_pause_and_receipt(self):
         report, events, operations = fixture()
         result = verify_fault(report, events, operations)
-        self.assertEqual(result['healthy_majority_witnesses'], [{'cycle': 0, 'cell': 0, 'command_id': 'client:2', 'index': 5}])
-        self.assertEqual(result['lag_samples'], [{'cycle': 0, 'cell': 0, 'entries': 2}])
-        self.assertEqual(result['cohorts'], {'target_leader': [1], 'target_query_follower': [2], 'target_third_voter': [0], 'unaffected': []})
+        self.assertEqual(result['healthy_majority_witnesses'], [{'cycle': 0, 'cell': 1, 'command_id': 'client:2', 'index': 5}])
+        self.assertEqual(result['lag_samples'], [{'cycle': 0, 'cell': 1, 'entries': 2}])
+        self.assertEqual(result['cohorts'], {'target_leader': [0], 'target_query_follower': [2], 'target_third_voter': [1], 'unaffected': []})
         self.assertAlmostEqual(result['recovery_upper_seconds'], .94)
 
     def test_missing_injection_wrong_proof_and_unbounded_recovery_refuse(self):
@@ -105,7 +106,7 @@ class Evidence(unittest.TestCase):
     def test_failed_probe_cannot_be_hidden_by_a_later_success(self):
         report, events, operations = fixture()
         events.insert(2, {'event': 'probe_failed', 'cycle': 0, 'monotonic_seconds': 100.13,
-                         'started_monotonic_seconds': 100.03, 'cell': 0,
+                         'started_monotonic_seconds': 100.03, 'cell': 1,
                          'timeout_seconds': .1, 'elapsed_seconds': .1, 'error_type': 'TimeoutError'})
         for order, event in enumerate(events, 1):
             event['order'] = order
@@ -161,7 +162,7 @@ class Ownership(unittest.TestCase):
                         self.assertTrue(preflight_pause(docker, 'image')['removed'])
                 self.assertFalse(existing)
                 self.assertFalse(state['paused'])
-                self.assertIn(('rm', '-f', 'cellar-mr14-preflight-owned'), actions)
+                self.assertIn(('rm', '-f', 'cellule-mr14-preflight-owned'), actions)
 
     def run_owner(self, mode):
         report, events, _ = fixture()
@@ -189,7 +190,7 @@ class Ownership(unittest.TestCase):
             owner.drive(time.monotonic())
             if mode in ('control', 'probe_failure'):
                 probe.assert_called_once()
-                self.assertEqual(probe.call_args.args[:3], (0, .1, '0:0'))
+                self.assertEqual(probe.call_args.args[:3], (1, .1, '0:1'))
                 self.assertIsInstance(probe.call_args.args[3], ProbeTrace)
             owner.close()
             recorded = [json.loads(line) for line in (Path(directory) / 'faults.jsonl').read_text().splitlines()]
@@ -209,8 +210,8 @@ class Ownership(unittest.TestCase):
         errors = [row for row in recorded if row['event'] == 'probe_failed']
         self.assertEqual(len(errors), 1)
         error = errors[0]
-        self.assertEqual(error['probe_id'], '0:0')
-        self.assertEqual((error['cycle'], error['cell'], error['error_type']), (0, 0, 'TimeoutError'))
+        self.assertEqual(error['probe_id'], '0:1')
+        self.assertEqual((error['cycle'], error['cell'], error['error_type']), (0, 1, 'TimeoutError'))
         self.assertEqual(error['timeout_seconds'], .1)
         self.assertEqual(error['http_trace']['events'][0]['phase'], 'response_headers')
         self.assertEqual(error['http_trace']['events'][0]['error_type'], 'TimeoutError')

@@ -9,7 +9,7 @@ The development project keeps its own local state and needs no cloud account.
 From the repository root with the [required toolchain](../../../../docs/02-quickstart.md#1-run-the-counter), start the native counter. Use the output URL if you chose a different port.
 
 ```sh
-cargo run --locked -p cellar-main --bin cellar -- \
+cargo run --locked -p cellule --bin cellule -- \
   dev examples/native-counter/project.json --no-watch
 ```
 

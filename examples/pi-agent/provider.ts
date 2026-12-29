@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import {createModels, type Api, type Model, type AssistantMessage} from '@earendil-works/pi-ai';
 import {openaiProvider} from '@earendil-works/pi-ai/providers/openai';
@@ -29,7 +29,7 @@ export function message(model: Model<Api>, content: AssistantMessage['content'],
 
 // This replaces only the provider. Pi's real Agent executes the tool loop.
 export function fixtureProvider(): Provider {
-  const model: Model<Api> = {id: 'cellar-fixture-v1', name: 'Deterministic fixture',
+  const model: Model<Api> = {id: 'cellule-fixture-v1', name: 'Deterministic fixture',
     api: 'openai-responses', provider: 'openai', baseUrl: 'https://fixture.invalid',
     reasoning: false, input: ['text'], contextWindow: 8192, maxTokens: 1024,
     cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}};
@@ -43,14 +43,14 @@ export function fixtureProvider(): Provider {
 }
 
 export function configuredProvider(): Provider {
-  const name = process.env.CELLAR_PI_PROVIDER ?? 'fixture';
+  const name = process.env.CELLULE_PI_PROVIDER ?? 'fixture';
   if (name === 'fixture') return fixtureProvider();
-  if (name !== 'openai') throw new Error('CELLAR_PI_PROVIDER must be fixture or openai');
-  const id = process.env.CELLAR_PI_MODEL;
-  if (!id || !process.env.OPENAI_API_KEY) throw new Error('set CELLAR_PI_MODEL and OPENAI_API_KEY');
+  if (name !== 'openai') throw new Error('CELLULE_PI_PROVIDER must be fixture or openai');
+  const id = process.env.CELLULE_PI_MODEL;
+  if (!id || !process.env.OPENAI_API_KEY) throw new Error('set CELLULE_PI_MODEL and OPENAI_API_KEY');
   const models = createModels();
   models.setProvider(openaiProvider());
   const model = models.getModel('openai', id);
-  if (!model) throw new Error('CELLAR_PI_MODEL is absent from the pinned Pi catalog');
+  if (!model) throw new Error('CELLULE_PI_MODEL is absent from the pinned Pi catalog');
   return {model, stream: models.streamSimple.bind(models)};
 }

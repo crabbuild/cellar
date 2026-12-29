@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Business state and stream obligations share one source transaction.
 
 use anyhow::Result;
-use cellar::sdk::{event_stream::*, *};
+use cellule::sdk::{event_stream::*, *};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -248,7 +248,7 @@ impl Cell for Order {
                 control.attempted(&scope, &cut, &result)?;
                 // Deliberately swallow the refusal: normal output gates still
                 // must prevent a fenced callback from returning success.
-                return Ok(Output::Http(cellar::engine_api::HttpResponse {
+                return Ok(Output::Http(cellule::engine_api::HttpResponse {
                     status: 200,
                     body: b"stale_success".to_vec(),
                     headers: Vec::new(),

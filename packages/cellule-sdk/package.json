@@ -1,0 +1,29 @@
+{
+  "name": "@cellule/sdk",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    },
+    "./rpc": {
+      "types": "./rpc/index.d.ts",
+      "default": "./rpc/index.js"
+    },
+    "./filesystem-tools": {
+      "types": "./filesystem-tools.d.ts",
+      "default": "./filesystem-tools.js"
+    }
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "rpc",
+    "README.md",
+    "LICENSE",
+    "filesystem-tools.js",
+    "filesystem-tools.d.ts"
+  ]
+}

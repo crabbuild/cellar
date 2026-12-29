@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 from collections import Counter
 import json
 from pathlib import Path
@@ -20,7 +20,7 @@ class DensityTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.owner = 'cellar-scale-density-test'
+        self.owner = 'cellule-scale-density-test'
         (self.root/'token').write_text('test')
         (self.root/'bucket').write_text(self.owner)
         for n in NODES:

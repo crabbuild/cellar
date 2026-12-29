@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Control only existing dedicated Colima VMs through Lima's scoped API.
 
@@ -18,7 +18,7 @@ from raft_run import require
 
 
 def profile(context):
-    require(re.fullmatch(r'colima-cellar-multi-raft-[a-z0-9-]+',context),'explicit dedicated VM context required')
+    require(re.fullmatch(r'colima-cellule-multi-raft-[a-z0-9-]+',context),'explicit dedicated VM context required')
     return context.removeprefix('colima-')
 
 
@@ -56,7 +56,7 @@ class DedicatedVM:
         for key,value in [('cpu',cpus),('memory',memory)]:
             text,count=re.subn(r'^'+key+r': [0-9]+$',key+': '+str(value),text,flags=re.MULTILINE)
             require(count==1,'VM resource configuration is not explicit')
-        with tempfile.NamedTemporaryFile(mode='w',dir=self.config.parent,prefix='.cellar-vm-',delete=False) as output:
+        with tempfile.NamedTemporaryFile(mode='w',dir=self.config.parent,prefix='.cellule-vm-',delete=False) as output:
             temporary=Path(output.name)
             output.write(text)
         try:

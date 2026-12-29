@@ -121,7 +121,7 @@ impl<F: FileSystem> LogFileWriter<F> {
 
     pub fn sync(&mut self) -> IoResult<()> {
         let _t = StopWatch::new(&*LOG_SYNC_DURATION_HISTOGRAM);
-        // Cellar patch: failure quarantines the owning shared engine; callers
+        // Cellule patch: failure quarantines the owning shared engine; callers
         // must not reuse its in-memory state or emit a durable completion.
         self.handle.sync()?;
         Ok(())

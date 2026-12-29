@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! The measuring application owns its process, executors, clients and signals.
 //! No CLI host or environment-resolving framework constructors are used here.
@@ -9,7 +9,7 @@
 
 use anyhow::{ensure, Context, Result};
 use base64::Engine;
-use cellar::sdk::{
+use cellule::sdk::{
     ActorIdentity, ActorOptions, ActorPolicy, Application, CompiledApplications, DeploymentGraph,
     FenceReason, LogOptions, LogWindowOptions, Node, NodeConfig, NodeFleet, NodeOutcome,
     NodeServices, OwnershipOnEvict, PeerAuth, PeerProbeSigner, ReplicaStorage,
@@ -69,7 +69,8 @@ where
 }
 
 fn report(value: serde_json::Value) -> Result<()> {
-    cellar::cli_output::Output::new(cellar::cli_output::Format::Text).line(format_args!("{value}"))
+    cellule::cli_output::Output::new(cellule::cli_output::Format::Text)
+        .line(format_args!("{value}"))
 }
 
 fn failed_outcome(outcome: &NodeOutcome, executors_alive: bool) -> serde_json::Value {
@@ -117,19 +118,19 @@ pub(super) fn run_observed(
     observe: impl FnOnce(NodeOutcome),
 ) -> Result<()> {
     let arguments = Arguments::parse()?;
-    let node: Arc<str> = std::env::var("CELLAR_PERF_NODE")?.into();
-    let directory = PathBuf::from(std::env::var("CELLAR_PERF_DATA_DIR")?);
-    let threads = setting("CELLAR_PERF_THREADS", 1usize)?;
+    let node: Arc<str> = std::env::var("CELLULE_PERF_NODE")?.into();
+    let directory = PathBuf::from(std::env::var("CELLULE_PERF_DATA_DIR")?);
+    let threads = setting("CELLULE_PERF_THREADS", 1usize)?;
     // Zero runs the core on the application's executor.
-    let core_threads = setting("CELLAR_PERF_CORE_THREADS", threads)?;
-    let rebalance = setting("CELLAR_PERF_REBALANCE", false)?;
-    let resident = setting("CELLAR_PERF_MAX_RESIDENT", 256usize)?;
-    let cached_routes = setting("CELLAR_PERF_MAX_CACHED_ROUTES", 2_048usize)?;
-    let requests = setting("CELLAR_PERF_MAX_REQUESTS", 512usize)?;
-    let shutdown_ms = setting("CELLAR_PERF_SHUTDOWN_MS", 30_000u64)?;
+    let core_threads = setting("CELLULE_PERF_CORE_THREADS", threads)?;
+    let rebalance = setting("CELLULE_PERF_REBALANCE", false)?;
+    let resident = setting("CELLULE_PERF_MAX_RESIDENT", 256usize)?;
+    let cached_routes = setting("CELLULE_PERF_MAX_CACHED_ROUTES", 2_048usize)?;
+    let requests = setting("CELLULE_PERF_MAX_REQUESTS", 512usize)?;
+    let shutdown_ms = setting("CELLULE_PERF_SHUTDOWN_MS", 30_000u64)?;
     // For example `info,timing=debug`.
     let log_filter = setting(
-        "CELLAR_PERF_LOG_LEVEL",
+        "CELLULE_PERF_LOG_LEVEL",
         tracing_subscriber::EnvFilter::new("warn"),
     )?;
     let log_level = log_filter.to_string();
@@ -137,16 +138,16 @@ pub(super) fn run_observed(
         threads > 0 && resident > 0 && requests > 0 && shutdown_ms > 0,
         "invalid node limits"
     );
-    let transport = setting("CELLAR_PERF_LOG_TRANSPORT", String::from("http"))?;
+    let transport = setting("CELLULE_PERF_LOG_TRANSPORT", String::from("http"))?;
     let pipeline_depth = setting(
-        "CELLAR_PERF_LOG_PIPELINE",
+        "CELLULE_PERF_LOG_PIPELINE",
         LogOptions::default().pipeline_depth,
     )?;
     ensure!(
         (1..=32).contains(&pipeline_depth),
         "invalid log pipeline depth"
     );
-    let window = match setting("CELLAR_PERF_LOG_WINDOW", 0usize)? {
+    let window = match setting("CELLULE_PERF_LOG_WINDOW", 0usize)? {
         0 => LogOptions::default().window,
         max_appends => Some(LogWindowOptions {
             max_appends,
@@ -154,32 +155,32 @@ pub(super) fn run_observed(
         }),
     };
     let mut replication = ReplicationOptions::default();
-    if let Ok(pages) = std::env::var("CELLAR_PERF_TRUNCATE_PAGES") {
+    if let Ok(pages) = std::env::var("CELLULE_PERF_TRUNCATE_PAGES") {
         replication.truncate_pages = pages.parse()?;
     }
     let ordered_streams = match transport.as_str() {
         "http" => false,
         "stream" => true,
-        _ => anyhow::bail!("CELLAR_PERF_LOG_TRANSPORT must be http or stream"),
+        _ => anyhow::bail!("CELLULE_PERF_LOG_TRANSPORT must be http or stream"),
     };
-    let fleet_durability = match std::env::var("CELLAR_PERF_DURABILITY")?.as_str() {
+    let fleet_durability = match std::env::var("CELLULE_PERF_DURABILITY")?.as_str() {
         "fleet" => true,
         "bucket" => false,
-        _ => anyhow::bail!("CELLAR_PERF_DURABILITY must be fleet or bucket"),
+        _ => anyhow::bail!("CELLULE_PERF_DURABILITY must be fleet or bucket"),
     };
     // The explicit three-node primitive comparison uses the same actor policy
     // as its Raft frontend. Historical workload profiles keep their defaults.
-    let primitive = std::env::var_os("CELLAR_PERF_PRIMITIVE").is_some();
+    let primitive = std::env::var_os("CELLULE_PERF_PRIMITIVE").is_some();
     let operation_ms = if primitive { 5_000 } else { 30_000 };
     let lease_ms = setting(
-        "CELLAR_PERF_LEASE_MS",
+        "CELLULE_PERF_LEASE_MS",
         if primitive { 5_000 } else { 10_000 },
     )?;
     let peer_key: [u8; 32] = base64::engine::general_purpose::STANDARD
-        .decode(std::env::var("CELLAR_PERF_PEER_KEY")?)
-        .context("invalid CELLAR_PERF_PEER_KEY encoding")?
+        .decode(std::env::var("CELLULE_PERF_PEER_KEY")?)
+        .context("invalid CELLULE_PERF_PEER_KEY encoding")?
         .try_into()
-        .map_err(|_| anyhow::anyhow!("CELLAR_PERF_PEER_KEY must encode 32 bytes"))?;
+        .map_err(|_| anyhow::anyhow!("CELLULE_PERF_PEER_KEY must encode 32 bytes"))?;
     // Credentials are supplied to clients by this application. The library
     // receives the clients themselves and never resolves the AWS environment.
     let builder = AmazonS3Builder::new()
@@ -243,7 +244,7 @@ pub(super) fn run_observed(
             bucket,
             replica_storage,
             replication,
-            log_transport: Arc::new(cellar::sdk::SignedPeerTransport::from_clients(
+            log_transport: Arc::new(cellule::sdk::SignedPeerTransport::from_clients(
                 peer_http.clone(), stream_http, auth.clone(),
             )),
             log: LogOptions {
@@ -264,7 +265,7 @@ pub(super) fn run_observed(
                 max_outbound_websockets: 32,
                 ownership_on_evict: OwnershipOnEvict::Release,
                 require_node_lease: true,
-                peer_protocol: cellar::peer_auth::PROTOCOL_VERSION,
+                peer_protocol: cellule::peer_auth::PROTOCOL_VERSION,
                 operation_deadline_ms: Some(operation_ms),
                 owner_log_recovery_backoff_ms: 1_000,
                 owner_log_recovery_attempts: 240,
@@ -313,9 +314,9 @@ pub(super) fn run_observed(
         // also completes run_until through the returned node outcome.
         #[cfg(unix)]
         let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        let node = match std::env::var_os("CELLAR_PERF_FLEET_POLICY") {
+        let node = match std::env::var_os("CELLULE_PERF_FLEET_POLICY") {
             Some(value) => {
-                let policy:cellar::sdk::FleetDurabilityPolicy=serde_json::from_str(value.to_str().context("invalid Fleet policy encoding")?)?;
+                let policy:cellule::sdk::FleetDurabilityPolicy=serde_json::from_str(value.to_str().context("invalid Fleet policy encoding")?)?;
                 policy.provision(&services.fleet.as_ref().context("missing lab fleet")?.bucket).await?;
                 Node::start_with_fleet_policy(config,services,graph,applications,policy).await?
             }
@@ -332,13 +333,13 @@ pub(super) fn run_observed(
         }))?;
         let outcome = node.run_until(async {
             #[cfg(unix)]
-            cellar::asyncrt::select! {
+            cellule::asyncrt::select! {
                 _ = terminate.recv() => {},
                 _ = tokio::signal::ctrl_c() => {},
                 _ = shutdown => {},
             }
             #[cfg(not(unix))]
-            cellar::asyncrt::select! {
+            cellule::asyncrt::select! {
                 _ = tokio::signal::ctrl_c() => {},
                 _ = shutdown => {},
             }

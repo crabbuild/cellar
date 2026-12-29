@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Node authority remains durable and visible through every logical client.
 #![allow(clippy::disallowed_methods)]
@@ -6,7 +6,7 @@
 mod storage;
 
 use anyhow::{ensure, Result};
-use cellar::sdk::ExecutionDomain;
+use cellule::sdk::ExecutionDomain;
 use futures_util::TryStreamExt as _;
 use object_store::{path::Path, PutMode, PutOptions, UpdateVersion};
 use std::time::Duration;
@@ -26,7 +26,7 @@ async fn shared_node_records_progress_with_a_held_data_writer_and_survive_reopen
             let (entered, ready) = tokio::sync::oneshot::channel();
             let (release, released) = std::sync::mpsc::channel();
             let file = root.path().join("fleet.sqlite");
-            let held = cellar::asyncrt::try_blocking(move || -> Result<()> {
+            let held = cellule::asyncrt::try_blocking(move || -> Result<()> {
                 let mut connection = rusqlite::Connection::open(file)?;
                 let transaction = connection
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -36,7 +36,7 @@ async fn shared_node_records_progress_with_a_held_data_writer_and_survive_reopen
                 Ok(())
             })?;
             ready.await?;
-            let outcome = cellar::asyncrt::timeout(Duration::from_secs(1), async {
+            let outcome = cellule::asyncrt::timeout(Duration::from_secs(1), async {
                 for node in ["owner", "source"] {
                     let key = Path::from(format!("nodes/{node}.json"));
                     let logical = format!("nodes/{node}.json");
@@ -146,7 +146,7 @@ async fn missing_canonical_node_record_never_falls_back_to_a_stale_data_copy() -
             let ordinary = storage::open(root.path(), &["owner"])?;
             let key = Path::from("nodes/owner.json");
             ordinary.store.put(&key, b"current".to_vec().into()).await?;
-            let data = cellar::bucket::Bucket::open_dev(&root.path().join("fleet.sqlite"))?;
+            let data = cellule::bucket::Bucket::open_dev(&root.path().join("fleet.sqlite"))?;
             data.store.put(&key, b"stale".to_vec().into()).await?;
             ensure!(ordinary.store.get(&key).await?.bytes().await?.as_ref() == b"current");
             ensure!(

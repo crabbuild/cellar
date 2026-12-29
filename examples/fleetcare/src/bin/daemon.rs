@@ -1,7 +1,7 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use anyhow::Result;
-use cellar::sdk::Host;
+use cellule::sdk::Host;
 use fleetcare::config::{AppConfig, SCRIPT, VERSION};
 use std::sync::Arc;
 

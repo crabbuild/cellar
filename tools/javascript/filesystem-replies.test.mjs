@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
@@ -7,7 +7,7 @@ import test from "node:test";
 const root = new URL("../../", import.meta.url);
 const source = (path) => readFile(new URL(path, root), "utf8");
 const factory = async (name) =>
-  (0, eval)(await source(`crates/cellar-javascript/runtime/${name}.js`));
+  (0, eval)(await source(`crates/cellule-javascript/runtime/${name}.js`));
 const factories = await Promise.all(
   [
     "runner",
@@ -20,10 +20,10 @@ const factories = await Promise.all(
   ].map(factory),
 );
 const fixture = JSON.parse(
-  await source("crates/cellar/tests/support/filesystem_reply_cases.json"),
+  await source("crates/cellule/tests/support/filesystem_reply_cases.json"),
 );
 const probe = (0, eval)(
-  `(${await source("crates/cellar-javascript/tests/support/filesystem-replies.js")}\n)`,
+  `(${await source("crates/cellule-javascript/tests/support/filesystem-replies.js")}\n)`,
 );
 
 test("filesystem replies preserve uncertainty and confirmed helper progress", async () => {

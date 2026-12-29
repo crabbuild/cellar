@@ -1,0 +1,40 @@
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
+
+[package]
+name = "cellule-admin"
+version = "0.4.1"
+edition = "2021"
+rust-version = "1.94.1"
+license = "Apache-2.0"
+readme = "README.crates.io.md"
+repository = "https://github.com/crabbuild/cellule"
+description = "Management API and console for Cellule fleets"
+
+[lib]
+path = "lib.rs"
+
+[[bin]]
+name = "cellule-dashboard"
+path = "main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+cellule.workspace = true
+cellule-logic.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+http.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+tempfile.workspace = true

@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 import { execFileSync } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -241,10 +241,10 @@ add("examples", {
   title: "Example library",
 });
 for (const [slug, p] of Object.entries({
-  "languages/typescript": "packages/cellar-sdk/README.md",
-  "languages/cloudflare": "packages/cellar-cloudflare/README.md",
-  "languages/r2": "packages/cellar-cloudflare/r2.md",
-  "languages/previews": "packages/cellar-cloudflare/previews.md",
+  "languages/typescript": "packages/cellule-sdk/README.md",
+  "languages/cloudflare": "packages/cellule-cloudflare/README.md",
+  "languages/r2": "packages/cellule-cloudflare/r2.md",
+  "languages/previews": "packages/cellule-cloudflare/previews.md",
   "operate/console": "packages/console/README.md",
 })) {
   add(slug, { source: p, kind: "Integration" });

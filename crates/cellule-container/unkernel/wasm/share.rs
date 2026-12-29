@@ -1,0 +1,172 @@
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
+
+//! Bounded 9P files. Host grants pin descriptors at setup. No guest
+//! operation resolves a host pathname or opens an additional host file.
+use crate::Validation;
+use anyhow::{ensure, Result};
+use bytes::Bytes;
+use std::io;
+
+pub(super) enum File {
+    Directory,
+    // One-based slot of the private inode. Count the name against the
+    // entry limit. Only its original slot owns bytes, even after unlink.
+    HardLink(usize),
+    // Opaque Linux link text. Never resolve it on the host.
+    Symlink(String),
+    Frozen(Bytes),
+    Private(Vec<u8>),
+    #[cfg(unix)]
+    Live(std::fs::File),
+}
+
+pub(super) const MAX: usize = 8 << 20;
+
+pub(super) type Files = Vec<(String, File)>;
+
+pub(super) fn valid(name: &str) -> bool {
+    (1..=255).contains(&name.len()) && !matches!(name, "." | "..") && !name.contains(['/', '\0'])
+}
+
+impl File {
+    pub fn len(&self) -> io::Result<usize> {
+        Ok(match self {
+            Self::Directory | Self::HardLink(_) => 0,
+            Self::Symlink(target) => target.len(),
+            Self::Frozen(b) => b.len(),
+            Self::Private(b) => b.len(),
+            #[cfg(unix)]
+            Self::Live(f) => {
+                use std::os::unix::fs::MetadataExt;
+                let meta = f.metadata()?;
+                if meta.nlink() != 1 || meta.len() > MAX as u64 {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                meta.len() as usize
+            }
+        })
+    }
+
+    pub fn read(&self, offset: usize, count: usize) -> io::Result<Vec<u8>> {
+        let n = self.len()?.saturating_sub(offset).min(count);
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        Ok(match self {
+            Self::Directory | Self::HardLink(_) | Self::Symlink(_) => {
+                return Err(io::ErrorKind::InvalidInput.into())
+            }
+            Self::Frozen(b) => b[offset..offset + n].to_vec(),
+            Self::Private(b) => b[offset..offset + n].to_vec(),
+            #[cfg(unix)]
+            Self::Live(file) => {
+                use std::os::unix::fs::FileExt;
+                let mut bytes = vec![0; n];
+                file.read_exact_at(&mut bytes, offset as u64)?;
+                bytes
+            }
+        })
+    }
+
+    // The explicit host grant owns this descriptor outside cell storage.
+    #[allow(clippy::disallowed_methods)]
+    pub fn sync(&self) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Live(f) => f.sync_data(),
+            _ => Ok(()),
+        }
+    }
+}
+
+pub(super) fn change(
+    files: &mut Files,
+    index: usize,
+    offset: usize,
+    write: Option<&[u8]>,
+) -> Result<()> {
+    let old = files[index].1.len()?;
+    let new = match write {
+        Some([]) => return Ok(()),
+        Some(bytes) => old.max(offset.checked_add(bytes.len()).ok_or(Validation)?),
+        None => offset,
+    };
+    let mut budget = MAX;
+    for (i, (_, file)) in files.iter().enumerate() {
+        budget = budget
+            .checked_sub(if i == index { new } else { file.len()? })
+            .ok_or(Validation)?;
+    }
+    match &mut files[index].1 {
+        File::Private(data) => {
+            data.resize(new, 0);
+            if let Some(bytes) = write {
+                data[offset..offset + bytes.len()].copy_from_slice(bytes);
+            }
+        }
+        #[cfg(unix)]
+        File::Live(f) => {
+            use std::os::unix::fs::FileExt;
+            if let Some(bytes) = write {
+                f.write_all_at(bytes, offset as u64)?;
+            } else {
+                f.set_len(new as u64)?;
+            }
+        }
+        File::Directory | File::HardLink(_) | File::Symlink(_) | File::Frozen(_) => {
+            anyhow::bail!(Validation)
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn grant(root: &std::fs::File, names: &[String], writable: bool) -> Result<Files> {
+    use nix::{
+        fcntl::{openat, AtFlags, OFlag},
+        sys::stat::{fstatat, Mode, SFlag},
+    };
+    use std::os::unix::fs::MetadataExt;
+    let directory = root.metadata()?;
+    ensure!(
+        directory.is_dir() && (1..=128).contains(&names.len()),
+        Validation
+    );
+    let mut files = Files::new();
+    let mut remaining = MAX;
+    for name in names {
+        ensure!(
+            valid(name) && !files.iter().any(|(n, _)| n == name),
+            Validation
+        );
+        let before = fstatat(root, name.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW)?;
+        ensure!(
+            (SFlag::from_bits_truncate(before.st_mode) & SFlag::S_IFMT) == SFlag::S_IFREG
+                && before.st_nlink == 1
+                && i128::from(before.st_dev) == i128::from(directory.dev()),
+            Validation
+        );
+        let mode = if writable {
+            OFlag::O_RDWR
+        } else {
+            OFlag::O_RDONLY
+        };
+        let file = std::fs::File::from(openat(
+            root,
+            name.as_str(),
+            mode | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )?);
+        let after = file.metadata()?;
+        ensure!(
+            after.is_file()
+                && i128::from(after.ino()) == i128::from(before.st_ino)
+                && after.dev() == directory.dev(),
+            Validation
+        );
+        let file = File::Live(file);
+        remaining = remaining.checked_sub(file.len()?).ok_or(Validation)?;
+        files.push((name.clone(), file));
+    }
+    Ok(files)
+}

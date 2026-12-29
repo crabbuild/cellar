@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Optional 2x PNG previews via a local agent-browser Chromium session.
 
@@ -12,7 +12,7 @@ import subprocess
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
-SESSION = 'cellar-docs-render-' + ROOT.parent.name
+SESSION = 'cellule-docs-render-' + ROOT.parent.name
 
 def command(*args):
     return subprocess.run(['agent-browser', '--session', SESSION, *args],

@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use anyhow::Result;
-use cellar::sdk::Host;
-use cellar_python::{EventKind, Options, PythonRuntime, Source};
+use cellule::sdk::Host;
+use cellule_python::{EventKind, Options, PythonRuntime, Source};
 
 fn main() -> Result<()> {
     // SAFETY: this main thread owns CPython initialization; no Python code or

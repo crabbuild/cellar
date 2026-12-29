@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Controller-side protocol for real managed Node/RaftCells voter processes.
 
@@ -80,8 +80,8 @@ class ManagedVoter:
         require(len(body) <= LIMIT, 'voter request exceeds bound')
         request = urllib.request.Request(self.endpoint + '/control', body, method='POST', headers={
             'content-type': 'application/json', 'authorization': 'Bearer ' + self.token,
-            'x-cellar-node': self.identity['node'], 'x-cellar-disk': self.identity['disk'],
-            'x-cellar-process': self.process,
+            'x-cellule-node': self.identity['node'], 'x-cellule-disk': self.identity['disk'],
+            'x-cellule-process': self.process,
         })
         try:
             with self.client.open(request, timeout=timeout) as response:

@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { readFileSync } from "node:fs";
 import { Script } from "node:vm";
@@ -6,7 +6,7 @@ import { serialize, deserialize } from "node:v8";
 
 function load(name) {
   const url = new URL(
-    `../../crates/cellar-javascript/runtime/${name}.js`,
+    `../../crates/cellule-javascript/runtime/${name}.js`,
     import.meta.url,
   );
   return new Script(`(${readFileSync(url, "utf8")})`, {

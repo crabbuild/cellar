@@ -1,11 +1,11 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! The process that owns the Docker Engine and durable journals for the
 //! external RF3 port diagnostic. Voters receive only the client manifests.
 #![allow(clippy::disallowed_methods)]
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{
+use cellule::sdk::{
     consensus::CellHistory,
     containers::{
         ExecutionController, ExecutionControllerBackend as _, ExecutionControllerLimits,
@@ -13,11 +13,11 @@ use cellar::sdk::{
     },
     ExecutionDomain, HandlerFuture,
 };
-use cellar_container::controller::{
+use cellule_container::controller::{
     docker::{DockerBackend, DockerHistoryFence, DockerOptions, DockerOutboundOptions},
     remote::{ControllerServer, Permission, ServerTls},
 };
-use cellar_primitive_coverage::{
+use cellule_primitive_coverage::{
     configuration::{self, Namespace, INITIAL_VOTERS},
     controller_manifest::{
         transport_options, ControllerEndpoint, BINDING, MAX_ENDPOINT_BYTES, TLS_NAME,
@@ -103,7 +103,7 @@ impl Config {
                 .as_ref()
                 .map(|image| DockerOutboundOptions {
                     helper_image: image.clone(),
-                    executable: "/opt/cellar-egress/bin/cellar-egress".into(),
+                    executable: "/opt/cellule-egress/bin/cellule-egress".into(),
                     nft_path: "/usr/sbin/nft".into(),
                     dns: SocketAddr::from(([127, 0, 0, 11], 53)),
                     https: true,
@@ -173,7 +173,7 @@ fn credentials() -> Result<(ServerCredentials, ClientManifests)> {
     let mut ca = CertificateParams::new(Vec::<String>::new())?;
     ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca.distinguished_name
-        .push(DnType::CommonName, "Cellar port diagnostic CA");
+        .push(DnType::CommonName, "Cellule port diagnostic CA");
     let ca = CertifiedIssuer::self_signed(ca, KeyPair::generate()?)?;
     let server_key = KeyPair::generate()?;
     let certificate = CertificateParams::new(vec![TLS_NAME.into()])?
@@ -185,7 +185,7 @@ fn credentials() -> Result<(ServerCredentials, ClientManifests)> {
     let mut voters = Vec::with_capacity(INITIAL_VOTERS);
     for slot in 0..INITIAL_VOTERS {
         let key = KeyPair::generate()?;
-        let certificate = CertificateParams::new(vec![format!("cellar-port-voter-{slot}")])?
+        let certificate = CertificateParams::new(vec![format!("cellule-port-voter-{slot}")])?
             .signed_by(&key, &ca)?
             .der()
             .clone();
@@ -270,7 +270,7 @@ async fn main() -> Result<()> {
     let mut arguments = std::env::args_os().skip(1);
     let path = arguments
         .next()
-        .context("usage: cellar-primitive-port-controller CONFIG.json")?;
+        .context("usage: cellule-primitive-port-controller CONFIG.json")?;
     ensure!(
         arguments.next().is_none(),
         "port controller takes one configuration path"
@@ -330,7 +330,7 @@ async fn main() -> Result<()> {
                 let recovery_secret = domain
                     .run(async {
                         let mut key = [0; 32];
-                        cellar::asyncrt::rng("primitive-port-controller-recovery")
+                        cellule::asyncrt::rng("primitive-port-controller-recovery")
                             .fill_bytes(&mut key);
                         key
                     })
@@ -366,10 +366,10 @@ async fn main() -> Result<()> {
                             outbound.as_ref(),
                         )?;
                     }
-                    cellar::cli_output::Output::new(cellar::cli_output::Format::Text).line(
+                    cellule::cli_output::Output::new(cellule::cli_output::Format::Text).line(
                         format_args!("Docker port controller listening on {}", server.address()),
                     )?;
-                    cellar::asyncrt::select_biased! {
+                    cellule::asyncrt::select_biased! {
                         "stop the Docker port controller on a process shutdown signal";
                         _ = terminate.recv() => Ok(()),
                         _ = interrupt.recv() => Ok(()),

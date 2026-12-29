@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Bindings in four languages
 
@@ -25,7 +25,7 @@ right has its own database.
 Start with Rust, which needs no other runtime:
 
 ```sh
-cargo run --locked -p cellar-main --bin cellar -- dev examples/bindings/project-rust.json --no-watch
+cargo run --locked -p cellule --bin cellule -- dev examples/bindings/project-rust.json --no-watch
 ```
 
 ## Try it
@@ -101,9 +101,9 @@ You need Node 24 or later:
 
 ```sh
 npm ci --prefix examples/bindings --ignore-scripts
-export CELLAR_NODE_ENTRY="$PWD/examples/bindings/app.js"
-export CELLAR_NODE_EXECUTABLE="$(command -v node)"
-cargo run --locked -p cellar-main --bin cellar -- dev examples/bindings/project-node.json --no-watch
+export CELLULE_NODE_ENTRY="$PWD/examples/bindings/app.js"
+export CELLULE_NODE_EXECUTABLE="$(command -v node)"
+cargo run --locked -p cellule --bin cellule -- dev examples/bindings/project-node.json --no-watch
 ```
 
 ### TypeScript on embedded V8
@@ -112,10 +112,10 @@ cargo run --locked -p cellar-main --bin cellar -- dev examples/bindings/project-
 npm ci --prefix tools/javascript --ignore-scripts
 npm ci --prefix examples/bindings --ignore-scripts
 npm run --prefix examples/bindings build
-cargo run --locked -p cellar-main --bin cellar -- dev examples/bindings/project-javascript.json --no-watch
+cargo run --locked -p cellule --bin cellule -- dev examples/bindings/project-javascript.json --no-watch
 ```
 
-The same build writes `dist/app.js`. Set `CELLAR_NODE_ENTRY` to it and use `project-node.json` to
+The same build writes `dist/app.js`. Set `CELLULE_NODE_ENTRY` to it and use `project-node.json` to
 run TypeScript on Node.js.
 
 ### Python
@@ -124,7 +124,7 @@ You need the [CPython 3.14 setup](../python/README.md):
 
 ```sh
 export PYO3_PYTHON="$(command -v python3.14)"
-cargo run --locked -p cellar-main --bin cellar -- dev examples/bindings/project-python.json --no-watch
+cargo run --locked -p cellule --bin cellule -- dev examples/bindings/project-python.json --no-watch
 ```
 
 ## Test it
@@ -138,8 +138,8 @@ python3 examples/bindings/check.py http://127.0.0.1:9876
 Or start private servers, restart them and move the alias:
 
 ```sh
-cargo build --locked -p cellar-main --bin cellar
-python3 examples/bindings/smoke.py --cellar target/debug/cellar --backend rust
+cargo build --locked -p cellule --bin cellule
+python3 examples/bindings/smoke.py --cellule target/debug/cellule --backend rust
 ```
 
 Add `--backend node-js`, `node-ts`, `v8` or `python` once you have prepared that language.

@@ -50,7 +50,7 @@
       }
     ]
   },
-  "lock_sha256": "87be6b46ecf363e8e6216915dee7d12c934b74e716fc915d0d2a501f7eac56dd",
+  "lock_sha256": "c2f33c68994266e0a23ad167025a038b6b8d4338c6504e87e138ffea667e5793",
   "packages": [
     {
       "name": "@cloudflare/containers",

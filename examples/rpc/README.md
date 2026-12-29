@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Cell RPC
 
@@ -8,7 +8,7 @@ request.
 ## Run it
 
 ```sh
-cargo run -p cellar-main --bin cellar --locked -- \
+cargo run -p cellule --bin cellule --locked -- \
   dev examples/rpc/project.json
 ```
 
@@ -34,7 +34,7 @@ The caller names a method and passes an array of arguments, from
 
 ```rust
 let args =
-    cellar::sdk::primitives::clone::StructuredValue::from_json(serde_json::json!([]))?;
+    cellule::sdk::primitives::clone::StructuredValue::from_json(serde_json::json!([]))?;
 let value = context
     .namespace("COUNTERS")?
     .get_by_name(name)

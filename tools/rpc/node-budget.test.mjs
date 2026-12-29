@@ -1,11 +1,11 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import { Script } from "node:vm";
 
-const make = new Script(`(${readFileSync(new URL("../../crates/cellar-javascript/runtime/node/budget.js", import.meta.url), "utf8")})`).runInThisContext();
+const make = new Script(`(${readFileSync(new URL("../../crates/cellule-javascript/runtime/node/budget.js", import.meta.url), "utf8")})`).runInThisContext();
 
 function probe(maximum = 1) {
   let now = 0n, current = 1, next = 0;

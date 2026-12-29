@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Independent CG-17 coverage admission. Read artifacts; never run their commands.
 
@@ -31,13 +31,13 @@ PACKAGE = Path("tools/multi-raft/release")
 CONTRACTS = ("primitive-inventory.json", "primitive-coverage-requirements.json",
              "primitive-coverage.schema.json")
 LANGUAGE_ROOTS = {
-    "javascript": {"packages/cellar-sdk/index.d.ts", "packages/cellar-sdk/rpc/index.d.ts",
-                   "packages/cellar-sdk/rpc/client.d.ts"},
-    "python": {"crates/cellar-python/python/cellar.py", "crates/cellar-python/python/cellar_rpc.pyi"},
+    "javascript": {"packages/cellule-sdk/index.d.ts", "packages/cellule-sdk/rpc/index.d.ts",
+                   "packages/cellule-sdk/rpc/client.d.ts"},
+    "python": {"crates/cellule-python/python/cellule.py", "crates/cellule-python/python/cellule_rpc.pyi"},
 }
-SDK_ROOTS = {"crates/cellar/sdk.rs", "crates/cellar/application/mod.rs",
-             "crates/cellar/application/consensus/mod.rs"}.union(*LANGUAGE_ROOTS.values())
-DOCUMENTED_REFUSALS = {"cellar::sdk::sql::Database::dump": "SQL_ERROR"}
+SDK_ROOTS = {"crates/cellule/sdk.rs", "crates/cellule/application/mod.rs",
+             "crates/cellule/application/consensus/mod.rs"}.union(*LANGUAGE_ROOTS.values())
+DOCUMENTED_REFUSALS = {"cellule::sdk::sql::Database::dump": "SQL_ERROR"}
 FAMILIES = {"storage-sql-kv", "queue", "event-stream", "workflow", "alarms-cron",
             "filesystem", "payload", "http-rpc", "websocket", "container", "other"}
 STATEFUL_FAMILIES = FAMILIES - {"http-rpc", "websocket", "other"}
@@ -162,18 +162,18 @@ SHA = re.compile(r"[0-9a-f]{64}")
 REVISION = re.compile(r"[0-9a-f]{40}")
 MAX_JSON = 32 * 1024 * 1024
 MAX_CELLS = 32768
-SYMBOL_ROOTS = ("cellar::sdk::", "cellar_container::")
-LANGUAGE_SYMBOL_ROOTS = {"javascript": ("@cellar/sdk::", "@cellar/sdk/rpc::"),
-                         "python": ("cellar.", "cellar_rpc.")}
+SYMBOL_ROOTS = ("cellule::sdk::", "cellule_container::")
+LANGUAGE_SYMBOL_ROOTS = {"javascript": ("@cellule/sdk::", "@cellule/sdk/rpc::"),
+                         "python": ("cellule.", "cellule_rpc.")}
 MAX_UNCLASSIFIED = 32768
 NODE_STORAGE_ENTRY = "javascript-cell-storage"
 PYTHON_STORAGE_ENTRY = "python-cell-storage"
-GUEST_SQL_SYMBOLS = {"javascript-sql-binding": "@cellar/sdk::Context.sql().query",
-                     "python-sql-binding": "cellar.Context.sql().query"}
+GUEST_SQL_SYMBOLS = {"javascript-sql-binding": "@cellule/sdk::Context.sql().query",
+                     "python-sql-binding": "cellule.Context.sql().query"}
 GUEST_NAMED_SYMBOLS = {
-    "javascript-named-cell-bindings": ("@cellar/sdk::Context.cell().fetch", "@cellar/sdk::Context.cell().fetchStream"),
-    "python-named-cell-bindings": ("cellar.Context.namespace().get_by_name().fetch",
-                                   "cellar.Context.namespace().get_by_name().fetch_stream"),
+    "javascript-named-cell-bindings": ("@cellule/sdk::Context.cell().fetch", "@cellule/sdk::Context.cell().fetchStream"),
+    "python-named-cell-bindings": ("cellule.Context.namespace().get_by_name().fetch",
+                                   "cellule.Context.namespace().get_by_name().fetch_stream"),
 }
 GUEST_SQL_CLIENT = re.compile(r"52434231[0-9a-f]{24}")
 GUEST_ARCHIVE_CELL = re.compile(r"StorageProbe:[0-9a-f]{64}")
@@ -183,10 +183,10 @@ GUEST_CHILD_GROUP = re.compile(r"sql/[0-9a-f]{32}/[0-9a-f]{32}")
 # covers. The send settles none; its record is the original send receipt.
 GUEST_QUEUE_DECISIONS = ("ack", "retry", "retry-all", "ack-all")
 GUEST_QUEUE_SYMBOLS = {
-    "javascript": {"@cellar/sdk::Context.queue().send": (), "@cellar/sdk::Application.queue": GUEST_QUEUE_DECISIONS,
-                   "@cellar/sdk::Context.settle": GUEST_QUEUE_DECISIONS},
-    "python": {"cellar.Context.queue().send": (), "cellar.Message.ack": ("ack",), "cellar.Message.retry": ("retry",),
-               "cellar.Batch.retry_all": ("retry-all",), "cellar.Batch.ack_all": ("ack-all",)},
+    "javascript": {"@cellule/sdk::Context.queue().send": (), "@cellule/sdk::Application.queue": GUEST_QUEUE_DECISIONS,
+                   "@cellule/sdk::Context.settle": GUEST_QUEUE_DECISIONS},
+    "python": {"cellule.Context.queue().send": (), "cellule.Message.ack": ("ack",), "cellule.Message.retry": ("retry",),
+               "cellule.Batch.retry_all": ("retry-all",), "cellule.Batch.ack_all": ("ack-all",)},
 }
 # Each guest source queue by occupancy, with its dead-letter queue and batches
 # in delivery order. The original is acknowledged beside a message retried to
@@ -206,7 +206,7 @@ GUEST_QUEUE_PUBLISHED = (("original", "ack"), ("dead", "retry"), ("filler", "ack
                          ("pair-second", "batch"))
 CELL_QUEUE_APPS = {
     "javascript": {"cell_queue.mjs": "examples/primitive-guest-storage/cell_queue.mjs",
-                   "sdk.mjs": "packages/cellar-sdk/index.js"},
+                   "sdk.mjs": "packages/cellule-sdk/index.js"},
     "python": {"cell_queue.py": "examples/primitive-guest-storage/cell_queue.py"},
 }
 
@@ -222,13 +222,13 @@ def verify_cell_queue_app(data, source_inputs, feature):
 NODE_STORAGE_FILES = {
     "app.mjs": "examples/primitive-guest-storage/app.mjs",
     "package.json": "examples/primitive-guest-storage/package.json",
-    "node_modules/@cellar/sdk/index.js": "packages/cellar-sdk/index.js",
-    "node_modules/@cellar/sdk/package.json": "packages/cellar-sdk/package.json",
+    "node_modules/@cellule/sdk/index.js": "packages/cellule-sdk/index.js",
+    "node_modules/@cellule/sdk/package.json": "packages/cellule-sdk/package.json",
 }
 V8_STORAGE_FILES = frozenset({"app.bundle.js", "app.bundle.js.json", "v8-source.sha256"})
-V8_STORAGE_SOURCE_PREFIXES = ("examples/primitive-guest-storage/", "packages/cellar-sdk/", "tools/javascript/")
+V8_STORAGE_SOURCE_PREFIXES = ("examples/primitive-guest-storage/", "packages/cellule-sdk/", "tools/javascript/")
 V8_STORAGE_INPUTS = {
-    "../../packages/cellar-sdk/index.js": "packages/cellar-sdk/index.js",
+    "../../packages/cellule-sdk/index.js": "packages/cellule-sdk/index.js",
     "app.mjs": "examples/primitive-guest-storage/app.mjs",
 }
 V8_STORAGE_LOCK = "examples/primitive-guest-storage/package-lock.json"
@@ -248,11 +248,11 @@ RUSTDOC_FLAGS = ("-Zunstable-options", "--output-format", "json", "--document-hi
 # Feature selections for one `cargo doc` of every audited crate, so features
 # unify as in an application build of those packages.
 EXPORT_MODES = {"native": (), "native-no-default": ("--no-default-features",), "mixed": ("--all-features",)}
-UNKERNEL_ROOT = "cellar_container::unkernel"
+UNKERNEL_ROOT = "cellule_container::unkernel"
 # Audited roots and the workspace crates whose items they re-export.
-EXPORT_CRATES = {"cellar": "cellar-main", "cellar_container": "cellar-container", "cellar_native": "cellar-native",
-                 "cellar_logic": "cellar-logic", "cellar_ltx": "cellar-ltx", "cellar_egress": "cellar-egress"}
-EXPORT_ROOTS = (("cellar::sdk", "cellar", ("sdk",)), ("cellar_container", "cellar_container", ()))
+EXPORT_CRATES = {"cellule": "cellule", "cellule_container": "cellule-container", "cellule_native": "cellule-native",
+                 "cellule_logic": "cellule-logic", "cellule_ltx": "cellule-ltx", "cellule_egress": "cellule-egress"}
+EXPORT_ROOTS = (("cellule::sdk", "cellule", ("sdk",)), ("cellule_container", "cellule_container", ()))
 TYPE_KINDS = {"struct", "enum", "union", "trait"}
 NAMESPACES = {**dict.fromkeys(("module", "extern_crate", "struct", "enum", "union", "trait", "trait_alias",
                                "type_alias", "extern_type", "primitive"), "type"),
@@ -369,7 +369,7 @@ def verify_v8_storage(data, source_inputs):
     inventory = read_json(files["app.bundle.js.json"])
     fields(inventory, "format engine profile bundle_sha256 package_lock_sha256 inputs", "V8 bundle inventory")
     require(type(inventory["format"]) is int and inventory["format"] == 1
-            and inventory["engine"] == "v8@152.2.0" and inventory["profile"] == "cellar-buffered-v1",
+            and inventory["engine"] == "v8@152.2.0" and inventory["profile"] == "cellule-buffered-v1",
             "Unexpected V8 bundle engine or profile")
     require(inventory["inputs"] == sorted(V8_STORAGE_INPUTS)
             and all(matches(source_inputs.get(path), SHA) for path in V8_STORAGE_INPUTS.values()),
@@ -517,14 +517,14 @@ def load_contracts(contract_bytes, cases):
         symbols = unique(array(entry["symbols"], 2048, "public symbols"), "public symbol")
         require(all(text(symbol) and symbol.startswith(symbol_roots) for symbol in symbols)
                 and not symbols & seen_symbols, "Invalid/duplicate qualified public API")
-        require(not any(symbol.startswith("cellar_container::") for symbol in symbols)
-                or (entry["family"] == "container" and "crates/cellar-container/lib.rs" in entry["owners"]),
+        require(not any(symbol.startswith("cellule_container::") for symbol in symbols)
+                or (entry["family"] == "container" and "crates/cellule-container/lib.rs" in entry["owners"]),
                 "Container adapter API lacks its owning family/module")
         require(all((symbol == UNKERNEL_ROOT or symbol.startswith(UNKERNEL_ROOT + "::")) == (ident == "unkernel")
                     for symbol in symbols), "Misclassified unkernel export")
         if ident == "unkernel":
             require(UNKERNEL_ROOT in symbols and entry["state"] == "replicated"
-                    and "crates/cellar-container/unkernel/mod.rs" in entry["owners"],
+                    and "crates/cellule-container/unkernel/mod.rs" in entry["owners"],
                     "Missing replicated unkernel adapter or owner")
         seen_symbols.update(symbols)
         require(isinstance(entry["refusals"], dict) and set(entry["refusals"]) <= symbols
@@ -583,7 +583,7 @@ def load_contracts(contract_bytes, cases):
             "Primitive fault case is not in the task plan")
     require({"primitives_feature_modes_and_cutover", "primitives_fleet_bucket_regression_and_no_fallback"} <= cases,
             "Missing primitive backend/feature cases")
-    require(isinstance(schema, dict) and schema.get("$id") == "urn:cellar:primitive-coverage:1",
+    require(isinstance(schema, dict) and schema.get("$id") == "urn:cellule:primitive-coverage:1",
             "Invalid primitive coverage schema")
     require(sum(1 for _ in cells(inventory)) <= MAX_CELLS, "Primitive coverage matrix exceeds report bound")
     missing = cases_without_cells(inventory, cases)
@@ -658,7 +658,7 @@ def run_provenance(run, revision):
 
 
 # --nocapture can put the first proof after libtest's unfinished test line.
-MARKER = re.compile(r"^(test \S+ \.\.\. )?cellar_primitive_evidence (\{[^\n]+\})\n", re.M)
+MARKER = re.compile(r"^(test \S+ \.\.\. )?cellule_primitive_evidence (\{[^\n]+\})\n", re.M)
 
 
 def evidence_markers(output):
@@ -1016,19 +1016,19 @@ def check_ledger(ledger, entry, scenario, config, revision, case, artifacts):
 def sql_kv_reply_record(entry, path):
     """Return the public operation which witnesses the replay for this cell."""
     if entry == NODE_STORAGE_ENTRY and path == "sdk":
-        return "@cellar/sdk::Context.storage.apply", "committed"
+        return "@cellule/sdk::Context.storage.apply", "committed"
     if entry == PYTHON_STORAGE_ENTRY and path == "sdk":
-        return "cellar.Storage.apply", "committed"
+        return "cellule.Storage.apply", "committed"
     if entry == "sql-binding":
-        return "cellar::sdk::sql::Database::batch", "committed"
+        return "cellule::sdk::sql::Database::batch", "committed"
     if entry == "kv-stateless-identity":
-        return "cellar::sdk::kv::Namespace::put_text_with_identity", "committed"
+        return "cellule::sdk::kv::Namespace::put_text_with_identity", "committed"
     if entry == "kv-binding":
         # HTTP binding cells check the signed put in the driver, then record
         # its public readback. The SDK path retains the outer command receipt.
         if path == "sdk":
-            return "cellar::sdk::kv::Namespace::put_text", "committed"
-        return "cellar::sdk::kv::Namespace::get", "observed"
+            return "cellule::sdk::kv::Namespace::put_text", "committed"
+        return "cellule::sdk::kv::Namespace::get", "observed"
     return None
 
 
@@ -1055,13 +1055,13 @@ def check_sql_kv_reply_recovery(ledger, observations, entry, scenario, config):
         check_guest_sql_child_retry(ledger, observations, events, identity[0], symbol, config)
     if scenario == "retry" and entry["id"] in (NODE_STORAGE_ENTRY, PYTHON_STORAGE_ENTRY):
         python = entry["id"] == PYTHON_STORAGE_ENTRY
-        original_symbols = ("cellar.Storage.sync", "cellar.Storage.put_json") if python else ("@cellar/sdk::Context.storage.sync",)
+        original_symbols = ("cellule.Storage.sync", "cellule.Storage.put_json") if python else ("@cellule/sdk::Context.storage.sync",)
         for original in original_symbols:
             require(any(row["symbol"] == original and row["identity"] == f"{identity[0]}/{original}"
                         and row["observed"]["outcome"] == "committed" for row in ledger["records"]),
                     f"Guest storage replay lacks the original committed {original.rsplit('.', 1)[-1]}")
         if python:
-            delete = "cellar.Storage.delete"
+            delete = "cellule.Storage.delete"
             require(any(row["symbol"] == delete and row["identity"].endswith(f"/{delete}")
                         and row["identity"] != f"{identity[0]}/{delete}"
                         and row["observed"]["outcome"] == "committed" for row in ledger["records"]),
@@ -1099,7 +1099,7 @@ def guest_child_history_digest(cell, incarnation):
     # framing shared by materialized images and extent manifests.
     cell = cell.encode()
     return hashlib.sha256(
-        b"cellar-cell-image-history-1\0" + bytes([1] * 16) + bytes([3] * 16)
+        b"cellule-cell-image-history-1\0" + bytes([1] * 16) + bytes([3] * 16)
         + bytes.fromhex(incarnation) + len(cell).to_bytes(4, "big") + cell
     ).digest()
 
@@ -1414,10 +1414,10 @@ def check_guest_archive_retry(ledger, observations, events, identity, config):
     archive_cuts = []
     observers = set()
     if config["feature"] == "python":
-        original_symbols = ("cellar.Storage.apply", "cellar.Storage.sync", "cellar.Storage.put_json")
-        later_symbols = ("cellar.Storage.delete",)
+        original_symbols = ("cellule.Storage.apply", "cellule.Storage.sync", "cellule.Storage.put_json")
+        later_symbols = ("cellule.Storage.delete",)
     else:
-        original_symbols = later_symbols = ("@cellar/sdk::Context.storage.apply", "@cellar/sdk::Context.storage.sync")
+        original_symbols = later_symbols = ("@cellule/sdk::Context.storage.apply", "@cellule/sdk::Context.storage.sync")
     phases = (("original", identity, 2, 1, original_symbols),
               ("later", "cells/one/next", 6, 2, later_symbols))
     for event, (stage, operation, count, writes, symbols) in zip(events, phases, strict=True):
@@ -1465,7 +1465,7 @@ def check_held_sql_child(ledger, observations, entry, scenario, config):
     interrupted = [row for row in ledger["records"] if row["expected"]["outcome"] == "interrupted"]
     require(len(interrupted) == 1, "SQL leader scenario needs one interrupted parent")
     parent = interrupted[0]
-    require(parent["symbol"] == "cellar::sdk::sql::PreparedStatement::run"
+    require(parent["symbol"] == "cellule::sdk::sql::PreparedStatement::run"
             and parent["expected"]["checkpoints"] == 2
             and parent["expected"]["state_sha256"] == sha(b"1"),
             "Interrupted parent must retain the combined prepare/open and arm checkpoints plus one dependent SQL commit")
@@ -1498,7 +1498,7 @@ def check_kv_operator_recovery(ledger, observations, entry, scenario, config):
     require(original[1:] == recovered[1:] == [expected_value],
             "KV operator recovery must preserve the expected external value bytes")
     require(subjects["kv-edit-receipt-replayed"] == cuts[0], "KV operator recovery must replay the original receipt")
-    records = [row for row in ledger["records"] if row["symbol"] == "cellar::sdk::kv::EditIdentity"]
+    records = [row for row in ledger["records"] if row["symbol"] == "cellule::sdk::kv::EditIdentity"]
     require(len(records) == 1 and records[0]["expected"]["outcome"] == "committed",
             "Recovered KV revision lacks a committed edit in its original ledger")
     identity = records[0]["identity"]
@@ -1520,7 +1520,7 @@ def check_kv_retained_readback(ledger, observations, entry, scenario):
             and len(events[0]["subjects"]) == 1 and events[0]["subjects"] == events[1]["subjects"],
             "KV readback must use the retained replacement process after restart")
 
-    namespace = "cellar::sdk::kv::Namespace::"
+    namespace = "cellule::sdk::kv::Namespace::"
     counts = {namespace + name: count for name, count in (
         ("get", 3), ("get_with_metadata", 1), ("get_many", 1),
         ("get_many_with_metadata", 1), ("list", 1),
@@ -1665,7 +1665,7 @@ def check_kv_clock_recovery(ledger, observations, entry, scenario, config):
                     for bound in ("before", "after")),
             "KV rearmed readback must fall after the old expiry and before the new expiry")
 
-    symbol = "cellar::sdk::kv::Namespace::get"
+    symbol = "cellule::sdk::kv::Namespace::get"
     rows = {row["identity"]: row["observed"] for row in ledger["records"] if row["symbol"] == symbol}
     expired = rows.get(f"{key}/{symbol}", {})
     require(expired.get("outcome") == "observed"
@@ -1723,7 +1723,7 @@ def check_queue_owner_loss(ledger, observations, entry, scenario, config):
     require(len(set(original)) == 2 and subjects["queue-crash-recovered"] == original,
             "Queue recovery lost, duplicated or substituted an original batch member")
     for message, action, result in zip(original, ("ack", "retry"), ("acknowledged", "dead-lettered")):
-        symbol = f"cellar::sdk::queue::Message::{action}"
+        symbol = f"cellule::sdk::queue::Message::{action}"
         state = (f'{{"attempts":2,"generation":2,"settlement":"{result}","stale_refused":true}}').encode()
         records = [row for row in ledger["records"] if row["identity"] == f"crash-batch/{message}/{symbol}"]
         require(len(records) == 1 and records[0]["symbol"] == symbol
@@ -1733,22 +1733,22 @@ def check_queue_owner_loss(ledger, observations, entry, scenario, config):
 
 # Cases 2 and 5 share the activity transaction in the events deployment.
 ACTIVITY_ENTRIES = {"cell-event-log", "cell-kv-sql", "cell-storage"}
-ACTIVITY_WRITES = {"cellar::sdk::event_log::EventLog::append", "cellar::sdk::cell_storage::Kv::put_json",
-                   "cellar::sdk::cell_storage::Sql::execute", "cellar::sdk::Storage::put_many_json",
-                   "cellar::sdk::Storage::sql", "cellar::sdk::Storage::put_clone",
-                   "cellar::sdk::Storage::put_many_clone", "cellar::sdk::Storage::put_stored_clone",
-                   "cellar::sdk::Storage::put_many_stored_clone"}
-ACTIVITY_REFUSALS = {"cellar::sdk::storage::SqlCursorRefusal": "CountLimit",
-                     "cellar::sdk::event_log::Error": "CursorExpired",
-                     "cellar::sdk::cell_storage::Error": "ReadOnly",
-                     "cellar::sdk::TransactionStorage::fs": "CapabilityMissing"}
-EVENT_REPLAYS = {"cell-queue": "cellar::sdk::cell_queue::CellQueue::enqueue_at",
-                 "outbox-inbox": "cellar::sdk::CommandContext::emit",
-                 "cell-event-log": "cellar::sdk::event_log::EventLog::append",
-                 "cell-kv-sql": "cellar::sdk::cell_storage::Kv::put_json",
-                 "cell-storage": "cellar::sdk::Storage::put_many_json",
-                 "event-stream": "cellar::sdk::event_stream::Subscription::ack"}
-STREAM_SUCCESSOR = "cellar::sdk::Registry::raft_event_stream_successor"
+ACTIVITY_WRITES = {"cellule::sdk::event_log::EventLog::append", "cellule::sdk::cell_storage::Kv::put_json",
+                   "cellule::sdk::cell_storage::Sql::execute", "cellule::sdk::Storage::put_many_json",
+                   "cellule::sdk::Storage::sql", "cellule::sdk::Storage::put_clone",
+                   "cellule::sdk::Storage::put_many_clone", "cellule::sdk::Storage::put_stored_clone",
+                   "cellule::sdk::Storage::put_many_stored_clone"}
+ACTIVITY_REFUSALS = {"cellule::sdk::storage::SqlCursorRefusal": "CountLimit",
+                     "cellule::sdk::event_log::Error": "CursorExpired",
+                     "cellule::sdk::cell_storage::Error": "ReadOnly",
+                     "cellule::sdk::TransactionStorage::fs": "CapabilityMissing"}
+EVENT_REPLAYS = {"cell-queue": "cellule::sdk::cell_queue::CellQueue::enqueue_at",
+                 "outbox-inbox": "cellule::sdk::CommandContext::emit",
+                 "cell-event-log": "cellule::sdk::event_log::EventLog::append",
+                 "cell-kv-sql": "cellule::sdk::cell_storage::Kv::put_json",
+                 "cell-storage": "cellule::sdk::Storage::put_many_json",
+                 "event-stream": "cellule::sdk::event_stream::Subscription::ack"}
+STREAM_SUCCESSOR = "cellule::sdk::Registry::raft_event_stream_successor"
 STREAM_RESOURCE = re.compile(r"[0-9a-f]{32}")
 
 
@@ -1883,7 +1883,7 @@ def check_stream_append_reply_loss(ledger, observations, entry, scenario, config
     # A source binding client is "RCB1" and 12 digest bytes; the sequence follows.
     require(re.fullmatch(r"52434231[0-9a-f]{24}:[1-9][0-9]*", subject),
             "A stream append cut must name its binding command")
-    symbol = "cellar::sdk::Storage::emit"
+    symbol = "cellule::sdk::Storage::emit"
     require(any(row["symbol"] == symbol and row["identity"] == f"{subject}/{symbol}"
                 and row["observed"]["outcome"] == "committed" for row in ledger["records"]),
             "A replayed stream append lacks its committed note")
@@ -1918,11 +1918,11 @@ def check_queue_clock(ledger, observations, entry, scenario, config):
                 and rows[0]["expected"]["state_sha256"] == sha(state),
                 "Queue timer event lacks the matching message outcome")
 
-    bind("queue-delayed-delivered", "clock-delay", "cellar::sdk::queue::Producer::send", b"1")
+    bind("queue-delayed-delivered", "clock-delay", "cellule::sdk::queue::Producer::send", b"1")
     if sdk:
         require(subjects["queue-lease-observed"] == subjects["queue-lease-recovered"],
                 "Queue recovery changed the original lease message ID")
-        bind("queue-lease-recovered", "clock-lease", "cellar::sdk::queue::Event::ack_all",
+        bind("queue-lease-recovered", "clock-lease", "cellule::sdk::queue::Event::ack_all",
              b'{"attempts":2,"generation":2,"stale_refused":true}')
 
 
@@ -2043,9 +2043,9 @@ JOURNAL_RULES = {
     "successor-selected": ((("container", "die", "exitCode", {"0"}), ("container", "start", None, None)),),
 }
 # The execution's RustFS container carries this role label.
-ROLE_LABEL = "io.cellar.primitive.role"
-SLOT_ROLE_LABEL = "io.cellar.primitive.slot-role"
-EXECUTION_LABEL = "io.cellar.primitive.run"
+ROLE_LABEL = "io.cellule.primitive.role"
+SLOT_ROLE_LABEL = "io.cellule.primitive.slot-role"
+EXECUTION_LABEL = "io.cellule.primitive.run"
 RUSTFS_RULES = {"rustfs-unavailable": "die", "rustfs-returned": "start"}
 
 
@@ -2356,8 +2356,8 @@ class ExportGraph:
             target = self.own[other].get((tuple(summary["path"]), summary["kind"]))
             require(target in self.docs[other]["index"], f"Unresolved {other} re-export: {path}")
             return "item", other, target
-        require(other != "cellar" and not other.startswith("cellar_"),
-                f"Re-exported Cellar crate lacks rustdoc JSON: {other}")
+        require(other != "cellule" and not other.startswith("cellule_"),
+                f"Re-exported Cellule crate lacks rustdoc JSON: {other}")
         return "leaf", other, path, summary["kind"]
 
     def namespace(self, ref):
@@ -2582,7 +2582,7 @@ def generate_rustdoc(root, output):
     metadata = json.loads(subprocess.run(["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked"],
                                          cwd=root, check=True, capture_output=True).stdout)
     documents = Path(metadata["target_directory"]) / "doc"
-    with tempfile.TemporaryDirectory(prefix="cellar-rustdoc-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="cellule-rustdoc-") as scratch:
         # Only rustdoc may accept unstable options. Exposing RUSTC_BOOTSTRAP to
         # rustc or build scripts changes their probes and rebuilds dependencies.
         wrapper = Path(scratch) / "rustdoc"
@@ -2613,7 +2613,7 @@ def audit_catalog(root, rustdoc=None, save=None):
     if rustdoc is not None:
         require(save is None, "Pass either --rustdoc or --save-rustdoc")
         return {**catalog, **audit_exports(inventory, rustdoc_loader(rustdoc))}
-    with tempfile.TemporaryDirectory(prefix="cellar-sdk-exports-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="cellule-sdk-exports-") as scratch:
         directory = save or Path(scratch) / "rustdoc"
         generate_rustdoc(root, directory)
         return {**catalog, **audit_exports(inventory, rustdoc_loader(directory))}

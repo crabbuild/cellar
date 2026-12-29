@@ -1,7 +1,7 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use super::*;
-use cellar::raft::hosting::EnvelopeLimits;
+use cellule::raft::hosting::EnvelopeLimits;
 
 pub(super) struct Physical {
     pub pages: ManifestPageStore,
@@ -10,7 +10,7 @@ pub(super) struct Physical {
 
 impl Physical {
     pub fn open(base: &std::path::Path, rooted: bool) -> Result<Self> {
-        let filesystem: Arc<dyn cellar_ltx::FileSystem> = Arc::new(DirectFileSystem);
+        let filesystem: Arc<dyn cellule_ltx::FileSystem> = Arc::new(DirectFileSystem);
         let pages = ManifestPageStore::open(
             &base.join("pages"),
             filesystem.clone(),
@@ -19,7 +19,7 @@ impl Physical {
             16,
         )?;
         let services = ReadServices {
-            now_unix_millis: Arc::new(cellar::asyncrt::wall_ms),
+            now_unix_millis: Arc::new(cellule::asyncrt::wall_ms),
             fill_random: Arc::new(|bytes| bytes.fill(17)),
         };
         let images = if rooted {
@@ -46,7 +46,7 @@ impl Physical {
 
     pub fn archive(
         self,
-        route: cellar::raft::verification::cell_groups::GroupRoute,
+        route: cellule::raft::verification::cell_groups::GroupRoute,
     ) -> Result<CellGroupArchiveStore> {
         Ok(CellGroupArchiveStore::new(
             route,
@@ -60,7 +60,7 @@ impl Physical {
 
     pub fn recover(
         self,
-        group: cellar::raft::verification::GroupLog<GroupHistory>,
+        group: cellule::raft::verification::GroupLog<GroupHistory>,
     ) -> Result<(CellGroupApplier, PreparedGroupManifest)> {
         Ok(CellGroupApplier::recover(
             group,
@@ -74,7 +74,7 @@ impl Physical {
 
     pub fn initial(
         mut self,
-        group: cellar::raft::verification::GroupLog<GroupHistory>,
+        group: cellule::raft::verification::GroupLog<GroupHistory>,
     ) -> Result<(CellGroupApplier, PreparedGroupManifest)> {
         let marker = group.group_manifest()?.context("initial manifest")?;
         let tree = ManifestTree::new(marker.route().clone(), Default::default())?;
@@ -130,8 +130,8 @@ pub(super) fn sql_options_with_retry_window(
     source: bool,
     max_retry_window_ms: Option<u64>,
 ) -> Result<CellSqlOptions> {
-    let host = cellar_ltx::LtxHost::new(
-        cellar::asyncrt::wall_ms,
+    let host = cellule_ltx::LtxHost::new(
+        cellule::asyncrt::wall_ms,
         |_| Ok(Duration::ZERO),
         |path| async move { std::fs::read(path) },
         |job| async move {

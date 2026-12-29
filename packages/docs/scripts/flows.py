@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 """Reuse the explorer's actual decision paths without modifying offline output."""
 import json
 from pathlib import Path

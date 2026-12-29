@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Saved evidence oracle for autonomous recovery of independent source cells."""
 import json
@@ -21,7 +21,7 @@ def audit(path:Path):
                 and row["resident_limit"]==128 and row["cache_limit"]==256 and 0<=row["soak_seconds"]<=3600 and 0<=row["consumer_delay"]<=5,"invalid captured many-source policy")
             plan=row
         elif event=="network_store_started":
-            require(store is None and pids is None and row["backend"]=="s3" and row["container"].startswith("cellar-stream-store-")
+            require(store is None and pids is None and row["backend"]=="s3" and row["container"].startswith("cellule-stream-store-")
                 and row["image_id"].startswith("sha256:"),"foreign network store")
             store=row
         elif event=="many_started":

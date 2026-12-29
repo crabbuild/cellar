@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Retain native authority while its actual handler is suspended in sync().
 use super::super::generated::{CounterClient, IncrementRequest};
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{rpc, Context};
+use cellule::sdk::{rpc, Context};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
@@ -113,7 +113,7 @@ impl Live {
         let identity = context
             .identity()
             .context("live probe requires an identity")?;
-        let sample = cellar::storage::sync_sample(&identity.scope)?
+        let sample = cellule::storage::sync_sample(&identity.scope)?
             .context("live probe has no SQLite connection")?;
         ensure!(
             !sample.in_transaction && sample.epoch == identity.epoch,

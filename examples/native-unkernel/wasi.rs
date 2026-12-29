@@ -1,14 +1,14 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-//! Execute a guest WASI module with the normal Cellar command lifecycle.
+//! Execute a guest WASI module with the normal Cellule command lifecycle.
 #![recursion_limit = "256"]
 mod host;
 
 use anyhow::{ensure, Context as _, Result};
 use base64::Engine as _;
 use bytes::Bytes;
-use cellar::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
-use cellar_container::{
+use cellule::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
+use cellule_container::{
     unkernel::{Config, Image, Unkernel, WasiRuntime},
     Ownership,
 };
@@ -85,5 +85,6 @@ fn main() -> Result<()> {
             host.shutdown().await?;
             result
         })?;
-    cellar::cli_output::Output::new(cellar::cli_output::Format::Text).line(format_args!("{result}"))
+    cellule::cli_output::Output::new(cellule::cli_output::Format::Text)
+        .line(format_args!("{result}"))
 }

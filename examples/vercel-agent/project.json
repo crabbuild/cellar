@@ -1,11 +1,11 @@
 {
   "cargo_manifest": "../../Cargo.toml",
-  "package": "cellar-javascript",
-  "binary": "cellar-vercel-agent-example",
+  "package": "cellule-javascript",
+  "binary": "cellule-vercel-agent-example",
   "profile": "dev",
   "features": ["node"],
   "node_environment": {
-    "root": "../../.cellar/vercel-agent-runtime",
+    "root": "../../.cellule/vercel-agent-runtime",
     "executable": "bin/node",
     "entry": "app/dist/app.js",
     "working_directory": "app"

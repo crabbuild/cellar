@@ -1,11 +1,11 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Explicit native ingress for Python cells; ordinary HTTP stays in Python.
 use anyhow::{ensure, Result};
-use cellar::sdk::{
+use cellule::sdk::{
     http, Application, Cell, CellIdentity, Context, HandlerFuture, Invocation, Output,
 };
-use cellar_python::PythonApplication;
+use cellule_python::PythonApplication;
 use std::sync::Arc;
 
 pub(super) struct CounterGateway {
@@ -18,7 +18,7 @@ impl CounterGateway {
     }
 }
 
-fn counter_binding(options: &cellar::engine_api::WorkerConfigOptions) -> Result<()> {
+fn counter_binding(options: &cellule::engine_api::WorkerConfigOptions) -> Result<()> {
     ensure!(
         options
             .bindings
@@ -45,13 +45,13 @@ fn counter_name(path: &str) -> Option<&str> {
 impl Application for CounterGateway {
     fn validate_configuration(
         &self,
-        options: &cellar::engine_api::WorkerConfigOptions,
+        options: &cellule::engine_api::WorkerConfigOptions,
     ) -> Result<()> {
         self.python.validate_configuration(options)?;
         counter_binding(options)
     }
 
-    fn validate_deployment(&self, deployment: &cellar::fleet::LoadedDeployment) -> Result<()> {
+    fn validate_deployment(&self, deployment: &cellule::fleet::LoadedDeployment) -> Result<()> {
         self.python.validate_deployment(deployment)?;
         counter_binding(&deployment.options)
     }

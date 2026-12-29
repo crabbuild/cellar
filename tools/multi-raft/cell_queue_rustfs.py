@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Run the Fleet and Bucket owner-restart tests against separate loopback RustFS stores."""
 
@@ -15,7 +15,7 @@ def main():
     rustfs = shutil.which("rustfs")
     require(rustfs is not None, "Install RustFS for the loopback qualification")
     command = [
-        "cargo", "nextest", "run", "--locked", "-p", "cellar-main",
+        "cargo", "nextest", "run", "--locked", "-p", "cellule",
         "--all-features", "--test", "native_node", "--test-threads=1", "--run-ignored", "only",
     ]
     failed = []
@@ -27,10 +27,10 @@ def main():
                 store = lab.start_rustfs()
                 env = {
                     **os.environ,
-                    "CELLAR_QUEUE_RUSTFS": store["endpoint"].removeprefix("http://"),
-                    "CELLAR_QUEUE_BUCKET": store["bucket"],
-                    "CELLAR_QUEUE_ACCESS": lab.secrets["access"],
-                    "CELLAR_QUEUE_SECRET": lab.secrets["secret"],
+                    "CELLULE_QUEUE_RUSTFS": store["endpoint"].removeprefix("http://"),
+                    "CELLULE_QUEUE_BUCKET": store["bucket"],
+                    "CELLULE_QUEUE_ACCESS": lab.secrets["access"],
+                    "CELLULE_QUEUE_SECRET": lab.secrets["secret"],
                 }
                 result = subprocess.run([*command, "-E", f"test(={case})"], env=env, cwd=ROOT)
                 if result.returncode:

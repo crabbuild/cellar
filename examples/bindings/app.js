@@ -1,5 +1,5 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
-import { jsonResponse, request, response } from "@cellar/sdk";
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
+import { jsonResponse, request, response } from "@cellule/sdk";
 /** Each selected cell gets its own durable count, regardless of binding alias. */
 export class Counter {
   async fetch(req, ctx) {

@@ -1,10 +1,10 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # FleetCare
 
 A complete field-service application: devices report their health, customers open work
 orders, and a workflow reserves parts and calls a technician. Read it to see how the
-parts of Cellar work together.
+parts of Cellule work together.
 
 [All examples](../README.md) · [Load and fault suite](../../tools/perf/fleetcare.md) · [Cell modeling](../../docs/04-cell-modeling.md) · [Code](src/application.rs)
 
@@ -39,7 +39,7 @@ Node 1 listens on the port after the console's. Every call needs the application
 of the lab:
 
 ```sh
-lab=.cellar/fleetcare-console/lab.json
+lab=.cellule/fleetcare-console/lab.json
 auth="authorization: Bearer $(jq -r .app_token $lab)"
 api="http://127.0.0.1:$(jq '.port + 1' $lab)/api/0"
 ```
@@ -118,7 +118,7 @@ durability:
 
 | Program | Host | Durability |
 | --- | --- | --- |
-| [`fleetcare-daemon`](src/bin/daemon.rs) | `Host::local`, the ordinary Cellar command line | Bucket or Fleet |
+| [`fleetcare-daemon`](src/bin/daemon.rs) | `Host::local`, the ordinary Cellule command line | Bucket or Fleet |
 | [`fleetcare-embedded`](src/bin/embedded.rs) | An `sdk::Node` inside your own process | Bucket or Fleet |
 | [`fleetcare-raft`](src/bin/raft.rs) | Voters of shared [cell groups](../../docs/design/multi-raft/README.md) | Quorum |
 

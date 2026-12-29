@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Refusal, arrival accounting and independent workload oracle regressions."""
 import argparse
@@ -353,13 +353,13 @@ class Freshness(unittest.TestCase):
     def test_tag_is_not_an_immutable_executable_identity(self):
         docker = Mock()
         with self.assertRaisesRegex(ValueError, 'immutable'):
-            verify_image('cellar:latest', docker, {})
+            verify_image('cellule:latest', docker, {})
         docker.assert_not_called()
 
     def test_equal_source_and_recorded_binary_hash_pass(self):
         digest = 'a' * 64
         binary = 'b' * 64
-        docker = Mock(side_effect=['sha256:' + digest, digest + '  crates/new.rs\n', binary + '  /usr/local/bin/cellar-perf-raft'])
+        docker = Mock(side_effect=['sha256:' + digest, digest + '  crates/new.rs\n', binary + '  /usr/local/bin/cellule-perf-raft'])
         self.assertEqual(verify_image('sha256:' + digest, docker, {'crates/new.rs': digest})['binary_sha256'], binary)
 
     def test_embedded_and_generated_inputs_participate_in_freshness(self):
@@ -369,7 +369,7 @@ class Freshness(unittest.TestCase):
             for name in ('Cargo.toml', 'Cargo.lock', 'crates/app/schema.sql',
                          'vendor/parser/wire.proto', 'examples/app/native.c',
                          'tools/perf/driver.py', 'tools/xtask/template.html',
-                         'tools/cellar-rpc-codegen/main.rs', 'tools/cellar-recovery-tests/Cargo.toml',
+                         'tools/cellule-rpc-codegen/main.rs', 'tools/cellule-recovery-tests/Cargo.toml',
                          'tools/rpc/host/main.rs'):
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -383,7 +383,7 @@ class Freshness(unittest.TestCase):
             self.assertIn('examples/app/native.c', before)
             self.assertIn('tools/xtask/template.html', before)
             self.assertIn('tools/perf/driver.py', before)
-            for tool in ('tools/cellar-rpc-codegen/main.rs', 'tools/cellar-recovery-tests/Cargo.toml',
+            for tool in ('tools/cellule-rpc-codegen/main.rs', 'tools/cellule-recovery-tests/Cargo.toml',
                          'tools/rpc/host/main.rs'):
                 self.assertIn(tool, before)
             cache = root / 'tools/perf/__pycache__/generated.pyc'

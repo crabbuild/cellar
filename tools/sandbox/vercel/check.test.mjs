@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -15,7 +15,7 @@ test("the Vercel reference inputs retain the reviewed upstream identity", async 
 });
 
 test("the Vercel check refuses changed or missing protocol sources", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "cellar-vercel-pin-"));
+  const directory = await mkdtemp(join(tmpdir(), "cellule-vercel-pin-"));
   try {
     await cp(new URL("./", import.meta.url), directory, { recursive: true });
     const root = pathToFileURL(directory + "/");

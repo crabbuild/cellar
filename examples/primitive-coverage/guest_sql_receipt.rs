@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Read the original SQL child receipt without submitting another command.
 use crate::{
@@ -6,11 +6,11 @@ use crate::{
     guest_binding_receipt::{self, Child},
 };
 use anyhow::{ensure, Context as _, Result};
-use cellar::{
+use cellule::{
     engine_api::sql_cell_scope,
     sdk::consensus::{CellHistory, CellId, CommandId, Durability, QueryOptions, RaftCells},
 };
-use cellar_native::{clone::StructuredValue, sql::SqlPreparedResult};
+use cellule_native::{clone::StructuredValue, sql::SqlPreparedResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
 

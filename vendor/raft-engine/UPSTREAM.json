@@ -20,6 +20,6 @@
     "src/file_pipe_log/pipe_builder.rs",
     "src/lib.rs"
   ],
-  "cellar_package": "cellar-raft-engine",
-  "cellar_version": "0.4.1"
+  "cellule_package": "cellule-raft-engine",
+  "cellule_version": "0.4.1"
 }

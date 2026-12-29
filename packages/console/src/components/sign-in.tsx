@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { useEffect, useState } from "react"
 import { Box, KeyRound, LogOut, Server, Workflow } from "lucide-react"
-import { CellarMark } from "@/components/cellar-mark"
+import { CelluleMark } from "@/components/cellule-mark"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import {
@@ -102,15 +102,15 @@ export function SignIn({
   onSignIn: (credentials: Credentials) => void
 }) {
   useEffect(() => {
-    document.title = "Sign in · Cellar"
+    document.title = "Sign in · Cellule"
   }, [])
   return (
     <div className="login-shell">
       <aside className="login-story">
         <div className="brand">
-          <CellarMark />
+          <CelluleMark />
           <span>
-            cellar<span className="brand-caption">FLEET CONSOLE</span>
+            cellule<span className="brand-caption">FLEET CONSOLE</span>
           </span>
         </div>
         <div>

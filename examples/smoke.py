@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Exercise compiled Rust recipes through the real dev host in private local state."""
 import argparse
@@ -49,14 +49,14 @@ def eventually(read, accept, timeout=20):
 
 
 class Host:
-    def __init__(self, cellar, project, root, extra_env=None, *, command_prefix=()):
+    def __init__(self, cellule, project, root, extra_env=None, *, command_prefix=()):
         self.log = root / "host.log"
         self.output = self.log.open("wb")
         self.child = subprocess.Popen(
-            [*command_prefix, str(cellar), "dev", str(project), "--no-watch", "--port", "0", "--logs"],
+            [*command_prefix, str(cellule), "dev", str(project), "--no-watch", "--port", "0", "--logs"],
             stdout=self.output, stderr=subprocess.STDOUT,
-            env={**os.environ, "NO_COLOR": "1", "CELLAR_TOKIO_THREADS": "2",
-                 "CELLAR_SHUTDOWN_TOTAL_MS": "8000", **(extra_env or {})},
+            env={**os.environ, "NO_COLOR": "1", "CELLULE_TOKIO_THREADS": "2",
+                 "CELLULE_SHUTDOWN_TOTAL_MS": "8000", **(extra_env or {})},
         )
 
     def ready(self):
@@ -136,10 +136,10 @@ def cookbook(origin, with_cron):
     eventually(lambda: call("/counters/queue-effects"), lambda v: v["count"] == 2)
     call("/outbox/shop", method="POST", data={"id": "order1", "amount": 10}, status=202)
     call("/outbox/shop", method="POST", data={"id": "order1", "amount": 11}, status=409)
-    call("/workflows/report1", method="POST", data={"title": "Cellar report"}, status=202)
+    call("/workflows/report1", method="POST", data={"title": "Cellule report"}, status=202)
     result = eventually(lambda: call("/workflows/report1"), lambda v: v["state"] == "Complete")
     assert result["output"]["key"] == "report-report1"
-    assert b"Cellar report" in call("/blobs/report-report1")
+    assert b"Cellule report" in call("/blobs/report-report1")
     assert call("/wsclient")["echo"] == "native Rust hello"
     assert call("/rooms/client/state")["messages"] == 1
     assert call("/facets/supervisor", method="POST")["count"] == 1
@@ -180,15 +180,15 @@ def private_project(project, root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cellar", type=Path, required=True, help="compiled cellar CLI path")
+    parser.add_argument("--cellule", type=Path, required=True, help="compiled cellule CLI path")
     parser.add_argument("--project", type=Path, default=Path(__file__).with_name("project.json"))
     parser.add_argument("--suite", choices=["cookbook", "team"], default="cookbook")
     parser.add_argument("--with-cron", action="store_true", help="also wait for a real minute cron tick")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="cellar-example-smoke-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="cellule-example-smoke-") as temporary:
         root = Path(temporary)
         staged = private_project(args.project, root)
-        host = Host(args.cellar.resolve(), staged, root)
+        host = Host(args.cellule.resolve(), staged, root)
         try:
             origin = host.ready()
             if args.suite == "team":
@@ -203,7 +203,7 @@ def main():
         finally:
             host.stop()
         # Restart the same private project and verify persisted business state.
-        restarted = Host(args.cellar.resolve(), staged, root)
+        restarted = Host(args.cellule.resolve(), staged, root)
         try:
             origin = restarted.ready()
             if args.suite == "team":

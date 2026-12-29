@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Boundaries of the example's buffered ASGI transport, using real FastAPI."""
 import asyncio
@@ -11,10 +11,10 @@ import unittest
 from unittest.mock import AsyncMock
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "crates/cellar-python/python"))
+sys.path.insert(0, str(ROOT / "crates/cellule-python/python"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from app import Order, buffered_http, fetch
-from cellar import Ambiguous, CellIdentity, Conflict, Overloaded, OwnershipLost, Request, Snapshot
+from cellule import Ambiguous, CellIdentity, Conflict, Overloaded, OwnershipLost, Request, Snapshot
 
 
 class OrderSnapshots(unittest.IsolatedAsyncioTestCase):
@@ -140,7 +140,7 @@ class OrderSnapshots(unittest.IsolatedAsyncioTestCase):
                                       [('content-type', 'application/json')])
                     response = await (Order().fetch(request, ctx) if direct else fetch(request, outer))
                     self.assertEqual(response.status, 503)
-                    self.assertEqual(json.loads(response.body), dict(detail='Cellar operation failed',
+                    self.assertEqual(json.loads(response.body), dict(detail='Cellule operation failed',
                                      code=error.__name__, outcome='unknown'))
                     operation.assert_awaited_once()
 
@@ -150,7 +150,7 @@ class BufferedHTTP(unittest.IsolatedAsyncioTestCase):
         ctx = object()
 
         async def application(scope, receive, send):
-            self.assertIs(scope["state"]["cellar"], ctx)
+            self.assertIs(scope["state"]["cellule"], ctx)
             self.assertEqual(scope["path"], "/café")
             self.assertEqual(scope["raw_path"], b"/caf%C3%A9")
             self.assertEqual(scope["query_string"], b"tag=a&tag=b")
@@ -210,12 +210,12 @@ class BufferedHTTP(unittest.IsolatedAsyncioTestCase):
         seen = []
 
         async def application(scope, receive, send):
-            ctx = scope["state"]["cellar"]
+            ctx = scope["state"]["cellule"]
             seen.append(ctx)
             if len(seen) == 2:
                 ready.set()
             await asyncio.wait_for(ready.wait(), 2)
-            self.assertIs(scope["state"]["cellar"], ctx)
+            self.assertIs(scope["state"]["cellule"], ctx)
             await send({"type": "http.response.start", "status": 204})
             await send({"type": "http.response.body"})
 

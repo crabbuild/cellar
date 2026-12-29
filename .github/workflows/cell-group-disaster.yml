@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 name: Cell-group disaster diagnostics
 
@@ -29,19 +29,19 @@ jobs:
       - name: Configure private build and fixture paths
         run: |
           mkdir -p "$RUNNER_TEMP/native-failure-fixtures"
-          printf 'CARGO_TARGET_DIR=%s\nTMPDIR=%s\n' "$RUNNER_TEMP/cellar-disaster-target" "$RUNNER_TEMP/native-failure-fixtures" >> "$GITHUB_ENV"
+          printf 'CARGO_TARGET_DIR=%s\nTMPDIR=%s\n' "$RUNNER_TEMP/cellule-disaster-target" "$RUNNER_TEMP/native-failure-fixtures" >> "$GITHUB_ENV"
       - name: Install the SDK Rust toolchain
         run: rustup toolchain install 1.98.1 --profile minimal
       - name: Build the existing disaster target
         run: |
-          cargo test --locked -p cellar-main --all-features --test native_cell_groups_disaster --no-run
+          cargo test --locked -p cellule --all-features --test native_cell_groups_disaster --no-run
           # Finish compilation writeback before entering original-budget voters.
           # The test retains all of its existing file/directory syncs and limits.
           sync -f "$CARGO_TARGET_DIR"
       - name: Run the original serial disaster sequence
         # This focused Linux diagnostic supplements the full SDK matrix. It
         # retains the same tests and never retries a failed case or mutation.
-        run: cargo test --locked -p cellar-main --all-features --test native_cell_groups_disaster -- --test-threads=1
+        run: cargo test --locked -p cellule --all-features --test native_cell_groups_disaster -- --test-threads=1
       - name: Preserve structured transition observations
         if: always()
         uses: actions/upload-artifact@v6

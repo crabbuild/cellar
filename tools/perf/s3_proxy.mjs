@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 // Local path-style S3 only. Retain dimensions, never URLs, bodies or headers.
 import { once } from "node:events";

@@ -1,10 +1,10 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! The work-order event stream on shared cell groups. Each accepted work-order
 //! command emits one event in its command transaction; the audit and billing
 //! subscriptions read it independently.
 use crate::config::SCRIPT;
-use cellar::sdk::event_stream::*;
+use cellule::sdk::event_stream::*;
 use serde::{Deserialize, Serialize};
 
 /// The binding work-order books publish through.

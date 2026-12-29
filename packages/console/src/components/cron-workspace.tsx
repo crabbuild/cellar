@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { CronConfiguration } from "@/components/cron-configuration"
 import { CronExecutions } from "@/components/cron-executions"
@@ -51,10 +51,10 @@ export function CronWorkspace({
         <CardHeader>
           <CardTitle>Deployment declarations</CardTitle>
           <CardDescription>
-            Expressions use Cellar’s cron dialect in UTC.{" "}
+            Expressions use Cellule’s cron dialect in UTC.{" "}
             {application.primary
               ? "This is the fleet’s primary application; inspect its scheduling cell to observe the current alarm."
-              : "These are deployment declarations. Cellar’s scheduler runs the primary application; schedules on a cohosted application are not activated."}
+              : "These are deployment declarations. Cellule’s scheduler runs the primary application; schedules on a cohosted application are not activated."}
           </CardDescription>
         </CardHeader>
         <CardContent>

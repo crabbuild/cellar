@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Run independently built Linux hosts in alternating order. No network in guests."""
 
@@ -51,7 +51,7 @@ def reference(root):
                             "--output", target, url], check=True)
         if digest(target) != expected:
             raise ValueError(f"unexpected digest for {name}")
-    example = root / "crates/wasmkernel-sandbox/examples/cellar_reference.rs"
+    example = root / "crates/wasmkernel-sandbox/examples/cellule_reference.rs"
     example.parent.mkdir(exist_ok=True)
     source = (HERE / "reference.rs").read_bytes()
     if example.is_symlink():
@@ -59,9 +59,9 @@ def reference(root):
     if not example.exists() or example.read_bytes() != source:
         example.write_bytes(source)
     subprocess.run(["cargo", "+1.98.1", "build", "--release", "--locked", "-j1",
-                    "-p", "wasmkernel-sandbox", "--example", "cellar_reference"],
+                    "-p", "wasmkernel-sandbox", "--example", "cellule_reference"],
                    cwd=root, check=True)
-    return root / "target/release/examples/cellar_reference", fixture
+    return root / "target/release/examples/cellule_reference", fixture
 
 
 def measure(binary, kernel, directory, rounds, cpus, profile=None, *, cache=None, hit=False):
@@ -104,17 +104,17 @@ def validate(data, rounds, profile, hit):
 def profiles(cpus):
     # Full-scan capture requires a single CPU. Preserve the same tracked
     # profiles and workload order for the entire SMP matrix.
-    order = {"cellar": "portable", "wasmkernel": None, "optimized": "serial"}
+    order = {"cellule": "portable", "wasmkernel": None, "optimized": "serial"}
     if cpus == 1:
         order["compute"] = "compute"
     return order
 
 
-def paired(cellar, kernel, reference_host, scratch, rounds, cpus, partial=None):
+def paired(cellule, kernel, reference_host, scratch, rounds, cpus, partial=None):
     order = profiles(cpus)
     runs = {name: [] for name in order}
     for i, name in enumerate([*order, *reversed(order)]):
-        binary, image = reference_host if name == "wasmkernel" else (cellar, kernel)
+        binary, image = reference_host if name == "wasmkernel" else (cellule, kernel)
         try:
             runs[name].append(measure(binary, image, scratch / str(i), rounds, cpus, order[name]))
         except (OSError, ValueError, subprocess.CalledProcessError) as exc:
@@ -150,7 +150,7 @@ def compare_profiles(baseline, optimized):
 
 
 def relative_to_reference(summary):
-    """Ratios below one favor Cellar. Keep unlike operations separate."""
+    """Ratios below one favor Cellule. Keep unlike operations separate."""
     reference = summary["wasmkernel"]
     report = {}
     for name, candidate in summary.items():
@@ -178,7 +178,7 @@ def relative_to_reference(summary):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scratch", type=Path, required=True, help="private benchmark directory")
-    parser.add_argument("--cellar", type=Path, default=Path("target/release/examples/unkernel-compare"))
+    parser.add_argument("--cellule", type=Path, default=Path("target/release/examples/unkernel-compare"))
     parser.add_argument("--partial", type=Path,
                         help="write completed runs separately on a process failure")
     parser.add_argument("--cpus", type=int, choices=range(1, 17), default=1)
@@ -187,15 +187,15 @@ def main():
     root = args.scratch.resolve()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     kernel = HERE / "unkernel.wasm"
-    cellar = args.cellar.resolve(strict=True)
+    cellule = args.cellule.resolve(strict=True)
     host = reference(root / "wk")
     with tempfile.TemporaryDirectory(dir=root) as tmp:
-        runs = paired(cellar, kernel, host, Path(tmp), args.rounds, args.cpus, args.partial)
-    cellar_digest = digest(cellar)
-    binaries = {name: cellar_digest for name in runs}
+        runs = paired(cellule, kernel, host, Path(tmp), args.rounds, args.cpus, args.partial)
+    cellule_digest = digest(cellule)
+    binaries = {name: cellule_digest for name in runs}
     binaries["wasmkernel"] = digest(host[0])
     summary = {name: summarize(data) for name, data in runs.items()}
-    ratios = compare_profiles(summary["cellar"], summary["optimized"])
+    ratios = compare_profiles(summary["cellule"], summary["optimized"])
     print(json.dumps(dict(host=platform.platform(), cpus=args.cpus, memory_mib=256,
                           reference=REVISION, reference_set=SET, kernel_sha256=digest(kernel),
                           binaries=binaries,

@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 """Check ratios independently of runner capacity and benchmark noise."""
 
 import json
@@ -18,15 +18,15 @@ def measurements(scale):
 
 class Paired(unittest.TestCase):
     def setUp(self):
-        self.data = dict(cellar=measurements(4), optimized=measurements(1),
+        self.data = dict(cellule=measurements(4), optimized=measurements(1),
                          compute=measurements(3), wasmkernel=measurements(2))
 
     def test_direction_and_percentiles(self):
         self.data["optimized"]["warm_us"]["p95"] *= 3
         ratios = relative_to_reference(self.data)
         self.assertEqual(ratios["optimized"]["warm_us"], dict(p50=.5, p95=1.5, p99=.5))
-        self.assertEqual(ratios["cellar"]["file_us"]["p50"], 2)
-        self.assertEqual(ratios["cellar"]["mean_peak_mib"], 2)
+        self.assertEqual(ratios["cellule"]["file_us"]["p50"], 2)
+        self.assertEqual(ratios["cellule"]["mean_peak_mib"], 2)
         self.assertEqual(ratios["optimized"]["mean_cpu_seconds"], .5)
         self.assertEqual(ratios["compute"]["file_us"]["p50"], 1.5)
         self.assertEqual(ratios["compute"]["mean_wall_seconds"], 4/3)
@@ -35,12 +35,12 @@ class Paired(unittest.TestCase):
         for cpus in (1, 2, 4, 8, 16):
             expected = ["portable", None, "serial"] + (["compute"] if cpus == 1 else [])
             with patch("tools.qualification.unkernel.compare.measure") as run:
-                reports = paired("cellar", "kernel", ("reference", "images"), Path("work"), 20, cpus)
+                reports = paired("cellule", "kernel", ("reference", "images"), Path("work"), 20, cpus)
                 self.assertEqual([c.args[-1] for c in run.call_args_list], expected + expected[::-1])
                 self.assertEqual(len({c.args[2] for c in run.call_args_list}), 2 * len(expected))
                 for c in run.call_args_list:
                     self.assertEqual(c.args[3:5], (20, cpus))
-                    self.assertEqual(c.args[:2], ("cellar", "kernel") if c.args[-1]
+                    self.assertEqual(c.args[:2], ("cellule", "kernel") if c.args[-1]
                                      else ("reference", "images"))
                 self.assertEqual("compute" in reports, cpus == 1)
                 self.assertTrue(all(len(runs) == 2 for runs in reports.values()))
@@ -49,12 +49,12 @@ class Paired(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
             partial = root / "partial.json"
-            for index, name in enumerate(("cellar", "wasmkernel", "optimized")):
+            for index, name in enumerate(("cellule", "wasmkernel", "optimized")):
                 results = [dict(samples=[i]) for i in range(index)]
                 results.append(subprocess.CalledProcessError(1, "benchmark"))
                 with patch("tools.qualification.unkernel.compare.measure", side_effect=results):
                     with self.assertRaisesRegex(RuntimeError, f"8 vCPUs, {name}"):
-                        paired("cellar", "kernel", ("peer", "image"), root, 20, 8, partial)
+                        paired("cellule", "kernel", ("peer", "image"), root, 20, 8, partial)
                 data = json.loads(partial.read_text())
                 self.assertEqual(data["failed_profile"], name)
                 self.assertEqual(data["process"], index + 1)
@@ -77,7 +77,7 @@ class Paired(unittest.TestCase):
         self.assertEqual(validate(data["samples"], 1, None, False)["samples"], data["samples"])
 
     def test_reject_missing_measurements(self):
-        self.data["cellar"]["observations"] = 39
+        self.data["cellule"]["observations"] = 39
         with self.assertRaisesRegex(ValueError, "unequal"):
             relative_to_reference(self.data)
 

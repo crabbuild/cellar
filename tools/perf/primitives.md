@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Measure primitives in one process
 
@@ -26,14 +26,14 @@ You need a clean Git tree and a VM with at least five CPUs and 12 GiB. The
 then build the image from the current commit:
 
 ```sh
-backend=$HOME/cellar-primitives/backend
+backend=$HOME/cellule-primitives/backend
 python3 tools/multi-raft/local.py prepare --output "$backend"
-docker --context colima-cellar-multi-raft build -f tools/perf/primitives.Dockerfile \
-  --build-arg TARGET_CACHE_ID=cellar-my-checkout-primitives \
+docker --context colima-cellule-multi-raft build -f tools/perf/primitives.Dockerfile \
+  --build-arg TARGET_CACHE_ID=cellule-my-checkout-primitives \
   --build-arg SOURCE_REVISION="$(git rev-parse HEAD)" \
-  --iidfile "$HOME/cellar-primitives/image" .
-python3 tools/perf/primitives.py --image "$(cat "$HOME/cellar-primitives/image")" \
-  --backend "$backend" --output "$HOME/cellar-primitives/run-1"
+  --iidfile "$HOME/cellule-primitives/image" .
+python3 tools/perf/primitives.py --image "$(cat "$HOME/cellule-primitives/image")" \
+  --backend "$backend" --output "$HOME/cellule-primitives/run-1"
 ```
 
 | Option | Meaning |
@@ -62,7 +62,7 @@ and the `extents` image mode.
 `run.json` holds every window with its raw latencies. This prints a summary:
 
 ```sh
-python3 - "$HOME/cellar-primitives/run-1/run.json" <<'PY'
+python3 - "$HOME/cellule-primitives/run-1/run.json" <<'PY'
 import json, sys
 
 for case in json.load(open(sys.argv[1]))["cases"]:
@@ -80,12 +80,12 @@ a source file that changed during the run.
 ## Clean up
 
 The runner keeps its containers and volumes. Their names start with
-`cellar-primitives-<run id>`, and they carry the label
-`io.cellar.primitives-perf.run=<run id>`. Delete them with the
+`cellule-primitives-<run id>`, and they carry the label
+`io.cellule.primitives-perf.run=<run id>`. Delete them with the
 [clean-up commands](README.md#clean-up).
 
 `local.py stop` stops the store and keeps its data. The label of the store is
-`cellar.multi-raft.run=<owner>`, with the `owner` from `environment.json`:
+`cellule.multi-raft.run=<owner>`, with the `owner` from `environment.json`:
 
 ```sh
 python3 tools/multi-raft/local.py stop --output "$backend"

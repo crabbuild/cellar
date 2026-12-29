@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Replicated counter on EC2
 
@@ -20,10 +20,10 @@ it back, and check every acknowledged increment on every replica after each step
  │  run directory               │                         │
  └──────────────────────────────┼─────────────────────────┘
                                 ▼
-                S3 bucket cellar-scale-<suffix>
+                S3 bucket cellule-scale-<suffix>
 ```
 
-Each node is one process that embeds Cellar and serves
+Each node is one process that embeds Cellule and serves
 [a counter](../raft-counter/counter.rs). Nodes find each other through the bucket.
 
 ## Create the AWS resources
@@ -34,7 +34,7 @@ Use an isolated test account and a new private network.
 | --- | --- |
 | Nodes | Linux, no swap, about 4 GiB of memory, 5 GiB free for `/data`, in `us-west-2` or `us-east-1` |
 | Load host | Its own instance in the same network, with Python 3.11 |
-| Bucket | New, private, in the same region, named `cellar-scale-<suffix>` |
+| Bucket | New, private, in the same region, named `cellule-scale-<suffix>` |
 | Instance profile | May list that bucket, and read, write and delete only its objects |
 | Security group | TCP 8081, 8082 and 9100 to 9102, only between its own members |
 | Metadata | IMDSv2 required |
@@ -47,7 +47,7 @@ address. Encrypt the volumes, and keep builds and configuration out of the bucke
 Build on Linux and install the same executable on every node:
 
 ```sh
-cargo build --locked --profile lab -p cellar-main --bin cellar-perf-raft
+cargo build --locked --profile lab -p cellule --bin cellule-perf-raft
 ```
 
 On a trusted machine, create new secrets for this run:
@@ -74,7 +74,7 @@ Copy `peer.key`, `version.key`, `token`, `ca.der`, `server.der` and `key.der` to
 `/data`. Then describe each node with its number, private address and zone:
 
 ```sh
-python3 examples/ec2-counter/configure.py cellar-scale-<suffix> 1 10.0.1.11 us-east-1a
+python3 examples/ec2-counter/configure.py cellule-scale-<suffix> 1 10.0.1.11 us-east-1a
 ```
 
 The command measures the machine and writes `/config/fleet.json` once. It refuses
@@ -93,8 +93,8 @@ paths. Create a private run directory that holds:
 ```sh
 export RAFT_FLEET_CONFIG=/config/fleet.json
 export RAFT_NODES=10 RAFT_CELLS=20 RAFT_CELLS_PER_GROUP=2
-RAFT_NODE=1 RAFT_FLEET_INIT=1 cellar-perf-raft
-RAFT_NODE=1 cellar-perf-raft
+RAFT_NODE=1 RAFT_FLEET_INIT=1 cellule-perf-raft
+RAFT_NODE=1 cellule-perf-raft
 ```
 
 Run the line with `RAFT_FLEET_INIT` once, on node 1 only. It creates the fleet and
@@ -109,7 +109,7 @@ the whole fleet instead, and start again with new disks and a new bucket.
 Run the three scripts for `base`, then `out`, then `in`, from the run directory:
 
 ```sh
-EXAMPLE=/opt/cellar/examples/ec2-counter
+EXAMPLE=/opt/cellule/examples/ec2-counter
 PHASE=base
 python3 "$EXAMPLE/fleet.py" "$PHASE" &&
   python3 "$EXAMPLE/measure.py" "$PHASE" &&
@@ -171,12 +171,12 @@ and writes on the other two voters. The stopped node cannot rejoin with its disk
 
 **Lost disks:** this test restores three voters from Amazon S3 after it deletes
 their local files. Run it on an EC2 instance whose profile may use a separate bucket,
-named `cellar-scale-<suffix>-recovery`. It writes under a random prefix and leaves
+named `cellule-scale-<suffix>-recovery`. It writes under a random prefix and leaves
 its objects behind. **Never use a bucket with data you need.**
 
 ```sh
-AWS_REGION=us-east-1 CELLAR_EC2_RECOVERY_TEST_BUCKET=cellar-scale-<suffix>-recovery \
-  cargo nextest run --locked -p cellar-main --test native_cell_groups_disaster \
+AWS_REGION=us-east-1 CELLULE_EC2_RECOVERY_TEST_BUCKET=cellule-scale-<suffix>-recovery \
+  cargo nextest run --locked -p cellule --test native_cell_groups_disaster \
   --run-ignored only ec2_s3_restore_after_all_fixture_disks_are_deleted
 ```
 

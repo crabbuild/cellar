@@ -1,10 +1,10 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Language runtimes
 
 Purpose: Run Python, embedded V8 and Node.js handlers through one native invocation model.
 
-Status: **Experimental** · [TypeScript usage](../../packages/cellar-sdk/README.md) · [Python usage](../../crates/cellar-python/README.md) · [Example](../../examples/bindings/README.md) · [Code](../../crates/cellar-guest/README.md)
+Status: **Experimental** · [TypeScript usage](../../packages/cellule-sdk/README.md) · [Python usage](../../crates/cellule-python/README.md) · [Example](../../examples/bindings/README.md) · [Code](../../crates/cellule-guest/README.md)
 
 Every runtime is an opt-in Cargo feature. Test it with your own load and failures
 before you depend on it in production.
@@ -44,7 +44,7 @@ ownership epoch, deadline and durability obligations.
 
 | | Python | Embedded V8 | Node.js |
 | --- | --- | --- | --- |
-| Enable | `cellar-python`, feature `embed` | `cellar-javascript`, feature `embed` | `cellar-javascript`, feature `node` |
+| Enable | `cellule-python`, feature `embed` | `cellule-javascript`, feature `embed` | `cellule-javascript`, feature `node` |
 | Process model | One interpreter and one asyncio loop on the host's main thread | One isolate on its own thread in the host process | A supervised child process, on macOS or Linux |
 | Packages | CPython wheels, including native extensions | npm code that bundles into one file and needs no Node API | Any npm package, including native addons |
 | You ship | Executable and a Python environment | One executable | Executable, Node, modules and dependencies |
@@ -131,7 +131,7 @@ any effect. Examples are sandboxes, and WebSockets that do not hibernate.
 - Object fields and module globals are caches. Only `ctx.storage` survives an
   activation.
 - Direct effects, such as a Node `fetch` or a Python database client, are outside
-  Cellar's transactions, output gate and cancellation.
+  Cellule's transactions, output gate and cancellation.
 - Workflows, the transactional outbox and event streams have no guest API. Write
   those parts in Rust.
 - `heap_bytes` limits a JavaScript heap, not the process, and Python has no
@@ -146,7 +146,7 @@ any effect. Examples are sandboxes, and WebSockets that do not hibernate.
 | Run SDK calls on the original Rust invocation | It carries the epoch, the deadline and the proof obligations | Moving SDK futures onto the language's event loop |
 | Share one operation layer between adapters | Validation and failure codes cannot drift apart | A separate implementation in each adapter |
 | Send checked batches | A transaction never stays open across an `await` | Async transaction callbacks |
-| Embed V8 directly | Cellar controls the bundle format, the limits and the watchdog | `deno_core`, whose long-term maintenance was uncertain |
+| Embed V8 directly | Cellule controls the bundle format, the limits and the watchdog | `deno_core`, whose long-term maintenance was uncertain |
 | Run Node as a child process | Packages get real Node, and a crash leaves the host able to drain | Embedding libnode, or a Rust addon inside a Node-owned process |
 | Embed CPython | Native extension packages work unchanged | Pyodide, which cannot load them |
 | Bind code and runtime files to the build | A node cannot serve files that the deployment did not verify | Installing packages when a node starts |
@@ -155,10 +155,10 @@ any effect. Examples are sandboxes, and WebSockets that do not hibernate.
 
 | Concern | Source |
 | --- | --- |
-| Operations, batches and failure codes shared by all languages | [cellar-guest](../../crates/cellar-guest/README.md) |
-| JavaScript registrations and native proxies | [application.rs](../../crates/cellar-javascript/application.rs) |
-| V8 isolate, promises and watchdog | [engine/mod.rs](../../crates/cellar-javascript/runtime/engine/mod.rs) |
-| Node supervision and authenticated IPC | [node/mod.rs](../../crates/cellar-javascript/runtime/node/mod.rs) |
-| Python registrations and native proxies | [application.rs](../../crates/cellar-python/application.rs) |
-| Python interpreter, event loop and shutdown | [runtime/mod.rs](../../crates/cellar-python/runtime/mod.rs) |
-| Shared-group class identity and refusals | [shared.rs](../../crates/cellar-guest/shared.rs) |
+| Operations, batches and failure codes shared by all languages | [cellule-guest](../../crates/cellule-guest/README.md) |
+| JavaScript registrations and native proxies | [application.rs](../../crates/cellule-javascript/application.rs) |
+| V8 isolate, promises and watchdog | [engine/mod.rs](../../crates/cellule-javascript/runtime/engine/mod.rs) |
+| Node supervision and authenticated IPC | [node/mod.rs](../../crates/cellule-javascript/runtime/node/mod.rs) |
+| Python registrations and native proxies | [application.rs](../../crates/cellule-python/application.rs) |
+| Python interpreter, event loop and shutdown | [runtime/mod.rs](../../crates/cellule-python/runtime/mod.rs) |
+| Shared-group class identity and refusals | [shared.rs](../../crates/cellule-guest/shared.rs) |

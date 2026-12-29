@@ -1,7 +1,7 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{rpc, Context};
+use cellule::sdk::{rpc, Context};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -41,7 +41,7 @@ pub(super) struct Trace {
     caller_node: Mutex<Option<String>>,
     observation_error: Mutex<Option<String>>,
     late: Mutex<Option<Value>>,
-    services: Mutex<BTreeMap<String, std::sync::Weak<cellar::host_services::HostServices>>>,
+    services: Mutex<BTreeMap<String, std::sync::Weak<cellule::host_services::HostServices>>>,
 }
 
 pub(super) struct Frame {
@@ -54,7 +54,7 @@ impl Trace {
         let node = context
             .var("DOMAIN_MARKER")
             .context("worker observation lacks a node")?;
-        let current = cellar::asyncrt::services();
+        let current = cellule::asyncrt::services();
         let mut services = self.services.lock().unwrap();
         if let Some(original) = services.get(node).and_then(std::sync::Weak::upgrade) {
             ensure!(
@@ -71,7 +71,7 @@ impl Trace {
         Ok(())
     }
 
-    pub fn observed_services(&self) -> Vec<Arc<cellar::host_services::HostServices>> {
+    pub fn observed_services(&self) -> Vec<Arc<cellule::host_services::HostServices>> {
         self.services
             .lock()
             .unwrap()
@@ -183,7 +183,7 @@ impl Trace {
             .identity()
             .context("worker provider has no identity")?
             .scope;
-        let sample = cellar::storage::sync_sample(scope)?
+        let sample = cellule::storage::sync_sample(scope)?
             .context("worker provider has no native storage sample")?;
         if sample.in_transaction {
             return Ok(());

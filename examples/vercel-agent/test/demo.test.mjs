@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -157,10 +157,10 @@ test("launcher releases its directory lock after a spawn failure", async () => {
         {
           env: {
             ...process.env,
-            CELLAR_AI_HOST: join(directory, "missing-host"),
-            CELLAR_AI_PROVIDER: "fixture",
-            CELLAR_AI_DEMO_DATA: directory,
-            CELLAR_AI_DEMO_PORT: "0",
+            CELLULE_AI_HOST: join(directory, "missing-host"),
+            CELLULE_AI_PROVIDER: "fixture",
+            CELLULE_AI_DEMO_DATA: directory,
+            CELLULE_AI_DEMO_PORT: "0",
           },
           timeout: 5000,
         },

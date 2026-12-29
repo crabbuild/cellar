@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 import type { Quickstart } from "../lib/model.ts";
 import { languages } from "../content/languages.ts";
 import type { Entry } from "./inventory.ts";

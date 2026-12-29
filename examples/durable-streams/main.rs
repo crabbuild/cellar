@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Standalone bucket-backed stream example with caller-owned executors.
 // Filesystem bootstrap is a process-boundary effect before Node admission.
@@ -9,9 +9,9 @@ mod owner_fault;
 mod replica_fault;
 
 use anyhow::{ensure, Result};
-use cellar::engine_api::{Compat, WorkerConfigOptions};
-use cellar::fleet::LoadedDeployment;
-use cellar::sdk::*;
+use cellule::engine_api::{Compat, WorkerConfigOptions};
+use cellule::fleet::LoadedDeployment;
+use cellule::sdk::*;
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 fn graph(faults: bool, stream_rows: Option<usize>) -> DeploymentGraph {
@@ -106,9 +106,9 @@ struct NetworkBucket {
 }
 
 impl FixtureBucket {
-    fn open(&self) -> Result<cellar::bucket::Bucket> {
+    fn open(&self) -> Result<cellule::bucket::Bucket> {
         match self {
-            Self::Local(path) => cellar::bucket::Bucket::open_dev(path),
+            Self::Local(path) => cellule::bucket::Bucket::open_dev(path),
             Self::Network(config) => {
                 use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
                 let endpoint = reqwest::Url::parse(&config.endpoint)?;
@@ -135,8 +135,8 @@ impl FixtureBucket {
                     .with_endpoint(&config.endpoint)
                     .with_allow_http(true)
                     .with_virtual_hosted_style_request(false)
-                    .with_access_key_id(std::env::var("CELLAR_STREAM_FIXTURE_ACCESS")?)
-                    .with_secret_access_key(std::env::var("CELLAR_STREAM_FIXTURE_SECRET")?)
+                    .with_access_key_id(std::env::var("CELLULE_STREAM_FIXTURE_ACCESS")?)
+                    .with_secret_access_key(std::env::var("CELLULE_STREAM_FIXTURE_SECRET")?)
                     .with_conditional_put(S3ConditionalPut::ETagMatch);
                 let store = Arc::new(builder.clone().build()?);
                 let conditional = Arc::new(
@@ -148,11 +148,11 @@ impl FixtureBucket {
                         })
                         .build()?,
                 );
-                cellar::bucket::Bucket::from_clients(
+                cellule::bucket::Bucket::from_clients(
                     store.clone(),
                     conditional,
                     store,
-                    cellar::bucket::StorageBackend::S3,
+                    cellule::bucket::StorageBackend::S3,
                     config.name.clone(),
                     String::new(),
                 )
@@ -163,37 +163,38 @@ impl FixtureBucket {
 
 fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    let fixture =
-        if args.get(2).is_some_and(|arg| arg == "--fleet-fixture") {
-            ensure!(
-                args.len() == 4,
-                "--fleet-fixture requires a configuration file"
-            );
-            let path = PathBuf::from(&args[3]);
-            ensure!(
-                std::fs::metadata(&path)?.len() <= 4096,
-                "fleet fixture configuration exceeds limit"
-            );
-            let fixture: FleetFixture = serde_json::from_slice(&std::fs::read(path)?)?;
-            ensure!(
-                !fixture.node.is_empty()
-                    && fixture.node.len() <= 128
-                    && fixture.peer.ip().is_loopback()
-                    && fixture.advertise.ip().is_loopback(),
-                "fleet fixtures require a bounded node identity and loopback peers"
-            );
-            Some(fixture)
-        } else {
-            ensure!(args.len()<=3 && args.get(2).is_none_or(|arg|arg=="--fault-harness"),
-            "usage: cellar-example-streams [DATA] [PORT] [--fault-harness | --fleet-fixture FILE]");
-            None
-        };
+    let fixture = if args.get(2).is_some_and(|arg| arg == "--fleet-fixture") {
+        ensure!(
+            args.len() == 4,
+            "--fleet-fixture requires a configuration file"
+        );
+        let path = PathBuf::from(&args[3]);
+        ensure!(
+            std::fs::metadata(&path)?.len() <= 4096,
+            "fleet fixture configuration exceeds limit"
+        );
+        let fixture: FleetFixture = serde_json::from_slice(&std::fs::read(path)?)?;
+        ensure!(
+            !fixture.node.is_empty()
+                && fixture.node.len() <= 128
+                && fixture.peer.ip().is_loopback()
+                && fixture.advertise.ip().is_loopback(),
+            "fleet fixtures require a bounded node identity and loopback peers"
+        );
+        Some(fixture)
+    } else {
+        ensure!(
+            args.len() <= 3 && args.get(2).is_none_or(|arg| arg == "--fault-harness"),
+            "usage: cellule-example-streams [DATA] [PORT] [--fault-harness | --fleet-fixture FILE]"
+        );
+        None
+    };
     let faults = args.get(2).is_some();
-    if faults && std::env::var_os("CELLAR_STREAM_FIXTURE_TRACE").is_some() {
+    if faults && std::env::var_os("CELLULE_STREAM_FIXTURE_TRACE").is_some() {
         tracing_subscriber::fmt()
             .with_ansi(false)
             .with_writer(std::io::stderr)
-            .with_env_filter("off,cellar::daemon::event_resources=debug,cellar::daemon::embedded=warn,cellar::node_log=info,cellar::actor=debug,store=debug")
+            .with_env_filter("off,cellule::daemon::event_resources=debug,cellule::daemon::embedded=warn,cellule::node_log=info,cellule::actor=debug,store=debug")
             .try_init()
             .map_err(|error| anyhow::anyhow!("fixture tracing: {error}"))?;
     }
@@ -211,7 +212,7 @@ fn main() -> Result<()> {
     let data = PathBuf::from(
         std::env::args()
             .nth(1)
-            .unwrap_or_else(|| "examples/.cellar/durable-streams".into()),
+            .unwrap_or_else(|| "examples/.cellule/durable-streams".into()),
     );
     let port = std::env::args()
         .nth(2)
@@ -233,11 +234,11 @@ fn main() -> Result<()> {
         let public_address = listener.local_addr()?;
         let bucket = match &fixture {
             Some(fixture) => fixture.bucket.open()?,
-            None => cellar::bucket::Bucket::open_dev(&data.join("fleet.sqlite"))?,
+            None => cellule::bucket::Bucket::open_dev(&data.join("fleet.sqlite"))?,
         };
         let bootstrap = ExecutionDomain::new(host.handle().clone());
         let key = bootstrap
-            .run(cellar::sdk::PeerAuth::load_or_create(&bucket))
+            .run(cellule::sdk::PeerAuth::load_or_create(&bucket))
             .await??;
         bootstrap.shutdown().await;
         let owner_control = fixture
@@ -283,7 +284,7 @@ fn main() -> Result<()> {
                     max_outbound_websockets: 16,
                     ownership_on_evict: OwnershipOnEvict::Sticky,
                     require_node_lease: true,
-                    peer_protocol: cellar::peer_auth::PROTOCOL_VERSION,
+                    peer_protocol: cellule::peer_auth::PROTOCOL_VERSION,
                     operation_deadline_ms: Some(10000),
                     owner_log_recovery_backoff_ms: 1000,
                     owner_log_recovery_attempts: 10,
@@ -380,14 +381,14 @@ fn main() -> Result<()> {
             deployment.primary.event_streams.clear();
         }
         let node = Node::start(config, services, deployment, applications).await?;
-        cellar::cli_output::Output::new(cellar::cli_output::Format::Text).line(format_args!(
+        cellule::cli_output::Output::new(cellule::cli_output::Format::Text).line(format_args!(
             "{}",
             serde_json::json!({"ready":format!("http://{public_address}")})
         ))?;
         let outcome = node
             .run_until(async {
                 #[cfg(unix)]
-                cellar::asyncrt::select! {
+                cellule::asyncrt::select! {
                     _ = terminate.recv() => {},
                     _ = tokio::signal::ctrl_c() => {}
                 }
@@ -403,7 +404,7 @@ fn main() -> Result<()> {
                     FenceReason::NodeLeaseMissing => "node_lease_missing",
                     FenceReason::NodeLeaseMismatch => "node_lease_mismatch",
                 };
-                cellar::cli_output::Output::new(cellar::cli_output::Format::Text).line(
+                cellule::cli_output::Output::new(cellule::cli_output::Format::Text).line(
                     format_args!(
                         "{}",
                         serde_json::json!({"outcome":"fenced","fence_code":code,"reason":reason})
@@ -422,7 +423,7 @@ fn main() -> Result<()> {
                 && !report.drain_timed_out,
             "incomplete shutdown: {report:?}"
         );
-        cellar::cli_output::Output::new(cellar::cli_output::Format::Text).line(format_args!(
+        cellule::cli_output::Output::new(cellule::cli_output::Format::Text).line(format_args!(
             "{}",
             serde_json::json!({
                 "outcome": "stopped",

@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! FleetCare on fleet-managed Raft cell groups at quorum durability.
 //!
@@ -14,7 +14,7 @@ pub mod managed;
 mod operations;
 
 use anyhow::Result;
-use cellar::sdk::consensus::{GroupHistory, GroupId, IncarnationId, NamespaceId, ProposalId};
+use cellule::sdk::consensus::{GroupHistory, GroupId, IncarnationId, NamespaceId, ProposalId};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -69,13 +69,13 @@ impl Namespace {
             Self::Devices => "Device".into(),
             Self::Books => "WorkOrderBook".into(),
             Self::Inventory => "Inventory".into(),
-            Self::Dispatch => cellar::deploy::workflow_class(crate::config::SCRIPT),
-            Self::Sql => cellar::deploy::SQL_CLASS.into(),
-            Self::Kv => cellar::deploy::KV_CLASS.into(),
-            Self::Queue => cellar::deploy::QUEUE_CLASS.into(),
-            Self::Cron => cellar_logic::cron::RESERVED_CLASS.into(),
-            Self::Events => cellar::deploy::EVENT_STREAM_CLASS.into(),
-            Self::EventCatalog => cellar::deploy::EVENT_CATALOG_CLASS.into(),
+            Self::Dispatch => cellule::deploy::workflow_class(crate::config::SCRIPT),
+            Self::Sql => cellule::deploy::SQL_CLASS.into(),
+            Self::Kv => cellule::deploy::KV_CLASS.into(),
+            Self::Queue => cellule::deploy::QUEUE_CLASS.into(),
+            Self::Cron => cellule_logic::cron::RESERVED_CLASS.into(),
+            Self::Events => cellule::deploy::EVENT_STREAM_CLASS.into(),
+            Self::EventCatalog => cellule::deploy::EVENT_CATALOG_CLASS.into(),
         }
     }
 
@@ -185,7 +185,7 @@ mod tests {
             Some(&graph.primary.version)
         );
         assert_eq!(manifest.crons, graph.primary.crons);
-        cellar::native_deploy::Package {
+        cellule::native_deploy::Package {
             primary: manifest.clone(),
             cohosted: Vec::new(),
         }

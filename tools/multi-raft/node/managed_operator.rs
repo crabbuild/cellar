@@ -1,12 +1,12 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Disposable operator handoff: each invocation opens the existing S3 roots
 //! and private replay stores. The infrastructure controller signs externally.
 use super::*;
-use cellar::fleet::management::{
+use cellule::fleet::management::{
     RaftFleetConnection, RaftFleetControl, RaftFleetTransitionRecoverySelection,
 };
-use cellar::raft::hosting::{FleetGroupArchiveReplayOptions, FleetGroupArchiveVerifier};
+use cellule::raft::hosting::{FleetGroupArchiveReplayOptions, FleetGroupArchiveVerifier};
 use serde::Deserialize;
 
 /// The verification and recovery envelope a managed deployment selects. Voters
@@ -74,7 +74,7 @@ pub(super) async fn run(domain: &ExecutionDomain, options: &Options) -> Result<(
     ensure!(
         (config.endpoint == "http://rustfs:9000"
             || config.endpoint.starts_with("http://127.0.0.1:"))
-            && (config.prefix.starts_with("cellar-cg-dr-")
+            && (config.prefix.starts_with("cellule-cg-dr-")
                 || config.prefix.starts_with("cell-groups/")),
         "isolated RustFS run required"
     );

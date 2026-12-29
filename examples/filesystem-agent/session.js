@@ -1,7 +1,7 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-import { jsonResponse, utf8 } from "@cellar/sdk";
-import { createFilesystemTools, validateFilesystemCheckpoint } from "@cellar/sdk/filesystem-tools";
+import { jsonResponse, utf8 } from "@cellule/sdk";
+import { createFilesystemTools, validateFilesystemCheckpoint } from "@cellule/sdk/filesystem-tools";
 
 const sessionHeadKey = "filesystem-agent:head";
 const sessionIdPattern = /^[A-Za-z0-9_-]{1,64}$/;

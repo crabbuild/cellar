@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 "use client";
 
 import Link from "next/link";
@@ -28,7 +28,7 @@ const cases = [
     steps: ["+10", "Account", "Receipt"],
     handler: "Save the balance and receipt in one transaction.",
     runtime:
-      "Cellar routes the retry to the same account. Your handler checks the ID and amount.",
+      "Cellule routes the retry to the same account. Your handler checks the ID and amount.",
     before: "Reply lost · balance 10",
     action: "Retry credit",
     after: "Receipt found · balance 10",
@@ -41,7 +41,7 @@ const cases = [
     steps: ["Order", "Outbox", "Stream"],
     handler: "Confirm the order and save its event together.",
     runtime:
-      "Cellar resumes delivery of pending events after restart. The consumer checks for duplicates.",
+      "Cellule resumes delivery of pending events after restart. The consumer checks for duplicates.",
     before: "Restart · event pending",
     action: "Deliver event",
     after: "Stream offset 1 · outbox empty",
@@ -54,7 +54,7 @@ const cases = [
     steps: ["Input", "Agent", "Alarm"],
     handler: "Save the checkpoint and alarm after counting words.",
     runtime:
-      "After a restart, Cellar fires the alarm and the agent writes its report.",
+      "After a restart, Cellule fires the alarm and the agent writes its report.",
     before: "Paused · 3 words counted",
     action: "Resume agent",
     after: "Report saved · 2 steps complete",

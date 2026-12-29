@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Object transfer and the authoritative order reference are separate commits.
 //! A repeated upload verifies the existing object's checksum before replaying
@@ -9,7 +9,7 @@ use crate::{
     contracts::Command,
 };
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{
+use cellule::sdk::{
     blob::{self, Algorithm, Checksum},
     clone::StructuredValue,
     Context, Output, Request,
@@ -96,13 +96,13 @@ pub async fn handle(context: &Context, config: &AppConfig, request: Request) -> 
                     "sha256": checksum, "bytes": object.size, "version": object.version}),
                 expected_version: None,
             };
-            let data = cellar::sdk::encode_rpc(&StructuredValue::from_json(
+            let data = cellule::sdk::encode_rpc(&StructuredValue::from_json(
                 serde_json::to_value(command)?,
             )?)?;
             let reply = stub(context, tenant, "books", book)?
                 .rpc(context, "command", data)
                 .await?;
-            let receipt = cellar::sdk::decode_rpc_result(&reply)?.to_json()?;
+            let receipt = cellule::sdk::decode_rpc_result(&reply)?.to_json()?;
             ensure!(
                 receipt["receipt"]["accepted"] == true,
                 "attachment reference rejected"
@@ -141,7 +141,7 @@ pub async fn handle(context: &Context, config: &AppConfig, request: Request) -> 
                 .await?
                 .context("attachment absent")?;
             Ok(Output::Http(
-                cellar::sdk::http::Response::new(
+                cellule::sdk::http::Response::new(
                     200,
                     Vec::<u8>::new(),
                     vec![

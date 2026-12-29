@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Independent managed voters. Descriptive RPCs rederive SDK proofs locally;
 //! the controller owns declarations, capacity, fencing and publication.
@@ -8,16 +8,16 @@ mod startup;
 
 use crate::*;
 use anyhow::Context;
-use cellar::fleet::management::{
+use cellule::fleet::management::{
     RaftFleetControl, RaftFleetPreparedRecoveryRange, RaftFleetTransitionRecoverySelection,
     RaftFleetTransitionService, RaftFleetTransitionServiceOptions,
 };
-use cellar::raft::hosting::{CellGroupRecoveryPool, FleetCatalog, RaftCellsOperator};
-use cellar::raft::hosting::{
+use cellule::raft::hosting::{CellGroupRecoveryPool, FleetCatalog, RaftCellsOperator};
+use cellule::raft::hosting::{
     FleetFencedTransitionRecovery, FleetRecoveryRangeReservation,
     FleetTransitionRecoveryReplacement,
 };
-use cellar::sdk::{consensus::*, *};
+use cellule::sdk::{consensus::*, *};
 use serde::Deserialize;
 use std::sync::Mutex;
 use tokio::net::TcpListener;
@@ -170,7 +170,7 @@ pub(super) async fn run(domain: Arc<ExecutionDomain>, options: &Options) -> Resu
         )?;
         axum::serve(listener, server)
             .with_graceful_shutdown(async move {
-                cellar::asyncrt::select! {
+                cellule::asyncrt::select! {
                     _ = stopping.changed() => {},
                     _ = terminate() => {},
                 }

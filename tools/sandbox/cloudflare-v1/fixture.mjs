@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { createHash } from "node:crypto";
 import { Files, SandboxFileError } from "@cloudflare/sandbox";
 import { DurableObject } from "cloudflare:workers";
-import { workersApplication } from "../../../packages/cellar-cloudflare/index.js";
+import { workersApplication } from "../../../packages/cellule-cloudflare/index.js";
 import { terminalProgram } from "./terminal-program.mjs";
 
 const length = 2 * 1024 * 1024 + 17;
@@ -61,7 +61,7 @@ class Workspace extends DurableObject {
           if (newline >= 0) {
             const line = buffered.slice(0, newline).replace(/\r$/, "");
             buffered = buffered.slice(newline + 1);
-            if (line.startsWith("cellar-pty:"))
+            if (line.startsWith("cellule-pty:"))
               return JSON.parse(line.slice(11));
             continue;
           }
@@ -380,7 +380,7 @@ class Workspace extends DurableObject {
       return Response.json({ ...result, storageRefused: true });
     }
     if (route === "/write") {
-      const unavailable = await container.exec(["/cellar-missing-executable"]);
+      const unavailable = await container.exec(["/cellule-missing-executable"]);
       const missingCommand = await unavailable.output();
       check(
         missingCommand.exitCode === 127 &&

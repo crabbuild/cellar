@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use crate::support;
 use anyhow::{bail, Result};
-use cellar::engine_api::RpcData;
-use cellar::sdk::{decode_rpc, Cell, Context, HandlerFuture, Invocation, Output, Request};
+use cellule::engine_api::RpcData;
+use cellule::sdk::{decode_rpc, Cell, Context, HandlerFuture, Invocation, Output, Request};
 use std::sync::Arc;
 
 pub struct Counter;
@@ -84,7 +84,7 @@ pub async fn fetch(context: &Context, request: Request) -> Result<Output> {
             .get_by_name("cron-ticks")
             .rpc(context, "get", RpcData::Json("null".into()))
             .await?;
-        return support::json(context, cellar::sdk::decode_rpc_result(&value)?.to_json()?);
+        return support::json(context, cellule::sdk::decode_rpc_result(&value)?.to_json()?);
     }
     let name = support::name(url.path().split('/').nth(2).unwrap_or_default())?;
     if url.path().starts_with("/rpc/") {
@@ -95,7 +95,7 @@ pub async fn fetch(context: &Context, request: Request) -> Result<Output> {
             "get"
         };
         let args =
-            cellar::sdk::primitives::clone::StructuredValue::from_json(serde_json::json!([]))?;
+            cellule::sdk::primitives::clone::StructuredValue::from_json(serde_json::json!([]))?;
         let value = context
             .namespace("COUNTERS")?
             .get_by_name(name)

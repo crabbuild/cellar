@@ -1,11 +1,11 @@
 {
   "cargo_manifest": "../../Cargo.toml",
-  "package": "cellar-javascript",
-  "binary": "cellar-node-example",
+  "package": "cellule-javascript",
+  "binary": "cellule-node-example",
   "profile": "dev",
   "features": ["node"],
   "node_environment": {
-    "root": "../../.cellar/node-runtime",
+    "root": "../../.cellule/node-runtime",
     "executable": "bin/node",
     "entry": "app/dist/app.js",
     "working_directory": "app"

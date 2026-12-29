@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { ChatNavigation, type Chat } from "./chat-navigation";
 import { SavedWork } from "./saved-work";
@@ -66,7 +66,7 @@ const suggestions = [
     icon: FileText,
     title: "Research and save a note",
     prompt:
-      "Look up how Cellar durability works, then save a note titled Recovery with the key points. Summarize what you saved.",
+      "Look up how Cellule durability works, then save a note titled Recovery with the key points. Summarize what you saved.",
   },
   {
     icon: Ticket,
@@ -230,7 +230,7 @@ export default function App() {
           .filter((message) => message.role !== "tool")
           .map(
             (message) =>
-              `${message.role === "user" ? "You" : "Cellar"}\n${textOf(message)}`,
+              `${message.role === "user" ? "You" : "Cellule"}\n${textOf(message)}`,
           )
           .join("\n\n"),
       );
@@ -391,7 +391,7 @@ export default function App() {
                   <article className="message assistant-message provisional">
                     <div className="message-label">
                       <Layers3 aria-hidden="true" />
-                      Cellar
+                      Cellule
                       <Badge variant="outline">
                         {preview
                           ? "Live draft"
@@ -492,7 +492,7 @@ export default function App() {
                 <FieldGroup>
                   <Field data-invalid={draft.length > 8000}>
                     <FieldLabel htmlFor="message" className="sr-only">
-                      Message Cellar
+                      Message Cellule
                     </FieldLabel>
                     <InputGroup>
                       <InputGroupTextarea
@@ -502,8 +502,8 @@ export default function App() {
                         onChange={(event) => setDraft(event.target.value)}
                         placeholder={
                           active
-                            ? "You can draft your next message while Cellar works…"
-                            : "Ask Cellar to help with something…"
+                            ? "You can draft your next message while Cellule works…"
+                            : "Ask Cellule to help with something…"
                         }
                         maxLength={8000}
                         rows={2}

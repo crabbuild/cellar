@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Local fault control binds ownership before mutation and never retries POST."""
 import http.server
@@ -13,11 +13,11 @@ from unittest.mock import Mock, patch
 from raft_docker import BoundContainer, discover
 
 
-NAME, OWNER, ID = 'cellar-mr14-test-node3', 'owned', 'a' * 64
+NAME, OWNER, ID = 'cellule-mr14-test-node3', 'owned', 'a' * 64
 
 
 def state(**changes):
-    return {'Id': ID, 'Name': '/' + NAME, 'Config': {'Labels': {'io.cellar.mr14.run': OWNER}},
+    return {'Id': ID, 'Name': '/' + NAME, 'Config': {'Labels': {'io.cellule.mr14.run': OWNER}},
             'State': {'Running': True, 'Paused': False}, **changes}
 
 
@@ -52,7 +52,7 @@ class Ownership(unittest.TestCase):
                     target('inspect', '--format', 'state', NAME)
                 self.assertTrue(all(call.args[0] == 'GET' for call in target.request.call_args_list))
                 with self.assertRaises(ValueError):
-                    target('unpause', 'cellar-mr14-other-node3')
+                    target('unpause', 'cellule-mr14-other-node3')
 
     def test_ambiguous_post_is_not_retried_and_error_does_not_expose_body(self):
         with patch('raft_docker.UnixConnection') as factory:

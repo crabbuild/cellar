@@ -1,6 +1,6 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-name: Cellar CI
+name: Cellule CI
 
 on:
   pull_request:
@@ -15,7 +15,7 @@ permissions:
 # Closing a PR takes its concurrency slot and cancels its previous run.
 # All jobs skip on close, including when GitHub closes the PR after a merge.
 concurrency:
-  group: cellar-ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  group: cellule-ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: true
 
 env:
@@ -55,11 +55,11 @@ jobs:
               console=false
             fi
             changes=$(git diff --name-only HEAD^1 HEAD -- \
-              crates/cellar/durability crates/cellar/application/consensus \
-              crates/cellar/fleet/management/raft crates/cellar-ltx vendor \
-              'crates/cellar-logic/cell_group*' 'crates/cellar-logic/consensus*' 'crates/cellar-logic/raft_*' \
-              'crates/cellar/tests/native_cell_group*' 'crates/cellar/tests/native_raft*' \
-              'crates/cellar/tests/support/cell_group*' 'crates/cellar/tests/support/raft_*' ':!*.md')
+              crates/cellule/durability crates/cellule/application/consensus \
+              crates/cellule/fleet/management/raft crates/cellule-ltx vendor \
+              'crates/cellule-logic/cell_group*' 'crates/cellule-logic/consensus*' 'crates/cellule-logic/raft_*' \
+              'crates/cellule/tests/native_cell_group*' 'crates/cellule/tests/native_raft*' \
+              'crates/cellule/tests/support/cell_group*' 'crates/cellule/tests/support/raft_*' ':!*.md')
             if [[ -n "$changes" ]]; then
               raft=$(python3 tools/native_test_shards.py raft)
             fi
@@ -111,13 +111,13 @@ jobs:
       - name: Lint the native CLI and host with the features they ship with
         # Every other check enables all features, including fault injection
         # that released builds leave out.
-        run: cargo clippy --locked -p cellar-main --bin cellar -- -D warnings
+        run: cargo clippy --locked -p cellule --bin cellule -- -D warnings
       - name: Lint every target outside the JavaScript engine
         # The one check that compiles every test and example. Dead code stays a
         # visible warning during the cell-group cutover.
         run: |
-          PYO3_PYTHON=$(command -v python) cargo clippy --workspace --exclude cellar-javascript \
-            --exclude cellar-rpc-qualification --all-targets --all-features --locked \
+          PYO3_PYTHON=$(command -v python) cargo clippy --workspace --exclude cellule-javascript \
+            --exclude cellule-rpc-qualification --all-targets --all-features --locked \
             -- -D warnings --force-warn dead_code
 
   tests:

@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Run a WASI Preview 1 command
 
@@ -15,7 +15,7 @@ module and verifies stdout including a NUL byte.
 python3 tools/qualification/unkernel/fetch.py
 scratch=$(mktemp -d)
 bash tools/qualification/unkernel/build_iwasm.sh "$scratch/wamr"
-cargo build --locked -p cellar-container --features unkernel-wasmtime --example unkernel-wasi
+cargo build --locked -p cellule-container --features unkernel-wasmtime --example unkernel-wasi
 python3 tools/qualification/unkernel/wasi.py target/debug/examples/unkernel-wasi \
   tools/qualification/unkernel/unkernel.wasm "$scratch/wamr/build/iwasm"
 ```

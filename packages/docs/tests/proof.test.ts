@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { nodes, placements } from "../lib/placement.ts";
@@ -62,7 +62,7 @@ test("search resolves user vocabulary in the first three results", () => {
     cell_kv: "primitives/cell-storage",
     wait_until: "primitives/background",
     "lost reply": "build/calls",
-    "cellar install": "reference/cli",
+    "cellule install": "reference/cli",
     fenced: "operate/runbooks",
     quorum: "durability/quorum",
     "multi-raft": "architecture/multi-raft",
@@ -138,11 +138,10 @@ test("local exercises select real fixtures and use valid shell syntax", () => {
       for (const [, path] of code.matchAll(/\bdev (examples\/[\w/-]+\.json)/g))
         assert.ok(existsSync("../../" + path), e.slug + " " + path);
       for (const [, pkg, target] of code.matchAll(
-        /-p (cellar-[\w-]+) --test (\w+)/g,
+        /-p (cellule(?:-[\w-]+)?) --test (\w+)/g,
       )) {
-        const dir = pkg === "cellar-main" ? "cellar" : pkg;
         assert.ok(
-          existsSync("../../crates/" + dir + "/tests/" + target + ".rs"),
+          existsSync("../../crates/" + pkg + "/tests/" + target + ".rs"),
           e.slug + " " + target,
         );
       }

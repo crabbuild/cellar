@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Publish the same FleetCare bindings used by the local performance host.
 //!
@@ -6,7 +6,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use anyhow::Result;
-use cellar::native_deploy::{executable_identity, ApplicationConfig, Package};
+use cellule::native_deploy::{executable_identity, ApplicationConfig, Package};
 use fleetcare::{config::AppConfig, deployment};
 use serde_json::json;
 use std::path::Path;
@@ -32,7 +32,7 @@ async fn main() -> Result<()> {
     std::fs::create_dir_all(&manual)?;
     std::fs::write(manual.join("manual.txt"), fleetcare::assets::MANUAL)?;
     let executable = Path::new("/usr/local/bin/fleetcare-daemon");
-    let artifact = executable_identity(executable, cellar::native_deploy::current_target())?;
+    let artifact = executable_identity(executable, cellule::native_deploy::current_target())?;
     std::fs::copy(executable, directory.join(&artifact.sha256))?;
     let manifest =
         application_config(&config)?.stage_manifest(vec![artifact], directory, directory)?;
@@ -40,10 +40,10 @@ async fn main() -> Result<()> {
         primary: manifest,
         cohosted: Vec::new(),
     };
-    let domain = cellar::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let domain = cellule::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
     let result = domain
         .run(async {
-            let bucket = cellar::fleet::bucket_client(
+            let bucket = cellule::fleet::bucket_client(
                 &std::env::var("FLEETCARE_BUCKET")?,
                 Some(&std::env::var("FLEETCARE_ENDPOINT")?),
                 "us-east-1",
@@ -53,7 +53,7 @@ async fn main() -> Result<()> {
         .await;
     domain.shutdown().await;
     result??;
-    cellar::cli_output::Output::new(cellar::cli_output::Format::Text).line(format_args!(
+    cellule::cli_output::Output::new(cellule::cli_output::Format::Text).line(format_args!(
         "Published FleetCare deployment {}",
         package.primary.version
     ))?;
@@ -104,8 +104,8 @@ mod tests {
             .unwrap();
             let manifest = published
                 .stage_manifest(
-                    vec![cellar::protocol::NativeArtifact {
-                        target: cellar::native_deploy::current_target().into(),
+                    vec![cellule::protocol::NativeArtifact {
+                        target: cellule::native_deploy::current_target().into(),
                         sha256: "a".repeat(64),
                         bytes: 1,
                     }],

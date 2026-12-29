@@ -1,10 +1,10 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use super::{application::Fixture, backend::Backend, trace::Trace};
 use crate::{application::Composite, crash::process::wait_groups_gone, fleet};
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{NodeOutcome, ShutdownMode};
-use cellar_javascript::{BridgeUsage, JavaScriptApplication, Options};
+use cellule::sdk::{NodeOutcome, ShutdownMode};
+use cellule_javascript::{BridgeUsage, JavaScriptApplication, Options};
 use serde_json::{json, Value};
 use std::{
     path::PathBuf,
@@ -149,7 +149,7 @@ async fn admission_closed(client: &reqwest::Client, base: &str) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(4), async {
         loop {
             let response = client
-                .get(format!("{base}/.well-known/cellar/health"))
+                .get(format!("{base}/.well-known/cellule/health"))
                 .send()
                 .await?;
             let status = response.status();
@@ -722,19 +722,19 @@ pub async fn v8_shutdown_smoke(base: Arc<Composite>) -> Result<Value> {
 }
 
 /// Repeat the hosted topology with fresh owners and the forced-cut fixture.
-pub fn v8_forced_peer_repro(base: Arc<Composite>) -> cellar::sdk::HandlerFuture<Value> {
+pub fn v8_forced_peer_repro(base: Arc<Composite>) -> cellule::sdk::HandlerFuture<Value> {
     forced_peer_repro(base, false)
 }
 
 /// Consume setup time so natural RPC expiry cannot masquerade as a forced cut.
-pub fn v8_forced_peer_deadline_repro(base: Arc<Composite>) -> cellar::sdk::HandlerFuture<Value> {
+pub fn v8_forced_peer_deadline_repro(base: Arc<Composite>) -> cellule::sdk::HandlerFuture<Value> {
     forced_peer_repro(base, true)
 }
 
 fn forced_peer_repro(
     base: Arc<Composite>,
     near_deadline: bool,
-) -> cellar::sdk::HandlerFuture<Value> {
+) -> cellule::sdk::HandlerFuture<Value> {
     Box::pin(async move {
         let mut cases = Vec::new();
         let diagnostic = if near_deadline {

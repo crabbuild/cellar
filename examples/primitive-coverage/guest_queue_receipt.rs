@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Read the guest's original Queue send receipt and both brokers' settled
 //! messages without submitting another command.
@@ -8,18 +8,18 @@ use crate::{
     queue::{DEAD, GUEST},
 };
 use anyhow::{ensure, Context as _, Result};
-use cellar::{
+use cellule::{
     engine_api::queue_cell_scope,
     sdk::consensus::{
         CellHistory, CellId, Durability, ProposalId, QueryConsistency, QueryOptions, RaftCells,
     },
 };
-use cellar_native::clone::{Object, StructuredValue, Value as CloneValue, ViewKind};
+use cellule_native::clone::{Object, StructuredValue, Value as CloneValue, ViewKind};
 use rand::RngCore as _;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-const OPERATOR_READ: &str = "__cellar_queue_operator_read";
+const OPERATOR_READ: &str = "__cellule_queue_operator_read";
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -88,7 +88,7 @@ async fn history(
 
 /// Rebuild the producer's `__queueSend` input for one JSON body with no delay.
 fn send_request(body: &Value) -> Result<Vec<u8>> {
-    let body = cellar_native::json::stringify(&StructuredValue::from_json(body.clone())?)?
+    let body = cellule_native::json::stringify(&StructuredValue::from_json(body.clone())?)?
         .context("JSON Queue body")?
         .into_bytes();
     let length = u64::try_from(body.len())?;
@@ -145,7 +145,7 @@ async fn settlement(service: &RaftCells) -> Result<Value> {
 async fn peek(service: &RaftCells, history: CellHistory, queue: &str) -> Result<Value> {
     let cell = service.cell(history)?;
     let mut invocation = [0; 16];
-    cellar::asyncrt::rng("guest-queue-observer").fill_bytes(&mut invocation);
+    cellule::asyncrt::rng("guest-queue-observer").fill_bytes(&mut invocation);
     let input = StructuredValue::from_json(json!([{"op":"peek"}]))?;
     let response = cell
         .query(

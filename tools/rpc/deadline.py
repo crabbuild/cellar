@@ -1,12 +1,12 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Real-host fault probes; production budgets always read the native clock."""
 import asyncio
 import time
 
-import cellar_rpc
-from cellar import Response, SDKError
-from counter_cellar import CounterClient
+import cellule_rpc
+from cellule import Response, SDKError
+from counter_cellule import CounterClient
 from counter_pb2 import Count, GetCountRequest, GetCountResponse, IncrementRequest, IncrementResponse
 
 _nested = {"armed": False, "child": "", "observation": {}}
@@ -80,7 +80,7 @@ async def call(ctx, binding, name, timeout):
 async def codec_budget(ctx, binding, phase, operation_id):
     assert phase in ("verify", "encode", "decode")
     client = CounterClient.bind(ctx, binding, "codec-budget-" + phase)
-    verify, encode, decode = ctx._verify_rpc, cellar_rpc.encode_message, IncrementResponse.FromString
+    verify, encode, decode = ctx._verify_rpc, cellule_rpc.encode_message, IncrementResponse.FromString
     entered = []
 
     def slow_verify(method):
@@ -89,7 +89,7 @@ async def codec_budget(ctx, binding, phase, operation_id):
         ctx._verify_rpc = verify
         # Install only after the deliberate block, while this caller owns the
         # interpreter turn; no provider may be submitted from this expired call.
-        cellar_rpc.encode_message = unexpected_encode
+        cellule_rpc.encode_message = unexpected_encode
         return verify(method)
 
     def unexpected_encode(message, method):
@@ -99,7 +99,7 @@ async def codec_budget(ctx, binding, phase, operation_id):
         entered.append("encode")
         time.sleep(0.12)
         # Restore before any await: remote Python providers use the same module.
-        cellar_rpc.encode_message = encode
+        cellule_rpc.encode_message = encode
         return encode(message, method)
 
     def slow_decode(body):
@@ -111,7 +111,7 @@ async def codec_budget(ctx, binding, phase, operation_id):
         if phase == "verify":
             ctx._verify_rpc = slow_verify
         elif phase == "encode":
-            cellar_rpc.encode_message = slow_encode
+            cellule_rpc.encode_message = slow_encode
         else:
             IncrementResponse.FromString = slow_decode
         try:
@@ -123,7 +123,7 @@ async def codec_budget(ctx, binding, phase, operation_id):
             raise AssertionError("Slow remote codec escaped its original deadline")
     finally:
         ctx._verify_rpc = verify
-        cellar_rpc.encode_message = encode
+        cellule_rpc.encode_message = encode
         IncrementResponse.FromString = decode
     assert entered == [phase], entered
     saved = await client.get_count(GetCountRequest())

@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """rustfs_disaster contract tests; synthetic evidence never counts as a measured run."""
 import copy
@@ -37,9 +37,9 @@ def settings(cidr='10.246.0.0/18', profiles=CATALOG):
 
 
 def paired_config(frozen_settings):
-    return {**frozen_settings, 'context': 'colima-cellar-multi-raft-source', 'engine_id': 'engine-source',
+    return {**frozen_settings, 'context': 'colima-cellule-multi-raft-source', 'engine_id': 'engine-source',
             'port_base': 17800, 'disaster_replacement': {
-                'context': 'colima-cellar-multi-raft-target', 'engine_id': 'engine-target',
+                'context': 'colima-cellule-multi-raft-target', 'engine_id': 'engine-target',
                 'rustfs_host': '192.168.5.2'}}
 
 
@@ -689,7 +689,7 @@ class Report(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
     def test_qualified_run_exports_a_report_accepted_by_the_plan_checker(self):
-        item = disaster.export(self.base, self.root / '.cellar/evidence/rustfs-disaster', self.root)
+        item = disaster.export(self.base, self.root / '.cellule/evidence/rustfs-disaster', self.root)
         report = read_json(self.root / item['path'])
         self.assertEqual(report['metrics']['restored_cells'], 256)
         self.assertEqual(report['metrics']['scenarios_completed'], 6)
@@ -701,7 +701,7 @@ class Report(unittest.TestCase):
             with self.assertRaises(self.plan.PlanError):
                 self.plan.check_profile(changed, self.profile, digest, REVISION, self.root, executable)
         with self.assertRaisesRegex(ValueError, 'fresh directory inside'):
-            disaster.export(self.base, self.root / '.cellar/evidence/rustfs-disaster', self.root)
+            disaster.export(self.base, self.root / '.cellule/evidence/rustfs-disaster', self.root)
 
     def test_a_single_lost_effect_keeps_the_run_retained_but_unexported(self):
         run = self.root / 'data' / RUN
@@ -718,8 +718,8 @@ class Report(unittest.TestCase):
         campaign.save(run / 'receipt.json', {'format': 1, 'artifacts': campaign.artifacts(run)})
         # This cell has no fresh write, so one lost increment implies no duplicate.
         with self.assertRaisesRegex(ValueError, 'not qualified: lost_acknowledged_effects$'):
-            disaster.export(run, self.root / '.cellar/evidence/rustfs-disaster', self.root)
-        self.assertFalse((self.root / '.cellar/evidence/rustfs-disaster').exists())
+            disaster.export(run, self.root / '.cellule/evidence/rustfs-disaster', self.root)
+        self.assertFalse((self.root / '.cellule/evidence/rustfs-disaster').exists())
 
     def test_exported_index_requires_all_physical_scenario_ledgers(self):
         item = disaster.export(self.base, self.root / 'evidence', self.root)

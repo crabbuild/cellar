@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -9,13 +9,13 @@ import {
   encodeRequest,
   fetchRequest,
   headerPairs,
-} from "../../packages/cellar-cloudflare/http.js";
-import { workersApplication } from "../../packages/cellar-cloudflare/index.js";
+} from "../../packages/cellule-cloudflare/http.js";
+import { workersApplication } from "../../packages/cellule-cloudflare/index.js";
 import {
   FixedLengthStream,
   IdentityTransformStream,
   streamRequest,
-} from "../../packages/cellar-cloudflare/streams.js";
+} from "../../packages/cellule-cloudflare/streams.js";
 
 const context = {
   _sync: () => ({ max_body_bytes: 4 }),

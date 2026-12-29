@@ -17,6 +17,6 @@
     "src/raft.rs",
     "src/raw_node.rs"
   ],
-  "cellar_package": "cellar-raft",
-  "cellar_version": "0.4.1"
+  "cellule_package": "cellule-raft",
+  "cellule_version": "0.4.1"
 }

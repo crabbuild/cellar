@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Drive a retained scale-in request against the isolated Counter lab.
 
@@ -27,10 +27,10 @@ def confirm_exit(run, node, deadline):
         labels = info['Config']['Labels']
         require(info['Id'] == cid and info['RestartCount'] == 0
                 and info['HostConfig']['RestartPolicy']['Name'] == 'no'
-                and labels.get('io.cellar.fleet.lab') == run.report['run_id']
-                and labels.get('io.cellar.fleet.catalog') == run.report['bootstrap']['catalog']
-                and labels.get('io.cellar.fleet.node') == node_id(node)
-                and labels.get('io.cellar.fleet.boot-mode') == 'single-use',
+                and labels.get('io.cellule.fleet.lab') == run.report['run_id']
+                and labels.get('io.cellule.fleet.catalog') == run.report['bootstrap']['catalog']
+                and labels.get('io.cellule.fleet.node') == node_id(node)
+                and labels.get('io.cellule.fleet.boot-mode') == 'single-use',
                 'provider identity or restart policy changed')
         state = info['State']
         if not state['Running']:

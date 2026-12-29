@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Alarms, queues, workflows and scheduled work
 
@@ -9,7 +9,7 @@ or in steps that survive a crash.
 | --- | --- | --- | --- |
 | Wake one cell at a chosen time | [Alarm](#alarms) | At least once | [alarm](../examples/alarm/README.md) |
 | Run on a calendar | [Cron schedule](#cron-schedules) | At least once per occurrence | [cron](../examples/cron/README.md) |
-| Enqueue with a cell write | [Cell queue](#cell-queues) | Manual pop or leased delivery in that cell | [SDK](../crates/cellar/application/cell_queue.rs) |
+| Enqueue with a cell write | [Cell queue](#cell-queues) | Manual pop or leased delivery in that cell | [SDK](../crates/cellule/application/cell_queue.rs) |
 | Hand jobs to a consumer, in any order | [Queue](#queues) | At least once per message | [queues](../examples/queues/README.md) |
 | Run a process that waits, retries and compensates | [Workflow](#workflows) | At least once per step, until its result is saved | [workflow](../examples/workflow/README.md) |
 | Publish ordered facts that consumers can replay | [Event stream](#event-streams) | At least once, in order for each source | [durable-streams](../examples/durable-streams/README.md) |
@@ -73,19 +73,19 @@ Invocation::Alarm { .. } => {
 | Durability | On a bucket-backed host, the response waits until the bucket holds a wake that is due in time. A stored wake also serves later alarms. An acknowledged alarm survives eviction, restart and owner loss. |
 | Time | Never before the deadline. Later when the owner is busy or recovering. |
 | Settlement | `Ok` consumes the alarm. An alarm that the handler sets or deletes takes priority. |
-| Retry | An error or a panic retries with [backoff](../crates/cellar-logic/alarm.rs). After six failed retries the alarm is deleted, so keep the job itself in cell state. |
+| Retry | An error or a panic retries with [backoff](../crates/cellule-logic/alarm.rs). After six failed retries the alarm is deleted, so keep the job itself in cell state. |
 | After a crash | The alarm fires again with the same `scheduled_ms`. A retry after a failure carries a new value, so key the effect on your own job ID, as above. |
 | Several deadlines | A new alarm replaces the pending one. Store every deadline and arm the earliest. |
 
 ## Cron schedules
 
-Declare five-field UTC [expressions](../crates/cellar-logic/cron.rs) in the project
+Declare five-field UTC [expressions](../crates/cellule-logic/cron.rs) in the project
 file, for example `"crons": ["* * * * *"]`. Deduplicate each occurrence by its
 expression and time:
 
 ```rust
 Invocation::Scheduled(event) => {
-    let args = cellar::engine_api::RpcData::Json(
+    let args = cellule::engine_api::RpcData::Json(
         serde_json::json!({ "key": format!("{}:{}", event.cron, event.scheduled_ms) })
             .to_string(),
     );
@@ -115,7 +115,7 @@ Names and policies are part of the Raft class digest.
 Automatic delivery requires a work schema that accepts the `cell-queue` wake
 reason. Start with a fresh database if using an older development schema.
 
-With `cellar::sdk::cell_queue::Policy::default()`, the cell gets an automatic
+With `cellule::sdk::cell_queue::Policy::default()`, the cell gets an automatic
 callback. Enqueue the job and change state in the same transaction.
 
 ```rust
@@ -213,22 +213,22 @@ stateDiagram-v2
 | Settlement | `Ok` acknowledges every message you did not retry. An error retries every message you did not acknowledge. The first decision for a message wins. |
 | Retry delay | The `retry` argument, else `retry_delay`, else none. Use `message.attempts` to build your own backoff. |
 | Retry limit | `max_retries`, then `dead_letter_queue`. Without a dead-letter queue the message is deleted. |
-| After a crash | The lease lasts as long as a delivery may take, a little over 5 minutes by default, and holds a place of `max_concurrency`. Then it counts as a failed attempt. A smaller `CELLAR_HANDLER_BUDGET_S` shortens it. |
+| After a crash | The lease lasts as long as a delivery may take, a little over 5 minutes by default, and holds a place of `max_concurrency`. Then it counts as a failed attempt. A smaller `CELLULE_HANDLER_BUDGET_S` shortens it. |
 | Late settlement | Refused, because its lease has expired. |
 | Lost `send` reply | The message may be stored, and sending again creates a second one. Put a business key in the body. |
-| Retention | Old messages and dead letters are deleted by age. See `retention_ms` in [`Limits`](../crates/cellar-logic/queue.rs). |
+| Retention | Old messages and dead letters are deleted by age. See `retention_ms` in [`Limits`](../crates/cellule-logic/queue.rs). |
 
-With `CELLAR_BUCKET` set, inspect a queue or return dead letters to their source.
-`cellar queue purge` deletes messages for good:
+With `CELLULE_BUCKET` set, inspect a queue or return dead letters to their source.
+`cellule queue purge` deletes messages for good:
 
 ```sh
-cellar queue info native-queues-example-jobs
-cellar queue redrive native-queues-example-dead --limit 10
+cellule queue info native-queues-example-jobs
+cellule queue redrive native-queues-example-dead --limit 10
 ```
 
 ## Workflows
 
-A [workflow](../crates/cellar/application/workflow/mod.rs) is a function whose named
+A [workflow](../crates/cellule/application/workflow/mod.rs) is a function whose named
 steps are journaled. Register it with `Registry::workflow` and bind it as a
 `workflow` in the project file:
 

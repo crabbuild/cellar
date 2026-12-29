@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Strict replay of live-consumer evidence; no mutation can repair a prefix."""
 import base64
@@ -19,7 +19,7 @@ ROLES = {"destination", "producer", "consumer"}
 
 def inspect_image(archive, scope):
     require(scope.startswith("Projection:") and len(scope) == 75 and all(c in "0123456789abcdef" for c in scope[11:]), "unsafe consumer scope")
-    with tempfile.TemporaryDirectory(prefix="cellar-consumer-image-") as directory:
+    with tempfile.TemporaryDirectory(prefix="cellule-consumer-image-") as directory:
         working, hashes = Path(directory), {}
         for suffix in ("", "-wal", "-shm"):
             source = archive / ("db.sqlite" + suffix)
@@ -75,7 +75,7 @@ def audit_evidence(path, complete=True):
         elif event == "network_store_startup_retry":
             require(pids is None and store is None and row["status"] == 503, "hidden application startup failure")
         elif event == "network_store_started":
-            require(pids is None and store is None and row["backend"] == "s3" and row["image_id"].startswith("sha256:") and row["container"].startswith("cellar-stream-store-"), "invalid private store")
+            require(pids is None and store is None and row["backend"] == "s3" and row["image_id"].startswith("sha256:") and row["container"].startswith("cellule-stream-store-"), "invalid private store")
             store = row
         elif event == "consumer_owner_started":
             require(pids is None and set(row["pids"]) == ROLES and len(set(row["pids"].values())) == 3 and row["proof_mode"] == "bucket"

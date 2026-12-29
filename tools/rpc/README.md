@@ -1,11 +1,11 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Typed RPC conformance tools
 
 Check that typed RPC behaves the same in Rust, Python, V8 and Node.js, and stays
 correct when peers, guest runtimes or owners fail.
 
-[Design](../../docs/design/typed-rpc.md) · [Code generator](../cellar-rpc-codegen/README.md) · [Sample contract](fixtures/counter.proto) · [CI workflow](../../.github/workflows/typed-rpc.yml)
+[Design](../../docs/design/typed-rpc.md) · [Code generator](../cellule-rpc-codegen/README.md) · [Sample contract](fixtures/counter.proto) · [CI workflow](../../.github/workflows/typed-rpc.yml)
 
 ```mermaid
 flowchart LR
@@ -28,18 +28,18 @@ Install the guest toolchains once, from the repository root:
 ```sh
 npm ci --prefix tools/javascript --ignore-scripts
 npm ci --prefix tools/rpc --ignore-scripts
-python3.14 -m venv .cellar/rpc/python
-.cellar/rpc/python/bin/python -m pip install protobuf==7.34.2
+python3.14 -m venv .cellule/rpc/python
+.cellule/rpc/python/bin/python -m pip install protobuf==7.34.2
 ```
 
 Then build the JavaScript fixtures and run the default suite:
 
 ```sh
-export PYO3_PYTHON="$PWD/.cellar/rpc/python/bin/python"
-export CELLAR_RPC_PYTHON_SITE="$("$PYO3_PYTHON" -c 'import site; print(site.getsitepackages()[0])')"
+export PYO3_PYTHON="$PWD/.cellule/rpc/python/bin/python"
+export CELLULE_RPC_PYTHON_SITE="$("$PYO3_PYTHON" -c 'import site; print(site.getsitepackages()[0])')"
 npm run build --prefix tools/rpc
-cargo run --locked -p cellar-rpc-qualification --features full -- \
-  --suite local --report .cellar/rpc/local.json
+cargo run --locked -p cellule-rpc-qualification --features full -- \
+  --suite local --report .cellule/rpc/local.json
 ```
 
 | You need | For |
@@ -74,18 +74,18 @@ Start with the checks that need no node:
 | --- | --- |
 | JavaScript codecs and clients | `npm test --prefix tools/rpc` |
 | Generated TypeScript APIs | `npm run typecheck --prefix tools/rpc` |
-| Python codecs and clients | `.cellar/rpc/python/bin/python -B tools/rpc/test_python_rpc.py` |
+| Python codecs and clients | `.cellule/rpc/python/bin/python -B tools/rpc/test_python_rpc.py` |
 | Python cancellation | `python3 tools/rpc/test_python_cancellation.py` |
 | Python failure codes | `python3 tools/rpc/test_python_failure.py` |
-| Generated Python types | `.cellar/rpc/python/bin/python -m mypy --config-file tools/rpc/mypy.ini`, after installing `tools/rpc/requirements.lock` |
+| Generated Python types | `.cellule/rpc/python/bin/python -m mypy --config-file tools/rpc/mypy.ini`, after installing `tools/rpc/requirements.lock` |
 
 Then test each runtime against real cells:
 
 ```sh
-cargo test --locked -p cellar-main --test native_typed_rpc --test typed_rpc_profile
-cargo test --locked -p cellar-javascript --features embed,node --test typed_rpc
-cargo test --locked -p cellar-python --features embed --test typed_rpc
-cargo test --locked -p cellar-rpc-qualification --features full --test mixed_facets
+cargo test --locked -p cellule --test native_typed_rpc --test typed_rpc_profile
+cargo test --locked -p cellule-javascript --features embed,node --test typed_rpc
+cargo test --locked -p cellule-python --features embed --test typed_rpc
+cargo test --locked -p cellule-rpc-qualification --features full --test mixed_facets
 ```
 
 The last command checks facets whose parent and child use different languages. Run the
@@ -131,8 +131,8 @@ throughput.
 | It checks | Command |
 | --- | --- |
 | Request and response quotas at the caller and the owner | The `saturation` suite |
-| Allocation while decoding a message | `cargo test --locked -p cellar-main --test native_rpc_decode_allocation` |
-| Allocation while handling a reply | `cargo test --locked -p cellar-main --test native_rpc_reply_allocation` |
+| Allocation while decoding a message | `cargo test --locked -p cellule --test native_rpc_decode_allocation` |
+| Allocation while handling a reply | `cargo test --locked -p cellule --test native_rpc_reply_allocation` |
 
 ## Read a result
 
@@ -144,10 +144,10 @@ throughput.
    the report to prove that it rejects them.
 
 ```sh
-cargo run --locked -p cellar-rpc-qualification --features full -- \
-  --suite saturation --report .cellar/rpc/saturation.json
-python3 tools/rpc/check_saturation.py .cellar/rpc/saturation.json
-python3 tools/rpc/check_python_mode.py --expected gil .cellar/rpc/saturation.json
+cargo run --locked -p cellule-rpc-qualification --features full -- \
+  --suite saturation --report .cellule/rpc/saturation.json
+python3 tools/rpc/check_saturation.py .cellule/rpc/saturation.json
+python3 tools/rpc/check_python_mode.py --expected gil .cellule/rpc/saturation.json
 ```
 
 | Report | Auditor in `tools/rpc/` |
@@ -176,8 +176,8 @@ The suites use short node leases. If a case fails because an owner lost its leas
 each stage of the lease write:
 
 ```sh
-RUST_LOG='warn,cellar::actor::effects=info,store[node_lease_store]=debug' \
-  cargo run --locked -p cellar-rpc-qualification --features full -- --suite local
+RUST_LOG='warn,cellule::actor::effects=info,store[node_lease_store]=debug' \
+  cargo run --locked -p cellule-rpc-qualification --features full -- --suite local
 ```
 
 Compare the `elapsed_us` values of the `local_store_put_phase` events that share an
@@ -195,7 +195,7 @@ Edit the `.proto` file, then regenerate its descriptor and code:
 ```sh
 protoc -I tools/rpc/fixtures --include_imports \
   --descriptor_set_out=tools/rpc/fixtures/counter.binpb counter.proto
-cargo run --locked -p cellar-rpc-codegen -- \
+cargo run --locked -p cellule-rpc-codegen -- \
   --descriptor tools/rpc/fixtures/counter.binpb --out tools/rpc/fixtures/generated \
   --languages rust,python,typescript,javascript
 ```
@@ -216,8 +216,8 @@ cargo run --locked -p cellar-rpc-codegen -- \
 
 ```sh
 node --test tools/rpc/profile-vectors.test.mjs
-.cellar/rpc/python/bin/python tools/rpc/profile/check_vectors.py
-.cellar/rpc/python/bin/python tools/rpc/test_profile_vectors.py
+.cellule/rpc/python/bin/python tools/rpc/profile/check_vectors.py
+.cellule/rpc/python/bin/python tools/rpc/test_profile_vectors.py
 ```
 
 ### Add a suite
@@ -226,7 +226,7 @@ node --test tools/rpc/profile-vectors.test.mjs
 2. Add its name in [`host/main.rs`](host/main.rs), and add it to `selected` and `all` in
    [`host/dispatch.rs`](host/dispatch.rs).
 3. Give its report an auditor that rejects a missing or altered case.
-4. Run `cargo test --locked -p cellar-rpc-qualification --features full -- --test-threads=1`.
+4. Run `cargo test --locked -p cellule-rpc-qualification --features full -- --test-threads=1`.
 
 Never lengthen a lease or a deadline, or add a retry, to make a case pass.
 
@@ -237,9 +237,9 @@ Never lengthen a lease or a deadline, or add a retry, to make a case pass.
 | `fixtures/` | Contracts, descriptors, generated code and message vectors |
 | `native_counter.rs`, `python.py`, `app.ts` | The Counter in three languages |
 | `v8.ts`, `node.mjs` | V8 and Node.js entry points |
-| `host/` | The suite runner, `cellar-rpc-qualification` |
+| `host/` | The suite runner, `cellule-rpc-qualification` |
 | `profile/` | Vector cases, and providers for the `profile` suite |
-| `protoc-gen-cellar.mjs` | The TypeScript and JavaScript plugin that the code generator runs |
+| `protoc-gen-cellule.mjs` | The TypeScript and JavaScript plugin that the code generator runs |
 
 The [Typed RPC workflow](../../.github/workflows/typed-rpc.yml) starts by hand. It runs
 the focused suites and `all` on both Python modes.

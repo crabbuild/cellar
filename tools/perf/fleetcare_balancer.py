@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Private HTTP ingress and evidence for the three-node capacity lab."""
 import collections
@@ -28,11 +28,11 @@ defaults
     no option redispatch
 frontend ingress
     bind :8080
-    default_backend cellar
-backend cellar
+    default_backend cellule
+backend cellule
     balance roundrobin
     http-reuse safe
-    http-response set-header X-Cellar-LB-Backend %[srv_name]
+    http-response set-header X-Cellule-LB-Backend %[srv_name]
 """ + "".join(f"    server node{i+1} {gateway}:{port+i+1} check inter 1s fall 2 rise 1\n" for i in range(3)) + """listen observations
     bind :8404
     stats enable
@@ -44,7 +44,7 @@ def statistics(url):
     with urllib.request.urlopen(url + ";csv", timeout=10) as response:
         text = response.read().decode()
     rows = list(csv.DictReader(io.StringIO(text.removeprefix("# "))))
-    nodes = {row["svname"]: row for row in rows if row["pxname"] == "cellar" and row["svname"].startswith("node")}
+    nodes = {row["svname"]: row for row in rows if row["pxname"] == "cellule" and row["svname"].startswith("node")}
     if set(nodes) != {"node1", "node2", "node3"}:
         raise RuntimeError("balancer observations lack the three backend nodes")
     return nodes
@@ -166,6 +166,6 @@ for target in config['targets']:
   payload=response.read(2*1024*1024+1)
   if len(payload)>2*1024*1024:raise RuntimeError('setup response exceeded2MiB')
   print(json.dumps({'path':target['path'],'scope':target.get('scope'),'kind':target.get('kind'),
-   'status':response.status,'backend':response.headers.get('X-Cellar-LB-Backend'),
+   'status':response.status,'backend':response.headers.get('X-Cellule-LB-Backend'),
    'value':json.loads(payload),'elapsed_s':time.monotonic()-started}),flush=True)
 '''

@@ -1,13 +1,13 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! One voter's description of the FleetCare cell-group fleet: voter
 //! identities, endpoints, storage and namespace policy. Secrets stay in
 //! private files that this configuration names.
 use super::Namespace;
 use anyhow::{ensure, Context as _, Result};
-use cellar::bucket::{Bucket, StaticCredentials};
-use cellar::raft::hosting::*;
-use cellar::sdk::{consensus::*, ExecutionDomain};
+use cellule::bucket::{Bucket, StaticCredentials};
+use cellule::raft::hosting::*;
+use cellule::sdk::{consensus::*, ExecutionDomain};
 use serde::Deserialize;
 use std::{
     net::SocketAddr,
@@ -220,8 +220,8 @@ impl Config {
     pub fn connection(
         &self,
         declarations: &[RaftNamespaceRegistration],
-    ) -> Result<cellar::fleet::management::RaftFleetConnection> {
-        use cellar::fleet::management::{
+    ) -> Result<cellule::fleet::management::RaftFleetConnection> {
+        use cellule::fleet::management::{
             RaftFleetConnection, RaftFleetNamespace, RaftFleetNamespaceScope,
         };
         Ok(RaftFleetConnection {
@@ -391,7 +391,7 @@ pub fn limits() -> Result<CellGroupNodeLimits> {
 /// Wider groups reserve more manifest metadata, so replay archives smaller
 /// tails rather than enlarging the fixed node bank.
 fn tails() -> Result<CellGroupArchiveTailLimits> {
-    use cellar::raft::verification::cell_groups::CellGroupArchiveTailPool;
+    use cellule::raft::verification::cell_groups::CellGroupArchiveTailPool;
     let mut limits = CellGroupArchiveTailLimits {
         max_cells: CELLS_PER_GROUP,
         ..Default::default()

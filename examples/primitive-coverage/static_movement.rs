@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Explicit static placement. Every call reconstructs the controller from
 //! the directory-selected mutation; the HTTP client only retains its digest.
@@ -7,7 +7,7 @@ use crate::{
     guest_storage_archive as archive,
 };
 use anyhow::{ensure, Context as _, Result};
-use cellar::{
+use cellule::{
     raft::{
         hosting::{Catalog, CellGroupControllerError, RaftCellsOperator, RouteEpoch, RuntimeError},
         verification::cell_groups::*,
@@ -61,7 +61,7 @@ impl Controller<'_> {
                 .map_err(|_| anyhow::anyhow!("invalid split pivot"))?;
             vec![left, right]
         } else {
-            vec![cellar::raft::hosting::CellRange::all()]
+            vec![cellule::raft::hosting::CellRange::all()]
         };
         let mut children = vec![];
         for (&n, range) in self.children.iter().zip(ranges) {

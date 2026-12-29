@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 // Build-time tooling only. Serving requires neither Node nor node_modules.
 import { build } from "esbuild";
@@ -38,11 +38,11 @@ export async function bundle(projectFile) {
     bundle: true,
     write: false,
     format: "iife",
-    globalName: "CellarApp",
+    globalName: "CelluleApp",
     platform: "neutral",
     target: "es2023",
     mainFields: ["module", "main"],
-    conditions: ["cellar", "production"],
+    conditions: ["cellule", "production"],
     metafile: true,
     sourcemap: false,
     logOverride: {
@@ -51,7 +51,7 @@ export async function bundle(projectFile) {
     },
     plugins: [
       {
-        name: "cellar-runtime-contract",
+        name: "cellule-runtime-contract",
         setup(build) {
           build.onResolve(
             { filter: /^(node:|https?:|npm:)|\.node$/ },
@@ -78,7 +78,7 @@ export async function bundle(projectFile) {
   const inventory = {
     format: 1,
     engine: "v8@152.2.0",
-    profile: "cellar-buffered-v1",
+    profile: "cellule-buffered-v1",
     bundle_sha256: createHash("sha256").update(bytes).digest("hex"),
     package_lock_sha256: createHash("sha256").update(lock).digest("hex"),
     inputs: Object.keys(result.metafile.inputs).sort(),

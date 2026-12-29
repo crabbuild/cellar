@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 // Each question pairs the reader's current example with a concrete experiment.
 // Keep these separate from the reference text and its source anchors.
 export type Checkpoint = {
@@ -117,8 +117,8 @@ export const checkpoints: Checkpoint[] = [
       "design/multi-raft",
       "design/multi-raft/cell-groups",
       "primitives/consensus",
-      "reference/crates/cellar/durability/raft/cell-groups",
-      "reference/crates/cellar/application/consensus/group-protocol",
+      "reference/crates/cellule/durability/raft/cell-groups",
+      "reference/crates/cellule/application/consensus/group-protocol",
     ],
     question: "If two cells share a log, do both images change?",
     answer:
@@ -146,7 +146,7 @@ export const checkpoints: Checkpoint[] = [
       "architecture/write-flow",
       "durability/s3",
       "design/multi-raft/primitives",
-      "reference/crates/cellar/durability/raft",
+      "reference/crates/cellule/durability/raft",
       "reference/tools/multi-raft/release",
     ],
     question: "Does a majority mean the archive has caught up?",

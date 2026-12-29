@@ -6,7 +6,7 @@ A local SQLite commit alone leaves the output gate closed.
 
 ## From a page to a proof
 
-Cellar captures SQLite’s write-ahead log as LTX. Success waits for storage coverage and an ownership check.
+Cellule captures SQLite’s write-ahead log as LTX. Success waits for storage coverage and an ownership check.
 
 ```diagram
 bucket-proof
@@ -59,8 +59,8 @@ If the queue is advancing, compare write arrival rate and upload capacity. If a 
 With the pinned Rust toolchain and cargo-nextest installed, run the public daemon test from the checkout root. It uses a temporary development store and starts real application processes.
 
 ```sh
-cargo nextest run --locked -p cellar-main \
+cargo nextest run --locked -p cellule \
   --test native_daemon --test-threads=1
 ```
 
-Inspect [the fixture](../../../../crates/cellar/tests/support/native_daemon_counter.rs) for the deployment pointer, installation and owner transitions. For a candidate object store, repeat the recovery drill with isolated storage and preserve a ledger of acknowledged and uncertain writes. The local fixture cannot establish the behavior of a remote provider during a partition.
+Inspect [the fixture](../../../../crates/cellule/tests/support/native_daemon_counter.rs) for the deployment pointer, installation and owner transitions. For a candidate object store, repeat the recovery drill with isolated storage and preserve a ledger of acknowledged and uncertain writes. The local fixture cannot establish the behavior of a remote provider during a partition.

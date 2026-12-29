@@ -12,14 +12,14 @@
 [package]
 edition = "2018"
 rust-version = "1.75.0"
-name = "cellar-raft-engine"
+name = "cellule-raft-engine"
 version = "0.4.1"
 authors = ["The TiKV Project Developers"]
-description = "Cellar fork of raft-engine with injected storage and fail-closed sync errors"
+description = "Cellule fork of raft-engine with injected storage and fail-closed sync errors"
 readme = "README.md"
 license = "Apache-2.0"
 exclude = ["Cargo.toml.orig"]
-repository = "https://github.com/crabbuild/cellar"
+repository = "https://github.com/crabbuild/cellule"
 
 [package.metadata.docs.rs]
 features = ["internals"]

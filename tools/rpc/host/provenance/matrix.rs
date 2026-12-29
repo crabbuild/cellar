@@ -1,7 +1,7 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::{bucket::Bucket, sdk::ShutdownMode};
+use cellule::{bucket::Bucket, sdk::ShutdownMode};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 

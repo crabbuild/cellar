@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Offline setup must use the executable that will actually boot the guest.
 use anyhow::{ensure, Result};
-use cellar_container::unkernel::Image;
+use cellule_container::unkernel::Image;
 use std::path::Path;
 
 #[allow(clippy::disallowed_methods)] // Offline setup, before a node or worker starts.
@@ -19,5 +19,6 @@ pub(super) fn kernel(kernel: &Path, directory: &Path, cpus: u32) -> Result<()> {
         );
     }
     let result = serde_json::json!({"prepared": true, "already_cached": hit});
-    cellar::cli_output::Output::new(cellar::cli_output::Format::Text).line(format_args!("{result}"))
+    cellule::cli_output::Output::new(cellule::cli_output::Format::Text)
+        .line(format_args!("{result}"))
 }

@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use crate::support;
 use anyhow::Result;
-use cellar::sdk::{Cell, Context, HandlerFuture, Invocation, Output, Request};
+use cellule::sdk::{Cell, Context, HandlerFuture, Invocation, Output, Request};
 use serde_json::json;
 use std::sync::Arc;
 

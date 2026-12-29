@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Disposable native/Python measurement hosts; the caller owns all resources.
 #![allow(clippy::disallowed_methods)]
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{Application, Context};
+use cellule::sdk::{Application, Context};
 use serde_json::{json, Value};
 use std::{
     path::PathBuf,
@@ -72,18 +72,18 @@ impl Arguments {
 }
 
 fn memory() -> Value {
-    let rss = cellar::memory::resident_bytes();
+    let rss = cellule::memory::resident_bytes();
     json!({
         "rss_bytes":(rss > 0).then_some(rss),
-        "jemalloc":cellar::memory::allocator_stats(),
-        "libc":cellar::memory::libc_malloc_stats(),
+        "jemalloc":cellule::memory::allocator_stats(),
+        "libc":cellule::memory::libc_malloc_stats(),
     })
 }
 
 fn main() -> Result<()> {
     let arguments = Arguments::parse()?;
     tracing_subscriber::fmt()
-        .with_env_filter("cellar::actor=warn,cellar::daemon::embedded=warn")
+        .with_env_filter("cellule::actor=warn,cellule::daemon::embedded=warn")
         .with_ansi(false)
         .with_writer(std::io::stderr)
         .try_init()
@@ -122,7 +122,7 @@ fn python(_arguments: Arguments, _before: Value) -> Result<()> {
 
 #[cfg(feature = "embed")]
 fn python(arguments: Arguments, before: Value) -> Result<()> {
-    use cellar_python::{EventKind, Options, PythonRuntime, Source};
+    use cellule_python::{EventKind, Options, PythonRuntime, Source};
     let directory = arguments.directory.clone();
     let options = Options::default();
     let limits = json!({

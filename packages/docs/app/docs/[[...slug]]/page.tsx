@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 import { checkpoints } from "@/content/checkpoints";
 import { tours } from "@/content/paths";
 import type { ReactNode } from "react";

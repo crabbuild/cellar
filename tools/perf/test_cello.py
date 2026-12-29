@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 """Offline coverage for the fleet comparison. No guest or network required."""
 
 import csv
@@ -371,7 +371,7 @@ class FleetComparison(unittest.TestCase):
             for engine in ("baseline", "candidate", "cello"):
                 executable = root / engine
                 executable.write_text(
-                    '#!/bin/bash\necho "$CELLAR_PERF_LOG_TRANSPORT,$CELLO_LOG_TRANSPORT,'
+                    '#!/bin/bash\necho "$CELLULE_PERF_LOG_TRANSPORT,$CELLO_LOG_TRANSPORT,'
                     '$CELLO_LOG_PIPELINE,$CELLO_LOG_WINDOW"\n'
                 )
                 executable.chmod(0o700)
@@ -394,7 +394,7 @@ class FleetComparison(unittest.TestCase):
             for engine in ("candidate", "cello"):
                 executable = root / engine
                 executable.write_text(
-                    '#!/bin/bash\necho "$CELLAR_PERF_LOG_PIPELINE,$CELLO_LOG_PIPELINE,$CELLO_LOG_WINDOW"\n'
+                    '#!/bin/bash\necho "$CELLULE_PERF_LOG_PIPELINE,$CELLO_LOG_PIPELINE,$CELLO_LOG_WINDOW"\n'
                 )
                 executable.chmod(0o700)
                 for depth in (1, 2, 4, 8):

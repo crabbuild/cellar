@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Exercise the native shard plan's refusals, test shares, commands and reruns."""
 import contextlib
@@ -24,7 +24,7 @@ PACKAGES = [
             ("test", "fast", True), ("test", "pair", True), ("test", "slow", True),
             ("custom-build", "build-script-build", False)),
     package("recovery", ("test", "pair", True)),
-    package("cellar-python", ("test", "python", True)),
+    package("cellule-python", ("test", "python", True)),
     package("dependency", ("lib", "dependency", True), member=False),
 ]
 METADATA = {"packages": PACKAGES, "workspace_members": [p["id"] for p in PACKAGES if p["member"]]}
@@ -89,14 +89,14 @@ class Run(unittest.TestCase):
                 mock.patch.object(shards, "plan", return_value=[["--test=native_raft_daemon"]]), \
                 mock.patch.object(shards, "execute", execute), contextlib.redirect_stdout(io.StringIO()):
             target = Path(scratch) / "target"
-            cli = target / "debug" / ("cellar.exe" if os.name == "nt" else "cellar")
+            cli = target / "debug" / ("cellule.exe" if os.name == "nt" else "cellule")
             cli.parent.mkdir(parents=True)
             cli.touch()
             failed = shards.run(1, {"target_directory": str(target)}, Path(scratch) / "durations.json")
         self.assertFalse(failed)
         [(argv, env)] = [(argv, env) for argv, env in commands if env]
         self.assertEqual(argv, shards.command(shards.CAMPAIGN, ["--test=native_raft_daemon"]))
-        self.assertEqual(env["CELLAR_RAFT_OPERATOR_CLI"], str(cli))
+        self.assertEqual(env["CELLULE_RAFT_OPERATOR_CLI"], str(cli))
 
     def run_shard(self, number, listing):
         commands = []
@@ -130,8 +130,8 @@ class Run(unittest.TestCase):
 
     def test_campaign_command_is_the_unsharded_one_without_fail_fast(self):
         self.assertEqual(shards.CAMPAIGN + ["--lib", "--tests"] + shards.SERIAL, [
-            "cargo", "test", "--workspace", "--exclude", "cellar-python", "--exclude", "cellar-javascript",
-            "--exclude", "cellar-rpc-qualification", "--all-features", "--lib", "--tests", "--locked",
+            "cargo", "test", "--workspace", "--exclude", "cellule-python", "--exclude", "cellule-javascript",
+            "--exclude", "cellule-rpc-qualification", "--all-features", "--lib", "--tests", "--locked",
             "--no-fail-fast", "--", "--test-threads=1"])
 
 

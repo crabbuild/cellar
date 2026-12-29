@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Producer operations and immutable broker deployments for Queue coverage.
 use crate::configuration::{Namespace, VERSION};
 use anyhow::{ensure, Context as _, Result};
-use cellar::{
+use cellule::{
     engine_api::{QueueBinding, WorkerConfigOptions},
     fleet::LoadedDeployment,
     protocol::QueueConsumerConfig,
@@ -91,7 +91,7 @@ pub fn deployment(namespace: Namespace) -> LoadedDeployment {
         DESTINATION_SCRIPT
     };
     let options = WorkerConfigOptions {
-        do_classes: vec![cellar::deploy::QUEUE_CLASS.into()],
+        do_classes: vec![cellule::deploy::QUEUE_CLASS.into()],
         queue_consumers: if primary {
             SOURCE
                 .into_iter()
@@ -248,7 +248,7 @@ async fn dispatch(invocation: Invocation, observed: Arc<Observations>) -> Result
         .iter()
         .map(|message| message.content_type.as_str())
         .collect();
-    let wall_ms = cellar::asyncrt::wall_ms();
+    let wall_ms = cellule::asyncrt::wall_ms();
     let (report, delivered) = tokio::sync::oneshot::channel();
     let callback = observed.clone();
     let callback_types = types.clone();
@@ -375,7 +375,7 @@ pub fn broker(observed: Arc<Observations>) -> Result<Registry> {
 pub fn definition(namespace: Namespace) -> Result<Arc<RaftClass>> {
     let broker = broker(Arc::new(Observations::default()))?;
     broker.validate_deployment(&deployment(namespace))?;
-    Ok(broker.resolve_raft_class(cellar::deploy::QUEUE_CLASS)?)
+    Ok(broker.resolve_raft_class(cellule::deploy::QUEUE_CLASS)?)
 }
 
 #[derive(Deserialize)]
@@ -432,7 +432,7 @@ pub async fn execute(context: &Context, request: Request) -> Result<Value> {
             let arguments = StructuredValue::from_json(json!([{"transfers":request.input}]))?;
             let reply = context
                 .rpc_cell(
-                    cellar::engine_api::queue_cell_scope(producer.name()),
+                    cellule::engine_api::queue_cell_scope(producer.name()),
                     Some(producer.name().into()),
                     "__queueDlqAcceptBatch".into(),
                     encode_rpc(&arguments)?,

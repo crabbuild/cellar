@@ -1,8 +1,8 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Team delivery
 
-Decide who owns each part of a Cellar application, and change shared contracts without
+Decide who owns each part of a Cellule application, and change shared contracts without
 breaking callers.
 
 ![A loop of six steps: domain contract, vertical slice, qualification, rollout, operation, and review of what you observed.](diagrams/team-delivery.svg)

@@ -1,7 +1,7 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use anyhow::{ensure, Result};
-use cellar::sdk::{NodeOutcome, ShutdownMode};
+use cellule::sdk::{NodeOutcome, ShutdownMode};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, sync::Arc};
 

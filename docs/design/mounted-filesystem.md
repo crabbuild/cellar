@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Mounted cell filesystem
 
@@ -6,7 +6,7 @@ Purpose: Let ordinary programs in a cell's container open the cell's files throu
 
 Status: **Proposed** · Builds on the [cell filesystem](filesystem.md) and [containers](containers.md)
 
-None of this exists. Cellar has no FUSE code, and a container has no option that
+None of this exists. Cellule has no FUSE code, and a container has no option that
 attaches the cell's files.
 
 ## The problem
@@ -82,6 +82,6 @@ processes and its open files do not.
 
 | You want to | Use |
 | --- | --- |
-| Read and write files from a handler | The [cell filesystem](../../crates/cellar/application/filesystem/README.md) |
+| Read and write files from a handler | The [cell filesystem](../../crates/cellule/application/filesystem/README.md) |
 | Give an agent safe file tools without a shell | The [filesystem agent example](../../examples/filesystem-agent/README.md) |
-| Move files in and out of a container | [Container files](../../crates/cellar-container/files.md) |
+| Move files in and out of a container | [Container files](../../crates/cellule-container/files.md) |

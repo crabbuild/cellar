@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 """Pass a synthetic fleet replica between native workspace test processes."""
 
 import argparse
@@ -60,8 +60,8 @@ def main():
 
         result = subprocess.run(
             [args.binary.resolve(), "--exact", TEST, "--ignored", "--nocapture"],
-            cwd=ROOT, env={**os.environ, "CELLAR_WORKSPACE_FIXTURE": str(store),
-                           "CELLAR_WORKSPACE_PHASE": args.phase, "CELLAR_WORKSPACE_FROM": source},
+            cwd=ROOT, env={**os.environ, "CELLULE_WORKSPACE_FIXTURE": str(store),
+                           "CELLULE_WORKSPACE_PHASE": args.phase, "CELLULE_WORKSPACE_FROM": source},
             stdout=subprocess.PIPE, text=True, timeout=600, check=True,
         )
         if "1 passed" not in result.stdout or not store.is_file():

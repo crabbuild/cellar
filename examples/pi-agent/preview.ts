@@ -1,14 +1,14 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import type {Progress} from './durable.js';
 
 // A bounded, ordered, optional side channel. It carries previews, never secrets,
 // thinking blocks or a durability acknowledgement. Losing it cannot fail a run.
 export function configuredObserver(): ((task: string, event: Progress) => void) | undefined {
-  const address = process.env.CELLAR_PI_EVENTS_URL;
+  const address = process.env.CELLULE_PI_EVENTS_URL;
   if (!address) return;
   const url = new URL(address);
-  const token = process.env.CELLAR_PI_EVENTS_TOKEN;
+  const token = process.env.CELLULE_PI_EVENTS_TOKEN;
   if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1'
     || url.pathname !== '/internal/events' || !token) throw new Error('invalid local preview configuration');
   const queue: string[] = [];

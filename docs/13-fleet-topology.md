@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Choose a fleet topology
 
@@ -40,7 +40,7 @@ An ordinary fleet does not look at zones when it picks followers:
 
 - **One node in each zone** puts every follower in another zone.
 - **Several nodes in a zone** can put the owner and both followers in that zone.
-  Set `CELLAR_DURABILITY=bucket`, or use the experimental
+  Set `CELLULE_DURABILITY=bucket`, or use the experimental
   [protected profile](design/fleet-durability.md#protected-profile) with
   `distinct_zones`.
 
@@ -52,9 +52,9 @@ each failure can lose.
 Run the same executable on every node. Change only the name and the addresses:
 
 ```sh
-CELLAR_NODE=node-a ./my-app \
+CELLULE_NODE=node-a ./my-app \
   --bucket s3://cells/production \
-  --data-dir /var/lib/cellar \
+  --data-dir /var/lib/cellule \
   --listen 0.0.0.0:8080 \
   --internal-listen 10.0.1.11:8081 \
   --advertise 10.0.1.11:8081
@@ -63,7 +63,7 @@ CELLAR_NODE=node-a ./my-app \
 Then check the bucket and every live node from one place:
 
 ```sh
-cellar diagnose --bucket s3://cells/production
+cellule diagnose --bucket s3://cells/production
 ```
 
 ```text
@@ -75,18 +75,18 @@ ok peer node-a at 10.0.1.11:8081: (signed direct probe) protocol=1 owned_cells=4
 
 Send public traffic to any ready node. A node forwards a request to the cell's
 owner, so the load balancer needs no knowledge of cells. Probe
-`GET /.well-known/cellar/health` on the public listener.
+`GET /.well-known/cellule/health` on the public listener.
 
 ## Give each node what it needs
 
 | Need | Reason | Option |
 | --- | --- | --- |
-| A stable, unique name | A restarted node finds its own lease and log | `CELLAR_NODE` |
+| A stable, unique name | A restarted node finds its own lease and log | `CELLULE_NODE` |
 | A persistent, private directory | It holds SQLite files and follower logs for other nodes | `--data-dir` |
 | A private address that every peer can reach | Peers forward requests and stream commits | `--internal-listen`, `--advertise` |
 | Read and write access to the bucket | Ownership, leases and uploads live there | Standard provider credentials |
 | A synchronized clock | Nodes compare lease expiry with their own clock | Your operating system |
-| A stop grace longer than the shutdown budget | Otherwise the drain is cut short | `CELLAR_SHUTDOWN_TOTAL_MS` |
+| A stop grace longer than the shutdown budget | Otherwise the drain is cut short | `CELLULE_SHUTDOWN_TOTAL_MS` |
 
 Never let two orchestrators assign the same node name, and never share a data
 directory. A second process on the same directory fails to start.
@@ -96,7 +96,7 @@ directory. A second process on the same directory fails to start.
 | Shared part | Requirement | If it is missing |
 | --- | --- | --- |
 | Object store | Conditional writes and ranged reads | The node refuses to start |
-| Peer network | Private, or encrypted by your own proxy or overlay | Cellar signs peer requests but does not encrypt them |
+| Peer network | Private, or encrypted by your own proxy or overlay | Cellule signs peer requests but does not encrypt them |
 | Internal listener | Reachable by peers and operators only | Anyone who reaches it can read state, evict cells or stop the node |
 | Executable | The same build on every node | Nodes refuse formats they do not know |
 | Bucket prefix | One per fleet | Two fleets on one prefix share ownership records |
@@ -106,7 +106,7 @@ credentials. See [security and tenancy](14-security-tenancy.md).
 
 ## Limits
 
-- Cellar runs one fleet in one region. It has no active-active mode across regions.
+- Cellule runs one fleet in one region. It has no active-active mode across regions.
 - Adding nodes spreads cells. It does not split one busy cell, which stays on one
   owner. See [capacity and scaling](16-capacity-scaling.md).
 - Moving an owner takes time. Expect a short pause for a cell whose node fails,

@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! The voter's part of an unmanaged split of group 0: seal the parent,
 //! install and start the children, record their quorums, activate them and

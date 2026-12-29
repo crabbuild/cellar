@@ -1,13 +1,13 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Durable entity write workload for the RustFS performance harness.
-//! `CELLAR_PERF_PRIMITIVES=true` adds the routes of `cell_primitives.rs`, and
-//! `CELLAR_PERF_QUEUE_RETRY_S` lets its queues outlast a server that breaks.
+//! `CELLULE_PERF_PRIMITIVES=true` adds the routes of `cell_primitives.rs`, and
+//! `CELLULE_PERF_QUEUE_RETRY_S` lets its queues outlast a server that breaks.
 #![recursion_limit = "256"]
 
 use anyhow::{bail, Result};
-use cellar::sdk::http::{Response, Url};
-use cellar::sdk::{Application, Cell, Context, HandlerFuture, Invocation, Output, Registry};
+use cellule::sdk::http::{Response, Url};
+use cellule::sdk::{Application, Cell, Context, HandlerFuture, Invocation, Output, Registry};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
@@ -35,7 +35,7 @@ impl Cell for Entity {
             let primitive = request
                 .headers
                 .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case("x-cellar-primitive"))
+                .find(|(key, _)| key.eq_ignore_ascii_case("x-cellule-primitive"))
                 .map(|(_, value)| value.as_str());
             let sql = match primitive {
                 None => false,
@@ -51,7 +51,7 @@ impl Cell for Entity {
             };
             let verify_payload = request.method == "GET"
                 && request.headers.iter().any(|(key, value)| {
-                    key.eq_ignore_ascii_case("x-cellar-verify-payload") && value == "sha256"
+                    key.eq_ignore_ascii_case("x-cellule-verify-payload") && value == "sha256"
                 });
             let state = match request.method.as_str() {
                 "POST" | "GET" if sql => {
@@ -111,7 +111,7 @@ impl Cell for Entity {
             let mut response = Response::from_json(&result)?.into_http(&context)?;
             response
                 .headers
-                .push(("x-cellar-owner".into(), self.node.to_string()));
+                .push(("x-cellule-owner".into(), self.node.to_string()));
             Ok(Output::Http(response))
         })
     }
@@ -148,16 +148,16 @@ fn primitives(node: Arc<str>) -> Result<Arc<dyn Application>> {
 }
 
 fn main() -> Result<()> {
-    let services_enabled = embedded::setting("CELLAR_PERF_SERVICES", false)?;
-    let primitives_enabled = embedded::setting("CELLAR_PERF_PRIMITIVES", false)?;
+    let services_enabled = embedded::setting("CELLULE_PERF_SERVICES", false)?;
+    let primitives_enabled = embedded::setting("CELLULE_PERF_PRIMITIVES", false)?;
     if services_enabled && primitives_enabled {
-        bail!("choose either CELLAR_PERF_SERVICES or CELLAR_PERF_PRIMITIVES");
+        bail!("choose either CELLULE_PERF_SERVICES or CELLULE_PERF_PRIMITIVES");
     }
     if services_enabled {
         return embedded::run(services::graph(), services::application);
     }
     if primitives_enabled {
-        let retry_after = embedded::setting("CELLAR_PERF_QUEUE_RETRY_S", 0)?;
+        let retry_after = embedded::setting("CELLULE_PERF_QUEUE_RETRY_S", 0)?;
         return embedded::run(cell_primitives::graph(retry_after), primitives);
     }
     embedded::run(deployment::graph(), application)

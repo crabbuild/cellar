@@ -1,10 +1,10 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Event delivery
 
 Purpose: Commit an event with business state, deliver it in order, and let each consumer resume without applying it twice.
 
-Status: **Experimental** · [Usage](../26-event-delivery.md) · [Example](../../examples/durable-streams/README.md) · [Code](../../crates/cellar/application/event_stream/mod.rs)
+Status: **Experimental** · [Usage](../26-event-delivery.md) · [Example](../../examples/durable-streams/README.md) · [Code](../../crates/cellule/application/event_stream/mod.rs)
 
 The path works end to end on a host with a bucket. Its tests do not cover every
 follower, power, object-store and host failure, or sustained load, so do not rely on
@@ -113,14 +113,14 @@ The [guide](../26-event-delivery.md#know-the-limits) lists what a host and a con
 
 | Concern | Source |
 | --- | --- |
-| Public API | [event_stream](../../crates/cellar/application/event_stream/mod.rs) |
-| Append, lease and retry decisions | [event_stream.rs](../../crates/cellar-logic/event_stream.rs), [subscription_lifecycle.rs](../../crates/cellar-logic/subscription_lifecycle.rs) |
-| `emit`, seal and lane retry | [storage/outbox.rs](../../crates/cellar/application/storage/outbox.rs) |
-| Outbox and inbox tables | [outbox.rs](../../crates/cellar/storage/sqlite/outbox.rs), [inbox.rs](../../crates/cellar/storage/sqlite/inbox.rs) |
-| Dispatcher | [outbox.rs](../../crates/cellar/application/outbox.rs) |
-| Stream history and subscriptions | [store.rs](../../crates/cellar/application/event_stream/store.rs), [subscription_store.rs](../../crates/cellar/application/event_stream/subscription_store.rs) |
-| Names and retirement | [catalog.rs](../../crates/cellar/application/event_stream/catalog.rs), [retirement.rs](../../crates/cellar/application/event_stream/retirement.rs) |
-| Deployment rules | [event_resources.rs](../../crates/cellar/deployment/event_resources.rs) |
-| Source destruction | [source_destruction.rs](../../crates/cellar/runtime/source_destruction.rs) |
-| Operator commands | [outbox_cli.rs](../../crates/cellar/cli/outbox_cli.rs), [stream_cli.rs](../../crates/cellar/cli/stream_cli.rs) |
-| Shared-group cells | [raft.rs](../../crates/cellar/application/event_stream/raft.rs), [primitives](multi-raft/primitives.md) |
+| Public API | [event_stream](../../crates/cellule/application/event_stream/mod.rs) |
+| Append, lease and retry decisions | [event_stream.rs](../../crates/cellule-logic/event_stream.rs), [subscription_lifecycle.rs](../../crates/cellule-logic/subscription_lifecycle.rs) |
+| `emit`, seal and lane retry | [storage/outbox.rs](../../crates/cellule/application/storage/outbox.rs) |
+| Outbox and inbox tables | [outbox.rs](../../crates/cellule/storage/sqlite/outbox.rs), [inbox.rs](../../crates/cellule/storage/sqlite/inbox.rs) |
+| Dispatcher | [outbox.rs](../../crates/cellule/application/outbox.rs) |
+| Stream history and subscriptions | [store.rs](../../crates/cellule/application/event_stream/store.rs), [subscription_store.rs](../../crates/cellule/application/event_stream/subscription_store.rs) |
+| Names and retirement | [catalog.rs](../../crates/cellule/application/event_stream/catalog.rs), [retirement.rs](../../crates/cellule/application/event_stream/retirement.rs) |
+| Deployment rules | [event_resources.rs](../../crates/cellule/deployment/event_resources.rs) |
+| Source destruction | [source_destruction.rs](../../crates/cellule/runtime/source_destruction.rs) |
+| Operator commands | [outbox_cli.rs](../../crates/cellule/cli/outbox_cli.rs), [stream_cli.rs](../../crates/cellule/cli/stream_cli.rs) |
+| Shared-group cells | [raft.rs](../../crates/cellule/application/event_stream/raft.rs), [primitives](multi-raft/primitives.md) |

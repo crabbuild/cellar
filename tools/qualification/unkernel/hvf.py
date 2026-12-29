@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 """Exercise native execution on an Apple Silicon host. No emulation fallback."""
 
 import argparse
@@ -25,7 +25,7 @@ def reference(root):
     if head != REVISION:
         raise ValueError("expected the pinned WasmKernel checkout")
     subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], cwd=root, check=True)
-    example = root / "crates/wasmkernel-sandbox/examples/cellar_hvf.rs"
+    example = root / "crates/wasmkernel-sandbox/examples/cellule_hvf.rs"
     example.parent.mkdir(exist_ok=True)
     source = Path(__file__).with_name("hvf_reference.rs").read_bytes()
     if example.is_symlink() or (example.exists() and example.read_bytes() != source):
@@ -33,8 +33,8 @@ def reference(root):
     if not example.exists():
         example.write_bytes(source)
     subprocess.run(["cargo", "+1.98.1", "build", "--release", "--locked", "-j1",
-                    "-p", "wasmkernel-sandbox", "--example", "cellar_hvf"], cwd=root, check=True)
-    return root / "target/release/examples/cellar_hvf"
+                    "-p", "wasmkernel-sandbox", "--example", "cellule_hvf"], cwd=root, check=True)
+    return root / "target/release/examples/cellule_hvf"
 
 
 def summarize(samples, rounds):
@@ -71,7 +71,7 @@ def main():
 
         def run(rounds, expected_hit):
             out = subprocess.check_output(
-                [binary, kernel, str(rounds), root / "cellar-cache"], timeout=240)
+                [binary, kernel, str(rounds), root / "cellule-cache"], timeout=240)
             report = json.loads(out)
             durable = report["durable_syscall_exits"]
             if type(durable) is not int or durable <= 0:
@@ -91,7 +91,7 @@ def main():
         cold = run(2, False)
         report = run(args.rounds, True)
         report["uncached_probe_us"] = cold["boot_run_retire_us"]
-        report["cellar_us"] = summarize(report["boot_run_retire_us"], args.rounds)
+        report["cellule_us"] = summarize(report["boot_run_retire_us"], args.rounds)
         if args.reference:
             other = root / "reference"
             shutil.copy(reference(args.reference.resolve()), other)

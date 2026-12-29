@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 """Disposable Apple Silicon lab. No shared guests, credentials or buckets."""
 
 import base64
@@ -215,7 +215,7 @@ def laboratory(args, meta, workload=ROOT):
         lab.keys = f"""export AWS_ACCESS_KEY_ID={lab.access}
 export AWS_SECRET_ACCESS_KEY={lab.secret}
 export AWS_REGION=us-east-1
-export CELLAR_PERF_PEER_KEY={base64.b64encode(secrets.token_bytes(32)).decode()}
+export CELLULE_PERF_PEER_KEY={base64.b64encode(secrets.token_bytes(32)).decode()}
 export CELLO_OPERATOR_TOKEN={secrets.token_hex(32)}
 """
         env = dict(os.environ, LIMA_HOME=path)

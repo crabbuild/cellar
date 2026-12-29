@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Quickstart
 
@@ -11,7 +11,7 @@ pins its own Rust toolchain. Run every command from the repository root.
 ## 1. Run the counter
 
 ```sh
-cargo run -p cellar-main --bin cellar --locked -- \
+cargo run -p cellule --bin cellule --locked -- \
   dev examples/native-counter/project.json
 ```
 
@@ -19,9 +19,9 @@ The first run compiles the CLI and the application. The counter is ready when th
 terminal prints its address:
 
 ```text
-cellar dev
-  Project  /path/to/cellar/examples/native-counter/project.json
-  State    /path/to/cellar/examples/native-counter/.cellar/...
+cellule dev
+  Project  /path/to/cellule/examples/native-counter/project.json
+  State    /path/to/cellule/examples/native-counter/.cellule/...
   Logs     hidden (use --logs)
   ● building the application
   ready  http://127.0.0.1:9876
@@ -51,7 +51,7 @@ curl -sS http://127.0.0.1:9876/counters/alpha
 ```
 
 The count is still there. `dev` keeps the node's data, and a local stand-in for the
-object store, in `examples/native-counter/.cellar`. Add `--clean` only when you want
+object store, in `examples/native-counter/.cellule`. Add `--clean` only when you want
 to delete that state and start again.
 
 ## 3. See how it works
@@ -99,8 +99,8 @@ the CLI:
 ```json
 {
   "cargo_manifest": "../../Cargo.toml",
-  "package": "cellar-main",
-  "binary": "cellar-native-counter",
+  "package": "cellule",
+  "binary": "cellule-native-counter",
   "primary": {
     "script_name": "native-counter",
     "application_version": "v1",
@@ -122,7 +122,7 @@ build fails, the running version keeps serving.
 ## 4. Package it
 
 ```sh
-cargo run -p cellar-main --bin cellar --locked -- \
+cargo run -p cellule --bin cellule --locked -- \
   build examples/native-counter/project.json --output counter-package
 ```
 
@@ -144,7 +144,7 @@ to an object store and starts it on a server.
 | --- | --- |
 | A count differs from this page | An earlier run left state behind. Stop, then start once with `--clean`. |
 | The port is in use | Add `--port 9900`, and change the URLs to match |
-| `another dev supervisor owns this project` | Stop the other `cellar dev` for the same project |
+| `another dev supervisor owns this project` | Stop the other `cellule dev` for the same project |
 | The application starts, then fails | Add `--logs` to show the node's log |
 
 Next: [model your cells](04-cell-modeling.md), or read how the pieces fit in

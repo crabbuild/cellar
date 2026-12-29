@@ -1,10 +1,10 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Cell primitives
 
 Purpose: Map everything a cell can use, and the contract that all of it shares.
 
-Status: **Implemented** · [Usage](../05-sdk-and-lifetimes.md) · [Example](../../examples/README.md) · [Code](../../crates/cellar/application/mod.rs)
+Status: **Implemented** · [Usage](../05-sdk-and-lifetimes.md) · [Example](../../examples/README.md) · [Code](../../crates/cellule/application/mod.rs)
 
 A handler receives one `Context`, and every primitive starts from it. The first
 question to ask of a primitive is where its state lives, because that decides what
@@ -30,28 +30,28 @@ These share the cell's SQLite database, so one transaction covers them all.
 
 | Primitive | Start with | Read | Code |
 | --- | --- | --- | --- |
-| Keys, JSON and SQL | `context.storage()` | [Storage guide](../06-storage-transactions.md) | [storage](../../crates/cellar/application/storage/mod.rs) |
-| Cell queue | `tx.queue("jobs")` | [Cell queues](../08-asynchronous-work.md#cell-queues) | [cell_queue.rs](../../crates/cellar/application/cell_queue.rs) |
-| Alarm | `storage.set_alarm` | [Alarms](../08-asynchronous-work.md#alarms) | [alarm.rs](../../crates/cellar-logic/alarm.rs) |
-| Files | `context.fs()` | [Filesystem](filesystem.md) | [filesystem](../../crates/cellar/application/filesystem/mod.rs) |
-| Event log | `context.event_log()` | [Event log](../06-storage-transactions.md#per-cell-event-log) | [event_log.rs](../../crates/cellar/application/event_log.rs) |
-| Process checkpoints | `context.cell_workflows()` | [Storage handles](../06-storage-transactions.md#opt-in-cell-storage-handles) | [cell_workflow.rs](../../crates/cellar/application/cell_workflow.rs) |
-| Outbox, to publish an event | `tx.emit` | [Event delivery](event-delivery.md) | [outbox.rs](../../crates/cellar/application/storage/outbox.rs) |
-| Inbox, to consume an event once | `tx.inbox` | [Event delivery](event-delivery.md) | [inbox.rs](../../crates/cellar/application/storage/inbox.rs) |
+| Keys, JSON and SQL | `context.storage()` | [Storage guide](../06-storage-transactions.md) | [storage](../../crates/cellule/application/storage/mod.rs) |
+| Cell queue | `tx.queue("jobs")` | [Cell queues](../08-asynchronous-work.md#cell-queues) | [cell_queue.rs](../../crates/cellule/application/cell_queue.rs) |
+| Alarm | `storage.set_alarm` | [Alarms](../08-asynchronous-work.md#alarms) | [alarm.rs](../../crates/cellule-logic/alarm.rs) |
+| Files | `context.fs()` | [Filesystem](filesystem.md) | [filesystem](../../crates/cellule/application/filesystem/mod.rs) |
+| Event log | `context.event_log()` | [Event log](../06-storage-transactions.md#per-cell-event-log) | [event_log.rs](../../crates/cellule/application/event_log.rs) |
+| Process checkpoints | `context.cell_workflows()` | [Storage handles](../06-storage-transactions.md#opt-in-cell-storage-handles) | [cell_workflow.rs](../../crates/cellule/application/cell_workflow.rs) |
+| Outbox, to publish an event | `tx.emit` | [Event delivery](event-delivery.md) | [outbox.rs](../../crates/cellule/application/storage/outbox.rs) |
+| Inbox, to consume an event once | `tx.inbox` | [Event delivery](event-delivery.md) | [inbox.rs](../../crates/cellule/application/storage/inbox.rs) |
 
 ### In other cells
 
-Cellar runs these services as cells of their own. They get the same ownership,
+Cellule runs these services as cells of their own. They get the same ownership,
 durability and recovery as yours, and they commit separately from it.
 
 | Primitive | Start with | Read | Code |
 | --- | --- | --- | --- |
-| Another cell | `context.namespace` | [Routing and RPC](../07-routing-rpc.md) | [cells.rs](../../crates/cellar/application/cells.rs) |
-| Shared KV and SQL | `context.kv`, `context.sql` | [Storage guide](../06-storage-transactions.md) | [kv](../../crates/cellar/application/kv/mod.rs), [sql](../../crates/cellar/application/sql/mod.rs) |
-| Queue | `context.queue` | [Queues](../08-asynchronous-work.md#queues) | [queue](../../crates/cellar/application/queue/mod.rs) |
-| Workflow | `context.workflow` | [Workflows](../08-asynchronous-work.md#workflows) | [workflow](../../crates/cellar/application/workflow/mod.rs) |
-| Event stream | `context.stream` | [Event delivery guide](../26-event-delivery.md) | [event_stream](../../crates/cellar/application/event_stream/mod.rs) |
-| Cron schedule | `Invocation::Scheduled` | [Cron](../08-asynchronous-work.md#cron-schedules) | [cron](../../crates/cellar/application/cron/mod.rs) |
+| Another cell | `context.namespace` | [Routing and RPC](../07-routing-rpc.md) | [cells.rs](../../crates/cellule/application/cells.rs) |
+| Shared KV and SQL | `context.kv`, `context.sql` | [Storage guide](../06-storage-transactions.md) | [kv](../../crates/cellule/application/kv/mod.rs), [sql](../../crates/cellule/application/sql/mod.rs) |
+| Queue | `context.queue` | [Queues](../08-asynchronous-work.md#queues) | [queue](../../crates/cellule/application/queue/mod.rs) |
+| Workflow | `context.workflow` | [Workflows](../08-asynchronous-work.md#workflows) | [workflow](../../crates/cellule/application/workflow/mod.rs) |
+| Event stream | `context.stream` | [Event delivery guide](../26-event-delivery.md) | [event_stream](../../crates/cellule/application/event_stream/mod.rs) |
+| Cron schedule | `Invocation::Scheduled` | [Cron](../08-asynchronous-work.md#cron-schedules) | [cron](../../crates/cellule/application/cron/mod.rs) |
 
 ### Live resources
 
@@ -60,11 +60,11 @@ what you need to start them again.
 
 | Primitive | Start with | Read | Code |
 | --- | --- | --- | --- |
-| Facet, a child cell with its own database | `context.facets()` | [Facets example](../../examples/facets/README.md) | [facets.rs](../../crates/cellar/application/facets.rs) |
-| Container | `context.container()` | [Containers](containers.md) | [containers](../../crates/cellar/application/containers/mod.rs) |
-| WebSocket | `context.websocket_pair()` | [Streaming and WebSockets](../27-streaming-and-websockets.md) | [websocket.rs](../../crates/cellar/application/websocket.rs) |
-| Server-sent events | `context.open_sse` | [Streaming and WebSockets](../27-streaming-and-websockets.md) | [sse.rs](../../crates/cellar/application/http/sse.rs) |
-| TCP connection | `context.connect` | [Integrations](../09-integrations.md) | [sockets](../../crates/cellar/application/sockets/mod.rs) |
+| Facet, a child cell with its own database | `context.facets()` | [Facets example](../../examples/facets/README.md) | [facets.rs](../../crates/cellule/application/facets.rs) |
+| Container | `context.container()` | [Containers](containers.md) | [containers](../../crates/cellule/application/containers/mod.rs) |
+| WebSocket | `context.websocket_pair()` | [Streaming and WebSockets](../27-streaming-and-websockets.md) | [websocket.rs](../../crates/cellule/application/websocket.rs) |
+| Server-sent events | `context.open_sse` | [Streaming and WebSockets](../27-streaming-and-websockets.md) | [sse.rs](../../crates/cellule/application/http/sse.rs) |
+| TCP connection | `context.connect` | [Integrations](../09-integrations.md) | [sockets](../../crates/cellule/application/sockets/mod.rs) |
 
 A facet is the exception. Its database is durable and recovers with the root cell.
 
@@ -72,11 +72,11 @@ A facet is the exception. Its database is durable and recovers with the root cel
 
 | Primitive | Start with | Read | Code |
 | --- | --- | --- | --- |
-| Blob objects | `context.blob` | [Blob API](../../crates/cellar/application/blob/README.md) | [blob](../../crates/cellar/application/blob/mod.rs) |
-| Outbound HTTP | `context.fetch` | [Integrations](../09-integrations.md) | [service](../../crates/cellar/application/service/mod.rs) |
-| Another application in the deployment | `context.service` | [Service bindings](../07-routing-rpc.md#call-another-application) | [service](../../crates/cellar/application/service/mod.rs) |
-| Static files | `context.assets` | [Static assets example](../../examples/static-assets/README.md) | [assets](../../crates/cellar/application/assets/mod.rs) |
-| HTTP cache | `context.caches()` | [Integrations](../09-integrations.md) | [cache.rs](../../crates/cellar/application/cache.rs) |
+| Blob objects | `context.blob` | [Blob API](../../crates/cellule/application/blob/README.md) | [blob](../../crates/cellule/application/blob/mod.rs) |
+| Outbound HTTP | `context.fetch` | [Integrations](../09-integrations.md) | [service](../../crates/cellule/application/service/mod.rs) |
+| Another application in the deployment | `context.service` | [Service bindings](../07-routing-rpc.md#call-another-application) | [service](../../crates/cellule/application/service/mod.rs) |
+| Static files | `context.assets` | [Static assets example](../../examples/static-assets/README.md) | [assets](../../crates/cellule/application/assets/mod.rs) |
+| HTTP cache | `context.caches()` | [Integrations](../09-integrations.md) | [cache.rs](../../crates/cellule/application/cache.rs) |
 
 ## Use them together
 
@@ -95,7 +95,7 @@ context.storage()?.tx(|tx| {
 ```
 
 Nothing in the block calls another cell. `emit` records the event in this database,
-and Cellar delivers it to the stream after the commit.
+and Cellule delivers it to the stream after the commit.
 
 ## The contract they share
 

@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-import { jsonResponse, type Context, type Request } from "@cellar/sdk";
+import { jsonResponse, type Context, type Request } from "@cellule/sdk";
 import { Counter } from "./app.js";
-import { CounterClient, CounterRegistration } from "./fixtures/generated/typescript/counter_cellar.js";
+import { CounterClient, CounterRegistration } from "./fixtures/generated/typescript/counter_cellule.js";
 
 class WorkerCounter extends Counter {
   // Registration inspects own methods, so reads are explicitly forwarded.

@@ -1,8 +1,8 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # AGENTS.md
 
-Contributor guidance for Cellar. Read any more specific `AGENTS.md` before
+Contributor guidance for Cellule. Read any more specific `AGENTS.md` before
 editing a subtree. `CLAUDE.md` links to this file.
 
 Keep this guide focused on stable conventions. Implementation details belong
@@ -11,32 +11,32 @@ to those sources rather than copying them here.
 
 ## Project and repository map
 
-Cellar is a native Rust framework for durable business cells. Each cell owns
+Cellule is a native Rust framework for durable business cells. Each cell owns
 SQLite state; a fleet coordinates ownership, routing, durability and recovery.
-Applications implement `cellar::sdk` contracts and compile into native executables.
+Applications implement `cellule::sdk` contracts and compile into native executables.
 
 | Location | Responsibility |
 | --- | --- |
-| `crates/cellar-logic/` | Pure decision core and state transitions |
-| `crates/cellar/` | Production host, effect adapters, SDK and CLI |
-| `crates/cellar-native/` | Owned values, codecs and web primitives |
-| `crates/cellar-ltx/` | SQLite WAL capture, LTX and replication mechanics |
-| `crates/cellar-axum/` | Axum integration and external ingress |
-| `crates/cellar-admin/`, `packages/console/` | Management API and browser console |
+| `crates/cellule-logic/` | Pure decision core and state transitions |
+| `crates/cellule/` | Production host, effect adapters, SDK and CLI |
+| `crates/cellule-native/` | Owned values, codecs and web primitives |
+| `crates/cellule-ltx/` | SQLite WAL capture, LTX and replication mechanics |
+| `crates/cellule-axum/` | Axum integration and external ingress |
+| `crates/cellule-admin/`, `packages/console/` | Management API and browser console |
 | `examples/` | Reference applications and runnable examples |
 | `tools/`, `.github/workflows/` | Development tooling and CI |
 
-Within `crates/cellar/`, place code beside its owning component. `lib.rs` maps
+Within `crates/cellule/`, place code beside its owning component. `lib.rs` maps
 physical files to existing public Rust paths; preserve those paths during moves.
 Start with the [documentation index](docs/README.md) for architecture and APIs.
 
 ## Architectural boundaries
 
-- Keep `cellar-logic` free of dependencies, async work and I/O. The actor owns
+- Keep `cellule-logic` free of dependencies, async work and I/O. The actor owns
   its state; adapters execute effects and return completion events.
-- Keep application building blocks in `cellar/application`, beside their owning
+- Keep application building blocks in `cellule/application`, beside their owning
   adapters. Use focused private modules for values, validation and codecs;
-  expose application APIs through `cellar::sdk`.
+  expose application APIs through `cellule::sdk`.
 - Use execution-domain services for tasks, clocks, randomness and node storage.
   Follow `clippy.toml`; keep configuration explicit and environment parsing at
   CLI boundaries. Cancellation and shutdown must release resources and join work.
@@ -45,9 +45,9 @@ Start with the [documentation index](docs/README.md) for architecture and APIs.
 - Preserve typed failures and operation-specific retry rules. A lost response
   does not establish whether a mutation committed.
 - The Rust core and native-only applications remain free of JavaScript engines.
-  The optional `cellar-javascript` adapter may embed V8 when explicitly selected;
+  The optional `cellule-javascript` adapter may embed V8 when explicitly selected;
   keep engine dependencies out of the host and pure decision core.
-- During internal development, Cellar-owned format markers stay at 1; use hard
+- During internal development, Cellule-owned format markers stay at 1; use hard
   cutovers rather than legacy readers or state migrations.
 
 ## Rust quality and module layout
@@ -87,7 +87,7 @@ manifest and Cargo builds locked.
 
 Local builds use [huacnlee/cargo](https://huacnlee.github.io/cargo/), a Cargo
 fork; `cargo -V` names it. Every checkout and worktree shares one build
-directory, `~/.cargo/targets/cellar-<hash>/`, and registry and Git dependencies
+directory, `~/.cargo/targets/<repository>-<hash>/`, and registry and Git dependencies
 build once in `~/.cargo/targets/shared-deps/`. Cargo collects both on its own.
 
 Keep builds off the Mac's internal disk: `~/.cargo/targets` links to
@@ -127,7 +127,7 @@ Run tests and Clippy for the affected crates and feature modes. Use existing
 SDK and fleet harnesses for lifecycle, durability and recovery changes. Follow
 [testing and qualification](docs/19-testing-qualification.md) for broader checks;
 [tooling instructions](tools/xtask/README.md) cover formatter and layout changes.
-Do not enable `cellar_internal_tests` without its external harness.
+Do not enable `cellule_internal_tests` without its external harness.
 
 ## Documentation
 
@@ -154,6 +154,6 @@ Report completed checks and their limits without overstating qualification.
 Keep credentials and live fleet data out of source and output. Preserve license
 notices. Reuse an active PR for follow-ups; start from updated `main` after merge.
 
-For specialized work, consult the [Axum guide](crates/cellar-axum/README.md),
-[LTX guide](crates/cellar-ltx/README.md), or
+For specialized work, consult the [Axum guide](crates/cellule-axum/README.md),
+[LTX guide](crates/cellule-ltx/README.md), or
 [event-delivery design](docs/design/event-delivery.md) as appropriate.

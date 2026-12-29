@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Independently verify the dropped child's retained receipt in a held archive.
 use super::{restore_cell, ArchiveCell, ArchiveLocation, Publication};
@@ -8,10 +8,10 @@ use crate::{
     guest_sql_reply_loss::{Cells, Probe},
 };
 use anyhow::{ensure, Context as _, Result};
-use cellar::raft::verification::cell_groups::{
+use cellule::raft::verification::cell_groups::{
     cell_image_history_digest, CellManifestLeaf, GroupManifest,
 };
-use cellar::{
+use cellule::{
     raft::verification::sql_reply_loss_probe::{verify_archive_receipt, ArchiveWitness},
     sdk::{
         consensus::{CellReceiptRequest, Durability, RaftCells},
@@ -63,7 +63,7 @@ pub(crate) async fn observe_child(
                 .context("archive child has no named target")?;
             (
                 named::target_history(service, cell.clone()).await?,
-                "__cellar_fetch",
+                "__cellule_fetch",
             )
         }
     };

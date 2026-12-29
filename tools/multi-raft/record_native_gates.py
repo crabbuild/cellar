@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Reproduce scoped native cell-group gates without relying on missing prior records."""
 
@@ -46,7 +46,7 @@ def selection(manifest, requested):
 
 def source_inputs(tasks, manifest, baseline, revision):
     paths = {baseline["anchors"][key]["path"] for task in tasks for key in task["anchors"]}
-    paths.update(f'crates/cellar/tests/{task["test_target"]}.rs' for task in tasks)
+    paths.update(f'crates/cellule/tests/{task["test_target"]}.rs' for task in tasks)
     changed = git("diff", "--name-only", "--diff-filter=ACMRT", "-z",
                   manifest["planned_at"], revision, "--", *plan.RUNTIME_PATHS)
     paths.update(filter(None, changed.decode().split("\0")))
@@ -72,10 +72,10 @@ def test_binary(output, target):
 def retain_operator(directory, prior):
     # Cargo's shared build store and the checkout's CLI are distinct paths.
     # Freeze the operator built by --list before launching any managed case.
-    source = cargo_target_directory(os.environ.copy()) / "debug" / "cellar"
+    source = cargo_target_directory(os.environ.copy()) / "debug" / "cellule"
     digest = plan.digest(source)
     if prior is None:
-        retained = directory / "cellar"
+        retained = directory / "cellule"
         shutil.copy2(source, retained)
         prior = {"path": retained.relative_to(ROOT).as_posix(), "sha256": digest}
     plan.require(prior["sha256"] == digest, "Managed operator changed between targets")
@@ -91,9 +91,9 @@ def execute(command, directory, index, operator=None):
     # Retain both streams, including on failure, without parsing or editing either.
     with output.open("xb") as log, tempfile.TemporaryFile(dir=directory) as stdout:
         env = os.environ.copy()
-        env.pop("CELLAR_RAFT_OPERATOR_CLI", None)
+        env.pop("CELLULE_RAFT_OPERATOR_CLI", None)
         if operator is not None:
-            env["CELLAR_RAFT_OPERATOR_CLI"] = str(plan.artifact(ROOT, operator))
+            env["CELLULE_RAFT_OPERATOR_CLI"] = str(plan.artifact(ROOT, operator))
         try:
             result = subprocess.run(command, cwd=ROOT, env=env, stdout=stdout, stderr=log)
         finally:
@@ -108,7 +108,7 @@ def execute(command, directory, index, operator=None):
 def run(tasks, manifest, baseline, profiles, host, name):
     revision = clean_revision()
     plan.require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", name), "Expected one fresh run name")
-    directory = plan.within(ROOT, f".cellar/cell-groups-evidence/{name}")
+    directory = plan.within(ROOT, f".cellule/cell-groups-evidence/{name}")
     directory.mkdir(parents=True, exist_ok=False)
     inputs = source_inputs(tasks, manifest, baseline, revision)
     environment = platform.platform() + " " + subprocess.check_output(

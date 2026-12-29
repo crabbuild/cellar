@@ -1,7 +1,7 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{
+use cellule::sdk::{
     clone::StructuredValue,
     containers::{
         BackendIdentity, BindingCheckpoint, BindingIntent, BindingJournal, BindingObservation,
@@ -14,14 +14,14 @@ use cellar::sdk::{
     websocket::{Message, SocketEvent, UpgradeResponse, WebSocket},
     Context, ExecutionDomain, HandlerFuture, Invocation, Output,
 };
-use cellar_container::{
+use cellule_container::{
     controller::{
         remote::{ClientTls, RemoteController},
         ControllerProvider, NativeContainerAdapter,
     },
     Limits,
 };
-use cellar_primitive_coverage::controller_manifest::{
+use cellule_primitive_coverage::controller_manifest::{
     transport_options, ControllerEndpoint, BINDING, MAX_ENDPOINT_BYTES, PROVIDER, TLS_NAME,
 };
 use rustls::{
@@ -36,7 +36,7 @@ pub(crate) const OPERATION: &str = "container-port";
 const PORT: u16 = 8080;
 const HITS: &str = "/workspace/container-port-hits";
 const UPGRADE_HITS: &str = "/workspace/container-port-upgrades";
-const PROTOCOL: &str = "cellar.test";
+const PROTOCOL: &str = "cellule.test";
 const SOCKET_TAG: &str = "container-port";
 pub(crate) const SOCKET_STATE: &str = "container-port-socket-state";
 
@@ -69,7 +69,7 @@ impl FencedMaintenanceBackend for HeldMaintenance {
         _: &BindingCheckpoint,
         _: MaintenanceAction,
     ) -> Result<MaintenancePreparation> {
-        Err(cellar::sdk::consensus::CommandFailure::Unavailable.into())
+        Err(cellule::sdk::consensus::CommandFailure::Unavailable.into())
     }
 
     fn maintain(
@@ -79,7 +79,7 @@ impl FencedMaintenanceBackend for HeldMaintenance {
         _: MaintenanceAction,
         _: ExecutionGrant,
     ) -> HandlerFuture<()> {
-        Box::pin(async { Err(cellar::sdk::consensus::CommandFailure::Unavailable.into()) })
+        Box::pin(async { Err(cellule::sdk::consensus::CommandFailure::Unavailable.into()) })
     }
 }
 
@@ -201,7 +201,7 @@ case "$target" in
   [ -n "$key" ]
   accept=$(printf '%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11' "$key" | sha1sum | cut -d ' ' -f 1 | xxd -r -p | base64)
   printf x >> /workspace/container-port-upgrades
-  printf 'HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: %s\r\nSec-WebSocket-Protocol: cellar.test\r\n\r\n' "$accept"
+  printf 'HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: %s\r\nSec-WebSocket-Protocol: cellule.test\r\n\r\n' "$accept"
   printf '\201\0010'
   if [ "$target" = /peer-close ] || [ "$target" = /cell-close ]; then
     if [ "$target" = /peer-close ]; then

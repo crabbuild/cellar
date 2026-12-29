@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Port fault proof and SDK choreography without Docker or RustFS."""
 
@@ -41,15 +41,15 @@ class PortImageTests(unittest.TestCase):
         lab = Mock()
         lab.docker.side_effect = [
             f"linux 2 6 {16 << 30}", "", revision, f"{manifest[source]}  {source}",
-            f"{digest}  /usr/local/bin/cellar-primitive-coverage",
+            f"{digest}  /usr/local/bin/cellule-primitive-coverage",
         ]
         digests = probe.preflight(lab, image, revision, manifest, voter_only=True)
         self.assertEqual(digests, {"voter": digest})
-        self.assertEqual(lab.docker.call_args.args[-1], "/usr/local/bin/cellar-primitive-coverage")
+        self.assertEqual(lab.docker.call_args.args[-1], "/usr/local/bin/cellule-primitive-coverage")
 
         def copy_voter(*args):
             if args[0] == "cp":
-                self.assertEqual(args[1], "staged:/usr/local/bin/cellar-primitive-coverage")
+                self.assertEqual(args[1], "staged:/usr/local/bin/cellule-primitive-coverage")
                 Path(args[2]).write_bytes(artifact)
             return "staged"
 

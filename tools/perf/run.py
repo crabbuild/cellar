@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Run the Rust cell/load binaries with RustFS on a local Colima Docker VM.
 
-Requires Docker, Colima, and an already built embedded Cellar performance image.
+Requires Docker, Colima, and an already built embedded Cellule performance image.
 Creates isolated ext4 loop files and Docker resources; cleans them up on exit.
 Output includes raw load samples, cgroup statistics, state snapshots and logs.
 """
@@ -226,12 +226,12 @@ def store_request(endpoint, name, access, secret, method="GET", body=b""):
 class Harness:
     def __init__(self, args, node_binary=None):
         self.args = args
-        self.node_binary = node_binary or ("python-fleet" if getattr(args, "runtime", "native") == "python" else "cellar-perf-cells")
-        self.tag = "cellar-perf-" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3)
-        self.output = pathlib.Path(args.output or f".cellar/perf/{self.tag}").resolve()
+        self.node_binary = node_binary or ("python-fleet" if getattr(args, "runtime", "native") == "python" else "cellule-perf-cells")
+        self.tag = "cellule-perf-" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3)
+        self.output = pathlib.Path(args.output or f".cellule/perf/{self.tag}").resolve()
         self.output.mkdir(parents=True, exist_ok=False)
         self.vm_root = colima_mount() + "/" + self.tag
-        self.access = "cellar-perf-" + secrets.token_hex(6)
+        self.access = "cellule-perf-" + secrets.token_hex(6)
         self.secret = secrets.token_hex(24)
         self.peer_key = base64.b64encode(secrets.token_bytes(32)).decode()
         self.network = self.tag
@@ -326,7 +326,7 @@ df -B1 {shlex.quote(self.vm_root)}/node{{1,2,3}}
         time.sleep(6)  # Membership publication before cell placement.
 
     def wait_node(self, scenario, i):
-        self.wait_url(f"http://127.0.0.1:{self.args.port + 1 + i}/.well-known/cellar/health")
+        self.wait_url(f"http://127.0.0.1:{self.args.port + 1 + i}/.well-known/cellule/health")
         proof = validate_node_limits(logs(self.nodes[i]), self.args.max_resident,
                                      self.args.max_cached_routes, self.args.max_requests,
                                      getattr(self.args, "log_level", None))
@@ -346,13 +346,13 @@ df -B1 {shlex.quote(self.vm_root)}/node{{1,2,3}}
                 "--publish", f"127.0.0.1:{self.args.port + 11 + i}:8081",
                 "--mount", f"type=bind,src={self.vm_root}/node{i + 1},dst=/data",
                 "-e", f"AWS_ACCESS_KEY_ID={self.access}", "-e", f"AWS_SECRET_ACCESS_KEY={self.secret}",
-                "-e", f"CELLAR_PERF_NODE=node{i + 1}", "-e", "CELLAR_PERF_DATA_DIR=/data/state",
-                "-e", "CELLAR_PERF_THREADS=1", "-e", f"CELLAR_PERF_PEER_KEY={self.peer_key}",
-                "-e", f"CELLAR_PERF_MAX_RESIDENT={self.args.max_resident}",
-                "-e", f"CELLAR_PERF_MAX_CACHED_ROUTES={self.args.max_cached_routes}",
-                "-e", f"CELLAR_PERF_MAX_REQUESTS={self.args.max_requests}",
-                "-e", f"CELLAR_PERF_SHUTDOWN_MS={self.args.shutdown_ms}", "-e", f"CELLAR_PERF_DURABILITY={durability}",
-                "-e", f"CELLAR_PERF_LOG_LEVEL={getattr(self.args, 'log_level', 'warn')}",
+                "-e", f"CELLULE_PERF_NODE=node{i + 1}", "-e", "CELLULE_PERF_DATA_DIR=/data/state",
+                "-e", "CELLULE_PERF_THREADS=1", "-e", f"CELLULE_PERF_PEER_KEY={self.peer_key}",
+                "-e", f"CELLULE_PERF_MAX_RESIDENT={self.args.max_resident}",
+                "-e", f"CELLULE_PERF_MAX_CACHED_ROUTES={self.args.max_cached_routes}",
+                "-e", f"CELLULE_PERF_MAX_REQUESTS={self.args.max_requests}",
+                "-e", f"CELLULE_PERF_SHUTDOWN_MS={self.args.shutdown_ms}", "-e", f"CELLULE_PERF_DURABILITY={durability}",
+                "-e", f"CELLULE_PERF_LOG_LEVEL={getattr(self.args, 'log_level', 'warn')}",
                 "--entrypoint", self.node_binary, self.args.image, "--bucket", bucket, "--endpoint", "http://rustfs:9000", "--region", "us-east-1",
                 "--listen", "0.0.0.0:8080", "--internal-listen", "0.0.0.0:8081", "--advertise", f"node{i + 1}:8081")
 
@@ -379,7 +379,7 @@ df -B1 {shlex.quote(self.vm_root)}/node{{1,2,3}}
         urls = ",".join(f"http://node{i + 1}:8080" for i in range(count) if i != exclude and (only is None or i == only))
         arguments = ["docker", "run", "--rm", "--name", self.tag + "-load", "--network", self.network,
                          "--cpus", "2", "--cpuset-cpus", "0,6", "--memory", "2g", "--memory-swap", "2g",
-                         "--mount", f"type=bind,src={self.output},dst=/results", "--entrypoint", "/usr/local/bin/cellar-perf-load",
+                         "--mount", f"type=bind,src={self.output},dst=/results", "--entrypoint", "/usr/local/bin/cellule-perf-load",
                          self.args.image, operation, urls, str(self.args.cells), str(concurrency), str(seconds),
                          str(self.args.bytes), f"/results/{scenario}-accounting.json"]
         completed = subprocess.run(arguments, text=True, capture_output=True)
@@ -506,7 +506,7 @@ df -B1 {shlex.quote(self.vm_root)}/node{{1,2,3}}
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--image", default="cellar-embedded-perf:local")
+    parser.add_argument("--image", default="cellule-embedded-perf:local")
     parser.add_argument("--runtime", choices=["native", "python"], default="native")
     parser.add_argument("--rustfs-image", default="rustfs/rustfs@sha256:1803faef57627e2d9c2e7d89d655d712ddded5389040054987163043fecb6a3c")
     parser.add_argument("--cells", type=int, default=200)
@@ -554,7 +554,7 @@ def main():
     if args.runtime == "python":
         metadata["source_sha256"].update({name: hashlib.sha256(pathlib.Path(name).read_bytes()).hexdigest()
             for name in ("tools/python/fleet.rs", "tools/python/fleet_app.py", "tools/python/fleet.Dockerfile")})
-    binaries = [f"/usr/local/bin/{harness.node_binary}", "/usr/local/bin/cellar-perf-load"]
+    binaries = [f"/usr/local/bin/{harness.node_binary}", "/usr/local/bin/cellule-perf-load"]
     checksums = command("docker", "run", "--rm", "--network", "none", "--entrypoint", "sha256sum",
                         args.image, *binaries)
     metadata["executable_sha256"] = {line.split()[1]: line.split()[0] for line in checksums.splitlines()}

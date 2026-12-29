@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Native reference with the same checked update and HTTP contract as Python.
 use super::*;
-use cellar::sdk::{
+use cellule::sdk::{
     http::{Response, Url},
     Cell, HandlerFuture, Invocation, Output, Registry, Request,
 };

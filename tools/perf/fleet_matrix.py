@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Freeze and run the local part of the Fleet deployment campaign."""
 
@@ -124,9 +124,9 @@ def run(root, groups, binaries):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    parser.add_argument("--binary", type=Path, default=Path("target/debug/cellar-perf-fault-cells"))
-    parser.add_argument("--daemon", type=Path, default=Path("target/debug/cellar-native-counter"))
-    parser.add_argument("--dashboard", type=Path, default=Path("target/debug/cellar-dashboard"))
+    parser.add_argument("--binary", type=Path, default=Path("target/debug/cellule-perf-fault-cells"))
+    parser.add_argument("--daemon", type=Path, default=Path("target/debug/cellule-native-counter"))
+    parser.add_argument("--dashboard", type=Path, default=Path("target/debug/cellule-dashboard"))
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--audit", action="store_true")
     mode.add_argument("--groups", choices=("regression", "controls", "scale", "faults", "canary", "renewal", "expiry", "tail"), nargs="+")

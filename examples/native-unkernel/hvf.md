@@ -1,10 +1,10 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Hardware guest execution on Apple Silicon
 
 The opt-in `unkernel-hvf` feature adds the MIT-licensed
 [wasmkernel-lane](https://crates.io/crates/wasmkernel-lane) CPU driver.
-Cellar runs the pinned set R Linux kernel with Wasmtime. Hypervisor.framework
+Cellule runs the pinned set R Linux kernel with Wasmtime. Hypervisor.framework
 executes guest user code on one CPU. Use trusted disposable workloads only.
 
 The process must have the hypervisor entitlement. A second hardware VM
@@ -17,7 +17,7 @@ It checks both peaks and verifies release after deletion. Budget other host
 memory separately.
 
 ```sh
-cargo build --locked -p cellar-container --features unkernel-hvf --example unkernel-hvf
+cargo build --locked -p cellule-container --features unkernel-hvf --example unkernel-hvf
 python3 tools/qualification/unkernel/hvf.py target/debug/examples/unkernel-hvf
 ```
 
@@ -34,7 +34,7 @@ verify the source kernel and skip the portable rewrite cache.
 
 - `Image::with_hvf_checkpoints` requires matching backend, kernel, CPU ABI,
   memory and root identity.
-- Cellar scans parked memory and restores into a fresh VM. The probe checks
+- Cellule scans parked memory and restores into a fresh VM. The probe checks
   that forks retain independent tmpfs data.
 - Writable disks and cross-backend restore remain disabled.
 
@@ -43,11 +43,11 @@ private checkout of [the pinned reference](https://github.com/Aditya1404Sal/wasm
 The script builds a separate reference executable in that checkout.
 
 ```sh
-cargo build --locked --release -p cellar-container --features unkernel-hvf --example unkernel-hvf
+cargo build --locked --release -p cellule-container --features unkernel-hvf --example unkernel-hvf
 python3 tools/qualification/unkernel/hvf.py target/release/examples/unkernel-hvf --reference "$WK" --rounds 20
 ```
 
 Both runs time a fresh one-vCPU, 256 MiB guest through a checked shell loop
-and retirement after priming. Cellar reuses its compiled image and dispatches
+and retirement after priming. Cellule reuses its compiled image and dispatches
 through a cell. WasmKernel starts its machine API with a private code cache.
 These measurements include host lifecycle work.

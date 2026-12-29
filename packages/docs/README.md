@@ -1,8 +1,8 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
-# Cellar documentation website
+# Cellule documentation website
 
-The Cellar website uses Next.js, Fumadocs Core and UI, React and TypeScript.
+The Cellule website uses Next.js, Fumadocs Core and UI, React and TypeScript.
 It exports a static site for Cloudflare Workers Static Assets at `cellule.dev`.
 The [developer introduction](content/index.md) leads into the guides,
 examples and interactive diagrams.
@@ -22,7 +22,7 @@ Open [the homepage](http://127.0.0.1:8787/) or pick a
 [developer quickstart](http://127.0.0.1:8787/docs/). Try the
 [Multi-Raft simulator](http://127.0.0.1:8787/docs/architecture/multi-raft/)
 and the [durability comparison](http://127.0.0.1:8787/docs/durability/).
-All simulations run in the browser. They require no live Cellar cluster,
+All simulations run in the browser. They require no live Cellule cluster,
 object store or Cloudflare account. Use `npm run dev` for component work on
 port 3000. Restart it after changes to imported guides or the content inventory.
 
@@ -61,12 +61,11 @@ port 3000. Restart it after changes to imported guides or the content inventory.
   titles and symbols on demand, then full text for the chosen section.
 - Register concept simulations in [visuals.tsx](components/visuals.tsx) or add
   an accessible, zoomable SVG in [diagrams.ts](content/diagrams.ts).
-- Describe component groups and directed connections in
-  [systems.ts](content/systems.ts). The SVG and the text alternative share
-  an ordered list of steps. Put the decision or condition in the step text.
-  Show the diagram first at every screen size. Use the compact layout when
-  available and allow horizontal scrolling to keep labels at least 12 pixels
-  tall. Readers can choose **Read as text** on each diagram.
+- Define groups and connections in [systems.ts](content/systems.ts). The SVG
+  and **Read as text** view share the same steps. Include each decision or
+  condition in the step text.
+- Show the diagram first on every screen. Use the compact layout when available
+  and allow horizontal scrolling to keep labels at least 12 pixels tall.
 - Use [the explorer](components/explorer.tsx) and
   [the offline flow definitions](../../tools/docs/build.py) for lifecycle
   diagrams with failure branches. Keep failure assumptions visible.
@@ -90,10 +89,11 @@ diagrams, guide and source examples in reading order. Derive both
 [outlines](components/outline.tsx) from that order. Keep each target in the
 static document so readers can follow links without JavaScript.
 
-Choose the opening for the reader's task. Lead a project with setup and
-prerequisites, a primitive with its SDK exercise, and a comparison with its
-table. Keep architecture diagrams up front. Reference search and operational
-checklists use the guide's second-level headings. Give them descriptive names.
+Lead with setup for a project, an SDK exercise for a primitive, a table for
+a comparison or a diagram for architecture. Reference search and operational
+checklists rely on descriptive second-level headings.
+
+### Navigation and diagrams
 
 The homepage and docs navigation share [three stages](lib/model.ts).
 [Collection paths](content/paths.ts) link to guides and their examples.
@@ -161,7 +161,7 @@ switches every diagram between its visual and text views.
 The cross-browser suite covers the labs, search, keyboard access, copy buttons,
 theme, redirects and representative automated accessibility scans. Use the
 [project harnesses](../../docs/19-testing-qualification.md) to qualify real
-Cellar deployments.
+Cellule deployments.
 
 ## Release to Cloudflare
 
@@ -267,8 +267,8 @@ decision, a worked example and a link to the deeper contract.
 
 The searchable index at `/docs/primitives/` groups related APIs by task.
 Cross-check new capabilities against the public modules in the
-[application facade](../../crates/cellar/application/mod.rs), re-exports in the
-[SDK](../../crates/cellar/sdk.rs) and the [API map](../../docs/22-api-reference.md)
+[application facade](../../crates/cellule/application/mod.rs), re-exports in the
+[SDK](../../crates/cellule/sdk.rs) and the [API map](../../docs/22-api-reference.md)
 when updating the index. The examples illustrate specific paths. Support still requires
 verification for each runtime and deployment mode.
 
@@ -301,13 +301,13 @@ These sources provide the adapter and integration details.
 
 | Destination | Source material |
 | --- | --- |
-| Rust and Axum | [cellar](../../crates/cellar/README.md), [Axum and OpenAPI](../../crates/cellar-axum/README.md) |
-| Python and FastAPI | [CPython adapter](../../crates/cellar-python/README.md), [FastAPI](../../examples/python-fastapi/README.md) |
-| JavaScript and TypeScript | [V8 and Node.js backends](../../crates/cellar-javascript/README.md), [SDK and filesystem tools](../cellar-sdk/README.md), [shared guest operations](../../crates/cellar-guest/README.md) |
-| Optional compatibility | [Experimental Workers facade](../cellar-cloudflare/README.md), [R2 subset](../cellar-cloudflare/r2.md), [previews](../cellar-cloudflare/previews.md) |
-| Containers and providers | [Container contracts](../../crates/cellar-container/README.md), [outbound transport](../../crates/cellar-egress/README.md) |
-| Management | [Admin API](../../crates/cellar-admin/README.md), [console](../console/README.md), [FleetCare](../../examples/fleetcare/README.md) |
-| Internals | [Decision core](../../crates/cellar-logic/README.md), [owned values](../../crates/cellar-native/README.md), [capture and restore](../../crates/cellar-ltx/README.md) |
+| Rust and Axum | [cellule](../../crates/cellule/README.md), [Axum and OpenAPI](../../crates/cellule-axum/README.md) |
+| Python and FastAPI | [CPython adapter](../../crates/cellule-python/README.md), [FastAPI](../../examples/python-fastapi/README.md) |
+| JavaScript and TypeScript | [V8 and Node.js backends](../../crates/cellule-javascript/README.md), [SDK and filesystem tools](../cellule-sdk/README.md), [shared guest operations](../../crates/cellule-guest/README.md) |
+| Optional compatibility | [Experimental Workers facade](../cellule-cloudflare/README.md), [R2 subset](../cellule-cloudflare/r2.md), [previews](../cellule-cloudflare/previews.md) |
+| Containers and providers | [Container contracts](../../crates/cellule-container/README.md), [outbound transport](../../crates/cellule-egress/README.md) |
+| Management | [Admin API](../../crates/cellule-admin/README.md), [console](../console/README.md), [FleetCare](../../examples/fleetcare/README.md) |
+| Internals | [Decision core](../../crates/cellule-logic/README.md), [owned values](../../crates/cellule-native/README.md), [capture and restore](../../crates/cellule-ltx/README.md) |
 
 ## Example inventory
 

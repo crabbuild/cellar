@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 export const sections = {
   "": "Documentation",
   start: "Get started",
@@ -97,4 +97,4 @@ export type SearchEntry = {
 export function href(slug: string) {
   return slug ? "/docs/" + slug + "/" : "/docs/";
 }
-export const repo = "https://github.com/crabbuild/cellar";
+export const repo = "https://github.com/crabbuild/cellule";

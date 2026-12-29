@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { useEffect } from "react"
 import { Link, useParams } from "react-router-dom"
@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button"
 export default function NotFound() {
   const { fleet } = useParams()
   useEffect(() => {
-    document.title = "Page not found · Cellar"
+    document.title = "Page not found · Cellule"
   }, [])
   return (
     <div className="standalone-page">

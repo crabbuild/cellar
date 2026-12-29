@@ -1,7 +1,7 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{
+use cellule::sdk::{
     clone::{decode, decode_with_limits, encode, Limits, StructuredValue},
     compression::{transform, CompressionStream},
     crypto::{self, DigestAlgorithm, DigestStream, HashAlgorithm},

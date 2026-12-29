@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use crate::support;
 use anyhow::Result;
-use cellar::sdk::{http::Headers, Context, Output, Request};
+use cellule::sdk::{http::Headers, Context, Output, Request};
 use sha2::{Digest, Sha256};
 
 pub fn fetch(context: &Context, request: Request) -> Result<Output> {
@@ -14,7 +14,7 @@ pub fn fetch(context: &Context, request: Request) -> Result<Output> {
         serde_json::json!({
             "pathname": url.pathname(),
             "header": headers.get("x-example")?,
-            "sha256": format!("{:x}", Sha256::digest(b"cellar")),
+            "sha256": format!("{:x}", Sha256::digest(b"cellule")),
         }),
     )
 }

@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Observe a guest batch's real SQLite statements in the disposable owner.
 //!
@@ -8,7 +8,7 @@
 //! No SQL is executed from a callback and no production storage hook is added.
 use super::{Gate, Point};
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::Context;
+use cellule::sdk::Context;
 use rusqlite::ffi;
 use serde_json::{json, Value};
 use std::{
@@ -79,7 +79,7 @@ impl Watch {
             "transaction checkpoint requires a positive delta"
         );
         let identity = context.identity().context("checkpoint requires a cell")?;
-        let sample = cellar::storage::sync_sample(&identity.scope)?
+        let sample = cellule::storage::sync_sample(&identity.scope)?
             .context("checkpoint has no native SQLite connection")?;
         ensure!(
             !sample.in_transaction && sample.epoch == identity.epoch,

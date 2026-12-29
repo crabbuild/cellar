@@ -1,11 +1,11 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Measure the cell filesystem
 
 Find out how a cell behaves with large files, after it moves to an empty node, and when
 its object store fails.
 
-[Filesystem design](../../docs/design/filesystem.md) · [API](../../crates/cellar/application/filesystem/README.md) · [Other performance tools](README.md)
+[Filesystem design](../../docs/design/filesystem.md) · [API](../../crates/cellule/application/filesystem/README.md) · [Other performance tools](README.md)
 
 | Question | Run | Needs |
 | --- | --- | --- |
@@ -18,10 +18,10 @@ Each command is a test in this repository, so it also checks the data that it me
 ## Measure large files
 
 ```sh
-mkdir -p .cellar
-CELLAR_FS_CAPACITY_MIB=10 \
-CELLAR_FS_CAPACITY_REPORT="$PWD/.cellar/filesystem-capacity.json" \
-cargo test --locked -p cellar-main --test native_node \
+mkdir -p .cellule
+CELLULE_FS_CAPACITY_MIB=10 \
+CELLULE_FS_CAPACITY_REPORT="$PWD/.cellule/filesystem-capacity.json" \
+cargo test --locked -p cellule --test native_node \
   filesystem_dense_capacity_cold_recovery -- --ignored --nocapture
 ```
 
@@ -38,9 +38,9 @@ The run starts its own nodes and a private development bucket:
 
 | Variable | Effect |
 | --- | --- |
-| `CELLAR_FS_CAPACITY_MIB` | File sizes to run: any of `10`, `100` and `1024`, separated by commas. All three by default. |
-| `CELLAR_FS_CAPACITY_REPORT` | Path of the JSON report, rewritten after each size |
-| `CELLAR_FS_CAPACITY_KEEP_FAILED` | `1` keeps the temporary directory of a failed run. The error names it. |
+| `CELLULE_FS_CAPACITY_MIB` | File sizes to run: any of `10`, `100` and `1024`, separated by commas. All three by default. |
+| `CELLULE_FS_CAPACITY_REPORT` | Path of the JSON report, rewritten after each size |
+| `CELLULE_FS_CAPACITY_KEEP_FAILED` | `1` keeps the temporary directory of a failed run. The error names it. |
 | `RUST_LOG` | Log filter, `warn` by default |
 
 ### Read the report
@@ -79,16 +79,16 @@ that:
 - A healthy node recovers the last acknowledged files and state.
 
 Create a new, empty bucket for each run. Its name must start with
-`cellar-filesystem-`, and the store must answer on a loopback address in region
+`cellule-filesystem-`, and the store must answer on a loopback address in region
 `us-east-1`:
 
 ```sh
-mkdir -p .cellar
+mkdir -p .cellule
 export AWS_ACCESS_KEY_ID=test-access-key AWS_SECRET_ACCESS_KEY=test-secret-key
-CELLAR_FS_S3_BUCKET=cellar-filesystem-drill-1 \
-CELLAR_FS_S3_ENDPOINT=http://127.0.0.1:9000 \
-CELLAR_FS_FAULT_REPORT="$PWD/.cellar/filesystem-fault.json" \
-cargo test --locked -p cellar-main --test native_node \
+CELLULE_FS_S3_BUCKET=cellule-filesystem-drill-1 \
+CELLULE_FS_S3_ENDPOINT=http://127.0.0.1:9000 \
+CELLULE_FS_FAULT_REPORT="$PWD/.cellule/filesystem-fault.json" \
+cargo test --locked -p cellule --test native_node \
   node_filesystem_faults::filesystem_s3_unproven_write_is_fenced_and_failed_recovery_refuses_admission \
   -- --ignored --exact --nocapture
 ```
@@ -112,17 +112,17 @@ check that each read returns its own bytes, that a shared position moves once fo
 read, and that a restart changes nothing. Set a report directory to keep what they saw:
 
 ```sh
-CELLAR_FS_CONCURRENCY_REPORT_DIR="$PWD/.cellar/filesystem-javascript" \
-cargo test --locked -p cellar-javascript --no-default-features \
+CELLULE_FS_CONCURRENCY_REPORT_DIR="$PWD/.cellule/filesystem-javascript" \
+cargo test --locked -p cellule-javascript --no-default-features \
   --features embed,node --test filesystem -- --test-threads=1
 
-CELLAR_FS_CONCURRENCY_REPORT_DIR="$PWD/.cellar/filesystem-python" \
-cargo test --locked -p cellar-python --features embed --test filesystem
+CELLULE_FS_CONCURRENCY_REPORT_DIR="$PWD/.cellule/filesystem-python" \
+cargo test --locked -p cellule-python --features embed --test filesystem
 ```
 
 For Python, first choose the interpreter with `PYO3_PYTHON` and
-`CELLAR_PYTHON_SITE_PACKAGES`, as the
-[Python guide](../../crates/cellar-python/README.md) shows.
+`CELLULE_PYTHON_SITE_PACKAGES`, as the
+[Python guide](../../crates/cellule-python/README.md) shows.
 
 ## What these runs do not cover
 

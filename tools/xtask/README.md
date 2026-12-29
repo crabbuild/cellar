@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Formatting and layout tool
 
@@ -25,7 +25,7 @@ rustup component add rustfmt
 
 ## What `cargo format` does
 
-It runs rustfmt, then adds the blank lines between declarations that Cellar uses. Stable
+It runs rustfmt, then adds the blank lines between declarations that Cellule uses. Stable
 rustfmt has no option for those.
 
 - It formats the `.rs` files that Git tracks, and new ones that Git does not ignore. It
@@ -59,7 +59,7 @@ The full conventions are in [AGENTS.md](../../AGENTS.md#rust-quality-and-module-
 ## Change this tool
 
 ```sh
-cargo test -p cellar-xtask --locked
+cargo test -p cellule-xtask --locked
 cargo format --check
 cargo check-layout
 ```

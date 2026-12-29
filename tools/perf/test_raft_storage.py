@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import unittest
 from unittest.mock import Mock
@@ -8,7 +8,7 @@ import raft_storage as storage
 
 class SplitStorage(unittest.TestCase):
     run_id = 'a' * 24
-    prefix = 'cellar-mr14-' + run_id
+    prefix = 'cellule-mr14-' + run_id
     store = prefix + '-store'
 
     def test_shared_filesystem_stops_before_mkdir(self):
@@ -45,8 +45,8 @@ class SplitStorage(unittest.TestCase):
                       storage_mounts={name: storage.mounts(name) for name in nodes + [self.store]})
         storage.verify(report, 3)
         self.assertEqual(report['storage_mounts'][nodes[0]],
-                         {'/data': '/mnt/cellar-raft/' + nodes[0],
-                          '/data/node/raft-cells': '/mnt/cellar-sql/' + nodes[0]})
+                         {'/data': '/mnt/cellule-raft/' + nodes[0],
+                          '/data/node/raft-cells': '/mnt/cellule-sql/' + nodes[0]})
         report['storage_mounts'][nodes[0]] = storage.mounts(nodes[1])
         with self.assertRaisesRegex(ValueError, 'differ'):
             storage.verify(report, 3)

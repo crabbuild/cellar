@@ -1,11 +1,11 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Agent with files
 
 Give each agent session its own durable files, and continue a turn after a crash
 without repeating a file change that was saved.
 
-[Filesystem design](../../docs/design/filesystem.md) · [File tools](../../packages/cellar-sdk/filesystem-tools.d.ts) · [Node.js host](../node/README.md)
+[Filesystem design](../../docs/design/filesystem.md) · [File tools](../../packages/cellule-sdk/filesystem-tools.d.ts) · [Node.js host](../node/README.md)
 
 Each session is one cell. It owns the files, the turns, the model's decisions and a
 receipt for every tool call. The included model is a script, so you need no account.
@@ -36,13 +36,13 @@ You need Node 24 or later, on macOS or Linux:
 ```sh
 npm ci --prefix examples/filesystem-agent --ignore-scripts
 node tools/javascript/node-package.mjs --runtime \
-  examples/filesystem-agent/runtime.json .cellar/filesystem-agent-runtime
-cargo run -p cellar-main --bin cellar --locked -- \
+  examples/filesystem-agent/runtime.json .cellule/filesystem-agent-runtime
+cargo run -p cellule --bin cellule --locked -- \
   dev examples/filesystem-agent/project.json --no-watch
 ```
 
 The second command copies Node, the application and its packages into one directory. It
-never overwrites one, so delete `.cellar/filesystem-agent-runtime` to package a change.
+never overwrites one, so delete `.cellule/filesystem-agent-runtime` to package a change.
 
 ## Try it
 
@@ -139,9 +139,9 @@ The test kills the host at each point in the table, deletes its disk, and checks
 new node finishes the turn. It also checks `resume` and `abandon`:
 
 ```sh
-cargo build --locked -p cellar-javascript --no-default-features --features node \
-  --bin cellar-filesystem-agent-example
-CELLAR_FS_HOST="$PWD/target/debug/cellar-filesystem-agent-example" \
+cargo build --locked -p cellule-javascript --no-default-features --features node \
+  --bin cellule-filesystem-agent-example
+CELLULE_FS_HOST="$PWD/target/debug/cellule-filesystem-agent-example" \
   npm run --prefix examples/filesystem-agent test:e2e
 ```
 

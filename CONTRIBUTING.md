@@ -1,6 +1,6 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
-# Contributing to Cellar
+# Contributing to Cellule
 
 This page takes you from a clone to a pull request. [AGENTS.md](AGENTS.md) holds the
 full conventions for people and coding agents.
@@ -11,9 +11,9 @@ Install [rustup](https://rustup.rs), native C/C++ build tools, Python 3.10 or la
 curl. The checkout pins its own Rust toolchain.
 
 ```sh
-git clone https://github.com/crabbuild/cellar.git
-cd cellar
-cargo run -p cellar-main --bin cellar --locked -- \
+git clone https://github.com/crabbuild/cellule.git
+cd cellule
+cargo run -p cellule --bin cellule --locked -- \
   dev examples/native-counter/project.json
 ```
 
@@ -26,13 +26,13 @@ one owner:
 
 | You want to change | Look in |
 | --- | --- |
-| A runtime decision or state transition | [`crates/cellar-logic`](crates/cellar-logic/README.md) |
-| The SDK, the host, the fleet or the CLI | [`crates/cellar`](crates/cellar/README.md) |
-| SQLite capture, replication or restore | [`crates/cellar-ltx`](crates/cellar-ltx/README.md) |
-| HTTP hosting | [`crates/cellar-axum`](crates/cellar-axum/README.md) |
-| Python or JavaScript handlers | [`crates/cellar-python`](crates/cellar-python/README.md), [`crates/cellar-javascript`](crates/cellar-javascript/README.md) |
-| Containers and sandboxes | [`crates/cellar-container`](crates/cellar-container/README.md) |
-| The console | [`crates/cellar-admin`](crates/cellar-admin/README.md), [`packages/console`](packages/console/README.md) |
+| A runtime decision or state transition | [`crates/cellule-logic`](crates/cellule-logic/README.md) |
+| The SDK, the host, the fleet or the CLI | [`crates/cellule`](crates/cellule/README.md) |
+| SQLite capture, replication or restore | [`crates/cellule-ltx`](crates/cellule-ltx/README.md) |
+| HTTP hosting | [`crates/cellule-axum`](crates/cellule-axum/README.md) |
+| Python or JavaScript handlers | [`crates/cellule-python`](crates/cellule-python/README.md), [`crates/cellule-javascript`](crates/cellule-javascript/README.md) |
+| Containers and sandboxes | [`crates/cellule-container`](crates/cellule-container/README.md) |
+| The console | [`crates/cellule-admin`](crates/cellule-admin/README.md), [`packages/console`](packages/console/README.md) |
 
 Keep the decision core free of I/O, and keep every durability, epoch and ownership
 check. The [designs](docs/design/README.md) explain why they exist.
@@ -45,7 +45,7 @@ runs:
 ```sh
 cargo format --check
 cargo check-layout
-cargo clippy --locked -p cellar-main --bin cellar -- -D warnings
+cargo clippy --locked -p cellule --bin cellule -- -D warnings
 python3 tools/check_native_dependencies.py
 python3 tools/native_test_shards.py check
 python3 tools/docs/check.py
@@ -68,7 +68,7 @@ to its tests, including the fleet, container and fault campaigns.
   repository.
 
 Report a bug or propose a feature in an
-[issue](https://github.com/crabbuild/cellar/issues). For a design that spans several
+[issue](https://github.com/crabbuild/cellule/issues). For a design that spans several
 crates, open the issue before you write the code.
 
 Contributions are licensed under [Apache-2.0](LICENSE).

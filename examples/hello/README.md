@@ -1,13 +1,13 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Hello
 
-The smallest Cellar application: one Rust function that answers an HTTP request.
+The smallest Cellule application: one Rust function that answers an HTTP request.
 
 ## Run it
 
 ```sh
-cargo run -p cellar-main --bin cellar --locked -- \
+cargo run -p cellule --bin cellule --locked -- \
   dev examples/hello/project.json
 ```
 
@@ -18,7 +18,7 @@ When it prints `ready`, open a second terminal.
 
 ```sh
 curl -sS http://127.0.0.1:9876/hello
-# {"hello":"Cellar","language":"Rust"}
+# {"hello":"Cellule","language":"Rust"}
 
 # Any other method returns status 405.
 curl -sS -X POST http://127.0.0.1:9876/hello
@@ -35,7 +35,7 @@ pub fn fetch(context: &Context, request: Request) -> Result<Output> {
     support::json(
         context,
         serde_json::json!({
-            "hello": "Cellar",
+            "hello": "Cellule",
             "language": "Rust",
         }),
     )

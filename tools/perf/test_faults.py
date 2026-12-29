@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Receipt verification must expose lost acknowledgements before any replay."""
 
@@ -288,7 +288,7 @@ class WitnessTests(unittest.TestCase):
             root = pathlib.Path(directory)
             state = dict(fragment_epoch=7, base=0, end=1, sealed_to=0)
             chain = hashlib.sha256(b"start").digest()
-            digest = hashlib.sha256(b"cellar-follower-state\0" + struct.pack("<I", 1))
+            digest = hashlib.sha256(b"cellule-follower-state\0" + struct.pack("<I", 1))
             digest.update(struct.pack("<I", 1) + b"L" + struct.pack("<I", 1) + b"N")
             digest.update(struct.pack("<4Q", 7, 0, 1, 0) + b"chained-journal-1" + bytes([1]) + chain)
             record = dict(format=1, leader="L", node="N", state=state,

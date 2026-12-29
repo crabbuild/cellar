@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import {createHash} from 'node:crypto';
 import {setTimeout} from 'node:timers/promises';
@@ -6,7 +6,7 @@ import {readFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {Readable} from 'node:stream';
 import {hash, verify} from '@node-rs/argon2';
-import {jsonResponse, request, response, type Context, type Request} from '@cellar/sdk';
+import {jsonResponse, request, response, type Context, type Request} from '@cellule/sdk';
 import {z} from 'zod';
 const require = createRequire(import.meta.url);
 // CommonJS and component SSR use the ordinary Node package loader.
@@ -32,15 +32,15 @@ async function compatibility() {
   await setTimeout(2);
   const {basename} = await import('node:path');
   const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
-  const digest = createHash('sha256').update(Buffer.from('cellar')).digest('hex');
-  const encoded = await hash('cellar', {memoryCost:1024, timeCost:1, parallelism:1});
+  const digest = createHash('sha256').update(Buffer.from('cellule')).digest('hex');
+  const encoded = await hash('cellule', {memoryCost:1024, timeCost:1, parallelism:1});
   const chunks = [];
   for await (const chunk of Readable.from(['node','stream'])) chunks.push(chunk);
   const fetched = await globalThis.fetch('data:text/plain,node-fetch');
-  return {node:process.versions.node, esm:basename('/a/app.ts'), cjs:camelCase('cellar node'),
-    nativeAddon:await verify(encoded,'cellar'), filesystem:pkg.name, digest,
+  return {node:process.versions.node, esm:basename('/a/app.ts'), cjs:camelCase('cellule node'),
+    nativeAddon:await verify(encoded,'cellule'), filesystem:pkg.name, digest,
     stream:chunks.join('-'), fetch:await fetched.text(),
-    component:renderToStaticMarkup(React.createElement('strong',null,'Cellar + Node'))};
+    component:renderToStaticMarkup(React.createElement('strong',null,'Cellule + Node'))};
 }
 export async function fetch(req: Request, ctx: Context) {
   if (new URL(req.url).pathname === '/compatibility') return jsonResponse(await compatibility());

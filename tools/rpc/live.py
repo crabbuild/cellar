@@ -1,9 +1,9 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """A noncooperative typed handler, resumed only after its native owner fences."""
 import asyncio
-from cellar import SDKError
-from counter_cellar import CounterClient
+from cellule import SDKError
+from counter_cellule import CounterClient
 from counter_pb2 import IncrementRequest
 
 _probe = None

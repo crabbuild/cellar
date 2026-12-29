@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Exercise the native graph guard against Cargo's actual feature resolution."""
 from pathlib import Path
@@ -12,28 +12,28 @@ GUARD = Path(__file__).with_name("check_native_dependencies.py").resolve()
 
 class NativeDependencies(unittest.TestCase):
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory(prefix="cellar-native-graph-")
+        self.directory = tempfile.TemporaryDirectory(prefix="cellule-native-graph-")
         self.root = Path(self.directory.name)
         (self.root / "Cargo.toml").write_text(
             '[workspace]\nresolver="2"\nmembers=["crates/*", "tools/rpc/host"]\nexclude=["support/v8"]\n')
         self.package("support/v8", "v8")
-        self.package("crates/cellar", "cellar-main")
-        self.package("crates/cellar-python", "cellar-python")
+        self.package("crates/cellule", "cellule")
+        self.package("crates/cellule-python", "cellule-python")
         self.package("crates/native-app", "native-app")
-        self.package("crates/cellar-javascript", "cellar-javascript", '''
+        self.package("crates/cellule-javascript", "cellule-javascript", '''
 [features]
 default=[]
 embed=["dep:v8"]
 [dependencies]
 v8={path="../../support/v8", optional=true}
 ''')
-        self.package("tools/rpc/host", "cellar-rpc-qualification", '''
+        self.package("tools/rpc/host", "cellule-rpc-qualification", '''
 [features]
 default=[]
-full=["dep:cellar-javascript", "dep:cellar-python"]
+full=["dep:cellule-javascript", "dep:cellule-python"]
 [dependencies]
-cellar-javascript={path="../../../crates/cellar-javascript", optional=true, features=["embed"]}
-cellar-python={path="../../../crates/cellar-python", optional=true}
+cellule-javascript={path="../../../crates/cellule-javascript", optional=true, features=["embed"]}
+cellule-python={path="../../../crates/cellule-python", optional=true}
 ''')
 
     def tearDown(self):
@@ -60,7 +60,7 @@ cellar-python={path="../../../crates/cellar-python", optional=true}
     def test_native_application_cannot_pull_engine_through_excluded_runtime_root(self):
         manifest = self.root / "crates/native-app/Cargo.toml"
         with manifest.open("a") as output:
-            output.write('\n[dependencies]\ncellar-rpc-qualification={path="../../tools/rpc/host", features=["full"]}\n')
+            output.write('\n[dependencies]\ncellule-rpc-qualification={path="../../tools/rpc/host", features=["full"]}\n')
         result = self.check()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("JavaScript engine", result.stderr)

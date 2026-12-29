@@ -1,10 +1,10 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { r2Binding } from "../../packages/cellar-cloudflare/r2.js";
-import { workersApplication } from "../../packages/cellar-cloudflare/index.js";
-import { FixedLengthStream } from "../../packages/cellar-cloudflare/streams.js";
+import { r2Binding } from "../../packages/cellule-cloudflare/r2.js";
+import { workersApplication } from "../../packages/cellule-cloudflare/index.js";
+import { FixedLengthStream } from "../../packages/cellule-cloudflare/streams.js";
 
 test("R2 known-length parts cross bounded bridge chunks with backpressure", async () => {
   const bytes = Uint8Array.from({ length: 19 }, (_, index) => index);

@@ -1,6 +1,6 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-// Reuse Cellar's closed V8 bundler and the pinned TypeScript CLI. A failed
+// Reuse Cellule's closed V8 bundler and the pinned TypeScript CLI. A failed
 // compile removes old outputs so a stale fixture cannot pass an integration test.
 import { bundle } from "../javascript/build.mjs";
 import { spawnSync } from "node:child_process";

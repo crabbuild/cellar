@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Run one exact outage case with four owner-checked RustFS transitions."""
 
@@ -38,9 +38,9 @@ def atomic_json(path, value):
 
 class BackendControl:
     def __init__(self, remote, directory):
-        if (not re.fullmatch(r"cellar-multi-raft-[0-9a-f]{16}", remote["owner"])
+        if (not re.fullmatch(r"cellule-multi-raft-[0-9a-f]{16}", remote["owner"])
                 or remote["container"] != remote["owner"] + "-rustfs"
-                or not re.fullmatch(r"colima-cellar-multi-raft(?:-[a-z0-9-]+)?", remote["context"])
+                or not re.fullmatch(r"colima-cellule-multi-raft(?:-[a-z0-9-]+)?", remote["context"])
                 or not re.fullmatch(r"http://127\.0\.0\.1:[0-9]+", remote["endpoint"])):
             raise ValueError("requires the captured owned loopback backend")
         self.remote = remote
@@ -61,7 +61,7 @@ class BackendControl:
         # Deliberately exclude Config.Env and all credential-bearing fields.
         return json.loads(command(self.docker + [
             "inspect", "--format",
-            '{"id":{{json .Id}},"owner":{{json (index .Config.Labels "cellar.multi-raft.run")}},'
+            '{"id":{{json .Id}},"owner":{{json (index .Config.Labels "cellule.multi-raft.run")}},'
             '"image":{{json .Image}},"running":{{json .State.Running}},'
             '"cpus":{{json .HostConfig.NanoCpus}},"memory":{{json .HostConfig.Memory}},'
             '"swap":{{json .HostConfig.MemorySwap}},"ports":{{json .HostConfig.PortBindings}},'
@@ -145,7 +145,7 @@ class BackendControl:
         self.save()
 
     def run(self, argv, cwd, env):
-        child_env = dict(env, CELLAR_CELL_GROUPS_RUSTFS_CONTROL=str(self.directory))
+        child_env = dict(env, CELLULE_CELL_GROUPS_RUSTFS_CONTROL=str(self.directory))
         with tempfile.TemporaryFile(mode="w+") as output:
             process = subprocess.Popen(argv, cwd=cwd, env=child_env, stdout=output,
                                        stderr=subprocess.STDOUT, start_new_session=True)

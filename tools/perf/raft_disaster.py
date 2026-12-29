@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Destructive, isolated three-voter/RustFS disaster-recovery qualification.
 
@@ -24,8 +24,8 @@ from raft_run import ROOT, RUSTFS, request, require, verify_image
 from raft_workload import model
 from run import create_bucket
 
-LABEL = 'io.cellar.dr.run'
-PURPOSE = b'cellar-docker-disaster-fence-1\0'
+LABEL = 'io.cellule.dr.run'
+PURPOSE = b'cellule-docker-disaster-fence-1\0'
 
 
 def command(args, *, check=True):
@@ -82,7 +82,7 @@ class Qualification:
         self.config = self.root / 'config'
         self.config.mkdir(mode=0o700)
         self.run_id = secrets.token_hex(12)
-        self.prefix = 'cellar-dr-' + self.run_id
+        self.prefix = 'cellule-dr-' + self.run_id
         self.owner = LABEL + '=' + self.run_id
         self.token, self.access, self.secret = (secrets.token_hex(32) for _ in range(3))
         self.base = [f'http://127.0.0.1:{args.port_base + n}' for n in range(1, 4)]
@@ -115,7 +115,7 @@ class Qualification:
         (self.config / 'token').write_text(self.token)
         self.processes()
         for name in ('ca.der', 'server.der', 'key.der'):
-            shutil.copyfile(ROOT / 'crates/cellar/transport/tcp/fixtures' / name, self.config / name)
+            shutil.copyfile(ROOT / 'crates/cellule/transport/tcp/fixtures' / name, self.config / name)
         for path in self.config.iterdir():
             path.chmod(0o600)
         self.key = self.root / 'controller-key.pem'

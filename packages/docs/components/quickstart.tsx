@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 "use client";
 import { useLanguage } from "./language";
 import { languages, counterSteps } from "@/content/languages";
@@ -45,7 +45,7 @@ export function Quickstarts({
   return (
     <div data-visual="quickstart" className="quickstart">
       <p>
-        You’ll need a <a href={repo}>Cellar checkout</a>,{" "}
+        You’ll need a <a href={repo}>Cellule checkout</a>,{" "}
         <a href="https://rustup.rs/">rustup</a>, C/C++ build tools and curl. Run
         one example at a time on port 9876.
       </p>

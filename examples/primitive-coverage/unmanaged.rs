@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Statically configured namespaces. `provision` publishes each namespace's
 //! single all-range group and initializes its archive once. Every voter then
@@ -6,13 +6,13 @@
 //! listed explicitly in its configuration.
 use crate::configuration::{limits, Config, Namespace};
 use anyhow::{ensure, Result};
-use cellar::raft::hosting::{
+use cellule::raft::hosting::{
     CellGroupArchiveLimits, NamespaceCommandOrigin, NamespaceQueryOrigin, NativeRaftCells,
     NativeRaftNode, NodeRaftConfig, NodeRaftListeners, RaftCellsConfig, RaftGroupAssignment,
     RaftGroupPlacement, RaftHostOptions, RaftNamespaceConfig, RaftNamespaceInitialization,
     RaftNamespaceProvisioning, RaftRuntimeOptions, ReplicaLogOptions, TransportOptions,
 };
-use cellar::sdk::{consensus::*, Application, ExecutionDomain};
+use cellule::sdk::{consensus::*, Application, ExecutionDomain};
 use std::{io::Write as _, path::Path, sync::Arc};
 
 fn namespace(
@@ -132,7 +132,7 @@ pub async fn prepare_namespaces(
     // The replacement fixture opts into the node directory. Every retained
     // boot must fence the previous process while keeping node and disk IDs.
     if replacing && native.data_dir.join("raft").exists() {
-        let generation = cellar::machine::random_process_generation();
+        let generation = cellule::machine::random_process_generation();
         let bytes = generation
             .get(..32)
             .ok_or_else(|| anyhow::anyhow!("invalid process generation"))?;
@@ -169,7 +169,7 @@ pub async fn prepare_namespaces(
         host.extents = Some(Default::default());
     }
     if replacing {
-        use cellar::raft::hosting::{RaftNodeDirectoryOptions, RaftNodeProfile};
+        use cellule::raft::hosting::{RaftNodeDirectoryOptions, RaftNodeProfile};
         let capacity = u32::try_from(host.max_groups)?;
         let bytes = host.images.max_bytes;
         host.node_profile = Some(RaftNodeProfile {

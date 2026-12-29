@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import io
 import json
@@ -30,7 +30,7 @@ class BalancerEvidenceTests(unittest.TestCase):
                 lb.distribution(before, after)
 
     def test_stats_requires_all_three_backend_rows(self):
-        response = io.BytesIO(b'# pxname,svname,status,lbtot\ncellar,node1,UP,100\n')
+        response = io.BytesIO(b'# pxname,svname,status,lbtot\ncellule,node1,UP,100\n')
         with patch.object(lb.urllib.request, 'urlopen', return_value=response), self.assertRaises(RuntimeError):
             lb.statistics('http://fixture/stats')
 

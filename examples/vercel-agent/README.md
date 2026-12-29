@@ -1,9 +1,9 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Durable AI chat with the Vercel AI SDK
 
 A browser chat whose agent survives a crash. The AI SDK's `ToolLoopAgent` runs in
-Node.js, and a Cellar cell saves every turn, model decision and tool result.
+Node.js, and a Cellule cell saves every turn, model decision and tool result.
 
 It shows how to run an agent loop from an alarm, how to make tool calls safe to repeat,
 and how to call an outside service without doing the work twice.
@@ -19,13 +19,13 @@ npm ci --prefix examples/vercel-agent --ignore-scripts
 npm ci --prefix examples/vercel-agent/ui --ignore-scripts
 npm run --prefix examples/vercel-agent build
 npm run --prefix examples/vercel-agent/ui build
-cargo build --locked -p cellar-javascript --no-default-features --features node \
-  --bin cellar-vercel-agent-example
+cargo build --locked -p cellule-javascript --no-default-features --features node \
+  --bin cellule-vercel-agent-example
 
-CELLAR_AI_HOST="$PWD/target/debug/cellar-vercel-agent-example" \
-CELLAR_AI_PROVIDER=fixture \
+CELLULE_AI_HOST="$PWD/target/debug/cellule-vercel-agent-example" \
+CELLULE_AI_PROVIDER=fixture \
   node examples/vercel-agent/script/launch.mjs
-# Cellar AI chat: http://127.0.0.1:4318 (fixture / increment-three-v1)
+# Cellule AI chat: http://127.0.0.1:4318 (fixture / increment-three-v1)
 ```
 
 Open that address and send a message. The stand-in model adds three to a counter,
@@ -65,11 +65,11 @@ after the old one's lease ends.
 ## Use a live model
 
 Put `OPENAI_API_KEY` in a private environment file outside the repository, and leave
-out `CELLAR_AI_PROVIDER=fixture`. This sends your prompts, files and tool results to
+out `CELLULE_AI_PROVIDER=fixture`. This sends your prompts, files and tool results to
 the provider, and it costs money.
 
 ```sh
-CELLAR_AI_HOST="$PWD/target/debug/cellar-vercel-agent-example" \
+CELLULE_AI_HOST="$PWD/target/debug/cellule-vercel-agent-example" \
   node --env-file=/path/to/openai.env examples/vercel-agent/script/launch.mjs
 ```
 
@@ -135,13 +135,13 @@ await save(batch); // The change and its receipt commit together
 
 | Variable | Use it to |
 | --- | --- |
-| `CELLAR_AI_HOST` | Point at the built host. Required |
-| `CELLAR_AI_PROVIDER`, `CELLAR_AI_MODEL` | Choose `openai` or `fixture`, and a model that can call tools |
+| `CELLULE_AI_HOST` | Point at the built host. Required |
+| `CELLULE_AI_PROVIDER`, `CELLULE_AI_MODEL` | Choose `openai` or `fixture`, and a model that can call tools |
 | `OPENAI_API_KEY`, `OPENAI_BASE_URL` | Authenticate with the provider, or use another endpoint |
-| `CELLAR_AI_DEMO_PORT`, `CELLAR_AI_DEMO_DATA` | Change the port, or the directory that keeps your chats |
-| `CELLAR_AI_STORE` | Select `s3` to keep state in a bucket instead of a local file |
+| `CELLULE_AI_DEMO_PORT`, `CELLULE_AI_DEMO_DATA` | Change the port, or the directory that keeps your chats |
+| `CELLULE_AI_STORE` | Select `s3` to keep state in a bucket instead of a local file |
 
-S3 mode also needs `S3_ENDPOINT`, `CELLAR_BUCKET`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`
+S3 mode also needs `S3_ENDPOINT`, `CELLULE_BUCKET`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`
 and `AWS_SECRET_ACCESS_KEY`. Create the bucket first. If a setting is missing, the
 launcher stops instead of using the local file.
 
@@ -152,13 +152,13 @@ saved step and check that nothing repeats.
 
 ```sh
 npm test --prefix examples/vercel-agent
-export CELLAR_AI_HOST="$PWD/target/debug/cellar-vercel-agent-example"
+export CELLULE_AI_HOST="$PWD/target/debug/cellule-vercel-agent-example"
 npm run --prefix examples/vercel-agent test:e2e
 npm run --prefix examples/vercel-agent test:tools
 ```
 
-`CELLAR_AI_TEST_LIVE=1` repeats them with a live model. That run is paid and needs
-`CELLAR_AI_PROVIDER=openai`, `CELLAR_AI_MODEL` and `OPENAI_API_KEY`.
+`CELLULE_AI_TEST_LIVE=1` repeats them with a live model. That run is paid and needs
+`CELLULE_AI_PROVIDER=openai`, `CELLULE_AI_MODEL` and `OPENAI_API_KEY`.
 
 ## Limits
 

@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! One fixed shared range; durable archive setup never runs as retained boot.
 use super::*;
-use cellar::raft::hosting::{
+use cellule::raft::hosting::{
     CellGroupArchiveLimits, CellGroupArchiveTailLimits, CellGroupArchiveUploadLimits,
     CellGroupBirthSpec, CellGroupCheckpointLimits, CellGroupControllerLimits, CellGroupHostLimits,
     CellGroupNodeArchiveOptions, CellGroupNodeLimits, CellGroupProvisionLimits, CellRange,

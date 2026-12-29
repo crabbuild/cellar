@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! A Raft voter for the inventory-bound CPython storage guest.
 #![allow(clippy::disallowed_methods)]
@@ -6,9 +6,9 @@
 mod voter;
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::protocol::FEATURE_EMBEDDED_PYTHON_V1;
-use cellar_primitive_coverage::guest_storage_observe::AdmissionUsage;
-use cellar_python::{EventKind, Options, PythonApplication, PythonRuntime, SharedCell, Source};
+use cellule::protocol::FEATURE_EMBEDDED_PYTHON_V1;
+use cellule_primitive_coverage::guest_storage_observe::AdmissionUsage;
+use cellule_python::{EventKind, Options, PythonApplication, PythonRuntime, SharedCell, Source};
 use sha2::{Digest, Sha256};
 
 fn source() -> Result<Source> {
@@ -49,9 +49,9 @@ fn main() -> Result<()> {
     if let Some(limit) = voter.admission_limit() {
         options.max_invocations = limit;
     }
-    let inventory = cellar_python::verified_inventory_sha256()
-        .context("CPython storage voter requires a build-bound CELLAR_PYTHON_INVENTORY")?;
-    if let Some(expected) = std::env::var_os("CELLAR_PRIMITIVE_PYTHON_INVENTORY_SHA256") {
+    let inventory = cellule_python::verified_inventory_sha256()
+        .context("CPython storage voter requires a build-bound CELLULE_PYTHON_INVENTORY")?;
+    if let Some(expected) = std::env::var_os("CELLULE_PRIMITIVE_PYTHON_INVENTORY_SHA256") {
         ensure!(
             expected == inventory.as_str(),
             "CPython storage voter inventory differs from the staged inventory"

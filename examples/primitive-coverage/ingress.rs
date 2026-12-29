@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! The application-owned listener for canonical commands and observation.
 //!
@@ -22,10 +22,12 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use cellar::raft::hosting::{FleetCatalog, LeadershipTransfer, RaftCellsOperator, RuntimeError};
-use cellar::raft::verification::cell_groups::{dispatch_fault, CellImageCommitment, DispatchFault};
-use cellar::sdk::consensus::*;
-use cellar::sdk::ExecutionDomain;
+use cellule::raft::hosting::{FleetCatalog, LeadershipTransfer, RaftCellsOperator, RuntimeError};
+use cellule::raft::verification::cell_groups::{
+    dispatch_fault, CellImageCommitment, DispatchFault,
+};
+use cellule::sdk::consensus::*;
+use cellule::sdk::ExecutionDomain;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -50,7 +52,7 @@ pub struct Ingress {
     binding_capacity: Option<Arc<binding_capacity::Cut>>,
     effects: Option<Arc<crate::events::Effects>>,
     #[cfg(feature = "qualification-sql-reply-loss")]
-    event_fault: Option<cellar_primitive_coverage::event_append_reply_loss::Fault>,
+    event_fault: Option<cellule_primitive_coverage::event_append_reply_loss::Fault>,
     pub movement: tokio::sync::Mutex<crate::queue_movement::Controller>,
     standby_origin: Option<(NodeId, FleetCatalog)>,
 }
@@ -114,7 +116,7 @@ impl Ingress {
             #[cfg(feature = "qualification-sql-reply-loss")]
             event_fault: effects
                 .is_some()
-                .then(|| cellar_primitive_coverage::event_append_reply_loss::Fault::new(config)),
+                .then(|| cellule_primitive_coverage::event_append_reply_loss::Fault::new(config)),
             effects,
             movement: Default::default(),
             standby_origin,
@@ -349,7 +351,7 @@ async fn command(
             hex::encode(options.id.client.bytes()),
             options.id.sequence()
         );
-        tracing::debug!(target: "cellar::primitive::sdk_binding",
+        tracing::debug!(target: "cellule::primitive::sdk_binding",
             phase = "dispatch", slot = ingress.slot, %operation, %command, %body_sha256,
             timeout_ms = options.timeout.as_millis() as u64);
         (command, body_sha256, Instant::now())
@@ -357,7 +359,7 @@ async fn command(
     let result = cell.command(&contract, body.to_vec(), options).await;
     if let Some((command, body_sha256, started)) = trace {
         let failure = result.as_ref().err();
-        tracing::debug!(target: "cellar::primitive::sdk_binding",
+        tracing::debug!(target: "cellule::primitive::sdk_binding",
             phase = "dispatch_finished", slot = ingress.slot, %operation, %command, %body_sha256,
             success = result.is_ok(), cause = ?failure.map(|error| &error.cause),
             ambiguous = failure.is_some_and(|error| error.ambiguous),
@@ -436,7 +438,7 @@ async fn effects_state(
 async fn arm_event_append_fault(
     State(ingress): State<Arc<Ingress>>,
     headers: HeaderMap,
-    Json(selection): Json<cellar_primitive_coverage::event_append_reply_loss::Selection>,
+    Json(selection): Json<cellule_primitive_coverage::event_append_reply_loss::Selection>,
 ) -> Reply {
     let service = match ingress.service(&headers) {
         Ok(service) => service,
@@ -518,7 +520,7 @@ async fn queue_stable(
         return failure(StatusCode::SERVICE_UNAVAILABLE, "not started", false);
     };
     let controller = ingress.movement.lock().await;
-    let result = Box::pin(cellar_primitive_coverage::managed_disaster::execute(
+    let result = Box::pin(cellule_primitive_coverage::managed_disaster::execute(
         &ingress.config,
         &ingress.domain,
         &service,
@@ -567,7 +569,7 @@ async fn queue_disaster(
         let sequence = observation.version.sequence.get();
         if !config.restored() {
             if config.mode == Mode::Unmanaged {
-                let plans = Box::pin(cellar_primitive_coverage::queue_disaster::plan(
+                let plans = Box::pin(cellule_primitive_coverage::queue_disaster::plan(
                     config, domain, &service,
                 ))
                 .await?;
@@ -594,7 +596,7 @@ async fn queue_disaster(
             CellVersionToken::from_encoded(value["token"].as_str().context("no old token")?)?;
         let old = crate::events::probe("p0")?;
         let now = domain
-            .run(async { cellar::asyncrt::wall_ms().max(0) as u64 })
+            .run(async { cellule::asyncrt::wall_ms().max(0) as u64 })
             .await?;
         let keys = config.versions()?;
         anyhow::ensure!(
@@ -694,7 +696,7 @@ async fn queue_archive(
     let result = async {
         anyhow::ensure!(config.queue_archive);
         if action == "restore" {
-            return cellar_primitive_coverage::restore_queue(
+            return cellule_primitive_coverage::restore_queue(
                 &ingress.domain,
                 config,
                 &service,
@@ -1040,7 +1042,7 @@ async fn transfer(
         Ok(prepared) => prepared,
         Err(error) => return failure(StatusCode::BAD_REQUEST, &format!("{error:#}"), false),
     };
-    let deadline = cellar::asyncrt::instant() + TIMEOUT;
+    let deadline = cellule::asyncrt::instant() + TIMEOUT;
     let progress = match group.replication_status(TIMEOUT).await {
         Ok(progress) => progress,
         Err(error) => {
@@ -1061,7 +1063,7 @@ async fn transfer(
                 expected_term: progress.term,
                 expected_revision: progress.membership_revision,
             },
-            deadline.saturating_duration_since(cellar::asyncrt::instant()),
+            deadline.saturating_duration_since(cellule::asyncrt::instant()),
         )
         .await
     {
@@ -1129,13 +1131,13 @@ async fn observe_kv_expiry(State(ingress): State<Arc<Ingress>>, headers: HeaderM
         Err(reply) => return reply,
     };
     let observed = async {
-        let scope = cellar::engine_api::kv_cell_scope("primitive/k0", 0);
+        let scope = cellule::engine_api::kv_cell_scope("primitive/k0", 0);
         let keys = [
             "case30/clock/sdk",
             "case30/clock/native",
             "case30/clock/axum",
         ];
-        let witness = cellar::raft::verification::cell_groups::kv_expiry_witness(
+        let witness = cellule::raft::verification::cell_groups::kv_expiry_witness(
             &service,
             Namespace::Kv.group()?,
             &scope,

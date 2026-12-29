@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { Plus, ExternalLink, Server } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -67,7 +67,7 @@ export function AddNodeGuide() {
         </ol>
         <a
           className="text-link flex items-center gap-2 text-sm"
-          href="https://github.com/crabbuild/cellar/blob/main/docs/13-fleet-topology.md"
+          href="https://github.com/crabbuild/cellule/blob/main/docs/13-fleet-topology.md"
           target="_blank"
           rel="noreferrer"
         >

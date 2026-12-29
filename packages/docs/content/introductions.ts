@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 // One task or guarantee per route. The header, directory and search share this copy.
 export const introductions: Record<string, string> = {
   "architecture/async-flow":
@@ -44,7 +44,7 @@ export const introductions: Record<string, string> = {
   "contribute/templates/service-contract":
     "Describe how callers identify a cell, invoke a method and recover from an uncertain outcome.",
   "deploy/embedding":
-    "Start Cellar inside your process and collect the shutdown result before your host exits.",
+    "Start Cellule inside your process and collect the shutdown result before your host exits.",
   "deploy/packaging":
     "Take one native executable from verification through rollout and keep a known version ready for rollback.",
   "deploy/security":
@@ -78,7 +78,7 @@ export const introductions: Record<string, string> = {
   "design/fleet-durability":
     "See which follower writes must finish before a reply and which uploads can finish afterward.",
   "design/http-hosting":
-    "Compare Cellar’s HTTP listener with an application-owned Axum server that forwards requests to the same runtime.",
+    "Compare Cellule’s HTTP listener with an application-owned Axum server that forwards requests to the same runtime.",
   "design/language-runtimes":
     "Follow Python, V8 and Node.js calls through a native invocation with common limits and cancellation.",
   "design/management-console":
@@ -116,7 +116,7 @@ export const introductions: Record<string, string> = {
   "examples/cloudflare-counter":
     "Keep a counter on one Cloudflare Container and check its value across requests.",
   "examples/cloudflare-sandbox-gateway":
-    "Connect Cellar to a Worker that starts and manages Cloudflare Containers.",
+    "Connect Cellule to a Worker that starts and manages Cloudflare Containers.",
   "examples/container":
     "Forward a request to an HTTP server running inside the selected cell’s container.",
   "examples/counter":
@@ -147,7 +147,7 @@ export const introductions: Record<string, string> = {
   "examples/kv":
     "Share values through a namespace, set an expiry and page through the remaining keys.",
   "examples/modal-sandbox-gateway":
-    "Deploy the Modal app that handles sandbox requests from Cellar.",
+    "Deploy the Modal app that handles sandbox requests from Cellule.",
   "examples/multi-tenant":
     "Verify the tenant before deriving an account name, then retry a credit with the same command ID.",
   "examples/native-container":
@@ -209,13 +209,13 @@ export const introductions: Record<string, string> = {
   "examples/wsecho":
     "Let a room leave memory while its WebSocket connections stay open for the next message.",
   "languages/cloudflare":
-    "Prepare the Node.js and Rust toolchains and run a Workers application through Cellar’s compatibility layer.",
+    "Prepare the Node.js and Rust toolchains and run a Workers application through Cellule’s compatibility layer.",
   "languages/previews":
     "Expose a service running in a sandbox through the preview helpers in the Cloudflare SDK.",
   "languages/r2":
     "Use an R2 binding to upload an object, read it back and delete it.",
   "languages/typescript":
-    "Define handlers and durable cells in JavaScript or TypeScript using the Cellar SDK.",
+    "Define handlers and durable cells in JavaScript or TypeScript using the Cellule SDK.",
   "operate/capacity":
     "Measure contention at the busiest cells before adding workers or machines.",
   "operate/console":
@@ -233,99 +233,99 @@ export const introductions: Record<string, string> = {
   "reference/cli": "Choose a command family and check which flags it accepts.",
   "reference/configuration":
     "Find the flag, environment variable or Rust policy that controls a node.",
-  "reference/crates/cellar":
+  "reference/crates/cellule":
     "Register a Rust cell, supply its bindings and start the host that runs it.",
-  "reference/crates/cellar-admin":
+  "reference/crates/cellule-admin":
     "Inspect fleet state in the console and trace an authenticated management request to its owner.",
-  "reference/crates/cellar-axum":
-    "Route Axum requests into Cellar from a built-in listener or a server your application already runs.",
-  "reference/crates/cellar-container":
+  "reference/crates/cellule-axum":
+    "Route Axum requests into Cellule from a built-in listener or a server your application already runs.",
+  "reference/crates/cellule-container":
     "Start, use and stop a cell-owned sandbox through the same API across supported languages.",
-  "reference/crates/cellar-container/allocations":
+  "reference/crates/cellule-container/allocations":
     "Give each build or user session a separate sandbox under the same cell.",
-  "reference/crates/cellar-container/bindings":
+  "reference/crates/cellule-container/bindings":
     "Bind multiple providers to one cell and reconcile an operation when a provider loses the reply.",
-  "reference/crates/cellar-container/cloudflare":
+  "reference/crates/cellule-container/cloudflare":
     "Deploy a Worker gateway that connects a cell to its hosted Cloudflare Container.",
-  "reference/crates/cellar-container/compatibility":
+  "reference/crates/cellule-container/compatibility":
     "Compare provider capabilities, image requirements and the ownership checks each backend enforces.",
-  "reference/crates/cellar-container/controller":
+  "reference/crates/cellule-container/controller":
     "Check group ownership at the controller so a former leader can no longer manage containers.",
-  "reference/crates/cellar-container/daytona":
+  "reference/crates/cellule-container/daytona":
     "Choose the limits for a Daytona command and exchange files with the sandbox.",
-  "reference/crates/cellar-container/docker":
+  "reference/crates/cellule-container/docker":
     "Launch the cell’s container on its current node using Docker or Podman.",
-  "reference/crates/cellar-container/e2b":
+  "reference/crates/cellule-container/e2b":
     "Send work to an E2B sandbox and retrieve the resulting files within the configured limits.",
-  "reference/crates/cellar-container/files":
+  "reference/crates/cellule-container/files":
     "Stage input files in a running container and copy the results back into the application.",
-  "reference/crates/cellar-container/managed-sandboxes":
+  "reference/crates/cellule-container/managed-sandboxes":
     "Set up the namespace launcher and worker so the operator controls which binaries can start a guest.",
-  "reference/crates/cellar-container/modal":
+  "reference/crates/cellule-container/modal":
     "Connect a cell to Modal through a gateway and bound the commands it can run.",
-  "reference/crates/cellar-container/providers":
+  "reference/crates/cellule-container/providers":
     "Implement the provider contract for a new backend and declare the operations it supports.",
-  "reference/crates/cellar-container/resource-governor":
+  "reference/crates/cellule-container/resource-governor":
     "Reserve guest memory and vCPU capacity together before starting a Linux guest.",
-  "reference/crates/cellar-container/runloop":
+  "reference/crates/cellule-container/runloop":
     "Run a command in a network-isolated Devbox and move data through the file API.",
-  "reference/crates/cellar-container/streams":
+  "reference/crates/cellule-container/streams":
     "Follow process output, reach a port inside the container or handle its outgoing HTTP requests.",
-  "reference/crates/cellar-container/supervision":
+  "reference/crates/cellule-container/supervision":
     "Reclaim hosted sandboxes even after the request, application or node that started them has gone away.",
-  "reference/crates/cellar-container/unkernel":
+  "reference/crates/cellule-container/unkernel":
     "Give a root cell a temporary shell and filesystem for a single Linux guest.",
-  "reference/crates/cellar-container/vercel":
+  "reference/crates/cellule-container/vercel":
     "Execute a bounded task in a Vercel Sandbox and read back the files it produced.",
-  "reference/crates/cellar-container/workspaces":
+  "reference/crates/cellule-container/workspaces":
     "Commit a Linux workspace, fork it or restore it from SQLite when the owner changes.",
-  "reference/crates/cellar-egress":
+  "reference/crates/cellule-egress":
     "Route outbound HTTP from a container to an application handler that supplies the response.",
-  "reference/crates/cellar-guest":
+  "reference/crates/cellule-guest":
     "Look up the native operations shared by the Python, V8 and Node.js adapters.",
-  "reference/crates/cellar-javascript":
+  "reference/crates/cellule-javascript":
     "Compare the embedded V8 and supervised Node.js paths for running JavaScript and TypeScript handlers.",
-  "reference/crates/cellar-logic":
+  "reference/crates/cellule-logic":
     "Follow an event into the decision core and inspect the state changes and effects it returns.",
-  "reference/crates/cellar-ltx":
+  "reference/crates/cellule-ltx":
     "Capture changes from a live SQLite database and reconstruct its state from a replica.",
-  "reference/crates/cellar-ltx/reference/ltx-format":
+  "reference/crates/cellule-ltx/reference/ltx-format":
     "Locate the header, page data and trailer in a version 3 LTX file and see how files fit into a bundle.",
-  "reference/crates/cellar-native":
+  "reference/crates/cellule-native":
     "Find the owned values, codecs and web types used to pass data between the host and its adapters.",
-  "reference/crates/cellar-python":
+  "reference/crates/cellule-python":
     "Implement a Python cell and connect its handlers to the native runtime.",
-  "reference/crates/cellar-python/runtime":
+  "reference/crates/cellule-python/runtime":
     "Follow a call across the CPython bridge before changing how the host manages the interpreter.",
-  "reference/crates/cellar/application":
+  "reference/crates/cellule/application":
     "Choose the storage, bindings and background tasks a handler needs for one invocation.",
-  "reference/crates/cellar/application/blob":
+  "reference/crates/cellule/application/blob":
     "Write a large object to a bucket and use its key to read it from another handler.",
-  "reference/crates/cellar/application/consensus/group-protocol":
+  "reference/crates/cellule/application/consensus/group-protocol":
     "Inspect how an entry identifies the target cell when several databases share a Raft log.",
-  "reference/crates/cellar/application/filesystem":
+  "reference/crates/cellule/application/filesystem":
     "Open and update files inside a single cell’s storage boundary.",
-  "reference/crates/cellar/durability/raft":
+  "reference/crates/cellule/durability/raft":
     "Trace a group from leader election through replication, local publication and archiving on a shared node.",
-  "reference/crates/cellar/durability/raft/archive/retention":
+  "reference/crates/cellule/durability/raft/archive/retention":
     "Track which immutable roots still have readers so collection can preserve the extents they reference.",
-  "reference/crates/cellar/durability/raft/catalog-inventory":
+  "reference/crates/cellule/durability/raft/catalog-inventory":
     "Check a namespace’s group list for gaps before the fleet admits an import.",
-  "reference/crates/cellar/durability/raft/cell-groups":
+  "reference/crates/cellule/durability/raft/cell-groups":
     "Follow one cell’s update into a newly published version of the shared group.",
-  "reference/crates/cellar/durability/raft/fleet-catalog":
+  "reference/crates/cellule/durability/raft/fleet-catalog":
     "Look up the fleet’s nodes and group placements and check which change the catalog can admit next.",
-  "reference/crates/cellar/durability/raft/fleet-catalog/imports":
+  "reference/crates/cellule/durability/raft/fleet-catalog/imports":
     "Bring an existing namespace into a fleet and account for each of its groups.",
-  "reference/crates/cellar/durability/raft/fleet-catalog/namespaces":
+  "reference/crates/cellule/durability/raft/fleet-catalog/namespaces":
     "Compare the registered namespaces with the group inventory to catch omissions.",
   "reference/glossary":
-    "Look up the meaning of a Cellar term as you read the guides.",
+    "Look up the meaning of a Cellule term as you read the guides.",
   "reference/sdk":
     "Find the public SDK entry point for a task and jump to its implementation.",
-  "reference/tools/cellar-recovery-tests":
+  "reference/tools/cellule-recovery-tests":
     "Run focused tests for archive restoration, installation and process recovery on Raft cells.",
-  "reference/tools/cellar-rpc-codegen":
+  "reference/tools/cellule-rpc-codegen":
     "Turn a Protobuf service into typed clients, handler interfaces and registration code.",
   "reference/tools/javascript":
     "Check a JavaScript or TypeScript project and bundle its entry point for a native host.",
@@ -346,11 +346,11 @@ export const introductions: Record<string, string> = {
   "reference/tools/qualification/providers":
     "Review the exact requests a provider receives and spot protocol changes in a diff.",
   "reference/tools/qualification/workerd":
-    "Run identical programs on Cellar and workerd and compare the JSON each returns.",
+    "Run identical programs on Cellule and workerd and compare the JSON each returns.",
   "reference/tools/rpc":
     "Check a typed call across four runtimes, then repeat it with a failed peer or interrupted handler.",
   "reference/tools/sandbox/cloudflare-v1":
-    "Run the published Cloudflare Sandbox SDK 1.x package against Cellar and inspect compatibility results.",
+    "Run the published Cloudflare Sandbox SDK 1.x package against Cellule and inspect compatibility results.",
   "reference/tools/sandbox/compat":
     "Test the Workers compatibility layer with published Containers and Sandbox 0.12 packages.",
   "reference/tools/sandbox/e2b":

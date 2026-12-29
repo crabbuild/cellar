@@ -48,7 +48,7 @@ Choose the weakest read that meets your consistency requirement.
 | `Linearizable` | A leader barrier and an image that covers it |
 | `LinearizableAfter` | A newer cell version, then a strong read |
 
-A replica status sample cannot establish the leader barrier. [Compare the five read paths](../../../../crates/cellar/durability/raft/cell_groups/read_authority.rs).
+A replica status sample cannot establish the leader barrier. [Compare the five read paths](../../../../crates/cellule/durability/raft/cell_groups/read_authority.rs).
 
 ## Change membership carefully
 
@@ -64,13 +64,13 @@ Run from the repository root in terminal one. The command creates a private toke
 
 ```sh
 set -e
-dir=examples/.cellar/raft-counter
+dir=examples/.cellule/raft-counter
 mkdir -p "$dir"
 if [ ! -e "$dir/http-token" ]; then
   (umask 077 && openssl rand -hex 32 > "$dir/http-token")
 fi
-fixtures=crates/cellar/transport/tcp/fixtures
-cargo run --locked -p cellar-main --bin cellar-raft-counter -- \
+fixtures=crates/cellule/transport/tcp/fixtures
+cargo run --locked -p cellule --bin cellule-raft-counter -- \
   "$dir" "$fixtures/ca.der" "$fixtures/server.der" \
   "$fixtures/key.der" "$dir/http-token"
 ```
@@ -83,7 +83,7 @@ In terminal two, run the following once against a fresh lab. Generate one client
 
 ```sh
 base=http://127.0.0.1:9901
-token=$(cat examples/.cellar/raft-counter/http-token)
+token=$(cat examples/.cellule/raft-counter/http-token)
 client=$(openssl rand -hex 16)
 until_ms=$(python3 -c 'import time; print(int(time.time()*1000)+300000)')
 write_cell() {
@@ -134,10 +134,10 @@ The first read should return 200 and value 7 in this isolated run. The second de
 Stop the manual example with Ctrl-C and wait for all six listeners to close. Run the independent [restart drill](../../../../examples/raft-counter/smoke.py) with its own empty directory. It first exercises failed startup, then checks command retries, reads and archive coverage across a restart. Its output directory contains sensitive local test state.
 
 ```sh
-cargo build --locked -p cellar-main --bin cellar-raft-counter
+cargo build --locked -p cellule --bin cellule-raft-counter
 run=$(mktemp -d)
 python3 examples/raft-counter/smoke.py \
-  target/debug/cellar-raft-counter "$run/nodes"
+  target/debug/cellule-raft-counter "$run/nodes"
 ```
 
 For a deployment review, record which nodes share a disk, power supply or availability zone. A local three-node drill can prove process behavior while all three copies still share a single machine failure domain.

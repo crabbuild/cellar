@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Audit stream obligations before retries across actual single-node process loss."""
 
@@ -425,5 +425,5 @@ if __name__ == "__main__":
         require(args.output is None,"--output is only for process qualification")
         print(json.dumps(audit_evidence(args.audit.resolve())),flush=True)
     else:
-        target = args.output or Path(tempfile.mkdtemp(prefix="cellar-stream-fault-parent-")) / "evidence"
+        target = args.output or Path(tempfile.mkdtemp(prefix="cellule-stream-fault-parent-")) / "evidence"
         exercise(args.binary.resolve(), target.resolve())

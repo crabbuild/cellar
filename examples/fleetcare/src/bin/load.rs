@@ -1,7 +1,7 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Independent open-loop client. Its executors, clocks and files belong to the
-//! measuring process, outside the Cellar application execution domain.
+//! measuring process, outside the Cellule application execution domain.
 #![allow(clippy::disallowed_methods)]
 
 use anyhow::{ensure, Context, Result};
@@ -869,7 +869,8 @@ async fn main() -> Result<()> {
         _ => anyhow::bail!("unknown client action"),
     };
     tokio::fs::write(report_path, serde_json::to_vec_pretty(&report)?).await?;
-    cellar::cli_output::Output::new(cellar::cli_output::Format::Text).line(format_args!("{report}"))
+    cellule::cli_output::Output::new(cellule::cli_output::Format::Text)
+        .line(format_args!("{report}"))
 }
 
 #[cfg(test)]

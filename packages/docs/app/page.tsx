@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 import Link from "next/link";
 import {
   ArrowRight,
@@ -114,7 +114,7 @@ export default function Home() {
             Build apps with <em>stateful cells.</em>
           </h1>
           <p>
-            Cellar runs your code in named cells, gives each cell its own SQLite
+            Cellule runs your code in named cells, gives each cell its own SQLite
             database, and handles routing and recovery.
           </p>
           <LanguageLinks />

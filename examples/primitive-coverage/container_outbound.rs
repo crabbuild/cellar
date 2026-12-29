@@ -1,17 +1,17 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Public outbound requests from the external Docker controller fixture.
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::fleet::LoadedDeployment;
-use cellar::sdk::{
+use cellule::fleet::LoadedDeployment;
+use cellule::sdk::{
     containers::{
         BindingJournal, BindingObservation, Container, ExecOptions, FilePath, StartOptions,
     },
     http::Response,
     Application, Context, Invocation, Output, Registry,
 };
-use cellar_primitive_coverage::{configuration, controller_manifest::BINDING};
+use cellule_primitive_coverage::{configuration, controller_manifest::BINDING};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -20,7 +20,7 @@ use std::sync::Arc;
 pub(crate) const SERVICE: &str = "primitive-outbound-target";
 pub(crate) const SERVICE_BINDING: &str = "EGRESS_TARGET";
 const HOST: &str = "api.example.test";
-const CA_PATH: &str = "/workspace/.cellar-egress-ca.pem";
+const CA_PATH: &str = "/workspace/.cellule-egress-ca.pem";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -77,7 +77,7 @@ pub(crate) fn application() -> Arc<dyn Application> {
 
 async fn request(context: &Context, container: &Container, https: bool) -> Result<bool> {
     let (scheme, ca) = if https {
-        ("https", "--cacert \"$CELLAR_EGRESS_CA\"")
+        ("https", "--cacert \"$CELLULE_EGRESS_CA\"")
     } else {
         ("http", "")
     };
