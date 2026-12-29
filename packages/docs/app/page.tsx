@@ -23,7 +23,8 @@ import {
   FileJson2,
   FileCode,
 } from "lucide-react";
-import { IdentityDemo, ReplicationDemo } from "@/components/home-labs";
+import { ReplicationDemo } from "@/components/home-labs";
+import { CartDemo } from "@/components/cart-demo";
 import { UseCases } from "@/components/use-cases";
 import { DiagramSources } from "@/components/diagram-sources";
 import { CellNetwork } from "@/components/cell-network";
@@ -154,7 +155,46 @@ export default function Home() {
           );
         })}
       </nav>
-      <IdentityDemo />
+      <section
+        className="wrap start-panel home-model"
+        id="cells"
+        aria-labelledby="cells-title"
+      >
+        <div>
+          <span className="eyebrow">Cell identity</span>
+          <h2 id="cells-title">Two devices, one cart.</h2>
+          <p>
+            A cell is a durable object with its own SQLite database. In{" "}
+            <code>Cart/42</code>, <code>Cart</code> is the class and{" "}
+            <code>42</code> is the name.
+          </p>
+          <p>
+            Add a book on Maya’s phone. Check her laptop, then restart the host.
+            Her book stays in the cart. Leo’s cart stays empty.
+          </p>
+        </div>
+        <CartDemo />
+        <div className="cart-more">
+          <p>
+            The same pattern gives each{" "}
+            <Link prefetch={false} href="/docs/examples/streaming/">
+              chat room
+            </Link>{" "}
+            its message count and each{" "}
+            <Link prefetch={false} href="/docs/examples/multi-tenant/">
+              account
+            </Link>{" "}
+            its balance.
+          </p>
+          <Link
+            prefetch={false}
+            className="text-link"
+            href="/docs/concepts/cells/"
+          >
+            Explore cell identity <ArrowRight size={16} />
+          </Link>
+        </div>
+      </section>
 
       <section
         className="handlers"
@@ -187,9 +227,9 @@ export default function Home() {
           <span className="eyebrow">Handlers</span>
           <h2 id="handlers-title">Write a cell handler.</h2>
           <p>
-            Two requests can reach the same counter. Rust reads and writes in
-            one transaction. The other handlers check that the value hasn’t
-            changed before saving it.
+            Try the same idea with a counter. Requests for the same name share a
+            count. Rust updates it in one transaction. The other handlers check
+            for changes before saving.
           </p>
         </HomeExamples>
       </section>

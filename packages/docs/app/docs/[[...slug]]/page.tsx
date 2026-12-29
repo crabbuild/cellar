@@ -75,7 +75,7 @@ import { CounterDemo, WritePath } from "@/components/counter";
 import { Quickstarts } from "@/components/quickstart";
 import { ReplicationSketch } from "@/components/fleet-map";
 import { CellScene } from "@/components/cell-scene";
-import { IdentityDemo } from "@/components/home-labs";
+import { BindingDemo } from "@/components/home-labs";
 import { ArticleTools, ReadingChoice } from "@/components/copy";
 export const dynamicParams = false;
 export function generateStaticParams() {
@@ -283,7 +283,7 @@ export default async function Docs({ params }: Props) {
       </p>
     </>
   ) : slug === "concepts/cells" ? (
-    <IdentityDemo inGuide />
+    <BindingDemo />
   ) : slug === "start/quickstart" ? (
     <>
       <StorageLab mode="local" />

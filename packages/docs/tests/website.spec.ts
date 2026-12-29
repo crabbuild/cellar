@@ -94,7 +94,7 @@ test("homepage links the Cellar runtime to its guides and routing demo", async (
   await hub.click();
   await expect(page).toHaveURL(/\/#cells$/);
   await expect(
-    page.locator("#cells").getByRole("button", { name: "Increment alpha" }),
+    page.locator("#cells").getByRole("button", { name: "Add book" }),
   ).toBeInViewport();
   await page.goBack();
   await expect(page.locator("#use-cases")).toBeVisible();
@@ -232,6 +232,13 @@ test("the walkthrough links to each chapter in reading order", async ({
       .locator("a")
       .evaluateAll((links) => links.map((a) => a.getAttribute("href"))),
   ).resolves.toEqual(chapters.slice(1, -2));
+  await page.evaluate(() => document.fonts.ready);
+  const linkTops = await map
+    .getByRole("link")
+    .evaluateAll((links) =>
+      links.map((link) => link.getBoundingClientRect().top),
+    );
+  expect(Math.max(...linkTops) - Math.min(...linkTops)).toBeLessThan(1);
   await map.getByRole("link", { name: "Alarms" }).click();
   await expect(page.locator("#alarms h2")).toBeInViewport();
   const alarm = page.locator("#alarms");
@@ -932,10 +939,43 @@ test("read and share language examples, expand the project and reach the exercis
   await expect(page.locator("#try-it-locally")).toBeInViewport();
 });
 
-test("route aliases to the same cell and keep the other class independent", async ({
+test("a cart follows its name across devices and host restarts", async ({
   page,
 }) => {
   await page.goto("/#cells");
+  const demo = page.locator("#cells");
+  const maya = demo.getByRole("group", { name: "Cart/42" });
+  const leo = demo.getByRole("group", { name: "Cart/43" });
+  const addBook = demo.getByRole("button", { name: "Add book" });
+  const status = demo.getByRole("status");
+  await addBook.click();
+  await demo.getByRole("radio", { name: "Maya’s laptop" }).click();
+  await expect(status).toContainText("Cart/42 with 1 book");
+  await addBook.click();
+  await expect(maya).toContainText("Book × 2");
+  await expect(leo).toContainText("Empty cart");
+
+  await demo.getByRole("radio", { name: "Leo’s phone" }).click();
+  await demo.getByRole("button", { name: "Add mug" }).click();
+  await demo.getByRole("button", { name: "Stop host" }).click();
+  await expect(addBook).toBeDisabled();
+  await expect(status).toContainText("offline");
+  await demo.getByRole("button", { name: "Start host" }).click();
+  await expect(status).toContainText("Cart/43 reopened with 1 mug");
+  await expect(leo).toContainText("SQLite · 1 item");
+  await demo.getByRole("radio", { name: "Maya’s phone" }).click();
+  await expect(status).toContainText("Cart/42 with 2 books");
+  await demo.getByRole("button", { name: "Reset" }).click();
+  await expect(maya).toContainText("Empty cart");
+  await expect(leo).toContainText("Empty cart");
+  await demo.getByRole("link", { name: "Explore cell identity" }).click();
+  await expect(page).toHaveURL(/\/docs\/concepts\/cells\/$/);
+});
+
+test("route aliases to the same cell and keep the other class independent", async ({
+  page,
+}) => {
+  await page.goto("/docs/concepts/cells/#cells");
   const model = page.locator("#cells");
   await model.getByRole("button", { name: "Increment alpha" }).click();
   await choose(page, "Binding", "COUNTER_ALIAS");
