@@ -214,6 +214,10 @@ only the vsock device. Compressed files and additional device state are
 rejected. The file contains no Cellar ownership or application data. Keep
 encrypted portable checkpoints for regular Cellar recovery.
 
+The paired release check uses the same kernel on both sides. WasmKernel
+resumes a tagged Linux process and creates a successor. Cellar then resumes
+the successor from WasmKernel's snapshot. Both raw files stay on the runner.
+
 ## Supervised process workers
 
 The [worker](../../examples/native-unkernel/worker.rs) starts a fresh process
