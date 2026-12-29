@@ -170,6 +170,11 @@ struct OpenCell {
     /// read-only answer reports what it observed only above it, and a reader
     /// on a cell no handler has written asks for no proof.
     published_position: Option<u64>,
+    /// The stored name of the actor, which never changes. Every named call
+    /// checks it.
+    actor_name: Option<String>,
+    /// A committed schema cookie, and whether that schema has sandbox objects.
+    sandbox_schema: std::cell::Cell<Option<(u64, bool)>>,
 }
 
 enum StorageBacking {
@@ -1111,6 +1116,8 @@ fn finish_open(
                 backing,
                 commits: std::cell::OnceCell::new(),
                 published_position: None,
+                actor_name: None,
+                sandbox_schema: Default::default(),
             },
         )
     });
@@ -4189,7 +4196,7 @@ pub fn list_stored_with_options(
     read_cell_kv(scope, |c| {
         let (query, parameters) =
             list_query(scope, begin, end, start_after, prefix, limit, reverse);
-        let mut statement = c.prepare(&query)?;
+        let mut statement = c.prepare_cached(&query)?;
         let rows = statement.query_map(rusqlite::params_from_iter(parameters), |row| {
             Ok((row.get(0)?, stored_value(row.get_ref(1)?)))
         })?;
@@ -4231,7 +4238,7 @@ fn list_query(
             parameters.push(Value::Text(upper_bound));
         }
     }
-    query.push_str(&format!(" ORDER BY k {order} LIMIT ?"));
+    query.push_str(&format!(" ORDER BY k {order} LIMIT +?"));
     parameters.push(Value::Integer(
         limit.unwrap_or(usize::MAX).min(i64::MAX as usize) as i64,
     ));
@@ -4576,6 +4583,13 @@ pub fn transaction<T>(
 /// actor. This is runtime identity metadata, not user storage, so deleteAll()
 /// must not remove it.
 pub fn set_actor_name(scope: &str, name: &str) -> anyhow::Result<()> {
+    if dbs(|d| {
+        let dbs = d.borrow();
+        let known = dbs.get(scope).and_then(|cell| cell.actor_name.as_deref());
+        known == Some(name)
+    }) {
+        return Ok(());
+    }
     with(scope, |connection| -> anyhow::Result<()> {
         // Named fetch/RPC supplies this on every call. Once persisted, checking
         // identity must not compete with WAL capture for SQLite's writer lock.
@@ -4596,7 +4610,16 @@ pub fn set_actor_name(scope: &str, name: &str) -> anyhow::Result<()> {
         }
         Ok(())
     })
-    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
+    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))?;
+    dbs(|d| {
+        if let Some(cell) = d.borrow_mut().get_mut(scope) {
+            // An open transaction can still undo the insert.
+            if cell.connection.is_autocommit() {
+                cell.actor_name = Some(name.to_owned());
+            }
+        }
+    });
+    Ok(())
 }
 
 pub fn get_actor_name(scope: &str) -> anyhow::Result<Option<String>> {

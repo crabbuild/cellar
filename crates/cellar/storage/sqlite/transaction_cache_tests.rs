@@ -49,6 +49,33 @@ fn bulk_storage_writes_preserve_warm_statements() -> anyhow::Result<()> {
 }
 
 #[test]
+fn warm_lists_compile_nothing() -> anyhow::Result<()> {
+    let cells = Cells::default();
+    let _installed = cells.install();
+    let directory = tempfile::tempdir()?;
+    let scope = "Counter:list-cache";
+    open(
+        scope,
+        directory.path().join("cell.sqlite").to_str().unwrap(),
+    )?;
+    for key in ["a/1", "a/2", "a/3", "b/1"] {
+        put_json(scope, key, &serde_json::json!(key))?;
+    }
+    let list = |after: Option<&str>, limit| -> anyhow::Result<Vec<String>> {
+        let rows = list_stored_with_options(scope, None, None, after, Some("a/"), limit, false)?;
+        Ok(rows.into_iter().map(|(key, _)| key).collect())
+    };
+    let compiled = with(scope, watch_compilations).unwrap();
+    assert_eq!(list(Some("a/0"), Some(1))?, ["a/1"]);
+    let warm = compiled.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(list(Some("a/1"), Some(2))?, ["a/2", "a/3"]);
+    assert_eq!(list(Some("a/2"), None)?, ["a/3"]);
+    assert_eq!(compiled.load(std::sync::atomic::Ordering::Relaxed), warm);
+    close(scope);
+    Ok(())
+}
+
+#[test]
 fn allocation_observations_preserve_warm_statements_and_sql_restrictions() -> anyhow::Result<()> {
     let cells = Cells::default();
     let _installed = cells.install();

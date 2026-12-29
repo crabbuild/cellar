@@ -310,8 +310,6 @@ pub(crate) fn claim(scope: &str, now: i64) -> Result<Option<SandboxAllocation>> 
     })
 }
 
-// Most cells have never hosted a sandbox. Reuse the statement, not its
-// result: another turn can install the first managed child or erasure intent.
 // Any sandbox object, including a lone marker or an unmarked table, must go
 // through the full recovery checks.
 fn has_sandbox_schema(connection: &Connection) -> Result<bool> {
@@ -322,12 +320,38 @@ fn has_sandbox_schema(connection: &Connection) -> Result<bool> {
         .query_row([], |row| row.get(0))?)
 }
 
+/// Whether an invocation has sandbox state to recover.
+///
+/// Every invocation asks, but most cells have never hosted a sandbox. So the
+/// answer is kept for the schema that it came from. Another turn can install the
+/// first managed child or erasure intent, which moves the schema cookie.
 pub(crate) fn recovery_needed(scope: &str) -> Result<bool> {
     require_sql_healthy(scope).map_err(anyhow::Error::msg)?;
-    with(scope, |connection| {
-        as_framework_sql(|| has_sandbox_schema(connection))
-    })
-    .ok_or_else(|| anyhow::anyhow!("sandbox parent storage is not local"))?
+    let probe = |connection: &Connection| as_framework_sql(|| has_sandbox_schema(connection));
+    let resident = dbs(|dbs| {
+        let dbs = dbs.borrow();
+        let cell = dbs.get(scope)?;
+        // A rollback gives the cookie of its transaction to the next schema.
+        if !cell.connection.is_autocommit() {
+            return None;
+        }
+        let cookie = schema_cookie(scope, &cell.connection);
+        if let Some((seen, found)) = cell.sandbox_schema.get() {
+            if seen == cookie {
+                return Some(Ok(found));
+            }
+        }
+        let found = probe(&cell.connection);
+        if let Ok(found) = &found {
+            cell.sandbox_schema.set(Some((cookie, *found)));
+        }
+        Some(found)
+    });
+    match resident {
+        Some(found) => found,
+        None => with(scope, probe)
+            .ok_or_else(|| anyhow::anyhow!("sandbox parent storage is not local"))?,
+    }
 }
 
 pub(crate) fn refresh(scope: &str) -> Result<()> {
@@ -361,6 +385,37 @@ mod tests {
             connection.execute_batch("ROLLBACK")?;
             assert!(!has_sandbox_schema(&connection)?);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_notices_a_sandbox_object_whose_cookie_a_rollback_gave_back() -> Result<()> {
+        let cells = Cells::default();
+        let _installed = cells.install();
+        let directory = tempfile::tempdir()?;
+        let scope = "Business:probe";
+        open(
+            scope,
+            directory.path().join("cell.sqlite").to_str().unwrap(),
+        )?;
+        let run = |sql| {
+            with(scope, |connection| {
+                as_framework_sql(|| connection.execute_batch(sql))
+            })
+            .unwrap()
+        };
+        let transaction =
+            |action| transaction_control(scope, action, false, "").map_err(anyhow::Error::msg);
+        assert!(!recovery_needed(scope)?);
+        transaction("start")?;
+        run("CREATE TABLE other(x)")?;
+        assert!(!recovery_needed(scope)?);
+        transaction("rollback")?;
+        run("CREATE TABLE __sys_sandbox_managed(x)")?;
+        assert!(recovery_needed(scope)?);
+        run("DROP TABLE __sys_sandbox_managed")?;
+        assert!(!recovery_needed(scope)?);
+        close(scope);
         Ok(())
     }
 }
