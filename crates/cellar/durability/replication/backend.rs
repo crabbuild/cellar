@@ -62,7 +62,7 @@ use crate::replication::StorageCredentials;
 use crate::replication::SyncWait;
 use crate::replication::{EvictionAbandon, EvictionRestoreArtifact};
 use crate::replication_dirty_cells::{DirtyCells, Rounds};
-use crate::replication_history::{history_file, CellHistory, HistoryMerges};
+use crate::replication_history::{history_file, CellHistory, HistoryMerges, ABORT_TIMEOUT};
 use crate::replication_options::{duration_ms, ReplicationOptions};
 use cellar_logic::durability::{proof_deadline, ProofProgress, ProofWait};
 use cellar_logic::history::History;
@@ -3918,14 +3918,20 @@ impl LtxRepl {
         }
         self.remove_local(cell, epoch, preserve_local);
         // A merged file can have the name of the snapshot, but another layout.
-        // It must not arrive once a successor reads single pages of it.
-        self.history_merges_ended(|stream, at| stream == cell && at == epoch)
-            .await;
+        // It should not arrive once a successor reads single pages of it. But
+        // the cell must not stay closed for as long as a slow store takes.
+        let ended = self.history_merges_ended(|stream, at| stream == cell && at == epoch);
+        if asyncrt::timeout(ABORT_TIMEOUT, ended).await.is_err() {
+            warn!(
+                event = "eviction_merge_timeout",
+                cell, epoch, "a merge of the cell's history still ends its upload"
+            );
+        }
         Ok(artifact)
     }
 
     /// Waits until no merge can add a file to the history of such a stream and
-    /// epoch. They must be closed: then a merge ends within seconds.
+    /// epoch. They must be closed: then a merge ends once the store has answered.
     async fn history_merges_ended(&self, which: impl Fn(&str, u64) -> bool) {
         if let Some(merges) = &self.history_merges {
             merges.ended(which).await;
