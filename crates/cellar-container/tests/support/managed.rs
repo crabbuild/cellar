@@ -117,7 +117,51 @@ fn exec(script: &str) -> Command {
 #[test]
 #[ignore = "requires the pinned Linux kernel and real fleet leases"]
 fn managed_sandbox_recovers_after_fencing_and_reclaims_idle_capacity() -> Result<()> {
-    with_runtimes(exercise_fleet)
+    prepare_worker()?;
+    with_runtimes(|image, core| exercise_fleet(image, core, None))
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires the companion worker, Python 3 and real fleet leases"]
+fn managed_sandbox_lost_worker_reply_after_fencing() -> Result<()> {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let worker = std::env::var_os("CELLAR_LINUX_TEST_WORKER").context("missing worker")?;
+    prepare_worker()?;
+    let dir = tempfile::tempdir()?;
+    symlink(worker, dir.path().join("worker"))?;
+    let launcher = dir.path().join("drop-reply");
+    std::fs::write(&launcher, include_bytes!("drop_worker_reply.py"))?;
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700))?;
+    with_runtimes(|image, core| exercise_fleet(image, core, Some(dir.path())))
+}
+
+fn prepare_worker() -> Result<()> {
+    let Some(worker) = std::env::var_os("CELLAR_LINUX_TEST_WORKER") else {
+        return Ok(());
+    };
+    // The companion can use a different Wasmtime feature set from this
+    // process. Compile in that binary before starting either lease clock.
+    let cache = std::env::var_os("CELLAR_LINUX_TEST_CACHE").context("missing test cache")?;
+    let output = std::process::Command::new(worker)
+        .env_clear()
+        .arg(kernel_path())
+        .arg(cache)
+        .args(["600", "--prepare", "1"])
+        .output()
+        .context("start isolated worker preparation")?;
+    ensure!(
+        output.status.success(),
+        "isolated worker preparation failed ({})",
+        output.status
+    );
+    let result: Value = serde_json::from_slice(&output.stdout)?;
+    ensure!(result["prepared"] == true);
+    cellar::note!(
+        "linux-worker-prepared already_cached={}",
+        result["already_cached"]
+    );
+    Ok(())
 }
 
 fn with_runtimes(
@@ -201,7 +245,11 @@ async fn observe_load(bucket: &Bucket, node: &str, guests: u64, provider: &Unker
     Ok(())
 }
 
-async fn exercise_fleet(image: Arc<Image>, core: tokio::runtime::Handle) -> Result<()> {
+async fn exercise_fleet(
+    image: Arc<Image>,
+    core: tokio::runtime::Handle,
+    loss: Option<&Path>,
+) -> Result<()> {
     let directory = tempfile::tempdir()?;
     let bucket = Bucket::open_dev(&directory.path().join("fleet.sqlite"))?;
     let (isolated, fault) = store_outage::Outage::wrap(&bucket)?;
@@ -276,12 +324,11 @@ async fn exercise_fleet(image: Arc<Image>, core: tokio::runtime::Handle) -> Resu
     );
     observe_load(&bucket, "sandbox-old", 1, &first).await?;
     let next = governed(image, 2, Some(policy))?;
-    // CI requires a real supervised child on the successor. Warm the private
-    // module cache before running inside the fleet's operation deadline.
+    // The optional one-shot launcher forwards all subsequent calls to the same worker.
     let worker = if let Some(path) = std::env::var_os("CELLAR_LINUX_TEST_WORKER") {
         Some(Arc::new(IsolatedWorker::new(
             "Counter",
-            path.into(),
+            loss.map_or_else(|| path.into(), |dir| dir.join("drop-reply")),
             kernel_path(),
             std::env::var_os("CELLAR_LINUX_TEST_CACHE")
                 .context("missing test cache")?
@@ -346,7 +393,7 @@ async fn exercise_fleet(image: Arc<Image>, core: tokio::runtime::Handle) -> Resu
         };
         tokio::time::timeout(Duration::from_secs(240), async {
             tokio::try_join!(
-                verify_recovery(&client, &next, original.epoch, &data, addr.port()),
+                verify_recovery(&client, &next, original.epoch, &data, addr.port(), loss),
                 serve
             )
         })
@@ -367,6 +414,7 @@ async fn verify_recovery(
     previous: u64,
     data: &[u8],
     port: u16,
+    loss: Option<&Path>,
 ) -> Result<()> {
     let recovered = client.call("project", None, Command::Inspect).await?;
     ensure!(recovered.epoch > previous && recovered.generation == 1);
@@ -384,13 +432,50 @@ async fn verify_recovery(
     let download = || Command::Download {
         path: "/tmp/item".into(),
     };
-    let restored = client.call("project", current, download()).await?;
+    if let Some(directory) = loss {
+        let error = client
+            .call(
+                "project",
+                current,
+                Command::Upload {
+                    path: "/tmp/item".into(),
+                    base64: STANDARD.encode(b"unacknowledged"),
+                },
+            )
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        ensure!(
+            message.starts_with("500") && message.contains("worker disconnected"),
+            "{error:#}"
+        );
+        ensure!(
+            directory.join("discarded").is_file(),
+            "worker never completed the upload"
+        );
+        let usage = next.resource_usage().unwrap();
+        ensure!(
+            usage.guests == 0
+                && usage.vcpus == 0
+                && usage.memory_bytes == 0
+                && usage.checkpoint_bytes == 0,
+            "{usage:?}"
+        );
+        let head = client.call("project", current, Command::Inspect).await?;
+        ensure!(!head.resident && head.generation == recovered.generation);
+    }
+    let restored = client
+        .call("project", current, download())
+        .await
+        .context("download committed bytes on the new owner")?;
+    ensure!(restored.generation == recovered.generation);
     ensure!(
         matches!(restored.result, Outcome::File { base64 } if STANDARD.decode(&base64)? == data)
     );
     let tested = client
         .call("project", current, exec("test ! -e /tmp/stale; uname -s"))
-        .await?;
+        .await
+        .context("resume the gateway on the new owner")?;
     ensure!(tested.generation == 2);
     let Outcome::Executed {
         exit_code,
@@ -401,7 +486,10 @@ async fn verify_recovery(
         anyhow::bail!("missing execution result");
     };
     ensure!(exit_code == 0 && STANDARD.decode(stdout_base64)? == b"Linux\n");
-    let fork = client.call("branch", current, download()).await?;
+    let fork = client
+        .call("branch", current, download())
+        .await
+        .context("read the recovered fork")?;
     ensure!(
         matches!(fork.result, Outcome::File { base64 } if STANDARD.decode(&base64)? == b"branch\n")
     );
@@ -416,7 +504,10 @@ async fn verify_recovery(
         .await?;
     ensure!(fork.generation == 1 && !fork.resident);
     let fetch = format!("wget -T 10 -qO /tmp/item http://lease.test:{port}/proof");
-    let fetched = client.call("proof", current, exec(&fetch)).await?;
+    let fetched = client
+        .call("proof", current, exec(&fetch))
+        .await
+        .context("fetch the successor proof")?;
     ensure!(
         matches!(fetched.result, Outcome::Executed { exit_code: 0, .. })
             && fetched.generation == 2
@@ -456,7 +547,7 @@ async fn verify_recovery(
             && load.forks == 1
             && load.sandbox_fenced == 4
             && load.sandbox_nonzero == 1
-            && load.sandbox_errors == 0
+            && load.sandbox_errors == u64::from(loss.is_some())
             && load.sandbox_dropped == 0,
         "{load:?}"
     );

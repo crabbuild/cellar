@@ -84,7 +84,10 @@ impl Pipes {
         let receive = async move {
             let mut remaining = self.download.as_ref().map_or(self.limit, |(n, _)| *n);
             loop {
-                let tag = stdout.read_u8().await?;
+                let tag = stdout
+                    .read_u8()
+                    .await
+                    .context("Linux worker disconnected before completing its output")?;
                 if tag == 0 {
                     break;
                 }
