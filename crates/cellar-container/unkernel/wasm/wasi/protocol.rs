@@ -16,6 +16,7 @@ const WRITE: u32 = 18;
 pub(super) const IO: usize = 64 << 10;
 
 pub(super) trait Duplex: AsyncRead + AsyncWrite + Send + Unpin {}
+
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Duplex for T {}
 
 pub(super) struct Process {

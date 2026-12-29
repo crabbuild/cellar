@@ -2,6 +2,7 @@
 
 //! A wasm32 Preview 1 command. Copy one binary read to both output
 //! descriptors then exit with status 7. No WAT parser or guest toolchain.
+
 pub fn echo() -> Vec<u8> {
     command(false)
 }
