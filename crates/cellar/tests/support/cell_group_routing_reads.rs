@@ -5,6 +5,7 @@ use super::read_gate as gate;
 use super::*;
 use crate::storage_fault;
 use cellar::raft::hosting::RaftCellsOperator;
+use cellar::raft::verification::cell_groups::CellGroupStatus;
 use futures_util::{future::BoxFuture, FutureExt};
 use std::sync::atomic::AtomicU64;
 
@@ -357,6 +358,39 @@ impl Drill<'_> {
         Ok(())
     }
 
+    /// Run `work` and hold the first log sync of the gated voter that starts
+    /// while its group's status is `selected`. Archive and other engine metadata
+    /// also sync that log, so its next sync need not belong to `work`.
+    async fn hold_sync(
+        &self,
+        work: impl std::future::Future<Output = Result<()>>,
+        selected: impl Fn(&CellGroupStatus) -> bool,
+    ) -> Result<storage_fault::Release> {
+        let group = RaftCellsOperator::new(&self.cluster.managed.hosts[0])
+            .group(self.cluster.managed.history)?;
+        let (candidates, mut syncing) = tokio::sync::mpsc::unbounded_channel();
+        *self.filesystem.sync_when.lock().unwrap() = Some(Arc::new(move || {
+            let (reply, answer) = std::sync::mpsc::sync_channel(1);
+            if candidates.send(reply).is_err() {
+                return false;
+            }
+            answer.recv().unwrap_or(false)
+        }));
+        let sync = self.filesystem.arm(storage_fault::HOLD_SYNC);
+        let held = async {
+            loop {
+                cellar::asyncrt::select! {
+                    _ = self.filesystem.entered.notified() => return Ok::<_, anyhow::Error>(()),
+                    Some(reply) = syncing.recv() => {
+                        let _ = reply.send(selected(&group.status().await?));
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(TIMEOUT, async { tokio::try_join!(work, held) }).await??;
+        Ok(sync)
+    }
+
     async fn prequeued(
         &self,
         ingress: Ingress,
@@ -379,12 +413,15 @@ impl Drill<'_> {
             .controller
             .ordinary;
         ensure!(ordinary.items == 0 && ordinary.max_items == 2);
-        let sync = self.filesystem.arm(storage_fault::HOLD_SYNC);
-        RaftCellsOperator::new(&self.cluster.managed.hosts[1])
-            .group(self.cluster.managed.history)?
-            .transfer_leader(MemberId::new(1)?)
-            .await?;
-        tokio::time::timeout(TIMEOUT, self.filesystem.entered.notified()).await?;
+        let leader = RaftCellsOperator::new(&self.cluster.managed.hosts[1])
+            .group(self.cluster.managed.history)?;
+        let sync = self
+            .hold_sync(
+                async { Ok(leader.transfer_leader(MemberId::new(1)?).await?) },
+                |status| status.term > old_term,
+            )
+            .await
+            .context("hold a log sync of the handoff")?;
         let held_status = RaftCellsOperator::new(self.host())
             .group(self.cluster.managed.history)?
             .status()
