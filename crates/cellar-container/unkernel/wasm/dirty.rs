@@ -84,7 +84,7 @@ pub(super) fn instrument(
     body: wasmparser::FunctionBody<'_>,
     params: u32,
     marks: Marks,
-    code: &mut wasm_encoder::CodeSection,
+    code: &mut impl super::rewrite::Bodies,
 ) -> Result<()> {
     let original = body.as_bytes();
     // Full scans only need the wait32 timeout rewrite. An atomic opcode
