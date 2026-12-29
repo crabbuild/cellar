@@ -132,11 +132,10 @@ fn frozen_base_and_overlays_charge_the_last_backing_reference() -> Result<()> {
     let delta = base.difference(&decode(&data)?)?;
     let patched = base.apply(&delta)?;
     let second = base.apply(&delta)?;
-    // The base and the encoded delta are shared. Each merged view owns
-    // its own changed run, and keeps the original mapping alive.
-    assert_eq!(saved(), size + 3 * 4096);
+    // Both views retain the exact same base and one changed page.
+    assert_eq!(saved(), size + 4096);
     drop((base, delta, second));
-    assert_eq!(saved(), size + 2 * 4096);
+    assert_eq!(saved(), size + 4096);
     let mut recovered = Vec::new();
     patched.encode(&mut recovered)?;
     assert_eq!(recovered, data);
@@ -163,5 +162,58 @@ fn refusing_freeze_preserves_the_original_sparse_state() -> Result<()> {
     assert_eq!(recovered, data);
     drop(memory);
     assert!(a.host.state.lock().unwrap().cells.is_empty());
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn cow_delta_fits_an_exact_budget_and_keeps_zeroes() -> Result<()> {
+    let a = account(RuntimeLimits::default().checkpoint_memory_mib(1))?;
+    let used = || a.host.state.lock().unwrap().usage.checkpoint_bytes;
+    let size = 512 << 10;
+    let original = vec![1; size];
+    let mut base = Memory::decode(&mut original.as_slice(), size, Some(a.clone()))?;
+    base.freeze()?;
+    let mut data = vec![7; size];
+    data[4096..8192].fill(0);
+    // Simulate reopening an authenticated delta. The original and its
+    // full-width patch fill the budget before either fork is opened.
+    let current = Memory::decode(&mut data.as_slice(), size, None)?;
+    let delta = base.difference(&current)?;
+    assert_eq!(used(), 2 * size);
+    let first = base.apply(&delta)?;
+    let second = base.apply(&delta)?;
+    assert_eq!(used(), 2 * size);
+    drop((delta, base, first));
+    assert_eq!(used(), 2 * size);
+    let mut recovered = Vec::new();
+    second.encode(&mut recovered)?;
+    assert_eq!(recovered, data);
+    drop(second);
+    assert_eq!(used(), 0);
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_foreign_delta_cannot_lend_its_reservation() -> Result<()> {
+    let a = account(RuntimeLimits::default().checkpoint_memory_mib(1))?;
+    let b = Account {
+        host: a.host.clone(),
+        scope: "b".into(),
+    };
+    let size = 4096;
+    let mut base = Memory::decode(&mut &[1; 4096][..], size, Some(a.clone()))?;
+    base.freeze()?;
+    let foreign = Memory::decode(&mut &[2; 4096][..], size, Some(b.clone()))?;
+    let merged = base.apply(&foreign)?;
+    assert_eq!(merged, foreign);
+    drop(foreign);
+    let state = a.host.state.lock().unwrap();
+    assert_eq!(state.cells[&a.scope].bytes, 2 * size);
+    assert!(state.cells.get(&b.scope).is_none_or(|cell| cell.bytes == 0));
+    drop(state);
+    drop((merged, base));
+    assert_eq!(a.host.state.lock().unwrap().usage.checkpoint_bytes, 0);
     Ok(())
 }

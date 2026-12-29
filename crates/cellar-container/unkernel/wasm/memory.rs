@@ -424,15 +424,22 @@ impl Memory {
         ensure!(self.size == delta.size, "checkpoint memory size mismatch");
         // Splice changed runs into the immutable view. Untouched intervals
         // share the backing, even when a patch splits a run in the middle.
+        // A COW restore already retains the complete delta, including
+        // explicit zeroes. Slice that same charged allocation for the
+        // nonzero view. Never retain another cell's reservation.
+        let share = self.overlay.is_empty()
+            && self.image.is_some()
+            && match (&self.account, &delta.account) {
+                (Some(base), Some(patch)) => base.same_budget(patch),
+                (None, None) => true,
+                _ => false,
+            };
         let mut runs = Vec::new();
         let mut cursor = 0;
         let mut base = self.runs.iter().peekable();
-        for (start, patch) in delta
-            .runs
-            .iter()
-            .map(|(at, b)| (*at, b.as_ref()))
-            .chain([(self.size, &[][..])])
-        {
+        let end = (self.size, Bytes::new());
+        for (start, patch) in delta.runs.iter().chain([&end]) {
+            let start = *start;
             while let Some((at, bytes)) = base.peek() {
                 if *at >= start {
                     break;
@@ -448,11 +455,18 @@ impl Memory {
                 }
                 base.next();
             }
-            retain_pages(&mut runs, &self.account, start, patch)?;
+            if share {
+                nonzero(start, patch, &mut |at, bytes| {
+                    runs.push((at, patch.slice_ref(bytes)));
+                    Ok(())
+                })?;
+            } else {
+                retain_pages(&mut runs, &self.account, start, patch)?;
+            }
             cursor = start + patch.len();
         }
         let mut merged = Self::new(self.size, runs, self.account.clone());
-        if self.overlay.is_empty() && self.image.is_some() {
+        if share {
             merged.image = self.image.clone();
             merged.overlay = delta.runs.clone();
         }

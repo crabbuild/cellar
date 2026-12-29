@@ -278,6 +278,10 @@ pub(in crate::unkernel) struct Account {
 }
 
 impl Account {
+    pub(in crate::unkernel) fn same_budget(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.host, &other.host) && self.scope == other.scope
+    }
+
     fn check(&self, state: &State, add: Allocation) -> Result<(), ResourceLimit> {
         let l = self.host.limits;
         let u = state.usage;

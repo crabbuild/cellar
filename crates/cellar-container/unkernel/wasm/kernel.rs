@@ -104,7 +104,9 @@ impl Image {
     /// Optimize the portable kernel for recurring CPU-intensive work. Wasmtime
     /// compiles functions serially on a cache miss. The first load can take
     /// longer. Use a trusted private directory as for `compile_cached`.
-    /// This does not limit parallel execution of guest tasks after compilation.
+    /// The compiled kernel omits per-instruction source locations and optional
+    /// native unwind tables. Wasm trap frames and epoch interruption remain
+    /// enabled. Guest tasks may still execute in parallel after compilation.
     pub fn compile_cached_serial(
         bytes: &[u8],
         directory: &std::path::Path,
@@ -286,6 +288,13 @@ impl Image {
         } else {
             None
         };
+        if profile == Profile::Serial {
+            // Keep function-level traps, but avoid building a PC-to-source
+            // map for the rewritten kernel. Windows requires unwind tables.
+            config.generate_address_map(false);
+            #[cfg(not(target_os = "windows"))]
+            config.native_unwind_info(false);
+        }
         config.cache(cache.clone());
         let engine = Engine::new(&config)?;
         // A hardware guest must never consume the portable profile's rewrite.
