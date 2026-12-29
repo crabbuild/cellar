@@ -153,9 +153,13 @@ pub(crate) async fn outbox(
             &body.operation_id,
         )
         .await;
-    if let Some(operation) = operation.as_mut() {
-        console.audit.finish(operation, receipt_state(&result))?;
-    }
+    let result = match operation.as_mut() {
+        Some(operation) => {
+            let status = receipt_state(&result);
+            console.audit.record(operation, status, result)
+        }
+        None => result,
+    };
     if let (Some(id), Ok(receipt)) = (status_id, &result) {
         if receipt.get("state").is_some() {
             reconcile_lifecycle(&console, &principal, &fleet, &id, &target, receipt, false)?;
@@ -249,9 +253,13 @@ pub(crate) async fn stream(
         )
         .await
         .and_then(|reply| stream_read_view(reply, read_payloads));
-    if let Some(operation) = operation.as_mut() {
-        console.audit.finish(operation, receipt_state(&result))?;
-    }
+    let result = match operation.as_mut() {
+        Some(operation) => {
+            let status = receipt_state(&result);
+            console.audit.record(operation, status, result)
+        }
+        None => result,
+    };
     if let (Some(id), Ok(receipt)) = (status_id, &result) {
         if retirement_status {
             reconcile_lifecycle(&console, &principal, &fleet, &id, &target, receipt, true)?;

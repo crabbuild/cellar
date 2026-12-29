@@ -73,6 +73,7 @@ and the reply carries the audit record instead.
 | Cron | Schedules, recent runs | Change or disable a schedule |
 | Events | Outboxes, streams, subscriptions | Retry, pause, resume, reset, retire |
 | Raft cell groups | Voters, placement, operations | [Fleet operations](multi-raft/fleet-operations.md) |
+| Operation log | Who changed what, when, and what became of it | Nothing. Search it, or export it as CSV |
 
 The console cannot start a machine, delete a cell, move a cell to a node that you
 choose, or remove a node by erasing its records.
@@ -107,10 +108,18 @@ because it can return rows.
 | Concurrent edit | A KV save fails if the key changed after you opened it. |
 | Wrong target | Node controls name the process they were shown for. A restarted node refuses them. |
 | Acceptance | `accepted` means that a node took the request. Only a final receipt means that the work is done. |
+| Change under way | The page says so until the result arrives. A change that fails after the operator left the page is reported on the page they are on. |
+| Lost reply | The page says that the outcome is not known, links to the operation log, and never calls the change a failure. A Raft request stays on its page, ready to retry unchanged. |
+| Failed read | The page says that it could not load, and names the records that it could not read. It never shows a gap as an empty fleet. |
+| Auto-refresh | Off until you choose it. It repeats only fleet records, so an open page never starts a cold cell. |
 | Credentials | The browser keeps the token in memory only. The console stores a hash. |
+| Refused token | The page asks you to sign in again and keeps your drafts. It repeats no change. |
+| Unsaved work | A refused change keeps its draft. Signing out asks before a draft, or a Raft request with an unknown outcome, is lost. |
+| Private names | KV keys, object keys, file paths and SQL never appear in an address, in the browser's history or in the operation log. Cell names and workflow instance IDs do. |
 
-Before a destructive change, the browser asks you to confirm it. That protects you
-from a slip. The permission check on the server is the security boundary.
+Before a change, the browser asks you to confirm it, and names the fleet, its environment
+and the exact target. To purge a queue, you also type its name. That protects you from a
+slip. The permission check on the server is the security boundary.
 
 ## Deployment
 
@@ -125,6 +134,8 @@ from a slip. The permission check on the server is the security boundary.
   it behind TLS.
 - Give it a bucket credential of its own, and network access to the nodes' internal
   listeners.
+- Probe `/.well-known/cellar/health`, and stop the process with SIGTERM. It then records
+  the outcome of the changes that are under way.
 - Anyone with `data_read` can see customer data. Grant it as you would grant access to
   the database.
 

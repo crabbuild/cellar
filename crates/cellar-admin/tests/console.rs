@@ -1,5 +1,8 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
+// The built app, its configuration and the console process are outside every cell.
+#![allow(clippy::disallowed_methods)]
+
 use axum::{
     body::Body,
     http::{Request, StatusCode},
@@ -431,19 +434,7 @@ async fn cron_writes_require_configuration_permission_before_application_lookup(
 #[tokio::test]
 async fn cron_api_persists_acceptance_and_deduplicates_without_repeating_the_write() {
     let (dir, app, domain) = fixture().await;
-    domain.run(async {
-        let store = cellar::dev::open_local_bucket(&dir.path().join("alpha.sqlite")).unwrap();
-        let config: cellar::native_deploy::ApplicationConfig = serde_json::from_value(json!({"script_name":"scheduler","application_version":"v1","crons":["0 * * * *"]})).unwrap();
-        let manifest = config.manifest(vec![cellar::protocol::NativeArtifact {
-            target: cellar::native_deploy::current_target().into(), sha256: "a".repeat(64), bytes: 1,
-        }]).unwrap();
-        let prefix = format!("deploy/scheduler/{}", manifest.version);
-        store.put(&format!("{prefix}/manifest.json"), serde_json::to_vec(&manifest).unwrap()).await.unwrap();
-        let pointer = json!({"script_name":"scheduler","version":manifest.version,"prefix":prefix,"rollout":{"percent":100}});
-        for key in ["deploy/scheduler/current.json", "deploy/current.json"] {
-            store.put(key,serde_json::to_vec(&pointer).unwrap()).await.unwrap();
-        }
-    }).await.unwrap();
+    domain.run(publish_scheduler(&dir)).await.unwrap();
     let path = "/api/v1/fleets/alpha/applications/scheduler/cron";
     let (_, before) = get(&app, path).await;
     let mut body = json!({"operation_id":"save-cron","deployment_revision":before["deployment_revision"],"expected_revision":null,"expressions":[]});
@@ -497,6 +488,44 @@ async fn cron_api_persists_acceptance_and_deduplicates_without_repeating_the_wri
     assert_eq!(get(&app, path).await.1["revision"], after["revision"]);
     let (_, operations) = get(&app, "/api/v1/fleets/alpha/operations").await;
     assert_eq!(operations["items"].as_array().unwrap().len(), 2);
+    domain.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_change_whose_result_cannot_be_recorded_is_never_reported_as_refused() {
+    let (dir, app, domain) = fixture().await;
+    domain.run(publish_scheduler(&dir)).await.unwrap();
+    let path = "/api/v1/fleets/alpha/applications/scheduler/cron";
+    let (_, before) = get(&app, path).await;
+    // The console can still record what it is about to do, but not what came of it.
+    rusqlite::Connection::open(dir.path().join("audit.sqlite"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER full BEFORE UPDATE ON operations
+            BEGIN SELECT RAISE(ABORT, 'the disk is full'); END",
+        )
+        .unwrap();
+    let mut change = json!({"operation_id":"save-cron","deployment_revision":before["deployment_revision"],
+        "expected_revision":null,"expressions":["30 * * * *"]});
+    let (status, reply) = event_request(&app, path, CONFIGURE_TOKEN, change.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let error = reply["error"].as_str().unwrap();
+    assert!(error.contains("The change was sent"), "{error}");
+    assert!(error.contains("the disk is full"), "{error}");
+    assert_eq!(reply["operation"]["status"], "outcome_unknown");
+    // It did happen, and the log leads the operator to it.
+    assert_eq!(
+        get(&app, path).await.1["expressions"],
+        json!(["30 * * * *"])
+    );
+    let (_, log) = get(&app, "/api/v1/fleets/alpha/operations").await;
+    assert_eq!(log["items"][0]["status"], "outcome_unknown");
+    // A change that failed by itself, here on a stale revision, keeps its own reason.
+    change["operation_id"] = json!("stale-cron");
+    let (_, reply) = event_request(&app, path, CONFIGURE_TOKEN, change).await;
+    let error = reply["error"].as_str().unwrap();
+    assert!(error.contains("configuration changed"), "{error}");
+    assert!(error.contains("the disk is full"), "{error}");
     domain.shutdown().await;
 }
 
@@ -687,22 +716,69 @@ async fn invalid_conditional_kv_inputs_are_rejected_before_dispatch_or_audit() {
     domain.shutdown().await;
 }
 
+/// Publishes `scheduler`, which runs hourly, as the primary application of `alpha`.
+async fn publish_scheduler(dir: &tempfile::TempDir) {
+    let store = cellar::dev::open_local_bucket(&dir.path().join("alpha.sqlite")).unwrap();
+    let config: cellar::native_deploy::ApplicationConfig = serde_json::from_value(
+        json!({"script_name":"scheduler","application_version":"v1","crons":["0 * * * *"]}),
+    )
+    .unwrap();
+    let artifact = cellar::protocol::NativeArtifact {
+        target: cellar::native_deploy::current_target().into(),
+        sha256: "a".repeat(64),
+        bytes: 1,
+    };
+    let manifest = config.manifest(vec![artifact]).unwrap();
+    let prefix = format!("deploy/scheduler/{}", manifest.version);
+    let pointer = json!({"script_name":"scheduler","version":manifest.version,"prefix":prefix,"rollout":{"percent":100}});
+    let manifest = serde_json::to_vec(&manifest).unwrap();
+    store
+        .put(&format!("{prefix}/manifest.json"), manifest)
+        .await
+        .unwrap();
+    for key in ["deploy/scheduler/current.json", "deploy/current.json"] {
+        store
+            .put(key, serde_json::to_vec(&pointer).unwrap())
+            .await
+            .unwrap();
+    }
+}
+
+/// Publishes the application `app` to the fleet `alpha`. No node runs it, so a change
+/// is recorded and then finds nobody to make it.
+async fn publish(dir: &tempfile::TempDir, bindings: Value) {
+    let store = cellar::dev::open_local_bucket(&dir.path().join("alpha.sqlite")).unwrap();
+    let config: cellar::native_deploy::ApplicationConfig = serde_json::from_value(
+        json!({"script_name":"app", "application_version":"v1", "bindings":bindings}),
+    )
+    .unwrap();
+    let artifact = cellar::protocol::NativeArtifact {
+        target: cellar::native_deploy::current_target().into(),
+        sha256: "a".repeat(64),
+        bytes: 1,
+    };
+    let manifest = config.manifest(vec![artifact]).unwrap();
+    let prefix = format!("deploy/app/{}", manifest.version);
+    let current = json!({"script_name":"app","version":manifest.version,"prefix":prefix,"rollout":{"percent":100}});
+    for (path, body) in [
+        (
+            format!("{prefix}/manifest.json"),
+            serde_json::to_vec(&manifest),
+        ),
+        (
+            "deploy/app/current.json".into(),
+            serde_json::to_vec(&current),
+        ),
+    ] {
+        store.put(&path, body.unwrap()).await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn conditional_kv_drafts_cannot_cross_a_rebound_namespace() {
     let (dir, app, domain) = fixture().await;
-    domain.run(async {
-        let store = cellar::dev::open_local_bucket(&dir.path().join("alpha.sqlite")).unwrap();
-        let config: cellar::native_deploy::ApplicationConfig = serde_json::from_value(json!({
-            "script_name":"app", "application_version":"v1",
-            "bindings":[{"type":"kv","name":"KV","id":"namespace-b"}]
-        })).unwrap();
-        let manifest = config.manifest(vec![cellar::protocol::NativeArtifact {
-            target: cellar::native_deploy::current_target().into(), sha256:"a".repeat(64), bytes:1,
-        }]).unwrap();
-        let prefix = format!("deploy/app/{}", manifest.version);
-        store.put(&format!("{prefix}/manifest.json"), serde_json::to_vec(&manifest).unwrap()).await.unwrap();
-        store.put("deploy/app/current.json", serde_json::to_vec(&json!({"script_name":"app","version":manifest.version,"prefix":prefix,"rollout":{"percent":100}})).unwrap()).await.unwrap();
-    }).await.unwrap();
+    let bindings = json!([{"type":"kv","name":"KV","id":"namespace-b"}]);
+    domain.run(publish(&dir, bindings)).await.unwrap();
     for command in [
         json!({"action":"kv_get","key":"key"}),
         json!({"action":"kv_edit","key":"key","edit":{"value_base64":"AA==","tag":"bytes","metadata":null,"expiration":{"mode":"never"},"condition":{"revision":"1"}}}),
@@ -1038,4 +1114,237 @@ async fn protected_fleet_retirement_needs_a_separate_grant() {
         event_request(&app, endpoint, CONFIGURE_TOKEN, json!({"action":"status"})).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     domain.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_log_names_the_exact_queue_and_workflow_change() {
+    let (dir, app, domain) = fixture().await;
+    let bindings = json!([
+        {"type":"queue","name":"JOBS","queue":"jobs"},
+        {"type":"workflow","name":"REPORTS","workflow_name":"reports","class_name":"Report"}
+    ]);
+    domain.run(publish(&dir, bindings)).await.unwrap();
+    let act = async |id: &str, binding: &str, command: Value| {
+        event_request(
+            &app,
+            "/api/v1/fleets/alpha/resources/action",
+            "editor-test-token-with-32-or-more-bytes",
+            json!({"application":"app","binding":binding,"operation_id":id,"command":command}),
+        )
+        .await
+    };
+    let workflow = |instance: &str| {
+        json!({"action":"workflow","instance":instance,"expected_generation":"run-1",
+            "command":{"operation":"terminate","rollback":true}})
+    };
+    let purge = json!({"action":"queue","operation":"purge","limit":100});
+    for (id, binding, command, action, target) in [
+        ("purge-1", "JOBS", purge, "queue_purge", "app/JOBS"),
+        (
+            "end-1",
+            "REPORTS",
+            workflow("order-42"),
+            "workflow_terminate",
+            "app/REPORTS/order-42",
+        ),
+    ] {
+        let (status, reply) = act(id, binding, command).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert!(reply["error"].is_string());
+        assert_eq!(reply["operation"]["action"], action);
+        assert_eq!(reply["operation"]["target"], target);
+        assert_eq!(reply["operation"]["status"], "outcome_unknown");
+    }
+    // A read leaves no record, and neither does an ID that no instance can have.
+    let read = json!({"action":"queue","operation":"info","limit":100});
+    assert_eq!(
+        act("read-1", "JOBS", read).await.1["operation"],
+        json!(null)
+    );
+    for instance in ["", "a/b", "two words", &"a".repeat(257)] {
+        let (status, _) = act("end-2", "REPORTS", workflow(instance)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    let (_, log) = get(&app, "/api/v1/fleets/alpha/operations").await;
+    assert_eq!(log["items"].as_array().unwrap().len(), 2);
+    domain.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_operation_log_is_paged_filtered_and_kept_inside_the_fleet() {
+    let (dir, app, domain) = fixture().await;
+    let audit = AuditStore::open(&dir.path().join("audit.sqlite")).unwrap();
+    for index in 0..120 {
+        let id = format!("change-{index:03}");
+        let target = format!("app/JOBS/{index:03}");
+        audit
+            .begin(&id, "alpha", "editor", &target, "queue_purge", "hash")
+            .unwrap();
+    }
+    audit
+        .begin("hidden", "beta", "editor", "app/DB", "sql", "hash")
+        .unwrap();
+    let log = "/api/v1/fleets/alpha/operations";
+    let (status, first) = get(&app, log).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["items"].as_array().unwrap().len(), 100);
+    assert_eq!(first["coverage"], "partial");
+    assert_eq!(first["counts"], json!({"outcome_unknown": 120}));
+    assert!(first["observed_at"].is_u64());
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let (_, last) = get(&app, &format!("{log}?cursor={cursor}")).await;
+    assert_eq!(last["items"].as_array().unwrap().len(), 20);
+    assert_eq!(last["next_cursor"], json!(null));
+    let ids: std::collections::BTreeSet<_> = [&first, &last]
+        .into_iter()
+        .flat_map(|page| page["items"].as_array().unwrap())
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 120);
+    assert!(!ids.contains("hidden"));
+
+    let (_, found) = get(&app, &format!("{log}?search=JOBS/007&limit=5")).await;
+    assert_eq!(found["items"][0]["id"], "change-007");
+    assert_eq!(found["coverage"], "complete");
+    let (_, none) = get(&app, &format!("{log}?status=succeeded,failed")).await;
+    assert_eq!(none["items"], json!([]));
+    assert_eq!(none["counts"], json!({"outcome_unknown": 120}));
+
+    for refused in ["limit=0", "limit=101", "cursor=nowhere", "within_ms=-1"] {
+        let (status, _) = get_as(&app, &format!("{log}?{refused}"), TOKEN).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    }
+    for path in [log, "/api/v1/fleets/beta/operations"] {
+        let editor = "editor-test-token-with-32-or-more-bytes";
+        assert_eq!(get_as(&app, path, editor).await.0, StatusCode::FORBIDDEN);
+    }
+    domain.shutdown().await;
+}
+
+async fn get_as(app: &Router, path: &str, token: &str) -> (StatusCode, String) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(path)
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+#[tokio::test]
+async fn browsers_keep_hashed_files_and_always_ask_for_the_page() {
+    let (dir, app, domain) = fixture().await;
+    let assets = dir.path().join("assets");
+    std::fs::create_dir_all(assets.join("assets")).unwrap();
+    std::fs::write(assets.join("index.html"), "<!doctype html>").unwrap();
+    std::fs::write(assets.join("cellar.svg"), "<svg/>").unwrap();
+    std::fs::write(assets.join("assets/index-Ab12.js"), "export {}").unwrap();
+    for (path, status, cache) in [
+        (
+            "/assets/index-Ab12.js",
+            StatusCode::OK,
+            Some("public, max-age=31536000, immutable"),
+        ),
+        ("/", StatusCode::OK, Some("no-cache")),
+        ("/index.html", StatusCode::OK, Some("no-cache")),
+        ("/cellar.svg", StatusCode::OK, Some("no-cache")),
+        // The app answers its own addresses, even one that looks like a folder.
+        ("/fleets/alpha/overview", StatusCode::OK, Some("no-cache")),
+        ("/assets/gone", StatusCode::OK, Some("no-cache")),
+        // A file of an older version must not turn into the page.
+        ("/assets/index-Old1.js", StatusCode::NOT_FOUND, None),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{path}");
+        let header = response.headers().get("cache-control");
+        assert_eq!(header.map(|value| value.to_str().unwrap()), cache, "{path}");
+    }
+    domain.shutdown().await;
+}
+
+/// Starts the shipped binary, and stops it the way that a service manager does.
+#[cfg(unix)]
+#[test]
+fn the_process_reports_health_and_stops_cleanly_on_sigterm() {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+
+    struct Running(std::process::Child);
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("console.json");
+    std::fs::write(
+        &config,
+        json!({
+            "listen":"127.0.0.1:0", "assets":"assets", "audit":"audit.sqlite", "origins":[],
+            "fleets":[{"id":"local","name":"Local","environment":"Test","local_store":"objects.sqlite"}],
+            "users":[{"id":"ada","token_env":"CONSOLE_TEST_TOKEN","grants":{"local":["metadata_read"]}}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut process = Running(
+        Command::new(env!("CARGO_BIN_EXE_cellar-dashboard"))
+            .arg("--config")
+            .arg(&config)
+            .env("CONSOLE_TEST_TOKEN", TOKEN)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut log = BufReader::new(process.0.stderr.take().unwrap());
+    let mut line = String::new();
+    log.read_line(&mut line).unwrap();
+    let address = line.trim().rsplit_once("http://").expect(&line).1;
+
+    // No token: a probe must not need a credential, and learns nothing else.
+    let mut connection = std::net::TcpStream::connect(address).unwrap();
+    connection
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    write!(
+        connection,
+        "GET /.well-known/cellar/health HTTP/1.1\r\nhost: {address}\r\nconnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut reply = String::new();
+    connection.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(reply.ends_with("{\"ok\":true}"), "{reply}");
+
+    let signalled = Command::new("kill")
+        .args(["-TERM", &process.0.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(signalled.success());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = process.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "still running after SIGTERM");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "{status}");
 }

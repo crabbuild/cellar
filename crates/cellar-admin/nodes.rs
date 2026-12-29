@@ -98,10 +98,9 @@ pub(crate) async fn action(
     let result = client
         .node_action(&node, &request.generation, request.action)
         .await;
-    if let Some(operation) = &mut operation {
-        console.audit.finish(
-            operation,
-            if result
+    let result = match &mut operation {
+        Some(operation) => {
+            let status = if result
                 .as_ref()
                 .is_ok_and(|value| value.get("propagation").is_some())
             {
@@ -110,9 +109,11 @@ pub(crate) async fn action(
                 "succeeded"
             } else {
                 "outcome_unknown"
-            },
-        )?;
-    }
+            };
+            console.audit.record(operation, status, result)
+        }
+        None => result,
+    };
     match result {
         Ok(result) => Ok(Json(json!({"result":result,"operation":operation}))),
         Err(error) => Ok(Json(
@@ -199,16 +200,17 @@ pub(crate) async fn retirement(
         audit = Some(operation);
     }
     let result = client.retirement(&node, &principal.id, request).await;
-    if let Some(operation) = &mut audit {
-        console.audit.finish(
-            operation,
-            if result.is_ok() {
+    let result = match &mut audit {
+        Some(operation) => {
+            let status = if result.is_ok() {
                 "succeeded"
             } else {
                 "outcome_unknown"
-            },
-        )?;
-    }
+            };
+            console.audit.record(operation, status, result)
+        }
+        None => result,
+    };
     Ok(Json(result?))
 }
 

@@ -19,8 +19,9 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import { Feedback, Status } from "@/components/console-ui"
-import { date, fleetPath, request, type Node } from "@/lib/api"
+import { Feedback, Status, Time } from "@/components/console-ui"
+import { fleetPath, request, type Node } from "@/lib/api"
+import { newId } from "@/lib/ids"
 import { useSession } from "@/lib/session"
 type Page = {
   authoritative: boolean
@@ -46,7 +47,7 @@ export function NodeCells({ fleet, node }: { fleet: string; node: Node }) {
           method: "POST",
           body: JSON.stringify({
             generation: node.generation,
-            operation_id: crypto.randomUUID(),
+            operation_id: newId(),
             action: { cells: { after, limit: 100 } },
           }),
         }
@@ -54,7 +55,7 @@ export function NodeCells({ fleet, node }: { fleet: string; node: Node }) {
   })
   const page = action.data?.result
   return (
-    <Card className="mt-5">
+    <Card>
       <CardHeader>
         <CardTitle>Owned cells</CardTitle>
         <CardDescription>
@@ -71,11 +72,11 @@ export function NodeCells({ fleet, node }: { fleet: string; node: Node }) {
           <Boxes data-icon="inline-start" />
           Inspect owned cells
         </Button>
-        <Feedback loading={action.isPending} error={action.error}>
+        <Feedback query={action}>
           {page ? (
             <>
               <p className="text-xs text-muted-foreground">
-                Observed {date(page.observed_at)} ·{" "}
+                Observed <Time value={page.observed_at} /> ·{" "}
                 {page.authoritative
                   ? "Node authority confirmed"
                   : "Node authority unavailable; observations may be stale"}
@@ -123,9 +124,8 @@ export function NodeCells({ fleet, node }: { fleet: string; node: Node }) {
                       </TableCell>
                       <TableCell>{cell.active_requests}</TableCell>
                       <TableCell>
-                        {cell.alarm_at == null
-                          ? "None observed"
-                          : `${date(cell.alarm_at)}${cell.alarm_firing ? " · Firing" : ""}`}
+                        <Time value={cell.alarm_at} fallback="None observed" />
+                        {cell.alarm_firing ? " · Firing" : null}
                       </TableCell>
                     </TableRow>
                   ))}

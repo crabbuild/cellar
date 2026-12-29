@@ -101,10 +101,13 @@ export function mergeHistory(
   previous: ExecutionHistory | null,
   page: ExecutionHistory
 ): ExecutionHistory {
+  // Only the page that follows on goes below the last one. Any other starts a new
+  // view, because a gap in between would look like events that never happened.
   const append =
     page.cursor > 0 &&
     previous?.instanceId === page.instanceId &&
-    previous.scope === page.scope
+    previous.scope === page.scope &&
+    previous.events.at(-1)?.eventId === page.cursor
   const events = [
     ...new Map(
       [...(append ? previous.events : []), ...page.events].map((event) => [
