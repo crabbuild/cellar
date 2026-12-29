@@ -1021,16 +1021,13 @@ impl CellGroupOwner {
             );
             source = Some(self.read_source_epoch(status.term)?);
         }
-        let (leaf, image) = self
-            .current
-            .pin_cell(&cell.cell)
-            .ok_or_else(|| match consistency {
-                // A minimum version proves that the cell exists. A replica
-                // without it is behind, as with an older version of it.
-                super::CellReadConsistency::AtLeast(_)
-                | super::CellReadConsistency::LinearizableAfter(_) => RuntimeError::NotReady,
-                _ => RuntimeError::NotFound,
-            })?;
+        let (leaf, image) = self.current.pin_cell(&cell.cell).ok_or(match consistency {
+            // A minimum version proves that the cell exists. A replica
+            // without it is behind, as with an older version of it.
+            super::CellReadConsistency::AtLeast(_)
+            | super::CellReadConsistency::LinearizableAfter(_) => RuntimeError::NotReady,
+            _ => RuntimeError::NotFound,
+        })?;
         if &leaf.version.history != cell {
             return Err(RuntimeError::Invalid("cell read history".into()));
         }

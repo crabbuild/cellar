@@ -51,6 +51,8 @@ pub fn held_root_read<T>(work: impl FnOnce() -> T) -> T {
     result
 }
 
+type ReadChoice = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
 pub struct Gate {
     pub mode: AtomicU8,
     pub entered: Notify,
@@ -66,7 +68,7 @@ pub struct Gate {
     /// Optional sync selection, installed before arming and cleared on release.
     pub sync_when: Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
     /// Optional file selection for `HOLD_EXTENT_READ`, with the same lifetime.
-    pub read_when: Mutex<Option<Arc<dyn Fn(&Path) -> bool + Send + Sync>>>,
+    pub read_when: Mutex<Option<ReadChoice>>,
 }
 
 impl Gate {
