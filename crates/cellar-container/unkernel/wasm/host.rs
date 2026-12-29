@@ -498,8 +498,15 @@ mod tests {
     use super::*;
     use wasmtime::{Config, Engine, MemoryType};
 
-    #[test]
-    fn polling_stdin_reports_pending_bytes_and_clock_until_read_or_detach() -> Result<()> {
+    #[tokio::test]
+    async fn polling_stdin_reports_pending_bytes_and_clock_until_read_or_detach() -> Result<()> {
+        let domain = asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+        let result = domain.run(async { check_stdin_polling() }).await;
+        domain.shutdown().await;
+        result?
+    }
+
+    fn check_stdin_polling() -> Result<()> {
         let engine = Engine::new(Config::new().wasm_threads(true).shared_memory(true))?;
         let m = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
         let (_client, bus) = Bus::new();
