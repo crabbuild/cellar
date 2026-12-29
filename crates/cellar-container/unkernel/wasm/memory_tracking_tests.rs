@@ -36,8 +36,28 @@ fn write_guest(
     module.section(&imports);
     module.section(wasm_encoder::FunctionSection::new().function(0));
     module.section(ExportSection::new().export("run", ExportKind::Func, 0));
-    let mut f = Function::new([]);
+    let mut f = Function::new([(1, wasm_encoder::ValType::I64)]);
     for op in [
+        I64Const((1 << 32) + 7 * 4096 + 4095),
+        LocalSet(0),
+        LocalGet(0),
+        I32WrapI64,
+        I64Const(1),
+        I64Store(MemArg {
+            offset: 0,
+            align: 0,
+            target: MemArgTarget::Memory(0),
+            ordering: None,
+        }),
+        LocalGet(0),
+        I32WrapI64,
+        I64Const(2),
+        I64Store(MemArg {
+            offset: 4088,
+            align: 0,
+            target: MemArgTarget::Memory(0),
+            ordering: None,
+        }),
         I32Const(4085),
         I64Const(-1),
         I64Store(MemArg {
@@ -170,6 +190,72 @@ fn direct_capture_spans_windows_and_private_backing_has_bounds() -> Result<()> {
 }
 
 #[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn compute_shares_the_base_but_scans_every_fork_independently() -> Result<()> {
+    use crate::unkernel::{governor::test_account, RuntimeLimits};
+    let engine = Engine::new(Config::new().shared_memory(true).wasm_threads(true))?;
+    let memory = || SharedMemory::new(&engine, MemoryType::shared(16, 16)?);
+    let source = memory()?;
+    let account = test_account(RuntimeLimits::default().checkpoint_memory_mib(1))?;
+    host::put(&source, 0, &vec![11; 768 << 10])?;
+    let mut base = Tracker::compute().capture(&source, None, 0, 0, Some(account.clone()))?;
+    // A separate copy during template preparation would exceed this budget.
+    let image = base.image.clone().expect("direct compute capture");
+    base.freeze()?;
+    assert!(Arc::ptr_eq(&image, base.image.as_ref().unwrap()));
+    let (left, right) = (memory()?, memory()?);
+    let mut tracker = Tracker::compute();
+    // SAFETY: the source and both fresh destinations have no running CPUs.
+    unsafe {
+        base.restore(&left, 0, None, &mut tracker)?;
+        base.restore(&right, 0, None, &mut Tracker::compute())?;
+    }
+    assert!(tracker.image.upgrade().is_none());
+    host::put(&left, PAGE, &[0; PAGE])?;
+    host::put(&left, (800 << 10) - 1, &[8, 9])?;
+    let updated = tracker.capture(&left, None, 0, 0, None)?;
+    assert_eq!(updated.read_bytes, left.data_size());
+    assert_eq!(updated.reused_bytes, 0);
+    assert_eq!(updated, Memory::full(&left, &[], 0, None)?);
+    assert_eq!(base, Memory::full(&right, &[], 0, None)?);
+    let patch = base.difference(&updated)?;
+    let merged = base.apply(&patch)?;
+    assert!(!merged.overlay.is_empty());
+    let recovered = memory()?;
+    // SAFETY: the destination is fresh and exclusively owned.
+    unsafe {
+        merged.restore(&recovered, 0, None, &mut Tracker::compute())?;
+    }
+    assert_eq!(updated, Memory::full(&recovered, &[], 0, None)?);
+    drop((merged, patch, image, base));
+    Pages::new(Some(account)).grow(1 << 20)?;
+    Ok(())
+}
+
+#[test]
+fn untracked_hardware_ram_never_opts_into_private_mappings() -> Result<()> {
+    let engine = Engine::new(Config::new().shared_memory(true).wasm_threads(true))?;
+    let memory = || SharedMemory::new(&engine, MemoryType::shared(1, 1)?);
+    let ram = memory()?;
+    host::put(&ram, PAGE, &[43; PAGE])?;
+    let mut pinned = Tracker::default();
+    assert!(!pinned.can_remap(None));
+    let mut saved = pinned.capture(&ram, None, 0, 0, None)?;
+    assert!(saved.image.is_none());
+    // Even a frozen template from a remappable peer must use the copy path.
+    saved.freeze()?;
+    let dest = memory()?;
+    host::put(&dest, 0, &[42; PAGE])?;
+    // SAFETY: the destination is fresh and not running.
+    unsafe {
+        saved.restore(&dest, PAGE, None, &mut pinned)?;
+    }
+    assert_eq!(Memory::full(&dest, &[], 0, None)?, saved);
+    assert!(pinned.image.upgrade().is_none());
+    Ok(())
+}
+
+#[test]
 fn dirty_and_full_captures_agree_across_cow_siblings_and_reuse() -> Result<()> {
     let engine = Engine::new(
         Config::new()
@@ -199,7 +285,7 @@ fn dirty_and_full_captures_agree_across_cow_siblings_and_reuse() -> Result<()> {
     dirty::write(&a, Some(&fa), 9 * PAGE - 2, &[21; 5])?;
     assert_eq!(
         host::read(&fa, 0, 12)?,
-        [1, 1, 0, 1, 0, 1, 1, 0, 1, 1, 1, 1]
+        [1, 1, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1]
     );
     assert_eq!(host::read(&fa, 12, 4)?, [0, 1, 1, 1]);
     assert_eq!(host::read(&a, 10 * PAGE, 8)?, 42u64.to_le_bytes());
@@ -274,9 +360,11 @@ fn paired_store_marks_cover_unaligned_writes_and_preserve_neighbors() -> Result<
     write_guest(dirty::Marks::Paired, &engine, &ram, Some(&flags))?;
     assert_eq!(
         host::read(&flags, 0, 12)?,
-        [1, 1, 0, 1, 0, 1, 1, 0, 0, 0, 1, 1]
+        [1, 1, 0, 1, 0, 1, 1, 1, 1, 0, 1, 1]
     );
     assert_eq!(host::read(&flags, 12, 4)?, [1, 1, 1, 1]);
+    assert_eq!(host::read(&ram, 8 * PAGE - 1, 8)?, 1u64.to_le_bytes());
+    assert_eq!(host::read(&ram, 9 * PAGE - 9, 8)?, 2u64.to_le_bytes());
     assert_eq!(host::read(&ram, 14 * PAGE - 9, 8)?, [255; 8]);
     assert_eq!(host::read(&ram, 15 * PAGE - 2, 8)?, [255; 8]);
     let changed = compare(&mut tracker, &ram, &flags, &[], 0)?;
@@ -293,7 +381,7 @@ fn compute_restores_atomic_stores_and_holes_without_a_dirty_memory() -> Result<(
     write_guest(dirty::Marks::FullScan, &engine, &ram, None)?;
     assert_eq!(host::read(&ram, 10 * PAGE, 8)?, 42u64.to_le_bytes());
     assert_eq!(host::read(&ram, 3 * PAGE, PAGE)?, vec![0; PAGE]);
-    let saved = Tracker::default().capture(&ram, None, 0, 0, None)?;
+    let saved = Tracker::compute().capture(&ram, None, 0, 0, None)?;
     assert_eq!(saved.read_bytes, ram.data_size());
     assert_eq!(saved.reused_bytes, 0);
     let child = memory()?;
@@ -301,10 +389,75 @@ fn compute_restores_atomic_stores_and_holes_without_a_dirty_memory() -> Result<(
     host::put(&child, 3 * PAGE, &[1; PAGE])?;
     // SAFETY: child is a fresh allocation without any executing guest.
     unsafe {
-        saved.restore(&child, 4 * PAGE, None, &mut Tracker::default())?;
+        saved.restore(&child, 4 * PAGE, None, &mut Tracker::compute())?;
     }
     assert_eq!(host::read(&ram, 0, 65536)?, host::read(&child, 0, 65536)?);
     host::put(&child, 10 * PAGE, &[0; 8])?;
     assert_eq!(host::read(&ram, 10 * PAGE, 8)?, 42u64.to_le_bytes());
+    Ok(())
+}
+
+#[test]
+fn serial_field_stores_reuse_flags_only_within_a_straight_line() -> Result<()> {
+    use wasm_encoder::{CodeSection, Function, Instruction::*, MemArg, MemArgTarget, ValType};
+    // Each case is a valid function body with two i32 locals. Place the
+    // first field at a page boundary and vary the following instruction.
+    for (between, local, offset, expected) in [
+        (vec![], 0, 4088, 1),
+        (vec![], 0, 4089, 2),
+        (vec![], 0, 4096, 2),
+        (vec![], 1, 8, 2),
+        (vec![I32Const(8192), LocalSet(0)], 0, 8, 2),
+        (vec![Block(wasm_encoder::BlockType::Empty), End], 0, 8, 2),
+        (vec![Call(0)], 0, 8, 2),
+    ] {
+        let store = |offset| {
+            I64Store(MemArg {
+                offset,
+                align: 0,
+                target: MemArgTarget::Memory(0),
+                ordering: None,
+            })
+        };
+        let mut f = Function::new([(2, ValType::I32)]);
+        for op in [LocalGet(0), I64Const(1), store(0)]
+            .into_iter()
+            .chain(between)
+            .chain([LocalGet(local), I64Const(2), store(offset), End])
+        {
+            f.instruction(&op);
+        }
+        let raw = f.into_raw_body();
+        for marks in [dirty::Marks::Paired, dirty::Marks::Exact] {
+            let mut code = CodeSection::new();
+            let body = wasmparser::FunctionBody::new(wasmparser::BinaryReader::new(&raw, 0));
+            dirty::instrument(body, 0, marks, &mut code)?;
+            let mut module = wasm_encoder::Module::new();
+            module.section(wasm_encoder::FunctionSection::new().function(0));
+            module.section(&code);
+            let (mut stores, mut flags) = (0, 0);
+            for item in wasmparser::Parser::new(0).parse_all(&module.finish()) {
+                if let wasmparser::Payload::CodeSectionEntry(body) = item? {
+                    for op in body.get_operators_reader()? {
+                        match op? {
+                            wasmparser::Operator::I64Store { .. } => stores += 1,
+                            wasmparser::Operator::I32Store16 { .. }
+                            | wasmparser::Operator::I32Store8 { .. } => flags += 1,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            assert_eq!(stores, 2);
+            assert_eq!(
+                flags,
+                if marks == dirty::Marks::Paired {
+                    expected
+                } else {
+                    4
+                }
+            );
+        }
+    }
     Ok(())
 }

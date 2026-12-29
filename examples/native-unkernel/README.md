@@ -3,7 +3,7 @@
 # Disposable Linux jobs in a Rust cell
 
 Run Linux commands in Wasmtime and save the output in the cell's SQLite database.
-The example embeds Cellar in one Rust executable. It needs neither Node.js nor Docker.
+Run [WASI commands](wasi.md) or Linux tools in one Rust host without Node.js or Docker.
 
 ## Run it
 

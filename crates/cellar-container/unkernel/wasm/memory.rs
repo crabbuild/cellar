@@ -88,9 +88,23 @@ impl PartialEq for Memory {
 #[derive(Default)]
 pub(super) struct Tracker {
     image: Weak<cow::Image>,
+    compute: bool,
 }
 
 impl Tracker {
+    pub(super) fn compute() -> Self {
+        Self {
+            compute: true,
+            ..Self::default()
+        }
+    }
+
+    // A hardware guest also has no dirty flags, but the hypervisor can
+    // already own a stage-two mapping. Keep untracked RAM pinned by default.
+    fn can_remap(&self, flags: Option<&SharedMemory>) -> bool {
+        self.compute || flags.is_some()
+    }
+
     fn arm(
         &mut self,
         image: &Arc<cow::Image>,
@@ -178,10 +192,12 @@ impl Tracker {
             saved.reused_bytes = reused;
             return Ok(saved);
         }
+        // Building a private mapping does not require write tracking. The
+        // compute profile still scans every live page on its next capture.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if let Some(flags) = flags {
+        if self.can_remap(flags) {
             if let Some(saved) = Memory::capture_backed(memory, &free, bits, &account)? {
-                if let Some(image) = &saved.image {
+                if let (Some(image), Some(flags)) = (&saved.image, flags) {
                     self.arm(image, flags, &free, bits)?;
                 }
                 return Ok(saved);
@@ -369,7 +385,30 @@ impl Memory {
         self.runs.iter().map(|(_, bytes)| bytes.len()).sum()
     }
 
-    fn chunks(&self) -> impl Iterator<Item = (usize, &[u8])> {
+    pub(in crate::unkernel) fn exchange(
+        size: usize,
+        pages: &[(usize, &[u8])],
+        account: Option<Account>,
+    ) -> Result<Self> {
+        let mut runs = Vec::new();
+        let mut end = 0;
+        for &(start, page) in pages {
+            ensure!(
+                start >= end
+                    && start < size
+                    && start.is_multiple_of(PAGE)
+                    && !page.is_empty()
+                    && page.len().is_multiple_of(PAGE)
+                    && page.len() <= size - start,
+                "invalid sparse block"
+            );
+            end = start + page.len();
+            retain_pages(&mut runs, &account, start, page)?;
+        }
+        Ok(Self::new(size, runs, account))
+    }
+
+    pub(in crate::unkernel) fn chunks(&self) -> impl Iterator<Item = (usize, &[u8])> + Clone {
         self.runs.iter().flat_map(|(start, data)| {
             data.chunks(PAGE)
                 .enumerate()
@@ -503,17 +542,19 @@ impl Memory {
         tracker: &mut Tracker,
     ) -> Result<()> {
         ensure!(memory.data_size() == self.size, "snapshot size mismatch");
-        if let (Some(image), Some(flags)) = (&self.image, flags) {
+        if let Some(image) = self.image.as_ref().filter(|_| tracker.can_remap(flags)) {
             // SAFETY: the caller holds the initial barrier. The pinned
             // Wasmtime engine allocates fixed, mmap-backed shared memory.
             unsafe {
                 image.install(memory)?;
             }
-            let mut temporary = Pages::new(self.account.clone());
-            temporary.grow(self.size.div_ceil(PAGE))?;
-            tracker.arm(image, flags, &[], 0)?;
+            if let Some(flags) = flags {
+                let mut temporary = Pages::new(self.account.clone());
+                temporary.grow(self.size.div_ceil(PAGE))?;
+                tracker.arm(image, flags, &[], 0)?;
+            }
             for (at, bytes) in &self.overlay {
-                super::dirty::write(memory, Some(flags), *at, bytes)?;
+                super::dirty::write(memory, flags, *at, bytes)?;
             }
             return Ok(());
         }

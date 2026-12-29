@@ -61,8 +61,8 @@ impl Job {
         }
     }
 
-    /// Mount up to 128 immutable files (64 MiB total) at /mnt/input
-    /// for a fresh native guest. Supply simple file names and owned bytes.
+    /// Mount an immutable tree of up to 128 files and directories (64 MiB total) at /mnt/input
+    /// for a fresh native guest. Supply relative paths and owned bytes.
     /// The guest never sees a host filesystem path.
     ///
     /// ```
@@ -274,6 +274,18 @@ pub struct Snapshot {
 
 #[cfg(feature = "unkernel-wasmtime")]
 impl Snapshot {
+    pub(super) fn check_owner(&self, provider: &Unkernel, context: &Context) -> Result<()> {
+        let current = Arc::downgrade(&cellar::asyncrt::services());
+        let domain: std::sync::Weak<dyn Send + Sync> = current;
+        ensure!(
+            self.host.ptr_eq(&Arc::downgrade(&provider.host))
+                && self.domain.ptr_eq(&domain)
+                && context.identity() == Some(&self.identity),
+            Validation
+        );
+        Ok(())
+    }
+
     pub(super) fn bind(
         provider: &Unkernel,
         context: &Context,
@@ -291,6 +303,8 @@ impl Snapshot {
 
 pub(super) enum Mode {
     Fresh,
+    #[cfg(feature = "unkernel-wasmtime")]
+    Wasi(super::WasiProgram),
     #[cfg(feature = "unkernel-wasmtime")]
     Capture,
     #[cfg(feature = "unkernel-wasmtime")]
@@ -509,7 +523,7 @@ impl Unkernel {
         #[cfg(feature = "unkernel-wasmtime")]
         let prepared = matches!(mode, Mode::Prepared(_));
         #[cfg(feature = "unkernel-wasmtime")]
-        if !matches!(mode, Mode::Fresh) {
+        if !matches!(mode, Mode::Fresh | Mode::Wasi(_)) {
             ensure!(
                 self.host
                     .config
@@ -529,18 +543,11 @@ impl Unkernel {
             Mode::Prepared(snapshot) => Some(snapshot.as_ref()),
             Mode::Restore(snapshot) => Some(snapshot),
             Mode::Worker { restore, .. } => restore.as_ref(),
-            Mode::Fresh | Mode::Capture | Mode::Prepare => None,
+            Mode::Fresh | Mode::Wasi(_) | Mode::Capture | Mode::Prepare => None,
         };
         #[cfg(feature = "unkernel-wasmtime")]
         let restore = if let Some(snapshot) = restored {
-            let current = Arc::downgrade(&cellar::asyncrt::services());
-            let domain: std::sync::Weak<dyn Send + Sync> = current;
-            ensure!(
-                snapshot.host.ptr_eq(&Arc::downgrade(&self.host))
-                    && snapshot.domain.ptr_eq(&domain)
-                    && context.identity() == Some(&snapshot.identity),
-                Validation
-            );
+            snapshot.check_owner(self, context)?;
             Some(snapshot.saved.clone())
         } else {
             None
@@ -606,6 +613,7 @@ impl Unkernel {
             workspace: None,
             #[cfg(feature = "unkernel-wasmtime")]
             boot: super::wasm::Boot {
+                wasi: matches!(mode, Mode::Wasi(_)),
                 input: job.input.clone(),
                 disk,
                 restore,
@@ -689,7 +697,15 @@ impl Unkernel {
             #[cfg(not(feature = "unkernel-wasmtime"))]
             let execute = call(Operation::ExecOutput, command);
             #[cfg(feature = "unkernel-wasmtime")]
-            let out = if routes.is_empty() {
+            let out = if let Mode::Wasi(program) = &mode {
+                guest
+                    .run
+                    .get()
+                    .context("missing WASI guest")?
+                    .wasm()?
+                    .with_wasi(program, execute)
+                    .await?
+            } else if routes.is_empty() {
                 execute.await?
             } else {
                 guest

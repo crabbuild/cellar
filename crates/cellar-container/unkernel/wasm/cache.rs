@@ -17,6 +17,7 @@ pub(super) fn path(root: &Path, smp: bool, paired: bool) -> PathBuf {
     key.update([u8::from(smp), u8::from(paired)]);
     for source in [
         include_bytes!("kernel.rs").as_slice(),
+        include_bytes!("rewrite.rs"),
         include_bytes!("bundle.rs"),
         include_bytes!("dirty.rs"),
         include_bytes!("cpu.rs"),

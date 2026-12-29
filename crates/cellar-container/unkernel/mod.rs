@@ -20,7 +20,13 @@ pub use gateway::{Gateway, NetworkStats};
 mod governor;
 #[cfg(feature = "unkernel-wasmtime")]
 pub use governor::{ResourceLimit, ResourceUsage, RuntimeLimits};
+#[cfg(feature = "unkernel-wasmtime")]
+mod wasi;
+#[cfg(feature = "unkernel-wasmtime")]
+pub use wasi::WasiRuntime;
 mod job;
+#[cfg(feature = "unkernel-wasmtime")]
+mod kwsnap;
 #[cfg(feature = "unkernel-wasmtime")]
 mod network;
 #[cfg(feature = "unkernel-wasmtime")]
@@ -54,8 +60,8 @@ mod workspace;
 pub use worker::IsolatedWorker;
 #[cfg(feature = "unkernel-wasmtime")]
 pub use workspace::{
-    CheckpointStats, GuestProcess, GuestTcp, ManagedSession, Sandbox, SandboxManager, Workspace,
-    WorkspaceFenced,
+    CheckpointStats, GuestConsole, GuestProcess, GuestTcp, ManagedSession, Sandbox, SandboxManager,
+    Terminal, WindowSize, Workspace, WorkspaceFenced,
 };
 
 use crate::{
@@ -84,7 +90,7 @@ use std::{
     time::Duration,
 };
 #[cfg(feature = "unkernel-wasmtime")]
-pub use wasm::{Distro, Image};
+pub use wasm::{Distro, Image, WasiProgram};
 
 enum Runtime {
     #[cfg(feature = "unkernel")]
@@ -127,7 +133,13 @@ pub struct Config {
     #[cfg(feature = "unkernel-wasmtime")]
     checkpoint_key: Option<[u8; 32]>,
     #[cfg(feature = "unkernel-wasmtime")]
+    template_exchange: Option<String>,
+    #[cfg(feature = "unkernel-wasmtime")]
+    kwsnap: Option<(String, Option<[u8; 32]>)>,
+    #[cfg(feature = "unkernel-wasmtime")]
     workspace_idle: Duration,
+    #[cfg(feature = "unkernel-wasmtime")]
+    interactive_console: bool,
     #[cfg(feature = "unkernel-wasmtime")]
     template_memory: Arc<template_memory::Budget>,
     #[cfg(feature = "unkernel-wasmtime")]
@@ -197,7 +209,13 @@ impl Config {
             #[cfg(feature = "unkernel-wasmtime")]
             checkpoint_key: None,
             #[cfg(feature = "unkernel-wasmtime")]
+            template_exchange: None,
+            #[cfg(feature = "unkernel-wasmtime")]
+            kwsnap: None,
+            #[cfg(feature = "unkernel-wasmtime")]
             workspace_idle: Duration::from_secs(30),
+            #[cfg(feature = "unkernel-wasmtime")]
+            interactive_console: false,
             #[cfg(feature = "unkernel-wasmtime")]
             template_memory: Arc::new(template_memory::Budget::new(usize::MAX, usize::MAX)),
             #[cfg(feature = "unkernel-wasmtime")]

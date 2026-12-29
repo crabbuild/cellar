@@ -13,7 +13,7 @@ use flate2::{read::DeflateDecoder, write::DeflateEncoder, Compression};
 use rand::RngCore;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 
 const MAGIC: &[u8; 8] = b"CLVM\0\0\0\x01";
 const HEADER: usize = MAGIC.len() + 12;
@@ -131,7 +131,11 @@ impl Codec {
         ensure!(state.memory.len() == self.size, Validation);
         let mut header = MAGIC.to_vec();
         header.extend(nonce);
-        let mut encoder = DeflateEncoder::new(header, Compression::fast());
+        let compressor = DeflateEncoder::new(header, Compression::fast());
+        // Sparse pages have two short length fields before each run. Batch
+        // small writes into the compressor without flushing the DEFLATE stream
+        // between records. Propagate the final buffered write failure.
+        let mut encoder = BufWriter::with_capacity(32 * 1024, compressor);
         encoder.write_all(&state.monotonic.to_le_bytes())?;
         encoder.write_all(&state.cid.to_le_bytes())?;
         encoder.write_all(&u32::try_from(state.max)?.to_le_bytes())?;
@@ -140,7 +144,7 @@ impl Codec {
         } else {
             state.memory.encode(&mut encoder)?;
         }
-        let mut artifact = encoder.finish()?;
+        let mut artifact = encoder.into_inner().map_err(|e| e.into_error())?.finish()?;
         let tag = self
             .cipher()?
             .seal_in_place_separate_tag(
@@ -184,7 +188,8 @@ impl Codec {
             )
             .map_err(|_| anyhow::anyhow!("checkpoint authentication failed"))?;
         // Do not allocate from fields inside the compressed stream.
-        let mut decoder = DeflateDecoder::new(&*payload);
+        let stream = || BufReader::with_capacity(32 * 1024, DeflateDecoder::new(&*payload));
+        let mut decoder = stream();
         let mut meta = [0; 16];
         decoder.read_exact(&mut meta)?;
         let monotonic = u64::from_le_bytes(meta[..8].try_into()?);
@@ -196,7 +201,7 @@ impl Codec {
             Memory::decode_base(&mut decoder, self.size, self.account, || {
                 // Replay the same authenticated plaintext, skipping the device
                 // header we already validated.
-                let mut replay = DeflateDecoder::new(&*payload);
+                let mut replay = stream();
                 replay.read_exact(&mut [0; 16])?;
                 Ok(replay)
             })?
@@ -206,7 +211,7 @@ impl Codec {
             Memory::decode(&mut decoder, self.size, self.account)?
         };
         ensure!(
-            decoder.read(&mut [0])? == 0 && decoder.total_in() == payload.len() as u64,
+            decoder.read(&mut [0])? == 0 && decoder.get_ref().total_in() == payload.len() as u64,
             "invalid checkpoint length"
         );
         Ok(Checkpoint {
@@ -347,6 +352,42 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn fragmented_checkpoint_crosses_multiple_compression_windows() -> Result<()> {
+        let mut raw = vec![0u8; 4096 * 129];
+        for (i, page) in raw.chunks_mut(4096).enumerate().step_by(2) {
+            page.fill(i as u8 + 1);
+        }
+        for sparse in [true, false] {
+            let codec = || Codec {
+                account: None,
+                key: [6; 32],
+                binding: b"fragmented".to_vec(),
+                size: raw.len(),
+                sparse,
+            };
+            let state = Checkpoint {
+                template_charge: None,
+                memory: crate::unkernel::wasm::Memory::decode(&mut &raw[..], raw.len(), None)?,
+                monotonic: 43,
+                cid: 12,
+                max: 4096,
+            };
+            let encoded = codec().seal(&state, [u8::from(sparse); 12])?;
+            let decoded = codec().open(encoded.clone())?;
+            let mut restored = Vec::new();
+            decoded.memory.encode(&mut restored)?;
+            assert_eq!(restored, raw);
+            if sparse {
+                let base = codec().open_base(encoded)?;
+                restored.clear();
+                base.memory.encode(&mut restored)?;
+                assert_eq!(restored, raw);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn restored_workspace_charges_one_sparse_backing() -> Result<()> {
         use crate::unkernel::{governor::test_account, wasm::Memory, ResourceLimit, RuntimeLimits};

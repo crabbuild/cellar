@@ -19,7 +19,7 @@ def machine():
     return {"arch": platform.machine(), "boot": str(uuid.UUID(boot))}
 
 
-def check(binary, kernel, parent, export=None, restore=None):
+def check(binary, kernel, parent, export=None, restore=None, peer=None):
     with tempfile.TemporaryDirectory(dir=parent) as directory:
         root = Path(directory).resolve()
         empty = root / "empty"
@@ -39,8 +39,9 @@ def check(binary, kernel, parent, export=None, restore=None):
         manifest = bundle / "fixture.json"
 
         def invoke(action, storage, path=artifact, secret=key, error=None):
+            material = [] if action == "kwsnap-save" else [secret]
             result = subprocess.run(
-                [binary, "checkpoint", action, storage, path, secret, kernel],
+                [binary, "checkpoint", action, storage, path, *material, kernel],
                 cwd=root, capture_output=True, timeout=300,
                 env={"PATH": str(empty), "TMPDIR": str(root),
                      "CELLAR_UNKERNEL_CACHE": str(root / "cache")},
@@ -52,6 +53,45 @@ def check(binary, kernel, parent, export=None, restore=None):
             if result.returncode:
                 raise RuntimeError(result.stderr.decode(errors="replace"))
             return json.loads(result.stdout)
+
+        if not restore:
+            # Keep the raw file private and out of the uploaded transfer fixture.
+            raw = root / "guest.kwsnap"
+            digest = root / "trusted.digest"
+            private = root / "exchange"
+            marker = invoke("kwsnap-save", private, raw)
+            if peer:
+                # Only synthetic test state is handed to the reference. The
+                # channel is a private directory and the digest is established
+                # here for this one trusted, locally generated successor.
+                successor = root / "returned.kwsnap"
+                result = subprocess.run(
+                    [peer, kernel, raw, successor], cwd=root, timeout=300,
+                    env={"PATH": str(empty), "TMPDIR": str(root), "HOME": str(root)},
+                    check=True, stdout=subprocess.PIPE,
+                )
+                observed = json.loads(result.stdout)
+                if observed["original"] != marker:
+                    raise RuntimeError("WasmKernel did not recover Cellar's process")
+                new = observed["successor"]
+                if (new["pid"] <= 1 or new["pid"] == marker["pid"] or
+                        not uuid.UUID(new["marker"]).int or new["marker"] == marker["marker"]):
+                    raise RuntimeError("expected a distinct process created in WasmKernel")
+                marker, raw = new, successor
+            with raw.open("rb") as stream:
+                if stream.read(8) != b"KWSNAP1\n":
+                    raise RuntimeError("invalid KWSNAP1 envelope")
+                stream.seek(0)
+                pin = hashlib.sha256()
+                for chunk in iter(lambda: stream.read(65536), b""):
+                    pin.update(chunk)
+            digest.write_bytes(pin.digest())
+            invoke("kwsnap-resume", private, raw, other, error=b"KWSNAP1 digest mismatch")
+            if invoke("kwsnap-resume", private, raw, digest) != marker:
+                raise RuntimeError("KWSNAP1 lost the guest process")
+            invoke("kwsnap-resume", private, raw, digest, error=b"consumed KWSNAP1 checkpoint")
+            if peer:
+                print("Live KWSNAP1 exchange passed in both directions. Rejected wrong digest and replay.")
 
         if restore:
             fixture = json.loads(manifest.read_text())
@@ -97,5 +137,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--export", type=Path, help="create a synthetic CI fixture on a Linux runner")
     mode.add_argument("--restore", type=Path, help="consume a fixture on the opposite Linux architecture")
+    mode.add_argument("--kwsnap-peer", type=Path, help="standalone pinned WasmKernel exchange adapter")
     args = parser.parse_args()
-    check(args.binary.resolve(), args.kernel.resolve(), args.scratch, args.export, args.restore)
+    check(args.binary.resolve(), args.kernel.resolve(), args.scratch, args.export, args.restore,
+          args.kwsnap_peer.resolve() if args.kwsnap_peer else None)

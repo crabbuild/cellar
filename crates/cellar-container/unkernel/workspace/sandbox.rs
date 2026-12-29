@@ -72,9 +72,13 @@ impl<'a> Sandbox<'a> {
         worker: Option<&IsolatedWorker>,
         job: Job,
     ) -> Result<ExecOutput> {
+        // Keep both backends out of the caller's future. In particular a
+        // local file upload would otherwise reserve the entire isolated
+        // worker command, even when there is no worker. Poll the selected
+        // backend in this task so cancellation still drops it immediately.
         match worker {
-            Some(worker) => self.workspace.run_isolated(self.context, worker, job).await,
-            None => self.run(job).await,
+            Some(worker) => Box::pin(self.workspace.run_isolated(self.context, worker, job)).await,
+            None => Box::pin(self.run(job)).await,
         }
     }
 

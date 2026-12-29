@@ -21,11 +21,70 @@ pub(super) enum Marks {
     Paired,
 }
 
+// The serial kernel emits runs of field stores with one local base. A paired
+// flag store covers the base page and its successor. Reuse it only when the
+// next address is proved to be the same local plus the same whole-page offset.
+// A call can park the task across a checkpoint and clear the flags, even if
+// it preserves the local. All control flow and unknown instructions end a run.
+#[derive(Default)]
+struct FieldStores {
+    previous: Option<(u32, u64)>,
+    // Track the last two independent, single-value pushes. A constant has
+    // no reusable local identity. Only a plain scalar store consumes them.
+    base: Option<u32>,
+    top: Option<u32>,
+}
+
+impl FieldStores {
+    fn covered(&mut self, op: &Operator<'_>) -> bool {
+        use Operator::*;
+        match op {
+            // The pinned kernel uses i64 pointers, truncated to the low
+            // 32 bits for every memory access. This preserves that identity.
+            I32WrapI64 => {}
+            LocalTee { local_index } => {
+                self.previous = None;
+                self.base = None;
+                self.top = Some(*local_index);
+            }
+            LocalGet { local_index } => {
+                self.base = self.top;
+                self.top = Some(*local_index);
+            }
+            I32Const { .. } | I64Const { .. } | F32Const { .. } | F64Const { .. } => {
+                self.base = self.top.take();
+            }
+            I32Store { memarg }
+            | I32Store16 { memarg }
+            | I64Store { memarg }
+            | I64Store16 { memarg }
+            | I64Store32 { memarg }
+            | F32Store { memarg }
+            | F64Store { memarg } => {
+                let base = self.base.take();
+                self.top = None;
+                let key = base
+                    .filter(|_| {
+                        matches!(memarg.target, wasmparser::MemArgTarget::Memory(0))
+                            && (memarg.offset & ((1 << SHIFT) - 1)) + (1 << memarg.max_align)
+                                <= 1 << SHIFT
+                    })
+                    .map(|local| (local, memarg.offset >> SHIFT));
+                let redundant = key.is_some() && key == self.previous;
+                self.previous = key;
+                return redundant;
+            }
+            _ => *self = Self::default(),
+        }
+        false
+    }
+}
+
 pub(super) fn instrument(
     body: wasmparser::FunctionBody<'_>,
     params: u32,
     marks: Marks,
-    code: &mut wasm_encoder::CodeSection,
+    code: &mut impl super::rewrite::Bodies,
 ) -> Result<()> {
     let original = body.as_bytes();
     // Full scans only need the wait32 timeout rewrite. An atomic opcode
@@ -66,10 +125,16 @@ pub(super) fn instrument(
         ty.encode(&mut out);
     }
     let header = out.len();
+    let mut fields = FieldStores::default();
     while !reader.eof() {
         let at = (reader.original_position() - body.range().start) as usize;
         let mut replacement = None;
-        let (arg, slot) = match reader.read()? {
+        let op = reader.read()?;
+        if marks == Marks::Paired && fields.covered(&op) {
+            // Keep the original store, including its alignment and bounds trap.
+            continue;
+        }
+        let (arg, slot) = match op {
             // Epoch interruption cannot wake atomic waits. The pinned SMP
             // kernel drops the result and rechecks the condition on wakeup.
             Operator::MemoryAtomicWait32 { .. } => {

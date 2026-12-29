@@ -28,11 +28,10 @@ and share the image. The native host runs without Node.js or Docker.
 
 Use `Image::compile_cached(&bytes, directory)` with a private absolute path.
 Protect it like executable code. Cellar verifies the kernel on each load.
-The cache holds compiled code and checksummed Wasm keyed by kernel, CPU
-profile and rewriter. It excludes guest data.
+It caches compiled code and checksummed Wasm by kernel, CPU profile and rewriter. It excludes guest data.
 
-For long single-CPU jobs, `Image::compile_cached_compute(&bytes, directory)`
-trades store tracking for full checkpoint scans and copying restores.
+`Image::compile_cached_compute(&bytes, directory)` scans RAM on each checkpoint.
+Linux and macOS can restore private copy-on-write mappings. Other restores copy saved pages.
 
 This example uses `anyhow` and reads `unkernel.wasm` from the working directory.
 Keep the provider in your application and pass the cell context to each job.
@@ -387,13 +386,11 @@ async fn fetch(compute: &Unkernel, context: &Context) -> anyhow::Result<Vec<u8>>
 }
 ```
 
-DHCP sets up IPv4. Guest DNS answers locally. Routes require a matching IP,
-transport and port. Use `allow_tcp_v6` or `allow_udp_v6` for IPv6 upstreams.
-Verify TLS in Linux. Avoid open proxies.
+DHCP sets up IPv4 and DNS locally. Route by IP, transport and port (`allow_tcp_v6` or `allow_udp_v6` for IPv6).
+For rotating IPs use `allow_tcp_dns(alias, hostname, port, &ips)` or `allow_udp_dns`. New flows require an allowed IP from a trusted resolver. Open sockets stay pinned.
 
-For rotating IPs use `allow_tcp_dns(alias, hostname, port, &ips)` or `allow_udp_dns`.
-Each new flow requires an allowed IP in the host resolver's answer.
-Existing sockets stay pinned. Use a trusted resolver.
+On pinned TCP routes, `allow_tls_sni(name, address)` checks visible SNI before connecting. Verify TLS in Linux. Inner ECH names and encrypted headers remain opaque.
+`allow_http_host(name, address)` accepts one bodyless GET or HEAD with an exact Host per connection. Both require the first flight within 16 KiB. Avoid open proxies.
 
 `revoke_gateway(scope)` cancels active drivers and blocks reuse on this
 provider, including after restore. Remote effects can survive revocation.

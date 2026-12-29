@@ -1,6 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Host-initiated kwtty streams and an optional, guest-initiated input export.
+//! Host-initiated kwtty streams and opt-in guest input and WASI services.
 use anyhow::{ensure, Context as _, Result};
 use bytes::Bytes;
 use cellar::asyncrt;
@@ -8,7 +8,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         atomic::{AtomicU32, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Mutex, OnceLock,
     },
     time::Duration,
 };
@@ -18,6 +18,7 @@ pub(super) const WINDOW: u32 = 128 * 1024;
 const PORT: u32 = 1022;
 
 const INPUT_PORT: u32 = 564;
+const WASI_PORT: u32 = 1021;
 
 // virtio_vsock_hdr operations.
 const REQUEST: u16 = 1;
@@ -38,20 +39,52 @@ enum Request {
     Stop,
     Checkpoint(Capture),
     Open(channel::UnboundedSender<Bytes>, Ack),
+    Wasi(channel::UnboundedSender<Bytes>, Ack),
     Send(Bytes, Ack),
     Consumed(u32),
     EndWrite(Ack),
     Close { graceful: bool },
 }
 
+// CPU 0 can block in guest wait32 or the host's poll_oneoff. Use its
+// interrupt word for both waits so device requests and Linux IPIs reach
+// either one. Only Host::service injects device interrupts.
+#[derive(Clone)]
+struct Interrupt {
+    memory: wasmtime::SharedMemory,
+    word: u64,
+}
+
+type Wake = Arc<OnceLock<Mutex<Option<Interrupt>>>>;
+
+#[derive(Clone)]
+struct Requests {
+    queue: mpsc::Sender<(u32, Request)>,
+    wake: Wake,
+}
+
+impl Requests {
+    fn send(&self, item: (u32, Request)) -> Result<(), mpsc::SendError<(u32, Request)>> {
+        self.queue.send(item)?;
+        if let Some(target) = self.wake.get() {
+            if let Some(irq) = target.lock().unwrap().as_ref() {
+                // No guest memory is changed. A missed notification only
+                // delays the next poll and cannot lose the queued request.
+                let _ = irq.memory.atomic_notify(irq.word, 1);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Client {
-    tx: mpsc::Sender<(u32, Request)>,
+    tx: Requests,
     next: Arc<AtomicU32>,
 }
 
 pub(in crate::unkernel) struct Stream {
-    tx: mpsc::Sender<(u32, Request)>,
+    tx: Requests,
     port: u32,
     rx: channel::UnboundedReceiver<Bytes>,
     data: Bytes,
@@ -60,6 +93,28 @@ pub(in crate::unkernel) struct Stream {
 }
 
 impl Client {
+    // One guest-initiated connection, reserved before launching kwwasi.
+    // Normal outbound kwtty host ports start at 65536.
+    pub(super) fn listen_wasi(&self) -> Result<impl std::future::Future<Output = Result<Stream>>> {
+        let (tx, rx) = channel::unbounded_channel();
+        let (ack, ready) = oneshot::channel();
+        self.tx
+            .send((WASI_PORT, Request::Wasi(tx, ack)))
+            .map_err(|_| anyhow::anyhow!("kernel stopped"))?;
+        let sender = self.tx.clone();
+        Ok(async move {
+            ready.await.context("guest WASI listener closed")?;
+            Ok(Stream {
+                tx: sender,
+                port: WASI_PORT,
+                rx,
+                data: Bytes::new(),
+                pending: None,
+                graceful: true,
+            })
+        })
+    }
+
     /// Wake a kernel blocked in recv_timeout. A disconnected worker has
     /// already stopped and needs no notification.
     pub(super) fn stop(&self) {
@@ -139,7 +194,7 @@ impl Drop for Stream {
 }
 
 pub(super) struct Writer {
-    tx: mpsc::Sender<(u32, Request)>,
+    tx: Requests,
     port: u32,
 }
 
@@ -206,6 +261,7 @@ impl Stream {
 }
 
 struct Socket {
+    peer: u32,
     // The receive window bounds unread bytes. Return credits only when
     // the Stream drains a packet, never merely because it was queued.
     tx: Option<channel::UnboundedSender<Bytes>>,
@@ -227,6 +283,8 @@ struct Export {
 }
 
 pub(super) struct Bus {
+    pub(super) console: super::console::Console,
+    wake: Wake,
     export: Option<Export>,
     capture: Option<Capture>,
     cid: u32,
@@ -236,15 +294,39 @@ pub(super) struct Bus {
     packets: VecDeque<Vec<u8>>,
 }
 
+impl Drop for Bus {
+    fn drop(&mut self) {
+        // A retained stream must never pin guest RAM past CPU retirement.
+        if let Some(target) = self.wake.get() {
+            target.lock().unwrap().take();
+        }
+    }
+}
+
 impl Bus {
+    pub(super) fn bind_primary(&self, memory: &wasmtime::SharedMemory, word: usize) {
+        self.wake.get_or_init(|| {
+            Mutex::new(Some(Interrupt {
+                memory: memory.clone(),
+                word: word as u64,
+            }))
+        });
+    }
+
     pub fn new() -> (Client, Self) {
-        let (tx, rx) = mpsc::channel();
+        let (queue, rx) = mpsc::channel();
+        let wake = Wake::default();
         (
             Client {
-                tx,
+                tx: Requests {
+                    queue,
+                    wake: wake.clone(),
+                },
                 next: Arc::new(AtomicU32::new(65536)),
             },
             Self {
+                console: Default::default(),
+                wake,
                 export: None,
                 capture: None,
                 cid: 0,
@@ -297,7 +379,8 @@ impl Bus {
 
     fn packet(&mut self, port: u32, op: u16, data: &[u8]) -> Result<()> {
         let forwarded = self.sockets.get(&port).map_or(0, |s| s.consumed);
-        self.enqueue(port, PORT, op, data, forwarded, 0)
+        let peer = self.sockets.get(&port).map_or(PORT, |s| s.peer);
+        self.enqueue(port, peer, op, data, forwarded, 0)
     }
 
     fn enqueue(
@@ -416,10 +499,37 @@ impl Bus {
             }
             return Ok(());
         }
-        if field(16) != PORT || !self.sockets.contains_key(&port) {
-            return Ok(());
+        if port == WASI_PORT {
+            let peer = field(16);
+            ensure!(
+                self.max > 0
+                    && field(28) as u16 == 1
+                    && field(24) as usize == data.len()
+                    && peer != 0
+                    && field(0) == self.cid
+                    && field(4) == 0
+                    && field(8) == 2
+                    && field(12) == 0,
+                "invalid WASI vsock packet"
+            );
+            if op == REQUEST {
+                let Some(socket) = self.sockets.get_mut(&port).filter(|s| s.peer == 0) else {
+                    return self.enqueue(port, peer, RESET, &[], 0, 0);
+                };
+                socket.peer = peer;
+                socket.available = field(36);
+                if let Some(ready) = socket.opening.take() {
+                    let _ = ready.send(());
+                }
+                return self.packet(port, RESPONSE, &[]);
+            }
+            if op == RESPONSE {
+                return Ok(());
+            }
         }
-        let socket = self.sockets.get_mut(&port).unwrap();
+        let Some(socket) = self.sockets.get_mut(&port).filter(|s| s.peer == field(16)) else {
+            return Ok(());
+        };
         socket.available = field(36).saturating_sub(socket.sent.wrapping_sub(field(40)));
         match op {
             RESPONSE => {
@@ -465,6 +575,29 @@ impl Bus {
         self.flush(port)
     }
 
+    fn request(&self, wait: Duration) -> Result<Option<(u32, Request)>> {
+        if wait.is_zero() {
+            return Ok(self.rx.try_recv().ok());
+        }
+        let Some(target) = self.wake.get() else {
+            return Ok(self.rx.recv_timeout(wait).ok());
+        };
+        // Never hold the notification lock across a wait. A pending IPI
+        // already made this word nonzero, so wait32 returns immediately.
+        // A host request can race the transition into wait32. The bounded
+        // timeout ensures forward progress even if its notify came early.
+        let irq = target.lock().unwrap().clone().context("retired CPU")?;
+        match self.rx.try_recv() {
+            Ok(item) => return Ok(Some(item)),
+            Err(mpsc::TryRecvError::Disconnected) => return Ok(None),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        let bound = Duration::from_nanos(super::cpu::MAX_WAIT_NS as u64);
+        irq.memory
+            .atomic_wait32(irq.word, 0, Some(wait.min(bound)))?;
+        Ok(self.rx.try_recv().ok())
+    }
+
     pub fn pump(&mut self, wait: Duration) -> Result<bool> {
         if !self.active() {
             return Ok(false);
@@ -475,11 +608,7 @@ impl Bus {
             Duration::ZERO
         };
         for _ in 0..128 {
-            let req = if wait.is_zero() {
-                self.rx.try_recv().ok()
-            } else {
-                self.rx.recv_timeout(wait).ok()
-            };
+            let req = self.request(wait)?;
             let Some((port, req)) = req else {
                 break;
             };
@@ -490,11 +619,13 @@ impl Bus {
                     ensure!(self.capture.is_none(), "duplicate checkpoint");
                     self.capture = Some(reply);
                 }
-                Request::Open(tx, ack) => {
+                Request::Open(tx, ack) | Request::Wasi(tx, ack) => {
                     ensure!(self.sockets.len() < 128, "guest connection limit");
+                    ensure!(!self.sockets.contains_key(&port), "duplicate vsock port");
                     self.sockets.insert(
                         port,
                         Socket {
+                            peer: if port == WASI_PORT { 0 } else { PORT },
                             tx: Some(tx),
                             peer_receives: true,
                             opening: Some(ack),
@@ -505,7 +636,9 @@ impl Bus {
                             available: 0,
                         },
                     );
-                    self.packet(port, REQUEST, &[])?;
+                    if port != WASI_PORT {
+                        self.packet(port, REQUEST, &[])?;
+                    }
                 }
                 Request::Send(bytes, ack) => {
                     if let Some(socket) = self.sockets.get_mut(&port).filter(|s| s.peer_receives) {
@@ -521,7 +654,14 @@ impl Bus {
                 }
                 Request::EndWrite(ack) => {
                     if let Some(socket) = self.sockets.get(&port) {
-                        self.enqueue(port, PORT, SHUTDOWN, &[], socket.consumed, SHUTDOWN_SEND)?;
+                        self.enqueue(
+                            port,
+                            socket.peer,
+                            SHUTDOWN,
+                            &[],
+                            socket.consumed,
+                            SHUTDOWN_SEND,
+                        )?;
                         let _ = ack.send(());
                     }
                 }
@@ -530,14 +670,14 @@ impl Bus {
                         if graceful && socket.pending.is_empty() {
                             self.enqueue(
                                 port,
-                                PORT,
+                                socket.peer,
                                 SHUTDOWN,
                                 &[],
                                 socket.consumed,
                                 SHUTDOWN_SEND | SHUTDOWN_RCV,
                             )?;
                         } else {
-                            self.packet(port, RESET, &[])?;
+                            self.enqueue(port, socket.peer, RESET, &[], socket.consumed, 0)?;
                         }
                     }
                 }

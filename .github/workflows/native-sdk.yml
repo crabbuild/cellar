@@ -103,18 +103,15 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Require KVM VM creation
+        run: python3 tools/qualification/unkernel/hardware.py kvm
       - name: Build and check the native decoder
         run: |
-          test "$(uname -s)" = Linux && test "$(uname -m)" = aarch64 || exit 1
           rustup toolchain install "$RUST_VERSION" --profile minimal
           cargo test --locked -p cellar-container --features unkernel-kvm --lib wasm::kvm::
           cargo build --locked -p cellar-container --features unkernel-kvm --example unkernel-kvm
       - name: Require KVM MMIO exits and a checked Linux process result
         run: |
-          test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm || {
-            echo "::error::Set CELLAR_KVM_RUNNER to an approved Linux ARM64 runner with read and write access to /dev/kvm"
-            exit 1
-          }
           cargo test --locked -p cellar-container --features unkernel-kvm --lib repeated_native_exits -- --ignored
           cd tools/qualification/unkernel
           gcc -nostdlib -static -o "$RUNNER_TEMP/sum" sum.S
@@ -183,17 +180,14 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Check hardware availability and compile the native probe
+      - name: Require HVF VM creation
+        run: python3 tools/qualification/unkernel/hardware.py hvf
+      - name: Compile the native probe
         run: |
-          test "$(uname -s)" = Darwin && test "$(uname -m)" = arm64 || exit 1
           rustup toolchain install "$RUST_VERSION" --profile minimal
           cargo build --release --locked -j2 -p cellar-container --features unkernel-hvf --example unkernel-hvf
       - name: Require hardware exits, interruption, recovery and cache reuse
         run: |
-          test "$(sysctl -n kern.hv_support)" = 1 || {
-            echo "::error::Set CELLAR_HVF_RUNNER to an approved Apple Silicon runner with Hypervisor.framework access"
-            exit 1
-          }
           python3 tools/qualification/unkernel/hvf.py target/release/examples/unkernel-hvf --rounds 20 > "$RUNNER_TEMP/hvf.json"
       - uses: actions/upload-artifact@v6
         with:
@@ -256,11 +250,11 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal
           python3 tools/qualification/unkernel/fetch.py
           cargo build --release --locked -j2 -p cellar-container --features unkernel-wasmtime \
-            --example unkernel-compare
+            --example unkernel-compare --example native-unkernel
       - name: Build the pinned reference separately and alternate workloads
         run: |
           set -euo pipefail
-          python3 tools/qualification/unkernel/compare.py --scratch "$(mktemp -d)" --rounds 20 \
+          python3 tools/qualification/unkernel/compare.py --scratch "$RUNNER_TEMP/paired-workload" --rounds 20 \
             > "$RUNNER_TEMP/paired.json"
           jq -e '(.runs | keys) == ["cellar","compute","optimized","wasmkernel"] and
             (.relative_to_wasmkernel | keys) == ["cellar","compute","optimized"] and
@@ -276,6 +270,17 @@ jobs:
           name: unkernel-paired-release
           path: ${{ runner.temp }}/paired.json
           if-no-files-found: error
+      - name: Resume live processes in WasmKernel and Cellar
+        run: |
+          set -euo pipefail
+          wk="$RUNNER_TEMP/paired-workload/wk"
+          cp tools/qualification/unkernel/kwsnap_reference.rs \
+            "$wk/crates/wasmkernel-sandbox/examples/cellar_kwsnap.rs"
+          (cd "$wk" && cargo +1.98.1 build --release --locked -j1 \
+            -p wasmkernel-sandbox --example cellar_kwsnap)
+          python3 examples/native-unkernel/checkpoint_smoke.py \
+            --binary target/release/examples/native-unkernel \
+            --kwsnap-peer "$wk/target/release/examples/cellar_kwsnap"
       - name: Compare portable, serial and compute kernel compilation across process restarts
         run: |
           python3 tools/qualification/unkernel/codegen.py --scratch "$(mktemp -d)" > "$RUNNER_TEMP/codegen.json"
@@ -574,6 +579,16 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Verify WASI binary output in disposable ARM64 Linux
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          sudo apt-get update -qq
+          sudo apt-get install -y g++-aarch64-linux-gnu
+          bash tools/qualification/unkernel/build_iwasm.sh "$RUNNER_TEMP/wamr"
+          python3 tools/qualification/unkernel/fetch.py
+          cargo build --locked -p cellar-container --features unkernel-wasmtime --example unkernel-wasi
+          python3 tools/qualification/unkernel/wasi.py target/debug/examples/unkernel-wasi \
+            tools/qualification/unkernel/unkernel.wasm "$RUNNER_TEMP/wamr/build/iwasm"
       - name: Verify a GiB of writes, snapshot recycling and connection lifetimes
         shell: bash
         run: |
@@ -647,6 +662,7 @@ jobs:
           python3 tools/qualification/unkernel/data_disk.py 32 "$CELLAR_UNKERNEL_TEST_DISK"
           cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
             --ignored --exact --test-threads=1 --nocapture \
+            prepared_guests_are_disposable_and_cell_bound \
             workspaces::scale::pressure::retained_regions_under_pressure \
             gateway_resume::pressure::sustained_gateway \
             workspaces::scale::extended_volume \
@@ -654,7 +670,7 @@ jobs:
             workspaces::workspace_restart_forks_idle_pressure_fencing_and_templates \
             workspaces::incremental::workspace_forks_under_load gateway_resume::gateway_mixed_load \
             2>&1 | tee "$RUNNER_TEMP/scale.log"
-          grep -F 'test result: ok. 8 passed;' "$RUNNER_TEMP/scale.log"
+          grep -F 'test result: ok. 9 passed;' "$RUNNER_TEMP/scale.log"
           sed -n 's/.*volume_rotation //p' "$RUNNER_TEMP/scale.log" > "$RUNNER_TEMP/volume-rotation.json"
           jq -se 'length == 1 and .[0].seconds >= 60 and .[0].writes >= 16 and .[0].bytes > 0' "$RUNNER_TEMP/volume-rotation.json"
           sed -n 's/.*gateway_load //p' "$RUNNER_TEMP/scale.log" > "$RUNNER_TEMP/gateway.jsonl"

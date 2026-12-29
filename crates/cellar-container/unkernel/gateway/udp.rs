@@ -18,8 +18,29 @@ use tokio::net::UdpSocket;
 struct Flow<'a> {
     _slot: Slot<'a>,
     route: Route,
-    socket: UdpSocket,
+    socket: Transport,
     last: Instant,
+}
+
+enum Transport {
+    Direct(UdpSocket),
+    Relay(super::wisp::Tunnel),
+}
+
+impl Transport {
+    fn try_send(&mut self, data: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Direct(s) => s.try_send(data),
+            Self::Relay(s) => s.write(data),
+        }
+    }
+
+    fn try_recv(&mut self, data: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Direct(s) => s.try_recv(data),
+            Self::Relay(s) => s.read(data),
+        }
+    }
 }
 
 enum Mapping {
@@ -75,18 +96,24 @@ impl<'a> Udp<'a> {
                 let Some(slot) = grant.slot() else {
                     return Ok(());
                 };
-                let Ok(target) = target.endpoint().await else {
-                    grant.count(|s| s.denied += 1);
-                    return Ok(());
-                };
-                authority.before_effect(context).await?;
-                let bind = if target.is_ipv4() {
-                    IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+                let socket = if let Destination::Wisp { relay, target } = target {
+                    let tunnel = super::wisp::Tunnel::open(relay, target, Protocol::Udp).await?;
+                    Transport::Relay(tunnel)
                 } else {
-                    IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+                    let Ok(target) = target.endpoint().await else {
+                        grant.count(|s| s.denied += 1);
+                        return Ok(());
+                    };
+                    authority.before_effect(context).await?;
+                    let bind = if target.is_ipv4() {
+                        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+                    } else {
+                        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+                    };
+                    let socket = UdpSocket::bind((bind, 0)).await?;
+                    socket.connect(target).await?;
+                    Transport::Direct(socket)
                 };
-                let socket = UdpSocket::bind((bind, 0)).await?;
-                socket.connect(target).await?;
                 self.0.push(Flow {
                     _slot: slot,
                     route,
@@ -98,7 +125,9 @@ impl<'a> Udp<'a> {
             }
         };
         let flow = &mut self.0[index];
-        flow.socket.writable().await?;
+        if let Transport::Direct(socket) = &flow.socket {
+            socket.writable().await?;
+        }
         authority.check(context)?;
         let sent = budget.transfer(Payload::UdpWrite, data.len(), |_| {
             flow.socket.try_send(data)
@@ -167,7 +196,7 @@ mod tests {
                 udp.0.push(Flow {
                     _slot: grant.slot().unwrap(),
                     route,
-                    socket,
+                    socket: Transport::Direct(socket),
                     last: expired - Duration::from_secs(1),
                 });
                 assert!(matches!(
@@ -192,7 +221,7 @@ mod tests {
                 udp.0.push(Flow {
                     _slot: grant.slot().unwrap(),
                     route,
-                    socket: peer,
+                    socket: Transport::Direct(peer),
                     last: now,
                 });
                 grant.revoked.cancel();
