@@ -4,10 +4,14 @@ use super::{
     checkpoint::{self, Commit},
     Base, Batch, Completed, Workspace,
 };
-use crate::unkernel::{gateway, job::LIMITS, wasm::Boot, JobGuest, Run, Session, Unkernel};
+use crate::unkernel::{
+    gateway,
+    job::{file_input, LIMITS},
+    wasm::Boot,
+    JobGuest, Run, Session, Unkernel,
+};
 use crate::{Adapter, Operation};
 use anyhow::{Context as _, Result};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellar::{
     asyncrt,
     sdk::{CellIdentity, Context, Storage},
@@ -184,7 +188,7 @@ impl Workspace {
                 .execute(
                     context,
                     Operation::WriteFile,
-                    json!({"path":path,"data":STANDARD.encode(data),"mode":0o600}),
+                    file_input(path, data),
                     &LIMITS,
                 )
                 .await?;

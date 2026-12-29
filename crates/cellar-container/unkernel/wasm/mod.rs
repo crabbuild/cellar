@@ -414,9 +414,7 @@ impl Guest {
                 let (out, err, code) =
                     tty::output(&self.client, env, opts, &[], number("max_bytes")? as usize)
                         .await?;
-                return Ok(
-                    json!({"stdout":STANDARD.encode(out),"stderr":STANDARD.encode(err),"exit_code":code}),
-                );
+                return Ok(crate::values::exec_output(code, out, err));
             }
             ReadFile | WriteFile | ListFiles | StatFile => {
                 return files::execute(&self.client, op, &input, limit).await
