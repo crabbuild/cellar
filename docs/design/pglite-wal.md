@@ -77,9 +77,10 @@ Use separate migration directories for the two SQL dialects.
 
 ## Capture and prove a write
 
-1. The [owner](../../crates/cellar/durability/postgres/mod.rs) limits queued,
-   executing and unproven work together. Only waiting work can expire. The
-   owner completes or fences issued writes even after the caller disconnects.
+1. The [owner](../../crates/cellar/durability/postgres/mod.rs) admits eight
+   queued, executing or unproven requests. Up to 32 more wait in order.
+   Both queues share an 80 ms deadline, shortened by the caller's deadline.
+   The owner completes or fences issued writes even after the caller disconnects.
 2. The [helper](../../crates/cellar-pglite/helper/sql.rs) updates a protected
    ticket inside the write transaction, commits synchronously and samples
    the flushed WAL position. An LSN measures bytes. It cannot establish

@@ -35,6 +35,9 @@ impl Stage {
 #[derive(Default)]
 pub(super) struct Stages {
     pub request: Stage,
+    pub admission: Stage,
+    pub queue_full: AtomicU64,
+    pub queue_expired: AtomicU64,
     pub queue: Stage,
     pub sql: Stage,
     pub commit: Stage,
@@ -56,6 +59,8 @@ impl Stages {
     pub fn snapshot(&self) -> Value {
         json!({
             "request":self.request.snapshot(),"queue":self.queue.snapshot(),
+            "admission":self.admission.snapshot(),
+            "queue_full":self.queue_full.load(Relaxed),"queue_expired":self.queue_expired.load(Relaxed),
             "sql":self.sql.snapshot(),"commit":self.commit.snapshot(),
             "quota":self.quota.snapshot(),"helper":self.helper.snapshot(),
             "exchange":self.exchange.snapshot(),"capture":self.capture.snapshot(),

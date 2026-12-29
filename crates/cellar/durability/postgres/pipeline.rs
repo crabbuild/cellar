@@ -206,20 +206,18 @@ pub(super) async fn execute(
         let mut commands = Vec::with_capacity(jobs.len());
         let mut waiters = Vec::with_capacity(jobs.len());
         let mut writable = None;
-        for Job {
-            issued,
-            permit,
-            command,
-            deadline,
-            waiting,
-            reply,
-            queued_us,
-        } in jobs
-        {
-            if !issued && (reply.is_closed() || !waiting.swap(false, Ordering::AcqRel)) {
+        for job in jobs {
+            let Some(Job {
+                permit,
+                command,
+                reply,
+                queued_us,
+                ..
+            }) = job.claim(&metrics)
+            else {
                 continue;
-            }
-            if executed.rebuild || (!issued && asyncrt::mono_ms() >= deadline) {
+            };
+            if executed.rebuild {
                 let _ = reply.send(Err(crate::engine_api::CellOverloaded.into()));
                 continue;
             }

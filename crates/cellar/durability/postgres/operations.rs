@@ -48,6 +48,7 @@ impl Proof {
         let counter = |v: &AtomicU64| v.load(Ordering::Relaxed);
         json!({
             "engine": "pglite",
+            "admission":self.admission.status(),
             "stages":m.stages.snapshot(),
             "cache_hits": counter(&m.cache_hits),
             "fetched_chunks": counter(&m.page_fetches),

@@ -106,6 +106,31 @@ struct Job {
     reply: oneshot::Sender<Result<Answer>>,
 }
 
+impl Job {
+    /// Claim exactly once, before hydration or ordinary execution. A fence
+    /// between the client's last check and its send invalidates the permit.
+    fn claim(mut self, metrics: &operations::Metrics) -> Option<Self> {
+        if self.issued {
+            return Some(self);
+        }
+        if self.reply.is_closed() || !self.waiting.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        let expired = asyncrt::mono_ms() >= self.deadline;
+        if expired || !self.permit.current() {
+            if expired {
+                metrics.stages.queue_expired.fetch_add(1, Ordering::Relaxed);
+            }
+            let _ = self
+                .reply
+                .send(Err(crate::engine_api::CellOverloaded.into()));
+            return None;
+        }
+        self.issued = true;
+        Some(self)
+    }
+}
+
 struct Answer {
     result: Outcome,
     write: Option<u64>,
@@ -152,16 +177,22 @@ impl Client {
     }
 
     async fn enqueue(&self, command: Command, deadline: Option<u64>) -> Result<Answer> {
+        let metrics = &self.proof.metrics;
+        let attempt = self.proof.admission.generation();
         self.covered(0)?;
-        let (reply, mut receive) = oneshot::channel();
-        let now = asyncrt::mono_ms();
-        let permit = self
-            .proof
-            .admission
-            .reserve(now)
-            .ok_or(crate::engine_api::CellOverloaded)?;
-        let until = now.saturating_add(QUEUE_MS);
+        let start = asyncrt::mono_us();
+        let until = asyncrt::mono_ms().saturating_add(QUEUE_MS);
         let deadline = deadline.map_or(until, |d| d.min(until));
+        let permit = self.proof.admission.acquire(deadline).await;
+        metrics.stages.admission.finish(start);
+        let permit = permit.ok_or(crate::engine_api::CellOverloaded)?;
+        // Waiting outside the owner queue must not move a request across
+        // recovery. Nothing has been sent, so refusal is still definitive.
+        self.covered(0)?;
+        if attempt != self.proof.admission.generation() {
+            return Err(crate::engine_api::CellOverloaded.into());
+        }
+        let (reply, mut receive) = oneshot::channel();
         let waiting = Arc::new(AtomicBool::new(true));
         let job = Job {
             issued: false,
@@ -175,7 +206,8 @@ impl Client {
         match self.queue.try_send(Work::Execute(job)) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
-                return Err(crate::engine_api::CellOverloaded.into())
+                metrics.stages.queue_full.fetch_add(1, Ordering::Relaxed);
+                return Err(crate::engine_api::CellOverloaded.into());
             }
             Err(mpsc::error::TrySendError::Closed(_)) => bail!("PGlite activation unavailable"),
         }
@@ -185,6 +217,7 @@ impl Client {
         let answer = match asyncrt::timeout_at(deadline, &mut receive).await {
             Ok(reply) => reply,
             Err(_) if waiting.swap(false, Ordering::AcqRel) => {
+                metrics.stages.queue_expired.fetch_add(1, Ordering::Relaxed);
                 return Err(crate::engine_api::CellOverloaded.into());
             }
             Err(_) => receive.await,
@@ -438,20 +471,10 @@ async fn serve(
                         || matches!(&job.command,Command::Query(q) if !q.read_only)
                 }))
         {
-            let mut live = Vec::new();
-            for mut job in jobs {
-                if job.reply.is_closed() || !job.waiting.swap(false, Ordering::AcqRel) {
-                    continue;
-                }
-                if asyncrt::mono_ms() >= job.deadline {
-                    let _ = job
-                        .reply
-                        .send(Err(crate::engine_api::CellOverloaded.into()));
-                } else {
-                    job.issued = true;
-                    live.push(job);
-                }
-            }
+            let live: Vec<_> = jobs
+                .into_iter()
+                .filter_map(|job| job.claim(&proof.metrics))
+                .collect();
             if !live.is_empty() || batch.control.is_some() {
                 (work, _) = work.command(Command::Materialize).await?;
                 work = work.rebase(journal).await?;
@@ -708,6 +731,28 @@ mod tests {
                         stopped: AtomicBool::new(false),
                     }),
                 };
+                let now = asyncrt::mono_ms();
+                let held = (0..CAPACITY)
+                    .map(|_| client.proof.admission.reserve(now).unwrap())
+                    .collect::<Vec<_>>();
+                let mut blocked = Box::pin(client.submit(Command::Migrations, None));
+                assert!(futures_util::poll!(&mut blocked).is_pending());
+                client.proof.admission.fence();
+                drop(held);
+                assert!(blocked
+                    .await
+                    .is_err_and(|e| e.is::<crate::engine_api::CellOverloaded>()));
+                assert!(receiver.try_recv().is_err());
+                let mut sent = Box::pin(client.submit(Command::Migrations, None));
+                assert!(futures_util::poll!(&mut sent).is_pending());
+                let Some(Work::Execute(stale)) = receiver.recv().await else {
+                    bail!("missing request at fence")
+                };
+                client.proof.admission.fence();
+                assert!(stale.claim(&client.proof.metrics).is_none());
+                assert!(sent
+                    .await
+                    .is_err_and(|e| e.is::<crate::engine_api::CellOverloaded>()));
                 let refused = client.submit(Command::Migrations, None).await;
                 assert!(refused.is_err_and(|e| e.is::<crate::engine_api::CellOverloaded>()));
                 let Some(Work::Execute(expired)) = receiver.recv().await else {

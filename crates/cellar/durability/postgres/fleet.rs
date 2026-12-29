@@ -173,6 +173,7 @@ impl Proof {
 
     pub(super) fn fence(&self) {
         self.stopped.store(true, Ordering::Release);
+        self.admission.fence();
         self.changed.notify_waiters();
     }
 
