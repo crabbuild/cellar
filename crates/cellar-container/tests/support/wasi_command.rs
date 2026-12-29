@@ -74,3 +74,108 @@ pub fn command(spin: bool) -> Vec<u8> {
     ));
     module.finish()
 }
+
+/// The main instance requests three children, checks the admission limit,
+/// then observes their atomic sum via imported RAM. A fresh run starts at zero.
+pub fn threads(wait: bool, trap: bool) -> Vec<u8> {
+    use wasm_encoder::{
+        BlockType, CodeSection, EntityType, ExportKind, ExportSection, Function, FunctionSection,
+        ImportSection, Instruction::*, MemArg, MemArgTarget, MemoryType, Module, TypeSection,
+        ValType::I32,
+    };
+    let mut module = Module::new();
+    let mut types = TypeSection::new();
+    types.ty().function([I32], [I32]);
+    types.ty().function([I32], []);
+    types.ty().function([], []);
+    types.ty().function([I32, I32], []);
+    module.section(&types);
+    let mut imports = ImportSection::new();
+    imports.import(
+        "env",
+        "memory",
+        MemoryType {
+            minimum: 1,
+            maximum: Some(1),
+            shared: true,
+            memory64: false,
+            page_size_log2: None,
+        },
+    );
+    imports.import("wasi", "thread-spawn", EntityType::Function(0));
+    imports.import(
+        "wasi_snapshot_preview1",
+        "proc_exit",
+        EntityType::Function(1),
+    );
+    module.section(&imports);
+    module.section(FunctionSection::new().function(2).function(3));
+    let mut exports = ExportSection::new();
+    exports.export("memory", ExportKind::Memory, 0);
+    exports.export("_start", ExportKind::Func, 2);
+    exports.export("wasi_thread_start", ExportKind::Func, 3);
+    module.section(&exports);
+    let arg = MemArg {
+        offset: 0,
+        align: 2,
+        target: MemArgTarget::Memory(0),
+        ordering: None,
+    };
+    let mut main = Function::new([]);
+    for expected in [1, 2, 3, -6] {
+        for op in [
+            I32Const(4),
+            Call(0),
+            I32Const(expected),
+            I32Ne,
+            If(BlockType::Empty),
+            Unreachable,
+            End,
+        ] {
+            main.instruction(&op);
+        }
+    }
+    for op in [
+        Loop(BlockType::Empty),
+        I32Const(0),
+        I32AtomicLoad(arg),
+        I32Const(18),
+        I32Ne,
+        BrIf(0),
+        End,
+        I32Const(0),
+        I32AtomicLoad(arg),
+        Call(1),
+        End,
+    ] {
+        main.instruction(&op);
+    }
+    let mut child = Function::new([]);
+    if trap {
+        child.instruction(&Unreachable);
+    }
+    if wait {
+        for op in [
+            I32Const(0),
+            I32Const(0),
+            I64Const(-1),
+            MemoryAtomicWait32(arg),
+            Drop,
+        ] {
+            child.instruction(&op);
+        }
+    }
+    for op in [
+        I32Const(0),
+        LocalGet(0),
+        LocalGet(1),
+        I32Add,
+        I32AtomicRmwAdd(arg),
+        Drop,
+        End,
+    ] {
+        child.instruction(&op);
+    }
+    module.section(CodeSection::new().function(&main).function(&child));
+    module.finish()
+}

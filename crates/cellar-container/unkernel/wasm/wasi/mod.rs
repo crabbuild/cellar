@@ -5,6 +5,7 @@
 //! it cannot leave a detached program running after the VM is retired.
 mod protocol;
 mod runtime;
+mod threads;
 pub use runtime::WasiProgram;
 
 use super::Guest;
