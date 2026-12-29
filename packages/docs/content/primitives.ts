@@ -457,6 +457,7 @@ export const primitives: Record<string, Primitive[]> = {
       "A preview job needs a temporary filesystem and a listening port. List the required capabilities before selecting a provider.",
       "Match the required process, filesystem, volume, port and egress capabilities to a tested provider. Keep the host journal with its owner.",
       "A successful local execution drill covers only that provider and workload. Verify isolation and recovery before granting access.",
+      "unkernel",
     ],
   ],
 };

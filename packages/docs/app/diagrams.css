@@ -54,7 +54,17 @@
   background: var(--soft);
   border-radius: 9px;
 }
-.diagram-surface img {
+.diagram-scroll {
+  display: grid;
+  grid-template-columns: minmax(var(--figure-min-width), 1fr);
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-color: var(--muted) var(--shade);
+  scrollbar-width: thin;
+  box-shadow: 0 -1px var(--line);
+}
+.diagram-scroll img {
+  grid-area: 1 / 1;
   display: block;
   background: var(--shade);
   width: 100%;
@@ -62,7 +72,6 @@
   max-height: var(--figure-height);
   object-fit: contain;
   margin: 0;
-  box-shadow: 0 -1px var(--line);
   border-radius: 0;
 }
 .diagram-lines {
@@ -124,7 +133,7 @@
     overflow: auto;
   }
   .diagram:not([data-mode="text"]) .diagram-lines,
-  .diagram[data-mode="text"] img {
+  .diagram[data-mode="text"] .diagram-scroll {
     display: none;
   }
 }
@@ -204,6 +213,7 @@
   display: flex;
 }
 .zoom-area:focus-visible,
+.diagram-scroll:focus-visible,
 .diagram-lines:focus-visible,
 .diagram [data-zoom]:focus-visible {
   outline-offset: -3px;
@@ -228,6 +238,10 @@
   }
   .diagram-surface {
     padding: 0;
+  }
+  .diagram-scroll {
+    display: block;
+    overflow: visible;
   }
 }
 
@@ -450,15 +464,27 @@
   text-decoration: underline;
 }
 .diagram-targets,
+.pan-hint,
 .trace-hint {
   display: none;
 }
 @media screen and (scripting: enabled) {
+  .diagram[data-mode="image"]:has(.diagram-scroll[tabindex]) .pan-hint {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 5px 0 8px;
+    background: var(--shade);
+    color: var(--muted);
+    font-size: 14px;
+  }
   .diagram[data-mode="image"]:not([data-narrow]) [data-layout="wide"],
   .diagram[data-mode="image"][data-narrow] [data-layout="narrow"] {
-    position: absolute;
+    grid-area: 1 / 1;
+    position: relative;
     display: block;
-    inset: 44px 0 0;
+    width: 100%;
     margin-inline: auto;
     pointer-events: none;
   }

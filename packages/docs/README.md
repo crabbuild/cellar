@@ -64,7 +64,9 @@ port 3000. Restart it after changes to imported guides or the content inventory.
 - Describe component groups and directed connections in
   [systems.ts](content/systems.ts). The SVG and the text alternative share
   an ordered list of steps. Put the decision or condition in the step text.
-  Narrow figures open in text mode when labels would shrink below 12 pixels.
+  Show the diagram first at every screen size. Use the compact layout when
+  available and allow horizontal scrolling to keep labels at least 12 pixels
+  tall. Readers can choose **Read as text** on each diagram.
 - Use [the explorer](components/explorer.tsx) and
   [the offline flow definitions](../../tools/docs/build.py) for lifecycle
   diagrams with failure branches. Keep failure assumptions visible.
@@ -87,6 +89,11 @@ relevant step. The [page template](app/docs/[[...slug]]/page.tsx) renders the
 diagrams, guide and source examples in reading order. Derive both
 [outlines](components/outline.tsx) from that order. Keep each target in the
 static document so readers can follow links without JavaScript.
+
+Choose the opening for the reader's task. Lead a project with setup and
+prerequisites, a primitive with its SDK exercise, and a comparison with its
+table. Keep architecture diagrams up front. Reference search and operational
+checklists use the guide's second-level headings. Give them descriptive names.
 
 The homepage and docs navigation share [three stages](lib/model.ts).
 [Collection paths](content/paths.ts) link to guides and their examples.

@@ -14,7 +14,27 @@ import { ListTree } from "lucide-react";
 import { useLanguage } from "./language";
 import type { Heading } from "@/lib/model";
 
-const Outline = createContext<{ headings: Heading[]; current: Heading }>(null!);
+type Topic = Heading & { icon?: ReactNode };
+type Branch = { topic: Topic; children: Branch[] };
+
+function outlineTree(headings: Topic[]) {
+  const roots: Branch[] = [];
+  const path: Branch[] = [];
+  for (const topic of headings) {
+    // A skipped heading level still belongs to the nearest shallower topic.
+    while (path.length && path.at(-1)!.topic.depth >= topic.depth) path.pop();
+    const branch: Branch = { topic, children: [] };
+    (path.at(-1)?.children ?? roots).push(branch);
+    path.push(branch);
+  }
+  return roots;
+}
+
+const Outline = createContext<{
+  headings: Topic[];
+  tree: Branch[];
+  current: Topic;
+}>(null!);
 
 // Fragment numbers identify the original source, never its display position.
 export const ExampleOrder = createContext<number[]>([]);
@@ -24,7 +44,7 @@ export function PageOutline({
   examples,
   children,
 }: {
-  headings: Heading[];
+  headings: Topic[];
   examples: string[];
   children: ReactNode;
 }) {
@@ -47,6 +67,7 @@ export function PageOutline({
     );
     return { headings, order };
   }, [examples, language, outline]);
+  const tree = useMemo(() => outlineTree(headings), [headings]);
 
   const [index, setIndex] = useState(0);
   const opening = useRef(true);
@@ -130,25 +151,33 @@ export function PageOutline({
     };
   }, [headings, outline]);
   return (
-    <Outline value={{ headings, current: headings[index] ?? headings[0] }}>
+    <Outline
+      value={{ headings, tree, current: headings[index] ?? headings[0] }}
+    >
       <ExampleOrder value={order}>{children}</ExampleOrder>
     </Outline>
   );
 }
 
 function OutlineLinks({ close }: { close?: () => void }) {
-  const { headings, current } = use(Outline);
-  return headings.map(({ id, title, depth }) => (
-    <a
-      key={id}
-      href={"#" + id}
-      data-depth={depth}
-      aria-current={id === current.id ? "location" : undefined}
-      onClick={close}
-    >
-      {title}
-    </a>
-  ));
+  const { tree, current } = use(Outline);
+  function items(branches: Branch[]): ReactNode {
+    return branches.map(({ topic, children }) => (
+      <li key={topic.id}>
+        <a
+          href={"#" + topic.id}
+          data-depth={topic.depth}
+          aria-current={topic.id === current.id ? "location" : undefined}
+          onClick={close}
+        >
+          {topic.icon}
+          {topic.title}
+        </a>
+        {children.length > 0 && <ul>{items(children)}</ul>}
+      </li>
+    ));
+  }
+  return <ul className="outline-tree">{items(tree)}</ul>;
 }
 
 export function DesktopOutline() {
@@ -206,7 +235,11 @@ export function MobileOutline() {
         if (!menu.open) return;
         const list = menu.querySelector("nav")!;
         const link = list.querySelector<HTMLElement>("[aria-current]");
-        list.scrollTop = link ? link.offsetTop - list.clientHeight / 2 : 0;
+        if (link) {
+          const top =
+            link.getBoundingClientRect().top - list.getBoundingClientRect().top;
+          list.scrollTop += top - (list.clientHeight - link.clientHeight) / 2;
+        }
       }}
     >
       <summary>

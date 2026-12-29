@@ -71,6 +71,13 @@ export type Quickstart = {
   steps: [title: string, command: string, note: string][];
 };
 export type Article = {
+  opening?: {
+    id: string;
+    title: string;
+    lead?: string;
+    html: string;
+    topics: Heading[];
+  };
   quickstarts?: Quickstart[];
   diagramReference?: { link: string; label: string };
   overview?: { html: string; anchor: string; label: string };

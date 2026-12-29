@@ -645,53 +645,83 @@
 .quick-command pre code {
   font-size: 14px;
 }
-.outline-topics a {
-  --indent: 0px;
+/* Anchor each elbow to the first line, even when the label wraps. */
+.outline-tree {
+  --row-padding: 5px;
+  --midline: calc(var(--row-padding) + 0.7em);
+  --branch: color-mix(in srgb, var(--dot) 78%, var(--muted));
+}
+.outline-tree > li + li {
+  margin-top: 6px;
+}
+.outline-tree a {
+  display: block;
   position: relative;
-  padding: 6px 0 6px calc(20px + var(--indent));
-  margin-left: 7px;
-  border-left: 1px solid var(--line);
+  padding: var(--row-padding) 6px;
+  border-radius: 7px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
 }
-.outline-topics a[data-depth="2"] {
-  font-weight: 620;
+.outline-tree > li > a {
+  padding-left: 30px;
+  font-weight: 650;
+  color: var(--ink);
 }
-.outline-topics a[data-depth="3"] {
-  --indent: 12px;
+.outline-tree a svg {
+  position: absolute;
+  top: calc(var(--midline) - 8px);
+  left: 6px;
+  color: var(--muted);
 }
-.outline-topics a[data-depth="4"] {
-  --indent: 24px;
+.outline-tree ul {
+  margin-left: 14px;
 }
-.outline-topics a::after {
+.outline-tree ul > li {
+  position: relative;
+  padding-left: 13px;
+}
+.outline-tree ul > li::before,
+.outline-tree ul > li:not(:last-child)::after {
   content: "";
   position: absolute;
-  width: calc(7px + var(--indent));
-  height: 1px;
-  background: var(--line);
-  top: 16px;
   left: 0;
+  top: 0;
+  border-left: 1px solid var(--branch);
 }
-.outline-topics a[aria-current] {
-  font-weight: 650;
+.outline-tree ul > li::before {
+  width: 11px;
+  height: var(--midline);
+  border-bottom: 1px solid var(--branch);
+  border-bottom-left-radius: 6px;
+}
+/* Continue the parent stem through subtrees only when a sibling follows. */
+.outline-tree ul > li:not(:last-child)::after {
+  top: calc(var(--midline) - 6px);
+  bottom: 0;
+}
+.outline-tree li:has([aria-current]) > a,
+.outline-tree a:is(:hover, :focus-visible),
+.outline-tree li:has([aria-current]) > a svg {
   color: var(--blue);
 }
-.outline-topics a[aria-current]::after {
-  background: currentColor;
+.outline-tree ul > li:has([aria-current])::before {
+  border-color: var(--blue);
 }
-.outline-topics a[aria-current]::before {
-  content: "";
-  position: absolute;
-  width: 8px;
-  height: 8px;
-  background: currentColor;
-  box-shadow: 0 0 0 3px var(--paper);
-  border-radius: 2px;
-  top: 12px;
-  left: -4.5px;
-  transform: rotate(45deg);
+.outline-tree a:hover {
+  background: var(--shade);
+}
+.outline-tree a[aria-current] {
+  background: var(--soft);
+  font-weight: 650;
+}
+.outline-tree a:focus-visible,
+.mobile-toc summary:focus-visible {
+  outline-offset: -2px;
 }
 @media (max-width: 1160px) {
   html:has(.docs-shell) {
-    scroll-padding-top: calc(var(--header-height) + 64px);
+    --outline-offset: 64px;
+    scroll-padding-top: calc(var(--header-height) + var(--outline-offset));
   }
   .docs-shell .mobile-toc {
     position: sticky;
@@ -702,7 +732,10 @@
     background: var(--paper);
   }
   .mobile-toc summary {
+    /* Focusing the sticky control must not scroll it below its own space. */
+    scroll-margin-top: calc(-1 * var(--outline-offset));
     min-height: 46px;
+    padding-inline: 8px 12px;
     white-space: nowrap;
     color: var(--blue);
   }
@@ -720,28 +753,13 @@
     border: 1px solid var(--line);
     border-radius: 0 0 14px 14px;
     max-height: min(62dvh, 530px);
-    padding: 6px 0;
+    padding: 8px;
     box-shadow: 0 16px 30px #10274720;
     overflow: auto;
     overscroll-behavior: contain;
   }
-  .mobile-toc nav a {
-    border: 0;
-    min-height: 44px;
-    align-content: center;
-  }
-  .mobile-toc a[data-depth="2"] {
-    font-weight: 625;
-  }
-  .mobile-toc a[data-depth="3"] {
-    padding-left: 30px;
-  }
-  .mobile-toc a[data-depth="4"] {
-    padding-left: 45px;
-  }
-  .mobile-toc nav a:is([aria-current], :hover) {
-    background: var(--soft);
-    color: var(--blue);
+  .outline-tree {
+    --row-padding: 12px;
   }
 }
 @media (max-width: 640px) {

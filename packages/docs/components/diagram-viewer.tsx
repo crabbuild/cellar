@@ -132,16 +132,16 @@ export function DiagramViewer() {
             image.src = src + new URL(image.src).hash;
           }
         }
-        if (target.dataset.chosen) continue;
-        const fit = Math.min(
-          contentRect.width / Number(image.getAttribute("width")),
-          parseFloat(target.style.getPropertyValue("--figure-height")) /
-            Number(image.getAttribute("height")),
+        const drawing = target.querySelector<HTMLElement>(".diagram-scroll")!;
+        const minWidth = parseFloat(
+          target.style.getPropertyValue("--figure-min-width"),
         );
-        setMode(target, fit * Number(target.dataset.minFont) < 12);
+        if (contentRect.width < minWidth) drawing.tabIndex = 0;
+        else drawing.removeAttribute("tabindex");
       }
     });
     for (const figure of document.querySelectorAll<HTMLElement>(".diagram")) {
+      setMode(figure, false);
       figure.querySelector<HTMLButtonElement>("[data-switch]")!.hidden = false;
       figure.querySelector<HTMLElement>(".trace-bar")!.inert = false;
       for (const button of figure.querySelectorAll<HTMLButtonElement>(
@@ -170,7 +170,6 @@ export function DiagramViewer() {
         if (hop)
           return move(figure, Number(figure.dataset.index ?? 0) + Number(hop));
         if (pick !== undefined) return move(figure, Number(pick));
-        figure.dataset.chosen = "true";
         setMode(figure, figure.dataset.mode !== "text");
         if (figure.dataset.index) move(figure, Number(figure.dataset.index));
         return;
@@ -215,6 +214,17 @@ export function DiagramViewer() {
         event.metaKey
       )
         return;
+      if (
+        event.target.matches(".diagram-scroll") &&
+        (event.key === "ArrowLeft" || event.key === "ArrowRight")
+      ) {
+        event.preventDefault();
+        const step = event.target.clientWidth * 0.75;
+        event.target.scrollBy({
+          left: event.key === "ArrowLeft" ? -step : step,
+        });
+        return;
+      }
       const target = event.target.closest<HTMLButtonElement>("[data-node]");
       if (target) {
         const keys = [

@@ -189,7 +189,7 @@
   }
 }
 .replica-row {
-  --rise: 46px;
+  --rise: 39px;
   display: grid;
   position: relative;
   align-items: center;
@@ -199,7 +199,7 @@
   min-width: 0;
 }
 .group-line .replica-row {
-  --rise: clamp(46px, 5vw, 62px);
+  --rise: clamp(40px, 4.25vw, 53px);
 }
 .replica-row[data-size="5"] {
   --rise: 66px;
@@ -262,7 +262,7 @@
     font-size: 13px;
   }
   .replica-row {
-    --rise: 40px;
+    --rise: 35px;
   }
 }
 .map-row .ready {
@@ -367,7 +367,7 @@
   border: 1px solid transparent;
 }
 .root-link {
-  height: 24px;
+  height: 20px;
   border-left: 1.5px solid var(--branch);
 }
 .publication[data-ready="false"] .root-link {
@@ -390,7 +390,7 @@
 }
 .image-links {
   width: 100%;
-  height: clamp(36px, 9cqi, 48px);
+  height: clamp(32px, 7.5cqi, 40px);
   stroke: var(--dot);
   overflow: visible;
 }
