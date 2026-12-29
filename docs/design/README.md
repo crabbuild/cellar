@@ -55,6 +55,7 @@ flowchart LR
 
 | Design | It proposes | Status |
 | --- | --- | --- |
+| [Shared discovery for Fleet and Multi-Raft](shared-discovery.md) | Registering services and verifying connections across durability modes | Proposed |
 | [Foca discovery](multi-raft/gossip-discovery.md) | Using SWIM to prioritize endpoint checks without granting votes | Experimental |
 | [Discovery at tens of thousands of nodes](multi-raft/discovery-scale.md) | Partitioning registration, gossip and cross-partition lookups | Experimental |
 | [Service-only Foca listeners](multi-raft/service-listeners.md) | Publishing, resolving and withdrawing application services without storage admission | Experimental |

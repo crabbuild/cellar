@@ -696,6 +696,18 @@
       "category": "Design"
     },
     {
+      "path": "design/shared-discovery.md",
+      "title": "Shared discovery for Fleet and Multi-Raft",
+      "summary": "Register workloads automatically and connect callers to verified services as discovery, storage and Raft groups grow independently.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design"
+    },
+    {
       "path": "design/typed-rpc.md",
       "title": "Typed RPC",
       "summary": "Call a named cell's business methods from Rust, Python or TypeScript through one Protobuf contract.",
