@@ -150,8 +150,12 @@ until unmount. Concurrent generation changes prevent publication.
 - Hard links to private files or symlinks share one payload. Each name counts
   toward the entry limit. Host grants exclude links and special files.
 
-On Unix, `Job::host_files` accepts an open directory and explicit existing
-regular file names. The host pins each descriptor before launch.
+On Unix, `Job::host_files` accepts an open directory and explicit relative
+paths to existing regular files, such as `reports/summary.csv`. Only the
+listed files and their parent directories appear under `/mnt/input`.
+Parents count toward the 128 entries. The host pins each file before launch
+and refuses links and paths that cross onto another filesystem.
+
 Writable host grants are live. Changes can survive cancellation and failure.
 Keep host grants out of receipts, templates, workers and portable workspaces.
 

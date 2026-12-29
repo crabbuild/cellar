@@ -104,8 +104,10 @@ impl Unkernel {
 #[cfg(unix)]
 impl Job {
     /// Pin a host-selected set of existing regular files beneath an already
-    /// opened trusted directory. Call during host setup. Guest names cannot
-    /// select additional files. Live writes survive guest failure or rollback.
+    /// opened trusted directory. Pass relative paths during host setup.
+    /// Ancestors count toward the 128 entries. Links and paths crossing
+    /// filesystems are refused. Guest names cannot select additional files.
+    /// Live writes survive guest failure or rollback.
     /// Use only with disposable run, never receipts, templates or workspaces.
     pub fn host_files(
         mut self,

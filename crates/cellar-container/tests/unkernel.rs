@@ -435,10 +435,27 @@ impl Cell for Root {
                         let file = dir.path().join("granted");
                         std::fs::write(&file, b"old-data")?;
                         std::fs::write(dir.path().join("other"), b"unlisted")?;
+                        let nested = dir.path().join("reports/daily");
+                        std::fs::create_dir_all(&nested)?;
+                        std::fs::write(nested.join("count"), b"41")?;
+                        std::fs::write(nested.join("other"), b"private")?;
                         let root = std::fs::File::open(dir.path())?;
-                        let job=Job::new(["sh","-ec",
-                            "test ! -e /mnt/input/other; test $(cat /mnt/input/granted) = old-data; printf new >/mnt/input/granted"])
-                            .host_files(&root,&["granted".into()],true)?;
+                        let job = Job::new([
+                            "sh",
+                            "-ec",
+                            "cd /mnt/input; test ! -e other; test $(cat granted) = old-data; \
+                             printf new >granted; cd reports/daily; test ! -e other; \
+                             test $(cat count) = 41; printf 42 >count",
+                        ])
+                        .host_files(
+                            &root,
+                            &["granted".into(), "reports/daily/count".into()],
+                            true,
+                        )?;
+                        let moved = dir.path().join("saved");
+                        std::fs::rename(&nested, &moved)?;
+                        std::fs::create_dir(&nested)?;
+                        std::fs::write(nested.join("count"), b"replacement")?;
                         ensure!(self
                             .0
                             .run_once(&context, "live", job.clone())
@@ -450,6 +467,9 @@ impl Cell for Root {
                             "{out:?}"
                         );
                         ensure!(std::fs::read(dir.path().join("other"))? == b"unlisted");
+                        ensure!(std::fs::read(moved.join("count"))? == b"42");
+                        ensure!(std::fs::read(moved.join("other"))? == b"private");
+                        ensure!(std::fs::read(nested.join("count"))? == b"replacement");
                     }
                     for (cmd, status) in [
                         ("cd /mnt/input; mkdir -p src/nested; printf saved >src/nested/file; mv src dst", 0),

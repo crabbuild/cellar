@@ -126,7 +126,7 @@ pub(super) fn walk(files: &Files, dir: usize, name: &str) -> Reply<usize> {
     }
 }
 
-// Frozen exports infer parents. SQLite stores every directory explicitly,
+// Frozen and live exports infer parents. SQLite stores directories explicitly,
 // including empty directories, with a trailing slash on its record key.
 pub(super) fn build(mut files: Files, infer: bool) -> Result<Files> {
     ensure!(files.len() <= share::MAX_ENTRIES, Validation);

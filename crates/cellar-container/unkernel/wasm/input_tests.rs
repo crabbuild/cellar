@@ -341,6 +341,80 @@ fn host_grants_pin_the_original_file_and_reject_links() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn nested_grants_export_only_pinned_leaves_and_synthetic_parents() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let nested = dir.path().join("docs/été");
+    std::fs::create_dir_all(&nested)?;
+    for file in ["a", "b", "unlisted"] {
+        std::fs::write(nested.join(file), file)?;
+    }
+    let root = std::fs::File::open(dir.path())?;
+    let names = ["docs/été/a".into(), "docs/été/b".into()];
+    let input = Input::live(&root, &names, true)?;
+    let mut files = input.files.lock().unwrap();
+    assert_eq!(files.len(), 4);
+    let docs = tree::walk(&files, ROOT, "docs").unwrap();
+    let child = tree::walk(&files, docs, "été").unwrap();
+    assert_eq!(files[child - 1].1.mode(true), 0o40555);
+    assert_eq!(tree::walk(&files, child, "unlisted"), Err(NOT_FOUND));
+    let a = tree::walk(&files, child, "a").unwrap();
+    let b = tree::walk(&files, child, "b").unwrap();
+    let old = dir.path().join("moved");
+    std::fs::rename(&nested, &old)?;
+    std::fs::create_dir(&nested)?;
+    std::fs::write(nested.join("a"), "replacement")?;
+    share::change(&mut files, a - 1, 0, Some(b"original"))?;
+    let mut data = Vec::new();
+    files[b - 1].1.read_into(0, 2, &mut data)?;
+    assert_eq!(data, b"b");
+    assert_eq!(std::fs::read(old.join("a"))?, b"original");
+    assert_eq!(std::fs::read(nested.join("a"))?, b"replacement");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn nested_grants_check_each_component_and_count_shared_parents_once() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let nested = dir.path().join("dir");
+    std::fs::create_dir(&nested)?;
+    let root = std::fs::File::open(dir.path())?;
+    let names: Vec<_> = (0..share::MAX_ENTRIES)
+        .map(|i| format!("dir/{i}"))
+        .collect();
+    for name in &names {
+        std::fs::write(dir.path().join(name), [])?;
+    }
+    assert!(Input::live(&root, &names, false).is_err());
+    let input = Input::live(&root, &names[1..], false)?;
+    assert_eq!(input.files.lock().unwrap().len(), share::MAX_ENTRIES);
+    drop(input);
+    std::os::unix::fs::symlink("dir", dir.path().join("alias"))?;
+    std::os::unix::fs::symlink("0", nested.join("link"))?;
+    std::fs::hard_link(nested.join("1"), nested.join("hard"))?;
+    for name in [
+        "dir",
+        "alias/0",
+        "dir/link",
+        "dir/1",
+        "dir/hard",
+        "dir/0/x",
+        "dir//0",
+        "/dir/0",
+        "dir/./0",
+        "dir/../dir/0",
+        "dir/0/",
+    ] {
+        assert!(Input::live(&root, &[name.into()], false).is_err(), "{name}");
+    }
+    assert!(Input::live(&root, &["dir/0".into(), "dir/0".into()], true).is_err());
+    Ok(())
+}
+
 #[test]
 fn trees_validate_parents_and_directory_budgets() -> Result<()> {
     for name in ["a//b", "a/../b", "a/./b", "dir/", "/dir/x"] {

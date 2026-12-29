@@ -166,14 +166,43 @@ pub(super) fn grant(root: &std::fs::File, names: &[String], writable: bool) -> R
         directory.is_dir() && (1..=MAX_ENTRIES).contains(&names.len()),
         Validation
     );
+    // Pin each ancestor once for this grant. Every open is relative to a
+    // checked directory and consumes exactly one validated path component.
+    // Only the leaf descriptors survive setup, under synthetic 9P directories.
+    let mut parents = std::collections::BTreeMap::new();
     let mut files = Files::new();
     let mut remaining = MAX;
     for name in names {
         ensure!(
-            valid(name) && !files.iter().any(|(n, _)| n == name),
+            super::tree::valid(name) && !files.iter().any(|(n, _)| n == name),
             Validation
         );
-        let before = fstatat(root, name.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW)?;
+        let mut prefix = "";
+        let mut rest = name.as_str();
+        let parent = loop {
+            let current = if prefix.is_empty() {
+                root
+            } else {
+                parents.get(prefix).ok_or(Validation)?
+            };
+            let Some((component, tail)) = rest.split_once('/') else {
+                break current;
+            };
+            prefix = &name[..name.len() - tail.len() - 1];
+            if !parents.contains_key(prefix) {
+                ensure!(parents.len() + names.len() < MAX_ENTRIES, Validation);
+                let dir = std::fs::File::from(openat(
+                    current,
+                    component,
+                    OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                )?);
+                ensure!(dir.metadata()?.dev() == directory.dev(), Validation);
+                parents.insert(prefix, dir);
+            }
+            rest = tail;
+        };
+        let before = fstatat(parent, rest, AtFlags::AT_SYMLINK_NOFOLLOW)?;
         ensure!(
             (SFlag::from_bits_truncate(before.st_mode) & SFlag::S_IFMT) == SFlag::S_IFREG
                 && before.st_nlink == 1
@@ -186,8 +215,8 @@ pub(super) fn grant(root: &std::fs::File, names: &[String], writable: bool) -> R
             OFlag::O_RDONLY
         };
         let file = std::fs::File::from(openat(
-            root,
-            name.as_str(),
+            parent,
+            rest,
             mode | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
             Mode::empty(),
         )?);
@@ -202,5 +231,5 @@ pub(super) fn grant(root: &std::fs::File, names: &[String], writable: bool) -> R
         remaining = remaining.checked_sub(file.len()?).ok_or(Validation)?;
         files.push((name.clone(), file));
     }
-    Ok(files)
+    super::tree::build(files, true)
 }
