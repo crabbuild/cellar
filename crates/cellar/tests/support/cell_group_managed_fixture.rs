@@ -48,3 +48,7 @@ pub use cluster::*;
 pub use node::{limits, request, start_node, start_node_with_filesystem, Fixture, NoListing};
 
 pub const TIMEOUT: Duration = Duration::from_secs(5);
+
+// A campaign starts after 20..40 ticks at the default 100 ms cadence.
+// Allow three election windows for a split vote or a lost leader's lease.
+pub const LEADER_TIMEOUT: Duration = Duration::from_secs(12);
