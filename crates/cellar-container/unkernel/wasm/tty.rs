@@ -51,7 +51,7 @@ async fn receive(s: &mut Stream) -> Result<(u8, Bytes)> {
 
 fn size(input: &Value) -> [u8; 8] {
     let mut data = [0; 8];
-    for (i, field) in ["rows", "cols"].iter().enumerate() {
+    for (i, field) in ["rows", "cols", "xpixel", "ypixel"].iter().enumerate() {
         data[2 * i..2 * i + 2]
             .copy_from_slice(&(input[*field].as_u64().unwrap_or_default() as u16).to_le_bytes());
     }
@@ -128,7 +128,8 @@ async fn launch(client: &Client, base: &Env, opts: &Value) -> Result<(Stream, u3
         option(&mut buf, 132, cwd.as_bytes())?;
     }
     if pty {
-        option(&mut buf, 1, b"xterm")?;
+        let term = opts["pty"]["term"].as_str().unwrap_or("xterm");
+        option(&mut buf, 1, term.as_bytes())?;
     } else {
         option(&mut buf, 133, &[])?;
     }
@@ -147,9 +148,25 @@ fn exit(data: &[u8]) -> Result<i64> {
     Ok(i64::from(data[1]) + 128 * i64::from(data[0]))
 }
 
+// Keep the kernel's 4 KiB frame boundary while amortizing the channel
+// round trip. The vsock driver still fragments on credit and packet size.
+// Bound each outstanding write to less than one third of a receive window.
+const FRAME_BYTES: usize = 4096;
+const BATCH_BYTES: usize = 8 * FRAME_BYTES;
+
+fn input_batch(data: &[u8]) -> Bytes {
+    let mut bytes = Vec::with_capacity(data.len() + 4 * data.len().div_ceil(FRAME_BYTES));
+    for chunk in data.chunks(FRAME_BYTES) {
+        bytes.extend_from_slice(&[DATA, 0]);
+        bytes.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(chunk);
+    }
+    bytes.into()
+}
+
 async fn write(writer: &Writer, data: &[u8]) -> Result<()> {
-    for bytes in data.chunks(4096) {
-        writer.send(frame(DATA, bytes)?).await?;
+    for bytes in data.chunks(BATCH_BYTES) {
+        writer.send(input_batch(bytes)).await?;
     }
     Ok(())
 }
@@ -325,5 +342,39 @@ impl Drop for Process {
         if !self.tty && !self.closed.load(Ordering::Acquire) {
             self.writer.finish();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stdin_batch_preserves_frames_across_partial_writes() -> Result<()> {
+        for len in [
+            0,
+            1,
+            FRAME_BYTES - 1,
+            FRAME_BYTES,
+            FRAME_BYTES + 1,
+            BATCH_BYTES - 1,
+            BATCH_BYTES,
+            BATCH_BYTES + 1,
+            BATCH_BYTES * 3 + 7,
+        ] {
+            let input: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            let mut previous = Vec::new();
+            for bytes in input.chunks(FRAME_BYTES) {
+                previous.extend_from_slice(&frame(DATA, bytes)?);
+            }
+            let mut actual = Vec::new();
+            for bytes in input.chunks(BATCH_BYTES) {
+                let batch = input_batch(bytes);
+                assert!(batch.len() < super::super::vsock::WINDOW as usize / 3);
+                actual.extend_from_slice(&batch);
+            }
+            assert_eq!(previous, actual);
+        }
+        Ok(())
     }
 }

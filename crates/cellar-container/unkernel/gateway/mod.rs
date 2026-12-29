@@ -5,12 +5,14 @@
 mod domain;
 mod guest;
 pub(super) use guest::{down, ready};
+mod inspect;
 mod link;
 mod policy;
 mod services;
 mod tcp;
 mod udp;
 mod usage;
+mod wisp;
 
 use super::{EthernetPort, Network};
 use anyhow::Result;

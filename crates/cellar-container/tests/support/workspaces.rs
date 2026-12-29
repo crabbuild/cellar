@@ -388,11 +388,14 @@ fn image() -> Result<Arc<Image>> {
 }
 
 fn provider(image: Arc<Image>, idle: Duration) -> Result<Unkernel> {
-    let config = Config::wasmtime("Counter", image, Ownership::LocalChecksAndExpiry)?
+    Ok(Unkernel::new(provider_config(image, idle)?))
+}
+
+fn provider_config(image: Arc<Image>, idle: Duration) -> Result<Config> {
+    Config::wasmtime("Counter", image, Ownership::LocalChecksAndExpiry)?
         .checkpoint_key([42; 32])
         .limits(1, 96, Duration::from_secs(120))?
-        .workspace_idle_timeout(idle)?;
-    Ok(Unkernel::new(config))
+        .workspace_idle_timeout(idle)
 }
 
 async fn step(address: &str, path: &str) -> Result<()> {

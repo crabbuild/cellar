@@ -3,6 +3,8 @@
 mod block;
 mod bundle;
 mod cache;
+mod console;
+pub(super) use console::Subscription;
 mod cow;
 mod cpu;
 mod dirty;
@@ -22,9 +24,13 @@ mod kvm;
 mod memory;
 pub(super) use memory::Memory;
 mod port;
+mod rewrite;
 mod share;
+mod tree;
 mod tty;
 mod vsock;
+mod wasi;
+pub use wasi::WasiProgram;
 
 use super::{
     governor::{Account, Cpu, Worker},
@@ -50,6 +56,7 @@ pub(super) use vsock::Stream as TcpStream;
 
 #[derive(Clone, Default)]
 pub(super) struct Boot {
+    pub wasi: bool,
     pub disk: Option<Disk>,
     pub input: Option<Input>,
     pub network: Option<super::Network>,
@@ -94,6 +101,7 @@ impl Drop for Handle {
 }
 
 pub(super) struct Guest {
+    console: console::Console,
     cpu: Option<Arc<Cpu>>,
     idle: Arc<idle::Idle>,
     base: std::sync::Weak<Mutex<Option<Arc<Base>>>>,
@@ -124,6 +132,7 @@ impl Guest {
         exit: watch::Sender<Option<i64>>,
     ) -> Result<Self> {
         let (client, mut bus) = vsock::Bus::new();
+        let console = bus.console.clone();
         if let Some(input) = boot.input.clone() {
             bus.mount(input);
         }
@@ -151,6 +160,9 @@ impl Guest {
         #[cfg(feature = "unkernel-kvm")]
         let reserved_mib = reserved_mib
             .checked_add(u32::from(image.is_kvm()))
+            .context(Validation)?;
+        let reserved_mib = reserved_mib
+            .checked_add(if boot.wasi { wasi::RESERVED_MIB } else { 0 })
             .context(Validation)?;
         let lease = account.map(|a| a.admit(reserved_mib, cpus)).transpose()?;
         // Own the interrupt before scheduling either task. Dropping an unpolled
@@ -225,6 +237,7 @@ impl Guest {
         })?
         .detach();
         Ok(Self {
+            console,
             cpu,
             base,
             idle,
@@ -239,6 +252,10 @@ impl Guest {
             capacity: Arc::new(Semaphore::new(32)),
             pending: Semaphore::new(64),
         })
+    }
+
+    pub(super) fn observe_console(&self) -> Result<Subscription> {
+        self.console.subscribe()
     }
 
     pub(super) async fn open_process(&self, options: &Value) -> Result<Process> {

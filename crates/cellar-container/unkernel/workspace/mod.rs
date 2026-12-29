@@ -17,9 +17,11 @@ pub(super) use retention::Retention;
 mod sandbox;
 pub use sandbox::Sandbox;
 mod session;
-pub use session::{GuestProcess, GuestTcp, ManagedSession};
+pub use session::{GuestConsole, GuestProcess, GuestTcp, ManagedSession};
 mod store;
 mod templates;
+mod terminal;
+pub use terminal::{Terminal, WindowSize};
 
 use super::{portable::Codec, Config, Job, JobGuest, Unkernel};
 use crate::{Cancelled, Validation};
@@ -209,7 +211,9 @@ impl Workspace {
             }
             .into());
         }
-        let attempt = self.execute(context, &db, guest.clone(), batch, base, driver);
+        // The cancellation branch also owns the execution future. Keep
+        // dispatch, gateway and checkpoint state out of the select frame.
+        let attempt = Box::pin(self.execute(context, &db, guest.clone(), batch, base, driver));
         let result = if let Some(signal) = signal {
             asyncrt::select_biased! {
                 "an acknowledged result wins over late cancellation";

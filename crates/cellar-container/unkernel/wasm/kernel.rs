@@ -117,7 +117,8 @@ impl Image {
 
     /// Optimize a single-CPU guest for long computations with infrequent
     /// snapshots. Skip store instrumentation and scan RAM on each checkpoint.
-    /// Restore copies the saved pages. Use the same private cache precautions
+    /// Linux and macOS can restore a private copy-on-write image. Other
+    /// restores copy the saved pages. Use the same private cache precautions
     /// as for `compile_cached`. The first compile can take longer. This uses
     /// the same reduced debug metadata as [`Self::compile_cached_serial`].
     pub fn compile_cached_compute(bytes: &[u8], directory: &std::path::Path) -> Result<Self> {
@@ -151,6 +152,17 @@ impl Image {
         );
         self.hardware_checkpoints = true;
         Ok(self)
+    }
+
+    pub(in crate::unkernel) fn fingerprint(&self) -> Result<&str> {
+        // The upstream KWSNAP1 ABI identifies the kernel by its trimmed linux_banner.
+        let banner = self
+            .initial
+            .iter()
+            .flat_map(|(_, bytes)| bytes.split(|b| *b == 0))
+            .find(|field| field.starts_with(b"Linux version ") && field.len() < 512)
+            .context("missing KWSNAP1 kernel banner")?;
+        Ok(std::str::from_utf8(banner)?.trim())
     }
 
     pub(in crate::unkernel) fn checkpoints(&self) -> bool {
@@ -415,11 +427,11 @@ impl Image {
             .then(|| super::bundle::derive(bytes))
             .transpose()?;
         let bytes = smp.as_deref().unwrap_or(bytes);
-        let mut module = wasm_encoder::Module::new();
+        use super::rewrite::{Bodies, Module as Rewrite};
+        let mut module = Rewrite::new();
         let mut exports = ExportSection::new();
         let mut arities = Vec::new();
         let mut params = Vec::new();
-        let mut code = wasm_encoder::CodeSection::new();
         let mut functions = 0;
         // Share RAM within one guest, initialize it only at boot and carry
         // CPU-local globals between Stores on each scheduler.
@@ -472,22 +484,28 @@ impl Image {
                         data: &bytes[range.start as usize..range.end as usize],
                     });
                 }
-                Payload::CodeSectionStart { count, .. } => functions = count,
+                Payload::CodeSectionStart { count, size, .. } => {
+                    module.start_code(count, size);
+                    functions = count;
+                    if count == 0 {
+                        module.end_code()?;
+                    }
+                }
                 Payload::CodeSectionEntry(body) => {
                     // The first function initializes the shared memory before
                     // any secondary CPU starts.
-                    if let Some(marks) = marks.filter(|_| !shared_init || !code.is_empty()) {
+                    if let Some(marks) = marks.filter(|_| !shared_init || module.written() != 0) {
                         super::dirty::instrument(
                             body,
-                            params[code.len() as usize],
+                            params[module.written() as usize],
                             marks,
-                            &mut code,
+                            &mut module,
                         )?;
                     } else {
-                        code.raw(body.as_bytes());
+                        module.raw(body.as_bytes());
                     }
-                    if code.len() == functions {
-                        module.section(&code);
+                    if module.written() == functions {
+                        module.end_code()?;
                     }
                 }
                 Payload::ExportSection(section) => {
@@ -514,7 +532,7 @@ impl Image {
                 }
             }
         }
-        Ok(module.finish())
+        module.finish()
     }
 
     /// Attach a digest-checked read-only root before sharing this compiled image.
@@ -582,7 +600,9 @@ impl Image {
         ensure!(meter.sample(), "CPU budget exhausted");
         let memory = SharedMemory::new(&self.engine, MemoryType::shared(mib * 16, mib * 16)?)?;
         let mut host = Host::new(bus, stop.clone(), self.initrd.clone());
-        if self.profile != Profile::Compute {
+        if self.profile == Profile::Compute {
+            host.tracker = super::memory::Tracker::compute();
+        } else {
             // Reserve one sentinel byte for a paired mark on the final page.
             let pages = (mib * 256 + u32::from(self.paired_flags)).div_ceil(65536);
             host.dirty = Some(SharedMemory::new(
@@ -599,7 +619,7 @@ impl Image {
         });
         // The pinned single-CPU initializer only zeroes BSS. A restore
         // replaces the whole image, including data and all zero holes.
-        if boot.restore.is_none() || self.cpus > 1 {
+        if boot.restore.is_none() {
             host.initialize(&memory, &self.initial)?;
         }
         self.schedule(memory, host, boot.restore, None, Some(workers))
@@ -833,7 +853,11 @@ impl Image {
             &pre,
             state.clone(),
             None,
-            restore.map(|saved| (memory, saved)),
+            restore.map(|saved| Restore {
+                memory,
+                saved,
+                smp: self.cpus > 1,
+            }),
             secondary,
             registers,
         );
@@ -909,11 +933,31 @@ impl Shared {
     }
 }
 
+struct Restore {
+    memory: SharedMemory,
+    saved: Arc<super::Checkpoint>,
+    smp: bool,
+}
+
+// The pinned SMP initializer uses the linker flag 0 -> 1 -> 2 to
+// publish the data segments. Resuming with 0 would overwrite saved data.
+// With 1 the initializer could park behind a CPU that no longer exists.
+fn require_initialized(memory: &SharedMemory, flag: u64) -> Result<()> {
+    let at = usize::try_from(flag)?;
+    ensure!(
+        at != 0 && at.is_multiple_of(4),
+        "invalid SMP initialization flag"
+    );
+    let status = u32::from_le_bytes(super::host::get(memory, at)?);
+    ensure!(status == 2, "incomplete SMP initialization in checkpoint");
+    Ok(())
+}
+
 fn task<'a>(
     pre: &'a wasmtime::InstancePre<Shared>,
     state: Arc<Mutex<State>>,
     fork: Option<(i64, i64)>,
-    restore: Option<(SharedMemory, Arc<super::Checkpoint>)>,
+    restore: Option<Restore>,
     secondary: Option<(i64, bool)>,
     registers: &'static [&'static str],
 ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
@@ -971,18 +1015,19 @@ fn task<'a>(
                 .context("missing IRQ address")?
                 .get(&mut store);
             state.lock().unwrap().host.irq = irq.unwrap_i64() as usize;
-            // The pinned uniprocessor start function only fills BSS
-            // with zeroes beyond the active segments. New RAM is already
-            // zeroed. Avoid touching almost 10 MiB of otherwise clean pages.
-            let single = registers.len() == 2;
-            if !single {
-                linux
-                    .get_typed_func::<(), ()>(&mut store, "initialize")?
-                    .call_async(&mut store, ())
-                    .await?;
+            // The single-CPU module uses preloaded active segments and
+            // already zeroed RAM. Hardware keeps its original initialization
+            // order because the hypervisor owns its stage-two mapping.
+            let shared = registers.len() == 4;
+            let saved_smp = restore.as_ref().is_some_and(|r| r.smp);
+            let initialize = shared
+                .then(|| linux.get_typed_func::<(), ()>(&mut store, "initialize"))
+                .transpose()?;
+            if let Some(init) = initialize.as_ref().filter(|_| !saved_smp) {
+                init.call_async(&mut store, ()).await?;
             }
-            let entry = if let Some((memory, saved)) = restore {
-                let initialized = if single {
+            let entry = if let Some(Restore { memory, saved, smp }) = restore {
+                let initialized = if !shared || smp {
                     0
                 } else {
                     match linux
@@ -994,15 +1039,33 @@ fn task<'a>(
                         _ => memory.data_size(),
                     }
                 };
-                // SAFETY: no Linux continuation has started. This engine
-                // uses fixed Wasmtime mmap-backed shared memory, and the
-                // multi-CPU path never remaps it.
+                // SAFETY: this primary owns the fixed Wasmtime allocation.
+                // No live guest slice, task or secondary CPU exists yet.
+                // The hardware branch uses the copying restore path.
                 unsafe {
                     state
                         .lock()
                         .unwrap()
                         .host
                         .restore(&memory, &saved, initialized)?;
+                }
+                if smp {
+                    let flag = linux
+                        .get_global(&mut store, "__wasm_init_memory_flag")
+                        .context("missing SMP initialization flag")?
+                        .get(&mut store);
+                    let addr = match flag {
+                        Val::I32(n) => u64::from(n as u32),
+                        Val::I64(n) => n as u64,
+                        _ => anyhow::bail!("invalid SMP initialization flag type"),
+                    };
+                    require_initialized(&memory, addr)?;
+                    // With a published flag, initialize only drops passive
+                    // segments. No BSS zeroing or copy over the restored RAM.
+                    initialize
+                        .context("missing SMP initializer")?
+                        .call_async(&mut store, ())
+                        .await?;
                 }
                 "kw_resume"
             } else {
@@ -1015,4 +1078,25 @@ fn task<'a>(
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smp_resume_accepts_only_a_published_initialization_flag() -> Result<()> {
+        let engine = Engine::new(Config::new().wasm_threads(true).shared_memory(true))?;
+        let memory = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
+        for status in [0u32, 1, 3, u32::MAX] {
+            super::super::host::put(&memory, 128, &status.to_le_bytes())?;
+            assert!(require_initialized(&memory, 128).is_err());
+        }
+        super::super::host::put(&memory, 128, &2u32.to_le_bytes())?;
+        require_initialized(&memory, 128)?;
+        for invalid in [0, 129, 65536, u64::MAX] {
+            assert!(require_initialized(&memory, invalid).is_err());
+        }
+        Ok(())
+    }
 }

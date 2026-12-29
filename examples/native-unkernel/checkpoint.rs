@@ -17,6 +17,7 @@ use std::{
 struct Worker {
     compute: Unkernel,
     save: bool,
+    raw: bool,
     // Host handoff for a single request. Never hold the lock across an await.
     artifact: Arc<Mutex<Option<Vec<u8>>>>,
 }
@@ -34,10 +35,12 @@ impl Cell for Worker {
                     echo $! > /tmp/pid
                     cat /tmp/pid
                     echo "$marker""#;
-                let (out, bytes) = self
-                    .compute
-                    .checkpoint_portable(&context, Job::new(["sh", "-ec", setup]))
-                    .await?;
+                let job = Job::new(["sh", "-ec", setup]);
+                let (out, bytes) = if self.raw {
+                    self.compute.checkpoint_kwsnap1(&context, job).await?
+                } else {
+                    self.compute.checkpoint_portable(&context, job).await?
+                };
                 *self.artifact.lock().unwrap() = Some(bytes);
                 out
             } else {
@@ -52,9 +55,12 @@ impl Cell for Worker {
                     test "$(cat /proc/$pid/comm)" = sleep
                     echo "$pid"
                     tr '\000' '\n' < "/proc/$pid/environ" | sed -n 's/^VM_MARKER=//p'"#;
-                self.compute
-                    .resume_portable(&context, bytes, Job::new(["sh", "-ec", verify]))
-                    .await?
+                let job = Job::new(["sh", "-ec", verify]);
+                if self.raw {
+                    self.compute.resume_kwsnap1(&context, bytes, job).await?
+                } else {
+                    self.compute.resume_portable(&context, bytes, job).await?
+                }
             };
             ensure!(
                 output.exit_code == 0,
@@ -77,22 +83,29 @@ impl Cell for Worker {
 #[allow(clippy::disallowed_methods)] // CLI file IO occurs outside the running node.
 pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     const USAGE: &str =
-        "usage: native-unkernel checkpoint (save|resume) DATA_DIR FILE KEY_FILE [KERNEL]";
-    let save = match args.next().as_deref().and_then(|s| s.to_str()) {
-        Some("save") => true,
-        Some("resume") => false,
+        "usage: native-unkernel checkpoint (save|resume) DATA_DIR FILE KEY_FILE [KERNEL] or checkpoint (kwsnap-save|kwsnap-resume) DATA_DIR FILE [TRUSTED_DIGEST_FILE_FOR_RESUME] [KERNEL]";
+    let (save, raw) = match args.next().as_deref().and_then(|s| s.to_str()) {
+        Some("save") => (true, false),
+        Some("resume") => (false, false),
+        Some("kwsnap-save") => (true, true),
+        Some("kwsnap-resume") => (false, true),
         _ => anyhow::bail!(USAGE),
     };
     let directory = PathBuf::from(args.next().context(USAGE)?);
     let path = PathBuf::from(args.next().context(USAGE)?);
-    let mut key = Vec::new();
-    std::fs::File::open(args.next().context(USAGE)?)?
-        .take(33)
-        .read_to_end(&mut key)?;
-    let key: [u8; 32] = key
-        .try_into()
-        .ok()
-        .context("expected a 32-byte checkpoint key")?;
+    let material = if raw && save {
+        None
+    } else {
+        let mut key = Vec::new();
+        std::fs::File::open(args.next().context(USAGE)?)?
+            .take(33)
+            .read_to_end(&mut key)?;
+        Some(
+            <[u8; 32]>::try_from(key)
+                .ok()
+                .context("expected a 32-byte key or digest")?,
+        )
+    };
     let kernel = args
         .next()
         .unwrap_or_else(|| "tools/qualification/unkernel/unkernel.wasm".into());
@@ -109,9 +122,19 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         Some(bytes)
     };
     let image = Arc::new(super::load_image(&std::fs::read(kernel)?)?);
-    let compute = Unkernel::new(
-        Config::wasmtime(CLASS, image, Ownership::LocalChecksAndExpiry)?.checkpoint_key(key),
-    );
+    let config = Config::wasmtime(CLASS, image, Ownership::LocalChecksAndExpiry)?;
+    let compute = Unkernel::new(if raw {
+        let name = super::host::NAME;
+        let scope = cellar::native::cell_id::Namespace::new(
+            CLASS,
+            format!("cells:v1:{}:{name}:{CLASS}", name.len()),
+        )
+        .id_from_name("portable")
+        .scope();
+        config.kwsnap1(scope, material)?
+    } else {
+        config.checkpoint_key(material.context(USAGE)?)
+    });
     let artifact = Arc::new(Mutex::new(bytes));
     let handoff = artifact.clone();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -123,6 +146,7 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             Arc::new(Worker {
                 compute: compute.clone(),
                 save,
+                raw,
                 artifact: handoff.clone(),
             })
         })
@@ -137,7 +161,14 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             .unwrap()
             .take()
             .context("missing checkpoint")?;
-        let mut file = std::fs::File::create_new(path)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
         file.write_all(&data)?;
         file.sync_all()?;
     }

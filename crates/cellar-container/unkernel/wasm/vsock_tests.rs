@@ -27,6 +27,45 @@ async fn connection() -> Result<(Bus, Stream)> {
 }
 
 #[tokio::test]
+async fn wasi_port_requires_a_listener_and_one_guest_peer() -> Result<()> {
+    let (client, mut bus) = Bus::new();
+    bus.init(3, 8192);
+    let frame = |peer: u32, op: u16, n: u32| {
+        let mut h = packet(WASI_PORT, op, 0);
+        h[..4].copy_from_slice(&3u32.to_le_bytes());
+        h[8..12].copy_from_slice(&2u32.to_le_bytes());
+        h[16..20].copy_from_slice(&peer.to_le_bytes());
+        h[24..28].copy_from_slice(&n.to_le_bytes());
+        h[28..30].copy_from_slice(&1u16.to_le_bytes());
+        h
+    };
+    bus.send(frame(8243, REQUEST, 0), Vec::new())?;
+    assert_eq!(bus.pop().unwrap()[30], RESET as u8);
+    let accept = client.listen_wasi()?;
+    bus.pump(Duration::ZERO)?;
+    assert!(bus.pop().is_none());
+    bus.send(frame(8243, REQUEST, 0), Vec::new())?;
+    let mut stream = accept.await?;
+    let reply = bus.pop().unwrap();
+    assert_eq!(reply[30], RESPONSE as u8);
+    assert_eq!(&reply[20..24], &8243u32.to_le_bytes());
+    bus.send(frame(8299, REQUEST, 0), Vec::new())?;
+    assert_eq!(bus.pop().unwrap()[30], RESET as u8);
+    bus.send(frame(8299, DATA, 1), vec![9])?;
+    bus.send(frame(8243, DATA, 1), vec![7])?;
+    assert_eq!(stream.read(1).await?[0], 7);
+    bus.pump(Duration::ZERO)?;
+    let update = bus.pop().unwrap();
+    assert_eq!(&update[20..24], &8243u32.to_le_bytes());
+    assert_eq!(&update[40..44], &1u32.to_le_bytes());
+    drop(stream);
+    bus.pump(Duration::ZERO)?;
+    assert_eq!(bus.pop().unwrap()[30], SHUTDOWN as u8);
+    assert!(bus.sockets.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn peer_fin_delivers_buffered_data_and_keeps_reverse_path_writable() -> Result<()> {
     let (mut bus, mut stream) = connection().await?;
     let port = stream.port;
@@ -95,4 +134,50 @@ async fn framed_reads_share_packets_and_join_only_split_payloads() -> Result<()>
     assert_eq!(stream.read(4).await?, &b"tail"[..]);
     assert!(stream.read(1).await.is_err());
     Ok(())
+}
+
+#[tokio::test]
+async fn smp_request_wakes_only_the_bound_guest_and_releases_ram() -> Result<()> {
+    use wasmtime::{Config, Engine, MemoryType, SharedMemory, WaitResult};
+
+    let engine = Engine::new(Config::new().wasm_threads(true).shared_memory(true))?;
+    let ram = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
+    let (client, bus) = Bus::new();
+    let (other, second_bus) = Bus::new();
+    let second = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
+    // A client can be cloned before the CPUs have started.
+    let early = client.clone();
+    bus.bind_primary(&ram, 1024);
+    second_bus.bind_primary(&second, 1024);
+    let domain = asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain
+        .run(async {
+            let (ready, started) = oneshot::channel();
+            let memory = ram.clone();
+            let mut waiter = asyncrt::try_blocking(move || {
+                let _ = ready.send(());
+                memory.atomic_wait32(1024, 0, Some(Duration::from_secs(3)))
+            })?;
+            started.await?;
+            // If the CPU is between its last poll and wait32 the first
+            // notify can race the wait. Retry without assuming host timing.
+            let status = loop {
+                early.stop();
+                if let Some(result) = (&mut waiter).now_or_never() {
+                    break result??;
+                }
+                asyncrt::sleep(Duration::from_millis(1)).await;
+            };
+            assert!(matches!(status, WaitResult::Ok));
+            assert_eq!(super::super::host::get::<4>(&ram, 1024)?, [0; 4]);
+            assert!(matches!(bus.rx.try_recv(), Ok((0, Request::Stop))));
+            assert!(second_bus.rx.try_recv().is_err());
+            drop(bus);
+            assert!(early.tx.wake.get().unwrap().lock().unwrap().is_none());
+            assert!(other.tx.wake.get().unwrap().lock().unwrap().is_some());
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
+    domain.shutdown().await;
+    result
 }

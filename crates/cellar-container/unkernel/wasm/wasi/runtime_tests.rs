@@ -1,0 +1,131 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+use super::*;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+#[path = "../../../tests/support/wasi_command.rs"]
+mod fixture;
+
+async fn send(stream: &mut DuplexStream, op: u32, data: &[u8]) -> Result<()> {
+    stream.write_u32_le(op).await?;
+    stream.write_u32_le(data.len() as u32).await?;
+    stream.write_all(data).await?;
+    Ok(())
+}
+
+async fn read(stream: &mut DuplexStream, op: u32) -> Result<Vec<u8>> {
+    assert_eq!(stream.read_u32_le().await?, op);
+    let n = stream.read_u32_le().await? as usize;
+    ensure!(n <= 1024);
+    let mut buf = vec![0; n];
+    stream.read_exact(&mut buf).await?;
+    Ok(buf)
+}
+
+async fn offer(s: &mut DuplexStream, module: &[u8], change: bool) -> Result<()> {
+    let mut start = vec![0; 80];
+    start[0] = 3;
+    start[4] = 1;
+    start[16..24].copy_from_slice(&(module.len() as u64).to_le_bytes());
+    start.extend_from_slice(b"\x04\0\0\0echo");
+    send(s, 1, &start).await?;
+    let request = read(s, 4).await?;
+    assert_eq!((request.len(), request[0]), (20, 1));
+    for part in module.chunks(17) {
+        send(s, 5, part).await?;
+    }
+    if change {
+        start[25] ^= 1;
+    }
+    send(s, 6, &start[16..64]).await
+}
+
+#[tokio::test]
+async fn program_exchanges_binary_io_and_exit_with_linux_peer() -> Result<()> {
+    let program = WasiProgram::compile(&fixture::echo())?;
+    for _ in 0..2 {
+        let (host, mut guest) = tokio::io::duplex(17);
+        let peer = async {
+            offer(&mut guest, &program.bytes, false).await?;
+            assert_eq!(read(&mut guest, 16).await?, [0, 0, 0, 0, 64, 0, 0, 0]);
+            send(&mut guest, 2, &[0, 0, 0, 0, 0, 255, 10]).await?;
+            for fd in [1, 2] {
+                assert_eq!(read(&mut guest, 18).await?, [fd, 0, 0, 0, 0, 255, 10]);
+                send(&mut guest, 2, &[0, 0, 0, 0, 3, 0, 0, 0]).await?;
+            }
+            assert_eq!(read(&mut guest, 3).await?, [7, 0, 0, 0]);
+            Ok::<_, anyhow::Error>(())
+        };
+        let (status, ()) = futures_util::future::try_join(program.serve(host), peer).await?;
+        assert_eq!(status, 7);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn service_rejects_wrong_program_identity_size_and_protocol() -> Result<()> {
+    let program = WasiProgram::compile(&fixture::echo())?;
+    for replace in [true, false] {
+        let (host, mut guest) = tokio::io::duplex(4096);
+        let mut bytes = program.bytes.to_vec();
+        if replace {
+            *bytes.last_mut().unwrap() ^= 1;
+        }
+        let (result, sent) =
+            futures_util::future::join(program.serve(host), offer(&mut guest, &bytes, !replace))
+                .await;
+        sent?;
+        assert!(result.is_err());
+    }
+    for header in [
+        [1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff],
+        [7, 0, 0, 0, 0, 0, 0, 0],
+    ] {
+        let (host, mut guest) = tokio::io::duplex(16);
+        guest.write_all(&header).await?;
+        assert!(program.serve(host).await.is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn module_approval_rejects_foreign_imports_and_oversize() {
+    let mut module = fixture::echo();
+    let off = module.windows(7).position(|s| s == b"fd_read").unwrap();
+    module[off..off + 7].copy_from_slice(b"fd_seek");
+    assert!(WasiProgram::compile(&module).is_err());
+    assert!(WasiProgram::compile(&vec![0; 513 << 10]).is_err());
+}
+
+#[tokio::test]
+async fn service_rejects_an_impossible_write_count() -> Result<()> {
+    let program = WasiProgram::compile(&fixture::echo())?;
+    let (host, mut guest) = tokio::io::duplex(128);
+    let peer = async {
+        offer(&mut guest, &program.bytes, false).await?;
+        read(&mut guest, 16).await?;
+        send(&mut guest, 2, &[0, 0, 0, 0, 5]).await?;
+        assert_eq!(read(&mut guest, 18).await?, [1, 0, 0, 0, 5]);
+        send(&mut guest, 2, &[0, 0, 0, 0, 2, 0, 0, 0]).await
+    };
+    let (result, sent) = futures_util::future::join(program.serve(host), peer).await;
+    sent?;
+    let error = result.unwrap_err();
+    assert!(format!("{error:#}").contains("excessive WASI write count"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn infinite_command_exhausts_its_own_fuel() -> Result<()> {
+    let program = WasiProgram::compile(&fixture::command(true))?;
+    let (host, mut guest) = tokio::io::duplex(128);
+    let (result, sent) = futures_util::future::join(
+        program.serve(host),
+        offer(&mut guest, &program.bytes, false),
+    )
+    .await;
+    sent?;
+    let error = result.unwrap_err();
+    assert!(format!("{error:#}").contains("fuel"));
+    Ok(())
+}
