@@ -108,6 +108,11 @@ impl Owner {
             let mut delivery = super::delivery::Delivery::default();
             let result = serve(work, &mut self, kick, &mut pending, &mut delivery).await;
             self.proof.fence();
+            if let Err(cause) = &result {
+                // Emit the cause before discarding workers. The host
+                // can shut down as soon as a caller sees the fence.
+                tracing::debug!(error = ?cause, "PostgreSQL owner fenced");
+            }
             self.refuse_waiters();
             delivery.discard().await;
             if let Some(task) = pending {

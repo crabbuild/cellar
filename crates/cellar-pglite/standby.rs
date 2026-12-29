@@ -17,7 +17,7 @@ use std::{
     io::{Seek, SeekFrom, Write},
     os::{fd::OwnedFd, unix::net::UnixStream},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, Output, Stdio},
     time::{Duration, Instant},
 };
 
@@ -95,9 +95,40 @@ impl StandbyOptions {
     }
 }
 
-// Tools use fixed arguments and a private socket. Bound diagnostic output
-// by sending it to the owning helper's log, never to a waiting pipe.
 fn run(command: &mut Command, seconds: u64) -> Result<String> {
+    let output = invoke(command, Instant::now() + Duration::from_secs(seconds))?;
+    checked_output(command, output)
+}
+
+fn checked_output(command: &Command, output: Output) -> Result<String> {
+    ensure!(
+        output.status.success(),
+        "PostgreSQL tool {:?} exited {}",
+        command.get_program(),
+        output.status
+    );
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
+// Only the fixed read-only psql query may be retried. Exit 2 reports a
+// broken connection. Never use its partial stdout or retry a SQL error,
+// an invalid replay observation, or any tool that writes a backup.
+fn probe_output(mut attempt: impl FnMut() -> Result<Output>) -> Result<Output> {
+    let output = attempt()?;
+    if output.status.code() == Some(2) {
+        std::thread::sleep(Duration::from_millis(50));
+        return attempt();
+    }
+    Ok(output)
+}
+
+// Tools use fixed arguments and a private socket. Never pipe diagnostic
+// output into a waiting parent. Both probe attempts share one deadline.
+fn invoke(command: &mut Command, deadline: Instant) -> Result<Output> {
+    ensure!(
+        Instant::now() < deadline,
+        "PostgreSQL tool deadline elapsed"
+    );
     let mut child = command
         .env_clear()
         .env("LANG", "C")
@@ -106,17 +137,9 @@ fn run(command: &mut Command, seconds: u64) -> Result<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(seconds);
     loop {
-        if let Some(status) = child.try_wait()? {
-            ensure!(
-                status.success(),
-                "PostgreSQL tool {:?} exited {status}",
-                command.get_program()
-            );
-            return Ok(String::from_utf8(child.wait_with_output()?.stdout)?
-                .trim()
-                .to_owned());
+        if child.try_wait()?.is_some() {
+            return Ok(child.wait_with_output()?);
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -238,10 +261,13 @@ impl Standby {
 
     pub fn replay(&mut self) -> Result<(Lsn, u64)> {
         ensure!(self.child.try_wait()?.is_none(), "standby helper stopped");
-        let result = run(Command::new(self.options.tools.join("psql"))
-            .args(["-XAtq","-w","-h"]).arg(self.root.join("sql"))
+        let mut command = Command::new(self.options.tools.join("psql"));
+        command.args(["-XAtq","-w","-h"]).arg(self.root.join("sql"))
             .args(["-U","postgres","-d","postgres","-v","ON_ERROR_STOP=1","-c",
-                "SELECT pg_is_in_recovery(),system_identifier,timeline_id,pg_last_wal_replay_lsn(),ticket FROM pg_control_system(),pg_control_checkpoint(),cellar_private.boundary"]),10)?;
+                "SELECT pg_is_in_recovery(),system_identifier,timeline_id,pg_last_wal_replay_lsn(),ticket FROM pg_control_system(),pg_control_checkpoint(),cellar_private.boundary"]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let output = probe_output(|| invoke(&mut command, deadline))?;
+        let result = checked_output(&command, output)?;
         let fields: Vec<_> = result.split('|').collect();
         let ["t", id, tli, at, ticket] = fields.as_slice() else {
             bail!("invalid standby status or promotion")
@@ -383,5 +409,43 @@ impl Drop for Standby {
     fn drop(&mut self) {
         let _ = self.control.shutdown(std::net::Shutdown::Both);
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
+
+    #[test]
+    fn replay_probe_retries_only_one_lost_connection() -> Result<()> {
+        for (codes, expected, attempts) in [
+            ([2, 0], true, 2),
+            ([2, 2], false, 2),
+            ([3, 0], false, 1),
+            ([0, 2], true, 1),
+        ] {
+            let mut calls = 0;
+            let output = probe_output(|| {
+                let code = codes[calls];
+                calls += 1;
+                Ok(Output {
+                    status: ExitStatus::from_raw(code << 8),
+                    stdout: if code == 0 {
+                        b"valid".to_vec()
+                    } else {
+                        b"partial".to_vec()
+                    },
+                    stderr: Vec::new(),
+                })
+            })?;
+            assert_eq!(calls, attempts);
+            let result = checked_output(&Command::new("psql"), output);
+            assert_eq!(result.is_ok(), expected);
+            if expected {
+                assert_eq!(result?, "valid");
+            }
+        }
+        Ok(())
     }
 }
