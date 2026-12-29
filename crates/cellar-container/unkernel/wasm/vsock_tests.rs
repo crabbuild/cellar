@@ -135,3 +135,49 @@ async fn framed_reads_share_packets_and_join_only_split_payloads() -> Result<()>
     assert!(stream.read(1).await.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn smp_request_wakes_only_the_bound_guest_and_releases_ram() -> Result<()> {
+    use wasmtime::{Config, Engine, MemoryType, SharedMemory, WaitResult};
+
+    let engine = Engine::new(Config::new().wasm_threads(true).shared_memory(true))?;
+    let ram = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
+    let (client, bus) = Bus::new();
+    let (other, second_bus) = Bus::new();
+    let second = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
+    // A client can be cloned before the CPUs have started.
+    let early = client.clone();
+    bus.bind_primary(&ram, 1024);
+    second_bus.bind_primary(&second, 1024);
+    let domain = asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain
+        .run(async {
+            let (ready, started) = oneshot::channel();
+            let memory = ram.clone();
+            let mut waiter = asyncrt::try_blocking(move || {
+                let _ = ready.send(());
+                memory.atomic_wait32(1024, 0, Some(Duration::from_secs(3)))
+            })?;
+            started.await?;
+            // If the CPU is between its last poll and wait32 the first
+            // notify can race the wait. Retry without assuming host timing.
+            let status = loop {
+                early.stop();
+                if let Some(result) = (&mut waiter).now_or_never() {
+                    break result??;
+                }
+                asyncrt::sleep(Duration::from_millis(1)).await;
+            };
+            assert!(matches!(status, WaitResult::Ok));
+            assert_eq!(super::super::host::get::<4>(&ram, 1024)?, [0; 4]);
+            assert!(matches!(bus.rx.try_recv(), Ok((0, Request::Stop))));
+            assert!(second_bus.rx.try_recv().is_err());
+            drop(bus);
+            assert!(early.tx.wake.get().unwrap().lock().unwrap().is_none());
+            assert!(other.tx.wake.get().unwrap().lock().unwrap().is_some());
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
+    domain.shutdown().await;
+    result
+}

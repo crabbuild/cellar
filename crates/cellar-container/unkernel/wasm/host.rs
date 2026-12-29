@@ -108,7 +108,10 @@ impl Host {
         }
     }
 
-    pub(super) fn secondary(&self) -> Self {
+    pub(super) fn secondary(&self, memory: &SharedMemory) -> Self {
+        // The first CPU start follows initialization or the exclusive
+        // restore barrier. Only SMP guests use the shared IRQ wait.
+        self.bus.bind_primary(memory, self.irq);
         let (_, bus) = Bus::new();
         let mut host = Self::new(bus, self.stop.clone(), self.initrd.clone());
         host.bus.console = self.bus.console.clone();
