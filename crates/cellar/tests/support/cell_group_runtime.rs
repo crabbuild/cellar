@@ -1243,7 +1243,7 @@ pub(super) use sql::concurrent_checkpoints;
 pub(super) use sql::repair_budget_under_load;
 pub(super) use sql::{
     automatic_checkpoints, checkpoint_during_apply, checkpoints_relieve_a_filling_log,
-    controller_checkpoint_shutdown,
+    checkpoints_relieve_the_election_reserve, controller_checkpoint_shutdown,
 };
 
 pub(super) use sql::{

@@ -822,7 +822,7 @@ pub(crate) use provision::{
 mod controller_checkpoints;
 pub(crate) use controller_checkpoints::{
     automatic_checkpoints, checkpoint_during_apply, checkpoints_relieve_a_filling_log,
-    controller_checkpoint_shutdown,
+    checkpoints_relieve_the_election_reserve, controller_checkpoint_shutdown,
 };
 
 #[path = "cell_group_completion_pressure.rs"]

@@ -121,6 +121,51 @@ fn a_growing_log_reports_its_share_before_it_refuses_writes() {
 }
 
 #[test]
+fn elections_report_a_filling_reserve_before_it_refuses_them() {
+    let elections = |entries: usize| {
+        Charge::new(
+            CellGroupLogCapacity {
+                bytes: 1024 * entries,
+                entries,
+            },
+            true,
+        )
+    };
+    let half = PROGRESS.entries / 2;
+    let group = small().register(1, elections(half - 1)).unwrap();
+    assert!(!group.elections_filled(2).unwrap());
+    let group = small().register(1, elections(half)).unwrap();
+    assert!(group.elections_filled(2).unwrap());
+    // The rest of the log is far from full, and one more election still fits.
+    assert!(!group.filled(2).unwrap());
+    assert!(group.reserve(1024, true).is_ok());
+
+    // The node's reserve can fill while no group uses half of its own. Then
+    // each group with an election entry should release it, however few it has.
+    let node = node(CellGroupLogRetentionLimits {
+        node: NODE,
+        group: GROUP,
+        progress_node: CellGroupLogCapacity {
+            bytes: 2 * PROGRESS.bytes,
+            entries: 2 * PROGRESS.entries,
+        },
+        progress_group: PROGRESS,
+    });
+    let ordinary = node.register(0, retained(1024, 1)).unwrap();
+    let mut groups = Vec::new();
+    for key in 1..=PROGRESS.entries {
+        assert!(groups
+            .iter()
+            .all(|group: &Arc<GroupLogRetention>| !group.elections_filled(2).unwrap()));
+        groups.push(node.register(key as u64, elections(1)).unwrap());
+    }
+    assert!(groups
+        .iter()
+        .all(|group| group.elections_filled(2).unwrap()));
+    assert!(!ordinary.elections_filled(2).unwrap());
+}
+
+#[test]
 fn writer_cleanup_cannot_refund_a_pending_append() {
     let node = small();
     let group = node.register(1, Charge::default()).unwrap();

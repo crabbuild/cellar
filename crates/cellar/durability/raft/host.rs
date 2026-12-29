@@ -114,7 +114,8 @@ pub struct RaftHostOptions {
     /// Enable native snapshot recovery and its larger image admission floor.
     pub enable_snapshots: bool,
     /// Applied entries between automatic checkpoints. Shared log-cache pressure
-    /// can trigger an earlier checkpoint; zero disables automatic compaction.
+    /// or many leader changes can trigger an earlier checkpoint; zero disables
+    /// automatic compaction.
     pub checkpoint_entries: u64,
     /// Coalesce checkpoints of fully archived applied cuts, even below the
     /// entry threshold. Zero disables this trigger; `checkpoint_entries = 0`

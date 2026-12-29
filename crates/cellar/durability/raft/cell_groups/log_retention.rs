@@ -447,6 +447,30 @@ impl GroupLogRetention {
             || (node.entries >= pressed.entries && group.entries >= share.entries))
     }
 
+    /// Whether this group should release its election entries early: it, or its
+    /// node, uses one of `parts` equal parts of the reserve for them. No replica
+    /// may campaign once that reserve is full, and a quiet group keeps an entry
+    /// for each leader change.
+    ///
+    /// On a node that full, even a group with a single election entry should. A
+    /// group is asked only after its own log moved, so the ones that hold more
+    /// may not be asked at all.
+    pub(crate) fn elections_filled(&self, parts: usize) -> Result<bool, LogError> {
+        let parts = parts.max(1);
+        let state = self.node.lock()?;
+        let group = state
+            .groups
+            .get(&self.key)
+            .ok_or(LogError::WrongIdentity)?
+            .durable
+            .progress;
+        let node = state.durable.progress;
+        let limits = self.node.limits;
+        Ok(group.entries != 0
+            && (group.reaches(limits.progress_group.divided(parts))
+                || node.reaches(limits.progress_node.divided(parts))))
+    }
+
     pub(crate) fn reserve_entry(
         self: &Arc<Self>,
         entry: &Entry,
