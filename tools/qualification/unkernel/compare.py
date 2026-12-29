@@ -110,12 +110,21 @@ def profiles(cpus):
     return order
 
 
-def paired(cellar, kernel, reference_host, scratch, rounds, cpus):
+def paired(cellar, kernel, reference_host, scratch, rounds, cpus, partial=None):
     order = profiles(cpus)
     runs = {name: [] for name in order}
     for i, name in enumerate([*order, *reversed(order)]):
         binary, image = reference_host if name == "wasmkernel" else (cellar, kernel)
-        runs[name].append(measure(binary, image, scratch / str(i), rounds, cpus, order[name]))
+        try:
+            runs[name].append(measure(binary, image, scratch / str(i), rounds, cpus, order[name]))
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            # A partial run has no ratios. Preserve successful processes for
+            # diagnosis without passing them to the comparison or its gates.
+            if partial is not None:
+                with partial.open("x") as output:
+                    json.dump(dict(cpus=cpus, rounds=rounds, reference=REVISION,
+                                   failed_profile=name, process=i + 1, runs=runs), output)
+            raise RuntimeError(f"{cpus} vCPUs, {name}, process {i + 1} failed") from exc
     return runs
 
 
@@ -170,6 +179,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scratch", type=Path, required=True, help="private benchmark directory")
     parser.add_argument("--cellar", type=Path, default=Path("target/release/examples/unkernel-compare"))
+    parser.add_argument("--partial", type=Path,
+                        help="write completed runs separately on a process failure")
     parser.add_argument("--cpus", type=int, choices=range(1, 17), default=1)
     parser.add_argument("--rounds", type=int, choices=range(1, 101), default=10)
     args = parser.parse_args()
@@ -179,7 +190,7 @@ def main():
     cellar = args.cellar.resolve(strict=True)
     host = reference(root / "wk")
     with tempfile.TemporaryDirectory(dir=root) as tmp:
-        runs = paired(cellar, kernel, host, Path(tmp), args.rounds, args.cpus)
+        runs = paired(cellar, kernel, host, Path(tmp), args.rounds, args.cpus, args.partial)
     cellar_digest = digest(cellar)
     binaries = {name: cellar_digest for name in runs}
     binaries["wasmkernel"] = digest(host[0])

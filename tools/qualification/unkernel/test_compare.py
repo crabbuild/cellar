@@ -1,7 +1,10 @@
 # Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 """Check ratios independently of runner capacity and benchmark noise."""
 
+import json
 from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -41,6 +44,24 @@ class Paired(unittest.TestCase):
                                      else ("reference", "images"))
                 self.assertEqual("compute" in reports, cpus == 1)
                 self.assertTrue(all(len(runs) == 2 for runs in reports.values()))
+
+    def test_abort_keeps_only_complete_processes_and_raises(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            partial = root / "partial.json"
+            for index, name in enumerate(("cellar", "wasmkernel", "optimized")):
+                results = [dict(samples=[i]) for i in range(index)]
+                results.append(subprocess.CalledProcessError(1, "benchmark"))
+                with patch("tools.qualification.unkernel.compare.measure", side_effect=results):
+                    with self.assertRaisesRegex(RuntimeError, f"8 vCPUs, {name}"):
+                        paired("cellar", "kernel", ("peer", "image"), root, 20, 8, partial)
+                data = json.loads(partial.read_text())
+                self.assertEqual(data["failed_profile"], name)
+                self.assertEqual(data["process"], index + 1)
+                self.assertEqual(sum(map(len, data["runs"].values())), index)
+                self.assertNotIn("summary", data)
+                self.assertNotIn("relative_to_wasmkernel", data)
+                partial.unlink()
 
     def test_cold_profile_provenance_and_sample_integrity(self):
         data = dict(profile="compute", cache_hit=False, rewrite_hit=False,
