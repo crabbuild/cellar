@@ -48,6 +48,10 @@ port 3000. Restart it after changes to imported guides or the content inventory.
   and the first matching closing marker. Preparation reads the actual file
   and links to its revision and lines. Review the snippet in context when
   markers change.
+- Run `npm run update:ci-paths` in `packages/docs` after changing the files
+  imported by excerpts, SDK declarations or diagrams. Commit the updated
+  [website workflow](../../.github/workflows/docs-website.yml) so those files
+  trigger CI. The unit tests check the path list.
 - [prepare.ts](scripts/prepare.ts) imports GitHub-flavored Markdown, resolves
   links, renders code and diagrams, and generates article data and search
   indexes. Fumadocs resolves routes and provides the theme.

@@ -291,6 +291,12 @@ const byImage: Record<string, Reference> = {
     '"name": "COUNTER_ALIAS"',
   ],
 };
+// Only references with a line marker read the contents of the linked file.
+export const diagramFiles = [
+  ...Object.values(references),
+  ...Object.values(byImage),
+].flatMap(([path, marker]) => (marker ? [path] : []));
+
 export type DiagramReference = { link: string; label: string };
 export function referenceFor(
   e: Entry,

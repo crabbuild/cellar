@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "update:ci-paths": "node --experimental-strip-types scripts/ci-paths.ts --write",
     "prepare:content": "node --experimental-strip-types scripts/prepare.ts",
     "dev": "npm run prepare:content && next dev --hostname 127.0.0.1",
     "build": "npm run prepare:content && next build",

@@ -1,6 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 import { readFileSync } from "node:fs";
-import { normalize } from "node:path";
+import { posix } from "node:path";
 
 // Scope each excerpt to the exact facade containing the public declaration.
 const signatures: Record<string, [string, string, string, string, string]> = {
@@ -120,9 +120,15 @@ const signatures: Record<string, [string, string, string, string, string]> = {
     "Provider boundary",
   ],
 };
+const sourcePath = (file: string) =>
+  posix.normalize("crates/cellar/application/" + file + ".rs");
+export const signatureFiles = Object.values(signatures).map(([file]) =>
+  sourcePath(file),
+);
+
 export function signature(id: string) {
   const [file, fn, ...labels] = signatures[id];
-  const path = normalize("crates/cellar/application/" + file + ".rs");
+  const path = sourcePath(file);
   const source = readFileSync("../../" + path, "utf8");
   const re = new RegExp(
     "^ *pub (?:async )?fn " + fn + "(?=[(<])[^{}]+?(?= *[{])",
