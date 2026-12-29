@@ -22,6 +22,7 @@ mod kvm;
 mod memory;
 pub(super) use memory::Memory;
 mod port;
+mod rewrite;
 mod share;
 mod tty;
 mod vsock;
