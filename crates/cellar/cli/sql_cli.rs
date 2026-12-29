@@ -285,9 +285,8 @@ impl Reachable {
     ) -> anyhow::Result<Vec<Migration>> {
         let directory = declaration.migrations_dir.as_deref().ok_or_else(|| {
             anyhow!(
-                "this project.json declares several SQL databases and cannot say which \
-                 migrations belong to {:?}; declare them in a wrangler.jsonc with a \
-                 `migrations_dir` for each, and pass that file",
+                "this project.json declares several SQL databases using the same engine. \
+                 Set `migrations_dir` on each binding for {:?}",
                 declaration.database_name
             )
         })?;
@@ -468,6 +467,7 @@ impl Command {
             "--help" | "-h" | "help" => return Ok(None),
             "execute" => None,
             "postgres" => match arguments.next().as_deref() {
+                Some("--help" | "-h" | "help") => return Ok(None),
                 Some(action @ ("status" | "checkpoint" | "snapshot")) => {
                     Some(Action::Postgres(action.into()))
                 }
@@ -606,10 +606,17 @@ repeat it for alternate entrances. Each node routes to the database's group.
 Without explicit entrances, cellar discovers live node leases in the bucket.
 Timeouts and unknown mutation outcomes are never retried automatically.
 
-Migration files are `NNNN_description.sql` in `migrations/`. The `sql`
-extension is ASCII case-insensitive. cellar applies the files in the order of
-their numeric prefixes as wrangler applies them. A project.json can hold the
-migrations of one database. In a wrangler.jsonc, `migrations_dir` on the
+Migration files use `NNNN_description.sql` and run in numeric order. The `sql`
+extension is ASCII case-insensitive. A native project defaults to `migrations/`
+for one SQLite database and `migrations-postgres/` for one PGlite database.
+For multiple databases using the same engine, set `migrations_dir` on each
+binding in project.json. All aliases must agree on the directory.
+
+`postgres status` reports the current owner's durability and recovery counters.
+`postgres checkpoint` requests a checkpoint. `postgres snapshot` publishes
+a new recovery point. Both can stall requests.
+
+In a wrangler.jsonc, `migrations_dir` on the
 sql_databases entry moves the directory, and `migrations_table` renames the
 bookkeeping table. cellar records applied migrations in that table
 (`__sys_sql_migrations` by default). Custom names must start with

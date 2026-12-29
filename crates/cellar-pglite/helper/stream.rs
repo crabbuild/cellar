@@ -160,7 +160,17 @@ fn pump(
         ensure!(at <= end, "WAL stream regressed");
         if at < end {
             let offset = at.0 % SEGMENT_SIZE;
-            let count = (end.0 - at.0).min(SEGMENT_SIZE - offset).min(1024 * 1024);
+            // Match PostgreSQL 17 XLogSendPhysical. The published end is
+            // a record boundary. Intermediate messages must stop on a WAL
+            // page boundary so the receiver never exposes a partial record.
+            // Round the absolute end, since a prior commit can end mid-page.
+            const WAL_PAGE: u64 = 8192;
+            let limit = (SEGMENT_SIZE - offset).min(16 * WAL_PAGE);
+            let count = if end.0 - at.0 <= limit {
+                end.0 - at.0
+            } else {
+                limit - (offset + limit) % WAL_PAGE
+            };
             let mut file = File::open(Path::new("capture").join(at.filename(timeline)))?;
             file.seek(SeekFrom::Start(offset))?;
             let mut data = vec![b'w'];

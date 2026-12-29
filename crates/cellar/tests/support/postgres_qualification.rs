@@ -10,6 +10,9 @@ use futures_util::{stream, StreamExt, TryStreamExt};
 
 const PAGES: usize = 1_310_720;
 const CHUNK: usize = 16_384;
+// Bound the initial load separately from the read-back window. A 1,024-row
+// insert normally produces one WAL object, even on the disk-backed store.
+const LOAD_PAGES: usize = 1_024;
 
 #[derive(Default)]
 struct Samples {
@@ -90,10 +93,15 @@ impl Database<'_> {
 
     async fn load(&self, pages: usize) -> Result<()> {
         self.query("CREATE TABLE items (id int, tick int, payload text) WITH (fillfactor=60, toast_tuple_target=4000)".into(),false).await?;
-        for start in (0..pages).step_by(CHUNK) {
-            let last = start + CHUNK - 1;
-            let (result,_) = self.query(format!("INSERT INTO items SELECT i,0,repeat(md5(i::text),94) FROM generate_series({start},{last}) i"),false).await?;
-            assert_eq!(result.affected, CHUNK as u64);
+        for start in (0..pages).step_by(LOAD_PAGES) {
+            let last = start + LOAD_PAGES - 1;
+            let sql = format!(
+                "INSERT INTO items SELECT i,0,repeat(md5(i::text),94) FROM generate_series({start},{last}) i"
+            );
+            let (result, _) = self.query(sql, false).await.map_err(|error| {
+                error.context(format!("loading heap pages {start} through {last}"))
+            })?;
+            assert_eq!(result.affected, LOAD_PAGES as u64);
             if (last + 1).is_multiple_of(8 * CHUNK) {
                 eprintln!("loaded {} heap pages", last + 1);
             }
@@ -246,23 +254,51 @@ impl Database<'_> {
     }
 }
 
+// A torn streaming message can cause the receiver to disconnect and
+// retry successfully. Checking only the final SQL rows would miss that.
+async fn check_receiver(root: &Path) -> Result<()> {
+    let root = root.to_owned();
+    let fs = cellar::asyncrt::fs();
+    cellar::asyncrt::blocking(move || {
+        let entries = fs.read_dir(&root)?;
+        let [worker] = entries.as_slice() else {
+            anyhow::bail!("expected one live standby in the private test directory");
+        };
+        let log = fs.read(&worker.path.join("standby.log"))?;
+        let log = String::from_utf8_lossy(&log);
+        anyhow::ensure!(
+            log.contains("started streaming WAL")
+                && !log.contains("incorrect resource manager data checksum")
+                && !log.contains("invalid magic number"),
+            "standby did not receive a clean physical WAL stream"
+        );
+        anyhow::Ok(())
+    })
+    .await?
+}
+
 async fn qualify(pages: usize) -> Result<()> {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("cellar::postgres=info")
+        .with_test_writer()
+        .try_init();
+    let scratch =
+        std::env::var_os("CELLAR_TEST_PG17_SCRATCH").ok_or_else(|| anyhow!("missing scratch"))?;
+    let standby = tempfile::Builder::new().prefix("q").tempdir_in(&scratch)?;
     let options = StandbyOptions {
-        directory: std::env::var_os("CELLAR_TEST_PG17_SCRATCH")
-            .ok_or_else(|| anyhow!("missing scratch"))?
-            .into(),
+        directory: standby.path().to_owned(),
         tools: std::env::var_os("CELLAR_TEST_PG17_TOOLS")
             .ok_or_else(|| anyhow!("missing tools"))?
             .into(),
     };
     options.check_tools()?;
-    let archive = tempfile::tempdir_in(&options.directory)?;
+    let archive = tempfile::tempdir_in(&scratch)?;
     let cell = cellar::engine_api::sql_cell_scope(IDENTITY);
     for epoch in 1..=2 {
         let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
         let run = domain
             .run(async {
-                let disk = tempfile::tempdir_in(&options.directory)?;
+                let disk = tempfile::tempdir_in(&scratch)?;
                 let bucket =
                     cellar::bucket::Bucket::open_dev(&archive.path().join("objects.sqlite"))?;
                 let owner = configured_runtime(
@@ -303,6 +339,7 @@ async fn qualify(pages: usize) -> Result<()> {
                     eprintln!("cold_activation_us={}", mono_us() - started);
                     db.verify(pages).await?;
                 }
+                check_receiver(standby.path()).await?;
                 owner
                     .prepare_clean_reload(&[cellar_logic::PresenceCell {
                         id: cell.clone(),

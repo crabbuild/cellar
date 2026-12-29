@@ -469,7 +469,8 @@ pub(crate) fn pglite_databases(bindings: &[serde_json::Value]) -> anyhow::Result
     }
     Ok(engines
         .into_iter()
-        .filter_map(|(id, pg)| pg.then(|| id.to_owned()))
+        .filter(|(_, pg)| *pg)
+        .map(|(id, _)| id.to_owned())
         .collect())
 }
 

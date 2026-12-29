@@ -289,7 +289,10 @@ async fn run_owner(store: Arc<dyn ObjectStore>, epoch: u64) -> Result<()> {
         .start_cell(cell.clone(), epoch, !restore.restored)
         .await?;
     owner.publish_cell(&cell, epoch)?;
-    assert!(!disk.path().join(&cell).join("ltx").exists());
+    let legacy = disk.path().join(&cell).join("ltx");
+    let fs = cellar::asyncrt::fs();
+    let metadata = cellar::asyncrt::blocking(move || fs.metadata(&legacy)).await?;
+    assert!(metadata.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound));
     let old = operator(
         &owner,
         serde_json::to_vec(&json!({"exec":{"sql":"select 1"}}))?,
