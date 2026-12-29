@@ -293,6 +293,11 @@ async fn qualify(pages: usize) -> Result<()> {
             .into(),
     };
     options.check_tools()?;
+    let database_bytes = if pages == CHUNK {
+        SMALL_STANDBY_DATABASE_BYTES
+    } else {
+        cellar_pglite::limits::StorageLimits::default().database_bytes
+    };
     let archive = tempfile::tempdir_in(&scratch)?;
     let cell = cellar::engine_api::sql_cell_scope(IDENTITY);
     for epoch in 1..=2 {
@@ -307,7 +312,7 @@ async fn qualify(pages: usize) -> Result<()> {
                     bucket.raft_store(),
                     deployment(),
                     epoch,
-                    Some(options.clone()),
+                    Some((options.clone(), database_bytes)),
                     false,
                 )?;
                 let started = mono_us();

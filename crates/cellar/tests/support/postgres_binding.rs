@@ -15,6 +15,9 @@ use object_store::{memory::InMemory, ObjectStore};
 use std::path::Path;
 
 const REQUESTS: u64 = 500;
+// Smoke tests load at most a 128 MiB heap. The owner reserves three
+// working copies each on the source and standby volumes.
+const SMALL_STANDBY_DATABASE_BYTES: u64 = 1 << 30;
 
 fn deployment() -> DeploymentGraph {
     let mut graph = graph();
@@ -48,7 +51,7 @@ fn configured_runtime(
     store: Arc<dyn ObjectStore>,
     graph: DeploymentGraph,
     epoch: u64,
-    standby: Option<cellar_pglite::standby::StandbyOptions>,
+    standby: Option<(cellar_pglite::standby::StandbyOptions, u64)>,
     lazy: bool,
 ) -> Result<RuntimeManager> {
     let app =
@@ -76,9 +79,10 @@ fn configured_runtime(
     let generation = match standby {
         // Load the entire heap before taking the benchmark parent. A
         // mid-load base would measure an incremental against a smaller DB.
-        Some(options) => generation
+        Some((options, database_bytes)) => generation
             .with_pglite_standby(options)?
             .with_pglite_limits(StorageLimits {
+                database_bytes,
                 recovery_wal_bytes: 6 << 30,
                 ..StorageLimits::default()
             })?,
@@ -445,7 +449,8 @@ async fn postgres_standby_delta_restore_and_subsequent_wal() -> Result<()> {
         let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
         let run = domain.run(async {
             let disk = tempfile::tempdir_in(&options.directory)?;
-            let owner = configured_runtime(disk.path(),store.clone(),deployment(),epoch,Some(options.clone()),false)?;
+            let standby = (options.clone(), SMALL_STANDBY_DATABASE_BYTES);
+            let owner = configured_runtime(disk.path(),store.clone(),deployment(),epoch,Some(standby),false)?;
             let recovered = owner.restore_cell(&cell,&cellar_logic::RestoreSpec {
                 epoch, fresh:epoch==1, took_over:epoch==2, resume_local:false, prior:None
             }).await?;
