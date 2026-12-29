@@ -282,6 +282,29 @@ async fn request(client: &reqwest::Client, node: &Node, op: &str) -> Result<Stri
     call(client, node, reqwest::Method::POST, &format!("/{op}")).await
 }
 
+/// Only an explicit, pre-execution cell admission refusal is a missed
+/// request. An ambiguous write or transport error invalidates the trial.
+async fn attempt(client: &reqwest::Client, node: &Node, op: &str) -> Result<Option<String>> {
+    let url = format!("http://{}/{op}", node.info().public_address);
+    let response = client.post(url).send().await?;
+    let status = response.status();
+    let refused = status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+        && response
+            .headers()
+            .get("x-cellar-overload")
+            .is_some_and(|v| v == "cell");
+    let body = response.text().await?;
+    if refused && serde_json::from_str::<Value>(&body)? == json!({"error":"cell admission refused"})
+    {
+        return Ok(None);
+    }
+    ensure!(
+        status == 200,
+        "unexpected HTTP response for {op}: {status} {body}"
+    );
+    Ok(Some(body))
+}
+
 async fn close(node: Node) -> Result<u64> {
     // With no other live node a handoff has no possible adopter. Seal
     // the log, join the owner, and respect its lease before takeover.
@@ -319,25 +342,21 @@ impl Witness {
                     .map(usize::to_string)
                     .collect::<Vec<_>>()
                     .join(",");
-                // This read is outside the timings. A checkpoint can
-                // still be draining after the last acknowledged write.
-                // Retry only an explicit admission refusal of this read.
-                let url = format!("http://{}/check-{tick}-{keys}", node.info().public_address);
-                let start = Instant::now();
+                // The first read can activate a cold owner. Measure the
+                // verification retry budget from the first refusal, separately
+                // from activation. Timed traffic never enters this loop.
+                let op = format!("check-{tick}-{keys}");
+                let mut first_refusal = None;
                 let result = loop {
-                    let response = client.post(&url).send().await?;
-                    let status = response.status();
-                    let body = response.text().await?;
-                    if status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-                        && start.elapsed() < Duration::from_secs(30)
-                        && serde_json::from_str::<Value>(&body)?
-                            == json!({"error": "cell admission refused"})
-                    {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        continue;
+                    if let Some(body) = attempt(client, node, &op).await? {
+                        break body;
                     }
-                    ensure!(status == 200, "verification read failed {status} {body}");
-                    break body;
+                    let since = first_refusal.get_or_insert_with(Instant::now);
+                    ensure!(
+                        since.elapsed() < Duration::from_secs(30),
+                        "verification read refused for 30 seconds"
+                    );
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                 };
                 ensure!(
                     result.parse::<usize>()? == chunk.len(),
@@ -381,6 +400,7 @@ impl Trial {
         let mut changed = Vec::new();
         let mut read = Vec::new();
         let mut errors = Vec::new();
+        let mut attempts = Vec::new();
         let mut witness = Witness::default();
         let mut checkpoints = Vec::new();
         let start = Instant::now();
@@ -398,7 +418,7 @@ impl Trial {
                     let key = if pg { page } else { 2 * page + 1 };
                     let op = if write { "write" } else { "read" };
                     let before = Instant::now();
-                    let response = request(client, node, &format!("{op}-{key}")).await;
+                    let response = attempt(client, node, &format!("{op}-{key}")).await;
                     (write, key, before.elapsed().as_micros() as u64, response)
                 })
                 .buffer_unordered(slots)
@@ -415,8 +435,9 @@ impl Trial {
             let (samples, checked) = futures_util::future::join(tasks, checkpoint).await;
             checked?;
             for (write, key, us, result) in samples {
-                match result {
-                    Ok(result) => {
+                attempts.push(us);
+                match result? {
+                    Some(result) => {
                         ensure!(result == key.to_string(), "wrong key returned");
                         if write {
                             changed.push(us);
@@ -425,10 +446,7 @@ impl Trial {
                             read.push(us);
                         }
                     }
-                    Err(error) => {
-                        if errors.len() < 2 {
-                            eprintln!("Request error {error:#}");
-                        }
+                    None => {
                         errors.push(us);
                         if write {
                             witness.refused.push(key);
@@ -450,7 +468,7 @@ impl Trial {
                 "slots":slots,"mixed":mixed,"attempted_writes":writes,"attempted_reads":writes*(ratio-1),
                 "seconds":seconds,"ack_writes_s":changed.len() as f64/seconds,"ack_requests_s":(changed.len()+read.len()) as f64/seconds,
                 "write_errors":witness.refused.len(),"errors":errors.len(),"writes":summary(&mut changed),"reads":summary(&mut read),
-                "failed_requests":summary(&mut errors),"checkpoints_us":checkpoints,"status":status
+                "attempts":summary(&mut attempts),"failed_requests":summary(&mut errors),"checkpoints_us":checkpoints,"status":status
             })
         );
         ensure!(!changed.is_empty(), "no acknowledged writes");
