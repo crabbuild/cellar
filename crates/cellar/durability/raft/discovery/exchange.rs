@@ -11,7 +11,6 @@ use std::time::Duration;
 #[derive(Debug)]
 pub(super) struct Expected {
     from: Peer,
-    to: Peer,
     message: Message<Peer>,
 }
 
@@ -31,19 +30,21 @@ impl Expected {
         };
         Some(Self {
             from: request.dst,
-            to: request.src,
             message,
         })
     }
 
-    pub(super) fn matches(&self, reply: &Header<Peer>) -> bool {
-        reply.src == self.from && reply.dst == self.to && reply.message == self.message
+    // The owner already holds its immutable identity for the entire dial.
+    // Keep only the remote identity and message in each pending exchange.
+    pub(super) fn matches(&self, recipient: Peer, reply: &Header<Peer>) -> bool {
+        reply.src == self.from && reply.dst == recipient && reply.message == self.message
     }
 }
 
 pub(super) struct Capture<'a> {
     regular: &'a mut AccumulatingRuntime<Peer>,
     roster: &'a dyn Lookup,
+    recipient: Peer,
     expected: Option<Expected>,
     pub(super) reply: Option<Bytes>,
 }
@@ -57,6 +58,7 @@ impl<'a> Capture<'a> {
         Self {
             regular,
             roster,
+            recipient: request.src,
             expected: Expected::for_request(request),
             reply: None,
         }
@@ -76,10 +78,10 @@ impl Runtime<Peer> for Capture<'_> {
         let packet = data;
         if self.reply.is_none()
             && self.expected.as_ref().is_some_and(|expected| {
-                expected.to == to
+                self.recipient == to
                     && Wire(self.roster)
                         .decode_header(&mut data)
-                        .is_ok_and(|h| expected.matches(&h))
+                        .is_ok_and(|h| expected.matches(self.recipient, &h))
             })
         {
             self.reply = Some(Bytes::copy_from_slice(packet));

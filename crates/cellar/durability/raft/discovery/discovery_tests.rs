@@ -1956,22 +1956,23 @@ fn same_connection_replies_preserve_foca_routing_and_timers() {
         let received = Wire(&peers).decode_header(&mut bytes.as_ref()).unwrap();
         assert_eq!(received.message, reply);
         let expected = exchange::Expected::for_request(&header).unwrap();
-        assert!(expected.matches(&received));
-        assert!(!expected.matches(&Header {
+        let matches = |reply: &Header<Peer>| expected.matches(header.src, reply);
+        assert!(matches(&received));
+        assert!(!matches(&Header {
             src: peer(3),
             ..received.clone()
         }));
-        assert!(!expected.matches(&Header {
+        assert!(!matches(&Header {
             dst: peer(3),
             ..received.clone()
         }));
-        assert!(!expected.matches(&Header {
+        assert!(!matches(&Header {
             message: Message::Ack(24),
             ..received.clone()
         }));
         let mut stale = received.clone();
         stale.src.generation = NonZeroU64::new(2).unwrap();
-        assert!(!expected.matches(&stale));
+        assert!(!matches(&stale));
         assert!(rt.to_send().is_none());
         assert!(rt.to_schedule().is_some());
         assert!(rt.to_notify().is_some());

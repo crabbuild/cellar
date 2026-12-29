@@ -731,7 +731,7 @@ impl Service {
                 || !destinations
                     .get(&header.src.node)
                     .is_some_and(|(ad, _)| ad.certificate == leaf)
-                || matches!(&source, Source::Reply(expected) if !expected.matches(&header))
+                || matches!(&source, Source::Reply(expected) if !expected.matches(own, &header))
             {
                 self.monitor.rejected();
                 continue;
