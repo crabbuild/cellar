@@ -939,10 +939,12 @@ impl CellGroupOwner {
         observed: &CellVersion,
     ) -> Result<(), RuntimeError> {
         self.require_application_active()?;
+        // The observed version proves that the cell exists. A replica without
+        // it has yet to apply its enrollment.
         let (leaf, _) = self
             .current
             .pin_cell(&cell.cell)
-            .ok_or(RuntimeError::NotFound)?;
+            .ok_or(RuntimeError::NotReady)?;
         if &leaf.version.history != cell || &observed.history != cell {
             return Err(RuntimeError::Invalid("cell change history".into()));
         }
@@ -1019,10 +1021,13 @@ impl CellGroupOwner {
             );
             source = Some(self.read_source_epoch(status.term)?);
         }
-        let (leaf, image) = self
-            .current
-            .pin_cell(&cell.cell)
-            .ok_or(RuntimeError::NotFound)?;
+        let (leaf, image) = self.current.pin_cell(&cell.cell).ok_or(match consistency {
+            // A minimum version proves that the cell exists. A replica
+            // without it is behind, as with an older version of it.
+            super::CellReadConsistency::AtLeast(_)
+            | super::CellReadConsistency::LinearizableAfter(_) => RuntimeError::NotReady,
+            _ => RuntimeError::NotFound,
+        })?;
         if &leaf.version.history != cell {
             return Err(RuntimeError::Invalid("cell read history".into()));
         }

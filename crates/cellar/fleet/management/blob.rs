@@ -88,7 +88,7 @@ impl FleetClient {
 
     /// Removes one object. Deleting a missing key succeeds, as in Blob.
     pub async fn blob_delete(&self, bucket_name: &str, key: &str) -> Result<Value> {
-        checked_key(key)?;
+        checked_key(key).map_err(unsent)?;
         let key_path = crate::blob_store::blob_key(bucket_name, key);
         let gone = self.bucket.delete_blobs(&[key_path]).await;
         ensure!(gone == 1, "Blob delete failed; the object may remain");

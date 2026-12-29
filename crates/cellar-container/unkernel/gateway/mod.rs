@@ -2,13 +2,17 @@
 
 //! A job-private, userspace IPv4 gateway. The driver and all outbound sockets
 //! are owned by the invocation future, including while Linux obtains DHCP.
+mod domain;
 mod guest;
 pub(super) use guest::{down, ready};
+mod inspect;
 mod link;
 mod policy;
 mod services;
 mod tcp;
 mod udp;
+mod usage;
+mod wisp;
 
 use super::{EthernetPort, Network};
 use anyhow::Result;

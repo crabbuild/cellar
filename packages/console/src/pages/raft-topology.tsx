@@ -1,7 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 import { useMemo, useState } from "react"
-import { Link, useParams } from "react-router-dom"
+import { Link, useParams, useSearchParams } from "react-router-dom"
 import { Box, Crown, Layers3, Network, Server } from "lucide-react"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
@@ -23,6 +23,13 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet"
+import {
   Table,
   TableBody,
   TableCell,
@@ -39,6 +46,7 @@ import {
   Refresh,
   Status,
 } from "@/components/console-ui"
+import { Metrics } from "@/components/attention"
 import { bytes } from "@/lib/api"
 import { RaftDiscoveryPanel } from "@/components/raft-discovery"
 import {
@@ -48,6 +56,7 @@ import {
   type RaftInventory,
   type RaftStatus,
 } from "@/lib/raft"
+import { counted, words } from "@/lib/status"
 
 export function range(group: RaftGroup) {
   return `[${group.lower ?? "−∞"}, ${group.upper ?? "+∞"})`
@@ -65,7 +74,10 @@ export default function RaftTopology() {
   const status = useRaft<RaftStatus>(fleet, "/status")
   const inventory = useRaft<RaftInventory>(fleet, "/inventory?limit=1024")
   const [namespace, setNamespace] = useState("all")
-  const [selected, setSelected] = useState<string | null>(null)
+  const [search, setSearch] = useSearchParams()
+  const selected = search.get("group")
+  const open = (group: string | null) =>
+    setSearch(group ? { group } : {}, { replace: true })
   const data = inventory.data
   const labels = useMemo(
     () => new Map(data?.nodes.map((n) => [n.node, n.label]) ?? []),
@@ -115,52 +127,43 @@ export default function RaftTopology() {
         </Alert>
       ) : null}
       <RaftDiscoveryPanel key={fleet} fleet={fleet} />
-      <Feedback loading={inventory.isPending} error={inventory.error}>
+      <Feedback query={inventory}>
         {data ? (
           <>
-            <div className="metric-grid">
-              {[
+            <Metrics
+              items={[
                 {
                   label: "Catalog revision",
                   value: data.observed_revision.toLocaleString(),
-                  sub: `Replica separation: ${data.replica_separation.replace("_", " ")}`,
+                  note: `Replicas on separate ${data.replica_separation.replace("_", " ")}`,
                   icon: Network,
                 },
                 {
                   label: "Live groups",
-                  value: live.length,
-                  sub: `${data.groups.length} histories across ${data.namespaces.length} namespaces`,
+                  value: live.length.toLocaleString(),
+                  note: `Of ${data.groups.length.toLocaleString()} recorded, in ${counted(data.namespaces.length, "namespace")}`,
                   icon: Layers3,
                 },
                 {
                   label: "Active nodes",
-                  value: data.nodes.filter((n) => n.state === "Active").length,
-                  sub: `${data.nodes.length} registered nodes`,
+                  value: data.nodes
+                    .filter((n) => n.state === "Active")
+                    .length.toLocaleString(),
+                  note: `Of ${data.nodes.length} in the fleet catalog`,
                   icon: Server,
                 },
                 {
                   label: "Sampled cells",
-                  value: cells.toLocaleString(),
-                  sub: data.live_samples
-                    ? "Applied manifests on locally hosted replicas"
-                    : "This server has no live observer",
+                  value: data.live_samples
+                    ? cells.toLocaleString()
+                    : "Not reported",
+                  note: data.live_samples
+                    ? "On the console node’s replicas"
+                    : "The console node has no live observer",
                   icon: Box,
                 },
-              ].map(({ label, value, sub, icon: Icon }) => (
-                <Card key={label}>
-                  <CardHeader>
-                    <CardDescription>{label}</CardDescription>
-                    <CardAction>
-                      <Icon className="metric-icon" />
-                    </CardAction>
-                  </CardHeader>
-                  <CardContent>
-                    <div className="metric-value">{value}</div>
-                    <p className="metric-caption">{sub}</p>
-                  </CardContent>
-                </Card>
-              ))}
-            </div>
+              ]}
+            />
             {data.truncated ? (
               <Alert>
                 <Layers3 />
@@ -207,8 +210,10 @@ export default function RaftTopology() {
                               </Button>
                             </TableCell>
                             <TableCell className="font-mono text-xs">
-                              {short(n.namespace_id)}
-                              <CopyValue value={n.namespace_id} />
+                              <span className="inline-flex items-center gap-1">
+                                {short(n.namespace_id)}
+                                <CopyValue value={n.namespace_id} />
+                              </span>
                             </TableCell>
                             <TableCell>{own.length}</TableCell>
                             <TableCell>
@@ -282,34 +287,35 @@ export default function RaftTopology() {
                     </TableHeader>
                     <TableBody>
                       {groups.map((g) => (
-                        <TableRow
-                          key={`${g.group}-${g.incarnation}`}
-                          data-state={
-                            selected === g.group ? "selected" : undefined
-                          }
-                          className="cursor-pointer"
-                          onClick={() =>
-                            setSelected(selected === g.group ? null : g.group)
-                          }
-                        >
+                        <TableRow key={`${g.group}-${g.incarnation}`}>
                           <TableCell>
                             {classes.get(g.namespace_id) ??
                               short(g.namespace_id)}
                           </TableCell>
-                          <TableCell className="font-mono text-xs">
-                            {short(g.group)}
+                          <TableCell>
+                            <Button
+                              variant="link"
+                              className="h-auto p-0 font-mono text-xs"
+                              aria-label={`Open group ${short(g.group)}`}
+                              onClick={() => open(g.group)}
+                            >
+                              {short(g.group)}
+                            </Button>
                           </TableCell>
                           <TableCell className="font-mono text-xs">
                             {range(g)}
                           </TableCell>
                           <TableCell>
-                            <Status label={g.state} tone={stateTone[g.state]} />
+                            <Status
+                              label={words(g.state)}
+                              tone={stateTone[g.state]}
+                            />
                           </TableCell>
                           <TableCell>{leaderNode(g) ?? "—"}</TableCell>
                           <TableCell>{g.local?.term ?? "—"}</TableCell>
                           <TableCell>
                             {g.local
-                              ? `${g.local.applied} / ${g.local.committed}`
+                              ? `${g.local.applied.toLocaleString()} / ${g.local.committed.toLocaleString()}`
                               : "—"}
                           </TableCell>
                           <TableCell>
@@ -317,12 +323,11 @@ export default function RaftTopology() {
                               <Link
                                 className="text-link"
                                 to={`../../cells?group=${g.group}`}
-                                onClick={(e) => e.stopPropagation()}
                               >
-                                {g.local.cells}
+                                {g.local.cells.toLocaleString()}
                               </Link>
                             ) : (
-                              (g.local?.cells ?? "—")
+                              (g.local?.cells.toLocaleString() ?? "—")
                             )}
                           </TableCell>
                           <TableCell>
@@ -347,6 +352,9 @@ export default function RaftTopology() {
                                   ) : null}
                                   {labels.get(r.node) ?? short(r.node)}
                                   {r.voter ? "" : " (learner)"}
+                                  {r.recent_active === false
+                                    ? " (not active)"
+                                    : ""}
                                 </Badge>
                               ))}
                             </div>
@@ -360,99 +368,138 @@ export default function RaftTopology() {
                 )}
               </CardContent>
             </Card>
-            {detail ? (
-              <Card>
-                <CardHeader>
-                  <CardTitle>
-                    {classes.get(detail.namespace_id) ?? "Group"}{" "}
-                    {short(detail.group)}
-                  </CardTitle>
-                  <CardDescription>
-                    Range {range(detail)} · epoch {detail.epoch}
-                    {detail.closed_by
-                      ? ` · closed by ${short(detail.closed_by)}`
-                      : ""}
-                  </CardDescription>
-                </CardHeader>
-                <CardContent className="space-y-4">
-                  <Table>
-                    <TableHeader>
-                      <TableRow>
-                        <TableHead>Member</TableHead>
-                        <TableHead>Node</TableHead>
-                        <TableHead>Role</TableHead>
-                        <TableHead>Matched index</TableHead>
-                        <TableHead>Recently active</TableHead>
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {detail.replicas.map((r) => (
-                        <TableRow key={r.member}>
-                          <TableCell>{r.member}</TableCell>
-                          <TableCell>
-                            {labels.get(r.node) ?? short(r.node)}
-                          </TableCell>
-                          <TableCell>
-                            {detail.local?.leader === r.member
-                              ? "Leader"
-                              : r.voter
-                                ? "Voter"
-                                : "Learner"}
-                          </TableCell>
-                          <TableCell>{r.matched ?? "Not sampled"}</TableCell>
-                          <TableCell>
-                            {r.recent_active == null
-                              ? "Not sampled"
-                              : r.recent_active
-                                ? "Yes"
-                                : "No"}
-                          </TableCell>
-                        </TableRow>
-                      ))}
-                    </TableBody>
-                  </Table>
-                  {detail.local ? (
-                    <dl className="detail-grid">
-                      <dt>Local replica</dt>
-                      <dd>
-                        member {detail.local.member} · {detail.local.role}
-                        {detail.local.ready ? " · ready" : " · not ready"}
-                      </dd>
-                      <dt>Persisted / retained</dt>
-                      <dd>
-                        {detail.local.persisted} ·{" "}
-                        {detail.local.retained_entries} entries after checkpoint
-                      </dd>
-                      <dt>Membership revision</dt>
-                      <dd>{detail.local.membership_revision}</dd>
-                      <dt>Largest cell</dt>
-                      <dd>
-                        {detail.local.largest_cell
-                          ? `${detail.local.largest_cell} (${bytes(detail.local.largest_cell_bytes)})`
-                          : "—"}
-                      </dd>
-                      <dt>Hottest writer</dt>
-                      <dd>{detail.local.hot_cell ?? "—"}</dd>
-                      <dt>Archive lag</dt>
-                      <dd>
-                        {detail.local.archive_lag_entries != null
-                          ? `${detail.local.archive_lag_entries} entries`
-                          : "Not reported"}
-                      </dd>
-                    </dl>
-                  ) : (
-                    <Nothing
-                      title="No local replica"
-                      description="The console node hosts no replica of this group, so no live sample is available."
-                    />
-                  )}
-                  <JsonView value={detail} />
-                </CardContent>
-              </Card>
-            ) : null}
+            <Sheet
+              open={detail !== undefined}
+              onOpenChange={(shown) => {
+                if (!shown) open(null)
+              }}
+            >
+              <SheetContent className="resource-detail-sheet">
+                {detail ? (
+                  <GroupDetails
+                    group={detail}
+                    namespace={classes.get(detail.namespace_id)}
+                    label={(node) => labels.get(node) ?? short(node)}
+                  />
+                ) : null}
+              </SheetContent>
+            </Sheet>
           </>
         ) : null}
       </Feedback>
     </div>
+  )
+}
+
+function GroupDetails({
+  group,
+  namespace,
+  label,
+}: {
+  group: RaftGroup
+  namespace?: string
+  label: (node: string) => string
+}) {
+  const { local } = group
+  return (
+    <>
+      <SheetHeader>
+        <SheetTitle>
+          {namespace ?? "Group"} {short(group.group)}
+        </SheetTitle>
+        <SheetDescription>
+          Range {range(group)} · epoch {group.epoch}
+          {group.closed_by ? ` · closed by ${short(group.closed_by)}` : ""}
+        </SheetDescription>
+      </SheetHeader>
+      <div className="resource-detail-body">
+        <dl className="detail-grid">
+          <dt>State</dt>
+          <dd>
+            <Status label={words(group.state)} tone={stateTone[group.state]} />
+          </dd>
+          <dt>Group ID</dt>
+          <dd className="flex items-center gap-1">
+            <code className="break-all">{group.group}</code>
+            <CopyValue value={group.group} />
+          </dd>
+        </dl>
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>Member</TableHead>
+              <TableHead>Node</TableHead>
+              <TableHead>Role</TableHead>
+              <TableHead>Matched index</TableHead>
+              <TableHead>Recently active</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {group.replicas.map((r) => (
+              <TableRow key={r.member}>
+                <TableCell>{r.member}</TableCell>
+                <TableCell>{label(r.node)}</TableCell>
+                <TableCell>
+                  {local?.leader === r.member
+                    ? "Leader"
+                    : r.voter
+                      ? "Voter"
+                      : "Learner"}
+                </TableCell>
+                <TableCell>
+                  {r.matched?.toLocaleString() ?? "Not sampled"}
+                </TableCell>
+                <TableCell>
+                  {r.recent_active == null ? (
+                    "Not sampled"
+                  ) : (
+                    <Status
+                      label={r.recent_active ? "Yes" : "No"}
+                      tone={r.recent_active ? "good" : "error"}
+                    />
+                  )}
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+        {local ? (
+          <dl className="detail-grid">
+            <dt>Replica of the console node</dt>
+            <dd>
+              Member {local.member} · {local.role} ·{" "}
+              {local.ready ? "ready" : "not ready"}
+            </dd>
+            <dt>Persisted / retained</dt>
+            <dd>
+              {local.persisted.toLocaleString()} ·{" "}
+              {local.retained_entries.toLocaleString()} entries after checkpoint
+            </dd>
+            <dt>Membership revision</dt>
+            <dd>{local.membership_revision}</dd>
+            <dt>Largest cell</dt>
+            <dd>
+              {local.largest_cell
+                ? `${local.largest_cell} (${bytes(local.largest_cell_bytes)})`
+                : "—"}
+            </dd>
+            <dt>Hottest writer</dt>
+            <dd>{local.hot_cell ?? "—"}</dd>
+            <dt>Archive lag</dt>
+            <dd>
+              {local.archive_lag_entries != null
+                ? `${local.archive_lag_entries.toLocaleString()} entries`
+                : "Not reported"}
+            </dd>
+          </dl>
+        ) : (
+          <Nothing
+            title="No live sample"
+            description="The console node hosts no replica of this group."
+          />
+        )}
+        <JsonView value={group} />
+      </div>
+    </>
   )
 }

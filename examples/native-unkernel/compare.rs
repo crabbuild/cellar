@@ -1,6 +1,9 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Paired offline workloads. See tools/qualification/unkernel/compare.py.
+// Match the host while proving Send and Sync for the comparison cell.
+#![recursion_limit = "256"]
+
 mod host;
 
 use anyhow::{ensure, Context as _, Result};
@@ -11,12 +14,19 @@ use cellar_container::{
 };
 use host::{Host, CLASS};
 use serde_json::json;
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+const WORKLOADS: [&str; 3] = ["head -c 65536 /dev/zero >/tmp/bench && [ \"$(wc -c </tmp/bench)\" -eq 65536 ] && echo ok", "sha256sum /tmp/bench | grep -q ^de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc31 && echo ok", "gzip -c /tmp/bench >/tmp/bench.gz && gzip -dc /tmp/bench.gz >/tmp/unpacked && cmp /tmp/bench /tmp/unpacked && echo ok"];
 
 struct Comparison {
     runtime: Arc<Unkernel>,
     adapter: Adapter,
     rounds: usize,
+    progress: Arc<Mutex<(usize, &'static str)>>,
 }
 
 fn check(out: cellar::sdk::containers::ExecOutput, expected: &[u8]) -> Result<()> {
@@ -33,6 +43,12 @@ impl Cell for Comparison {
             if !matches!(event, Invocation::Fetch(_)) {
                 return Ok(Output::Done);
             }
+            // The host may cancel this future at the handler deadline.
+            // Record only static labels, outside each timed operation.
+            let progress = |round, operation: &'static str| {
+                *self.progress.lock().unwrap() = (round, operation);
+            };
+            progress(0, "start");
             let session = self.adapter.session();
             let limits = Limits {
                 max_body_bytes: 4096,
@@ -45,23 +61,48 @@ impl Cell for Comparison {
                 "max_bytes":64
             });
             let mut warm = Vec::new();
-            for _ in 0..self.rounds {
+            for round in 1..=self.rounds {
+                progress(round, "warm uname");
                 let start = cellar::asyncrt::instant();
                 let result = call(Operation::ExecOutput, command.clone()).await?;
                 let uname = start.elapsed().as_micros();
                 ensure!(result == json!({"stdout":"TGludXgK","stderr":"","exit_code":0}));
+                progress(round, "shell loop");
                 let start = cellar::asyncrt::instant();
                 let result = call(Operation::ExecOutput, arithmetic.clone()).await?;
-                warm.push((uname, start.elapsed().as_micros()));
+                let shell = start.elapsed().as_micros();
                 ensure!(result == json!({"stdout":"MTAwMAo=","stderr":"","exit_code":0}));
+                let mut times = [0; 3];
+                for ((time, script), name) in times
+                    .iter_mut()
+                    .zip(WORKLOADS)
+                    .zip(["file", "sha256", "gzip"])
+                {
+                    progress(round, name);
+                    let command = json!({"options":{"cmd":["sh","-ec",script]},"max_bytes":64});
+                    let start = cellar::asyncrt::instant();
+                    let out = call(Operation::ExecOutput, command).await?;
+                    *time = start.elapsed().as_micros();
+                    ensure!(
+                        out == json!({"stdout":"b2sK","stderr":"","exit_code":0}),
+                        "failed {script}: {out}"
+                    );
+                }
+                warm.push((uname, shell, times));
             }
+            progress(0, "destroy warm guest");
             call(Operation::Destroy, json!({})).await?;
+            progress(0, "prepare template");
             let template = self.runtime.prepare(&ctx, Job::new(["true"])).await?;
             let shell = |script| Job::new(["sh", "-ec", script]);
+            progress(0, "create parent");
             let mut parent = self.runtime.create_workspace(&ctx, "parent").await?;
+            progress(0, "initialize parent");
             check(parent.run(&ctx, shell("echo parent >/tmp/id")).await?, b"")?;
             let mut samples = Vec::new();
-            for (warm_us, shell_us) in warm {
+            for (warm_us, shell_us, [file, hash, compression]) in warm {
+                let round = samples.len() + 1;
+                progress(round, "restore prepared guest");
                 let start = cellar::asyncrt::instant();
                 check(
                     self.runtime
@@ -70,6 +111,7 @@ impl Cell for Comparison {
                     b"Linux\n",
                 )?;
                 let prepared = start.elapsed().as_micros();
+                progress(round, "fork child and commit");
                 let start = cellar::asyncrt::instant();
                 let mut child = parent.fork(&ctx, "child").await?;
                 let handle = start.elapsed().as_micros();
@@ -80,13 +122,17 @@ impl Cell for Comparison {
                     b"parent\n",
                 )?;
                 let fork_commit = start.elapsed().as_micros();
+                progress(round, "hibernate child");
                 child.hibernate(&ctx).await?;
                 drop(child);
+                progress(round, "reopen child and commit");
                 let start = cellar::asyncrt::instant();
                 let mut saved = self.runtime.workspace(&ctx, "child").await?;
                 check(saved.run(&ctx, shell("cat /tmp/id")).await?, b"child\n")?;
                 let restore_commit = start.elapsed().as_micros();
+                progress(round, "delete child");
                 saved.delete(&ctx).await?;
+                progress(round, "check parent");
                 check(parent.run(&ctx, shell("cat /tmp/id")).await?, b"parent\n")?;
                 samples.push([
                     warm_us,
@@ -95,8 +141,12 @@ impl Cell for Comparison {
                     fork_commit,
                     restore_commit,
                     shell_us,
+                    file,
+                    hash,
+                    compression,
                 ]);
             }
+            progress(0, "delete parent");
             parent.delete(&ctx).await?;
             template.invalidate();
             ensure!(
@@ -125,6 +175,7 @@ fn main() -> Result<()> {
     ensure!(args.next().is_none(), "unexpected arguments");
     let start = std::time::Instant::now();
     let image = match profile.as_deref() {
+        Some("compute") if cpus == 1 => Image::compile_cached_compute(&kernel, &cache)?,
         Some("serial") => Image::compile_cached_serial(&kernel, &cache, cpus)?,
         None | Some("portable") => Image::compile_cached_with_cpus(&kernel, &cache, cpus)?,
         _ => anyhow::bail!("unknown compiler profile"),
@@ -136,22 +187,29 @@ fn main() -> Result<()> {
         .limits(2, 256, Duration::from_secs(300))?
         .checkpoint_key([42; 32]);
     let runtime = Arc::new(Unkernel::new(config));
+    let progress = Arc::new(Mutex::new((0, "start host")));
     let result = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
         .build()?
         .block_on(async {
+            let current = progress.clone();
             let host = Host::start(directory.join("cell"), 1, 300, move || {
                 Arc::new(Comparison {
                     runtime: runtime.clone(),
                     adapter: Adapter::new(runtime.clone()),
                     rounds,
+                    progress: current.clone(),
                 })
             })
             .await?;
             let result = host.call("compare", "POST", Default::default()).await;
+            let last = *progress.lock().unwrap();
             host.shutdown().await?;
-            result
+            result.with_context(|| {
+                let (round, phase) = last;
+                format!("comparison failed at {phase} (round {round}/{rounds}, {cpus} vCPUs)")
+            })
         })?;
     let result = if let Some(profile) = profile {
         json!({"profile":profile, "compile_us":compile_us, "cache_hit":cache_hit,

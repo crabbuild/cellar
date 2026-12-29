@@ -213,7 +213,7 @@ pub async fn admit_capacity(
 
 pub async fn leader(hosts: &[RaftCells], history: GroupHistory) -> Result<usize> {
     let mut latest = vec![None; hosts.len()];
-    let observed = tokio::time::timeout(TIMEOUT, async {
+    let observed = tokio::time::timeout(LEADER_TIMEOUT, async {
         loop {
             for (i, host) in hosts.iter().enumerate() {
                 let group = match RaftCellsOperator::new(host).group(history) {

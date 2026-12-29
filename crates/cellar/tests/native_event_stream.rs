@@ -6,7 +6,7 @@
 
 use anyhow::{anyhow, Result};
 use cellar::application::{
-    decode_rpc_result, Cell, Context, HandlerFuture, Invocation, Output, Registry,
+    decode_rpc_result, encode_rpc, Cell, Context, HandlerFuture, Invocation, Output, Registry,
 };
 use cellar::engine_api::{
     Compat, HttpResponse, RpcData, RuntimeFetch, RuntimeOptions, WorkerConfigOptions,
@@ -571,6 +571,36 @@ async fn replay(runtime: &RuntimeManager, captured: &Captured) -> Result<Value> 
     };
     let result = runtime.rpc_from_host(&mut request).await?;
     decode_rpc_result(&result.data)?.to_json()
+}
+
+/// What the catalog receives when a fleet's operator retires `binding`'s stream.
+fn operator_retirement(scope: &str, binding: &Binding, operation: &str) -> Result<Captured> {
+    use base64::Engine;
+    let resource = &binding.resource;
+    let request = serde_json::to_vec(&Retirement {
+        operation: operation.into(),
+        revision: 1,
+        reason: "retire this resource incarnation".into(),
+        mode: RetirementMode::Force {
+            data_loss_acknowledgment: "discard retained test history".into(),
+        },
+    })?;
+    let request = base64::engine::general_purpose::STANDARD.encode(request);
+    Ok(Captured {
+        scope: scope.into(),
+        name: Some(serde_json::to_string(&(
+            &resource.tenant,
+            &resource.application,
+        ))?),
+        method: "__catalogRetire".into(),
+        args: encode_rpc(&cellar::native::clone::StructuredValue::from_json(json!([
+            { "request": request }
+        ]))?)?,
+        authority: Some(serde_json::from_value(json!({
+            "principal":binding.principal,"grant":binding.grant,"resource":resource,
+            "source":null,"action":"Administer","operator":"operator",
+        }))?),
+    })
 }
 
 async fn provision(
@@ -1643,6 +1673,63 @@ async fn native_catalog_delivery_retention_and_revocation_preserve_durable_ident
         .await?["state"],
         "deleted"
     );
+    // A fleet's operator retires one more stream. The catalog tells an operator when a
+    // refused request changed nothing.
+    let mut operated = binding();
+    operated.resource.id = "00000000000000000000000000000003".into();
+    let mut operated_graph = event_graph(SCRIPT, vec![operated.clone()]);
+    let mut operated_definition = definition(1, true);
+    operated_definition.resource = operated.resource.clone();
+    operated_graph.primary.event_streams = vec![operated_definition];
+    let operated_generation = Generation::build_native(
+        4,
+        operated_graph,
+        GenerationOptions {
+            node: "test".into(),
+            region: "test".into(),
+        },
+        std::collections::HashMap::from([(SCRIPT.into(), registry.clone())]),
+    )?;
+    assert_eq!(
+        provision(
+            &runtime,
+            &operated_generation,
+            &operated.resource,
+            "00000000000000000000000000000077",
+            &owned
+        )
+        .await?["ok"]["state"],
+        "active"
+    );
+    let retire = |operation| operator_retirement(&catalog_scope, &operated, operation);
+    let accepted = retire("00000000000000000000000000000078")?;
+    assert_eq!(
+        replay(&runtime, &accepted).await?["ok"]["state"],
+        "retiring"
+    );
+    // From here on the catalog cannot take the accepted retirement up again. It goes on
+    // all the same, so only the other request gets a refusal.
+    runtime.swap_out_cell(&catalog_scope, 1).await?;
+    let catalog = directory
+        .path()
+        .join("cells")
+        .join(&catalog_scope)
+        .join("ltx/e1/db.sqlite");
+    rusqlite::Connection::open(&catalog)?.execute_batch(
+        "CREATE TRIGGER fail_attempt BEFORE UPDATE ON __sys_event_catalog
+         BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+    )?;
+    runtime.start_cell(catalog_scope.clone(), 1, false).await?;
+    runtime.publish_cell(&catalog_scope, 1)?;
+    let other = retire("00000000000000000000000000000079")?;
+    for (request, code, outcome) in [
+        (&accepted, "InvalidRequest", Value::Null),
+        (&other, "ConfigConflict", json!("not_committed")),
+    ] {
+        let reply = replay(&runtime, request).await?;
+        assert_eq!(reply["error"]["code"], code, "{reply}");
+        assert_eq!(reply["outcome"], outcome, "{reply}");
+    }
     let scopes = owned.lock().await.iter().cloned().collect::<Vec<_>>();
     for scope in &scopes {
         runtime.swap_out_cell(scope, 1).await?;
@@ -1721,13 +1808,7 @@ async fn native_catalog_delivery_retention_and_revocation_preserve_durable_ident
             .get::<_, String>(0))?,
         "deleted"
     );
-    let catalog = rusqlite::Connection::open(
-        directory
-            .path()
-            .join("cells")
-            .join(&catalog_scope)
-            .join("ltx/e1/db.sqlite"),
-    )?;
+    let catalog = rusqlite::Connection::open(catalog)?;
     assert_eq!(
         catalog.query_row(
             "SELECT version FROM __sys_event_catalog_schema",

@@ -11,12 +11,13 @@ use std::{
 
 const MAX_MODULE: u64 = 64 << 20;
 
-pub(super) fn path(root: &Path, smp: bool) -> PathBuf {
+pub(super) fn path(root: &Path, smp: bool, paired: bool) -> PathBuf {
     let mut key = Sha256::new();
     key.update(super::kernel::HASH);
-    key.update([u8::from(smp)]);
+    key.update([u8::from(smp), u8::from(paired)]);
     for source in [
         include_bytes!("kernel.rs").as_slice(),
+        include_bytes!("rewrite.rs"),
         include_bytes!("bundle.rs"),
         include_bytes!("dirty.rs"),
         include_bytes!("cpu.rs"),
@@ -57,9 +58,10 @@ mod tests {
     #[test]
     fn misses_on_corruption_and_separates_profiles() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        let entry = path(dir.path(), false);
-        let smp = path(dir.path(), true);
+        let entry = path(dir.path(), false, false);
+        let smp = path(dir.path(), true, false);
         save(&entry, b"12345678")?;
+        assert!(load(&path(dir.path(), false, true)).is_none());
         assert_eq!(load(&entry).as_deref(), Some(b"12345678".as_slice()));
         assert!(load(&smp).is_none());
         let mut tmp = tempfile::NamedTempFile::new_in(dir.path())?;

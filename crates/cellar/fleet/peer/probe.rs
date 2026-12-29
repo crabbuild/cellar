@@ -152,7 +152,10 @@ pub(crate) async fn probe(
         .header("x-cells-probe-challenge", &challenge)
         .send()
         .await
-        .with_context(|| format!("connect directly to node {} at {}", node.node, node.addr))?;
+        .map_err(|error| {
+            let doing = format!("connect directly to node {} at {}", node.node, node.addr);
+            crate::operator_cell::transport(error, &doing, &[])
+        })?;
     let status = response.status();
     if !status.is_success() {
         return Err(if status.as_u16() == 401 || status.as_u16() == 403 {

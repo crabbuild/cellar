@@ -97,6 +97,7 @@ impl Limit {
                 ..Default::default()
             },
             Self::Bytes => RuntimePolicy {
+                max_outbound_rpc_requests: 128,
                 max_outbound_rpc_bytes: 128 * 1024,
                 ..Default::default()
             },

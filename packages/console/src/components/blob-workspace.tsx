@@ -2,7 +2,13 @@
 
 import { useState } from "react"
 import { useQuery } from "@tanstack/react-query"
-import { ArrowUp, Download, File as FileIcon, Folder, Trash2 } from "lucide-react"
+import {
+  ArrowUp,
+  Download,
+  File as FileIcon,
+  Folder,
+  Trash2,
+} from "lucide-react"
 import { toast } from "sonner"
 import {
   Card,
@@ -13,16 +19,6 @@ import {
   CardTitle,
 } from "@/components/ui/card"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Field, FieldLabel } from "@/components/ui/field"
@@ -35,14 +31,17 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
+import { ChangeFailure, ChangePending } from "@/components/change-outcome"
+import { ConfirmDialog } from "@/components/confirm-dialog"
 import {
   Feedback,
   JsonView,
   NextPage,
   Nothing,
   Refresh,
+  Time,
 } from "@/components/console-ui"
-import { bytes, date } from "@/lib/api"
+import { bytes } from "@/lib/api"
 import { asText, decodeBase64, hexDump } from "@/lib/filesystem"
 import {
   download,
@@ -51,6 +50,7 @@ import {
   type ResourceTarget,
 } from "@/lib/resource"
 import { useSession } from "@/lib/session"
+import { usePlace } from "@/lib/workspaces"
 
 /** Bytes rendered inline; downloads carry everything that was read. */
 const PREVIEW_BYTES = 64 * 1024
@@ -78,6 +78,15 @@ type BlobDownload = BlobObject & {
   data_base64: string
 }
 
+/** Where the operator is in the bucket. Keys can hold customer data, so this never
+ * becomes a part of the address. */
+type Place = {
+  prefix: string
+  cursor?: string
+  selected?: string
+}
+const start: Place = { prefix: "" }
+
 export default function BlobWorkspace({
   target,
   canRead,
@@ -88,28 +97,25 @@ export default function BlobWorkspace({
   canWrite: boolean
 }) {
   const { token } = useSession()
-  const [prefix, setPrefix] = useState("")
-  const [draft, setDraft] = useState("")
-  const [cursor, setCursor] = useState<string | null>(null)
-  const [selected, setSelected] = useState<string | null>(null)
+  const [{ prefix, cursor, selected }, visit] = usePlace(start)
   const listing = useQuery({
     queryKey: ["blob", target, prefix, cursor],
     queryFn: ({ signal }) =>
       resourceRequest(
         token,
         target,
-        { action: "blob_list", prefix, cursor, delimiter: "/" },
+        {
+          action: "blob_list",
+          prefix,
+          cursor: cursor ?? null,
+          delimiter: "/",
+        },
         signal
       ).then((reply) => reply.result as BlobPage),
     enabled: canRead && Boolean(target.identity),
     retry: false,
   })
-  const open = (next: string) => {
-    setPrefix(next)
-    setDraft(next)
-    setCursor(null)
-    setSelected(null)
-  }
+  const open = (next: string) => visit({ prefix: next })
   const parent = prefix.replace(/[^/]*\/?$/, "")
   if (!canRead)
     return (
@@ -145,28 +151,8 @@ export default function BlobWorkspace({
           </CardAction>
         </CardHeader>
         <CardContent className="flex flex-col gap-4">
-          <form
-            className="flex items-end gap-2"
-            onSubmit={(event) => {
-              event.preventDefault()
-              open(draft)
-            }}
-          >
-            <Field>
-              <FieldLabel htmlFor="blob-prefix">Prefix</FieldLabel>
-              <Input
-                id="blob-prefix"
-                className="w-96 font-mono"
-                placeholder="reports/2026/"
-                value={draft}
-                onChange={(event) => setDraft(event.target.value)}
-              />
-            </Field>
-            <Button type="submit" variant="outline">
-              List
-            </Button>
-          </form>
-          <Feedback loading={listing.isPending} error={listing.error}>
+          <PrefixForm key={prefix} prefix={prefix} onOpen={open} />
+          <Feedback query={listing}>
             {listing.data &&
             (listing.data.prefixes.length || listing.data.objects.length) ? (
               <Table>
@@ -207,7 +193,9 @@ export default function BlobWorkspace({
                         <Button
                           variant="link"
                           className="h-auto p-0 font-mono"
-                          onClick={() => setSelected(object.key)}
+                          onClick={() =>
+                            visit({ prefix, cursor, selected: object.key })
+                          }
                         >
                           <FileIcon data-icon="inline-start" aria-hidden />
                           {object.key.slice(prefix.length)}
@@ -217,7 +205,9 @@ export default function BlobWorkspace({
                       <TableCell className="font-mono text-xs">
                         {object.http?.contentType ?? "—"}
                       </TableCell>
-                      <TableCell>{date(object.uploaded)}</TableCell>
+                      <TableCell>
+                        <Time value={object.uploaded} />
+                      </TableCell>
                     </TableRow>
                   ))}
                 </TableBody>
@@ -234,7 +224,7 @@ export default function BlobWorkspace({
             )}
             <NextPage
               cursor={listing.data?.truncated ? listing.data.cursor : null}
-              onNext={setCursor}
+              onNext={(cursor) => visit({ prefix, cursor })}
             />
           </Feedback>
         </CardContent>
@@ -246,12 +236,45 @@ export default function BlobWorkspace({
           objectKey={selected}
           canWrite={canWrite}
           onDeleted={() => {
-            setSelected(null)
+            visit({ prefix, cursor }, { replace: true })
             void listing.refetch()
           }}
         />
       ) : null}
     </>
+  )
+}
+
+function PrefixForm({
+  prefix,
+  onOpen,
+}: {
+  prefix: string
+  onOpen: (prefix: string) => void
+}) {
+  const [draft, setDraft] = useState(prefix)
+  return (
+    <form
+      className="flex items-end gap-2"
+      onSubmit={(event) => {
+        event.preventDefault()
+        onOpen(draft)
+      }}
+    >
+      <Field>
+        <FieldLabel htmlFor="blob-prefix">Prefix</FieldLabel>
+        <Input
+          id="blob-prefix"
+          className="w-96 font-mono"
+          placeholder="reports/2026/"
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+        />
+      </Field>
+      <Button type="submit" variant="outline">
+        List
+      </Button>
+    </form>
   )
 }
 
@@ -290,9 +313,14 @@ function BlobObjectCard({
       <CardHeader>
         <CardTitle className="font-mono break-all">{objectKey}</CardTitle>
         <CardDescription>
-          {object.data
-            ? `${bytes(object.data.size)} · ${object.data.storageClass} · uploaded ${date(object.data.uploaded)}`
-            : "Object"}
+          {object.data ? (
+            <>
+              {bytes(object.data.size)} · {object.data.storageClass} · uploaded{" "}
+              <Time value={object.data.uploaded} />
+            </>
+          ) : (
+            "Object"
+          )}
         </CardDescription>
         <CardAction className="flex gap-2">
           <Button
@@ -306,7 +334,12 @@ function BlobObjectCard({
         </CardAction>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
-        <Feedback loading={object.isPending} error={object.error}>
+        {remove.isPending ? (
+          <ChangePending />
+        ) : remove.error ? (
+          <ChangeFailure error={remove.error} />
+        ) : null}
+        <Feedback query={object}>
           {object.data === null ? (
             <Nothing
               title="Object not found"
@@ -361,39 +394,35 @@ function BlobObjectCard({
           ) : null}
         </Feedback>
       </CardContent>
-      <AlertDialog open={confirming} onOpenChange={setConfirming}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Delete object</AlertDialogTitle>
-            <AlertDialogDescription>
-              Permanently delete {objectKey} from {target.application} /{" "}
-              {target.binding}. Applications reading this key will no longer
-              find it.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              onClick={() =>
-                remove.mutate(
-                  { action: "blob_delete", key: objectKey },
-                  {
-                    onSuccess: (reply) => {
-                      if (reply.replayed)
-                        toast.info("This delete was already recorded.")
-                      else toast.success("Object deleted")
-                      onDeleted()
-                    },
-                    onError: (error: Error) => toast.error(error.message),
-                  }
-                )
-              }
-            >
-              Delete object
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ConfirmDialog
+        open={confirming}
+        onClose={() => setConfirming(false)}
+        title="Delete object"
+        description="Applications that read this key will no longer find it. You cannot undo this."
+        facts={[
+          ["Key", objectKey],
+          ["Bucket", `${target.application} / ${target.binding}`],
+          ...(object.data
+            ? ([["Size", bytes(object.data.size)]] as [string, string][])
+            : []),
+        ]}
+        confirm="Delete object"
+        destructive
+        onConfirm={() => {
+          setConfirming(false)
+          remove.mutate(
+            { action: "blob_delete", key: objectKey },
+            {
+              onSuccess: (reply) => {
+                if (reply.replayed)
+                  toast.info("This delete was already recorded.")
+                else toast.success("Object deleted")
+                onDeleted()
+              },
+            }
+          )
+        }}
+      />
     </Card>
   )
 }

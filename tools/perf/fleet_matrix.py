@@ -43,7 +43,12 @@ def scenarios(group):
         elif group == "faults":
             yield "witness-" + transport, "witness", [
                 *flags, "--decisions", "--burst", "4", "--scenario",
-                "bucket", "fleet", "marker", "retained", "withheld", "survivor", "corrupt"]
+                "bucket", "fleet", "retained", "withheld", "survivor", "corrupt"]
+            # A store that refuses the marker refuses the lease that carries it.
+            # Each write then waits up to two seconds for a bundle, so only a
+            # few of them fit into the ten seconds of the last lease.
+            yield "unmarked-" + transport, "witness", [
+                *flags, "--decisions", "--burst", "1", "--scenario", "marker"]
             for fault in ("stall", "marker", "peer", "stale"):
                 yield f"{fault}-{transport}", "faults", [*flags, "--case", fault]
             for trigger in ("Rows", "Bytes", "Age"):

@@ -136,6 +136,7 @@ export default function Outboxes() {
                 </Button>
                 {params.get("cursor") && (
                   <Button
+                    type="button"
                     variant="ghost"
                     onClick={() => {
                       params.delete("cursor")
@@ -146,7 +147,7 @@ export default function Outboxes() {
                   </Button>
                 )}
               </form>
-              <Feedback loading={data.isPending} error={data.error}>
+              <Feedback query={data}>
                 {cells.length ? (
                   <Table>
                     <TableHeader>

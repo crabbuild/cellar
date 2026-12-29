@@ -6,6 +6,7 @@
 
 mod checkpoint;
 mod host;
+mod prepare;
 mod workspace;
 
 use anyhow::{ensure, Context as _, Result};
@@ -215,18 +216,7 @@ fn prepare(kernel: PathBuf) -> Result<()> {
         std::env::var_os("CELLAR_UNKERNEL_CACHE")
             .context("set CELLAR_UNKERNEL_CACHE to a private absolute directory")?,
     );
-    let bytes = std::fs::read(kernel)?;
-    let hit = Image::compile_cached(&bytes, &directory)?.cache_hit();
-    // A cache insertion can fail without making compilation fail. Verify
-    // persistence with a separate engine before reporting a prepared image.
-    if !hit {
-        ensure!(
-            Image::compile_cached(&bytes, &directory)?.cache_hit(),
-            "Wasmtime did not persist the compiled kernel"
-        );
-    }
-    let result = json!({"prepared": true, "already_cached": hit});
-    cellar::cli_output::Output::new(cellar::cli_output::Format::Text).line(format_args!("{result}"))
+    prepare::kernel(&kernel, &directory, 1)
 }
 
 fn main() -> Result<()> {

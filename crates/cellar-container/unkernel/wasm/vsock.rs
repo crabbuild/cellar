@@ -1,6 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Host-initiated kwtty streams and an optional, guest-initiated input export.
+//! Host-initiated kwtty streams and opt-in guest input and WASI services.
 use anyhow::{ensure, Context as _, Result};
 use bytes::Bytes;
 use cellar::asyncrt;
@@ -8,7 +8,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         atomic::{AtomicU32, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Mutex, OnceLock,
     },
     time::Duration,
 };
@@ -18,12 +18,15 @@ pub(super) const WINDOW: u32 = 128 * 1024;
 const PORT: u32 = 1022;
 
 const INPUT_PORT: u32 = 564;
+const WASI_PORT: u32 = 1021;
 
 // virtio_vsock_hdr operations.
 const REQUEST: u16 = 1;
 const RESPONSE: u16 = 2;
 const RESET: u16 = 3;
 const SHUTDOWN: u16 = 4;
+const SHUTDOWN_RCV: u32 = 1;
+const SHUTDOWN_SEND: u32 = 2;
 const DATA: u16 = 5;
 const CREDIT_UPDATE: u16 = 6;
 const CREDIT_REQUEST: u16 = 7;
@@ -36,26 +39,82 @@ enum Request {
     Stop,
     Checkpoint(Capture),
     Open(channel::UnboundedSender<Bytes>, Ack),
+    Wasi(channel::UnboundedSender<Bytes>, Ack),
     Send(Bytes, Ack),
     Consumed(u32),
-    Close,
+    EndWrite(Ack),
+    Close { graceful: bool },
+}
+
+// CPU 0 can block in guest wait32 or the host's poll_oneoff. Use its
+// interrupt word for both waits so device requests and Linux IPIs reach
+// either one. Only Host::service injects device interrupts.
+#[derive(Clone)]
+struct Interrupt {
+    memory: wasmtime::SharedMemory,
+    word: u64,
+}
+
+type Wake = Arc<OnceLock<Mutex<Option<Interrupt>>>>;
+
+#[derive(Clone)]
+struct Requests {
+    queue: mpsc::Sender<(u32, Request)>,
+    wake: Wake,
+}
+
+impl Requests {
+    fn send(&self, item: (u32, Request)) -> Result<(), mpsc::SendError<(u32, Request)>> {
+        self.queue.send(item)?;
+        if let Some(target) = self.wake.get() {
+            if let Some(irq) = target.lock().unwrap().as_ref() {
+                // No guest memory is changed. A missed notification only
+                // delays the next poll and cannot lose the queued request.
+                let _ = irq.memory.atomic_notify(irq.word, 1);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
 pub(super) struct Client {
-    tx: mpsc::Sender<(u32, Request)>,
+    tx: Requests,
     next: Arc<AtomicU32>,
 }
 
-pub(super) struct Stream {
-    tx: mpsc::Sender<(u32, Request)>,
+pub(in crate::unkernel) struct Stream {
+    tx: Requests,
     port: u32,
     rx: channel::UnboundedReceiver<Bytes>,
     data: Bytes,
     pending: Option<(oneshot::Receiver<()>, usize)>,
+    graceful: bool,
 }
 
 impl Client {
+    // One guest-initiated connection, reserved before launching kwwasi.
+    // Normal outbound kwtty host ports start at 65536.
+    pub(super) fn listen_wasi(&self) -> Result<impl std::future::Future<Output = Result<Stream>>> {
+        let (tx, rx) = channel::unbounded_channel();
+        let (ack, ready) = oneshot::channel();
+        self.tx
+            .send((WASI_PORT, Request::Wasi(tx, ack)))
+            .map_err(|_| anyhow::anyhow!("kernel stopped"))?;
+        let sender = self.tx.clone();
+        Ok(async move {
+            ready.await.context("guest WASI listener closed")?;
+            Ok(Stream {
+                tx: sender,
+                port: WASI_PORT,
+                rx,
+                data: Bytes::new(),
+                pending: None,
+                graceful: true,
+            })
+        })
+    }
+
     /// Wake a kernel blocked in recv_timeout. A disconnected worker has
     /// already stopped and needs no notification.
     pub(super) fn stop(&self) {
@@ -88,6 +147,7 @@ impl Client {
                 rx,
                 data: Bytes::new(),
                 pending: None,
+                graceful: false,
             };
             if opened.await.is_ok() {
                 return Ok(s);
@@ -103,14 +163,38 @@ impl Client {
     }
 }
 
+impl Stream {
+    // A raw CONNECT stream can have acknowledged bytes queued for the
+    // guest. Closing it must preserve delivery, unlike aborting a tty.
+    pub(super) fn into_tcp(mut self) -> Self {
+        self.graceful = true;
+        self
+    }
+
+    // Raw CONNECT carries TCP payload. The kwtty stdin EOF frame would
+    // corrupt that payload. Half-close the vsock send direction instead.
+    pub(in crate::unkernel) async fn end_write(&mut self) -> Result<()> {
+        let (done, ack) = oneshot::channel();
+        self.tx
+            .send((self.port, Request::EndWrite(done)))
+            .map_err(|_| anyhow::anyhow!("kernel stopped"))?;
+        ack.await.context("guest port closed")
+    }
+}
+
 impl Drop for Stream {
     fn drop(&mut self) {
-        let _ = self.tx.send((self.port, Request::Close));
+        let _ = self.tx.send((
+            self.port,
+            Request::Close {
+                graceful: self.graceful,
+            },
+        ));
     }
 }
 
 pub(super) struct Writer {
-    tx: mpsc::Sender<(u32, Request)>,
+    tx: Requests,
     port: u32,
 }
 
@@ -136,7 +220,7 @@ impl Writer {
 }
 
 impl Stream {
-    pub fn writer(&self) -> Writer {
+    pub(super) fn writer(&self) -> Writer {
         Writer {
             tx: self.tx.clone(),
             port: self.port,
@@ -151,7 +235,18 @@ impl Stream {
         Some(data)
     }
 
-    pub async fn read(&mut self, mut n: usize) -> Result<Vec<u8>> {
+    pub async fn read(&mut self, mut n: usize) -> Result<Bytes> {
+        if n == 0 {
+            return Ok(Bytes::new());
+        }
+        if self.data.is_empty() {
+            self.data = self.next().await.context("guest connection lost")?;
+        }
+        // Headers and many payloads fit within one packet. Only allocate
+        // a contiguous buffer for frames spanning multiple packets.
+        if n <= self.data.len() {
+            return Ok(self.data.split_to(n));
+        }
         let mut out = Vec::with_capacity(n);
         while n != 0 {
             if self.data.is_empty() {
@@ -161,14 +256,16 @@ impl Stream {
             out.extend_from_slice(&self.data.split_to(take));
             n -= take;
         }
-        Ok(out)
+        Ok(out.into())
     }
 }
 
 struct Socket {
+    peer: u32,
     // The receive window bounds unread bytes. Return credits only when
     // the Stream drains a packet, never merely because it was queued.
-    tx: channel::UnboundedSender<Bytes>,
+    tx: Option<channel::UnboundedSender<Bytes>>,
+    peer_receives: bool,
     opening: Option<Ack>,
     pending: VecDeque<(Bytes, Ack)>,
     received: u32,
@@ -186,6 +283,8 @@ struct Export {
 }
 
 pub(super) struct Bus {
+    pub(super) console: super::console::Console,
+    wake: Wake,
     export: Option<Export>,
     capture: Option<Capture>,
     cid: u32,
@@ -195,15 +294,39 @@ pub(super) struct Bus {
     packets: VecDeque<Vec<u8>>,
 }
 
+impl Drop for Bus {
+    fn drop(&mut self) {
+        // A retained stream must never pin guest RAM past CPU retirement.
+        if let Some(target) = self.wake.get() {
+            target.lock().unwrap().take();
+        }
+    }
+}
+
 impl Bus {
+    pub(super) fn bind_primary(&self, memory: &wasmtime::SharedMemory, word: usize) {
+        self.wake.get_or_init(|| {
+            Mutex::new(Some(Interrupt {
+                memory: memory.clone(),
+                word: word as u64,
+            }))
+        });
+    }
+
     pub fn new() -> (Client, Self) {
-        let (tx, rx) = mpsc::channel();
+        let (queue, rx) = mpsc::channel();
+        let wake = Wake::default();
         (
             Client {
-                tx,
+                tx: Requests {
+                    queue,
+                    wake: wake.clone(),
+                },
                 next: Arc::new(AtomicU32::new(65536)),
             },
             Self {
+                console: Default::default(),
+                wake,
                 export: None,
                 capture: None,
                 cid: 0,
@@ -256,10 +379,19 @@ impl Bus {
 
     fn packet(&mut self, port: u32, op: u16, data: &[u8]) -> Result<()> {
         let forwarded = self.sockets.get(&port).map_or(0, |s| s.consumed);
-        self.enqueue(port, PORT, op, data, forwarded)
+        let peer = self.sockets.get(&port).map_or(PORT, |s| s.peer);
+        self.enqueue(port, peer, op, data, forwarded, 0)
     }
 
-    fn enqueue(&mut self, from: u32, to: u32, op: u16, data: &[u8], forwarded: u32) -> Result<()> {
+    fn enqueue(
+        &mut self,
+        from: u32,
+        to: u32,
+        op: u16,
+        data: &[u8],
+        forwarded: u32,
+        flags: u32,
+    ) -> Result<()> {
         ensure!(self.packets.len() < 4096, "vsock queue full");
         let mut pkt = Vec::with_capacity(44 + data.len());
         for field in [
@@ -271,7 +403,7 @@ impl Bus {
             to,
             data.len() as u32,
             1 | (u32::from(op) << 16),
-            0,
+            flags,
             WINDOW,
             forwarded,
         ] {
@@ -318,11 +450,11 @@ impl Bus {
             export.received = 0;
             export.sent = 0;
             export.replies.clear();
-            return self.enqueue(INPUT_PORT, peer, RESPONSE, &[], 0);
+            return self.enqueue(INPUT_PORT, peer, RESPONSE, &[], 0, 0);
         }
         if export.peer != Some(peer) {
             if op != RESET {
-                self.enqueue(INPUT_PORT, peer, RESET, &[], 0)?;
+                self.enqueue(INPUT_PORT, peer, RESET, &[], 0, 0)?;
             }
             return Ok(());
         }
@@ -330,7 +462,7 @@ impl Bus {
             RESET | SHUTDOWN => {
                 export.peer = None;
                 if op != RESET {
-                    self.enqueue(INPUT_PORT, peer, RESET, &[], export.received)?;
+                    self.enqueue(INPUT_PORT, peer, RESET, &[], export.received, 0)?;
                 }
                 return Ok(());
             }
@@ -345,32 +477,59 @@ impl Bus {
         let available = field(36).saturating_sub(export.sent.wrapping_sub(field(40))) as usize;
         let n = export.replies.len().min(available);
         if n == 0 && op != CREDIT_UPDATE {
-            self.enqueue(INPUT_PORT, peer, CREDIT_UPDATE, &[], export.received)?;
+            self.enqueue(INPUT_PORT, peer, CREDIT_UPDATE, &[], export.received, 0)?;
         }
         for part in export.replies[..n].chunks(self.max) {
-            self.enqueue(INPUT_PORT, peer, DATA, part, export.received)?;
+            self.enqueue(INPUT_PORT, peer, DATA, part, export.received, 0)?;
         }
         export.sent = export.sent.wrapping_add(n as u32);
         export.replies.drain(..n);
         Ok(())
     }
 
-    pub fn send(&mut self, h: [u8; 44], data: &[u8]) -> Result<()> {
+    pub fn send(&mut self, h: [u8; 44], data: Vec<u8>) -> Result<()> {
         let field = |p: usize| u32::from_le_bytes(h[p..p + 4].try_into().unwrap());
         let port = field(20);
         let op = (field(28) >> 16) as u16;
         if port == INPUT_PORT {
             if let Some(mut export) = self.export.take() {
-                let result = self.input_packet(&mut export, &h, data);
+                let result = self.input_packet(&mut export, &h, &data);
                 self.export = Some(export);
                 return result;
             }
             return Ok(());
         }
-        if field(16) != PORT || !self.sockets.contains_key(&port) {
-            return Ok(());
+        if port == WASI_PORT {
+            let peer = field(16);
+            ensure!(
+                self.max > 0
+                    && field(28) as u16 == 1
+                    && field(24) as usize == data.len()
+                    && peer != 0
+                    && field(0) == self.cid
+                    && field(4) == 0
+                    && field(8) == 2
+                    && field(12) == 0,
+                "invalid WASI vsock packet"
+            );
+            if op == REQUEST {
+                let Some(socket) = self.sockets.get_mut(&port).filter(|s| s.peer == 0) else {
+                    return self.enqueue(port, peer, RESET, &[], 0, 0);
+                };
+                socket.peer = peer;
+                socket.available = field(36);
+                if let Some(ready) = socket.opening.take() {
+                    let _ = ready.send(());
+                }
+                return self.packet(port, RESPONSE, &[]);
+            }
+            if op == RESPONSE {
+                return Ok(());
+            }
         }
-        let socket = self.sockets.get_mut(&port).unwrap();
+        let Some(socket) = self.sockets.get_mut(&port).filter(|s| s.peer == field(16)) else {
+            return Ok(());
+        };
         socket.available = field(36).saturating_sub(socket.sent.wrapping_sub(field(40)));
         match op {
             RESPONSE => {
@@ -381,11 +540,22 @@ impl Bus {
             RESET => {
                 self.sockets.remove(&port);
             }
-            SHUTDOWN if field(32) & 2 != 0 => {
-                self.packet(port, RESET, &[])?;
-                self.sockets.remove(&port);
+            SHUTDOWN => {
+                // kwtty forwards TCP FIN as SHUTDOWN_SEND. Deliver all
+                // buffered bytes and EOF, but keep the reverse path writable.
+                if field(32) & SHUTDOWN_SEND != 0 {
+                    socket.tx = None;
+                }
+                if field(32) & SHUTDOWN_RCV != 0 {
+                    socket.peer_receives = false;
+                    socket.pending.clear();
+                }
+                if socket.tx.is_none() && !socket.peer_receives {
+                    self.packet(port, RESET, &[])?;
+                    self.sockets.remove(&port);
+                }
             }
-            SHUTDOWN | CREDIT_UPDATE => {}
+            CREDIT_UPDATE => {}
             DATA => {
                 let n = data.len() as u32;
                 ensure!(
@@ -393,14 +563,39 @@ impl Bus {
                     "vsock credit exceeded"
                 );
                 socket.received = socket.received.wrapping_add(n);
-                if n > 0 {
-                    let _ = socket.tx.send(Bytes::copy_from_slice(data));
+                if let Some(tx) = socket.tx.as_ref().filter(|_| n > 0) {
+                    // The host has already copied the packet out of shared
+                    // guest RAM. Give that allocation directly to the reader.
+                    let _ = tx.send(Bytes::from(data));
                 }
             }
             CREDIT_REQUEST => self.packet(port, CREDIT_UPDATE, &[])?,
             _ => anyhow::bail!("invalid vsock operation"),
         }
         self.flush(port)
+    }
+
+    fn request(&self, wait: Duration) -> Result<Option<(u32, Request)>> {
+        if wait.is_zero() {
+            return Ok(self.rx.try_recv().ok());
+        }
+        let Some(target) = self.wake.get() else {
+            return Ok(self.rx.recv_timeout(wait).ok());
+        };
+        // Never hold the notification lock across a wait. A pending IPI
+        // already made this word nonzero, so wait32 returns immediately.
+        // A host request can race the transition into wait32. The bounded
+        // timeout ensures forward progress even if its notify came early.
+        let irq = target.lock().unwrap().clone().context("retired CPU")?;
+        match self.rx.try_recv() {
+            Ok(item) => return Ok(Some(item)),
+            Err(mpsc::TryRecvError::Disconnected) => return Ok(None),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        let bound = Duration::from_nanos(super::cpu::MAX_WAIT_NS as u64);
+        irq.memory
+            .atomic_wait32(irq.word, 0, Some(wait.min(bound)))?;
+        Ok(self.rx.try_recv().ok())
     }
 
     pub fn pump(&mut self, wait: Duration) -> Result<bool> {
@@ -413,11 +608,7 @@ impl Bus {
             Duration::ZERO
         };
         for _ in 0..128 {
-            let req = if wait.is_zero() {
-                self.rx.try_recv().ok()
-            } else {
-                self.rx.recv_timeout(wait).ok()
-            };
+            let req = self.request(wait)?;
             let Some((port, req)) = req else {
                 break;
             };
@@ -428,12 +619,15 @@ impl Bus {
                     ensure!(self.capture.is_none(), "duplicate checkpoint");
                     self.capture = Some(reply);
                 }
-                Request::Open(tx, ack) => {
+                Request::Open(tx, ack) | Request::Wasi(tx, ack) => {
                     ensure!(self.sockets.len() < 128, "guest connection limit");
+                    ensure!(!self.sockets.contains_key(&port), "duplicate vsock port");
                     self.sockets.insert(
                         port,
                         Socket {
-                            tx,
+                            peer: if port == WASI_PORT { 0 } else { PORT },
+                            tx: Some(tx),
+                            peer_receives: true,
                             opening: Some(ack),
                             pending: VecDeque::new(),
                             received: 0,
@@ -442,10 +636,12 @@ impl Bus {
                             available: 0,
                         },
                     );
-                    self.packet(port, REQUEST, &[])?;
+                    if port != WASI_PORT {
+                        self.packet(port, REQUEST, &[])?;
+                    }
                 }
                 Request::Send(bytes, ack) => {
-                    if let Some(socket) = self.sockets.get_mut(&port) {
+                    if let Some(socket) = self.sockets.get_mut(&port).filter(|s| s.peer_receives) {
                         socket.pending.push_back((bytes, ack));
                         self.flush(port)?;
                     }
@@ -456,9 +652,33 @@ impl Bus {
                         self.packet(port, CREDIT_UPDATE, &[])?;
                     }
                 }
-                Request::Close => {
-                    if self.sockets.remove(&port).is_some() {
-                        self.packet(port, RESET, &[])?;
+                Request::EndWrite(ack) => {
+                    if let Some(socket) = self.sockets.get(&port) {
+                        self.enqueue(
+                            port,
+                            socket.peer,
+                            SHUTDOWN,
+                            &[],
+                            socket.consumed,
+                            SHUTDOWN_SEND,
+                        )?;
+                        let _ = ack.send(());
+                    }
+                }
+                Request::Close { graceful } => {
+                    if let Some(socket) = self.sockets.remove(&port) {
+                        if graceful && socket.pending.is_empty() {
+                            self.enqueue(
+                                port,
+                                socket.peer,
+                                SHUTDOWN,
+                                &[],
+                                socket.consumed,
+                                SHUTDOWN_SEND | SHUTDOWN_RCV,
+                            )?;
+                        } else {
+                            self.enqueue(port, socket.peer, RESET, &[], socket.consumed, 0)?;
+                        }
                     }
                 }
             }
@@ -529,3 +749,7 @@ impl AsyncWrite for Stream {
         Poll::Ready(Ok(()))
     }
 }
+
+#[cfg(test)]
+#[path = "vsock_tests.rs"]
+mod tests;

@@ -1,0 +1,229 @@
+/* Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. */
+.study-map {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-block: 1px solid var(--line);
+  padding-block: 20px;
+  background: radial-gradient(var(--line) 0.7px, transparent 0.9px) center top /
+    17px 17px repeat-x;
+}
+.study-map > div {
+  --tone: var(--blue);
+  padding-inline: clamp(6px, 1.2vw, 20px);
+}
+.study-map > div + div {
+  border-left: 1px solid var(--line);
+}
+.study-map > div:nth-child(2) {
+  --tone: #6842c0;
+}
+.dark .study-map > div:nth-child(2) {
+  --tone: #c9adff;
+}
+.study-map > div:nth-child(3) {
+  --tone: var(--green);
+}
+.study-map strong {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  font: 650 18px/1.24 var(--display);
+  letter-spacing: -0.035em;
+  text-align: center;
+}
+.study-map strong svg {
+  color: var(--tone);
+}
+.study-map ol {
+  margin: 12px 0 0;
+  list-style: none;
+  padding: 0;
+}
+.study-map a {
+  display: flex;
+  align-items: center;
+  position: relative;
+  padding: 7px 0;
+  gap: 7px;
+  min-height: 42px;
+  font-size: 16px;
+  font-weight: 530;
+  line-height: 1.27;
+}
+.study-map a svg {
+  color: var(--tone);
+  fill: var(--paper);
+  z-index: 1;
+}
+.study-map li + li a::before,
+.study-map li:not(:last-child) a::after {
+  content: "";
+  width: 1px;
+  background: var(--dot);
+  position: absolute;
+  top: 0;
+  height: 50%;
+  left: 7.5px;
+}
+.study-map li:not(:last-child) a::after {
+  top: 50%;
+}
+.study-map a:is(:focus-visible, :hover) {
+  color: var(--tone);
+}
+.study-map a:is(:focus-visible, :hover) svg {
+  fill: currentColor;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .study-map strong svg {
+    transition: transform 0.18s ease;
+  }
+  .study-map > div:is(:hover, :focus-within) strong svg {
+    transform: translateY(-4px);
+  }
+}
+.guide-path > div {
+  display: flex;
+  align-items: center;
+  gap: clamp(8px, 2vw, 20px);
+  position: relative;
+}
+.guide-path > div:not(:last-child)::before {
+  content: "";
+  position: absolute;
+  left: 17px;
+  top: 34px;
+  bottom: -16px;
+  border-left: 1px dashed var(--dot);
+}
+.guide-path a:first-child {
+  display: grid;
+  flex: 1;
+  grid-template-columns: 36px minmax(0, 1fr);
+  gap: 2px 14px;
+  padding-block: 14px;
+}
+.guide-path a span {
+  display: grid;
+  place-items: center;
+  position: relative;
+  grid-row: span 2;
+  background: var(--shade);
+  color: var(--blue);
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  font: 500 13px var(--mono);
+  height: 36px;
+}
+.guide-path strong {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font: 650 18px/1.35 var(--display);
+  letter-spacing: -0.025em;
+}
+.guide-path strong svg {
+  display: inline-block;
+  vertical-align: middle;
+  color: var(--blue);
+}
+.guide-path p {
+  font-size: 16px;
+  line-height: 1.42;
+  color: var(--muted);
+  margin: 0;
+}
+.guide-path a + a {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--blue);
+  min-height: 44px;
+}
+.guide-path a:is(:hover, :focus-visible) strong,
+.guide-path a + a:is(:hover, :focus-visible) {
+  color: var(--blue);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.guide-path a:is(:hover, :focus-visible) span {
+  background: var(--soft);
+  border-color: var(--blue);
+}
+@media (max-width: 650px) {
+  .study-map {
+    grid-template-columns: 1fr;
+    padding-block: 0;
+  }
+  .study-map > div {
+    display: grid;
+    grid-template-columns: minmax(80px, 32%) 1fr;
+    gap: 12px;
+    align-items: center;
+    padding: 12px 0;
+  }
+  .study-map > div + div {
+    border: 0;
+    border-top: 1px solid var(--line);
+  }
+  .study-map strong {
+    font-size: 16px;
+    text-wrap: balance;
+  }
+  .study-map ol {
+    margin: 0;
+  }
+  .study-map a {
+    min-height: 44px;
+  }
+  .guide-path > div {
+    display: block;
+  }
+  .guide-path a:first-child {
+    padding-bottom: 0;
+    column-gap: 10px;
+  }
+  .guide-path a + a {
+    margin-left: 46px;
+    width: fit-content;
+  }
+}
+
+.checkpoint {
+  border-block: 1px solid var(--line);
+  padding-inline: 2px;
+  margin-block: 18px;
+}
+.checkpoint summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding-block: 14px;
+  list-style: none;
+  cursor: pointer;
+  font-size: 17px;
+  font-weight: 620;
+  line-height: 1.36;
+}
+.checkpoint summary::-webkit-details-marker {
+  display: none;
+}
+.checkpoint summary:hover,
+.checkpoint summary svg {
+  color: var(--blue);
+}
+.checkpoint[open] summary svg {
+  transform: rotate(90deg);
+}
+.checkpoint p {
+  color: var(--muted);
+  max-width: 62ch;
+  margin: 0 0 8px;
+  line-height: 1.5;
+}
+.checkpoint > a {
+  padding-block: 10px 14px;
+}

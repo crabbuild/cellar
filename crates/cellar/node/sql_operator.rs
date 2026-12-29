@@ -2,7 +2,7 @@
 
 //! Peer-authenticated SQL uses the same admitted group owner as SDK ingress.
 
-use super::{response, AppHandle, HttpReply, StatusCode};
+use super::{refused, response, AppHandle, HttpReply, StatusCode};
 use crate::application::{decode_rpc_result, encode_rpc, sql::operator};
 
 /// This is called after the private entrance verifies the exact method, path
@@ -53,7 +53,7 @@ pub(super) async fn dispatch_authenticated(
     })();
     let args = match input {
         Ok(args) => args,
-        Err(error) => return Some(reply(operator::response(Err(error)))),
+        Err(error) => return Some(refused(StatusCode::BAD_REQUEST, error.to_string())),
     };
     let prepared = (|| -> anyhow::Result<_> {
         let services = crate::asyncrt::services();
@@ -71,8 +71,11 @@ pub(super) async fn dispatch_authenticated(
         Err(error) => Err(error),
     };
     Some(match result {
+        // The group may have committed the command, whatever its reply says.
         Ok(result) => reply(operator::response(
-            decode_rpc_result(&result).and_then(|value| value.to_json()),
+            decode_rpc_result(&result)
+                .and_then(|value| value.to_json())
+                .map_err(|error| crate::refusal::body(error.to_string(), false)),
         )),
         Err(error) => response(
             StatusCode::SERVICE_UNAVAILABLE,

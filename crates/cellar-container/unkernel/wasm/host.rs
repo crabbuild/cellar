@@ -26,7 +26,7 @@ pub(super) struct Host {
     pub data: Option<super::disk::Data>,
     pub disk: Option<bytes::Bytes>,
     pub dirty: Option<SharedMemory>,
-    tracker: super::memory::Tracker,
+    pub(super) tracker: super::memory::Tracker,
     pub irq: usize,
     pub stop: CancellationToken,
     pub tasks: Arc<tokio::sync::Semaphore>,
@@ -108,9 +108,13 @@ impl Host {
         }
     }
 
-    pub(super) fn secondary(&self) -> Self {
+    pub(super) fn secondary(&self, memory: &SharedMemory) -> Self {
+        // The first CPU start follows initialization or the exclusive
+        // restore barrier. Only SMP guests use the shared IRQ wait.
+        self.bus.bind_primary(memory, self.irq);
         let (_, bus) = Bus::new();
         let mut host = Self::new(bus, self.stop.clone(), self.initrd.clone());
+        host.bus.console = self.bus.console.clone();
         host.dirty = self.dirty.clone();
         host.disk = self.disk.clone();
         host.tasks = self.tasks.clone();
@@ -144,8 +148,8 @@ impl Host {
         state: &super::Checkpoint,
         initialized: usize,
     ) -> Result<()> {
-        // SAFETY: only the primary invokes restore after initialization and
-        // before entering kw_resume. Single-CPU guests have no other workers.
+        // SAFETY: only the primary invokes restore before entering
+        // kw_resume or starting a secondary CPU.
         unsafe {
             state
                 .memory
@@ -158,7 +162,7 @@ impl Host {
         Ok(())
     }
 
-    fn service(&mut self, m: &SharedMemory, wait: Duration) -> Result<()> {
+    pub(super) fn service(&mut self, m: &SharedMemory, wait: Duration) -> Result<()> {
         ensure!(!self.stop.is_cancelled(), "stopped");
         let wait = if self.port.is_some() {
             wait.min(Duration::from_millis(5))
@@ -169,6 +173,11 @@ impl Host {
         if self.bus.pump(wait)? && !self.vsock_pending {
             self.vsock_pending = true;
             pending |= 1 << 6;
+        }
+        // Only the boot CPU owns the exported host IRQ word. Bit 1
+        // reports console input or a character geometry change.
+        if self.irq != 0 && self.bus.console.take_irq() {
+            pending |= 1 << 1;
         }
         // Signal the transition to a nonempty RX queue. Clock reads also
         // service the host, including while Linux handles an interrupt.
@@ -209,6 +218,18 @@ impl Host {
             return self.data.as_ref().map(super::block::Device::Data);
         }
         None
+    }
+
+    pub(super) fn clock_time_get(&mut self, m: &SharedMemory, clock: u32, out: u32) -> Result<()> {
+        if self.bus.active() {
+            self.service(m, Duration::ZERO)?;
+        }
+        super::dirty::write(
+            m,
+            self.dirty.as_ref(),
+            out as usize,
+            &self.now(clock).to_le_bytes(),
+        )
     }
 
     pub fn call(&mut self, op: &str, m: &SharedMemory, args: &[Val]) -> Result<i32> {
@@ -283,7 +304,7 @@ impl Host {
                     return Ok(frame.len() as i32);
                 }
             }
-            "wasm_driver_console_size" => return Ok(80 | (24 << 16)),
+            "wasm_driver_console_size" => return Ok(self.bus.console.size() as i32),
             "wasm_driver_vsock_init" => self.bus.init(a(0) as u32, a(1)),
             "wasm_driver_vsock_send" => {
                 self.check_cpu()?;
@@ -292,7 +313,7 @@ impl Host {
                     "vsock packet exceeds receive window"
                 );
                 let data = read(m, p(1), a(2))?;
-                self.bus.send(get(m, p(0))?, &data)?;
+                self.bus.send(get(m, p(0))?, data)?;
                 self.service(m, Duration::ZERO)?;
             }
             "wasm_driver_vsock_rx_len" => return Ok(self.bus.len() as i32),
@@ -340,12 +361,6 @@ impl Host {
                     buf += arg.len();
                 }
             }
-            "clock_time_get" => {
-                if self.bus.active() {
-                    self.service(m, Duration::ZERO)?;
-                }
-                put(m, a(2), &self.now(a(0) as u32).to_le_bytes())?;
-            }
             "random_get" => {
                 ensure!(a(1) <= 65536, "random buffer too large");
                 let mut bytes = vec![0; a(1)];
@@ -380,27 +395,40 @@ impl Host {
                 put(m, a(1) + 32, &(self.initrd.len() as u64).to_le_bytes())?;
             }
             "fd_read" | "fd_write" => {
-                if op == "fd_read" && a(0) == 0 {
-                    return Ok(6);
-                }
+                let stdin = op == "fd_read" && a(0) == 0;
                 ensure!(a(2) <= 1024, "too many I/O vectors");
                 let mut total = 0u32;
                 for i in 0..a(2) {
                     let b = a(1) + i * 8;
                     let ptr = u32::from_le_bytes(get(m, b)?) as usize;
                     let len = u32::from_le_bytes(get(m, b + 4)?) as usize;
-                    if op == "fd_read" && a(0) == 4 {
+                    if stdin {
+                        if len == 0 {
+                            continue;
+                        }
+                        region(m, ptr, len)?;
+                        let bytes = self.bus.console.input(len);
+                        put(m, ptr, &bytes)?;
+                        total += bytes.len() as u32;
+                        if bytes.len() < len {
+                            break;
+                        }
+                    } else if op == "fd_read" && a(0) == 4 {
                         let n = len.min(self.initrd.len() - self.pos);
                         put(m, ptr, &self.initrd[self.pos..self.pos + n])?;
                         self.pos += n;
                         total += n as u32;
                     } else if op == "fd_write" && matches!(a(0), 1 | 2) {
-                        // The boot console is not application output.
-                        region(m, ptr, len)?;
+                        // Separate from kwtty stdout/stderr. No history
+                        // exists until the owning session subscribes.
+                        self.bus.console.write(region(m, ptr, len)?);
                         total = total.checked_add(len as u32).context("invalid output")?;
                     } else {
                         return Ok(8);
                     }
+                }
+                if stdin && total == 0 {
+                    return Ok(6); // WASI EAGAIN. There is no console EOF.
                 }
                 put(m, a(3), &total.to_le_bytes())?;
             }
@@ -434,7 +462,6 @@ impl Host {
                 }
                 put(m, a(3), &count.to_le_bytes())?;
             }
-            "sched_yield" => self.service(m, Duration::ZERO)?,
             "proc_exit" => anyhow::bail!("kernel exited with status {}", a(0)),
             _ => anyhow::bail!("unsupported kernel import {op}"),
         }

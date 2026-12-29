@@ -29,10 +29,10 @@ import {
   SheetDescription,
 } from "@/components/ui/sheet"
 import { Feedback, JsonView, Nothing, Status } from "@/components/console-ui"
-import { EventMetrics, EventNotice } from "@/components/event-ui"
+import { EventMetrics, EventNotice, EventTime } from "@/components/event-ui"
 import { request, fleetPath } from "@/lib/api"
 import { useSession } from "@/lib/session"
-import { exact, eventTime, type Resource } from "@/lib/events"
+import { exact, type Resource } from "@/lib/events"
 
 type Descriptor = {
   kind: "source" | "stream" | "catalog"
@@ -171,7 +171,7 @@ export function FleetEventInventory({ fleet }: { fleet: string }) {
               Fleet inspection requires data read permission.
             </p>
           )}
-          <Feedback loading={data.isPending} error={data.error}>
+          <Feedback query={data}>
             {page && (
               <>
                 {!page.complete_probes && (
@@ -362,7 +362,7 @@ export function FleetEventInventory({ fleet }: { fleet: string }) {
               >
                 Load {historyPage}
               </Button>
-              <Feedback loading={detail.isPending} error={detail.error}>
+              <Feedback query={detail}>
                 {detail.data && (
                   <>
                     <InventoryRecords
@@ -530,7 +530,7 @@ function InventoryRecords({
                       Verify retirement
                     </Button>
                   ) : kind === "history" ? (
-                    eventTime(row.created_ms as string)
+                    <EventTime value={row.created_ms as string} />
                   ) : (
                     <Link
                       className="text-link"
@@ -545,7 +545,7 @@ function InventoryRecords({
           })}
         </TableBody>
       </Table>
-      <Feedback loading={proof.isPending} error={proof.error}>
+      <Feedback query={proof}>
         {proof.data != null && <JsonView value={proof.data} />}
       </Feedback>
     </div>

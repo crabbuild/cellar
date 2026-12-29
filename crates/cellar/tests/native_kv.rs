@@ -512,6 +512,22 @@ async fn run() -> Result<()> {
         "min-ttl-ms=1000,blob-sweep-ms=1000,fail-after-blob",
     );
     assert_eq!(worker(&runtime, "orphan").await?.body, b"orphan checked");
+    // A large value is uploaded after a first commit, so an operator whose write
+    // fails later learns no more than the error.
+    let orphan = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        vec![99; cellar_logic::kv::MAX_INLINE_VALUE_BYTES + 1],
+    );
+    let half = operator(
+        &runtime,
+        json!({"op":"put-base64","key":"never-committed","value":orphan}),
+    )
+    .await?;
+    assert_eq!(half.status, 400);
+    let half: Value = serde_json::from_slice(&half.body)?;
+    let text = half["error"].as_str().unwrap();
+    assert!(text.contains("FAIL_AFTER_BLOB_WRITE"), "{text}");
+    assert_eq!(half.get("outcome"), None, "{half}");
     assert_eq!(bucket.list(&prefix).await?.len(), 2);
     assert!(runtime.alarm(&scope()).is_some());
     std::env::set_var("CELLAR_TEST_KV", "min-ttl-ms=1000,blob-sweep-ms=1000");
@@ -607,11 +623,14 @@ async fn run() -> Result<()> {
         .await?;
     assert_eq!(invalid.status, 400);
     assert_eq!(
-        serde_json::from_slice::<Value>(&invalid.body)?["error"],
-        "KV_ERROR: invalid request body"
+        serde_json::from_slice::<Value>(&invalid.body)?,
+        json!({"error":"KV_ERROR: invalid request body","outcome":"not_committed"})
     );
     for body in [json!({"op":"put","key":"","value":[]}), json!({"op":"wat"})] {
-        assert_eq!(operator(&runtime, body).await?.status, 400);
+        let reply = operator(&runtime, body.clone()).await?;
+        assert_eq!(reply.status, 400);
+        let reply: Value = serde_json::from_slice(&reply.body)?;
+        assert_eq!(reply["outcome"], "not_committed", "{body}: {reply}");
     }
     let saved = operator(
         &runtime,
@@ -638,13 +657,12 @@ async fn run() -> Result<()> {
     )?;
     // Prepare the pre-revision schema only while this private fixture is inactive.
     // Reactivation must evolve it through the production namespace owner.
-    let old_db = rusqlite::Connection::open(
-        directory
-            .path()
-            .join("cells")
-            .join(scope())
-            .join("ltx/e1/db.sqlite"),
-    )?;
+    let database = directory
+        .path()
+        .join("cells")
+        .join(scope())
+        .join("ltx/e1/db.sqlite");
+    let old_db = rusqlite::Connection::open(&database)?;
     old_db.execute_batch("ALTER TABLE __sys_kv DROP COLUMN revision; DELETE FROM __sys_kv_meta WHERE name='revision';")?;
     drop(old_db);
     runtime.start_cell(scope(), 1, false).await?;
@@ -658,6 +676,20 @@ async fn run() -> Result<()> {
         checked_operator(&runtime, json!({"op":"get","key":"operator"})).await?["revision"],
         "1"
     );
+    // The stored counter covers later puts before they happen. A new
+    // activation cannot know which of them did, so it starts after them all.
+    put_revision(&runtime).await?;
+    let last = put_revision(&runtime).await?;
+    runtime.swap_out_cell(&scope(), 1).await?;
+    let covered: i64 = rusqlite::Connection::open(&database)?.query_row(
+        "SELECT value FROM __sys_kv_meta WHERE name='revision'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert!(last == 3 && covered > last, "{last} of {covered}");
+    runtime.start_cell(scope(), 1, false).await?;
+    runtime.publish_cell(&scope(), 1)?;
+    assert_eq!(put_revision(&runtime).await?, covered + 1);
     runtime.swap_out_cell(&scope(), 1).await?;
     runtime.swap_out_cell("Caller:test", 1).await?;
     shutdown.send(true)?;
@@ -665,6 +697,12 @@ async fn run() -> Result<()> {
     gate_router.await?;
     std::env::remove_var("CELLAR_TEST_KV");
     Ok(())
+}
+
+async fn put_revision(runtime: &RuntimeManager) -> Result<i64> {
+    checked_operator(runtime, json!({"op":"put","key":"operator","value":[1]})).await?;
+    let entry = checked_operator(runtime, json!({"op":"get","key":"operator"})).await?;
+    Ok(entry["revision"].as_str().unwrap().parse()?)
 }
 
 // These requests execute real owner turns and pass through the same output gate

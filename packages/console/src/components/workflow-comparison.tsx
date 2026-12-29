@@ -164,7 +164,14 @@ export function WorkflowComparison({
           </FieldGroup>
         </form>
       ) : null}
-      <Feedback error={fetch.error} loading={fetch.isPending && !loaded}>
+      <Feedback
+        query={{
+          // The left run is already here, whatever became of the right one.
+          data: fetch.isPending && !loaded ? undefined : right,
+          error: fetch.error,
+          isPending: fetch.isPending,
+        }}
+      >
         <div className="workflow-comparison-grid">
           <section>
             <h4>Left · {history.instanceId}</h4>

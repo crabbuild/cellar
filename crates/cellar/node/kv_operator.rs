@@ -2,7 +2,7 @@
 
 //! Peer-authenticated KV uses the same admitted group owner as SDK ingress.
 
-use super::{response, AppHandle, HttpReply, StatusCode};
+use super::{refused, response, AppHandle, HttpReply, StatusCode};
 use crate::application::consensus::{CellDispatchError, CommandFailure};
 use crate::application::kv;
 use serde_json::{json, Value};
@@ -88,12 +88,7 @@ pub(super) async fn dispatch_authenticated(
     })();
     let (body, identity) = match input {
         Ok(input) => input,
-        Err(error) => {
-            return Some(response(
-                StatusCode::BAD_REQUEST,
-                serde_json::json!({"error":error.to_string()}).to_string(),
-            ))
-        }
+        Err(error) => return Some(refused(StatusCode::BAD_REQUEST, error.to_string())),
     };
     let result = async {
         let services = crate::asyncrt::services();

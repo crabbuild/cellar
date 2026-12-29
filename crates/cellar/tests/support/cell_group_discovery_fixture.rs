@@ -6,6 +6,8 @@
 use super::*;
 
 pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
+// Match the managed fixture's allowance for three election windows.
+pub(super) const LEADER_TIMEOUT: Duration = Duration::from_secs(12);
 #[path = "raft_catalog_fault.rs"]
 pub(super) mod fault;
 #[path = "html.rs"]

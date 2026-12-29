@@ -187,6 +187,7 @@
         "queue",
         "raft-sql-effects",
         "sql-binding",
+        "unkernel",
         "websocket",
         "workflow"
       ]
@@ -220,6 +221,7 @@
         "queue",
         "raft-sql-effects",
         "sql-binding",
+        "unkernel",
         "workflow"
       ]
     },
@@ -281,6 +283,7 @@
       "entries": [
         "container",
         "http-rpc",
+        "unkernel",
         "workflow"
       ]
     },
@@ -303,6 +306,7 @@
         "filesystem",
         "outbox-inbox",
         "queue",
+        "unkernel",
         "workflow"
       ]
     },
@@ -358,6 +362,7 @@
         "queue",
         "raft-sql-effects",
         "sql-binding",
+        "unkernel",
         "workflow"
       ]
     }

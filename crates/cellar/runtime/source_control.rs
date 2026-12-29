@@ -263,20 +263,25 @@ pub(crate) fn read(db: &Storage, operator: &str, request: Request) -> Result<Val
         !request.mutates(),
         "source mutations require the owning turn"
     );
-    reply(run(db, operator, request))
+    reply(run(db, operator, request), false)
 }
 
-fn reply(result: Result<Value>) -> Result<Value> {
-    let mut value = match result {
+/// `refused` is the proof that a request which failed changed nothing.
+fn reply(result: Result<Value>, refused: bool) -> Result<Value> {
+    let value = match result {
         Ok(result) => json!({"result":result}),
         Err(failure) => match failure.downcast_ref::<DeliveryError>() {
-            Some(error) => json!({"error":error}),
+            Some(error) => crate::refusal::body(json!(error), refused),
             None => return Err(failure),
         },
     };
     if crate::application::event_stream::encoding::json(&value, MAX_REPLY_BYTES).is_err() {
-        value = json!({"error":DeliveryError::new(ErrorCode::PayloadTooLarge,
-            "source diagnostic reply is too large; reduce the page limit")});
+        // The request itself may have succeeded.
+        let failure = DeliveryError::new(
+            ErrorCode::PayloadTooLarge,
+            "source diagnostic reply is too large; reduce the page limit",
+        );
+        return Ok(json!({ "error": failure }));
     }
     Ok(value)
 }
@@ -296,6 +301,7 @@ pub(crate) async fn invoke(
         size <= MAX_RPC_BYTES,
         "source operator arguments are too large"
     );
+    let commits = context.storage()?.watch_commits();
     let result = async {
         let request: Request =
             serde_json::from_value(crate::application::decode_rpc(&args)?.to_json()?)?;
@@ -316,7 +322,8 @@ pub(crate) async fn invoke(
             let db = context.storage()?;
             // An explicit replay resumes an interrupted closure without waiting
             // for its persisted outage backoff. Terminal replays above never
-            // re-arm work against a recreated successor.
+            // re-arm work against a recreated successor. This commits, so what
+            // fails later never reads as a refusal of the accepted closure.
             super::source_destruction::schedule(&db, crate::asyncrt::wall_ms())?;
             db.sync().await?;
             super::source_destruction::verify(&context).await?;
@@ -342,6 +349,6 @@ pub(crate) async fn invoke(
     }
     .await;
     Ok(Output::Rpc(crate::application::encode_rpc(
-        &cellar_native::clone::StructuredValue::from_json(reply(result)?)?,
+        &cellar_native::clone::StructuredValue::from_json(reply(result, commits.unchanged())?)?,
     )?))
 }

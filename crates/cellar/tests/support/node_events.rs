@@ -679,6 +679,11 @@ async fn operator(
     Ok(response.json().await?)
 }
 
+/// Whether a change was refused for this reason, with proof that nothing changed.
+fn proven_refusal(reply: &serde_json::Value, code: &str) -> bool {
+    reply["error"]["code"] == code && reply["outcome"] == "not_committed"
+}
+
 fn stream_scope() -> Result<String> {
     let resource = resource();
     let name = serde_json::to_string(&(resource.tenant, resource.application, resource.id, 0u32))?;
@@ -766,11 +771,10 @@ async fn retirement_operator_coordinates_or_forces_and_recovers_terminal_receipt
         );
         let mut stale = command.clone();
         stale["request"]["revision"] = "2".into();
-        ensure!(
-            stream_operator(&client, &entrance, &admin, stale, "events-operator").await?["error"]
-                ["code"]
-                == "ConfigConflict"
-        );
+        ensure!(proven_refusal(
+            &stream_operator(&client, &entrance, &admin, stale, "events-operator").await?,
+            "ConfigConflict"
+        ));
         let mut forged = binding(false);
         forged.administer = true;
         ensure!(
@@ -842,24 +846,21 @@ async fn retirement_operator_coordinates_or_forces_and_recovers_terminal_receipt
                 ),
             "retirement not accepted: {accepted}"
         );
-        ensure!(
-            stream_operator(
-                &client,
-                &entrance,
-                &admin,
-                command.clone(),
-                "other-operator"
-            )
-            .await?["error"]["code"]
-                == "Forbidden"
-        );
+        let other = stream_operator(
+            &client,
+            &entrance,
+            &admin,
+            command.clone(),
+            "other-operator",
+        )
+        .await?;
+        ensure!(proven_refusal(&other, "Forbidden"), "{other}");
         let mut conflict = command.clone();
         conflict["request"]["reason"] = "different intent".into();
-        ensure!(
-            stream_operator(&client, &entrance, &admin, conflict, "events-operator").await?
-                ["error"]["code"]
-                == "ConfigConflict"
-        );
+        ensure!(proven_refusal(
+            &stream_operator(&client, &entrance, &admin, conflict, "events-operator").await?,
+            "ConfigConflict"
+        ));
         stopped(owner).await?;
         let terminal = tokio::time::timeout(Duration::from_secs(8), async {
             loop {
@@ -1036,24 +1037,16 @@ async fn stream_operator_routes_controls_preserves_receipts_and_checks_revocatio
     super::ready(&owner).await?;
     let client = client()?;
     let path = format!("/streams/{}", stream_scope()?);
-    ensure!(
-        client
+    for (body, status) in [("{}".to_string(), 401), ("x".repeat((16 << 10) + 1), 413)] {
+        let reply = client
             .post(format!("http://{}{path}", owner.info().internal_address))
-            .json(&json!({}))
+            .body(body)
             .send()
-            .await?
-            .status()
-            == 401
-    );
-    ensure!(
-        client
-            .post(format!("http://{}{path}", owner.info().internal_address))
-            .body("x".repeat((16 << 10) + 1))
-            .send()
-            .await?
-            .status()
-            == 413
-    );
+            .await?;
+        ensure!(reply.status() == status);
+        let reply: serde_json::Value = reply.json().await?;
+        ensure!(reply["outcome"] == "not_committed", "{reply}");
+    }
     ensure!(call(&client, &owner, reqwest::Method::POST, "/write").await? == "owner:1");
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -1147,27 +1140,25 @@ async fn stream_operator_routes_controls_preserves_receipts_and_checks_revocatio
         stream_operator(&client, &entrance, &admin, pause.clone(), "subscriptions").await?
             == paused
     );
-    ensure!(
-        stream_operator(&client, &entrance, &admin, pause.clone(), "other-operator").await?
-            ["error"]["code"]
-            == "Forbidden"
-    );
+    ensure!(proven_refusal(
+        &stream_operator(&client, &entrance, &admin, pause.clone(), "other-operator").await?,
+        "Forbidden"
+    ));
     let mut conflict = pause.clone();
     conflict["change"]["reason"] = "other intent".into();
-    ensure!(
-        stream_operator(&client, &entrance, &admin, conflict, "subscriptions").await?["error"]
-            ["code"]
-            == "ConfigConflict"
-    );
+    ensure!(proven_refusal(
+        &stream_operator(&client, &entrance, &admin, conflict, "subscriptions").await?,
+        "ConfigConflict"
+    ));
     let reset = json!({"kind":"change","change":{"operation":"00000000000000000000000000000071","expected":original,"action":{"kind":"reset","cursor":{"resource":resource().id,"partition":0,"next":"2"}},"reason":"explicit test skip"}});
     let reset = stream_operator(&client, &entrance, &admin, reset, "subscriptions").await?;
     ensure!(reset["result"]["checkpoint"] == "1" && reset["result"]["skipped"]["first"] == "1");
     let mut stale = pause.clone();
     stale["change"]["operation"] = "00000000000000000000000000000072".into();
-    ensure!(
-        stream_operator(&client, &entrance, &admin, stale, "subscriptions").await?["error"]["code"]
-            == "SubscriptionReset"
-    );
+    ensure!(proven_refusal(
+        &stream_operator(&client, &entrance, &admin, stale, "subscriptions").await?,
+        "SubscriptionReset"
+    ));
     let resume = json!({"kind":"change","change":{"operation":"00000000000000000000000000000072","expected":reset["result"]["current"],"action":{"kind":"resume"},"reason":"resume after reset"}});
     let resumed = stream_operator(&client, &entrance, &admin, resume, "subscriptions").await?;
     ensure!(resumed["result"]["state"] == "active");
@@ -1760,22 +1751,22 @@ async fn source_operator_routes_to_owner_replays_receipts_and_recovers_handoff()
     ensure!(operator(&client, &entrance, &scope, &request, "outbox").await? == first);
     let mut changed = request.clone();
     changed["change"]["reason"] = "changed intent".into();
-    ensure!(
-        operator(&client, &entrance, &scope, &changed, "outbox").await?["error"]["code"]
-            == "ConfigConflict"
-    );
-    ensure!(
-        operator(&client, &entrance, &scope, &request, "other-operator").await?["error"]["code"]
-            == "Forbidden"
-    );
+    ensure!(proven_refusal(
+        &operator(&client, &entrance, &scope, &changed, "outbox").await?,
+        "ConfigConflict"
+    ));
+    ensure!(proven_refusal(
+        &operator(&client, &entrance, &scope, &request, "other-operator").await?,
+        "Forbidden"
+    ));
     let status = serde_json::json!({"op":"status","operation":"00000000000000000000000000000055"});
     ensure!(operator(&client, &entrance, &scope, &status, "outbox").await? == first);
     let mut stale = request.clone();
     stale["change"]["operation"] = "00000000000000000000000000000056".into();
-    ensure!(
-        operator(&client, &entrance, &scope, &stale, "outbox").await?["error"]["code"]
-            == "ConfigConflict"
-    );
+    ensure!(proven_refusal(
+        &operator(&client, &entrance, &scope, &stale, "outbox").await?,
+        "ConfigConflict"
+    ));
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let page = operator(
@@ -2642,11 +2633,15 @@ async fn source_destruction_requires_retired_destinations_and_recovers_closed_ad
     let command = json!({"op":"destroy","change":{"source":scope,"incarnation":incarnation,
         "operation":"000000000000000000000000000000aa","reason":"source lifecycle qualification",
         "data_loss_acknowledgment":"discard this proven obligation only after its exact destination is retired"}});
-    let denied = operator(&client, &owner, &scope, &command, "outbox").await?;
-    ensure!(
-        denied["error"]["code"] == "PendingDelivery",
-        "live destination destruction reply: {denied}"
-    );
+    // The first request closes the source, and a repeat takes that closure up again.
+    // So neither error may read as a refusal.
+    for attempt in ["first", "repeated"] {
+        let denied = operator(&client, &owner, &scope, &command, "outbox").await?;
+        ensure!(
+            denied["error"]["code"] == "PendingDelivery" && denied.get("outcome").is_none(),
+            "{attempt} live destination destruction reply: {denied}"
+        );
+    }
     let status = operator(
         &client,
         &owner,
@@ -2732,7 +2727,7 @@ async fn source_destruction_requires_retired_destinations_and_recovers_closed_ad
     )
     .await?;
     ensure!(
-        premature["error"]["code"] == "ConfigConflict",
+        proven_refusal(&premature, "ConfigConflict"),
         "incomplete cleanup recreated source: {premature}"
     );
     stopped(entrance)

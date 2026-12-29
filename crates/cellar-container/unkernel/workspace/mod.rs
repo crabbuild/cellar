@@ -16,8 +16,12 @@ mod retention;
 pub(super) use retention::Retention;
 mod sandbox;
 pub use sandbox::Sandbox;
+mod session;
+pub use session::{GuestConsole, GuestProcess, GuestTcp, ManagedSession};
 mod store;
 mod templates;
+mod terminal;
+pub use terminal::{Terminal, WindowSize};
 
 use super::{portable::Codec, Config, Job, JobGuest, Unkernel};
 use crate::{Cancelled, Validation};
@@ -137,8 +141,8 @@ impl Workspace {
         self.head.generation
     }
 
-    /// Last checkpoint acknowledged through this handle. Newly claimed and
-    /// forked handles have no local measurements.
+    /// Last checkpoint acknowledged through this handle. Opening an existing
+    /// head or copying a committed head does not perform a new capture.
     pub fn last_checkpoint(&self) -> Option<CheckpointStats> {
         self.stats
     }
@@ -207,7 +211,9 @@ impl Workspace {
             }
             .into());
         }
-        let attempt = self.execute(context, &db, guest.clone(), batch, base, driver);
+        // The cancellation branch also owns the execution future. Keep
+        // dispatch, gateway and checkpoint state out of the select frame.
+        let attempt = Box::pin(self.execute(context, &db, guest.clone(), batch, base, driver));
         let result = if let Some(signal) = signal {
             asyncrt::select_biased! {
                 "an acknowledged result wins over late cancellation";

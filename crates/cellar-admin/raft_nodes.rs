@@ -161,7 +161,7 @@ fn begin_audit(
     body: &impl serde::Serialize,
 ) -> anyhow::Result<Begin> {
     let fingerprint = hex_digest(&serde_json::to_vec(body)?);
-    console.audit.begin(
+    console.audit.begin_attempt(
         id,
         fleet,
         principal,

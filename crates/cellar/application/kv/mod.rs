@@ -691,7 +691,9 @@ struct Stored {
 struct NamespaceCell {
     storage: Storage,
     ready: AtomicBool,
-    protocol: tokio::sync::Mutex<()>,
+    /// Puts, deletions and sweeps take turns. The turn owns the revisions that
+    /// this activation has set aside for later puts.
+    protocol: tokio::sync::Mutex<inspection::Revisions>,
     test_sweep_marked: AtomicBool,
     test_sweep_finished: AtomicBool,
     test_put_attempted: tokio::sync::Notify,
@@ -705,7 +707,7 @@ fn namespace_cell(storage: Storage) -> Arc<NamespaceCell> {
     Arc::new(NamespaceCell {
         storage,
         ready: AtomicBool::new(false),
-        protocol: tokio::sync::Mutex::new(()),
+        protocol: tokio::sync::Mutex::default(),
         test_sweep_marked: AtomicBool::new(false),
         test_sweep_finished: AtomicBool::new(false),
         test_put_attempted: tokio::sync::Notify::new(),
@@ -960,7 +962,7 @@ impl NamespaceCell {
             );
             self.test_put_attempted.notify_one();
         }
-        let _protocol = self.protocol.lock().await;
+        let mut protocol = self.protocol.lock().await;
         self.open()?;
         if let Some((condition, expiration)) = condition.as_ref() {
             condition.validate()?;
@@ -1061,6 +1063,9 @@ impl NamespaceCell {
                 });
             }
         }
+        // Give up the block unless this transaction commits. Its revisions may
+        // not be covered, or may already be in use.
+        let mut revisions = std::mem::take(&mut *protocol);
         let applied = self.storage.transaction_sync(|_| {
             // Blob publication can suspend until the original key expires.
             // Recheck inside the same transaction that applies the new value.
@@ -1074,13 +1079,14 @@ impl NamespaceCell {
                 }
             }
             for item in &stored {
-                let revision = self.next_revision()?;
+                let revision = self.next_revision(&mut revisions)?;
                 self.exec("INSERT INTO __sys_kv(name,value,blob_id,size,tag,metadata,expires_at,revision) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value,blob_id=excluded.blob_id,size=excluded.size,tag=excluded.tag,metadata=excluded.metadata,expires_at=excluded.expires_at,revision=excluded.revision", &[
                     item.entry.key.clone().into(), item.value.clone().map(SqlValue::Blob).unwrap_or(SqlValue::Null), sql_text(item.reference.clone()), (item.size as i64).into(), item.entry.tag.clone().into(), sql_text(item.entry.metadata.clone()), sql_integer(item.entry.expires), revision.into()
                 ])?;
             }
             Ok(true)
         })?;
+        *protocol = revisions;
         if stored.iter().any(|item| item.entry.expires.is_some()) {
             self.rearm()?;
         }
@@ -1603,12 +1609,20 @@ impl NamespaceCell {
         .await;
         let mut retained = Vec::new();
         let result = match body {
-            Ok(body) => self.operator(context, body, &mut retained).await,
-            Err(_) => Err(error("invalid request body")),
+            Ok(body) => {
+                let commits = self.storage.watch_commits();
+                self.operator(context, body, &mut retained)
+                    .await
+                    .map_err(|error| commits.refusal(&error))
+            }
+            Err(_) => {
+                let error = error("invalid request body");
+                Err(crate::refusal::body(error.to_string(), true))
+            }
         };
         let (status, body) = match result {
             Ok(result) => (200, json!({"result":result})),
-            Err(error) => (400, json!({"error":error.to_string()})),
+            Err(refusal) => (400, refusal),
         };
         HttpResponse {
             status,

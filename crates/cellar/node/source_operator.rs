@@ -34,7 +34,7 @@ where
         return Ok(peer_response(malformed_scope()));
     }
     if request.method() != hyper::Method::POST || request.uri().query().is_some() {
-        return Ok(peer_response(response(
+        return Ok(peer_response(refused(
             StatusCode::BAD_REQUEST,
             "invalid source operator request",
         )));
@@ -49,32 +49,32 @@ where
     .await
     {
         Ok(body) => body,
-        Err(error) => return Ok(peer_response(body_read_error("source operator", error))),
+        Err(error) => return Ok(peer_response(refused_body("source operator", error))),
     };
     if let Err(error) =
         app.peer_auth
             .verify(&method, &path, &headers, &body, app.peer_auth.source())
     {
-        return Ok(peer_response(response(error.status(), error.message())));
+        return Ok(peer_response(refused_signature(error)));
     }
     let command: crate::runtime::source_control::Request = match serde_json::from_slice(&body) {
         Ok(command) => command,
         Err(_) => {
-            return Ok(peer_response(response(
+            return Ok(peer_response(refused(
                 StatusCode::BAD_REQUEST,
                 "invalid source operator command",
             )))
         }
     };
     if let Err(error) = command.validate() {
-        return Ok(peer_response(response(
+        return Ok(peer_response(refused(
             StatusCode::BAD_REQUEST,
             error.to_string(),
         )));
     }
     if let crate::runtime::source_control::Request::Retry { change } = &command {
         if change.expected.source != scope {
-            return Ok(peer_response(response(
+            return Ok(peer_response(refused(
                 StatusCode::BAD_REQUEST,
                 "retry names another source",
             )));
@@ -89,7 +89,7 @@ where
                 | crate::runtime::source_control::Request::Recreate { .. }
         )
     {
-        return Ok(peer_response(response(
+        return Ok(peer_response(refused(
             StatusCode::BAD_REQUEST,
             "source destruction is unavailable for shared-group cells",
         )));

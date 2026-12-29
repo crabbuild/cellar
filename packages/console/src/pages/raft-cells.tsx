@@ -44,6 +44,7 @@ import {
   type RaftCellPage,
   type RaftInventory,
 } from "@/lib/raft"
+import { counted } from "@/lib/status"
 import { range } from "@/pages/raft-topology"
 
 const PAGE = 100
@@ -75,7 +76,7 @@ export default function RaftCells() {
   const page = useRaft<RaftCellPage>(
     fleet,
     `/groups/${encodeURIComponent(group)}/cells?start=${start}&limit=${PAGE}`,
-    Boolean(group)
+    { enabled: Boolean(group), live: true }
   )
   const selected = live.find((g) => g.group === group)
   const items =
@@ -100,7 +101,7 @@ export default function RaftCells() {
           }}
         />
       </PageHeading>
-      <Feedback loading={inventory.isPending} error={inventory.error}>
+      <Feedback query={inventory}>
         <Card>
           <CardHeader>
             <CardTitle>
@@ -110,7 +111,7 @@ export default function RaftCells() {
             </CardTitle>
             <CardDescription>
               {page.data
-                ? `Group ${short(page.data.group)} · ${page.data.cells.toLocaleString()} cells applied at index ${page.data.applied} by the local ${page.data.role} replica`
+                ? `Group ${short(page.data.group)} · ${counted(page.data.cells, "cell")} applied at index ${page.data.applied} by the local ${page.data.role} replica`
                 : "Choose a live group to list its cells."}
             </CardDescription>
             <CardAction>
@@ -151,7 +152,7 @@ export default function RaftCells() {
             {!live.length ? (
               <Nothing description="This fleet catalog has no live cell group yet." />
             ) : (
-              <Feedback loading={page.isPending} error={page.error}>
+              <Feedback query={page}>
                 {items.length ? (
                   <Table>
                     <TableHeader>

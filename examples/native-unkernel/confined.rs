@@ -102,12 +102,22 @@ fn main() -> Result<()> {
             worker.arg(kernel).arg(cache).arg(seconds.to_string());
             ensure!(args.next().as_deref() == Some(std::ffi::OsStr::new("--session")));
             worker.arg("--confined-session");
+            if let Some(id) = args.next() {
+                worker.arg("/root-image").arg(id);
+            }
             ensure!(args.next().is_none());
             return Err(worker.exec().into());
         }
-        ensure!(
-            flag.as_deref() == Some(std::ffi::OsStr::new("--session")) && args.next().is_none()
-        );
+        ensure!(flag.as_deref() == Some(std::ffi::OsStr::new("--session")));
+        let root = args
+            .next()
+            .map(|path| -> Result<_> {
+                let path = PathBuf::from(path);
+                ensure!(path.is_absolute() && std::fs::symlink_metadata(&path)?.is_file());
+                Ok((path, args.next().context("missing root identity")?))
+            })
+            .transpose()?;
+        ensure!(args.next().is_none());
         let launcher = std::env::current_exe()?;
         let executable = launcher.with_file_name("unkernel-worker");
         let mut command = Command::new("/usr/bin/bwrap");
@@ -161,6 +171,9 @@ fn main() -> Result<()> {
             .args(["/entry", "--ro-bind"])
             .arg(kernel)
             .arg("/kernel");
+        if let Some((path, _)) = &root {
+            command.arg("--ro-bind").arg(path).arg("/root-image");
+        }
         // Only the private Ethernet port is visible to the child. No host
         // cache, SQLite directory, environment or host network namespace.
         let port = std::env::current_dir()?.join("port");
@@ -175,6 +188,9 @@ fn main() -> Result<()> {
             .args(["--", "/entry", "/kernel", "/tmp/cache"])
             .arg(seconds.to_string())
             .args(["--inside", "--session"]);
+        if let Some((_, id)) = root {
+            command.arg(id);
+        }
         Err(command.exec().into())
     }
     #[cfg(not(target_os = "linux"))]

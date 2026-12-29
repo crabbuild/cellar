@@ -8,10 +8,15 @@
 pub use crate::ltx_repl::CompactionConfig;
 use std::time::Duration;
 
-// Sparse WAL reads skip stale frames after a restart. Amortize boundary
-// snapshots over about 2 MiB at 4 KiB per page, below the default passive
-// checkpoint threshold. Large databases still have the database-size floor.
-pub(crate) const DEFAULT_TRUNCATE_PAGES: u32 = 512;
+// A passive checkpoint restarts the WAL without an image of the database, and
+// sparse WAL reads skip the stale frames behind it. This keeps about 2 MiB of
+// WAL per busy cell at 4 KiB per page.
+pub(crate) const CHECKPOINT_PAGES: u32 = 512;
+
+// A truncation makes writers wait and ends in a boundary image of the whole
+// database, so it is only for a WAL that some read kept from restarting. Large
+// databases still have the database-size floor.
+pub(crate) const DEFAULT_TRUNCATE_PAGES: u32 = 4 * CHECKPOINT_PAGES;
 
 /// Settings captured before any replication task starts. Durations are rounded
 /// up to milliseconds, matching the engine's monotonic durability deadlines.
@@ -35,8 +40,9 @@ pub struct ReplicationOptions {
     pub hydrate_bytes_per_second: u64,
     pub paged_restore: bool,
     pub paged_min_bytes: u64,
-    /// Non-Queue WAL truncate threshold. Zero disables truncation; Queue
-    /// streams always retain passive checkpoints regardless of this value.
+    /// The WAL pages after which a non-Queue cell truncates a WAL that passive
+    /// checkpoints could not restart. Zero disables truncation. A Queue stream
+    /// uses passive checkpoints only, whatever this value is.
     pub truncate_pages: u32,
 }
 

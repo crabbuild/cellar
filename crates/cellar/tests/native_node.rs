@@ -20,6 +20,8 @@ mod node_fixture;
 use node_fixture::*;
 #[path = "support/node_events.rs"]
 mod node_events;
+#[path = "support/node_facets.rs"]
+mod node_facets;
 #[path = "support/node_filesystem.rs"]
 mod node_filesystem;
 #[path = "support/node_filesystem_capacity.rs"]
@@ -36,6 +38,8 @@ mod node_ingress;
 mod node_preserve;
 #[path = "support/node_retirement.rs"]
 mod node_retirement;
+#[path = "support/node_routes.rs"]
+mod node_routes;
 #[path = "support/node_s3bench.rs"]
 mod node_s3bench;
 use anyhow::{ensure, Context as _, Result};
@@ -2019,6 +2023,8 @@ async fn management_authentication_generation_and_host_capabilities_are_enforced
         unsigned.status() == 401 || unsigned.status() == 403,
         "unsigned management request accepted"
     );
+    let unsigned: serde_json::Value = unsigned.json().await?;
+    ensure!(unsigned["outcome"] == "not_committed", "{unsigned}");
     let auth = PeerAuth::new([11; 32], "console-test")?;
     for (generation, action, status) in [
         ("stale-generation", "state", 409),
@@ -2042,8 +2048,12 @@ async fn management_authentication_generation_and_host_capabilities_are_enforced
             "unexpected management status {}",
             response.status()
         );
+        let body: serde_json::Value = response.json().await?;
+        ensure!(
+            (body["outcome"] == "not_committed") == (status == 409),
+            "only a refusal says that nothing changed: {body}"
+        );
         if status == 200 {
-            let body: serde_json::Value = response.json().await?;
             ensure!(
                 body["result"]["generation"] == node.info().lease_generation,
                 "generation crossed hosts"
@@ -2058,6 +2068,27 @@ async fn management_authentication_generation_and_host_capabilities_are_enforced
             );
         }
     }
+    // A request that arrives twice may have run the first time, so the second
+    // reply must not say that nothing changed.
+    let payload = serde_json::to_vec(
+        &serde_json::json!({"generation":node.info().lease_generation,"action":"state"}),
+    )?;
+    let request = auth.sign(
+        http.post(&url).body(payload.clone()),
+        "POST",
+        "/peer/management",
+        &payload,
+        &node.info().node,
+    )?;
+    let again = request.try_clone().context("copy the signed request")?;
+    ensure!(request.send().await?.status() == 200, "state was refused");
+    let again = again.send().await?;
+    ensure!(again.status() == 409, "a replayed request was admitted");
+    let again: serde_json::Value = again.json().await?;
+    ensure!(
+        again["error"] == "peer request replay rejected" && again.get("outcome").is_none(),
+        "{again}"
+    );
     let payload = serde_json::to_vec(
         &serde_json::json!({"generation":node.info().lease_generation,"action":{"evict":{"scope":"Account:missing","epoch":999}}}),
     )?;
@@ -2074,7 +2105,7 @@ async fn management_authentication_generation_and_host_capabilities_are_enforced
     ensure!(response.status() == 409, "absent epoch was admitted");
     let body: serde_json::Value = response.json().await?;
     ensure!(
-        body["error"] == "epoch_changed",
+        body["error"] == "epoch_changed" && body["outcome"] == "not_committed",
         "wrong eviction refusal: {body}"
     );
     let response = http
@@ -2134,7 +2165,7 @@ async fn management_resource_writes_survive_forced_owner_closure() -> Result<()>
 async fn resource_writes_after_owner_stop(abrupt: bool) -> Result<()> {
     use base64::Engine;
     use cellar::fleet::management::{
-        EditExpiration, FleetClient, KvEdit, QueueAction, RevisionCondition,
+        EditExpiration, FailedChange, FleetClient, KvEdit, QueueAction, RevisionCondition,
     };
     use serde_json::json;
     let directory = tempfile::tempdir()?;
@@ -2220,6 +2251,46 @@ async fn resource_writes_after_owner_stop(abrupt: bool) -> Result<()> {
             ).await?;
             let paused = client.queue("dashboard-queue", QueueAction::Pause, 10).await?;
             ensure!(paused["paused"] == true, "queue pause was not acknowledged");
+            // The proof of a refusal reaches the caller.
+            for (sql, outcome, reason) in [
+                ("DELETE FROM missing", FailedChange::Refused, "no such table: missing"),
+                (
+                    "INSERT INTO receipts VALUES ('ack-before-handoff')",
+                    FailedChange::Refused,
+                    "UNIQUE constraint failed",
+                ),
+                ("", FailedChange::NotSubmitted, "SQL must contain"),
+            ] {
+                let error = client.sql("dashboard-db", sql, false).await.unwrap_err();
+                ensure!(
+                    FailedChange::of(&error) == outcome && error.to_string().contains(reason),
+                    "{:?} for {sql:?}: {error:#}",
+                    FailedChange::of(&error)
+                );
+            }
+            // It also comes back through the node that does not own the cell.
+            let scope = cellar::engine_api::sql_cell_scope("dashboard-db");
+            let owner = client.cell(&scope).await?.owner.context("SQL owner absent")?;
+            let other = if owner == a.info().node { &b } else { &a };
+            let path = format!("/runtime/{scope}");
+            let body = serde_json::to_vec(
+                &json!({"console":{"sql":"DELETE FROM missing","readonly":false}}),
+            )?;
+            let http = reqwest::Client::builder().no_proxy().build()?;
+            let forwarded = PeerAuth::new([11; 32], "dashboard")?
+                .sign(
+                    http.post(format!("http://{}{path}", other.info().internal_address))
+                        .body(body.clone()),
+                    "POST",
+                    &path,
+                    &body,
+                    &other.info().node,
+                )?
+                .send()
+                .await?;
+            ensure!(forwarded.status() == 400, "{}", forwarded.status());
+            let forwarded: serde_json::Value = forwarded.json().await?;
+            ensure!(forwarded["outcome"] == "not_committed", "{forwarded}");
             let revision = client.kv_inspect("dashboard-kv", "receipt").await?["revision"]
                 .as_str().context("KV revision absent")?.to_string();
             let scope = cellar::engine_api::kv_cell_scope(
@@ -2479,7 +2550,7 @@ async fn management_crons_report_pending_until_embedded_host_adopts() -> Result<
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn management_stop_receipts_distinguish_draining_joined_and_incomplete_work() -> Result<()> {
-    use cellar::fleet::management::{FleetClient, NodeAction, StopMode};
+    use cellar::fleet::management::{FailedChange, FleetClient, NodeAction, StopMode};
     use serde_json::json;
     let directory = tempfile::tempdir()?;
     let management = ExecutionDomain::new(tokio::runtime::Handle::current());
@@ -2561,7 +2632,27 @@ async fn management_stop_receipts_distinguish_draining_joined_and_incomplete_wor
                     result["receipt"]["domain_joined"] == false,
                     "acceptance claimed joined work"
                 );
+                // Work that this test still holds keeps the node up here.
                 if scenario == "handoff" {
+                    // The node tells the stop that it carries out from any other one.
+                    let stop = |operation_id: &str| NodeAction::Stop {
+                        operation_id: operation_id.into(),
+                        mode,
+                    };
+                    for (generation, action, outcome) in [
+                        (generation.as_str(), stop("stop-1"), FailedChange::Unknown),
+                        (generation.as_str(), stop("stop-2"), FailedChange::Refused),
+                        ("earlier", stop("stop-2"), FailedChange::NotSubmitted),
+                    ] {
+                        let error = client
+                            .node_action(scenario, generation, action)
+                            .await
+                            .unwrap_err();
+                        ensure!(
+                            FailedChange::of(&error) == outcome,
+                            "{outcome:?}: {error:#}"
+                        );
+                    }
                     let receipt = client
                         .stop_receipt(scenario, &generation, "stop-1")
                         .await?
@@ -2667,7 +2758,7 @@ impl Cell for AlarmResident {
                 .unwrap_or(0)
                 + 1;
             storage.put_json("count", &serde_json::json!(count))?;
-            if request.url.ends_with("/armed") {
+            if request.url.ends_with("armed") {
                 storage.set_alarm(cellar::asyncrt::wall_ms() + 60_000)?;
             }
             Ok(response(count))
@@ -2675,24 +2766,19 @@ impl Cell for AlarmResident {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn full_node_admits_cold_cells_past_a_covered_alarm() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let core = Executor::new("alarm-admission-core")?;
-    let bucket = Bucket::open_dev(&directory.path().join("fleet.sqlite"))?;
-    let (mut config, services) = inputs(
-        "alarm-admission",
-        &directory.path().join("state"),
-        &core,
-        Some(bucket),
-        0,
-    )
-    .await?;
+/// Start a node that has room for two cells.
+async fn crowded_node(
+    name: &str,
+    directory: &Path,
+    core: &Executor,
+    bucket: Bucket,
+) -> Result<Node> {
+    let (mut config, services) = inputs(name, directory, core, Some(bucket), 0).await?;
     config.actor.core.max_resident = 2;
     config.actor.core.max_activations = 2;
     config.actor.core.max_evictions = 1;
     config.actor.core.alarm_resident_ms = 3_600_000;
-    config.actor.core.operation_deadline_ms = Some(1_000);
+    config.actor.core.operation_deadline_ms = Some(5_000);
     config.runtime.handler_budget = Duration::from_secs(4);
     let applications = CompiledApplications::default().register("embedded-node", "test", || {
         Ok(Arc::new(
@@ -2711,6 +2797,74 @@ async fn full_node_admits_cold_cells_past_a_covered_alarm() -> Result<()> {
     })?;
     let node = Node::start(config, services, graph(), applications).await?;
     ready(&node).await?;
+    Ok(node)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn moved_alarms_share_a_wake_entry_until_their_cells_leave() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let core = Executor::new("moved-alarm-core")?;
+    let bucket = Bucket::open_dev(&directory.path().join("fleet.sqlite"))?;
+    let state = directory.path().join("state");
+    let node = crowded_node("moved-alarm", &state, &core, bucket.clone()).await?;
+    let client = client()?;
+    let result = async {
+        for count in ["1", "2", "3"] {
+            for cell in ["/armed", "/rearmed"] {
+                ensure!(
+                    call(&client, &node, reqwest::Method::GET, cell).await? == count,
+                    "alarm cell failed"
+                );
+            }
+        }
+        // The later alarms rest on the entry of the first one, and no cell can
+        // leave on that. This request waits for the node to look after them.
+        ensure!(
+            call(&client, &node, reqwest::Method::GET, "/new")
+                .await
+                .map_err(|error| error.context("cold request past moved alarms"))?
+                == "1",
+            "cold cell was not admitted"
+        );
+        let reader = ExecutionDomain::new(tokio::runtime::Handle::current());
+        let settled = reader.run(async {
+            loop {
+                let entries = bucket.list("wake/entries/").await?;
+                let newest = |entry: &&object_store::ObjectMeta| {
+                    entry.location.as_ref().ends_with("-0000000000000003")
+                };
+                if entries.len() == 2 && entries.iter().filter(newest).count() == 2 {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let settled = tokio::time::timeout(Duration::from_secs(5), settled).await;
+        reader.shutdown().await;
+        settled.map_err(|_| anyhow::anyhow!("a wake entry of a past alarm remains"))???;
+        ensure!(
+            call(&client, &node, reqwest::Method::GET, "/armed").await? == "4",
+            "alarm cell write lost across eviction"
+        );
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    let outcome = node.shutdown(ShutdownMode::Preserve).await?;
+    result?;
+    ensure!(
+        matches!(outcome, NodeOutcome::Stopped(_)),
+        "unexpected stop {outcome:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_node_admits_cold_cells_past_a_covered_alarm() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let core = Executor::new("alarm-admission-core")?;
+    let bucket = Bucket::open_dev(&directory.path().join("fleet.sqlite"))?;
+    let state = directory.path().join("state");
+    let node = crowded_node("alarm-admission", &state, &core, bucket.clone()).await?;
     let client = client()?;
     let result = async {
         ensure!(
@@ -2729,6 +2883,15 @@ async fn full_node_admits_cold_cells_past_a_covered_alarm() -> Result<()> {
                 .map_err(|error| error.context("cold request at full residency"))?
                 == "1",
             "cold cell was not admitted"
+        );
+        // Without this record a scan would wake the cell for an entry of a past
+        // alarm, so the eviction did not overtake it.
+        let reader = ExecutionDomain::new(tokio::runtime::Handle::current());
+        let retired = reader.run(bucket.list("wake/retired/")).await;
+        reader.shutdown().await;
+        ensure!(
+            retired??.len() == 1,
+            "the alarm cell left with its wake entries unsettled"
         );
         ensure!(
             call(&client, &node, reqwest::Method::GET, "/armed").await? == "2",
@@ -2838,6 +3001,10 @@ async fn remote_workflow_deletion_preserves_gated_handler_completion() -> Result
             .await?
             .json()
             .await?;
+        for direction in ["outbound", "inbound"] {
+            let calls = &state["rpc"][direction]["active_requests"];
+            ensure!(calls.is_u64(), "no {direction} call count: {state}");
+        }
         if state["published"]
             .as_array()
             .unwrap()

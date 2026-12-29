@@ -7,7 +7,7 @@ use raft::prelude::Entry;
 
 #[path = "cell_group_change_reads.rs"]
 mod changes;
-pub(crate) use changes::run as change_reads;
+pub(crate) use changes::{run as change_reads, unapplied as unapplied_cell_reads};
 
 #[path = "cell_group_lease_reads.rs"]
 mod leases;
@@ -621,11 +621,11 @@ pub(crate) async fn recent_source_reads(rooted: bool) -> Result<()> {
     // observes applied roots and can finish before the asynchronous message
     // event appears. Do not pump after capture: a later current-term heartbeat
     // would change the observation used by the stale-term refusal below.
-    for _ in 0..2 {
-        fixture.runtimes[0].tick().await?;
-    }
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
+            // A heartbeat takes two ticks, and a group merges the ticks that
+            // reach it before it has run the last one.
+            fixture.runtimes[0].tick().await?;
             let mut delivered = false;
             fixture
                 .pump_with_network(&[], &mut BTreeMap::new(), |_, message| {

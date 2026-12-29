@@ -179,8 +179,12 @@ impl RemoteLeaseDeadline {
 /// The evidence that permits another request to reuse a remote route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RemoteCache {
-    /// The node lease observed while resolving this cell's foreign owner.
-    OwnerLease(RemoteLeaseDeadline),
+    /// The node lease observed while resolving this cell's foreign owner. A
+    /// later copy of the same tenure prolongs the route.
+    OwnerLease {
+        deadline: RemoteLeaseDeadline,
+        tenure: u64,
+    },
     /// An epoch-zero placement hint, not evidence of cell ownership.
     CapacitySample {
         sampled_ms: u64,
@@ -200,7 +204,7 @@ impl RemoteCache {
 
     fn reusable(self, now_ms: u64, now_mono_ms: u64) -> bool {
         match self {
-            Self::OwnerLease(deadline) | Self::CapacitySample { deadline, .. } => {
+            Self::OwnerLease { deadline, .. } | Self::CapacitySample { deadline, .. } => {
                 deadline.live(now_ms, now_mono_ms)
             }
             Self::Uncached => false,
@@ -212,6 +216,35 @@ impl RemoteCache {
 struct CachedNodeLease {
     record: NodeLeaseRecord,
     deadline: RemoteLeaseDeadline,
+    /// Names one process at one address. Another process gets another number,
+    /// so its lease cannot prolong the routes of the one before it.
+    tenure: u64,
+    /// A call to the node failed. Read its lease again before another cell
+    /// is resolved with it.
+    doubted: bool,
+    /// The next copy is read once a request passes this instant.
+    refresh_mono_ms: u64,
+    refresh: Option<LeaseRefresh>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LeaseRefresh {
+    op: OpId,
+    issued_mono_ms: u64,
+}
+
+/// The pause after a failed refresh of a lease copy.
+const LEASE_REFRESH_RETRY_MS: u64 = 1_000;
+/// How long a refresh may take before another one replaces it.
+const LEASE_REFRESH_TIMEOUT_MS: u64 = 10_000;
+
+impl CachedNodeLease {
+    fn same_process(&self, record: &NodeLeaseRecord) -> bool {
+        self.record.lineage == record.lineage
+            && self.record.generation == record.generation
+            && self.record.addr == record.addr
+            && self.record.peer_protocol == record.peer_protocol
+    }
 }
 
 /// A foreign-owner lookup continues the original acquisition attempt.
@@ -528,6 +561,9 @@ struct Cell {
     /// A failed dispatch advanced the observed source without settling its
     /// wake entry. The next settlement must reconcile even at the same time.
     alarm_reconcile_pending: bool,
+    /// The drain asked for the wake entry of this alarm. It asks once until
+    /// the next report.
+    cover_asked: bool,
     alarm_wake: bool,
     /// Startup, rather than a request or alarm, demands this activation.
     resume_demand: bool,
@@ -761,6 +797,7 @@ impl Default for Cell {
             alarm: None,
             alarm_source: None,
             alarm_reconcile_pending: false,
+            cover_asked: false,
             alarm_wake: false,
             resume_demand: false,
             confirming: false,
@@ -833,6 +870,10 @@ pub struct State {
     /// released, pumped at most `max_releases` at a time. Sticky -- a
     /// draining node never goes back to serving.
     draining: bool,
+    /// Handoffs that were in flight when the drain began. Idle evictions and
+    /// balancing moves have limits of their own, so there can be more of them
+    /// than `max_releases`. The drain adds none until there are fewer.
+    drain_inherited: usize,
     /// Number of cell-table entries inspected by the shutdown release pump.
     /// Instrumentation uses this to enforce a structural work bound instead
     /// of timing a host whose speed is unrelated to the decision.
@@ -944,6 +985,7 @@ pub struct State {
     /// Keeping that cache here makes expiry and invalidation deterministic,
     /// rather than an invisible executor optimization.
     node_lease_cache: BTreeMap<NodeId, CachedNodeLease>,
+    next_tenure: u64,
     /// Start/publish effects invalidated by fencing may still commit. Their
     /// late completion must trigger compensating cleanup, not be ignored.
     retired_runtime_ops: BTreeMap<OpId, (CellId, Epoch)>,
@@ -1052,6 +1094,7 @@ impl State {
             config,
             fenced: false,
             draining: false,
+            drain_inherited: 0,
             #[cfg(cellar_internal_tests)]
             drain_table_visits: 0,
             quiescing_cells: BTreeSet::new(),
@@ -1093,6 +1136,7 @@ impl State {
             capacity_samples: BTreeMap::new(),
             capacity_rejections: BTreeMap::new(),
             node_lease_cache: BTreeMap::new(),
+            next_tenure: 1,
             retired_runtime_ops: BTreeMap::new(),
             timed_out_runtime_starts: BTreeSet::new(),
             cell_ops: BTreeMap::new(),
@@ -1699,10 +1743,10 @@ impl State {
             ));
         }
         let handoffs = self.handoffs_in_flight();
-        if self.draining && handoffs > self.config.max_releases {
+        let ceiling = self.config.max_releases.max(self.drain_inherited);
+        if self.draining && handoffs > ceiling {
             return Err(format!(
-                "handoffs {handoffs} exceeds release ceiling {}",
-                self.config.max_releases
+                "handoffs {handoffs} exceeds release ceiling {ceiling}"
             ));
         }
         if self.activation_permits.len() > self.config.max_activations {
@@ -3639,7 +3683,8 @@ impl State {
         // The runtime announces an installation before its wake entry is
         // stored. The announcement can arrive after the confirmation, and
         // nothing would confirm the entry again, so it cannot revoke it.
-        let covered = covered || cell.covers(alarm);
+        let known = cell.covers(alarm);
+        let covered = covered || known;
         // A failed output proof has already chosen the durable recovery
         // state and is stopping the unproven runtime. Its alarm cache can
         // still report the locally consumed row while the stop is in flight.
@@ -3661,8 +3706,9 @@ impl State {
             // this observation after nomination. A covered alarm (or no
             // alarm) is therefore confirmation, not new demand. Cancelling
             // here re-emits EnsureDurable forever while the cell has no pin.
+            // Nor is a report of the coverage that admitted this eviction.
             let safe_drain_refresh = self.draining && (at_ms.is_none() || covered);
-            if !safe_drain_refresh {
+            if !safe_drain_refresh && !known {
                 self.cancel_eviction(id, &mut cell, epoch, EvictCancellation::Alarm, effects);
             }
         }
@@ -3719,6 +3765,7 @@ impl State {
                 covered,
             }
         });
+        cell.cover_asked = false;
         let discovered = cell.alarm_wake;
         if cell.alarm.is_none() {
             cell.alarm_wake = false;
@@ -3729,9 +3776,13 @@ impl State {
         // from depending on the shell noticing each path separately. Only on
         // a change: an activity that left the alarm alone has nothing to
         // mirror, and re-stating it would put a bucket round trip on the end
-        // of every request.
+        // of every request. An alarm that still lacks an entry of its own is
+        // the exception: its upkeep stops without one if a restart had just
+        // taken the runtime away, and only this report follows the restart.
         let settled = at_ms.filter(|at_ms| *at_ms >= 0).unwrap_or(-1);
+        let uncovered = matches!(cell.alarm, Some(AlarmState::Armed { covered: false, .. }));
         if settled != observed_before
+            || uncovered
             || source.is_some_and(|source| {
                 // Sequence zero has no alarm history in the restored image.
                 // A scan still forces retirement: an old unreplicated PUT
@@ -3751,6 +3802,8 @@ impl State {
             cell.alarm_reconcile_pending = false;
         }
         self.put_cell(id.to_string(), cell);
+        // A cold start may wait for a cell that only now can leave.
+        self.shed_one(effects);
     }
 
     fn cell_alarm_timer(
@@ -3785,14 +3838,19 @@ impl State {
             self.put_cell(id.to_string(), cell);
             return;
         }
+        let leaving = cell.quiescing || matches!(cell.phase, Phase::EnsuringDurability { .. });
         let epoch = match cell.phase {
             // The drain has nominated this cell and is waiting for it to go
             // idle. A handler started now would hold it `Firing` instead
             // (the `@cloudflare/containers` class sleeps for minutes inside
             // its alarm), which `begin_eviction` refuses until the deadline.
+            // Once its eviction has begun, the handler would call the cell
+            // back, and a chain of alarms would do so every time.
             // The alarm stays armed and covered for the successor; the
             // timer below keeps it live should the cell stay after all.
-            Phase::Resident { .. } if self.draining && cell.quiescing => {
+            Phase::Resident { .. } | Phase::EnsuringDurability { .. }
+                if self.draining && leaving =>
+            {
                 effects.push(Effect::ScheduleTimer {
                     timer: Timer::CellAlarm {
                         cell: id.to_string(),
@@ -4021,6 +4079,7 @@ impl State {
                     generation,
                     covered: covered && observed.is_none_or(|(_, staged_covered)| staged_covered),
                 });
+                cell.cover_asked = false;
                 self.put_cell(id.clone(), cell);
                 effects.push(Effect::ScheduleTimer {
                     timer: Timer::CellAlarm {
@@ -4190,16 +4249,19 @@ impl State {
                 epoch,
                 peer_protocol,
                 cache,
-            } if cache.reusable(self.now_ms, self.now_mono_ms) => effects.push(Effect::Complete {
-                request,
-                result: Ok(Route::Remote {
-                    node: node.clone(),
-                    addr: addr.clone(),
-                    epoch: *epoch,
-                    peer_protocol: *peer_protocol,
-                    capacity_sample_ms: cache.capacity_sample_ms(),
-                }),
-            }),
+            } if self.route_usable(node, *cache) && !self.capacity_requests.contains(&request) => {
+                effects.push(Effect::Complete {
+                    request,
+                    result: Ok(Route::Remote {
+                        node: node.clone(),
+                        addr: addr.clone(),
+                        epoch: *epoch,
+                        peer_protocol: *peer_protocol,
+                        capacity_sample_ms: cache.capacity_sample_ms(),
+                    }),
+                });
+                self.refresh_node_lease(node, effects);
+            }
             Phase::Fenced => effects.push(Effect::Complete {
                 request,
                 result: Err(RequestError::NodeFenced),
@@ -4768,7 +4830,9 @@ impl State {
                 let cached = self
                     .node_lease_cache
                     .get(&owner)
-                    .filter(|lease| lease.deadline.live(self.now_ms, self.now_mono_ms))
+                    .filter(|lease| {
+                        !lease.doubted && lease.deadline.live(self.now_ms, self.now_mono_ms)
+                    })
                     .cloned();
                 if let Some(lease) = cached {
                     self.apply_node_lease_result(
@@ -4780,7 +4844,6 @@ impl State {
                         effects,
                     );
                 } else {
-                    self.node_lease_cache.remove(&owner);
                     let next = self.cell_op(&id);
                     set_phase(
                         &mut self.occupied,
@@ -4853,24 +4916,14 @@ impl State {
         let issued_ms = *issued_ms;
         let issued_mono_ms = *issued_mono_ms;
         let result = result.map(|lease| {
-            lease.map(|record| CachedNodeLease {
-                deadline: RemoteLeaseDeadline::observed(
-                    record.expires_ms,
-                    issued_mono_ms,
-                    now_ms.max(self.now_ms),
-                ),
-                record,
+            lease.map(|lease| {
+                let lease = self.observed_node_lease(lease, now_ms, issued_mono_ms);
+                if record.node.as_deref() == Some(lease.record.node.as_str()) {
+                    self.remember_node_lease(&lease);
+                }
+                lease
             })
         });
-        if let Ok(Some(lease)) = &result {
-            if record.node.as_deref() == Some(lease.record.node.as_str())
-                && lease.deadline.live(self.now_ms, self.now_mono_ms)
-                && !lease.record.addr.is_empty()
-            {
-                self.node_lease_cache
-                    .insert(lease.record.node.clone(), lease.clone());
-            }
-        }
         self.apply_node_lease_result(
             &id,
             &mut cell,
@@ -4880,6 +4933,118 @@ impl State {
             effects,
         );
         self.put_cell(id, cell);
+    }
+
+    fn observed_node_lease(
+        &mut self,
+        record: NodeLeaseRecord,
+        now_ms: u64,
+        issued_mono_ms: u64,
+    ) -> CachedNodeLease {
+        let deadline = RemoteLeaseDeadline::observed(
+            record.expires_ms,
+            issued_mono_ms,
+            now_ms.max(self.now_ms),
+        );
+        let known = self.node_lease_cache.get(&record.node);
+        let tenure = match known.filter(|known| known.same_process(&record)) {
+            Some(known) => known.tenure,
+            None => {
+                self.next_tenure += 1;
+                self.next_tenure - 1
+            }
+        };
+        let good_for_ms = deadline.expires_mono_ms.saturating_sub(issued_mono_ms);
+        CachedNodeLease {
+            record,
+            deadline,
+            tenure,
+            doubted: false,
+            refresh_mono_ms: issued_mono_ms.saturating_add(good_for_ms / 2),
+            refresh: None,
+        }
+    }
+
+    fn remember_node_lease(&mut self, lease: &CachedNodeLease) {
+        let (now_ms, now_mono_ms) = (self.now_ms, self.now_mono_ms);
+        if !lease.deadline.live(now_ms, now_mono_ms) || lease.record.addr.is_empty() {
+            return;
+        }
+        // Nodes come and go under new names. Each arrival clears out those
+        // whose leases have ended.
+        if !self.node_lease_cache.contains_key(&lease.record.node) {
+            self.node_lease_cache
+                .retain(|_, known| known.deadline.live(now_ms, now_mono_ms));
+        }
+        self.node_lease_cache
+            .insert(lease.record.node.clone(), lease.clone());
+    }
+
+    /// A route is a hint: the owner checks itself before it runs a call. So a
+    /// route needs no second look at the owner record while its owner's lease
+    /// goes on, whichever cell's request saw that last.
+    fn route_usable(&self, node: &str, cache: RemoteCache) -> bool {
+        if cache.reusable(self.now_ms, self.now_mono_ms) {
+            return true;
+        }
+        let RemoteCache::OwnerLease { tenure, .. } = cache else {
+            return false;
+        };
+        self.node_lease_cache.get(node).is_some_and(|lease| {
+            lease.tenure == tenure && lease.deadline.live(self.now_ms, self.now_mono_ms)
+        })
+    }
+
+    /// Look at the lease of a node in use again halfway through its last copy.
+    /// Requests then keep their routes instead of waiting for the store, and an
+    /// answer that is late has the other half.
+    fn refresh_node_lease(&mut self, node: &str, effects: &mut Vec<Effect>) {
+        let now = self.now_mono_ms;
+        if !self
+            .node_lease_cache
+            .get(node)
+            .is_some_and(|lease| now >= lease.refresh_mono_ms)
+        {
+            return;
+        }
+        let op = self.op();
+        let lease = self.node_lease_cache.get_mut(node).expect("found above");
+        lease.refresh = Some(LeaseRefresh {
+            op,
+            issued_mono_ms: now,
+        });
+        lease.refresh_mono_ms = now.saturating_add(LEASE_REFRESH_TIMEOUT_MS);
+        effects.push(Effect::RefreshNodeLease {
+            op,
+            owner: node.to_string(),
+            addr: lease.record.addr.clone(),
+        });
+    }
+
+    fn node_lease_refreshed(
+        &mut self,
+        op: OpId,
+        now_ms: u64,
+        result: Result<Option<NodeLeaseRecord>, Failure>,
+    ) {
+        let now = self.now_mono_ms;
+        let Some((lease, issued_mono_ms)) = self.node_lease_cache.values_mut().find_map(|lease| {
+            let refresh = lease.refresh.filter(|refresh| refresh.op == op)?;
+            Some((lease, refresh.issued_mono_ms))
+        }) else {
+            return;
+        };
+        lease.refresh = None;
+        match result {
+            Ok(Some(record)) if record.node == lease.record.node => {
+                let doubted = lease.doubted;
+                let mut lease = self.observed_node_lease(record, now_ms, issued_mono_ms);
+                lease.doubted = doubted;
+                self.remember_node_lease(&lease);
+            }
+            // The copy in hand stays good until its own deadline.
+            _ => lease.refresh_mono_ms = now.saturating_add(LEASE_REFRESH_RETRY_MS),
+        }
     }
 
     fn capacity_peers_read(
@@ -5111,6 +5276,8 @@ impl State {
             Ok(Some(CachedNodeLease {
                 record: lease,
                 deadline,
+                tenure,
+                ..
             })) if lease.expires_ms > issued_ms
                 && !lease.addr.is_empty()
                 && record.node.as_deref() == Some(lease.node.as_str())
@@ -5127,7 +5294,7 @@ impl State {
                         addr: addr.clone(),
                         epoch,
                         peer_protocol: lease.peer_protocol,
-                        cache: RemoteCache::OwnerLease(deadline),
+                        cache: RemoteCache::OwnerLease { deadline, tenure },
                     },
                 );
                 self.finish_requests(
@@ -6309,7 +6476,10 @@ impl State {
     /// thousands turns its own shutdown into the restore storm the eviction
     /// bound exists to prevent, and trips the `validate` ceiling besides.
     fn release_all(&mut self, effects: &mut Vec<Effect>) {
-        self.draining = true;
+        if !self.draining {
+            self.draining = true;
+            self.drain_inherited = self.handoffs_in_flight();
+        }
         self.pump_release(effects);
     }
 
@@ -6361,7 +6531,14 @@ impl State {
         // ordinary eviction state without spending another handoff permit.
         let quiescing: Vec<CellId> = self.quiescing_cells.iter().cloned().collect();
         for id in quiescing {
-            let _ = self.begin_eviction(&id, true, effects);
+            if self.begin_eviction(&id, true, effects) != Err(EvictRefusal::AlarmUncovered) {
+                continue;
+            }
+            let cell = self.cells.get_mut(&id).expect("refused cell exists");
+            let armed = matches!(cell.alarm, Some(AlarmState::Armed { .. }));
+            if armed && !std::mem::replace(&mut cell.cover_asked, true) {
+                effects.push(Effect::CoverAlarm { cell: id });
+            }
         }
 
         // A full batch cannot nominate another cell. Stop before rebuilding
@@ -6458,6 +6635,7 @@ impl State {
                 _ => None,
             };
             cell.quiescing = true;
+            cell.cover_asked = true;
             self.quiescing_cells.insert(id.clone());
             let websockets = cell.websockets.keys().copied().collect();
             self.cancel_cell_outputs(&id, effects);
@@ -6618,6 +6796,14 @@ impl State {
             .is_none_or(|alarm| matches!(alarm, AlarmState::Armed { covered: true, .. }))
         {
             return Err(EvictRefusal::AlarmUncovered);
+        }
+        // A drain counts a cell against its ceiling until the successor has
+        // it, long after the eviction gave its permit back. An idle cell or
+        // an operator must not take that permit for one cell more: the drain
+        // reaches every cell in its turn.
+        if self.draining && !cell.quiescing && self.handoffs_in_flight() >= self.config.max_releases
+        {
+            return Err(EvictRefusal::ConcurrencyLimit);
         }
         // The permit is taken here, so the ceiling holds here. A balancing
         // batch reserves more cells than permits, and the pump promotes
@@ -7339,7 +7525,11 @@ impl State {
             if capacity_sample_ms.is_some() {
                 return;
             }
-            self.node_lease_cache.remove(node);
+            // The other routes to this node keep their evidence. A call on one
+            // of them finds out for itself.
+            if let Some(lease) = self.node_lease_cache.get_mut(node) {
+                lease.doubted = true;
+            }
         }
         let Some(cell) = self.cells.get_mut(id) else {
             return;
@@ -7353,6 +7543,24 @@ impl State {
                 ..
             } if current == node && *current_epoch == epoch
                 && cache.capacity_sample_ms() == capacity_sample_ms
+        ) {
+            set_phase(&mut self.occupied, cell, Phase::Inactive);
+        }
+    }
+
+    fn doubt_remote(&mut self, id: &str, node: &str, epoch: Epoch) {
+        let (now_ms, now_mono_ms) = (self.now_ms, self.now_mono_ms);
+        let Some(cell) = self.cells.get_mut(id) else {
+            return;
+        };
+        if matches!(
+            &cell.phase,
+            Phase::Remote {
+                node: current,
+                epoch: current_epoch,
+                cache: RemoteCache::OwnerLease { deadline, .. },
+                ..
+            } if current == node && *current_epoch == epoch && !deadline.live(now_ms, now_mono_ms)
         ) {
             set_phase(&mut self.occupied, cell, Phase::Inactive);
         }
@@ -7495,6 +7703,7 @@ fn event_now_ms(event: &Event) -> Option<u64> {
         | Event::NudgeNodeLease { now_ms, .. }
         | Event::OwnerRead { now_ms, .. }
         | Event::NodeLeaseRead { now_ms, .. }
+        | Event::NodeLeaseRefreshed { now_ms, .. }
         | Event::TimerFired { now_ms, .. }
         | Event::AlarmObserved { now_ms, .. }
         | Event::AlarmFinished { now_ms, .. } => Some(*now_ms),
@@ -7711,6 +7920,9 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         Event::NodeLeaseRead { op, now_ms, result } => {
             state.node_lease_read(op, now_ms, result, &mut effects)
         }
+        Event::NodeLeaseRefreshed { op, now_ms, result } => {
+            state.node_lease_refreshed(op, now_ms, result)
+        }
         Event::CapacityPeersRead { op, now_ms, result } => {
             state.capacity_peers_read(op, now_ms, result, &mut effects)
         }
@@ -7777,6 +7989,7 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             epoch,
             capacity_sample_ms,
         } => state.invalidate_remote(&cell, &node, epoch, capacity_sample_ms),
+        Event::DoubtRemote { cell, node, epoch } => state.doubt_remote(&cell, &node, epoch),
         Event::NodeFenced => state.fence_node(HaltReason::NodeLeaseExpired, &mut effects),
         Event::ReleaseAll => state.release_all(&mut effects),
         Event::Rebalance { cells } => state.rebalance(cells, &mut effects),

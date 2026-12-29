@@ -410,9 +410,24 @@ async fn run() -> Result<()> {
         headers:vec![],request_id:Some(cellar::engine_api::next_request_id()),order:None,parent:None,
     },None).await?;
     assert_eq!(reply.status, 400);
-    let stale = runtime.fetch_cell(scope("console"), None, console_request(json!({"binding":"WF","instance":"console","command":{"operation":"pause"},"expected_generation":"stale-generation"})),None).await?;
-    assert_eq!(stale.status, 400);
-    assert!(String::from_utf8_lossy(&stale.body).contains("generation changed"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&reply.body)?["outcome"],
+        "not_committed"
+    );
+    for (command, reason) in [
+        (json!({"operation":"pause"}), "generation changed"),
+        (
+            json!({"operation":"start","params":null}),
+            "already exists with status",
+        ),
+    ] {
+        let refused = runtime.fetch_cell(scope("console"), None, console_request(json!({"binding":"WF","instance":"console","command":command,"expected_generation":"stale-generation"})),None).await?;
+        assert_eq!(refused.status, 400);
+        let refused: Value = serde_json::from_slice(&refused.body)?;
+        let text = refused["error"].as_str().unwrap();
+        assert!(text.contains(reason), "{text}");
+        assert_eq!(refused["outcome"], "not_committed", "{refused}");
+    }
     runtime.swap_out_cell(&scope("console"), 1).await?;
 
     assert_eq!(

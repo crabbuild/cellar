@@ -35,6 +35,8 @@ impl Cell for Fetch {
             let text = std::str::from_utf8(&result.stdout)?;
             ensure!(text.contains("Example Domain"), "unexpected response");
             let stats = self.0.network_stats(&context)?;
+            ensure!(stats == self.0.flush_network_stats(&context).await?);
+            ensure!(stats == self.0.flush_network_stats(&context).await?);
             ensure!(
                 stats.leases > 0
                     && stats.dns_queries > 0
@@ -52,10 +54,9 @@ impl Cell for Fetch {
 
 #[allow(clippy::disallowed_methods)] // CLI input and kernel loading precede the execution domain.
 fn main() -> Result<()> {
-    let ip: Ipv4Addr = std::env::args()
+    let target = std::env::args()
         .nth(1)
-        .context("usage: unkernel-gateway EXAMPLE_COM_IPV4")?
-        .parse()?;
+        .context("usage: unkernel-gateway EXAMPLE_COM_IPV4|--public-dns")?;
     let bytes = std::fs::read("tools/qualification/unkernel/unkernel.wasm")?;
     let image = Arc::new(Image::compile(&bytes)?);
     let scope = cellar::native::cell_id::Namespace::new(
@@ -64,9 +65,13 @@ fn main() -> Result<()> {
     )
     .id_from_name("reader")
     .scope();
-    let policy = Gateway::default()
-        .allow_tcp("example.com", SocketAddrV4::new(ip, 80))?
-        .limits(2, 65536, 65536)?;
+    let policy = if target == "--public-dns" {
+        Gateway::default().allow_public_tcp("example.com", 80)?
+    } else {
+        let ip: Ipv4Addr = target.parse()?;
+        Gateway::default().allow_tcp("example.com", SocketAddrV4::new(ip, 80))?
+    }
+    .limits(2, 65536, 65536)?;
     let config = Config::wasmtime(CLASS, image, Ownership::LocalChecksAndExpiry)?
         .allow_gateway(&scope, policy)?;
     let compute = Unkernel::new(config);

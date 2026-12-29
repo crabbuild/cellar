@@ -16,7 +16,7 @@ const CELL: &str = "Account:a";
 
 /// A bucket that can hold one write back.
 #[derive(Debug, Default)]
-struct Bucket {
+pub(super) struct Bucket {
     objects: InMemory,
     hold_next: AtomicBool,
     held: Notify,
@@ -39,7 +39,7 @@ impl Bucket {
     }
 
     /// Runs `work`, and runs `meanwhile` while the first write of `work` is held.
-    async fn during_upload<T>(
+    pub(super) async fn during_upload<T>(
         &self,
         work: impl std::future::Future<Output = anyhow::Result<T>>,
         meanwhile: impl std::future::Future<Output = anyhow::Result<()>>,
@@ -331,7 +331,7 @@ async fn a_failed_sync_behind_a_checkpoint_fails_the_next_proof() -> anyhow::Res
             node.sync_wait(CELL, 1, limit).await,
             SyncWait::Durable
         ));
-        // More than the 1,000 pages that a capture leaves to the WAL.
+        // More pages than a capture leaves to the WAL.
         writer.execute("INSERT INTO data VALUES (randomblob(5 << 20))", [])?;
         within_limit("the sync behind the checkpoint fails", async {
             loop {

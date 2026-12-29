@@ -73,11 +73,17 @@ def main():
             out = subprocess.check_output(
                 [binary, kernel, str(rounds), root / "cellar-cache"], timeout=240)
             report = json.loads(out)
+            durable = report["durable_syscall_exits"]
+            if type(durable) is not int or durable <= 0:
+                raise ValueError("expected native execution across workspace forks")
             exits = report["syscall_exits"]
             if (report["engine"] != "hvf" or len(exits) != rounds or
                     not all(type(n) is int and n > 0 for n in exits)):
                 raise ValueError("missing hardware exits")
-            if report["cache_hit"] is not expected_hit or report["peak_reserved_bytes"] != 288 << 20:
+            live = report["live_reserved_bytes"]
+            if (report["cache_hit"] is not expected_hit or live != 288 << 20 or
+                    not 0 < report["peak_checkpoint_bytes"] <= 128 << 20 or
+                    not live < report["peak_reserved_bytes"] <= 416 << 20):
                 raise ValueError("unexpected compiled cache or reservation")
             return report
 

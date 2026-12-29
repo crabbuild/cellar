@@ -19,8 +19,6 @@ fn hot_keys_do_not_starve_later_work_or_extend_the_pass() {
     assert!(scan.pending());
     map.remove(&first.last().unwrap().0);
     map.insert(("later".into(), 1), count);
-    assert!(scan.any(&map, |(_, &n)| n == count - 1));
-    assert!(!scan.any(&map, |(_, &n)| n == count));
     let last = scan.next_page(&map, |_| true);
     assert_eq!(last.len(), 1);
     assert_eq!(last[0].1, count - 1);

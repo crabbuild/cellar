@@ -203,7 +203,8 @@ pub struct NodeLeaseRecord {
     /// a fleet log — it never acked past the bucket. Anything not sealed
     /// gates a takeover of this node's cells behind node-log recovery.
     pub log_state: Option<crate::log_tier::LogState>,
-    /// Object version observed by the read. Empty only in synthetic events.
+    /// Object version observed by the read. Empty in synthetic events and when
+    /// the node itself told its lease.
     pub etag: String,
 }
 
@@ -818,6 +819,12 @@ pub enum Event {
         now_ms: u64,
         result: Result<Option<NodeLeaseRecord>, Failure>,
     },
+    /// The answer to `Effect::RefreshNodeLease`.
+    NodeLeaseRefreshed {
+        op: OpId,
+        now_ms: u64,
+        result: Result<Option<NodeLeaseRecord>, Failure>,
+    },
     CapacityPeersRead {
         op: OpId,
         now_ms: u64,
@@ -931,6 +938,14 @@ pub enum Event {
         /// Exact dispatched placement sample for an epoch-zero candidate.
         /// This travels with the request independently of the route cache.
         capacity_sample_ms: Option<u64>,
+    },
+    /// A peer refused a call without a word on who owns the cell. Look for the
+    /// owner again if this route has outlived the lease copy that it was
+    /// resolved with, so that a wrong one ends without a lookup for each call.
+    DoubtRemote {
+        cell: CellId,
+        node: NodeId,
+        epoch: Epoch,
     },
     NodeFenced,
     /// The node is shutting down: release every resident cell and wait for a
@@ -1121,6 +1136,13 @@ pub enum Effect {
         cell: CellId,
         owner: NodeId,
     },
+    /// Look at a lease again while its last copy is still good. No cell waits.
+    /// The owner itself answers at `addr`, and the store for one that is silent.
+    RefreshNodeLease {
+        op: OpId,
+        owner: NodeId,
+        addr: String,
+    },
     /// The takeover interlock, as a core decision (lease-fold): the dead
     /// owner's folded log state was not sealed, so its acked tail may
     /// exist only on its followers. The executor recovers every
@@ -1160,6 +1182,12 @@ pub enum Effect {
         cell: CellId,
         alarm: wake::AlarmSnapshot,
     },
+    /// Store the wake entry of the cell's newest alarm now, and answer with
+    /// `AlarmObserved`. The drain waits for nothing else to give the cell
+    /// away. The upkeep that `ReconcileWakeEntry` starts is in no hurry.
+    CoverAlarm {
+        cell: CellId,
+    },
     /// Publish an evicted cell as unowned, keeping its epoch, so the next
     /// node to want it can take it without waiting for this one to notice.
     ReleaseOwner {
@@ -1182,7 +1210,8 @@ pub enum Effect {
     },
     /// Interrupt the activity which existed when a cell entered its shutdown
     /// handoff batch. The shell maps core request IDs to handler/body aborts
-    /// and closes sockets with a restart status.
+    /// and closes sockets with a restart status. It also covers the cell's
+    /// alarm, as for `CoverAlarm`.
     CancelCellActivity {
         cell: CellId,
         requests: Vec<RequestId>,

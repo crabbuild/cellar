@@ -31,9 +31,15 @@ import {
   SheetFooter,
 } from "@/components/ui/sheet"
 import { Badge } from "@/components/ui/badge"
-import { Feedback, JsonView, Nothing, Status } from "@/components/console-ui"
-import { elapsed } from "@/components/queue-message"
-import { date, fleetPath, request, useApi } from "@/lib/api"
+import {
+  Feedback,
+  JsonView,
+  Nothing,
+  Status,
+  Time,
+} from "@/components/console-ui"
+import { elapsed } from "@/lib/time"
+import { fleetPath, request, useApi } from "@/lib/api"
 import { useSession } from "@/lib/session"
 
 type Execution = {
@@ -177,16 +183,14 @@ export function CronExecutions({
                   </Button>
                 </FieldGroup>
               </form>
-              <Feedback
-                loading={history.isPending && !history.data}
-                error={history.error}
-              >
+              <Feedback query={history}>
                 {history.data ? (
                   <>
                     <div className="flex flex-wrap items-center gap-3">
                       <span className="workspace-caption">
-                        Observed {date(history.data.page.observed_at)} · last{" "}
-                        {history.data.page.retention_limit} attempts retained
+                        Observed <Time value={history.data.page.observed_at} />{" "}
+                        · last {history.data.page.retention_limit} attempts
+                        retained
                       </span>
                       <Button
                         variant="ghost"
@@ -238,9 +242,11 @@ export function CronExecutions({
                                 </p>
                               </TableCell>
                               <TableCell>
-                                <div>{date(execution.scheduled_at)}</div>
+                                <div>
+                                  <Time value={execution.scheduled_at} />
+                                </div>
                                 <div className="workspace-caption">
-                                  Started {date(execution.started_at)}
+                                  Started <Time value={execution.started_at} />
                                 </div>
                               </TableCell>
                               <TableCell>
@@ -271,9 +277,11 @@ export function CronExecutions({
                     )}
                     <p className="workspace-caption">
                       Owner's active alarm:{" "}
-                      {history.data.page.active_alarm == null
-                        ? "None recorded"
-                        : date(history.data.page.active_alarm)}
+                      {history.data.page.active_alarm == null ? (
+                        "None recorded"
+                      ) : (
+                        <Time value={history.data.page.active_alarm} />
+                      )}
                       . This is a scheduling observation, not an execution
                       result.
                     </p>
@@ -327,8 +335,8 @@ export function CronExecutions({
             <SheetTitle>Schedule execution</SheetTitle>
             <SheetDescription>
               Recorded attempt #{selected?.execution.id} · observed{" "}
-              {date(selected?.observedAt)}. Started attempts without a terminal
-              record may still be running or may have been interrupted.
+              <Time value={selected?.observedAt} />. Started attempts without a
+              terminal record may still be running or may have been interrupted.
             </SheetDescription>
           </SheetHeader>
           {selected ? (
@@ -342,9 +350,13 @@ export function CronExecutions({
                 <dt>Target</dt>
                 <dd>{selected.execution.target}</dd>
                 <dt>Scheduled</dt>
-                <dd>{date(selected.execution.scheduled_at)}</dd>
+                <dd>
+                  <Time value={selected.execution.scheduled_at} />
+                </dd>
                 <dt>Started</dt>
-                <dd>{date(selected.execution.started_at)}</dd>
+                <dd>
+                  <Time value={selected.execution.started_at} />
+                </dd>
                 <dt>Start delay</dt>
                 <dd>
                   {elapsed(
@@ -354,9 +366,11 @@ export function CronExecutions({
                 </dd>
                 <dt>Finished</dt>
                 <dd>
-                  {selected.execution.ended_at == null
-                    ? "Completion not recorded"
-                    : date(selected.execution.ended_at)}
+                  {selected.execution.ended_at == null ? (
+                    "Completion not recorded"
+                  ) : (
+                    <Time value={selected.execution.ended_at} />
+                  )}
                 </dd>
                 <dt>Duration</dt>
                 <dd>{elapsed(selected.execution.duration_ms)}</dd>

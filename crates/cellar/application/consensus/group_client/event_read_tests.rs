@@ -5,7 +5,7 @@ use crate::application::event_stream::{self, DeliveryError, ErrorCode};
 use crate::application::Output;
 
 fn reply(result: anyhow::Result<serde_json::Value>) -> anyhow::Result<RpcData> {
-    let Output::Rpc(response) = event_stream::broker::reply(result)? else {
+    let Output::Rpc(response) = event_stream::broker::reply(result, false)? else {
         anyhow::bail!("expected RPC response");
     };
     Ok(response)

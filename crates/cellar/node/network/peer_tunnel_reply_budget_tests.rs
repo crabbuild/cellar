@@ -241,6 +241,7 @@ async fn rpc_reply_bytes_return_unknown_capacity_refusal_over_the_real_tunnel() 
                         RpcControl {
                             reservation: None,
                             request_id: None,
+                            capacity_handoff: false,
                             authority: None,
                             deadline_ms: None,
                         },

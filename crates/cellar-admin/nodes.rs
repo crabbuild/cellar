@@ -98,21 +98,17 @@ pub(crate) async fn action(
     let result = client
         .node_action(&node, &request.generation, request.action)
         .await;
-    if let Some(operation) = &mut operation {
-        console.audit.finish(
-            operation,
-            if result
-                .as_ref()
-                .is_ok_and(|value| value.get("propagation").is_some())
-            {
-                "accepted"
-            } else if result.is_ok() {
-                "succeeded"
-            } else {
-                "outcome_unknown"
-            },
-        )?;
-    }
+    let result = match &mut operation {
+        Some(operation) => {
+            let status = match &result {
+                Ok(value) if value.get("propagation").is_some() => "accepted",
+                Ok(_) => "succeeded",
+                Err(error) => crate::audit::failed(error),
+            };
+            console.audit.record(operation, status, result)
+        }
+        None => result,
+    };
     match result {
         Ok(result) => Ok(Json(json!({"result":result,"operation":operation}))),
         Err(error) => Ok(Json(
@@ -199,17 +195,27 @@ pub(crate) async fn retirement(
         audit = Some(operation);
     }
     let result = client.retirement(&node, &principal.id, request).await;
-    if let Some(operation) = &mut audit {
-        console.audit.finish(
-            operation,
-            if result.is_ok() {
+    let result = match &mut audit {
+        Some(operation) => {
+            // One attempt can have taken several steps, so the error of its last
+            // step says nothing about the ones before it.
+            let status = if result.is_ok() {
                 "succeeded"
             } else {
                 "outcome_unknown"
-            },
-        )?;
+            };
+            console.audit.record(operation, status, result)
+        }
+        None => result,
+    };
+    match (result, audit) {
+        (Ok(state), _) => Ok(Json(state)),
+        (Err(error), None) => Err(error.into()),
+        // An error status would say that nothing was sent.
+        (Err(error), operation) => Ok(Json(
+            json!({"error":error.to_string(),"operation":operation}),
+        )),
     }
-    Ok(Json(result?))
 }
 
 fn hex_digest(bytes: &[u8]) -> String {

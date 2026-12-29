@@ -32,7 +32,9 @@ import {
   Nothing,
   Status,
   CopyValue,
+  Time,
 } from "@/components/console-ui"
+import { ChangeTarget } from "@/components/confirm-dialog"
 import { useSession } from "@/lib/session"
 import {
   eventRequest,
@@ -43,7 +45,18 @@ import {
   exact,
   cleanupPending,
   receiptResult,
+  unproven,
+  useMissedReply,
 } from "@/lib/events"
+
+/** A time in milliseconds, as the event API sends it: a decimal string. */
+export function EventTime({ value }: { value: string | null | undefined }) {
+  if (!value || !/^\d+$/.test(value)) return <>Not observed</>
+  const ms = BigInt(value)
+  // Later than any date the browser can show.
+  if (ms > 8_640_000_000_000_000n) return <>{exact(value)} ms</>
+  return <Time value={Number(ms)} fallback="Not observed" />
+}
 
 export function EventMetrics({
   items,
@@ -85,6 +98,7 @@ export function EventNotice({ children }: { children: ReactNode }) {
 export function EventReview({
   title,
   description,
+  facts,
   children,
   pending,
   onCancel,
@@ -93,6 +107,8 @@ export function EventReview({
 }: {
   title: string
   description: string
+  /** What the change reaches, beside the fleet. */
+  facts: [string, ReactNode][]
   children?: ReactNode
   pending: boolean
   valid?: boolean
@@ -107,11 +123,12 @@ export function EventReview({
         if (!open && !pending) onCancel()
       }}
     >
-      <AlertDialogContent className="max-h-[calc(100svh-2rem)] overflow-y-auto">
+      <AlertDialogContent className="confirm-dialog">
         <AlertDialogHeader>
           <AlertDialogTitle>{title}</AlertDialogTitle>
           <AlertDialogDescription>{description}</AlertDialogDescription>
         </AlertDialogHeader>
+        <ChangeTarget facts={facts} />
         {children}
         <Field>
           <FieldLabel htmlFor="event-reason">Reason</FieldLabel>
@@ -163,40 +180,37 @@ export function EventOutcome({
   const accepted =
     cleanupPending(verified ? check.data : reply?.result) ||
     (!verified && reply?.operation?.status === "accepted")
-  const unknown =
-    !verified &&
-    (reply?.failure ||
-      (reply?.operation
-        ? !["succeeded", "accepted"].includes(reply.operation.status)
-        : reply?.result == null))
+  // Only a change that never went out ends in an error. A lost reply has an ID.
+  const refused = !reply || Boolean(reply.refused)
+  const unknown = !refused && !verified && unproven(reply)
+  const failure = verified ? undefined : (error?.message ?? reply?.failure)
   return (
     <div className="space-y-3" aria-live="polite">
       <Alert
         variant={
-          !verified && (error || reply?.failure) ? "destructive" : "default"
+          refused || (!verified && reply.failure) ? "destructive" : "default"
         }
       >
-        {unknown || error ? <AlertCircle /> : <CheckCircle2 />}
+        {refused || unknown ? <AlertCircle /> : <CheckCircle2 />}
         <AlertTitle>
-          {unknown
-            ? "Outcome needs verification"
-            : error
-              ? "Request could not be verified"
+          {refused
+            ? "The change was not made"
+            : unknown
+              ? "Outcome needs verification"
               : accepted
                 ? "Change accepted · cleanup in progress"
                 : "Change confirmed"}
         </AlertTitle>
         <AlertDescription>
-          {accepted
-            ? "The owning cell accepted the request. Check the receipt until cleanup reaches its terminal state."
-            : verified
-              ? "The owning cell confirmed the durable receipt."
-              : (error?.message ??
-                reply?.failure ??
-                (reply?.replayed
+          {failure ??
+            (accepted
+              ? "The owning cell accepted the request. Check the receipt until cleanup reaches its terminal state."
+              : verified
+                ? "The owning cell confirmed the durable receipt."
+                : reply?.replayed
                   ? "This operation was already recorded. It was not dispatched again."
-                  : "The owning cell returned a durable receipt."))}
-          {id && (
+                  : "The owning cell returned a durable receipt.")}
+          {id && !refused && (
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <code className="break-all">{id}</code>
               <CopyValue value={id} />
@@ -222,7 +236,7 @@ export function EventOutcome({
         </AlertDescription>
       </Alert>
       {check.error && check.variables === id && (
-        <Feedback error={check.error}>{null}</Feedback>
+        <Feedback query={check}>{null}</Feedback>
       )}
       {check.data !== undefined && check.variables === id && (
         <JsonView value={check.data} />
@@ -320,7 +334,7 @@ export function EventAudit({
             </Button>
           </form>
           {lookup.variables === operation.trim() && (
-            <Feedback loading={lookup.isPending} error={lookup.error}>
+            <Feedback query={lookup}>
               {lookup.isSuccess && (
                 <>
                   <Status
@@ -360,7 +374,7 @@ export function EventAudit({
                 Load history
               </Button>
             </div>
-            <Feedback loading={read.isPending} error={read.error}>
+            <Feedback query={read}>
               {read.data &&
                 (read.data.records.length ? (
                   <div className="divide-y rounded-lg border">
@@ -410,11 +424,12 @@ function ResumeSourceCleanup({
   receipt: unknown
 }) {
   const { token, session } = useSession()
-  const { fleet = "" } = useParams()
+  const { fleet = "", id: scope = "" } = useParams()
   const allowed =
     session.grants[fleet]?.includes("operate") &&
     session.grants[fleet]?.includes("data_write")
   const [review, setReview] = useState(false)
+  const missed = useMissedReply(fleet, `Event source ${scope}`)
   const write = useMutation({
     mutationFn: async () => {
       const value = receipt as Record<string, unknown>
@@ -442,7 +457,10 @@ function ResumeSourceCleanup({
         true
       )
     },
-    onSuccess: () => setReview(false),
+    onSuccess: (reply) => {
+      missed(reply)
+      setReview(false)
+    },
   })
   if (
     !cleanupPending(receipt) ||
@@ -474,7 +492,7 @@ function ResumeSourceCleanup({
             if (!open && !write.isPending) setReview(false)
           }}
         >
-          <AlertDialogContent className="max-h-[calc(100svh-2rem)] overflow-y-auto">
+          <AlertDialogContent className="confirm-dialog">
             <AlertDialogHeader>
               <AlertDialogTitle>
                 Resume recorded source destruction?
@@ -486,6 +504,7 @@ function ResumeSourceCleanup({
                 does not start a new destruction operation.
               </AlertDialogDescription>
             </AlertDialogHeader>
+            <ChangeTarget facts={[["Cell", scope]]} />
             <AlertDialogFooter>
               <AlertDialogCancel disabled={write.isPending || !allowed}>
                 Cancel

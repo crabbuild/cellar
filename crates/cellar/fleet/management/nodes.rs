@@ -1,6 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 use super::*;
+use crate::operator_cell::transport;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -40,6 +41,42 @@ impl FleetClient {
         generation: &str,
         action: NodeAction,
     ) -> Result<Value> {
+        let response = self
+            .node_request(node, generation, action)
+            .await
+            .map_err(unsent)?
+            .send()
+            .await
+            .map_err(|error| transport(error, &format!("reach node {node}"), &[]))?;
+        crate::peer_auth::validate_response(response.headers())?;
+        let status = response.status();
+        let text = crate::operator_cell::bounded_reply(response, 1024 * 1024).await?;
+        let value: Value = serde_json::from_str(&text)?;
+        if status.is_success() {
+            return value
+                .get("result")
+                .cloned()
+                .ok_or_else(|| anyhow!("node response has no result"));
+        }
+        let error = anyhow!(value["error"]
+            .as_str()
+            .unwrap_or("node management request failed")
+            .to_owned());
+        Err(if crate::refusal::proven(&value) {
+            FailedChange::Refused.with(error)
+        } else {
+            error
+        })
+    }
+
+    /// Proves that the node still is the one that the caller saw, and signs the
+    /// action for it. Nothing of the action is sent yet.
+    async fn node_request(
+        &self,
+        node: &str,
+        generation: &str,
+        action: NodeAction,
+    ) -> Result<reqwest::RequestBuilder> {
         ensure!(valid_node_id(node), "invalid node ID");
         let lease = crate::fleet::live_node_lease(&self.bucket, node)
             .await?
@@ -68,31 +105,13 @@ impl FleetClient {
             generation: generation.into(),
             action,
         })?;
-        let response = auth
-            .sign(
-                http.post(format!("http://{}{path}", lease.addr))
-                    .body(payload.clone()),
-                "POST",
-                path,
-                &payload,
-                node,
-            )?
-            .send()
-            .await?;
-        crate::peer_auth::validate_response(response.headers())?;
-        let status = response.status();
-        let text = crate::operator_cell::bounded_reply(response, 1024 * 1024).await?;
-        let value: Value = serde_json::from_str(&text)?;
-        ensure!(
-            status.is_success(),
-            "{}",
-            value["error"]
-                .as_str()
-                .unwrap_or("node management request failed")
-        );
-        value
-            .get("result")
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("node response has no result"))
+        auth.sign(
+            http.post(format!("http://{}{path}", lease.addr))
+                .body(payload.clone()),
+            "POST",
+            path,
+            &payload,
+            node,
+        )
     }
 }

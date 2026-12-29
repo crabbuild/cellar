@@ -1,7 +1,219 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 use super::*;
-use cellar_container::unkernel::{CommandTimeout, OutputChunk};
+use cellar_container::unkernel::{
+    CommandTimeout, GuestProcess, GuestTcp, ManagedSession, OutputChunk, Terminal, WindowSize,
+};
+
+struct Sdk(Arc<Fixture>);
+
+impl Application for Sdk {
+    fn supports_cell(&self, class: &str) -> bool {
+        self.0.supports_cell(class)
+    }
+
+    fn create_cell(&self, _: Context, _: &CellIdentity) -> Result<Arc<dyn Cell>> {
+        Ok(Arc::new(Activation {
+            fixture: self.0.clone(),
+            connection: Mutex::default(),
+        }))
+    }
+
+    fn invoke(self: Arc<Self>, ctx: Context, event: Invocation) -> HandlerFuture<Output> {
+        Application::invoke(self.0.clone(), ctx, event)
+    }
+}
+
+// Hold only the process, stream and private VM between two fetches. Neither
+// the event Context nor its provider authority may escape the first fetch.
+struct Activation {
+    fixture: Arc<Fixture>,
+    connection: Mutex<Option<(ManagedSession, GuestProcess, GuestTcp)>>,
+}
+
+impl Cell for Activation {
+    fn invoke(self: Arc<Self>, ctx: Context, event: Invocation) -> HandlerFuture<Output> {
+        Box::pin(async move {
+            let phase = match &event {
+                Invocation::Fetch(request) => request.url.rsplit('/').next(),
+                _ => None,
+            };
+            match phase {
+                Some("sdk-console-readonly") => {
+                    let session = self
+                        .fixture
+                        .provider
+                        .sandbox(&ctx, "observe")
+                        .await?
+                        .session(Duration::from_secs(8))
+                        .await?;
+                    let attachment = session.console(&ctx).await?;
+                    ensure!(attachment.write_input(&ctx, b"ignored").await.is_err());
+                    ensure!(attachment.resize(&ctx, 34, 80).await.is_err());
+                    attachment.read(&ctx).await?;
+                    drop(attachment);
+                    session.abort().await?;
+                }
+                Some("sdk-terminal") => {
+                    let live = self
+                        .fixture
+                        .provider
+                        .sandbox(&ctx, "terminal")
+                        .await?
+                        .session(Duration::from_secs(8))
+                        .await?;
+                    let console = live.console(&ctx).await?;
+                    ensure!(live.console(&ctx).await.is_err());
+                    let size = WindowSize::new(90, 27)?.pixels(900, 540)?;
+                    let pipe = live.spawn(&ctx, ["true"]).await?;
+                    ensure!(!pipe.is_terminal() && pipe.resize_window(&ctx, size).await.is_err());
+                    ensure!(pipe.wait(&ctx).await? == 0);
+                    let script = r#"stty -echo
+                        echo "term=$TERM"
+                        stty size
+                        echo ready
+                        read line
+                        stty size
+                        echo "received=$line" >&2
+                        printf 'cellar-console-probe\n' >/dev/console"#;
+                    let pty = live
+                        .terminal_with(
+                            &ctx,
+                            ["sh", "-ec", script],
+                            Terminal::new(size).term("vt100")?,
+                        )
+                        .await?;
+                    ensure!(pty.is_terminal() && pty.stderr(&ctx).await?.is_empty());
+                    let mut bytes = Vec::new();
+                    while !bytes.ends_with(b"ready\r\n") {
+                        let part = pty.stdout(&ctx).await?;
+                        ensure!(!part.is_empty() && bytes.len() + part.len() < 1024);
+                        bytes.extend(part);
+                    }
+                    ensure!(bytes == b"term=vt100\r\n27 90\r\nready\r\n");
+                    pty.resize_window(&ctx, WindowSize::new(115, 34)?).await?;
+                    pty.write_stdin(&ctx, b"hello\n").await?;
+                    bytes.clear();
+                    loop {
+                        let part = pty.stdout(&ctx).await?;
+                        if part.is_empty() {
+                            break;
+                        }
+                        ensure!(bytes.len() + part.len() < 1024);
+                        bytes.extend(part);
+                    }
+                    ensure!(bytes == b"34 115\r\nreceived=hello\r\n");
+                    ensure!(pty.wait(&ctx).await? == 0);
+                    let (tail, dropped) = console.read(&ctx).await?;
+                    let marker = b"cellar-console-probe";
+                    ensure!(dropped == 0 && tail.windows(marker.len()).any(|w| w == marker));
+                    ensure!(console.resize(&ctx, 0, 107).await.is_err());
+                    ensure!(console.write_input(&ctx, &[0; 4097]).await.is_err());
+                    console.resize(&ctx, 31, 107).await?;
+                    // The pinned base image attaches a shell to hvc0. Prove
+                    // delivery via a second process so tty echo cannot pass.
+                    console
+                        .write_input(&ctx, b"printf delivered >/tmp/console-marker\n")
+                        .await?;
+                    let script = r#"i=0
+                        while [ $i -lt 40 ]; do
+                            if [ -f /tmp/console-marker ] && [ "$(cat /tmp/console-marker)" = delivered ] &&
+                               [ "$(stty size </dev/console)" = '31 107' ]; then exit 0; fi
+                            i=$((i+1))
+                            sleep 0.05
+                        done
+                        stty size </dev/console
+                        cat /tmp/console-marker
+                        exit 1"#;
+                    let check = live.spawn(&ctx, ["sh", "-ec", script]).await?;
+                    let out = check.stdout(&ctx).await?;
+                    let err = check.stderr(&ctx).await?;
+                    ensure!(
+                        check.wait(&ctx).await? == 0,
+                        "console check failed {out:?} {err:?}"
+                    );
+                    ensure!(!live.quiescent());
+                    drop(console);
+                    ensure!(live.quiescent());
+                    live.abort().await?;
+                }
+                Some("sdk-connect") => {
+                    let live = self
+                        .fixture
+                        .provider
+                        .sandbox(&ctx, "persistent")
+                        .await?
+                        .session(Duration::from_secs(8))
+                        .await?;
+                    let process = live
+                        .spawn(&ctx, ["timeout", "30", "nc", "-l", "-p", "7071"])
+                        .await?;
+                    let mut stream = live.connect_tcp(&ctx, 7071).await?;
+                    stream.write_all(&ctx, b"first").await?;
+                    *self.connection.lock().unwrap() = Some((live, process, stream));
+                }
+                Some("sdk-continue") => {
+                    let (live, process, mut stream) = self
+                        .connection
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .context("session lost between fetches")?;
+                    ensure!(!live.quiescent());
+                    stream
+                        .write_all(&ctx, b"-second")
+                        .await
+                        .context("resume guest TCP write")?;
+                    let mut data = Vec::new();
+                    while data.len() < 12 {
+                        let chunk = process
+                            .stdout(&ctx)
+                            .await
+                            .context("read both guest TCP messages from nc")?;
+                        ensure!(!chunk.is_empty());
+                        data.extend(chunk);
+                    }
+                    ensure!(data == b"first-second");
+                    process
+                        .write_stdin(&ctx, b"ack")
+                        .await
+                        .context("send acknowledgement to nc")?;
+                    // Finish both producers explicitly. Do not drop the CONNECT
+                    // relay until it delivers the response and the peer's FIN.
+                    process.close_stdin(&ctx).await.context("finish nc input")?;
+                    let mut ack = Vec::new();
+                    while ack.len() < 3 {
+                        let chunk = stream
+                            .read_chunk(&ctx)
+                            .await
+                            .context("receive acknowledgement from nc")?;
+                        ensure!(!chunk.is_empty());
+                        ack.extend(chunk);
+                    }
+                    ensure!(ack == b"ack");
+                    stream
+                        .shutdown_write(&ctx)
+                        .await
+                        .context("half-close guest TCP")?;
+                    ensure!(stream.write_all(&ctx, b"late").await.is_err());
+                    ensure!(stream
+                        .read_chunk(&ctx)
+                        .await
+                        .context("receive guest TCP EOF")?
+                        .is_empty());
+                    ensure!(process.wait(&ctx).await.context("reap nc after TCP EOF")? == 0);
+                    stream.close();
+                    ensure!(live.quiescent());
+                    live.abort().await?;
+                }
+                _ => return Cell::invoke(self.fixture.clone(), ctx, event).await,
+            }
+            Ok(Output::Http(
+                http::Response::from_json(&json!(true))?.into_http(&ctx)?,
+            ))
+        })
+    }
+}
 
 pub(super) async fn invoke(provider: &Unkernel, ctx: &Context, phase: &str) -> Result<()> {
     let bytes = vec![0, 255, 10, 0];
@@ -41,9 +253,53 @@ pub(super) async fn invoke(provider: &Unkernel, ctx: &Context, phase: &str) -> R
                 .any(|e| e.name == "result"));
             ensure!(sb.read_file("/tmp/result", input.len()).await? == input);
             ensure!(sb.generation() == 1);
-            sb.write_file("/tmp/a ' b", bytes).await?;
+            let upload = sb.write_file("/tmp/a ' b", bytes);
+            // File helpers are nested in application handlers on normal
+            // Tokio workers. Detect accidental inline storage of a complete
+            // backend before polling on the worker stack.
+            ensure!(
+                std::mem::size_of_val(&upload) <= 4096,
+                "oversized sandbox upload future"
+            );
+            upload.await?;
             ensure!(sb.generation() == 2);
             sb.hibernate().await?;
+        }
+        "sdk-live-fork" => {
+            let parent = provider.sandbox(ctx, "session-parent").await?;
+            let mut live = parent.session(Duration::from_secs(20)).await?;
+            let setup = r#"echo before >/tmp/state
+                VM_MARKER=live-fork sleep 3600 </dev/null >/dev/null 2>&1 &
+                echo $! >/tmp/pid"#;
+            let task = live.spawn(ctx, ["sh", "-ec", setup]).await?;
+            ensure!(live.fork_live(ctx, "session-child").await.is_err());
+            task.close_stdin(ctx).await?;
+            ensure!(task.wait(ctx).await? == 0);
+            let child = live.fork_live(ctx, "session-child").await?;
+            ensure!(child.generation() == 1 && !child.resident());
+            let change = live
+                .spawn(
+                    ctx,
+                    ["sh", "-ec", "kill $(cat /tmp/pid); echo after >/tmp/state"],
+                )
+                .await?;
+            ensure!(change.wait(ctx).await? == 0);
+            ensure!(live.fork_live(ctx, "session-child").await.is_err());
+            live.abort().await?;
+            let parent = provider.sandbox(ctx, "session-parent").await?;
+            ensure!(parent.generation() == 0);
+            parent.delete().await?;
+        }
+        "sdk-live-restart" => {
+            let mut child = provider.workspace(ctx, "session-child").await?;
+            ensure!(child.generation() == 1);
+            let check = r#"pid=$(cat /tmp/pid)
+                kill -0 "$pid"
+                tr '\000' '\n' <"/proc/$pid/environ" | grep -qx VM_MARKER=live-fork
+                cat /tmp/state"#;
+            let out = child.run(ctx, shell(check)).await?;
+            ensure!(out.exit_code == 0 && out.stdout == b"before\n");
+            child.delete(ctx).await?;
         }
         "sdk-batch" => {
             let mut group = provider.sandbox(ctx, "batch").await?;
@@ -52,10 +308,12 @@ pub(super) async fn invoke(provider: &Unkernel, ctx: &Context, phase: &str) -> R
                 .run_parallel(vec![shell("true"), shell("true").gateway()])
                 .await
                 .is_err());
+            // This rendezvous cannot complete if a shared session serializes
+            // the two commands or if they run in separate virtual machines.
             let outputs=group.run_parallel(vec![
                 shell("touch /tmp/first; while [ ! -e /tmp/second ]; do sleep 0.05; done; echo one").timeout(Duration::from_secs(8)),
                 shell("touch /tmp/second; while [ ! -e /tmp/first ]; do sleep 0.05; done; echo two").timeout(Duration::from_secs(8))
-            ]).await?;
+            ]).await.context("parallel sandbox rendezvous")?;
             ensure!(
                 outputs.len() == 2
                     && outputs[0].stdout == b"one\n"
@@ -76,13 +334,115 @@ pub(super) async fn invoke(provider: &Unkernel, ctx: &Context, phase: &str) -> R
                     b"payload".to_vec(),
                     5,
                 )
-                .await?;
+                .await
+                .context("one-shot TCP exchange")?;
             ensure!(
                 server.exit_code == 0 && reply == b"hello" && server.stdout == b"payload",
                 "{server:?}"
             );
             ensure!(group.generation() == 2);
-            group.delete().await?;
+            let session = group.session(Duration::from_secs(10)).await?;
+            let cat = session
+                .spawn(
+                    ctx,
+                    [
+                        "sh",
+                        "-ec",
+                        "cat > /tmp/session; cat /tmp/session; printf error >&2",
+                    ],
+                )
+                .await?;
+            ensure!(!session.quiescent());
+            ensure!(!cat.is_terminal() && cat.resize(ctx, 24, 80).await.is_err());
+            cat.write_stdin(ctx, b"one").await?;
+            cat.write_stdin(ctx, b"two").await?;
+            cat.close_stdin(ctx).await?;
+            ensure!(cat.stdout(ctx).await? == b"onetwo");
+            ensure!(cat.stderr(ctx).await? == b"error");
+            ensure!(cat.wait(ctx).await? == 0);
+            ensure!(session.terminal(ctx, ["true"], 0, 80).await.is_err());
+            let terminal = session
+                .terminal(
+                    ctx,
+                    [
+                        "sh",
+                        "-ec",
+                        "test -t 0; stty -echo; stty size; read line; stty size; echo \"$line\"",
+                    ],
+                    24,
+                    80,
+                )
+                .await?;
+            ensure!(terminal.is_terminal());
+            ensure!(terminal.resize(ctx, 40, 0).await.is_err());
+            let mut first = Vec::new();
+            while first.len() < 7 {
+                let chunk = terminal.stdout(ctx).await?;
+                ensure!(!chunk.is_empty());
+                first.extend(chunk);
+            }
+            ensure!(first == b"24 80\r\n");
+            terminal.resize(ctx, 40, 120).await?;
+            terminal.write_stdin(ctx, b"ready\n").await?;
+            let mut remaining = Vec::new();
+            loop {
+                let chunk = terminal.stdout(ctx).await?;
+                if chunk.is_empty() {
+                    break;
+                }
+                remaining.extend(chunk);
+            }
+            ensure!(remaining == b"40 120\r\nready\r\n");
+            ensure!(terminal.wait(ctx).await? == 0 && session.quiescent());
+            let server = session
+                .spawn(
+                    ctx,
+                    ["sh", "-ec", "printf 'ready' | timeout 8 nc -l -p 7010"],
+                )
+                .await?;
+            let mut stream = session.connect_tcp(ctx, 7010).await?;
+            stream
+                .write_all(ctx, b"ping")
+                .await
+                .context("first managed TCP write")?;
+            stream
+                .write_all(ctx, b"pong")
+                .await
+                .context("second managed TCP write")?;
+            let mut response = Vec::new();
+            while response.len() < 5 {
+                let chunk = stream.read_chunk(ctx).await?;
+                ensure!(!chunk.is_empty());
+                response.extend(chunk);
+            }
+            ensure!(response == b"ready");
+            stream.close();
+            let mut received = Vec::new();
+            loop {
+                let data = server.stdout(ctx).await?;
+                if data.is_empty() {
+                    break;
+                }
+                received.extend(data);
+            }
+            ensure!(received == b"pingpong" && server.wait(ctx).await? == 0);
+            ensure!(session.quiescent());
+            let mut ws = session.commit(ctx).await?;
+            ensure!(ws.generation() == 3);
+            ensure!(ws.run(ctx, shell("cat /tmp/session")).await?.stdout == b"onetwo");
+            ws.delete(ctx).await?;
+            let session = provider
+                .sandbox(ctx, "stale")
+                .await?
+                .session(Duration::from_secs(5))
+                .await?;
+            let process = session.terminal(ctx, ["cat"], 24, 80).await?;
+            let new_owner = provider.workspace(ctx, "stale").await?;
+            ensure!(process.resize(ctx, 40, 120).await.is_err());
+            ensure!(process.write_stdin(ctx, b"late").await.is_err());
+            drop(process);
+            drop(session);
+            new_owner.delete(ctx).await?;
         }
         "sdk-file" => {
             let mut file = provider.sandbox(ctx, "transfer").await?;
@@ -201,20 +561,41 @@ async fn sandbox_sdk_end_to_end() -> Result<()> {
     let image = image()?;
     let directory = tempfile::tempdir()?;
     for phases in [
-        &["sdk-stream", "sdk-errors", "sdk-file", "sdk-batch"][..],
-        &["sdk-restart", "sdk-disposable"],
+        &[
+            "sdk-stream",
+            "sdk-errors",
+            "sdk-file",
+            "sdk-live-fork",
+            "sdk-batch",
+            "sdk-terminal",
+            "sdk-connect",
+            "sdk-continue",
+        ][..],
+        &[
+            "sdk-live-restart",
+            "sdk-restart",
+            "sdk-disposable",
+            "sdk-console-readonly",
+        ],
     ] {
-        let provider = provider(image.clone(), Duration::from_secs(15))?;
+        let mut config = provider_config(image.clone(), Duration::from_secs(15))?;
+        if phases.contains(&"sdk-terminal") {
+            config = config.allow_interactive_console()?;
+        }
+        let provider = Unkernel::new(config);
         let fixture = Fixture {
             provider: provider.clone(),
             held: Arc::default(),
         };
-        let (node, address) =
-            native::start_configured(directory.path(), Arc::new(fixture), |config, _, _| {
+        let (node, address) = native::start_configured(
+            directory.path(),
+            Arc::new(Sdk(Arc::new(fixture))),
+            |config, _, _| {
                 config.runtime.handler_budget = Duration::from_secs(60);
                 config.actor.core.operation_deadline_ms = Some(70_000);
-            })
-            .await?;
+            },
+        )
+        .await?;
         let result = async {
             for phase in phases {
                 step(&address, phase).await?;

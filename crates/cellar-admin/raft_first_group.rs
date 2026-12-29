@@ -145,7 +145,7 @@ async fn submit(
             )))
         }
     };
-    let mut audit = match console.audit.begin(
+    let mut audit = match console.audit.begin_attempt(
         &format!("raft-{}-{request_id}", plan.catalog_id),
         fleet,
         &principal.id,

@@ -30,7 +30,7 @@ impl Workers {
             cpu > 0 && cpu < image.virtual_cpus() && !workers.iter().any(|(n, _)| *n == cpu),
             "invalid secondary CPU"
         );
-        let secondary = host.secondary();
+        let secondary = host.secondary(&memory);
         let worker = asyncrt::try_blocking(move || {
             let _cancel = secondary.stop.clone().drop_guard();
             image.schedule(memory, secondary, None, Some((idle, resume)), None)

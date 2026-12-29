@@ -30,6 +30,10 @@ def verify(report, seconds, growth_mib):
             or report["results"]["warm"]["provider_us"]["n"] != 120
             or usage["peak_checkpoint_bytes"] <= 0 or usage["sampled_cpu_ns"] <= 0):
         raise ValueError("incomplete guest exercise")
+    if (history.get("verified_roundtrips") != 2 * report["cells"] * history["cycles"]
+            or history.get("payload_bytes") != 65536 + 17
+            or report["results"]["prepared"].get("verified_roundtrips") != 2 * report["cells"]):
+        raise ValueError("incomplete binary round trips")
     if any(usage[k] != 0 for k in ("guests", "vcpus", "memory_bytes", "checkpoint_bytes",
                                     "cpu_interruptions", "refusals")):
         raise ValueError("unreleased or refused guest resources")

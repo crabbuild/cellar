@@ -101,6 +101,7 @@ struct Peers {
     seals: Barrier,
     second_sent: Arc<Notify>,
     fail_first: AtomicBool,
+    freeze_first: AtomicBool,
     stall: AtomicBool,
     entered: Semaphore,
     slots: Semaphore,
@@ -118,6 +119,9 @@ impl LogTransport for Peers {
         Box::pin(async move {
             ensure!(path == "/peer/log/seal");
             self.seals.wait().await;
+            if node == "a" && self.freeze_first.load(Ordering::Relaxed) {
+                return std::future::pending().await;
+            }
             let seal = self.stores[usize::from(node == "b")]
                 .seal(&serde_json::from_slice(&body)?)
                 .await?;
@@ -225,6 +229,7 @@ async fn parallel_tails_preserve_order_proof_and_cancellation() -> Result<()> {
                 seals: Barrier::new(2),
                 second_sent: Arc::default(),
                 fail_first: false.into(),
+                freeze_first: false.into(),
                 stall: false.into(),
                 entered: Semaphore::new(0),
                 slots: Semaphore::new(2),
@@ -290,8 +295,10 @@ async fn exercise(manager: &NodeLogManager, peers: &Peers) -> Result<()> {
     for peer in &peers.stores {
         assert_eq!(peer.load(&manager.session)?.sealed_to, 0);
     }
-    for fail in [false, true] {
+    // A member that fails or never answers leaves the other one's proof.
+    for (fail, freeze) in [(false, false), (true, false), (false, true)] {
         peers.fail_first.store(fail, Ordering::Relaxed);
+        peers.freeze_first.store(freeze, Ordering::Relaxed);
         let sealed = manager
             .gather_sealed_members(
                 &manager.session,
@@ -302,10 +309,11 @@ async fn exercise(manager: &NodeLogManager, peers: &Peers) -> Result<()> {
                 rows(),
             )
             .await?;
-        assert_eq!(sealed.complete, if fail { 1 } else { 2 });
-        assert_eq!(sealed.inconclusive, usize::from(fail));
+        assert_eq!(sealed.complete, if fail || freeze { 1 } else { 2 });
+        assert_eq!(sealed.inconclusive, usize::from(fail || freeze));
         assert_eq!(sealed.rows.finish()?.next_batch()?[&key].as_ref(), &[2]);
     }
+    peers.freeze_first.store(false, Ordering::Relaxed);
     peers.stall.store(true, Ordering::Relaxed);
     let mut beat = ClaimBeat::new();
     let pending =

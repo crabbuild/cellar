@@ -6,14 +6,8 @@ import { Field, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Progress } from "@/components/ui/progress"
 import { Feedback, JsonView, Refresh, Status } from "@/components/console-ui"
-import { EventNotice } from "@/components/event-ui"
-import {
-  useEvent,
-  exact,
-  age,
-  eventTime,
-  type Subscription,
-} from "@/lib/events"
+import { EventNotice, EventTime } from "@/components/event-ui"
+import { useEvent, exact, age, type Subscription } from "@/lib/events"
 
 export function SubscriptionDetails({
   path,
@@ -61,7 +55,7 @@ export function SubscriptionDetails({
           Inspect subscription
         </Button>
       </form>
-      <Feedback loading={data.isPending} error={data.error}>
+      <Feedback query={data}>
         {sub && (
           <>
             {lookup === selected.identity.name &&
@@ -117,15 +111,23 @@ export function SubscriptionDetails({
                     {exact(sub.lease.first)}–{exact(sub.lease.last)}
                   </dd>
                   <dt>Lease expiry</dt>
-                  <dd>{eventTime(sub.lease.expires_ms)}</dd>
+                  <dd>
+                    <EventTime value={sub.lease.expires_ms} />
+                  </dd>
                 </>
               )}
               <dt>Retry eligible</dt>
               <dd>
-                {sub.retry_at_ms === "0" ? "Now" : eventTime(sub.retry_at_ms)}
+                {sub.retry_at_ms === "0" ? (
+                  "Now"
+                ) : (
+                  <EventTime value={sub.retry_at_ms} />
+                )}
               </dd>
               <dt>Observed</dt>
-              <dd>{eventTime(sub.observation.observed_ms)}</dd>
+              <dd>
+                <EventTime value={sub.observation.observed_ms} />
+              </dd>
             </dl>
             <Refresh
               busy={data.isFetching}
