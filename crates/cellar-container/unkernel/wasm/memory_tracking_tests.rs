@@ -76,6 +76,24 @@ fn write_guest(
             ordering: None,
         }),
         Drop,
+        // At the fold boundary even a base at the end of a page
+        // reaches only the second flag. Beyond it we need the full add.
+        I32Const(4095),
+        I64Const(-1),
+        I64Store(MemArg {
+            offset: 12 * 4096 + 4088,
+            align: 0,
+            target: MemArgTarget::Memory(0),
+            ordering: None,
+        }),
+        I32Const(4095),
+        I64Const(-1),
+        I64Store(MemArg {
+            offset: 13 * 4096 + 4095,
+            align: 0,
+            target: MemArgTarget::Memory(0),
+            ordering: None,
+        }),
         I32Const(65536),
         I32Const(0),
         I32Const(0),
@@ -183,6 +201,7 @@ fn dirty_and_full_captures_agree_across_cow_siblings_and_reuse() -> Result<()> {
         host::read(&fa, 0, 12)?,
         [1, 1, 0, 1, 0, 1, 1, 0, 1, 1, 1, 1]
     );
+    assert_eq!(host::read(&fa, 12, 4)?, [0, 1, 1, 1]);
     assert_eq!(host::read(&a, 10 * PAGE, 8)?, 42u64.to_le_bytes());
     assert_eq!(host::read(&a, 11 * PAGE, 1)?, [20]);
     assert_eq!(host::read(&b, 4093, 8)?, [17; 8]);
@@ -257,6 +276,9 @@ fn paired_store_marks_cover_unaligned_writes_and_preserve_neighbors() -> Result<
         host::read(&flags, 0, 12)?,
         [1, 1, 0, 1, 0, 1, 1, 0, 0, 0, 1, 1]
     );
+    assert_eq!(host::read(&flags, 12, 4)?, [1, 1, 1, 1]);
+    assert_eq!(host::read(&ram, 14 * PAGE - 9, 8)?, [255; 8]);
+    assert_eq!(host::read(&ram, 15 * PAGE - 2, 8)?, [255; 8]);
     let changed = compare(&mut tracker, &ram, &flags, &[], 0)?;
     assert_ne!(base, changed);
     Ok(())
