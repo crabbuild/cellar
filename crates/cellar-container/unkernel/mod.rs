@@ -13,6 +13,8 @@ pub mod component;
 pub use command::{CommandTimeout, OutputChunk};
 mod durable;
 #[cfg(feature = "unkernel-wasmtime")]
+mod exchange;
+#[cfg(feature = "unkernel-wasmtime")]
 mod gateway;
 #[cfg(feature = "unkernel-wasmtime")]
 pub use gateway::{Gateway, NetworkStats};
@@ -127,6 +129,8 @@ pub struct Config {
     #[cfg(feature = "unkernel-wasmtime")]
     checkpoint_key: Option<[u8; 32]>,
     #[cfg(feature = "unkernel-wasmtime")]
+    template_exchange: bool,
+    #[cfg(feature = "unkernel-wasmtime")]
     workspace_idle: Duration,
     #[cfg(feature = "unkernel-wasmtime")]
     template_memory: Arc<template_memory::Budget>,
@@ -196,6 +200,8 @@ impl Config {
             gateways: BTreeMap::new(),
             #[cfg(feature = "unkernel-wasmtime")]
             checkpoint_key: None,
+            #[cfg(feature = "unkernel-wasmtime")]
+            template_exchange: false,
             #[cfg(feature = "unkernel-wasmtime")]
             workspace_idle: Duration::from_secs(30),
             #[cfg(feature = "unkernel-wasmtime")]

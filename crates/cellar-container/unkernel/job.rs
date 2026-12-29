@@ -274,6 +274,18 @@ pub struct Snapshot {
 
 #[cfg(feature = "unkernel-wasmtime")]
 impl Snapshot {
+    pub(super) fn check_owner(&self, provider: &Unkernel, context: &Context) -> Result<()> {
+        let current = Arc::downgrade(&cellar::asyncrt::services());
+        let domain: std::sync::Weak<dyn Send + Sync> = current;
+        ensure!(
+            self.host.ptr_eq(&Arc::downgrade(&provider.host))
+                && self.domain.ptr_eq(&domain)
+                && context.identity() == Some(&self.identity),
+            Validation
+        );
+        Ok(())
+    }
+
     pub(super) fn bind(
         provider: &Unkernel,
         context: &Context,
@@ -533,14 +545,7 @@ impl Unkernel {
         };
         #[cfg(feature = "unkernel-wasmtime")]
         let restore = if let Some(snapshot) = restored {
-            let current = Arc::downgrade(&cellar::asyncrt::services());
-            let domain: std::sync::Weak<dyn Send + Sync> = current;
-            ensure!(
-                snapshot.host.ptr_eq(&Arc::downgrade(&self.host))
-                    && snapshot.domain.ptr_eq(&domain)
-                    && context.identity() == Some(&snapshot.identity),
-                Validation
-            );
+            snapshot.check_owner(self, context)?;
             Some(snapshot.saved.clone())
         } else {
             None

@@ -56,7 +56,7 @@ impl Unkernel {
         let (saved, _) = checkpoint::load(&self.host.config, context, &db, &artifact, None).await?;
         authority.check(context)?;
         ensure!(lookup(&db, name)? == artifact, "workspace template changed");
-        Template::from_snapshot(self, Snapshot::bind(self, context, saved)?)
+        Template::from_snapshot(self, Snapshot::bind(self, context, saved)?, false)
     }
 
     /// Drop a durable template reference. Already loaded handles remain usable.

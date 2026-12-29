@@ -157,6 +157,19 @@ Remote effects can survive failure.
 Do not keep guest network clients, cached DNS results or credentials in
 templates. See the [restart and revocation test](tests/support/gateway_resume.rs).
 
+For offline sharing, enable [`Config::trusted_template_exchange`](unkernel/exchange/mod.rs)
+only in trusted setup code.
+
+| Operation | Boundary |
+| --- | --- |
+| `export_kwsnap1` | Returns replayable plaintext guest RAM. Keep it private. |
+| `import_kwsnap1` | Binds a template to the current cell. Pin its SHA-256 digest independently through a trusted publisher. Never accept the digest and file together from a tenant. |
+
+Use raw KWSNAP1 from the pinned one-CPU Wasmtime kernel with the base
+initramfs, matching RAM, default console and idle vsock. Disks, mounts,
+networking, open TTYs, queued input and other devices are refused.
+Use authenticated Cellar checkpoints for durable recovery.
+
 ## Hibernation and retention
 
 Idle guests retire after 30 seconds by default, on slot pressure or at the
