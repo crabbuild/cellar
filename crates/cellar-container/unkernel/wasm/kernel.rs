@@ -118,7 +118,8 @@ impl Image {
     /// Optimize a single-CPU guest for long computations with infrequent
     /// snapshots. Skip store instrumentation and scan RAM on each checkpoint.
     /// Restore copies the saved pages. Use the same private cache precautions
-    /// as for `compile_cached`. The first compile can take longer.
+    /// as for `compile_cached`. The first compile can take longer. This uses
+    /// the same reduced debug metadata as [`Self::compile_cached_serial`].
     pub fn compile_cached_compute(bytes: &[u8], directory: &std::path::Path) -> Result<Self> {
         Self::load(bytes, Some(directory), 1, Profile::Compute)
     }
@@ -272,7 +273,12 @@ impl Image {
         if profile == Profile::Serial || compute {
             config
                 .parallel_compilation(false)
-                .cranelift_opt_level(wasmtime::OptLevel::Speed);
+                .cranelift_opt_level(wasmtime::OptLevel::Speed)
+                // Retain trap frames but omit the rewritten kernel's PC map.
+                .generate_address_map(false);
+            // Windows requires native unwind tables.
+            #[cfg(not(target_os = "windows"))]
+            config.native_unwind_info(false);
         } else {
             config.cranelift_opt_level(wasmtime::OptLevel::None);
         }
@@ -302,13 +308,6 @@ impl Image {
         } else {
             None
         };
-        if profile == Profile::Serial {
-            // Keep function-level traps, but avoid building a PC-to-source
-            // map for the rewritten kernel. Windows requires unwind tables.
-            config.generate_address_map(false);
-            #[cfg(not(target_os = "windows"))]
-            config.native_unwind_info(false);
-        }
         config.cache(cache.clone());
         let engine = Engine::new(&config)?;
         // A hardware guest must never consume the portable profile's rewrite.
