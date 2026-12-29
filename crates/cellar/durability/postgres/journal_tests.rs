@@ -187,3 +187,47 @@ async fn ambiguous_peer_win_is_reconciled_before_reopening() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn grouped_wal_round_trips_at_the_inline_boundary() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let mut owner = Journal::claim(store.clone(), "", "db", 1, true).await?;
+    owner.begin_snapshot()?;
+    owner
+        .replace(owner.put(vec![1]).await?, position(0))
+        .await?;
+    let mut previous = position(0);
+    for len in [INLINE_LIMIT, INLINE_LIMIT + 1] {
+        let bytes = vec![42; len as usize];
+        let piece = Piece::of(&bytes)?;
+        let end = Position {
+            ticket: previous.ticket + 4,
+            flushed: Lsn(previous.flushed.0 + len),
+        };
+        let group = Group {
+            wal: Wal {
+                start: previous.flushed,
+                end,
+                pieces: vec![piece.clone()],
+            },
+            inline: bytes.clone(),
+        };
+        owner.append(group).await?;
+        let loaded = Journal::load(store.clone(), "", "db").await?;
+        let group = loaded.tail().last().unwrap();
+        group.wal.validate(previous)?;
+        assert_eq!(loaded.end(), Some(end));
+        if len == INLINE_LIMIT {
+            assert_eq!(group.inline, bytes);
+            assert!(matches!(
+                store.head(&loaded.path(&piece)?).await,
+                Err(Error::NotFound { .. })
+            ));
+        } else {
+            assert!(group.inline.is_empty());
+            assert_eq!(loaded.get(&piece).await?, bytes);
+        }
+        previous = end;
+    }
+    Ok(())
+}

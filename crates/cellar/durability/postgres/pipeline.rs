@@ -95,7 +95,15 @@ impl Controller {
     /// against the actual captured bytes and every transaction still commits
     /// synchronously. A large individual transaction can use the archive.
     pub fn limit(&self, under_pressure: bool) -> usize {
-        let budget = if under_pressure { 4000 } else { 8000 };
+        // When publication is slower than a short SQL batch, forcing
+        // smaller batches under pressure adds more publications to the
+        // bottleneck. Use up to one publication interval, still capped
+        // by the normal execution budget and the independent WAL limit.
+        let budget = if under_pressure {
+            self.publish.clamp(4000, 8000)
+        } else {
+            8000
+        };
         (budget / self.per_request.max(1))
             .min(super::fleet::PEER_BYTES / self.bytes_per_request.max(1))
             .clamp(1, CAPACITY as u64) as usize
@@ -277,6 +285,19 @@ mod tests {
             sizing.sample(200, 2, 400, 500);
         }
         assert_eq!(sizing.limit(false), CAPACITY);
+    }
+
+    #[test]
+    fn slow_publication_can_fill_a_bounded_group_under_pressure() {
+        for (cost, expected) in [(500, 2), (6000, 3), (9000, 4), (100000, 4)] {
+            let mut sizing = Controller::default();
+            sizing.sample(8000, 4, cost, 16 * 1024);
+            assert_eq!(sizing.limit(true), expected);
+            assert_eq!(sizing.limit(false), 4);
+        }
+        let mut large = Controller::default();
+        large.sample(8000, 4, 9000, 4 * super::super::fleet::PEER_BYTES);
+        assert_eq!(large.limit(true), 1);
     }
 
     #[test]

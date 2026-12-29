@@ -90,9 +90,9 @@ Use separate migration directories for the two SQL dialects.
    crosses segment boundaries and includes intervening PostgreSQL records.
 4. The [journal](../../crates/cellar/durability/postgres/journal.rs) stores
    immutable pieces, then conditionally advances one head for the SQL scope.
-   Small ranges travel in the head. Older windows link to hashed objects.
+   The head embeds up to 8 KiB per group and links older windows.
    Each new activation claims a new head version, fencing stale publishers.
-   Standalone hosts use the local object store for the same protocol.
+   Standalone hosts use the local object store.
 5. For groups up to 128 KiB, the [fleet path](../../crates/cellar/durability/postgres/fleet.rs)
    can prove writes through an eligible log epoch. The
    output gate rechecks that grant. A lost grant requires archive proof.
@@ -105,11 +105,11 @@ Use separate migration directories for the two SQL dialects.
    suffix before a new generation claims the database. A gap, a mismatched
    boundary or an incompatible engine prevents recovery.
 
-The owner uses execution and publication times to choose how many requests
-to gather. Queue age and recent WAL volume cap bursts already waiting.
-The fleet size check uses the actual captured WAL bytes. A completed
-proof ends the wait. Each transaction keeps its own result and ticket.
-Failed publication fences the speculative suffix, including reads.
+The owner estimates group size from SQL execution time and WAL volume.
+Under pressure, the estimated SQL budget rises from 4 to 8 ms as publication
+slows. A completed proof ends gathering. The fleet checks actual WAL bytes.
+Each transaction keeps its own result and ticket. Failed publication fences
+the speculative suffix, including reads.
 
 Archive cleanup yields to SQL traffic and file synchronization between
 objects. Shutdown waits for the current operation. A later sweep can
