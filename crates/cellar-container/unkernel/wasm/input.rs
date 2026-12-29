@@ -63,13 +63,21 @@ impl Input {
     }
 
     pub(in crate::unkernel) fn private(files: Vec<(String, Vec<u8>)>) -> Result<Self> {
+        ensure!(files.len() <= 128, Validation);
+        let mut aliases = Vec::new();
         let mut budget = share::MAX;
         let mut entries = Vec::new();
         for (name, bytes) in files {
             budget = budget.checked_sub(bytes.len()).ok_or(Validation)?;
-            // A guest path is always relative. A leading slash is reserved
-            // for a symbolic link record in the cell's private SQLite tree.
-            if let Some(link) = name.strip_prefix('/') {
+            // SQLite can return aliases before their primary names.
+            if let Some(record) = name.strip_prefix("//") {
+                let (link, target) = record.split_once("//").ok_or(Validation)?;
+                ensure!(
+                    bytes.is_empty() && tree::valid(link) && tree::valid(target),
+                    Validation
+                );
+                aliases.push((link.to_owned(), target.to_owned()));
+            } else if let Some(link) = name.strip_prefix('/') {
                 let file = tree::symlink(String::from_utf8(bytes)?).map_err(|_| Validation)?;
                 entries.push((link.to_string(), file));
             } else if let Some(dir) = name.strip_suffix('/') {
@@ -80,7 +88,7 @@ impl Input {
             }
         }
         Ok(Self {
-            files: Arc::new(Mutex::new(tree::build(entries, false)?)),
+            files: Arc::new(Mutex::new(tree::reload(entries, aliases)?)),
             writable: true,
             create: true,
             live: false,
@@ -105,17 +113,8 @@ impl Input {
 
     pub(in crate::unkernel) fn contents(&self) -> Result<Vec<(String, Vec<u8>)>> {
         ensure!(self.create, Validation);
-        let mut files = self.files.lock().unwrap();
-        std::mem::take(&mut *files)
-            .into_iter()
-            .filter(|(name, _)| !name.is_empty())
-            .map(|(name, file)| match file {
-                File::Directory => Ok((format!("{name}/"), Vec::new())),
-                File::Symlink(target) => Ok((format!("/{name}"), target.into_bytes())),
-                File::Private(data) => Ok((name, data)),
-                _ => anyhow::bail!(Validation),
-            })
-            .collect()
+        let files = std::mem::take(&mut *self.files.lock().unwrap());
+        tree::records(files)
     }
 }
 
@@ -169,7 +168,7 @@ const QT_SYMLINK: u8 = 0x02;
 fn qtype(files: &Files, id: usize) -> u8 {
     if tree::is_dir(files, id) {
         QT_DIR
-    } else if matches!(files[id - 1].1, File::Symlink(_)) {
+    } else if matches!(files[tree::inode(files, id) - 1].1, File::Symlink(_)) {
         QT_SYMLINK
     } else {
         0
@@ -278,6 +277,7 @@ impl Server {
         let directory = self.input.files.clone();
         let mut files = directory.lock().unwrap();
         let writable = self.input.writable;
+        let node = tree::inode(&files, id);
         let ty = qtype(&files, id);
         let dir = ty == QT_DIR;
         match kind {
@@ -301,7 +301,7 @@ impl Server {
                             return Ok(());
                         }
                     }
-                    qid(out, dest, qtype(&files, dest));
+                    qid(out, tree::inode(&files, dest), qtype(&files, dest));
                 }
                 if !input.0.is_empty() {
                     return Err(INVALID);
@@ -332,16 +332,16 @@ impl Server {
                         } else {
                             0o100444
                         },
-                        files[id - 1].1.len().map_err(|_| 5u32)? as u64,
+                        files[node - 1].1.len().map_err(|_| 5u32)? as u64,
                     )
                 };
                 out.extend(0x7ffu64.to_le_bytes());
-                qid(out, id, ty);
+                qid(out, node, ty);
                 for v in [mode, 0, 0] {
                     out.extend(v.to_le_bytes());
                 }
                 for v in [
-                    1,
+                    tree::links(&files, node),
                     0,
                     len,
                     4096,
@@ -375,7 +375,7 @@ impl Server {
                 if !input.0.is_empty() || dir {
                     return Err(INVALID);
                 }
-                let File::Symlink(target) = &files[id - 1].1 else {
+                let File::Symlink(target) = &files[node - 1].1 else {
                     return Err(INVALID);
                 };
                 if target.len() + 9 > self.limit {
@@ -394,15 +394,15 @@ impl Server {
                     return Err(READ_ONLY);
                 }
                 if flags & 0o1000 != 0 {
-                    share::change(&mut files, id - 1, 0, None).map_err(|_| 5u32)?;
+                    share::change(&mut files, node - 1, 0, None).map_err(|_| 5u32)?;
                 }
-                qid(out, id, ty);
+                qid(out, node, ty);
                 out.extend(0u32.to_le_bytes());
             }
             116 if !dir => {
                 // Tread
                 let (offset, count) = input.range(self.limit)?;
-                let bytes = files[id - 1].1.read(offset, count).map_err(|_| 5u32)?;
+                let bytes = files[node - 1].1.read(offset, count).map_err(|_| 5u32)?;
                 out.extend((bytes.len() as u32).to_le_bytes());
                 out.extend(bytes);
             }
@@ -419,6 +419,15 @@ impl Server {
                 self.fids.insert(fid, child);
                 qid(out, child, 0);
                 out.extend(0u32.to_le_bytes());
+            }
+            70 if self.input.create && dir => {
+                // Tlink takes a directory fid, a source fid and a bare name.
+                let source = *self.fids.get(&input.word()?).ok_or(NOT_FOUND)?;
+                let name = input.text()?;
+                if !input.0.is_empty() {
+                    return Err(INVALID);
+                }
+                tree::link(&mut files, id, source, name)?;
             }
             72 if self.input.create && dir => {
                 let name = input.text()?;
@@ -464,7 +473,7 @@ impl Server {
                 if input.0.len() != count {
                     return Err(INVALID);
                 }
-                share::change(&mut files, id - 1, offset, Some(input.0)).map_err(|_| 28u32)?;
+                share::change(&mut files, node - 1, offset, Some(input.0)).map_err(|_| 28u32)?;
                 out.extend((count as u32).to_le_bytes());
             }
             26 if writable && !dir => {
@@ -478,7 +487,7 @@ impl Server {
                 }
                 share::change(
                     &mut files,
-                    id - 1,
+                    node - 1,
                     usize::try_from(len).map_err(|_| INVALID)?,
                     None,
                 )
@@ -486,7 +495,7 @@ impl Server {
             }
             50 if writable && !dir => {
                 input.word()?;
-                files[id - 1].1.sync().map_err(|_| 5u32)?;
+                files[node - 1].1.sync().map_err(|_| 5u32)?;
             }
             40 if dir => {
                 // Treaddir
@@ -500,7 +509,7 @@ impl Server {
                         break;
                     }
                     let ty = qtype(&files, i + 1);
-                    qid(&mut entries, i + 1, ty);
+                    qid(&mut entries, tree::inode(&files, i + 1), ty);
                     entries.extend((i as u64 + 1).to_le_bytes());
                     entries.push(match ty {
                         QT_DIR => 4,

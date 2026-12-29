@@ -250,3 +250,129 @@ fn directory_mutations_preserve_qids_and_committed_tree() -> Result<()> {
     assert_eq!(loaded.contents()?, vec![("b/".into(), vec![])]);
     Ok(())
 }
+
+#[test]
+fn hard_links_share_io_and_survive_rename_replacement_and_unlink() -> Result<()> {
+    let input = Input::private(vec![("a".into(), b"hi".to_vec())])?;
+    let mut server = Server::new(input.clone());
+    server.bind(1, ROOT).unwrap();
+    server.bind(2, 1).unwrap();
+    let mut send = |op, payload: &[u8]| exchange(&mut server, op, payload);
+    let link = b"\x01\0\0\0\x02\0\0\0\x01\0b";
+    assert_eq!(send(70, link)?, frame(71, &[]));
+    assert_eq!(send(70, link)?, frame(7, &17u32.to_le_bytes()));
+    let b = send(110, b"\x01\0\0\0\x03\0\0\0\x01\0\x01\0b")?;
+    let stat = send(24, b"\x02\0\0\0\xff\xff\0\0\0\0\0\0")?;
+    assert_eq!(&stat[15..28], &b[9..]);
+    assert_eq!(&stat[40..48], &2u64.to_le_bytes());
+    let listing = send(40, b"\x01\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0")?;
+    assert_eq!(&listing[11..24], &listing[36..49]);
+    assert_eq!(
+        send(118, b"\x03\0\0\0\0\0\0\0\0\0\0\0\x02\0\0\0ok")?[4],
+        119
+    );
+    let read = b"\x02\0\0\0\0\0\0\0\0\0\0\0\x02\0\0\0";
+    assert_eq!(send(116, read)?, frame(117, b"\x02\0\0\0ok"));
+    // Renaming onto a second name for the same inode preserves both names.
+    assert_eq!(send(74, b"\x01\0\0\0\x01\0a\x01\0\0\0\x01\0b")?[4], 75);
+    assert_eq!(send(76, b"\x01\0\0\0\x01\0a\0\0\0\0")?[4], 77);
+    assert_eq!(send(116, read)?, frame(117, b"\x02\0\0\0ok"));
+    assert_eq!(send(70, b"\x01\0\0\0\x03\0\0\0\x01\0c")?[4], 71);
+    let mut saved = input.contents()?;
+    saved.sort();
+    assert_eq!(
+        saved,
+        vec![("//c//b".into(), vec![]), ("b".into(), b"ok".to_vec())]
+    );
+    let next = Input::private(saved)?;
+    {
+        let mut files = next.files.lock().unwrap();
+        let owner = tree::walk(&files, ROOT, "b").unwrap();
+        let alias = tree::walk(&files, ROOT, "c").unwrap();
+        assert_eq!(tree::inode(&files, alias), owner);
+        let d = tree::create(&mut files, ROOT, "d", File::Private(vec![1])).unwrap();
+        tree::rename(&mut files, d, ROOT, "b").unwrap();
+        assert_eq!(tree::links(&files, owner), 1);
+    }
+    let mut records = next.contents()?;
+    records.sort();
+    assert_eq!(
+        records,
+        vec![("b".into(), vec![1]), ("c".into(), b"ok".to_vec())]
+    );
+    Ok(())
+}
+
+#[test]
+fn hard_links_cannot_escape_grants_form_cycles_or_double_charge_data() -> Result<()> {
+    for record in [
+        "//b//absent",
+        "//b//dir",
+        "//b//b",
+        "//b//a//other",
+        "//../b//a",
+        "//a//a",
+    ] {
+        assert!(Input::private(vec![
+            ("a".into(), vec![]),
+            ("dir/".into(), vec![]),
+            (record.into(), vec![])
+        ])
+        .is_err());
+    }
+    assert!(Input::private(vec![("a".into(), vec![]), ("//b//a".into(), vec![1])]).is_err());
+    assert!(Input::private(vec![("//b//c".into(), vec![]), ("//c//b".into(), vec![])]).is_err());
+    let mut frozen = Server::new(Input::new([("a".into(), Bytes::new())])?);
+    frozen.bind(1, ROOT).unwrap();
+    frozen.bind(2, 1).unwrap();
+    assert_eq!(
+        exchange(&mut frozen, 70, b"\x01\0\0\0\x02\0\0\0\x01\0b")?,
+        frame(7, &READ_ONLY.to_le_bytes())
+    );
+    let input = Input::private(vec![("full".into(), vec![0; share::MAX])])?;
+    {
+        let mut files = input.files.lock().unwrap();
+        assert!(tree::link(&mut files, ROOT, ROOT, "cycle").is_err());
+        for i in 1..128 {
+            tree::link(&mut files, ROOT, i, &format!("alias{i}")).unwrap();
+        }
+        assert_eq!(tree::link(&mut files, ROOT, 1, "extra"), Err(28));
+        assert_eq!(tree::links(&files, 1), 128);
+        share::change(&mut files, 0, 0, Some(b"x"))?;
+        assert!(share::change(&mut files, 0, share::MAX, Some(b"x")).is_err());
+    }
+    let saved = input.contents()?;
+    assert_eq!(
+        saved.iter().map(|(_, b)| b.len()).sum::<usize>(),
+        share::MAX
+    );
+    assert_eq!(Input::private(saved)?.contents()?.len(), 128);
+    Ok(())
+}
+
+#[test]
+fn detached_link_fids_cannot_resurrect_an_unlinked_file() -> Result<()> {
+    let input = Input::private(vec![("/a".into(), b"../opaque".to_vec())])?;
+    let mut server = Server::new(input.clone());
+    server.bind(1, ROOT).unwrap();
+    server.bind(2, 1).unwrap();
+    let link = b"\x01\0\0\0\x02\0\0\0\x01\0b";
+    assert_eq!(exchange(&mut server, 70, link)?, frame(71, &[]));
+    let walk = exchange(&mut server, 110, b"\x01\0\0\0\x03\0\0\0\x01\0\x01\0b")?;
+    assert_eq!(walk[9], QT_SYMLINK);
+    for name in *b"ab" {
+        let mut request = *b"\x01\0\0\0\x01\0a\0\0\0\0";
+        request[6] = name;
+        assert_eq!(exchange(&mut server, 76, &request)?, frame(77, &[]));
+    }
+    assert_eq!(
+        exchange(&mut server, 22, &3u32.to_le_bytes())?,
+        frame(23, b"\x09\0../opaque")
+    );
+    assert_eq!(
+        exchange(&mut server, 70, link)?,
+        frame(7, &NOT_FOUND.to_le_bytes())
+    );
+    assert!(input.contents()?.is_empty());
+    Ok(())
+}

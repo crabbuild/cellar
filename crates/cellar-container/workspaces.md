@@ -135,12 +135,13 @@ Use relative paths for nested files. For a writable tree use `Unkernel::run_shar
 The cell publishes at most 128 entries and 8 MiB after a successful command
 and unmount.
 
-Paths allow 32 components. Empty directories persist. Removed entries count until unmount. Concurrent generation changes prevent publication.
+Paths allow 32 components. Empty directories persist. Removed entries count
+until unmount. Concurrent generation changes prevent publication.
 
-Private shares persist symbolic links as up to 4095 bytes of UTF-8 per target,
-charged to the share. Linux resolves them in the guest namespace. A link may
-point outside the share inside that guest. Cellar never follows it on the host.
-Hard links and special files are unsupported.
+- Private symbolic links cost up to 4095 UTF-8 bytes per target. Linux can
+  resolve them outside the share inside the guest. Cellar never follows them.
+- Hard links to private files or symlinks share one payload. Each name counts
+  toward the entry limit. Host grants exclude links and special files.
 
 On Unix, `Job::host_files` accepts an open directory and explicit existing
 regular file names. The host pins each descriptor before launch.

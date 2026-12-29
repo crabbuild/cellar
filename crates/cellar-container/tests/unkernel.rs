@@ -462,6 +462,11 @@ impl Cell for Root {
                         ("cd /mnt/input; mkdir links; ln -s ../report links/latest; mv links renamed", 0),
                         ("cd /mnt/input; rm renamed/latest; exit 7", 7),
                         ("cd /mnt/input; test -L renamed/latest; test $(readlink renamed/latest) = ../report; test $(cat renamed/latest) = retained; rm renamed/latest; rmdir renamed", 0),
+                        ("cd /mnt/input; mkdir refs; ln report refs/a; printf shared >refs/a; test $(cat report) = shared; ln refs/a refs/b", 0),
+                        ("cd /mnt/input; test $(stat -c %h report) = 3; test $(stat -c %i refs/a) = $(stat -c %i report); rm report; mv refs moved", 0),
+                        ("cd /mnt/input; printf failed >moved/a; rm moved/b; exit 7", 7),
+                        ("cd /mnt/input; test $(cat moved/b) = shared; test $(stat -c %h moved/a) = 2; rm moved/a; printf final >moved/b", 0),
+                        ("cd /mnt/input; test ! -e report; test $(cat moved/b) = final; test $(stat -c %h moved/b) = 1", 0),
                     ] {
                         let out = self
                             .0

@@ -34,6 +34,44 @@ fn resolve(files: &Files, path: &str) -> Reply<usize> {
         .ok_or(ENOENT)
 }
 
+// Fids name directory entries. Reads, writes and QIDs name inodes.
+// A hard link always points directly to a data slot and cannot form a chain.
+pub(super) fn inode(files: &Files, id: usize) -> usize {
+    if id != 0 {
+        if let File::HardLink(target) = files[id - 1].1 {
+            return target;
+        }
+    }
+    id
+}
+
+pub(super) fn links(files: &Files, node: usize) -> u64 {
+    if is_dir(files, node) {
+        return 1;
+    }
+    files
+        .iter()
+        .enumerate()
+        .filter(|(i, (name, _))| !name.is_empty() && inode(files, i + 1) == node)
+        .count() as u64
+}
+
+fn linkable(files: &Files, node: usize) -> bool {
+    node != 0 && matches!(files[node - 1].1, File::Private(_) | File::Symlink(_))
+}
+
+pub(super) fn link(files: &mut Files, dir: usize, source: usize, name: &str) -> Reply<()> {
+    let node = inode(files, source);
+    if !linkable(files, node) {
+        return Err(1); // EPERM
+    }
+    if links(files, node) == 0 {
+        return Err(ENOENT);
+    }
+    create(files, dir, name, File::HardLink(node))?;
+    Ok(())
+}
+
 pub(super) fn is_dir(files: &Files, id: usize) -> bool {
     id == 0 || matches!(files[id - 1].1, File::Directory)
 }
@@ -100,6 +138,46 @@ pub(super) fn build(mut files: Files, infer: bool) -> Result<Files> {
         }
     }
     Ok(files)
+}
+
+// SQLite keys for aliases are //name//target. Empty components cannot
+// occur in guest paths. Metadata occupies a bounded key and no file bytes.
+pub(super) fn reload(mut files: Files, aliases: Vec<(String, String)>) -> Result<Files> {
+    for (name, target) in aliases {
+        let node = resolve(&files, &target).map_err(|_| Validation)?;
+        ensure!(linkable(&files, node), Validation);
+        files.push((name, File::HardLink(node)));
+    }
+    build(files, false)
+}
+
+pub(super) fn records(files: Files) -> Result<Vec<(String, Vec<u8>)>> {
+    // Promote a surviving name when the original was removed or replaced.
+    // Keep detached slots for open fids until this final unmount.
+    let mut primary = vec![None; files.len()];
+    let mut entries = Vec::new();
+    for (i, (name, _)) in files.iter().enumerate() {
+        if name.is_empty() {
+            continue;
+        }
+        let node = inode(&files, i + 1);
+        let key = &mut primary[node - 1];
+        if let Some(target) = key {
+            entries.push((format!("//{name}//{target}"), Vec::new()));
+        } else {
+            *key = Some(name.clone());
+        }
+    }
+    for ((_, file), name) in files.into_iter().zip(primary) {
+        let Some(name) = name else { continue };
+        entries.push(match file {
+            File::Directory => (format!("{name}/"), Vec::new()),
+            File::Symlink(target) => (format!("/{name}"), target.into_bytes()),
+            File::Private(data) => (name, data),
+            _ => anyhow::bail!(Validation),
+        });
+    }
+    Ok(entries)
 }
 
 pub(super) fn symlink(target: String) -> Reply<File> {
@@ -170,6 +248,9 @@ pub(super) fn rename(files: &mut Files, source: usize, dir: usize, name: &str) -
     }
     let replaced = resolve(files, &dest).ok();
     if let Some(id) = replaced {
+        if inode(files, source) == inode(files, id) {
+            return Ok(());
+        }
         removable(files, id, is_dir(files, source))?;
     }
     // Check every descendant before publishing any part of the rename.
