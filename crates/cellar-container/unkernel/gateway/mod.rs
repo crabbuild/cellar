@@ -5,6 +5,7 @@
 mod domain;
 mod guest;
 pub(super) use guest::{down, ready};
+mod inspect;
 mod link;
 mod policy;
 mod services;

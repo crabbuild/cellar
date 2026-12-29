@@ -387,13 +387,11 @@ async fn fetch(compute: &Unkernel, context: &Context) -> anyhow::Result<Vec<u8>>
 }
 ```
 
-DHCP sets up IPv4. Guest DNS answers locally. Routes require a matching IP,
-transport and port. Use `allow_tcp_v6` or `allow_udp_v6` for IPv6 upstreams.
-Verify TLS in Linux. Avoid open proxies.
+DHCP sets up IPv4 and DNS locally. Route by IP, transport and port (`allow_tcp_v6` or `allow_udp_v6` for IPv6).
+For rotating IPs use `allow_tcp_dns(alias, hostname, port, &ips)` or `allow_udp_dns`. New flows require an allowed IP from a trusted resolver. Open sockets stay pinned.
 
-For rotating IPs use `allow_tcp_dns(alias, hostname, port, &ips)` or `allow_udp_dns`.
-Each new flow requires an allowed IP in the host resolver's answer.
-Existing sockets stay pinned. Use a trusted resolver.
+On pinned TCP routes, `allow_tls_sni(name, address)` checks visible SNI before connecting. Verify TLS in Linux. Inner ECH names and encrypted headers remain opaque.
+`allow_http_host(name, address)` accepts one bodyless GET or HEAD with an exact Host per connection. Both require the first flight within 16 KiB. Avoid open proxies.
 
 `revoke_gateway(scope)` cancels active drivers and blocks reuse on this
 provider, including after restore. Remote effects can survive revocation.

@@ -28,6 +28,11 @@ pub(super) enum Destination {
         relay: String,
         target: SocketAddr,
     },
+    Inspected {
+        address: SocketAddr,
+        name: String,
+        tls: bool,
+    },
     Public {
         fqdn: String,
         port: u16,
@@ -46,6 +51,7 @@ impl Destination {
         let (hostname, port, allowed) = match self {
             Self::Wisp { .. } => return Err(io::ErrorKind::PermissionDenied.into()),
             Self::Fixed(socket) => return Ok(socket),
+            Self::Inspected { .. } => return Err(io::ErrorKind::PermissionDenied.into()),
             Self::Public { fqdn, port } => {
                 let lookup = tokio::net::lookup_host((fqdn.as_str(), port));
                 let mut answers = asyncrt::timeout(Duration::from_secs(2), lookup)
@@ -97,6 +103,34 @@ impl Default for Gateway {
 }
 
 impl Gateway {
+    /// Pin a TCP destination and require its exact TLS ClientHello server name.
+    /// The guest remains responsible for authenticating the server. The policy
+    /// cannot inspect encrypted HTTP headers or inner ECH names.
+    pub fn allow_tls_sni(self, name: &str, address: SocketAddr) -> Result<Self> {
+        self.inspected(name, address, true)
+    }
+
+    /// Allow one GET or HEAD with this exact HTTP Host on each connection.
+    /// No body, protocol upgrade, tunnelling or persistent requests.
+    pub fn allow_http_host(self, name: &str, address: SocketAddr) -> Result<Self> {
+        self.inspected(name, address, false)
+    }
+
+    fn inspected(self, name: &str, address: SocketAddr, tls: bool) -> Result<Self> {
+        Self::validate(address)?;
+        let canonical = cellar_egress::Host::parse(name)?;
+        self.insert(
+            name,
+            address.port(),
+            Protocol::Tcp,
+            Destination::Inspected {
+                name: canonical.as_str().into(),
+                address,
+                tls,
+            },
+        )
+    }
+
     /// Enable a rotating public DNS destination on one TCP port. A leading
     /// *. grants subdomains only. The host resolver is trusted. For private
     /// networks, use explicit pins. This cannot enforce HTTP Host or TLS SNI.

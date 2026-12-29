@@ -27,9 +27,12 @@ pub(super) async fn invoke(
     let digest = format!("{:x}", Sha256::digest(body()));
     let command = format!(
         r#"if nslookup refused.test >/dev/null 2>&1; then exit 7; fi
+printf 'GET /invalid HTTP/1.1\r\nHost: other.test:{tcp}\r\n\r\n' | nc -w 1 checked.test {tcp} >/dev/null 2>&1 || :
+printf 'GET /invalid HTTP/1.1\r\nHost: secure.test:{tcp}\r\n\r\n' | nc -w 1 secure.test {tcp} >/dev/null 2>&1 || :
 i=0
 while [ "$i" -lt {CONNECTIONS} ]; do
-    wget -T 15 -qO /tmp/block http://mirror.test:{tcp}/block-$i
+    if [ "$((i % 2))" = 0 ]; then host=mirror.test; else host=checked.test; fi
+    wget -T 15 -qO /tmp/block http://$host:{tcp}/block-$i
     test "$(stat -c %s /tmp/block)" = {BYTES}
     echo "{digest}  /tmp/block" | sha256sum -c - >/dev/null
     i=$((i+1))
@@ -56,7 +59,7 @@ printf passed"#
             && after.udp_flows > prior.udp_flows
             && after.leases > prior.leases
             && after.dns_queries > prior.dns_queries
-            && after.denied > prior.denied
+            && after.denied >= prior.denied + 3
             && after.limited == prior.limited
             && after.bytes_received == prior.bytes_received + received
             && after.bytes_sent > prior.bytes_sent + 5 * DATAGRAMS,
@@ -130,7 +133,9 @@ async fn long_connection(listener: &TcpListener) -> Result<()> {
 async fn pressure(image: Arc<Image>, bind: &str, endurance: bool) -> Result<()> {
     let listener = TcpListener::bind(bind).await?;
     let socket = UdpSocket::bind(bind).await?;
-    let gateway = Gateway::default().limits(16, 10 << 20, 10 << 20)?;
+    let gateway = Gateway::default().limits(16, 10 << 20, 10 << 20)?
+        .allow_http_host("checked.test", listener.local_addr()?)?
+        .allow_tls_sni("secure.test", listener.local_addr()?)?;
     let gateway = match (listener.local_addr()?, socket.local_addr()?) {
         (SocketAddr::V4(tcp), SocketAddr::V4(udp)) => gateway
             .allow_tcp("mirror.test", tcp)?
