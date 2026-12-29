@@ -154,18 +154,13 @@ losing the reservation. Separately publish 10,000 service boots with TLS
 preflight, read all 40 partitions independently and verify a targeted lookup
 in each. These trials open no listeners.
 
-Use the [manual workflow](../../.github/workflows/discovery-scale.yml) or an
-isolated host for the larger checks. The first walks 8,192 committed group
-histories across 1,000 registered nodes with cold range pages and in-memory
-storage. It also removes a physical birth and requires inventory to fail.
-This measures catalog work alone.
+Run `python3 tools/multi-raft/discovery_scale.py --loopback` on an isolated
+host or use the [manual workflow](../../.github/workflows/discovery-scale.yml).
+This includes both catalog trials and a cold inventory walk over 8,192
+histories on 1,000 nodes. Removing a physical birth must invalidate inventory.
+Run live trials last to avoid exhausting ports.
 
-The loopback suite includes both catalog trials. Run the live trials last because thousands of
-listeners and their short-lived connections can exhaust local ports.
-
-```sh
-python3 tools/multi-raft/discovery_scale.py --loopback
-```
+### Mixed fleets on loopback
 
 The final trials combine 1,024 services with 16 managed registrations, force
 a service rejoin and repair two groups. Check every local generation against
@@ -178,10 +173,8 @@ Add `--loopback` to include the smaller live trials too. Reserve at least
 10,000 available loopback ports in 17000–31999 outside the ephemeral range
 and allow headroom for simultaneous connections and open file descriptors.
 
-This case tests discovery only. Use the [diagnostics workflow](../../.github/workflows/discovery-scale.yml)
-profile with overflow checks and debug assertions. Record startup failures
-separately from convergence and verify every directed observation within
-its partition. Compare trust freshness with recent inbound traffic.
+Use the workflow profile below. Track startup failures, trust freshness,
+inbound traffic and directed peer coverage separately.
 
 ```sh
 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
@@ -189,6 +182,12 @@ CARGO_PROFILE_TEST_OPT_LEVEL=1 CARGO_PROFILE_TEST_DEBUG_ASSERTIONS=true \
 CARGO_PROFILE_TEST_OVERFLOW_CHECKS=true CARGO_INCREMENTAL=0 \
 python3 tools/multi-raft/discovery_scale.py --extended-loopback
 ```
+
+Both mixed discovery trials replace one remote service after convergence.
+Change the certificate, process and addresses under the same reservation.
+Check the new endpoint through a separate catalog client before starting
+the successor. Require the original listener to stop and all observers
+to converge again with the new publication epoch.
 
 The loopback cases use independent signing keys, trust polls, mutual TLS and Foca timers.
 Require a fresh, matching catalog revision and recent inbound traffic at

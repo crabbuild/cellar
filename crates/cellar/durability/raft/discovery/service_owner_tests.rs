@@ -494,6 +494,7 @@ async fn mixed(count: u128, partitions: u16) -> Result<()> {
     let mut members = Vec::new();
     let mut groups = BTreeMap::<u16, BTreeSet<NodeId>>::new();
     let mut next_port = 17_000u16;
+    let mut candidate = None;
     groups
         .entry(cut.discovery_partition(managed.local))
         .or_default()
@@ -524,6 +525,11 @@ async fn mixed(count: u128, partitions: u16) -> Result<()> {
             .or_default()
             .insert(node);
         let owner = FleetDiscoveryListener::new(&catalog, node, boot, reg.process, tls)?;
+        if candidate.is_none()
+            && cut.discovery_partition(node) != cut.discovery_partition(managed.local)
+        {
+            candidate = Some((members.len(), reg));
+        }
         members.push((Arc::new(owner), socket));
     }
     ensure!(
@@ -532,13 +538,8 @@ async fn mixed(count: u128, partitions: u16) -> Result<()> {
     );
     ensure!(groups.len() == usize::from(partitions) && groups.values().all(|g| g.len() > 1));
     let managed_id = managed.local;
-    let remote = *groups
-        .iter()
-        .find(|(p, _)| **p != cut.discovery_partition(managed_id))
-        .unwrap()
-        .1
-        .first()
-        .unwrap();
+    let (slot, mut replacement) = candidate.context("no remote service")?;
+    let remote = replacement.reservation.spec.node;
     let resolved = catalog.resolve_service(remote, TIMEOUT).await?.unwrap();
     ensure!(resolved.partition != cut.discovery_partition(managed_id) && resolved.node == remote);
     let trust = auth.trust_snapshot(TIMEOUT).await?;
@@ -559,89 +560,80 @@ async fn mixed(count: u128, partitions: u16) -> Result<()> {
                 asyncrt::sleep(Duration::from_millis(15)).await;
             }
         }
+        let mut retired = None;
         let check_coverage = async {
-            let start = asyncrt::mono_ms();
-            loop {
-                let mut seen = 0usize;
-                let mut fresh = 0usize;
-                let mut failures = 0u64;
-                let mut hints = 0;
-                let mut checked = 0;
-                let mut renewals = 0;
-                let mut inbound = 0;
-                let mut outbound = 0;
-                let mut phases = BTreeMap::new();
-                let mut revisions = BTreeSet::new();
-                let pages = owners
-                    .iter()
-                    .map(|o| o.page(None, 256))
-                    .chain(std::iter::once_with(|| monitors[0].page(None, 256)));
-                for (index, page) in pages.enumerate() {
-                    if index % 64 == 63 {
-                        tokio::task::yield_now().await;
-                    }
-                    let Some(page) = page? else { continue };
-                    revisions.insert(page.observed_revision);
-                    checked += usize::from(page.fresh);
-                    renewals += page.automatic_renewals;
-                    inbound += page.connection_failures.inbound_timeouts;
-                    outbound += page.connection_failures.outbound_timeouts;
-                    *phases.entry(page.phase).or_insert(0usize) += 1;
-                    let node = NodeId::new(hex::decode(page.observer)?.try_into().unwrap())?;
-                    let local = &groups[&cut.discovery_partition(node)];
-                    ensure!(
-                        page.partition == cut.discovery_partition(node)
-                            && page.partitions == partitions
-                    );
-                    ensure!(
-                        page.eligible_peers + 1 == local.len()
-                            && page.next_cursor.is_none()
-                            && page.remote_participants + local.len() == owners.len() + 1
-                    );
-                    let mut listed = BTreeSet::new();
-                    for entry in page.members {
-                        let id = NodeId::new(hex::decode(entry.node)?.try_into().unwrap())?;
-                        ensure!(
-                            local.contains(&id)
-                                && id != node
-                                && listed.insert(id)
-                                && entry.service_only == (id != managed_id)
-                        );
-                    }
-                    ensure!(listed.len() + 1 == local.len());
-                    if page.fresh && page.exchange_age_ms.is_some_and(|a| a < 30_000) {
-                        fresh += 1;
-                    }
-                    seen += page.observed_peers;
-                    failures += page.failed_connections;
-                    hints += page.proposed_refreshes;
-                }
-                let required: usize = groups.values().map(|s| s.len() * (s.len() - 1)).sum();
-                eprintln!("mixed TLS: {fresh}/{} fresh, {seen}/{required} directed observations, {failures} failed, {hints} proposed",owners.len()+1);
-                eprintln!("authority: {checked} fresh, {renewals} renewed, {inbound} inbound and {outbound} outbound timeouts, {phases:?}");
-                if fresh == owners.len() + 1
-                    && seen == required
-                    && revisions.len() == 1
-                    && revisions.contains(&catalog.read(TIMEOUT).await?.revision())
-                {
-                    ensure!(hints > 0 && managed_hints.lock().is_empty());
-                    ensure!(owners.iter().any(|o| o.next_refresh().is_some()));
+            let mut expected = resolved.clone();
+            let mut replaced_epoch = None;
+            for round in 0..2 {
+                check_mixed_coverage(
+                    &catalog,
+                    &cut,
+                    &owners,
+                    &monitors[0],
+                    managed_id,
+                    &groups,
+                    replaced_epoch,
+                )
+                .await?;
+                ensure!(managed_hints.lock().is_empty());
+                let target = catalog
+                    .resolve_service(remote, TIMEOUT)
+                    .await?
+                    .context("remote service after convergence")?;
+                ensure!(target.revision >= expected.revision);
+                expected.revision = target.revision;
+                ensure!(target == expected);
+                if round == 1 {
+                    eprintln!("verified full coverage after remote service replacement");
                     break;
                 }
+                // Publish a new process and leaf while the old listener and all
+                // its observers are still live. Resolve before starting the
+                // successor, so success cannot depend on a gossip exchange.
+                let socket = TcpListener::bind("127.0.0.1:0").await?;
+                let tls = options(&ca, socket.local_addr()?)?;
+                replacement.replaces = Some(resolved.boot);
+                replacement.process = ProcessGeneration::new([57; 16])?;
+                replacement.address.set_port(16_001);
+                let head = catalog.read(TIMEOUT).await?;
+                let req = request(&head, 1 << 80);
+                let commit = catalog
+                    .publish_discovery_service(&head, &req, &replacement, &tls, TIMEOUT)
+                    .await?;
+                retired = Some(slot);
+                replaced_epoch = Some((remote, commit.applied_revision));
+                ensure!(commit.snapshot.discovery_service_count() == cut.discovery_service_count());
+                expected.boot = ProposalId::new(req.id)?;
+                expected.address = replacement.address;
+                expected.process = replacement.process;
+                expected.discovery_certificate = tls.advertise.certificate;
+                expected.revision = commit.applied_revision;
+                let fresh = catalog
+                    .owned_client(catalog.service_domain())
+                    .resolve_service(remote, TIMEOUT)
+                    .await?
+                    .context("replacement lookup before join")?;
+                ensure!(fresh.revision >= expected.revision);
+                expected.revision = fresh.revision;
                 ensure!(
-                    asyncrt::mono_ms() - start < 180_000,
-                    "mixed convergence deadline"
+                    fresh == expected
+                        && fresh.boot != resolved.boot
+                        && fresh.discovery_certificate != resolved.discovery_certificate
                 );
-                asyncrt::sleep(Duration::from_secs(2)).await;
+                let successor = Arc::new(FleetDiscoveryListener::new(
+                    &catalog,
+                    remote,
+                    expected.boot,
+                    expected.process,
+                    tls,
+                )?);
+                owners[slot] = successor.clone();
+                let done = stop.clone();
+                tasks.push(
+                    task_domain.spawn(async move { successor.run_bound(socket, done).await })?,
+                );
+                eprintln!("verified remote replacement before gossip startup, reconverging");
             }
-            let target = catalog
-                .resolve_service(remote, TIMEOUT)
-                .await?
-                .context("remote service after convergence")?;
-            ensure!(target.revision >= resolved.revision);
-            let mut expected = resolved;
-            expected.revision = target.revision;
-            ensure!(target == expected);
             if count < 64 {
                 change_local_service(&catalog, &ca, managed_id, &monitors[0]).await?;
                 ensure!(managed_hints.lock().is_empty());
@@ -651,8 +643,22 @@ async fn mixed(count: u128, partitions: u16) -> Result<()> {
         let observed = check_coverage.await;
         shutdown.send_replace(true);
         let mut failures = BTreeMap::new();
-        for task in futures_util::future::join_all(tasks).await {
-            if let Err(error) = task? {
+        for (index, task) in futures_util::future::join_all(tasks)
+            .await
+            .into_iter()
+            .enumerate()
+        {
+            let result = task?;
+            if Some(index) == retired {
+                ensure!(
+                    result.is_err_and(|e| e
+                        .to_string()
+                        .contains("superseded or revoked discovery service")),
+                    "original service listener did not detect replacement"
+                );
+                continue;
+            }
+            if let Err(error) = result {
                 *failures.entry(error.to_string()).or_insert(0usize) += 1;
             }
         }
@@ -674,6 +680,102 @@ async fn mixed(count: u128, partitions: u16) -> Result<()> {
         .await?;
     domain.shutdown().await;
     result
+}
+
+// Both rounds require every observer on one current revision. After a
+// replacement, every observer in the remote partition must see its new epoch.
+async fn check_mixed_coverage(
+    catalog: &FleetCatalog,
+    cut: &FleetSnapshot,
+    owners: &[Arc<FleetDiscoveryListener>],
+    managed: &Monitor,
+    managed_id: NodeId,
+    groups: &BTreeMap<u16, BTreeSet<NodeId>>,
+    replacement: Option<(NodeId, u64)>,
+) -> Result<()> {
+    let start = asyncrt::mono_ms();
+    loop {
+        let mut seen = 0usize;
+        let mut fresh = 0usize;
+        let mut failures = 0u64;
+        let mut hints = 0;
+        let mut checked = 0;
+        let mut renewals = 0;
+        let mut inbound = 0;
+        let mut outbound = 0;
+        let mut phases = BTreeMap::new();
+        let mut observers = BTreeSet::new();
+        let mut revisions = BTreeSet::new();
+        let pages = owners
+            .iter()
+            .map(|o| o.page(None, 256))
+            .chain(std::iter::once_with(|| managed.page(None, 256)));
+        for (index, page) in pages.enumerate() {
+            if index % 64 == 63 {
+                tokio::task::yield_now().await;
+            }
+            let Some(page) = page? else { continue };
+            revisions.insert(page.observed_revision);
+            checked += usize::from(page.fresh);
+            renewals += page.automatic_renewals;
+            inbound += page.connection_failures.inbound_timeouts;
+            outbound += page.connection_failures.outbound_timeouts;
+            *phases.entry(page.phase).or_insert(0usize) += 1;
+            let node = NodeId::new(hex::decode(page.observer)?.try_into().unwrap())?;
+            ensure!(observers.insert(node), "duplicate discovery observer");
+            let local = &groups[&cut.discovery_partition(node)];
+            ensure!(local.contains(&node), "unpublished discovery observer");
+            ensure!(
+                page.partition == cut.discovery_partition(node)
+                    && usize::from(page.partitions) == groups.len()
+            );
+            ensure!(
+                page.eligible_peers + 1 == local.len()
+                    && page.next_cursor.is_none()
+                    && page.remote_participants + local.len() == owners.len() + 1
+            );
+            let mut listed = BTreeSet::new();
+            for entry in page.members {
+                let id = NodeId::new(hex::decode(entry.node)?.try_into().unwrap())?;
+                if let Some((_, epoch)) = replacement
+                    .filter(|&(remote, epoch)| id == remote && page.observed_revision >= epoch)
+                {
+                    ensure!(entry.epoch == epoch, "stale service on a current page");
+                }
+                ensure!(
+                    local.contains(&id)
+                        && id != node
+                        && listed.insert(id)
+                        && entry.service_only == (id != managed_id)
+                );
+            }
+            ensure!(listed.len() + 1 == local.len());
+            if page.fresh && page.exchange_age_ms.is_some_and(|a| a < 30_000) {
+                fresh += 1;
+            }
+            seen += page.observed_peers;
+            failures += page.failed_connections;
+            hints += page.proposed_refreshes;
+        }
+        let required: usize = groups.values().map(|s| s.len() * (s.len() - 1)).sum();
+        eprintln!("mixed TLS: {fresh}/{} fresh, {seen}/{required} directed observations, {failures} failed, {hints} proposed",owners.len()+1);
+        eprintln!("authority: {checked} fresh, {renewals} renewed, {inbound} inbound and {outbound} outbound timeouts, {phases:?}");
+        if fresh == owners.len() + 1
+            && seen == required
+            && revisions.len() == 1
+            && revisions.contains(&catalog.read(TIMEOUT).await?.revision())
+        {
+            ensure!(hints > 0);
+            ensure!(owners.iter().any(|o| o.next_refresh().is_some()));
+            break;
+        }
+        ensure!(
+            asyncrt::mono_ms() - start < 180_000,
+            "mixed convergence deadline"
+        );
+        asyncrt::sleep(Duration::from_secs(2)).await;
+    }
+    Ok(())
 }
 
 // Exercise the production watch projection, including an insert and delete
