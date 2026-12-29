@@ -84,6 +84,14 @@ guest loopback. The successful readiness handshake carries the request.
 The caller chooses the exact reply length. The guest port stays private.
 Request and response are each limited to 1 MiB.
 
+Use `session.fork_live(ctx, "trial").await?` on a mutable offline
+`ManagedSession` to capture its current state into a new workspace. The
+parent stays running with its changes private. Aborting it leaves the child
+intact. A detached Linux task can resume in the child on first use.
+
+Close all host process pipes and TCP handles first. Forking duplicates secrets
+and in-memory application state. Use trusted workloads.
+
 ## Try the CLI
 
 The [loopback server](../../examples/native-unkernel/sandbox.rs) runs trusted

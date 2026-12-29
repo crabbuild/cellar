@@ -232,6 +232,64 @@ impl Head {
         })
     }
 
+    // Both publication paths install the sealed parts in the same transaction
+    // as the head. A live fork has no previous child artifact to collect.
+    fn write_capture(db: &Storage, commit: &Commit) -> Result<()> {
+        let artifact = commit.artifact.as_str();
+        if commit.base.id != artifact {
+            commit.base.verify(db)?;
+            let mut insert = db.sql_cursor(
+                "INSERT INTO unkernel_workspace_deltas VALUES(?,?,?)",
+                &[
+                    artifact.into(),
+                    commit.base.id.as_str().into(),
+                    commit.bytes.clone().into(),
+                ],
+            )?;
+            ensure!(
+                insert.next_raw()?.is_none() && insert.rows_written() == 1,
+                "workspace delta not written"
+            );
+        } else {
+            for (index, data) in commit.bytes.chunks(CHUNK).enumerate() {
+                let mut insert = db.sql_cursor(
+                    "INSERT INTO unkernel_workspace_parts VALUES(?,?,?)",
+                    &[artifact.into(), (index as i64).into(), data.to_vec().into()],
+                )?;
+                ensure!(
+                    insert.next_raw()?.is_none() && insert.rows_written() == 1,
+                    "workspace part not written"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn fork_capture(&self, db: &Storage, name: &str, commit: &Commit) -> Result<Self> {
+        let child = Self {
+            name: name.into(),
+            epoch: self.epoch.clone(),
+            lease: id()?,
+            generation: 1,
+            artifact: commit.artifact.clone(),
+            retention: self.retention,
+        };
+        db.transaction_sync(|tx| {
+            let db = tx.storage();
+            self.check(db)?;
+            db.sql(
+                "INSERT INTO unkernel_workspaces VALUES(?,?,?,?,?)",
+                &child.expected(),
+            )?;
+            Self::write_capture(db, commit)?;
+            if let Some(limit) = self.retention {
+                limit.check_names(db)?;
+                limit.check_bytes(db)?;
+            }
+            Ok(child)
+        })
+    }
+
     // The compare-and-swap and reclamation run in the same transaction as
     // the chunk inserts. A failed publication leaves the old head intact.
     pub fn publish(&self, db: &Storage, commit: &Commit) -> Result<()> {
@@ -251,32 +309,7 @@ impl Head {
                 &args,
             )?;
             ensure!(rows.len() == 1, WorkspaceFenced);
-            if commit.base.id != artifact {
-                commit.base.verify(db)?;
-                let mut insert = db.sql_cursor(
-                    "INSERT INTO unkernel_workspace_deltas VALUES(?,?,?)",
-                    &[
-                        artifact.into(),
-                        commit.base.id.as_str().into(),
-                        commit.bytes.clone().into(),
-                    ],
-                )?;
-                ensure!(
-                    insert.next_raw()?.is_none() && insert.rows_written() == 1,
-                    "workspace delta not written"
-                );
-            } else {
-                for (index, data) in commit.bytes.chunks(CHUNK).enumerate() {
-                    let mut insert = db.sql_cursor(
-                        "INSERT INTO unkernel_workspace_parts VALUES(?,?,?)",
-                        &[artifact.into(), (index as i64).into(), data.to_vec().into()],
-                    )?;
-                    ensure!(
-                        insert.next_raw()?.is_none() && insert.rows_written() == 1,
-                        "workspace part not written"
-                    );
-                }
-            }
+            Self::write_capture(db, commit)?;
             Self::collect(db, &self.artifact)?;
             if let Some(limit) = self.retention {
                 limit.check_bytes(db)?;

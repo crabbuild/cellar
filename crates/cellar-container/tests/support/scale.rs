@@ -16,13 +16,22 @@ const TIMEOUT: Duration = Duration::from_secs(600);
 async fn restart_pair(image: Arc<Image>, mib: u32, phase: &str) -> Result<()> {
     let directory = tempfile::tempdir()?;
     let cores = image.virtual_cpus() as usize;
+    let timeout = match phase {
+        "gib" | "endurance" => Duration::from_secs(1800),
+        _ => TIMEOUT,
+    };
+    let large = matches!(phase, "extended" | "gib");
     for action in ["write", "recover"] {
         let provider = Unkernel::new(
             Config::wasmtime("Counter", image.clone(), Ownership::LocalChecksAndExpiry)?
-                .limits(1, mib, TIMEOUT)?
+                .limits(1, mib, timeout)?
                 .checkpoint_key([91; 32])
-                .volume_limit_mib(if phase == "extended" { 32768 } else { 512 })?
-                .volume_retention_mib(if phase == "extended" { 1024 } else { 384 })?
+                .volume_limit_mib(if large { 32768 } else { 512 })?
+                .volume_retention_mib(match phase {
+                    "gib" => 1536,
+                    "extended" => 1024,
+                    _ => 384,
+                })?
                 .resource_limits(
                     RuntimeLimits::default()
                         .max_vcpus(cores)
@@ -35,13 +44,13 @@ async fn restart_pair(image: Arc<Image>, mib: u32, phase: &str) -> Result<()> {
         };
         let (node, address) =
             native::start_configured(directory.path(), Arc::new(fixture), |config, _, _| {
-                config.runtime.handler_budget = TIMEOUT;
-                config.actor.core.operation_deadline_ms = Some(610_000);
+                config.runtime.handler_budget = timeout;
+                config.actor.core.operation_deadline_ms = Some(timeout.as_millis() as u64 + 10_000);
             })
             .await?;
         let path = format!("scale-{phase}-{action}");
         let start = std::time::Instant::now();
-        let result = step_with_timeout(&address, &path, TIMEOUT).await;
+        let result = step_with_timeout(&address, &path, timeout).await;
         let shutdown = close(node).await;
         result?;
         shutdown?;
@@ -88,7 +97,9 @@ pub(super) async fn invoke(ctx: &Context, provider: &Unkernel, phase: &str) -> R
         "disk" => disk(ctx, provider, write).await,
         "extended" => extended(ctx, provider, write).await,
         "pressure" => pressure::exercise(ctx, provider, write).await,
-        "rotation" => pressure::rotation(ctx, provider, write).await,
+        "rotation" => pressure::rotation(ctx, provider, write, Duration::from_secs(60)).await,
+        "endurance" => pressure::rotation(ctx, provider, write, Duration::from_secs(900)).await,
+        "gib" => pressure::large_dataset(ctx, provider, write).await,
         _ => parallel(ctx, provider, kind.parse()?, write).await,
     }
 }

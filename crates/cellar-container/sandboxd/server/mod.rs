@@ -244,13 +244,6 @@ pub(super) async fn serve(grants: Option<PathBuf>) -> Result<()> {
     };
     cellar::cli_output::Output::new(cellar::cli_output::Format::Text)
         .line(format_args!("{url}"))?;
-    let mut failed = None;
-    let mut proxy = Box::pin(async move {
-        match front {
-            Some(proxy) => proxy.run(addr).await,
-            None => std::future::pending::<Result<()>>().await,
-        }
-    });
     #[cfg(unix)]
     let mut termination =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -263,17 +256,30 @@ pub(super) async fn serve(grants: Option<PathBuf>) -> Result<()> {
         #[cfg(not(unix))]
         let _ = tokio::signal::ctrl_c().await;
     };
-    let outcome = node.run_until(async {
-        cellar::asyncrt::select_biased! { "a failed TLS listener must shut down the private node";
-            result=&mut proxy=>failed=Some(result),
-            _=shutdown=>(),
-        };
-        ShutdownMode::Preserve
-    })
-    .await?;
-    if let Some(result) = failed {
-        result?;
-    }
+    // Poll both futures until the node has drained AND the proxy has
+    // forwarded its final responses. Neither future owns the other's lifetime.
+    let stop = tokio_util::sync::CancellationToken::new();
+    let supervise = async {
+        let outcome = node.run_until(async {
+            cellar::asyncrt::select_biased! { "a failed TLS listener must shut down the private node";
+                _=stop.cancelled()=>(),
+                _=shutdown=>stop.cancel(),
+            }
+            ShutdownMode::Preserve
+        }).await;
+        // The node may finish independently, including on failure.
+        stop.cancel();
+        outcome
+    };
+    let proxy = async {
+        match front {
+            Some(front) => front.run(addr, &stop).await,
+            None => Ok(()),
+        }
+    };
+    let (outcome, forwarded) = futures_util::future::join(supervise, proxy).await;
+    let outcome = outcome?;
+    forwarded?;
     ensure!(
         matches!(outcome,NodeOutcome::Stopped(ref report) if report.cells_drained && !report.drain_timed_out),
         "{outcome:?}"

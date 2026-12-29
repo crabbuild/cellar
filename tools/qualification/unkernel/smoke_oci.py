@@ -99,6 +99,35 @@ def check(cli, binary, kernel, image, builder, parent, pull=False, alpine=None,
         if result != [expected]:
             raise RuntimeError(f"unexpected non-root execution: {result!r}")
 
+        # The bootstrap must never replace a distribution's own shell.
+        refused = subprocess.run(
+            [cli, "image", "build", "--from", image, "--builder", builder, "--name", "replace",
+             "--bootstrap-kernel", kernel.resolve(), "--output", root / "replace", "--json"],
+            cwd=root, capture_output=True, timeout=600,
+        )
+        if not refused.returncode or (root / "replace").exists():
+            raise RuntimeError("bootstrap overwrote the base shell")
+
+        # A scratch root has no shell for the kernel boot check. Install
+        # only the verified bootstrap binary and preserve the original CMD.
+        (context / "message").write_text("from scratch\n")
+        (context / "Dockerfile").write_text(
+            'FROM scratch\nCOPY message /message\n'
+            'CMD ["/bin/sh", "-ec", "read value </message; echo $value"]\n'
+        )
+        scratch = json.loads(subprocess.check_output(
+            [cli, "image", "build", context, "--builder", builder, "--name", "scratch",
+             "--bootstrap-kernel", kernel.resolve(), "--size-mib", "32", "--json"],
+            cwd=root, timeout=600,
+        ))
+        result = json.loads(subprocess.check_output(
+            [binary.resolve(), "oci", "run", "scratch-data", kernel.resolve(),
+             scratch["rootfs"], scratch["sha256"]], cwd=root, env=offline, timeout=180,
+        ))
+        expected["stdout"] = "from scratch\n"
+        if result != [expected]:
+            raise RuntimeError(f"unexpected scratch output: {result!r}")
+
         # Image defaults and explicit argv must both preserve the user, image
         # environment, entrypoint and working directory without shell expansion.
         cmd = ['id -u', 'id -g', 'id -G', 'pwd', 'echo "$CHECK"', 'echo "$1"']

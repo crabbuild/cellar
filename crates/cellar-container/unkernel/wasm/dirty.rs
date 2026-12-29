@@ -14,10 +14,17 @@ use wasmtime::SharedMemory;
 pub(super) const PAGES: u32 = 16;
 const SHIFT: i32 = 12;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Marks {
+    FullScan,
+    Exact,
+    Paired,
+}
+
 pub(super) fn instrument(
     body: wasmparser::FunctionBody<'_>,
     params: u32,
-    paired: bool,
+    marks: Marks,
     code: &mut wasm_encoder::CodeSection,
 ) -> Result<()> {
     let original = body.as_bytes();
@@ -75,6 +82,9 @@ pub(super) fn instrument(
                 }
                 continue;
             }
+            // Even a full-scan profile must retain the bounded-wait
+            // transformation above so cancellation can interrupt the CPU.
+            _ if marks == Marks::FullScan => continue,
             Operator::I32AtomicRmwCmpxchg { memarg }
             | Operator::I32AtomicRmw8CmpxchgU { memarg }
             | Operator::I32AtomicRmw16CmpxchgU { memarg } => {
@@ -200,7 +210,7 @@ pub(super) fn instrument(
         // Unaligned stores can span a page even with a natural alignment hint.
         // The second byte is always one, never clearing a previous mark.
         // At most two 4 KiB pages can be touched by a scalar store.
-        let pair = paired && last != 0;
+        let pair = marks == Marks::Paired && last != 0;
         for extra in [0, last]
             .into_iter()
             .take(if pair || last == 0 { 1 } else { 2 })

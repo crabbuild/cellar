@@ -94,7 +94,40 @@ async fn echo(socket: &UdpSocket) -> Result<()> {
     Ok(())
 }
 
-async fn pressure(image: Arc<Image>, bind: &str) -> Result<()> {
+pub(super) async fn heartbeat(provider: &Unkernel, ctx: &Context, port: u16) -> Result<()> {
+    let before = provider.network_stats(ctx)?;
+    let command = format!(
+        r#"(for n in 0 1 2 3 4 5 6; do
+    if [ "$n" != 0 ]; then sleep 6; fi
+    printf "%s" "$n"
+done; sleep 1) | nc -w 65 mirror.test {port}"#
+    );
+    let out = provider.run(ctx, shell(&command).gateway()).await?;
+    let after = provider.network_stats(ctx)?;
+    ensure!(out.exit_code == 0 && out.stdout == b"0123456", "{out:?}");
+    ensure!(
+        after.active_flows == 0
+            && after.tcp_connections == before.tcp_connections + 1
+            && after.bytes_sent == before.bytes_sent + 7
+            && after.bytes_received == before.bytes_received + 7,
+        "{before:?} -> {after:?}"
+    );
+    Ok(())
+}
+
+async fn long_connection(listener: &TcpListener) -> Result<()> {
+    let (mut stream, _) = listener.accept().await?;
+    let start = std::time::Instant::now();
+    for byte in b"0123456" {
+        ensure!(stream.read_u8().await? == *byte);
+        stream.write_all(&[*byte]).await?;
+    }
+    stream.shutdown().await?;
+    ensure!(start.elapsed() >= Duration::from_secs(30));
+    Ok(())
+}
+
+async fn pressure(image: Arc<Image>, bind: &str, endurance: bool) -> Result<()> {
     let listener = TcpListener::bind(bind).await?;
     let socket = UdpSocket::bind(bind).await?;
     let gateway = Gateway::default().limits(16, 10 << 20, 10 << 20)?;
@@ -134,9 +167,18 @@ async fn pressure(image: Arc<Image>, bind: &str) -> Result<()> {
     let run=async {
         let url=format!("{addr}/link-pressure-{}-{}",listener.local_addr()?.port(),socket.local_addr()?.port());
         let http=reqwest::Client::builder().timeout(Duration::from_secs(135)).build()?;
+        if endurance {
+            let request = async {
+                let response = http.get(url.replace("link-pressure-", "link-heartbeat-")).send().await?;
+                ensure!(response.status().is_success() && response.text().await? == "true");
+                Ok::<_,anyhow::Error>(())
+            };
+            tokio::time::timeout(Duration::from_secs(140),async { tokio::try_join!(long_connection(&listener),request) }).await??;
+            ensure!(provider.active_guests() == 0);
+        }
         let started=std::time::Instant::now();
         let mut waves=0u64;
-        while waves<4 || started.elapsed()<Duration::from_secs(60){
+        while waves<4 || started.elapsed()<Duration::from_secs(if endurance {600} else {60}){
             let client=async {
                 let response=http.get(&url).send().await?;
                 let status=response.status();
@@ -167,8 +209,20 @@ async fn pressure(image: Arc<Image>, bind: &str) -> Result<()> {
 async fn sustained_gateway() -> Result<()> {
     let image = kernel()?;
     let (v4, v6) = tokio::join!(
-        pressure(image.clone(), "127.0.0.1:0"),
-        pressure(image, "[::1]:0")
+        pressure(image.clone(), "127.0.0.1:0", false),
+        pressure(image, "[::1]:0", false)
+    );
+    v4?;
+    v6
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "long-lived connections followed by ten minutes of private TCP and UDP churn"]
+async fn gateway_endurance() -> Result<()> {
+    let image = kernel()?;
+    let (v4, v6) = tokio::join!(
+        pressure(image.clone(), "127.0.0.1:0", true),
+        pressure(image, "[::1]:0", true)
     );
     v4?;
     v6

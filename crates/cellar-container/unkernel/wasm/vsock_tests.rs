@@ -77,3 +77,19 @@ async fn peer_receive_shutdown_refuses_writes_but_still_delivers_reads() -> Resu
     assert!(bus.sockets.is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn framed_reads_share_packets_and_join_only_split_payloads() -> Result<()> {
+    let (mut bus, mut stream) = connection().await?;
+    assert!(stream.read(0).await?.is_empty());
+    bus.send(packet(stream.port, DATA, 0), b"headab")?;
+    bus.send(packet(stream.port, DATA, 0), b"cdtail")?;
+    bus.send(packet(stream.port, SHUTDOWN, SHUTDOWN_SEND), &[])?;
+    let header = stream.read(4).await?;
+    assert_eq!(header, &b"head"[..]);
+    assert_eq!(header.as_ptr().wrapping_add(4), stream.data.as_ptr());
+    assert_eq!(stream.read(4).await?, &b"abcd"[..]);
+    assert_eq!(stream.read(4).await?, &b"tail"[..]);
+    assert!(stream.read(1).await.is_err());
+    Ok(())
+}
