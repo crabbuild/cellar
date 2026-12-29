@@ -750,6 +750,29 @@ impl Cell for Root {
                     ensure!(denied.unwrap_err().is::<Validation>());
                     ensure!(session.running_snapshot(&context)?);
                 }
+                "task-switch" => {
+                    // Exercise fresh stores, parked tasks and register restoration
+                    // with distinct shell variables and repeated pipe hand-offs.
+                    let script = r#"worker() {
+                        i=0
+                        while [ "$i" -lt 16 ]; do
+                            value=$(printf '%s' "$1:$i" | cat)
+                            [ "$value" = "$1:$i" ] || exit 7
+                            i=$((i + 1))
+                        done
+                        echo "$value" > "/tmp/$1"
+                    }
+                    worker left & child=$!
+                    worker right
+                    wait "$child"
+                    cat /tmp/left /tmp/right"#;
+                    let out = self
+                        .0
+                        .run(&context, Job::new(["sh", "-ec", script]))
+                        .await?;
+                    ensure!(out.exit_code == 0 && out.stderr.is_empty());
+                    ensure!(out.stdout == b"left:15\nright:15\n");
+                }
                 "parallel" => {
                     let job = |data: u8| Job::new(["cat", "/tmp/data"]).file("/tmp/data", [data]);
                     let (a, b) = futures_util::join!(
@@ -1144,6 +1167,7 @@ async fn embedded_wasmtime_without_node() -> Result<()> {
         2,
         120,
         &[
+            ("task-switch", 0),
             ("parallel", 0),
             ("start", 1),
             ("job", 1),
