@@ -9,15 +9,13 @@ import {
   Check,
   Clock3,
   Database,
-  Globe,
-  MessageSquare,
   RotateCcw,
   Send,
 } from "lucide-react";
 import { languages } from "@/content/languages";
 import type { CodePanel } from "@/lib/model";
 import { useInteractive } from "./interactive";
-import { WorkPlate } from "./work-plate";
+import { RoomPath } from "./room-path";
 import { CommandSteps } from "./intro-code";
 import { LanguagePicker, useLanguage } from "./language";
 import { CodeExcerpt } from "./source-example";
@@ -211,46 +209,7 @@ export function RoomExample({ commands }: { commands: string[] }) {
               <span>Simulation</span>
               <code>/rooms/demo/ws</code>
             </div>
-            <div className="work-canvas room-path" data-connected={online}>
-              <WorkPlate
-                icon={Globe}
-                label="Browser"
-                detail={online ? "Connected" : "Offline"}
-              />
-              <WorkPlate icon={MessageSquare} label="Room" detail="demo" />
-              <WorkPlate
-                icon={Database}
-                label="SQLite"
-                detail={"count = " + count}
-              />
-              <svg className="room-links" key={count} fill="none" aria-hidden>
-                <defs>
-                  <polyline id="room-arrow" points="-3,-3 1,0 -3,3" />
-                </defs>
-                <svg viewBox="0 0 600 80" preserveAspectRatio="none">
-                  <path d="M100 74C100 2 300 2 300 74" />
-                  <path d="M300 74C300 2 500 2 500 74" />
-                </svg>
-                {[1, 3, 5].map((x) => (
-                  <circle
-                    key={x}
-                    cx={(x * 100) / 6 + "%"}
-                    cy="92.5%"
-                    r="3"
-                    fill="var(--paper)"
-                  />
-                ))}
-                {online &&
-                  [1, 2].map((x) => (
-                    <use
-                      key={x}
-                      href="#room-arrow"
-                      x={(x * 100) / 3 + "%"}
-                      y="25%"
-                    />
-                  ))}
-              </svg>
-            </div>
+            <RoomPath online={online} count={count} />
             <figcaption>
               <p role="status">
                 {!online

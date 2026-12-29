@@ -13,17 +13,22 @@ import {
   Box,
   Braces,
   ChartNetwork,
+  ClipboardCheck,
+  TableProperties,
   Cloud,
   Command,
   Database,
   FileText,
+  FolderCode,
   Play,
   Route,
   Boxes,
   FlaskConical,
   Layers,
   Library,
+  MoveHorizontal,
   Network,
+  Search,
   Server,
   Terminal,
 } from "lucide-react";
@@ -47,13 +52,19 @@ import {
   type Section,
 } from "@/lib/model";
 import "./reading-paths.css";
+import "./topics.css";
 import { GuidePath, StudyMap } from "@/components/study-map";
 import { Directory, Explorer } from "@/components/explorer";
 import { RaftLab, StorageLab, ModePicker } from "@/components/labs";
 import { languages } from "@/content/languages";
 import { LanguagePicker } from "@/components/language";
 import { SourceExamples } from "@/components/source-example";
-import { GuideFigure, RecordMap, simulations } from "@/components/visuals";
+import { GuideFigure, simulations } from "@/components/visuals";
+import {
+  RecordMap,
+  ReferenceIndex,
+  ReviewList,
+} from "@/components/topic-tools";
 import {
   PageOutline,
   MobileOutline,
@@ -207,6 +218,17 @@ const related: Record<Section, string[]> = {
   ],
   contribute: ["start/quickstart", "architecture/overview", "design"],
 };
+const catalogs: Partial<Record<Section, string>> = {
+  examples: "examples",
+  primitives: "primitives",
+  reference: "references",
+  design: "designs",
+};
+const checklists: Partial<Record<Section, string>> = {
+  deploy: "Deployment checklist",
+  operate: "Operations checklist",
+  contribute: "Contributor checklist",
+};
 const modes = ["local", "bucket", "fleet", "quorum", "s3"];
 export default async function Docs({ params }: Props) {
   const item = getItem((await params).slug);
@@ -215,6 +237,7 @@ export default async function Docs({ params }: Props) {
   const {
     scene,
     headings,
+    opening: firstChapter,
     html,
     panels,
     figure,
@@ -225,6 +248,19 @@ export default async function Docs({ params }: Props) {
   const stage = navGroups.findIndex(([, keys]) => keys.includes(section));
   const siblings = children(section);
   const landing = slug === section;
+  const catalog = landing && catalogs[section];
+  const reference = !landing && section === "reference";
+  const review = !landing && checklists[section];
+  const topics = headings.filter((h) => h.depth === 2);
+  const bodyId = firstChapter?.id === "guide" ? "api-notes" : "guide";
+  const project =
+    section === "examples" &&
+    firstChapter &&
+    source?.replace(/\/README\.md$/, "");
+  const implementation =
+    !landing &&
+    panels.length > 0 &&
+    (section === "languages" || (reference && !topics.length));
   const peers = landing
     ? siblings
     : siblings.filter((page) => page.group === item.group);
@@ -287,6 +323,8 @@ export default async function Docs({ params }: Props) {
               </a>
             </figcaption>
           </figure>
+        ) : record && reference ? (
+          <ReferenceIndex key={slug} headings={headings} expandable />
         ) : record ? (
           <RecordMap headings={headings} />
         ) : landing ? (
@@ -396,7 +434,9 @@ export default async function Docs({ params }: Props) {
   if (landing && !quickstarts) {
     chapters.push({
       id: "all-pages",
-      title: "Directory",
+      title: catalog
+        ? "Browse " + directory.length + " " + catalog
+        : "Directory",
       icon: Library,
       content: <Directory items={directory} filters={directory.length > 15} />,
     });
@@ -409,26 +449,70 @@ export default async function Docs({ params }: Props) {
       content: walkthrough,
     });
   } else if (!quickstarts) {
-    chapters.unshift({
+    chapters.splice(catalog ? 1 : 0, 0, {
       id: "walkthrough",
-      icon: visual ? Play : Boxes,
+      icon: visual ? Play : record && reference ? Search : Boxes,
       title:
-        landing && !visual
-          ? "Suggested path"
-          : visual
-            ? "Interactive example"
-            : figure || overview
-              ? "Diagram"
-              : record
-                ? "Section map"
-                : "Walkthrough",
+        record && reference
+          ? "Find a section"
+          : landing && !visual
+            ? "Suggested path"
+            : visual
+              ? "Interactive example"
+              : figure || overview
+                ? "Diagram"
+                : record
+                  ? "Section map"
+                  : "Walkthrough",
       content: walkthrough,
+    });
+  }
+  if (firstChapter) {
+    chapters.unshift({
+      id: firstChapter.id,
+      title: firstChapter.title,
+      icon: project ? Terminal : section === "build" ? TableProperties : Braces,
+      topics: firstChapter.topics,
+      content: (
+        <>
+          {section === "build" && (
+            <p className="comparison-hint">
+              <MoveHorizontal size={16} aria-hidden /> Scroll to compare all
+              columns
+            </p>
+          )}
+          <div
+            className="article-content topic-opening"
+            dangerouslySetInnerHTML={{ __html: firstChapter.html }}
+          />
+        </>
+      ),
+    });
+  } else if (reference && !record && topics.length) {
+    chapters.unshift({
+      id: "section-index",
+      title: "Find a section",
+      icon: Search,
+      content: <ReferenceIndex key={slug} headings={topics} />,
+    });
+  } else if (review && topics.length) {
+    chapters.unshift({
+      id: "review-sections",
+      title: review,
+      icon: ClipboardCheck,
+      content: <ReviewList key={slug} topics={topics} />,
     });
   }
   if (html) {
     chapters.push({
-      id: "guide",
-      title: quickstarts ? "Case study" : "Guide",
+      id: bodyId,
+      title: quickstarts
+        ? "Case study"
+        : bodyId === "api-notes"
+          ? "Troubleshooting & API"
+          : project
+            ? "Project guide"
+            : "Guide",
       icon: BookOpen,
       topics: headings,
       content: (
@@ -459,7 +543,7 @@ export default async function Docs({ params }: Props) {
     };
     // Lead language records with the working implementation. Keep the
     // counter walkthrough together before starting unrelated topics.
-    if (section === "languages" && !landing) chapters.splice(1, 0, examples);
+    if (implementation) chapters.unshift(examples);
     else if (quickstarts) chapters.splice(2, 0, examples);
     else chapters.push(examples);
   }
@@ -472,20 +556,39 @@ export default async function Docs({ params }: Props) {
       content: <Directory items={directory} />,
     });
   }
-  const toc = chapters.flatMap(({ id, title, topics = [] }) => [
-    { id, title, depth: 2 },
+  const toc = chapters.flatMap(({ id, title, icon: Icon, topics = [] }) => [
+    { id, title, depth: 2, icon: <Icon size={16} aria-hidden /> },
     ...topics.map((h) => ({ id: h.id, title: h.title, depth: h.depth + 1 })),
   ]);
   const status = section === "design" && !landing && (
-    <aside className="notice">
+    <aside className="design-record" data-status={item.kind}>
       <strong>
+        <FileText size={17} aria-hidden />
         {item.kind === "Decision"
           ? "Architecture decision"
           : item.kind + " design"}
       </strong>
-      {" · "}
+      {topics
+        .filter((h) =>
+          [
+            "decision",
+            "consequences",
+            "alternatives",
+            "guarantees",
+            "limits",
+            "open-questions",
+            "the-idea",
+            "decisions",
+          ].includes(h.id),
+        )
+        .slice(0, 3)
+        .map((h) => (
+          <a key={h.id} href={"#" + h.id}>
+            {h.title}
+          </a>
+        ))}
       <Link prefetch={false} href="/docs/operate/readiness/">
-        Check release gates
+        Release gates <ArrowRight size={14} aria-hidden />
       </Link>
     </aside>
   );
@@ -499,7 +602,7 @@ export default async function Docs({ params }: Props) {
         headings={toc}
         examples={comparable ? panels.map((p) => p.language) : []}
       >
-        <article>
+        <article data-section={section}>
           {quickstarts ? (
             <header className="docs-intro">
               <div>
@@ -537,16 +640,63 @@ export default async function Docs({ params }: Props) {
                 )}
               </nav>
               <h1>{title}</h1>
-              <p className="summary">{summary}</p>
+              {firstChapter?.lead ? (
+                <p
+                  className="summary"
+                  dangerouslySetInnerHTML={{ __html: firstChapter.lead }}
+                />
+              ) : (
+                <p className="summary">{summary}</p>
+              )}
             </>
           )}
-          {section === "primitives" && item.tags && (
-            <code className="signature">{item.tags[0]}</code>
+          {section === "primitives" && firstChapter && item.tags && (
+            <div className="primitive-api">
+              <a href="#sdk-entry-point">
+                <Braces size={17} aria-hidden /> <code>{item.tags[0]}</code>
+              </a>
+              <a href="#try-it-locally">
+                <Terminal size={15} aria-hidden /> Try it locally
+              </a>
+            </div>
           )}
-          {section === "examples" && item.tags && (
-            <div className="meta-tags">{item.tags.join(" · ")}</div>
+          {project && (
+            <div className="project-path">
+              <a href={repo + "/tree/" + sha + "/" + project}>
+                <FolderCode size={17} aria-hidden />
+                {project}
+                <ArrowUpRight size={14} aria-hidden />
+              </a>
+              {item.tags?.join(" · ")}
+            </div>
           )}
           {status}
+          {implementation && (
+            <nav
+              className="implementation-links"
+              aria-label="Skip code examples"
+            >
+              <a href="#walkthrough">
+                <Boxes size={16} aria-hidden /> Walkthrough
+              </a>
+              <a href="#guide">
+                <BookOpen size={16} aria-hidden /> Read the guide
+              </a>
+            </nav>
+          )}
+          {section === "durability" && (
+            <nav className="mode-links" aria-label="Write models">
+              {modes.map((m) => (
+                <a
+                  key={m}
+                  href={href("durability/" + m)}
+                  aria-current={mode === m ? "page" : undefined}
+                >
+                  {m === "s3" ? "S3" : m[0].toUpperCase() + m.slice(1)}
+                </a>
+              ))}
+            </nav>
+          )}
           <MobileOutline />
           {chapters.map(({ id, alias, title, icon: Icon, content }) => (
             <section
@@ -570,26 +720,13 @@ export default async function Docs({ params }: Props) {
                     }
                   />
                 )}
-                {id === "guide" && /class="reading-(more|block)/.test(html) && (
+                {id === bodyId && /class="reading-(more|block)/.test(html) && (
                   <ReadingChoice key={slug} />
                 )}
               </div>
               {content}
             </section>
           ))}
-          {section === "durability" && (
-            <nav className="mode-links" aria-label="Write models">
-              {modes.map((m) => (
-                <a
-                  key={m}
-                  href={href("durability/" + m)}
-                  aria-current={mode === m ? "page" : undefined}
-                >
-                  {m === "s3" ? "S3" : m[0].toUpperCase() + m.slice(1)}
-                </a>
-              ))}
-            </nav>
-          )}
           {original && (
             <div className="doc-source">
               <a href={repo + "/blob/" + sha + "/" + source}>

@@ -188,9 +188,7 @@
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
-.room-path {
-  padding-top: 74px;
-}
+.room-node,
 .work-stop {
   display: grid;
   justify-items: center;
@@ -198,6 +196,7 @@
   color: var(--muted);
   font: 500 15px/1.3 var(--body);
 }
+.room-node strong,
 .work-stop strong {
   color: var(--ink);
   font-size: 16px;
@@ -207,55 +206,124 @@
   margin-bottom: 6px;
   color: #2753dc;
 }
-.room-path .work-stop:nth-child(2) svg {
-  color: #6541cb;
+.room-path {
+  --node-size: clamp(44px, 15cqi, 80px);
+  padding-block: clamp(24px, 7cqi, 36px);
 }
-.room-path .work-stop:nth-child(3) svg {
-  color: #087767;
+.room-node {
+  position: relative;
+  --tone: var(--blue);
 }
-.room-links {
-  position: absolute;
-  top: 7px;
-  width: 100%;
-  height: 66px;
-  stroke: var(--blue);
-  stroke-width: 1.65;
+.room-store {
+  --tone: var(--green);
+}
+.room-node svg {
+  width: var(--node-size);
+  margin-bottom: 8px;
+  color: var(--tone);
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.4;
   stroke-linecap: round;
   stroke-linejoin: round;
+  filter: drop-shadow(
+    0 4px 5px color-mix(in srgb, currentColor 10%, transparent)
+  );
 }
-.room-links path {
-  stroke-width: 1.6;
-  vector-effect: non-scaling-stroke;
+.room-exchange {
+  position: absolute;
+  top: 0;
+  left: calc(50% + var(--node-size) / 2 + 4px);
+  width: calc(100% - var(--node-size) - 8px);
+  height: var(--node-size);
+  display: grid;
+  align-content: center;
+  gap: clamp(14px, 4cqi, 20px);
+  font-size: clamp(12px, 3cqi, 14px);
+  font-weight: 550;
+  text-align: center;
+  color: var(--blue);
 }
-.room-links path:nth-child(2),
-.room-links use:last-child,
-.room-links circle:last-of-type {
-  stroke: var(--green);
+.room-cell .room-exchange {
+  color: var(--green);
 }
-.room-path[data-connected="false"] .room-links path {
-  stroke: var(--muted);
-  stroke-dasharray: 4 5;
+.room-exchange span {
+  position: relative;
+  padding-bottom: 3px;
+  border-bottom: 1.5px solid;
 }
-.room-path[data-connected="false"] .room-links circle {
-  stroke: var(--muted);
+.room-exchange span:last-child {
+  padding: 3px 0 0;
+  border-bottom: 0;
+  border-top: 1.5px solid;
 }
-.room-path[data-connected="false"] .work-stop:first-child svg {
-  filter: grayscale(1);
+.room-exchange span::after {
+  content: "";
+  position: absolute;
+  width: 7px;
+  height: 7px;
+  right: 1.5px;
+  bottom: -4px;
+  border: solid currentColor;
+  border-width: 1.5px 1.5px 0 0;
+  transform: rotate(45deg);
 }
-.room-path[data-connected="false"] .work-stop:first-child span {
+.room-exchange span:last-child::after {
+  inset: -4px auto auto 1.5px;
+  transform: rotate(225deg);
+}
+.room-path[data-connected="false"] :is(.room-browser, .room-cell) {
+  --tone: var(--muted);
+}
+.room-path[data-connected="false"] .room-browser > span {
   color: var(--warning);
 }
+.room-path[data-connected="false"] .room-exchange {
+  visibility: hidden;
+}
+.room-path[data-connected="false"] .room-exchange::before {
+  content: "";
+  visibility: visible;
+  position: absolute;
+  top: 50%;
+  width: 100%;
+  border-top: 1.5px dashed var(--dot);
+}
+/* A room acknowledges the write before it echoes the frame. */
 @media (prefers-reduced-motion: no-preference) {
-  .room-path[data-connected="true"] .room-links path {
-    stroke-dasharray: 260;
-    animation: send-frame 0.34s ease-out backwards;
+  .room-path[data-sent="true"] .room-exchange span::before {
+    content: "";
+    position: absolute;
+    width: 7px;
+    height: 7px;
+    bottom: -4px;
+    border-radius: 50%;
+    background: currentColor;
+    animation: send-frame 0.32s ease-in-out both;
   }
-  .room-path[data-connected="true"] .room-links path:nth-child(2) {
-    animation-delay: 0.25s;
+  .room-path .room-exchange span:last-child::before {
+    top: -4px;
+    animation-direction: reverse;
+    animation-delay: 0.96s;
+  }
+  .room-path .room-cell span:first-child::before {
+    animation-delay: 0.32s;
+  }
+  .room-path .room-cell span:last-child::before {
+    animation-delay: 0.64s;
   }
   @keyframes send-frame {
     from {
-      stroke-dashoffset: 260;
+      left: 0;
+      opacity: 0;
+    }
+    15%,
+    85% {
+      opacity: 1;
+    }
+    to {
+      left: calc(100% - 7px);
+      opacity: 0;
     }
   }
 }
@@ -343,9 +411,11 @@
   .lookup-keys button {
     font-size: 14px;
   }
+  .room-node,
   .work-stop {
     font-size: 13px;
   }
+  .room-node strong,
   .work-stop strong {
     font-size: 14px;
   }

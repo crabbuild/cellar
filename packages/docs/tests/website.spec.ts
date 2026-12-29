@@ -257,9 +257,13 @@ test("the room keeps its count across a simulated restart and a change of SDK", 
   await page.goto("/#connections");
   const room = page.locator("#connections");
   const send = room.getByRole("button", { name: "Send message" });
+  const echo = room.getByText("Echo", { exact: true });
+  await expect(echo).toBeVisible();
   await send.click();
   await room.getByRole("button", { name: "Restart", exact: true }).click();
   await expect(send).toHaveCount(0);
+  await expect(echo).toBeHidden();
+  await expect(room.getByText("Offline")).toBeVisible();
   await expect(room).toContainText("count = 1");
   await room.getByRole("combobox", { name: "Language Rust" }).click();
   await page.getByRole("option", { name: "Python", exact: true }).click();
@@ -267,6 +271,8 @@ test("the room keeps its count across a simulated restart and a change of SDK", 
     "examples/streaming/project-python.json",
   );
   await room.getByRole("button", { name: "Reconnect" }).click();
+  await expect(echo).toBeVisible();
+  await expect(room).toContainText("count = 1");
   await send.click();
   await expect(room.getByRole("status")).toContainText('{"messages":2}');
   await expect(page.locator("#quickstart pre").first()).toContainText(
@@ -698,6 +704,42 @@ test("a bookmark below tables or diagrams keeps the right outline entry", async 
   }
 });
 
+test("the outline nests subsections and reveals the current branch on phones", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1366, height: 900 });
+  await page.goto("/docs/primitives/cell-workflow/");
+  await expect(page.locator(".search-btn")).toBeEnabled();
+  const guide = page.locator(".outline-topics a[href='#guide'] + ul");
+  const steps = guide.locator("a[href='#try-it-locally'] + ul");
+  const expected = steps.getByRole("link", { name: "Expected behavior" });
+  await expect(steps.getByRole("link")).toHaveCount(1);
+  await expect(
+    guide.locator(":scope > li > a[href='#how-to-use-it']"),
+  ).toBeVisible();
+  await expect(
+    page.locator(
+      ".outline-topics a[href='#api-notes'] + ul > li > a[href='#troubleshooting']",
+    ),
+  ).toBeVisible();
+  await expected.press("Enter");
+  await expect(page.locator("#expected-behavior")).toBeInViewport();
+  await expect(expected).toHaveAttribute("aria-current", "location");
+
+  await page.setViewportSize({ width: 360, height: 620 });
+  await page.goto("/docs/primitives/cell-workflow/#rust--cell-workflow");
+  const menu = page.locator(".mobile-toc");
+  const summary = menu.locator("summary");
+  await expect(summary).toContainText("Rust · cell-workflow");
+  await summary.press("Enter");
+  const current = menu.locator(
+    "a[href='#shared-group-contract'] + ul a[aria-current]",
+  );
+  await expect(current).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press("Escape");
+  await expect(summary).toBeFocused();
+});
+
 test("the mobile outline follows consecutive examples taller than the screen", async ({
   page,
 }) => {
@@ -969,6 +1011,78 @@ test("change proof requirements and open a primitive exercise from home", async 
   await page.reload();
   await page.locator("#recipe").getByText("Try the Queues example").click();
   await expect(page).toHaveURL(/primitives\/queue\/#try-it-locally$/);
+});
+
+test("topic openings link to working examples and comparisons", async ({
+  page,
+}) => {
+  const opening = page.locator("article > .doc-chapter").first();
+  await page.goto("/docs/examples/streaming/");
+  await expect(opening).toHaveAttribute("id", "run-it");
+  await choose(page, "Code language", "Python");
+  await expect(opening.locator("pre").first()).toContainText(
+    "project-python.json",
+  );
+  await expect(page.locator("#walkthrough")).toBeVisible();
+  await page.goto("/docs/build/transactions/");
+  await expect(opening.locator("table")).toContainText("Lives in");
+  await page.goto("/docs/primitives/transactions/");
+  await expect(opening.locator("#how-to-use-it")).toBeVisible();
+  await page.locator(".primitive-api a").first().click();
+  await expect(page.locator("#sdk-entry-point")).toBeInViewport();
+  await page.goto("/docs/languages/typescript/");
+  await expect(opening).toHaveAttribute("id", "example-code");
+  await page.locator(".implementation-links a").first().click();
+  await expect(page.locator("#walkthrough")).toBeInViewport();
+});
+
+test("find a command inside a reference section and follow the result", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.goto("/docs/reference/cli/");
+  const search = page.getByRole("searchbox", {
+    name: "Find in this reference",
+  });
+  const links = page.locator(".reference-index nav a");
+  await search.fill("missing-command-xyz");
+  await expect(page.locator(".reference-index")).toContainText(
+    "No matching sections",
+  );
+  await search.press("Escape");
+  await expect(links.nth(1)).toBeVisible();
+  await search.fill("CELLAR SQL EXECUTE");
+  await expect(links).toHaveCount(1);
+  await expect(links).toHaveAttribute(
+    "href",
+    "#read-and-change-application-data",
+  );
+  await search.press("Enter");
+  await expect(page).toHaveURL(/#read-and-change-application-data$/);
+  await expect(page.locator("#read-and-change-application-data")).toBeFocused();
+  await expect(
+    page.locator("#read-and-change-application-data"),
+  ).toBeInViewport();
+  await expect(page.locator("#shared-flags")).toBeVisible();
+});
+
+test("the review checklist separates reading progress from navigation", async ({
+  page,
+}) => {
+  await page.goto("/docs/operate/recovery/");
+  const list = page.locator(".review-list");
+  const first = list.getByRole("checkbox").first();
+  const progress = list.getByRole("progressbar");
+  await expect(first).toBeEnabled();
+  await first.press("Space");
+  await expect(first).toBeChecked();
+  await expect(progress).toHaveJSProperty("value", 1);
+  await list.getByRole("link", { name: "Restore a backup" }).click();
+  await expect(page.locator("#restore-a-backup")).toBeInViewport();
+  await expect(progress).toHaveJSProperty("value", 1);
+  await list.getByRole("button", { name: "Reset review" }).click();
+  await expect(progress).toHaveJSProperty("value", 0);
+  await expect(first).not.toBeChecked();
 });
 
 test("filter the SDK index and expand a long reference table", async ({
@@ -1319,7 +1433,18 @@ test("small diagrams can be read, enlarged, panned and fitted by keyboard", asyn
   await page.goto("/docs/primitives/rpc/");
   const figure = page.locator(".guide-figure");
   const lines = figure.getByRole("list");
+  const image = figure.locator("img");
+  const drawing = figure.locator(".diagram-scroll");
+  await expect(image).toBeVisible();
+  await expect(lines).toBeHidden();
+  await expect(drawing).toHaveAttribute("tabindex", "0");
+  await drawing.press("ArrowRight");
+  await expect
+    .poll(() => drawing.evaluate((el) => el.scrollLeft))
+    .toBeGreaterThan(0);
+  await figure.getByRole("button", { name: "Read as text" }).click();
   await expect(lines).toBeVisible();
+  await expect(image).toBeHidden();
   await expect(lines).toContainText("Caller → Router");
   const next = figure.getByRole("button", { name: "Next message" });
   await next.press("Enter");

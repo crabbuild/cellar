@@ -37,6 +37,33 @@ for (const route of routes) {
       errors.add("Missing source or command example " + route);
     if (!$("#walkthrough").length) errors.add("Missing walkthrough " + route);
     const chapters = $("article > .doc-chapter");
+    const first = chapters.first();
+    if (
+      /^\/docs\/examples\/.+/.test(route) &&
+      !first.find(".topic-opening :is(pre, table)").length
+    )
+      errors.add(
+        "Missing project setup or prerequisites before the walkthrough " +
+          route,
+      );
+    if (
+      /^\/docs\/primitives\/.+/.test(route) &&
+      (!first.find("#how-to-use-it").length ||
+        !first.find("#try-it-locally").length ||
+        !$("#api-notes #troubleshooting").length)
+    )
+      errors.add("Missing SDK exercise or troubleshooting chapter " + route);
+    if (
+      /^\/docs\/(deploy|operate|contribute)\/.+/.test(route) &&
+      !first.find(".review-list").length
+    )
+      errors.add("Missing review checklist " + route);
+    if (
+      /^\/docs\/reference\/.+/.test(route) &&
+      $("#guide .guide-topic").length &&
+      !first.find(".reference-index").length
+    )
+      errors.add("Missing reference lookup " + route);
     const outline = $(".outline-topics a[data-depth='2']");
     if (
       !chapters.length ||
@@ -164,7 +191,9 @@ for (const route of routes) {
   if (/^\/docs\/(primitives|examples)\/[^/]+\/$/.test(route)) {
     if (
       route.startsWith("/docs/primitives/") &&
-      !$("#walkthrough :is(.concept, .guide-figure [data-zoom] + img)").length
+      !$(
+        "#walkthrough :is(.concept, .guide-figure [data-zoom] + .diagram-scroll > img)",
+      ).length
     )
       errors.add("Missing concept demo or diagram " + route);
     const sample = $("#example-code");

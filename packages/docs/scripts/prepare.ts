@@ -304,6 +304,69 @@ function codeBlock(code: string, language: string, encoded?: string) {
   );
 }
 
+// Split the localized guide only after indexing. Each command, anchor and
+// language variant must have exactly one home in the continuous article.
+function extractOpening({ slug, section }: Entry, article: Article) {
+  if (
+    slug === section ||
+    !["examples", "primitives", "build"].includes(section)
+  )
+    return;
+  const { headings } = article;
+  const $ = load(article.html, {}, false);
+  const blocks = $.root().children();
+  const topics = blocks.filter(".guide-topic");
+  const first = topics.first();
+  if (section === "primitives") {
+    const split = headings.findIndex((h) => h.id === "troubleshooting");
+    const boundary = topics.index(
+      $("#troubleshooting").closest(".guide-topic"),
+    );
+    if (split < 1 || boundary < 1)
+      throw Error("Missing primitive exercise in " + slug);
+    const exercise = topics.slice(0, boundary);
+    exercise.first().attr("data-visual", "example");
+    article.opening = {
+      id: "guide",
+      title: "SDK guide",
+      html: $.html(exercise),
+      topics: headings.slice(0, split),
+    };
+    exercise.remove();
+    article.headings = headings.slice(split);
+  } else {
+    // A comparison table is the starting point for guides about choosing
+    // a storage API, integration or transport. Leave other guides intact.
+    const project = section === "examples";
+    if (!project && !first.children("h2").next().is(".table-wrap")) return;
+    const heading = first.children("h2").first();
+    const id = heading.attr("id");
+    if (!id || id !== headings[0]?.id)
+      throw Error("Missing opening heading in " + slug);
+    // Keep prerequisites and warnings before the command. Diagrams in the
+    // README introduction stay with the remaining project guide.
+    const before = blocks
+      .slice(0, project ? blocks.index(first) : 0)
+      .not("figure");
+    const lead = before.not("span").first().filter("p");
+    const next = headings.findIndex((h, i) => i > 0 && h.depth === 2);
+    const split = next < 0 ? headings.length : next;
+    first.attr("data-visual", project ? "example" : "comparison");
+    heading.remove();
+    article.opening = {
+      id,
+      title: headings[0].title,
+      lead: lead.html() ?? undefined,
+      html: $.html(before.not(lead)) + $.html(first),
+      topics: headings.slice(1, split),
+    };
+    before.remove();
+    first.remove();
+    article.headings = headings.slice(split);
+  }
+  article.html = $.html();
+}
+
 async function processPage(e: Entry) {
   const sourcePanels = panels(e, sha);
   const reference = referenceFor(e, sourcePanels);
@@ -745,6 +808,7 @@ async function processPage(e: Entry) {
     startup,
     codeBlock,
   );
+  extractOpening(e, article);
   write(
     ".generated/" + (e.slug.replaceAll("/", "__") || "index") + ".json",
     article,

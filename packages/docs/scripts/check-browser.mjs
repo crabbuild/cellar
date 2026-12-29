@@ -129,15 +129,17 @@ async function check(routes) {
                   throw Error("Expected one readable mode for " + image.src);
               };
               check();
-              if (visible(image)) {
-                const fit = Math.min(
-                  image.clientWidth / Number(image.getAttribute("width")),
-                  image.clientHeight / Number(image.getAttribute("height")),
-                );
-                if (fit * Number(figure.dataset.minFont) < 11.9)
-                  throw Error("Unreadable default labels in " + image.src);
-              }
-              const initial = visible(lines);
+              if (
+                !visible(image) ||
+                button.textContent.trim() !== "Read as text"
+              )
+                throw Error("Expected diagram by default for " + image.src);
+              const fit = Math.min(
+                image.clientWidth / Number(image.getAttribute("width")),
+                image.clientHeight / Number(image.getAttribute("height")),
+              );
+              if (fit * Number(figure.dataset.minFont) < 11.9)
+                throw Error("Unreadable default labels in " + image.src);
               const rows = lines.querySelectorAll('[role="listitem"]');
               if (rows.length > 1) {
                 for (const target of figure.querySelectorAll("[data-node]")) {
@@ -181,10 +183,18 @@ async function check(routes) {
               }
               button.click();
               check();
-              if (initial === visible(lines))
+              if (
+                !visible(lines) ||
+                button.textContent.trim() !== "Show diagram"
+              )
                 throw Error("Cannot switch " + image.src);
               button.click();
               check();
+              if (
+                !visible(image) ||
+                button.textContent.trim() !== "Read as text"
+              )
+                throw Error("Cannot restore diagram for " + image.src);
             }
             return figures.length;
           });

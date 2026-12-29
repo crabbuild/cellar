@@ -5,6 +5,7 @@ import {
   ChevronLeft,
   ChevronRight,
   List,
+  MoveHorizontal,
   Expand,
   Play,
   Pause,
@@ -284,11 +285,15 @@ export function reader(
         "</span></button></span>",
     )
     .join("");
-  // Avoid scaling a three-step sketch up to poster size. The cap still
-  // gives a 10px label 14px at full width, above the text-view threshold.
+  // Prefer the compact layout. If even that won't fit, scroll within the
+  // figure rather than shrinking labels below 12px in either dimension.
+  const minWidth = Math.ceil(((image.compact?.width ?? width) * 12) / smallest);
   const maxHeight = image.compact
     ? Math.max(height, image.compact.height, 540)
-    : Math.min(540, Math.ceil(height * 1.4));
+    : Math.max(
+        Math.ceil((height * 12) / smallest),
+        Math.min(540, Math.ceil(height * 1.4)),
+      );
   const unit =
     kind === "sequence" ? "message" : kind === "flow" ? "connection" : "path";
   const hotspots =
@@ -296,11 +301,13 @@ export function reader(
       ? targets(image, maxHeight, "wide") +
         (image.compact ? targets(image.compact, maxHeight, "narrow") : "")
       : "";
-  return `<span class="diagram" data-kind="${kind}"${image.system ? ' data-system="true"' : ""} data-min-font="${smallest}" style="--figure-height:${maxHeight}px">
+  return `<span class="diagram" data-kind="${kind}"${image.system ? ' data-system="true"' : ""} data-min-font="${smallest}" style="--figure-min-width:${minWidth}px;--figure-height:${maxHeight}px">
     <span class="diagram-surface"><a href="${escape(src)}" data-zoom aria-haspopup="dialog" aria-label="Enlarge diagram · ${escape(description)}">
       ${controlIcon(Expand)} Enlarge</a>
+      <span class="diagram-scroll" role="group" aria-label="${escape(title)}">
       <img loading="lazy" ${compactSrc && image.compact ? `data-compact="${escape(compactSrc)}" data-narrow="${image.compact.width}" data-wide="${width}" data-tall="${image.compact.height}" data-height="${height}"` : ""} src="${escape(src)}" alt="${escape(description)}" width="${width}" height="${height}">
-    ${hotspots}</span>
+      ${hotspots}</span></span>
+    <span class="pan-hint">${controlIcon(MoveHorizontal, 16)} Scroll sideways to see more</span>
     ${hotspots ? '<span class="trace-hint">Select a component to trace its connections</span>' : ""}
     <button type="button" data-switch hidden>${controlIcon(List)}${controlIcon(Workflow)}<span>Read as text</span></button>
     <span class="diagram-lines" role="list" aria-label="${escape(title)}" tabindex="0">${lines}</span>

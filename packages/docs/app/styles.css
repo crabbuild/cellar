@@ -624,8 +624,7 @@ body:has(dialog[open]) {
   border-left: 1px solid var(--line);
 }
 .sub-links a,
-.sub-links summary,
-.mobile-toc a {
+.sub-links summary {
   display: block;
   padding: 6px 2px 6px 17px;
   overflow-wrap: anywhere;
@@ -684,7 +683,6 @@ body:has(dialog[open]) {
   overflow-wrap: anywhere;
 }
 .crumb,
-.meta-tags,
 .small,
 .lab small,
 .dir-grid small {
@@ -710,23 +708,7 @@ body:has(dialog[open]) {
   line-height: 1.45;
   margin-bottom: 14px;
 }
-.signature,
-.meta-tags {
-  display: inline-block;
-  background: var(--shade);
-  border-radius: 6px;
-  padding: 5px 10px;
-  color: var(--blue);
-  font-size: 14px;
-}
-.notice {
-  font-size: 15px;
-  padding: 10px 16px;
-  border-left: 3px solid var(--blue);
-  background: var(--soft);
-  border-radius: 0 8px 8px 0;
-}
-.notice a,
+.summary a,
 .article-content a:not(.permalink) {
   color: var(--blue);
   text-decoration: underline;
@@ -1267,10 +1249,6 @@ td {
   }
   .mobile-toc[open] summary::after {
     transform: translateY(2px) rotate(225deg);
-  }
-  .mobile-toc a {
-    border-left: 1px solid var(--line);
-    padding: 5px 15px;
   }
   .bar {
     padding-inline: 3vw;

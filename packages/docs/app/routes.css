@@ -1,10 +1,14 @@
 /* Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. */
 .route-line {
+  --route-inset: 27px;
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   text-align: center;
   font: 500 0.875rem/1.25 var(--body);
   color: var(--muted);
+}
+:is(.fleet-map, [data-visual="multi-raft"]) .route-line {
+  --route-inset: clamp(29px, 23%, 42px);
 }
 .route-line li {
   display: grid;
@@ -40,9 +44,9 @@
 .route-line li + li::after {
   content: "";
   position: absolute;
-  left: calc(-50% + 27px);
+  left: calc(-50% + var(--route-inset));
   top: 18px;
-  width: calc(100% - 54px);
+  width: calc(100% - 2 * var(--route-inset));
   border-top: 1.5px dashed currentColor;
   opacity: 0.7;
 }
@@ -50,7 +54,7 @@
   width: 7px;
   height: 7px;
   top: 15px;
-  left: calc(50% - 34px);
+  left: calc(50% - var(--route-inset) - 7px);
   border: solid currentColor;
   border-width: 1.5px 1.5px 0 0;
   transform: rotate(45deg);
