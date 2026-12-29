@@ -213,7 +213,15 @@ pub(super) async fn invoke(provider: &Unkernel, ctx: &Context, phase: &str) -> R
                 .any(|e| e.name == "result"));
             ensure!(sb.read_file("/tmp/result", input.len()).await? == input);
             ensure!(sb.generation() == 1);
-            sb.write_file("/tmp/a ' b", bytes).await?;
+            let upload = sb.write_file("/tmp/a ' b", bytes);
+            // File helpers are nested in application handlers on normal
+            // Tokio workers. Detect accidental inline storage of a complete
+            // backend before polling on the worker stack.
+            ensure!(
+                std::mem::size_of_val(&upload) <= 4096,
+                "oversized sandbox upload future"
+            );
+            upload.await?;
             ensure!(sb.generation() == 2);
             sb.hibernate().await?;
         }

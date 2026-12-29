@@ -211,7 +211,9 @@ impl Workspace {
             }
             .into());
         }
-        let attempt = self.execute(context, &db, guest.clone(), batch, base, driver);
+        // The cancellation branch also owns the execution future. Keep
+        // dispatch, gateway and checkpoint state out of the select frame.
+        let attempt = Box::pin(self.execute(context, &db, guest.clone(), batch, base, driver));
         let result = if let Some(signal) = signal {
             asyncrt::select_biased! {
                 "an acknowledged result wins over late cancellation";
