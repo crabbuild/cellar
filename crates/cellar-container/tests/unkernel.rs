@@ -826,6 +826,16 @@ impl Cell for Root {
                         ensure!(out.exit_code == 7 && out.stdout == bytes && out.stderr == bytes);
                         ensure!(self.0.active_guests() == 0);
                     }
+                    let threaded = cellar::asyncrt::try_blocking(|| {
+                        WasiProgram::compile_threaded(&wasi_command::threads(false, false))
+                    })?
+                    .await??;
+                    let output = self
+                        .0
+                        .run_wasi(&context, &threaded, Vec::<String>::new(), vec![])
+                        .await?;
+                    ensure!(output.exit_code == 18);
+                    ensure!(self.0.active_guests() == 0);
                 }
                 "task-switch" => {
                     // Exercise fresh stores, parked tasks and register restoration

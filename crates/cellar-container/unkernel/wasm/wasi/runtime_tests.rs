@@ -129,3 +129,32 @@ async fn infinite_command_exhausts_its_own_fuel() -> Result<()> {
     assert!(format!("{error:#}").contains("fuel"));
     Ok(())
 }
+
+#[tokio::test]
+async fn threaded_program_reuses_code_and_isolates_shared_memory() -> Result<()> {
+    let bytes = fixture::threads(false, false);
+    assert!(WasiProgram::compile(&bytes).is_err());
+    assert!(WasiProgram::compile_threaded(&fixture::echo()).is_err());
+    assert!(WasiProgram::compile_threaded(&fixture::threads(true, false)).is_err());
+    let program = WasiProgram::compile_threaded(&bytes)?;
+    for _ in 0..2 {
+        let (host, mut guest) = tokio::io::duplex(128);
+        let peer = async {
+            offer(&mut guest, &bytes, false).await?;
+            assert_eq!(read(&mut guest, 3).await?, 18u32.to_le_bytes());
+            Ok::<_, anyhow::Error>(())
+        };
+        let (code, ()) = futures_util::future::try_join(program.serve(host), peer).await?;
+        assert_eq!(code, 18);
+    }
+    let program = WasiProgram::compile_threaded(&fixture::threads(false, true))?;
+    let (host, mut guest) = tokio::io::duplex(128);
+    let (result, sent) = futures_util::future::join(
+        program.serve(host),
+        offer(&mut guest, &program.bytes, false),
+    )
+    .await;
+    sent?;
+    assert!(format!("{:#}", result.unwrap_err()).contains("unreachable"));
+    Ok(())
+}
