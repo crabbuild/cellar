@@ -219,22 +219,36 @@ jobs:
           python3 tools/qualification/unkernel/fetch.py
           cargo build --release --locked -j2 -p cellar-container --features unkernel-wasmtime --example unkernel-compare
           scratch=$(mktemp -d)
+          failed=0
           for count in 1 2 4 8 16; do
-            report="$RUNNER_TEMP/paired-$count.json"
-            python3 tools/qualification/unkernel/compare.py --scratch "$scratch" --cpus "$count" --rounds 20 > "$report"
-            jq -e --argjson n "$count" '
+            report="$scratch/result-$count.json"
+            if ! python3 tools/qualification/unkernel/compare.py --scratch "$scratch" \
+                --cpus "$count" --rounds 20 --partial "$RUNNER_TEMP/partial-$count.json" > "$report"; then
+              echo "::error::Paired workload failed with $count vCPUs"
+              failed=1
+              continue
+            fi
+            if ! jq -e --argjson n "$count" '
               (if $n == 1 then ["cellar","compute","optimized"] else ["cellar","optimized"] end) as $profiles |
               .cpus == $n and .memory_mib == 256 and
               (.summary | keys) == ($profiles + ["wasmkernel"]) and
               all(.summary[]; .observations == 40 and .mean_wall_seconds > 0) and
-              (.relative_to_wasmkernel | keys) == $profiles' "$report"
+              (.relative_to_wasmkernel | keys) == $profiles' "$report"; then
+              echo "::error::Invalid paired report for $count vCPUs"
+              failed=1
+              continue
+            fi
             jq '{host,cpus,relative_to_wasmkernel}' "$report"
+            mv "$report" "$RUNNER_TEMP/paired-$count.json"
           done
+          exit "$failed"
       - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: paired-linux-${{ matrix.arch }}
-          path: ${{ runner.temp }}/paired-*.json
+          path: |
+            ${{ runner.temp }}/paired-*.json
+            ${{ runner.temp }}/partial-*.json
           if-no-files-found: error
   unkernel_comparison:
     if: inputs.mode == 'linux-comparison' || inputs.mode == 'linux-release'
