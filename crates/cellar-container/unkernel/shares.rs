@@ -46,14 +46,15 @@ impl Unkernel {
             let mut files = Vec::new();
             let mut remaining = 8usize << 20;
             while let Some(row) = cursor.next_raw()? {
-                let [SqlValue::Text(file), SqlValue::Blob(bytes)] = row.as_slice() else {
+                let Ok([SqlValue::Text(file), SqlValue::Blob(bytes)]) = <[_; 2]>::try_from(row)
+                else {
                     anyhow::bail!("invalid share entry");
                 };
                 ensure!(version > 0 && files.len() < 128, Validation);
                 remaining = remaining
                     .checked_sub(bytes.len())
                     .context("oversized share")?;
-                files.push((file.clone(), bytes.clone()));
+                files.push((file, bytes));
             }
             Ok((version, Input::private(files)?))
         })?;

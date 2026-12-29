@@ -467,6 +467,9 @@ impl Cell for Root {
                         ("cd /mnt/input; printf failed >moved/a; chmod 600 moved/a; chmod 700 moved; rm moved/b; exit 7", 7),
                         ("cd /mnt/input; test $(cat moved/b) = shared; test $(stat -c %a moved) = 750; test $(stat -c %a moved/a) = 751; test $(stat -c %h moved/a) = 2; rm moved/a; printf final >moved/b", 0),
                         ("cd /mnt/input; test ! -e report; test $(cat moved/b) = final; test $(stat -c %a moved/b) = 751; test $(stat -c %h moved/b) = 1", 0),
+                        ("cd /mnt/input; head -c 65553 /dev/zero >moved/b; printf tail >>moved/b; ln moved/b moved/c", 0),
+                        ("cd /mnt/input; test $(wc -c <moved/c) = 65557; test $(tail -c 4 moved/c) = tail; printf short >moved/c; test $(cat moved/b) = short", 0),
+                        ("cd /mnt/input; test $(wc -c <moved/b) = 5; test $(cat moved/c) = short; test $(stat -c %h moved/b) = 2", 0),
                     ] {
                         let out = self
                             .0

@@ -613,3 +613,50 @@ fn a_nearly_full_reply_queue_accepts_only_fitting_messages() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn truncating_large_files_releases_storage_and_preserves_link_identity() -> Result<()> {
+    let input = Input::private(vec![
+        ("a".into(), vec![42; 1 << 20]),
+        ("//b//a".into(), vec![]),
+        ("c".into(), vec![7; 1 << 20]),
+    ])?;
+    let mut server = Server::new(input.clone());
+    for (fid, name) in [(1, "b"), (2, "c")] {
+        let id = tree::walk(&input.files.lock().unwrap(), ROOT, name).unwrap();
+        server.bind(fid, id).unwrap();
+    }
+    assert_eq!(
+        exchange(&mut server, 26, &setattr(1, 8, 0, 12))?,
+        frame(27, &[])
+    );
+    assert_eq!(
+        exchange(&mut server, 26, &setattr(2, 8, 0, 0))?,
+        frame(27, &[])
+    );
+    let entries = input.contents()?;
+    let a = entries.iter().find(|(name, _)| name == "a").unwrap();
+    let c = entries.iter().find(|(name, _)| name == "c").unwrap();
+    assert_eq!(a.1, [42; 12]);
+    assert!(a.1.capacity() <= 4096);
+    assert!(c.1.is_empty() && c.1.capacity() <= 4096);
+    assert!(entries.iter().any(|(name, _)| name == "//b//a"));
+    Ok(())
+}
+
+#[test]
+fn private_write_handles_overlap_sparse_gaps_and_rejected_growth() -> Result<()> {
+    let mut files = vec![("f".into(), File::Private(b"abcdef".to_vec(), 0o640))];
+    share::change(&mut files, 0, 2, Some(b"XY"))?;
+    share::change(&mut files, 0, 5, Some(b"123"))?;
+    share::change(&mut files, 0, 10, Some(b"!"))?;
+    share::change(&mut files, 0, share::MAX, Some(&[]))?;
+    assert!(share::change(&mut files, 0, share::MAX, Some(b"x")).is_err());
+    assert!(share::change(&mut files, 0, usize::MAX, Some(b"x")).is_err());
+    let File::Private(bytes, mode) = &files[0].1 else {
+        anyhow::bail!("missing private inode")
+    };
+    assert_eq!(bytes, b"abXYe123\0\0!");
+    assert_eq!(*mode, 0o640);
+    Ok(())
+}

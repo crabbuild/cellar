@@ -116,9 +116,26 @@ pub(super) fn change(
     }
     match &mut files[index].1 {
         File::Private(data, _) => {
-            data.resize(new, 0);
-            if let Some(bytes) = write {
-                data[offset..offset + bytes.len()].copy_from_slice(bytes);
+            if new > old {
+                data.try_reserve(new - old)?;
+            }
+            match write {
+                Some(bytes) if new > old => {
+                    // The write replaces the entire suffix. Only a sparse
+                    // gap needs zeroing before we append the supplied bytes.
+                    data.resize(offset, 0);
+                    data.extend_from_slice(bytes);
+                }
+                Some(bytes) => data[offset..offset + bytes.len()].copy_from_slice(bytes),
+                None => {
+                    data.resize(new, 0);
+                    // Quotas track logical lengths. Release a previous high
+                    // water mark when truncating, retaining at most a page
+                    // for repeated small edits or twice the live length.
+                    if new < old && data.capacity() > (2 * new).max(4096) {
+                        data.shrink_to_fit();
+                    }
+                }
             }
         }
         #[cfg(unix)]
