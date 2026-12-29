@@ -1588,6 +1588,22 @@ class CoverageTests(unittest.TestCase):
             with self.assertRaisesRegex(coverage.CoverageError, expected):
                 coverage.load_contracts(contracts, self.cases)
 
+    def test_unkernel_requires_its_own_provider_and_mixed_binaries(self):
+        adapter = next(entry for entry in self.inventory["entries"] if entry["id"] == "unkernel")
+        runs = [row for _, row in coverage.cells(self.inventory) if row[0] is adapter]
+        self.assertEqual({config["feature"] for _, _, _, config, _ in runs}, {"mixed"})
+        self.assertEqual({config["backend"] for _, _, _, config, _ in runs}, {"fleet", "bucket", "cell-group-raft"})
+        self.assertIn("fence", {scenario for _, scenario, *_ in runs})
+        for key, value, error in (("provider", "none", "provider"), ("state", "ephemeral", "replicated"),
+                                  ("symbols", [coverage.UNKERNEL_ROOT, "cellar_container::extra"], "Misclassified")):
+            with self.subTest(key=key):
+                inventory = copy.deepcopy(self.inventory)
+                next(entry for entry in inventory["entries"] if entry["id"] == "unkernel")[key] = value
+                contracts = dict(self.contracts)
+                contracts["primitive-inventory.json"] = self.encode(inventory)
+                with self.assertRaisesRegex(coverage.CoverageError, error):
+                    coverage.load_contracts(contracts, self.cases)
+
     def test_language_entries_cannot_shrink_scope_or_substitute_native_symbols(self):
         for name, change, expected in (
                 ("primitive-inventory.json", lambda obj: obj["entries"].pop(), "hybrid language inventory"),
@@ -1957,6 +1973,33 @@ class ExportAuditTests(unittest.TestCase):
         mixed = self.docs()
         with self.assertRaisesRegex(coverage.CoverageError, r"differ in mixed.*\n  cellar::sdk::Storage::debug_dump"):
             coverage.audit_exports(self.inventory, lambda mode: mixed if mode == "mixed" else docs)
+
+    def test_mixed_adapter_exports_must_match_exactly(self):
+        base = self.docs()
+        module = self.container.module(self.container.root, "unkernel")
+        self.container.struct(module, "Job", fields=("status",))
+        mixed = self.docs()
+        inventory = copy.deepcopy(self.inventory)
+        inventory["entries"].append({"id": "unkernel", "symbols": [
+            "cellar_container::unkernel", "cellar_container::unkernel::Job", "cellar_container::unkernel::Job::status"]})
+
+        def audit(default, full):
+            return coverage.audit_exports(inventory, lambda mode: full if mode == "mixed" else default)
+
+        self.assertEqual(audit(base, mixed)["unclassified_exports"], 0)
+        with self.assertRaisesRegex(coverage.CoverageError, "Mixed-only exports present"):
+            audit(mixed, mixed)
+        with self.assertRaisesRegex(coverage.CoverageError, "differ in native-no-default"):
+            coverage.audit_exports(inventory, lambda mode: base if mode == "native" else mixed)
+        with self.assertRaisesRegex(coverage.CoverageError, "differ in mixed"):
+            audit(base, base)
+        inventory["entries"][-1]["symbols"].pop()
+        with self.assertRaisesRegex(coverage.CoverageError, "Job::status"):
+            audit(base, mixed)
+        inventory["entries"][-1]["symbols"].append("cellar_container::unkernel::Job::status")
+        self.container.function(module, "unexpected")
+        with self.assertRaisesRegex(coverage.CoverageError, "unkernel::unexpected"):
+            audit(base, self.docs())
 
     def test_unclassified_list_must_equal_the_audit(self):
         self.cellar.implementation(self.storage, ("delete",))

@@ -89,6 +89,12 @@ Each entry of the inventory states what a primitive promises:
 
 3. Update the hash of the file under `sdk_roots`, and ask a maintainer to review both.
 
+The native builds with and without default features must expose the same API.
+The mixed build adds exactly the items listed under `unkernel`, including its
+public fields and variants. The audit rejects missing items, unlisted additions
+and optional items exposed by either native build. Use the mixed binaries for
+the `unkernel` cases.
+
 ## Rules to keep
 
 | Rule | Reason |

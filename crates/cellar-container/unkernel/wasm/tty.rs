@@ -328,6 +328,12 @@ impl Process {
             15 => "TERM",
             _ => anyhow::bail!("unsupported signal"),
         };
+        self.send_signal(name).await
+    }
+
+    // kwtty accepts symbolic Linux signal names. Keep the provider-wide
+    // signal API above restricted to its existing portable subset.
+    pub(in crate::unkernel) async fn send_signal(&self, name: &'static str) -> Result<()> {
         self.writer.send(frame(SIGNAL, name.as_bytes())?).await
     }
 

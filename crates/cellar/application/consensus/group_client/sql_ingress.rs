@@ -1128,9 +1128,8 @@ impl RaftCells {
                     if let Some(crate::engine_api::HttpResponseWebSocket::Shared(mut shared)) =
                         response.websocket.take()
                     {
-                        // The leader released the opening capability behind
-                        // its proof. The receipt selects which transport can
-                        // consume this request's one reservation.
+                        // Receipt recovery can beat the release following the
+                        // proof. Join the original open without replaying it.
                         anyhow::ensure!(
                             accepts_sse == (response.status == 200),
                             super::super::CommandFailure::CorruptState
@@ -1140,7 +1139,11 @@ impl RaftCells {
                             id: shared.session,
                         };
                         let reservation = upgrade.lock().unwrap().take();
-                        match reservation.and_then(|r| r.claim(key)) {
+                        let claimed = match reservation {
+                            Some(reservation) => reservation.claim_after_release(key).await,
+                            None => None,
+                        };
+                        match claimed {
                             Some(claimed) if accepts_sse => {
                                 response.stream = Some(crate::application::http::sse::body(
                                     claimed,
