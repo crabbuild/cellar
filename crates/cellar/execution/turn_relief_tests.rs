@@ -134,7 +134,8 @@ fn a_worker_returns_to_its_executor_at_the_next_turn() {
 fn the_tasks_of_a_domain_run_on_threads_of_their_executor() {
     const HOST: &str = "executor-thread";
     let calls = || *relief().unwrap().calls.lock().unwrap();
-    let elsewhere = |workers| {
+    let started = Instant::now();
+    let elsewhere = |workers| loop {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(workers)
             .thread_name(HOST)
@@ -166,8 +167,14 @@ fn the_tasks_of_a_domain_run_on_threads_of_their_executor() {
         });
         let elsewhere = runtime.block_on(turns.unwrap()).unwrap();
         runtime.block_on(domain.shutdown());
-        assert!(calls() > before, "no turn needed a relief thread");
-        elsewhere
+        if calls() > before {
+            break elsewhere;
+        }
+        // The turns of other tests can hold all relief threads for a while.
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "no turn needed a relief thread"
+        );
     };
     // A busy machine can start the thread of an executor too late, so try again.
     for workers in [1, 2] {
