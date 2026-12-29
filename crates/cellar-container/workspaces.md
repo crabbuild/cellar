@@ -272,6 +272,7 @@ For offline exchange, opt in for one trusted scope. Pick either
 Use KWSNAP1 from the pinned one-CPU Wasmtime kernel with the base
 initramfs, matching RAM and Linux banner, default console and idle vsock. Disks, mounts,
 networking, open TTYs, queued input and other devices are refused.
+
 One-use checkpoints require raw bytes. Reusable templates also accept a single
 Zstandard frame with up to an 8 MiB window. Use `export_kwsnap1_zstd` for
 compressed export and pin the exact compressed bytes before import.
