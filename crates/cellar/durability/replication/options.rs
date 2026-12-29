@@ -26,6 +26,10 @@ pub struct ReplicationOptions {
     pub flush_interval: Duration,
     pub durability_timeout: Duration,
     pub compaction: Option<CompactionConfig>,
+    /// Deletes a file of a cell's history a minute after a larger file replaced
+    /// it. Without this, only the number of files that a restore reads is
+    /// bounded, and the bucket keeps every file of the current epoch.
+    pub delete_replaced: bool,
     pub sync_concurrency: usize,
     pub restore_concurrency: usize,
     pub hydration_concurrency: usize,
@@ -56,6 +60,7 @@ impl Default for ReplicationOptions {
                 min_bytes: 32 << 20,
                 concurrency: 2,
             }),
+            delete_replaced: true,
             sync_concurrency: 64,
             restore_concurrency: 64,
             hydration_concurrency: 1,
@@ -135,6 +140,10 @@ impl ReplicationOptions {
         };
         let options = Self {
             compaction: crate::ltx_repl::compaction_config_from_env()?,
+            delete_replaced: crate::env_vars::flag(
+                "CELLAR_LTX_DELETE_REPLACED",
+                defaults.delete_replaced,
+            )?,
             coverage_cache_entries: crate::env_vars::with_default(
                 "CELLAR_LTX_COVERAGE_CACHE_ENTRIES",
                 defaults.coverage_cache_entries,

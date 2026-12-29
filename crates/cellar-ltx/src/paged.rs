@@ -651,28 +651,33 @@ impl PageSource {
     }
 }
 
-/// Routes a fault to the epoch that holds the object, by the object's first
-/// txid, as [`crate::client::epochs::EpochChain`] routes the async reads.
+/// Routes a fault to the epoch that holds the object, as
+/// [`crate::client::epochs::EpochChain`] routes the async reads.
 pub struct EpochChainReader {
-    spans: Vec<(TXID, Box<dyn RangeReader>)>,
+    readers: HashMap<u64, Box<dyn RangeReader>>,
+    epochs: HashMap<(i32, TXID, TXID), u64>,
 }
 
 impl EpochChainReader {
-    /// `spans` ascending by the first txid each reader serves.
-    pub fn new(spans: Vec<(TXID, Box<dyn RangeReader>)>) -> Self {
-        assert!(!spans.is_empty(), "an epoch chain has a span");
-        Self { spans }
+    /// One reader for each epoch, and every object that a fault can ask for,
+    /// with the epoch that holds it.
+    pub fn new(
+        readers: HashMap<u64, Box<dyn RangeReader>>,
+        plan: impl IntoIterator<Item = (u64, FileInfo)>,
+    ) -> Self {
+        let files = plan.into_iter();
+        let epochs = files
+            .map(|(epoch, file)| ((file.level, file.min_txid, file.max_txid), epoch))
+            .collect();
+        Self { readers, epochs }
     }
 }
 
 impl RangeReader for EpochChainReader {
     fn read_range(&self, info: &FileInfo, offset: u64, len: u64) -> Result<Vec<u8>> {
-        let (_, reader) = self
-            .spans
-            .iter()
-            .rev()
-            .find(|(lo, _)| *lo <= info.min_txid)
-            .unwrap_or(&self.spans[0]);
+        let name = (info.level, info.min_txid, info.max_txid);
+        let epoch = self.epochs.get(&name).ok_or(Error::LTXMissing)?;
+        let reader = self.readers.get(epoch).ok_or(Error::LTXMissing)?;
         reader.read_range(info, offset, len)
     }
 }

@@ -17,8 +17,10 @@
 //! client's connection pool and credential provider.
 
 use crate::replication_coverage::CoverageCache;
+use std::collections::hash_map::Entry;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -51,7 +53,7 @@ use tracing::info;
 use tracing::warn;
 
 use crate::asyncrt;
-use crate::replica_storage::{ReplicaStorage, ReplicaStorageOptions};
+use crate::replica_storage::{list_epochs, ReplicaStorage, ReplicaStorageOptions};
 use crate::replication::sqlite_snapshot;
 use crate::replication::ActivationOptions;
 use crate::replication::ActivationResult;
@@ -60,8 +62,10 @@ use crate::replication::StorageCredentials;
 use crate::replication::SyncWait;
 use crate::replication::{EvictionAbandon, EvictionRestoreArtifact};
 use crate::replication_dirty_cells::{DirtyCells, Rounds};
+use crate::replication_history::{history_file, CellHistory, HistoryMerges};
 use crate::replication_options::{duration_ms, ReplicationOptions};
 use cellar_logic::durability::{proof_deadline, ProofProgress, ProofWait};
+use cellar_logic::history::History;
 
 /// Max cells uploading concurrently across the node. Caps blocking-pool threads
 /// and in-flight object-store requests under high write fan-out.
@@ -163,6 +167,18 @@ impl ReplicaClient for SharedObjectStoreClient {
     ) -> cellar_ltx::Result<cellar_ltx::FileInfo> {
         self.0
             .write_ltx_file_from_file(level, min_txid, max_txid, file, host)
+            .await
+    }
+
+    async fn write_ltx_file_from_parts(
+        &self,
+        level: i32,
+        min_txid: TXID,
+        max_txid: TXID,
+        parts: cellar_ltx::client::FileParts,
+    ) -> cellar_ltx::Result<cellar_ltx::FileInfo> {
+        self.0
+            .write_ltx_file_from_parts(level, min_txid, max_txid, parts)
             .await
     }
 
@@ -743,6 +759,10 @@ struct CellCompaction {
     /// handoff path pauses background work, then waits here before it reads
     /// the quiesced database image.
     run: tokio::sync::Mutex<()>,
+    /// Merges the files that threshold compaction publishes, so that there are
+    /// never many. The handoff snapshot also holds whatever a merge publishes
+    /// meanwhile, so a handoff stops it only at its end.
+    history: Arc<CellHistory>,
 }
 
 impl CellCompaction {
@@ -1226,6 +1246,12 @@ pub(crate) async fn read_retired_mark(
     }
 }
 
+/// Whether `stream` is `cell` or one of the streams below it.
+fn is_within(stream: &str, cell: &str) -> bool {
+    let below = stream.strip_prefix(cell);
+    below.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// Whether an object below the stream subtree at `base` belongs to an epoch
 /// after `epoch`. Another owner of the root wrote it, so a deletion that
 /// outlives its own ownership must leave it.
@@ -1279,15 +1305,7 @@ pub async fn scan_epochs(
 ) -> anyhow::Result<Option<EpochScan>> {
     use cellar_ltx::object_store::path::Path as ObjPath;
     use futures_util::StreamExt as _;
-    let base_path = ObjPath::from(format!("{prefix}cells/{cell}/ltx"));
-    let mut listed: Vec<u64> = store
-        .list_with_delimiter(Some(&base_path))
-        .await?
-        .common_prefixes
-        .iter()
-        .filter_map(|p| p.filename()?.strip_prefix('e')?.parse().ok())
-        .collect();
-    listed.sort_unstable();
+    let listed = list_epochs(store, prefix, cell).await?;
     let Some(&newest) = listed.last() else {
         return Ok(None);
     };
@@ -1364,6 +1382,8 @@ pub struct LtxRepl {
     direct: Arc<DirectUploads>,
     restore_slots: Arc<Semaphore>,
     compaction_queue: Option<mpsc::UnboundedSender<CompactionWork>>,
+    /// Present with the queue: only its rounds make a history longer.
+    history_merges: Option<Arc<HistoryMerges>>,
     compaction_min_txids: u64,
     compaction_min_bytes: u64,
     /// Restore a taken-over cell by paging its pages in on demand (a fault-in
@@ -1694,6 +1714,14 @@ impl LtxRepl {
         );
         let compaction_queue =
             compaction.map(|config| start_compaction_loop(config, tasks.clone()));
+        let history_merges = compaction.map(|config| {
+            HistoryMerges::new(
+                storage.clone(),
+                ltx_host.clone(),
+                tasks.clone(),
+                config.concurrency,
+            )
+        });
         Self {
             #[cfg(not(cellar_internal_tests))]
             host_services: crate::asyncrt::services(),
@@ -1714,6 +1742,7 @@ impl LtxRepl {
             direct,
             restore_slots: Arc::new(Semaphore::new(options.restore_concurrency)),
             compaction_queue,
+            history_merges,
             compaction_min_txids: compaction.map_or(0, |config| config.min_txids),
             compaction_min_bytes: compaction.map_or(u64::MAX, |config| config.min_bytes),
             paged_restore: AtomicBool::new(options.paged_restore),
@@ -2187,6 +2216,26 @@ impl LtxRepl {
         self.cells.lock().unwrap().keys().cloned().collect()
     }
 
+    /// The histories with replaced files that may go now, the one that waits
+    /// longest first. None if the operator keeps these files.
+    pub(crate) fn replaced_history_due(&self, now_ms: u64) -> Vec<Arc<CellHistory>> {
+        if !self.options.delete_replaced {
+            return Vec::new();
+        }
+        let mut due: Vec<_> = {
+            let cells = self.cells.lock().unwrap();
+            let histories = cells
+                .values()
+                .filter_map(|handle| Some(&handle.compaction.as_ref()?.history));
+            histories
+                .filter_map(|history| Some((history.sweep_ms()?, history.clone())))
+                .filter(|(at, _)| *at <= now_ms)
+                .collect()
+        };
+        due.sort_by_key(|(at, _)| *at);
+        due.into_iter().map(|(_, history)| history).collect()
+    }
+
     /// Delete one stream's superseded epoch prefixes, as the owner of
     /// `epoch` (denoland/celld#240).
     ///
@@ -2345,7 +2394,8 @@ impl LtxRepl {
         }
     }
 
-    /// Highest contiguous TXID prefix proved by the live per-cell L0/L1 objects.
+    /// Highest contiguous TXID prefix proved by the live per-cell objects of
+    /// every level: a merged file can have replaced those below it.
     ///
     /// Unlike `covered_txid`, this is an activation safety proof. A maximum
     /// past a hole cannot seed a replica because doing so would preserve the
@@ -2353,16 +2403,12 @@ impl LtxRepl {
     /// A zero would claim that the local directory can replay the complete
     /// epoch even though the store did not provide the required durable bound.
     async fn contiguous_covered_txid(&self, cell: &str, epoch: u64) -> anyhow::Result<u64> {
-        let client = self.client_for(cell, epoch);
-        let mut files = Vec::new();
-        for level in 0..=1 {
-            files.extend(
-                client
-                    .ltx_files(level, TXID(0))
-                    .await
-                    .map_err(|error| anyhow!("list {cell} e{epoch} L{level}: {error}"))?,
-            );
-        }
+        let levels = self
+            .client_for(cell, epoch)
+            .ltx_levels(&Semaphore::new(1))
+            .await
+            .map_err(|error| anyhow!("list {cell} e{epoch}: {error}"))?;
+        let mut files: Vec<_> = levels.into_iter().flatten().collect();
         files.sort_unstable_by_key(|file| (file.min_txid.0, file.max_txid.0));
 
         let mut covered = 0_u64;
@@ -2488,38 +2534,16 @@ impl LtxRepl {
         self.storage.client_for(cell, epoch)
     }
 
-    /// Highest epoch under `cells/<cell>/ltx/` that holds any LTX — the newest
-    /// durable copy to restore on takeover.
-    /// Every epoch under `cells/<cell>/ltx/` that holds any LTX, ascending. A
-    /// restore composes them into one chain: a paged epoch continues the
-    /// chain it paged in instead of opening with a snapshot, so the objects a
-    /// restore needs can span epochs.
-    async fn nonempty_epochs(&self, cell: &str) -> anyhow::Result<Vec<u64>> {
-        use cellar_ltx::object_store::path::Path as ObjPath;
-        let base = ObjPath::from(format!("{}cells/{cell}/ltx", self.prefix));
-        let listing = self.store.list_with_delimiter(Some(&base)).await?;
-        let mut epochs: Vec<u64> = listing
-            .common_prefixes
-            .iter()
-            .filter_map(|prefix| {
-                prefix
-                    .filename()
-                    .and_then(|name| name.strip_prefix('e'))
-                    .and_then(|value| value.parse::<u64>().ok())
-            })
-            .collect();
-        epochs.sort_unstable();
-        Ok(epochs)
-    }
-
     /// The restore view over a cell's epochs below `epoch`: the chain from the
-    /// newest non-empty epoch down to the one that opens with a snapshot.
+    /// newest non-empty epoch down to the one that opens with a snapshot. A
+    /// paged epoch continues the chain it paged in instead of opening with one,
+    /// so the objects a restore needs can span epochs.
     async fn epoch_chain(
         &self,
         cell: &str,
         epoch: u64,
     ) -> anyhow::Result<Option<EpochChain<ObjectStoreClient>>> {
-        let epochs = self.nonempty_epochs(cell).await?;
+        let epochs = list_epochs(self.store.as_ref(), &self.prefix, cell).await?;
         let Some(&newest) = epochs.last() else {
             return Ok(None);
         };
@@ -2650,6 +2674,8 @@ impl LtxRepl {
         // A paged activation continues its chain from the cut: (last txid of
         // the chain, page count at the cut).
         let mut continuation: Option<(TXID, u32)> = None;
+        // The files of earlier epochs that a restore of this one reads.
+        let mut earlier = Vec::new();
         if resume_local {
             anyhow::ensure!(
                 is_file(&dst),
@@ -2746,15 +2772,24 @@ impl LtxRepl {
                     }
                 }
                 if let Some((plan, plan_us)) = paged_plan {
-                    let mut readers: Vec<(TXID, Box<dyn cellar_ltx::paged::RangeReader>)> =
-                        Vec::with_capacity(spans.len());
-                    for (span_epoch, lo) in &spans {
-                        let reader = self.storage.range_reader(cell, *span_epoch).await.map_err(
-                            |error| anyhow!("paged reader {cell} e{span_epoch}: {error}"),
-                        )?;
-                        readers.push((*lo, reader));
+                    earlier = plan
+                        .iter()
+                        .map(|file| history_file(chain.epoch_of(file), file))
+                        .collect();
+                    let mut readers: HashMap<u64, Box<dyn cellar_ltx::paged::RangeReader>> =
+                        HashMap::new();
+                    for file in &earlier {
+                        if let Entry::Vacant(entry) = readers.entry(file.epoch) {
+                            let reader = self.storage.range_reader(cell, file.epoch).await;
+                            entry.insert(reader.map_err(|error| {
+                                anyhow!("paged reader {cell} e{}: {error}", file.epoch)
+                            })?);
+                        }
                     }
-                    let reader = cellar_ltx::paged::EpochChainReader::new(readers);
+                    let reader = cellar_ltx::paged::EpochChainReader::new(
+                        readers,
+                        plan.iter().map(|file| (chain.epoch_of(file), file.clone())),
+                    );
                     let map_started = asyncrt::mono_ms();
                     let source =
                         cellar_ltx::paged::PageSource::from_plan(&chain, &plan, Box::new(reader))
@@ -2924,6 +2959,17 @@ impl LtxRepl {
             );
         }
         let staged = db.staged_cuts();
+        // An epoch that is opened again has files that this process does not
+        // know. It opened with an image, because no paged file is reopened.
+        let history = if resume_local || remote_seed.is_some() {
+            History::reopened(epoch)
+        } else {
+            History::new(epoch, earlier)
+        };
+        let compaction = self
+            .compaction_queue
+            .as_ref()
+            .zip(self.history_merges.clone());
         let mut replica = Replica::new(db, client.clone());
         if let Some(pos) = seed {
             replica.seed_pos(pos);
@@ -2985,7 +3031,7 @@ impl LtxRepl {
             fleet_credit_receipts: Mutex::new(Vec::new()),
             #[cfg(all(test, cellar_internal_tests))]
             fleet_capture_receipts: Mutex::new(Vec::new()),
-            compaction: self.compaction_queue.as_ref().map(|queue| {
+            compaction: compaction.map(|(queue, merges)| {
                 let fetcher = Arc::new(SinkFetcher {
                     registration: self.registration.clone(),
                     cell: cell.to_string(),
@@ -3020,6 +3066,7 @@ impl LtxRepl {
                     #[cfg(all(test, cellar_internal_tests))]
                     finish_pause: Mutex::new(None),
                     run: tokio::sync::Mutex::new(()),
+                    history: CellHistory::new(merges, cell, epoch, history),
                 }
             }),
         });
@@ -3061,6 +3108,9 @@ impl LtxRepl {
         }
         if let Some(pos) = seed {
             maybe_queue_compaction(&handle, pos.txid.0);
+        }
+        if let Some(compaction) = &handle.compaction {
+            compaction.history.merge_if_long();
         }
         if let (Some(name), Some(hydration)) = (&paged_vfs_name, hydration) {
             self.spawn_hydration(cell, epoch, name.clone(), dst.clone(), hydration);
@@ -3867,7 +3917,19 @@ impl LtxRepl {
             pause.handed_off();
         }
         self.remove_local(cell, epoch, preserve_local);
+        // A merged file can have the name of the snapshot, but another layout.
+        // It must not arrive once a successor reads single pages of it.
+        self.history_merges_ended(|stream, at| stream == cell && at == epoch)
+            .await;
         Ok(artifact)
+    }
+
+    /// Waits until no merge can add a file to the history of such a stream and
+    /// epoch. They must be closed: then a merge ends within seconds.
+    async fn history_merges_ended(&self, which: impl Fn(&str, u64) -> bool) {
+        if let Some(merges) = &self.history_merges {
+            merges.ended(which).await;
+        }
     }
 
     async fn final_durability_barrier(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
@@ -3908,6 +3970,8 @@ impl LtxRepl {
         if self.ltx_host.filesystem().metadata(&local).is_ok() {
             self.ltx_host.remove_dir_all(&local)?;
         }
+        self.history_merges_ended(|stream, at| at <= epoch && is_within(stream, cell))
+            .await;
         let base = ObjPath::from(format!("{}cells/{cell}", self.prefix));
         let locations: Vec<_> = self
             .store
@@ -3941,6 +4005,8 @@ impl LtxRepl {
             "source cleanup requires a facet subtree"
         );
         self.note_deleted(cell);
+        self.history_merges_ended(|stream, at| at <= epoch && is_within(stream, cell))
+            .await;
         let base = ObjPath::from(format!("{}cells/{cell}", self.prefix));
         let listed = self
             .store
@@ -3976,8 +4042,15 @@ impl LtxRepl {
                 .lock()
                 .unwrap()
                 .keys()
-                .any(|(scope, _)| scope == cell || scope.starts_with(&format!("{cell}/"))),
+                .any(|(scope, _)| is_within(scope, cell)),
             "replica writer remains resident"
+        );
+        anyhow::ensure!(
+            !self
+                .history_merges
+                .as_ref()
+                .is_some_and(|merges| merges.runs(|scope, _| is_within(scope, cell))),
+            "a merge of the history still runs"
         );
         Ok(())
     }
@@ -4027,10 +4100,9 @@ impl LtxRepl {
     /// will credit it now, so the deletion credits the ending's acknowledged
     /// bound. Answers the streams and epochs that had one.
     fn forget_deleted_tails(&self, cell: &str) -> Vec<(String, u64)> {
-        let below = format!("{cell}/");
         let mut forgotten = Vec::new();
         self.dirty_tails.lock().unwrap().retain(|stream, epochs| {
-            let deleted = stream == cell || stream.starts_with(&below);
+            let deleted = is_within(stream, cell);
             if deleted {
                 forgotten.extend(epochs.keys().map(|epoch| (stream.clone(), *epoch)));
                 for tail in epochs.values() {
@@ -4410,12 +4482,13 @@ impl LtxRepl {
     /// Restore the newest durable replica into a private snapshot without
     /// claiming or activating the cell.
     ///
-    /// This reader holds no ownership, so the owner's epoch GC can delete an
-    /// epoch this restore planned against. A missing planned object therefore
-    /// rebuilds the chain from a fresh epoch listing and restores again; the
-    /// new chain starts at a base at or above the deleted epochs. Replanning
-    /// over the old chain would pick the same deleted objects, because the
-    /// chain caches its listings.
+    /// This reader holds no ownership, so the owner can delete files this
+    /// restore planned against: with an epoch that its GC removes, or because a
+    /// larger file replaced them. A missing planned object therefore rebuilds
+    /// the chain from a fresh epoch listing and restores again; the new chain
+    /// starts at a base at or above the deleted epochs, and reads the larger
+    /// file. Replanning over the old chain would pick the same deleted objects,
+    /// because the chain caches its listings.
     pub async fn restore_snapshot(&self, cell: &str) -> anyhow::Result<Option<RestoredSnapshot>> {
         anyhow::ensure!(
             self.read_retirement(cell).await?.is_none(),
@@ -5000,6 +5073,7 @@ fn cancel_compaction(handle: &CellHandle) {
     };
     compaction.cancelled.store(true, Ordering::SeqCst);
     compaction.cancel.notify_waiters();
+    compaction.history.close();
 }
 
 /// End a paged activation's fill and its VFS registration. Neither waits. A fill
@@ -5138,10 +5212,12 @@ async fn compact_cell(
         .with_host(compaction.host.clone())
         .with_verification(true)
         .with_local_path(&compaction.local_path)
-        .with_limits(COMPACTION_MAX_FILES, COMPACTION_MAX_INPUT_BYTES)
-        .with_base(TXID(compaction.base_txid));
+        .with_limits(COMPACTION_MAX_FILES, COMPACTION_MAX_INPUT_BYTES);
     let result = {
-        let worker = compactor.compact_with_progress(1);
+        let worker = async {
+            let base = compaction.history.level_one_base().await?;
+            compactor.with_base(base).compact_with_progress(1).await
+        };
         tokio::pin!(worker);
         if cancellable {
             asyncrt::select_biased! {
@@ -5166,6 +5242,7 @@ async fn compact_cell(
     let outcome = match result {
         Some(Ok(CompactionResult {
             output: Some(output),
+            files,
             ..
         })) => {
             let info = output.info;
@@ -5174,7 +5251,8 @@ async fn compact_cell(
             // The fold consumed the tail it saw; bytes that landed during it
             // count toward the next one only approximately, which delays it
             // by at most one window.
-            compaction.pending_bytes.store(0, Ordering::SeqCst);
+            let uploaded = compaction.pending_bytes.swap(0, Ordering::SeqCst) > 0;
+            compaction.history.level_one_merged(&files, uploaded);
             info!(
                 event = "ltx_compaction",
                 trigger,
@@ -5198,10 +5276,13 @@ async fn compact_cell(
         }
         Some(Ok(CompactionResult {
             covered_txid,
+            files,
             output: None,
         })) => {
             credit_merge(&handle, compaction, covered_txid.0);
             prune_staged(&handle, covered_txid.0).await;
+            let uploaded = compaction.pending_bytes.load(Ordering::SeqCst) > 0;
+            compaction.history.level_one_merged(&files, uploaded);
             info!(
                 event = "ltx_compaction",
                 trigger,
@@ -5218,6 +5299,7 @@ async fn compact_cell(
             CompactionOutcome::Current
         }
         Some(Err(error)) => {
+            compaction.history.level_one_failed();
             warn!(
                 event = "ltx_compaction",
                 trigger,
@@ -7023,6 +7105,10 @@ mod fleet_work_tests;
 #[cfg(test)]
 #[path = "backend_followup_tests.rs"]
 mod followup_tests;
+
+#[cfg(test)]
+#[path = "backend_history_tests.rs"]
+mod history_tests;
 
 #[cfg(test)]
 #[path = "backend_hydration_tests.rs"]

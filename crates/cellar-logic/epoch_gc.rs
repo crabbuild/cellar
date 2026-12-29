@@ -8,7 +8,9 @@
 //! epochs of its chain: it walks down from the newest epoch and stops at the
 //! first span that opens at TXID 1, the chain's base. Every epoch below the
 //! base is never read again, yet nothing removed it, so a bucket grew with
-//! database size times activations (denoland/celld#240).
+//! database size times activations (denoland/celld#240). A merged file can hold
+//! the end of earlier epochs too ([`crate::history`]). It never moves the
+//! beginning of its own, so it never brings one below the base back.
 //!
 //! The decision is pure; the owner supplies the facts by I/O. The chain is the
 //! one the restore code builds (`EpochChain::spans`), over every listed epoch

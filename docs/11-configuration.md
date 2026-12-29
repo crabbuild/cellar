@@ -206,6 +206,7 @@ are [`NodeFleet`](../crates/cellar/node/embedded.rs),
 | `CELLAR_DURABILITY` | `fleet_durability` | `fleet` accepts proofs from followers, and is the default. `bucket` waits for every upload |
 | `CELLAR_TTL_MS` | `actor.lease_ttl_ms` | Node lease length, 10 seconds by default. After a crash, cells wait for it to expire |
 | `CELLAR_LTX_DURABILITY_TIMEOUT_SECS` | `durability_timeout` | How long a reply waits for proof before it fails |
+| `CELLAR_LTX_DELETE_REPLACED` | `delete_replaced` | Delete [replaced history files](18-recovery-backup.md#what-the-bucket-keeps). On by default, `0` keeps them |
 | `CELLAR_LTX_RETENTION_SECS` | `epoch_gc_grace` | Seconds to keep data from earlier owners. Unset or `0` keeps it forever |
 | `CELLAR_LOG_FLUSH_MS` | `flush_interval` | How often data that followers already hold is uploaded |
 | `CELLAR_LOG_TRANSPORT` | `ordered_streams` | `http` sends one request for each append, `stream` keeps a connection open |
