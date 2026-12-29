@@ -288,10 +288,13 @@ For offline exchange, opt in for one trusted scope. Pick either
 | `export_kwsnap1` | Returns replayable plaintext guest RAM. Keep it private. |
 | `import_kwsnap1` | Binds a template to the current cell. Pin its SHA-256 digest independently through a trusted publisher. Never accept the digest and file together from a tenant. |
 
-Use raw KWSNAP1 from the pinned one-CPU Wasmtime kernel with the base
+Use KWSNAP1 from the pinned one-CPU Wasmtime kernel with the base
 initramfs, matching RAM and Linux banner, default console and idle vsock. Disks, mounts,
 networking, open TTYs, queued input and other devices are refused.
-Compressed files are refused. The file carries no Cellar ownership records.
+One-use checkpoints require raw bytes. Reusable templates also accept a single
+Zstandard frame with up to an 8 MiB window. Use `export_kwsnap1_zstd` for
+compressed export and pin the exact compressed bytes before import.
+The file carries no Cellar ownership records.
 Use authenticated Cellar checkpoints for durable recovery.
 
 The paired release check uses the same kernel on both sides. WasmKernel

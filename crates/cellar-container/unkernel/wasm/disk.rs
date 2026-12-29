@@ -472,8 +472,26 @@ impl Data {
             let len = bytes.len().min(PAGE - start);
             let base = self.template.0.get(&n).map_or(&ZERO, Box::as_ref);
             let range = start..start + len;
-            let existing = pages.regions.get(&first(n)).is_some_and(|r| r.has(n));
-            if !write && !existing {
+            let region = pages.regions.get(&first(n));
+            let existing = region.is_some_and(|r| r.has(n));
+            let large = self.disk.limit > 8 * REGION as usize;
+            // A complete replacement needs no read-modify-write. Preserve
+            // verification and clean digest reuse on committed regions, and
+            // keep the cheap equality check for small in-memory updates.
+            if write
+                && len == PAGE
+                && (!existing || (large && region.is_some_and(|r| r.key.is_none())))
+            {
+                let page: &[u8; PAGE] = bytes[..PAGE].try_into()?;
+                let remove = page == base;
+                if existing || !remove {
+                    ensure!(
+                        existing || pages.count < self.disk.limit,
+                        "volume exceeds changed block limit"
+                    );
+                    pages.put(n, page, remove, large)?;
+                }
+            } else if !write && !existing {
                 bytes[..len].copy_from_slice(&base[range]);
             } else if !write && len == PAGE {
                 pages.get(n, (&mut bytes[..len]).try_into()?)?;
@@ -489,12 +507,7 @@ impl Data {
                             "volume exceeds changed block limit"
                         );
                         page[range].copy_from_slice(&bytes[..len]);
-                        pages.put(
-                            n,
-                            &page,
-                            &page == base,
-                            self.disk.limit > 8 * REGION as usize,
-                        )?;
+                        pages.put(n, &page, &page == base, large)?;
                     }
                 } else {
                     bytes[..len].copy_from_slice(&page[range]);
@@ -517,6 +530,33 @@ mod tests {
         bytes: SIZE,
         digest: [0; 32],
     };
+
+    #[test]
+    fn complete_page_replacement_skips_dirty_reads_and_reclaims_template_pages() -> Result<()> {
+        let mut template = Pages::new();
+        template.insert(1, Box::new([3; PAGE]));
+        let data = Data {
+            template: Arc::new(Template(template, BASE)),
+            disk: Disk::new(16, BASE),
+        };
+        data.transfer(PAGE, &mut [3; PAGE], true)?;
+        assert_eq!(data.disk.pages.lock().unwrap().count, 0);
+        data.transfer(PAGE, &mut [5; PAGE], true)?;
+        // A dirty extent that is about to be completely overwritten need
+        // not be readable. Truncate only this test's private scratch file.
+        data.disk.pages.lock().unwrap().scratch()?.set_len(0)?;
+        data.transfer(PAGE, &mut [6; PAGE], true)?;
+        data.transfer(PAGE + 1, &mut [7], true)?;
+        let mut page = [0; PAGE];
+        data.transfer(PAGE, &mut page, false)?;
+        assert_eq!(page[..3], [6, 7, 6]);
+        assert_eq!(data.disk.pages.lock().unwrap().count, 1);
+        data.transfer(PAGE, &mut [3; PAGE], true)?;
+        assert_eq!(data.disk.pages.lock().unwrap().count, 0);
+        data.transfer(PAGE, &mut page, false)?;
+        assert_eq!(page, [3; PAGE]);
+        Ok(())
+    }
 
     #[test]
     fn clean_regions_reject_corrupt_scratch_before_caching() -> Result<()> {

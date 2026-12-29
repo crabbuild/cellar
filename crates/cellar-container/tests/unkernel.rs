@@ -271,6 +271,17 @@ impl Cell for Root {
                         .await?;
                     ensure!(result.exit_code == 0);
                     exchanged.invalidate();
+                    drop(exchanged);
+                    let frame = self.0.export_kwsnap1_zstd(&context, &template).await?;
+                    ensure!(frame.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]));
+                    let digest = Sha256::digest(&frame).into();
+                    let restored = self.0.import_kwsnap1(&context, frame, digest).await?;
+                    let result = self
+                        .0
+                        .run_prepared(&context, &restored, Job::new(["cat", "/tmp/marker"]))
+                        .await?;
+                    ensure!(result.exit_code == 0 && result.stdout == b"pristine\n");
+                    restored.invalidate();
                     *self.1.lock().unwrap() = Some(template);
                 }
                 #[cfg(feature = "unkernel-wasmtime")]
