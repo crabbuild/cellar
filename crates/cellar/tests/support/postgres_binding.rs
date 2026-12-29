@@ -501,6 +501,10 @@ async fn postgres_standby_delta_restore_and_subsequent_wal() -> Result<()> {
 mod qualification;
 
 #[allow(dead_code)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "The shared lease watchdog uses Tokio after its execution domain has shut down"
+)]
 #[path = "proof_fault_gates.rs"]
 mod gates;
 
