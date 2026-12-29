@@ -2727,8 +2727,8 @@ test("Foca observations page by observer and surface expired trust", async ({
         members: [
           {
             node: (second ? "cc" : "bb").repeat(16),
-            service_only: false,
-            trust_stage: second ? "overlap" : "reissued",
+            service_only: second,
+            trust_stage: second ? null : "reissued",
             revoked: !second,
             epoch: 4,
             generation: 1,
@@ -2774,6 +2774,12 @@ test("Foca observations page by observer and surface expired trust", async ({
     page.getByText("Restore catalog access and check the local boot.")
   ).toBeVisible()
   await expect(page.getByText("Trust rollout · Last known state")).toBeVisible()
+  const service = page.getByText("Service only", { exact: true })
+  if (!(await service.isVisible()))
+    await page.getByText("Eligible peers", { exact: true }).click()
+  await expect(service).toBeVisible()
+  await expect(page.getByText("Outside managed rollout")).toBeVisible()
+  await expect(page.getByText(/Service-only peers cannot vote/)).toBeVisible()
   await page.getByRole("button", { name: "First page" }).click()
   await expect(page.getByText("Revision 17 · trust age 120 ms")).toBeVisible()
   stall = true
@@ -2855,7 +2861,14 @@ test("Raft automation hold requires review and keeps rebalance disabled", async 
   const begin = page.getByRole("button", { name: "Begin topology operation" })
   await expect(begin).toBeDisabled()
   await page.getByRole("button", { name: "Review hold" }).click()
-  await page.getByRole("button", { name: "Submit", exact: true }).click()
+  const dialog = page.getByRole("dialog", {
+    name: "Confirm investigation of both failures",
+  })
+  await expect(dialog).toContainText(`Hold: ${hold_id}`)
+  await dialog.getByRole("button", { name: "Submit", exact: true }).click()
+  await expect(dialog).toContainText("applied_revision")
+  await page.keyboard.press("Escape")
+  await expect(dialog).toBeHidden()
   await expect(page.getByText(/Reviewed at revision 18/)).toBeVisible()
   await expect(begin).toBeDisabled()
 })

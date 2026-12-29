@@ -876,7 +876,8 @@ impl Inner {
             || head.discovery_pins == Some([0; 32])
             || head.discovery.is_some() && head.discovery_pins.is_none()
             || (head.control_revision < head.revision
-                && ((head.discovery.is_none() && head.services.is_none()) || head.journal.is_none()))
+                && ((head.discovery.is_none() && head.services.is_none())
+                    || head.journal.is_none()))
             || head.retirements.as_ref().is_some_and(|r| {
                 r.claims == [0; 32]
                     || head.tables[FleetTable::Nodes.slot()].is_none()

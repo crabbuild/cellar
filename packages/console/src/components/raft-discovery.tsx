@@ -202,6 +202,13 @@ export function RaftDiscoveryPanel({ fleet }: { fleet: string }) {
             {page.members.length ? (
               <details>
                 <summary className="cursor-pointer">Eligible peers</summary>
+                {page.members.some((member) => member.service_only) ? (
+                  <p className="mt-2 text-sm text-muted-foreground">
+                    Service-only peers cannot vote or replace a failed voter.
+                    Resolve the service by node ID in the catalog and verify
+                    application readiness before routing traffic.
+                  </p>
+                ) : null}
                 <Table>
                   <TableHeader>
                     <TableRow>
@@ -223,7 +230,11 @@ export function RaftDiscoveryPanel({ fleet }: { fleet: string }) {
                         <TableCell>{m.epoch}</TableCell>
                         <TableCell>{m.generation}</TableCell>
                         {page.rollout ? (
-                          <TableCell>{m.trust_stage ?? "Unknown"}</TableCell>
+                          <TableCell>
+                            {m.service_only
+                              ? "Outside managed rollout"
+                              : (m.trust_stage ?? "Unknown")}
+                          </TableCell>
                         ) : null}
                         <TableCell>
                           {m.revoked
