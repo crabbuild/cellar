@@ -260,7 +260,7 @@ export const systems: Record<string, SystemMap> = {
         tone: "data",
         rows: [
           [
-            ["commit", "Commit", "Current term", "verified"],
+            ["commit", "Commit", "Durable majority", "verified"],
             ["voters", "Voters", "Persist the log", "server"],
             ["image", "Prepare", "Private SQLite", "database"],
           ],
@@ -272,9 +272,20 @@ export const systems: Record<string, SystemMap> = {
         tone: "state",
         rows: [
           [
-            ["apply", "Apply", "Publish image", "layers"],
+            ["apply", "Apply", "Changed pages", "database"],
+            ["root", "Publish", "New group root", "layers"],
             ["proof", "Receipt", "Verify result", "receipt"],
-            ["reply", "Reply", "Check authority", "client"],
+          ],
+        ],
+      },
+      {
+        title: "Output",
+        tone: "control",
+        rows: [
+          [
+            ["reply", "Reply", "Release result", "client"],
+            ["check", "Authority", "Ready leader", "leader"],
+            ["policy", "Proof", "Quorum or S3", "lock"],
           ],
         ],
       },
@@ -308,17 +319,32 @@ export const systems: Record<string, SystemMap> = {
       [
         "commit",
         "apply",
-        "Apply committed changes and publish the cell image. Followers do not rerun the handler.",
+        "Apply the committed pages. Followers do not rerun the handler.",
       ],
       [
         "apply",
+        "root",
+        "Publish a group root that points to the new SQLite image. Unchanged cells keep their existing images.",
+      ],
+      [
+        "root",
         "proof",
         "Match the published image and receipt to this command.",
       ],
       [
         "proof",
+        "policy",
+        "Quorum requires durable publication. S3 also needs verified archive coverage for this command.",
+      ],
+      [
+        "policy",
+        "check",
+        "Check that the leader still has authority for this command.",
+      ],
+      [
+        "check",
         "reply",
-        "Check authority again. S3 mode also needs archive coverage for the command.",
+        "Release the recorded result only while the proof and authority are valid.",
       ],
     ],
   },

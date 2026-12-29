@@ -5,20 +5,11 @@ import { SwitchControl } from "./controls";
 import Link from "next/link";
 import { useState } from "react";
 import { RouteLine } from "./route-line";
-import {
-  Crown,
-  Power,
-  RotateCcw,
-  Map,
-  ScrollText,
-  Database,
-  LockKeyhole,
-  Send,
-  ArrowRight,
-} from "lucide-react";
+import { Crown, Power, RotateCcw, Map, Check, X, Box } from "lucide-react";
 import { InteractiveButton as Button } from "./interactive";
 import { nodes, placements } from "@/lib/placement";
-import { Replica, TileGradients, colors } from "./replica";
+import { Replica, TileGradients, ReplicationLinks } from "./replica";
+import { GroupPublication, sampleCells } from "./group-publication";
 
 export function ReplicationSketch() {
   return (
@@ -58,7 +49,7 @@ export function FleetMap({ children }: { children: React.ReactNode }) {
   const [selected, select] = useState(0);
   const view = placements(offline);
   const group = view[selected];
-  const canReply = group.quorum && published;
+  const [target, write] = useState(0);
   const blocked = view.filter((g) => !g.quorum).map((g) => g.name);
   const capable = view.length - blocked.length;
   const status =
@@ -78,7 +69,7 @@ export function FleetMap({ children }: { children: React.ReactNode }) {
           ? "Fewer than two voters remain for " +
             blocked.join(" and ") +
             ". Other groups keep their own quorum."
-          : "Each group needs 2 of 3 voters to commit. Select a group to trace its reply.";
+          : "Select a group to trace a write at position 42. In Carts, switch between alpha and beta.";
   return (
     <figure
       className="fleet-map"
@@ -101,6 +92,7 @@ export function FleetMap({ children }: { children: React.ReactNode }) {
             setOffline([]);
             publish(true);
             select(0);
+            write(0);
           }}
         >
           <RotateCcw size={14} />
@@ -142,7 +134,10 @@ export function FleetMap({ children }: { children: React.ReactNode }) {
             key={name}
             className="map-row"
             aria-pressed={selected === i}
-            onClick={() => select(i)}
+            onClick={() => {
+              select(i);
+              write(0);
+            }}
             aria-description={
               "Voters " +
               members
@@ -159,47 +154,30 @@ export function FleetMap({ children }: { children: React.ReactNode }) {
               {name}
               <small>G{i + 1}</small>
             </span>
-            <svg viewBox="0 0 420 84" aria-hidden>
+            <svg viewBox="0 0 420 92" aria-hidden>
               {nodes.map((node, n) => (
                 <g key={node} transform={"translate(" + (42 + n * 84) + " 0)"}>
                   <rect
                     x="-37"
                     width="74"
-                    height="84"
+                    height="92"
                     rx="11"
                     fill={offline.includes(n) ? "var(--line)" : "var(--soft)"}
                     opacity=".63"
                   />
-                  <circle cy="37" r="3" fill="var(--dot)" />
+                  <circle cy="46" r="3" fill="var(--dot)" />
                 </g>
               ))}
-              <path
-                d={
-                  "M" +
-                  (42 + Math.min(...members) * 84) +
-                  " 37H" +
-                  (42 + Math.max(...members) * 84)
-                }
-                stroke="var(--dot)"
-                strokeWidth="3"
-                strokeDasharray="4 4"
+              <ReplicationLinks
+                columns={nodes.length}
+                group={i}
+                leader={leader}
+                voters={voters}
               />
-              {leader !== null &&
-                voters
-                  .filter((v) => v !== leader)
-                  .map((node) => (
-                    <path
-                      key={node}
-                      d={"M" + (42 + leader * 84) + " 37H" + (42 + node * 84)}
-                      stroke={colors[i][0]}
-                      strokeWidth="3"
-                      className="signal"
-                    />
-                  ))}
               {members.map((node) => (
                 <g
                   key={node}
-                  transform={`translate(${42 + node * 84} 37) scale(.78)`}
+                  transform={`translate(${42 + node * 84} 52) scale(.79)`}
                 >
                   <Replica
                     group={i}
@@ -225,12 +203,26 @@ export function FleetMap({ children }: { children: React.ReactNode }) {
           <Crown size={15} />
           Leader
         </span>
+        <span>
+          <Check size={15} />
+          Voter
+        </span>
+        <span>
+          <X size={15} />
+          Offline
+        </span>
         <span>Toggle A–E to stop a server</span>
       </div>
       <div className="map-proof" aria-live="polite">
         <RouteLine
           name="Route a new command"
           stops={[
+            {
+              icon: Box,
+              label: "Cell",
+              detail: sampleCells[selected][target].name,
+              state: "active",
+            },
             {
               icon: Map,
               label: "Directory",
@@ -246,25 +238,15 @@ export function FleetMap({ children }: { children: React.ReactNode }) {
                   : "Server " + nodes[group.leader],
               state: group.quorum ? "active" : "blocked",
             },
-            {
-              icon: ScrollText,
-              label: "Group log",
-              detail: group.quorum ? "Committed" : "No majority",
-              state: group.quorum ? "done" : "blocked",
-            },
           ]}
         />
-        <div className="map-gate" data-open={canReply}>
-          <Database size={16} />{" "}
-          {canReply
-            ? "Image + receipt verified"
-            : group.quorum
-              ? "Publication pending"
-              : "No new image"}
-          <ArrowRight size={15} />
-          {canReply ? <Send size={15} /> : <LockKeyhole size={15} />}{" "}
-          {canReply ? "Reply" : "Held"}
-        </div>
+        <GroupPublication
+          group={selected}
+          target={target}
+          select={write}
+          committed={group.quorum}
+          published={published}
+        />
       </div>
       <figcaption>
         <div className="map-outcome">
@@ -277,8 +259,8 @@ export function FleetMap({ children }: { children: React.ReactNode }) {
         </div>
         <p role="status">{detail}</p>
         <small>
-          Simulation with fixed voters, valid authority and caught-up replicas
-          after elections.
+          Each scenario starts at position 41 with fixed voters, valid authority
+          and caught-up replicas after elections.
         </small>
         {children}
       </figcaption>

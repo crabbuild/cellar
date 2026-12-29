@@ -2,7 +2,7 @@
 
 Explore the experimental design that splits a fleet into independent Raft groups. Take a node offline to test quorum.
 
-Cells in one group share a log. Each cell keeps its own SQLite database, versions and receipts.
+Cells in one group share a log. A group root points to the current SQLite image for each cell. Write to one cart and watch its version advance while the other cart keeps its image.
 
 ## Follow a named command
 
@@ -12,10 +12,11 @@ A follower can receive the request. The ready leader runs the command on a priva
 sequenceDiagram
   Client->>Leader: Cell name and command ID
   Leader->>Leader: Prepare change and receipt
-  Leader->>Voters: Replicate log entry
-  Voters-->>Leader: Majority persisted
-  Leader->>Leader: Commit, apply and publish
-  Leader-->>Client: Reply after proof
+  Leader->>Voters: Append pages and receipt
+  Voters-->>Leader: Acknowledge after disk sync
+  Leader->>Leader: Commit on a majority
+  Leader->>Leader: Apply and publish group root
+  Leader-->>Client: Reply after proof and authority check
 ```
 
 Followers apply the committed changes without rerunning the handler.

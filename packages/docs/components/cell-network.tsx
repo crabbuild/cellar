@@ -1,28 +1,94 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
-import { Route, Database, Layers, History, ArrowUpRight } from "lucide-react";
+import {
+  AlarmClock,
+  ArrowUpRight,
+  Braces,
+  Database,
+  Globe,
+  HardDrive,
+  History,
+  Layers,
+  ListOrdered,
+  Network,
+  Route,
+  TableProperties,
+  Workflow,
+} from "lucide-react";
 import { href } from "@/lib/model";
 
-const concepts = [
+const families = [
   {
-    id: "routing",
-    label: "Routing",
-    guide: "architecture/routing-flow",
-    Icon: Route,
+    title: "Requests",
+    id: "requests",
+    guides: [
+      ["HTTP", "primitives/http", Globe, "Handle an HTTP request"],
+      ["RPC", "primitives/rpc", Braces, "Call a method on another cell"],
+      ["Routing", "architecture/routing-flow", Route, "Find the cell’s owner"],
+    ],
   },
   {
-    id: "state",
-    label: "SQLite",
-    guide: "primitives/cell-storage",
-    Icon: Database,
+    title: "Background work",
+    id: "work",
+    guides: [
+      [
+        "Alarms",
+        "primitives/alarms",
+        AlarmClock,
+        "Wake a cell at a scheduled time",
+      ],
+      [
+        "Queues",
+        "primitives/queue",
+        ListOrdered,
+        "Hand off work to a consumer",
+      ],
+      [
+        "Workflows",
+        "primitives/workflow",
+        Workflow,
+        "Resume a sequence of steps",
+      ],
+    ],
   },
-  { id: "durability", label: "Durability", guide: "durability", Icon: Layers },
   {
-    id: "recovery",
-    label: "Recovery",
-    guide: "operate/recovery",
-    Icon: History,
+    title: "Storage",
+    id: "storage",
+    guides: [
+      ["Blobs", "primitives/blob", HardDrive, "Store object bytes in a bucket"],
+      [
+        "KV",
+        "primitives/kv",
+        TableProperties,
+        "Look up a value in a shared namespace",
+      ],
+      [
+        "SQLite",
+        "primitives/cell-storage",
+        Database,
+        "Read and write this cell’s state",
+      ],
+    ],
   },
-];
+  {
+    title: "Fleet",
+    id: "fleet",
+    guides: [
+      [
+        "Multi-Raft",
+        "architecture/multi-raft",
+        Network,
+        "Replicate cells in groups (experimental)",
+      ],
+      ["Durability", "durability", Layers, "Check when a write can return"],
+      [
+        "Recovery",
+        "operate/recovery",
+        History,
+        "Restore state before serving requests",
+      ],
+    ],
+  },
+] as const;
 
 // Each plate uses the same projected surface. The white plates form both
 // the individual cells and the lower layers of the Cellar stack.
@@ -151,59 +217,40 @@ function Stack() {
   );
 }
 
-// The compact drawing reroutes the traces around the labels instead of
-// shrinking a wide diagram until the endpoints are illegible.
-function Routes({ compact = false }: { compact?: boolean }) {
-  const paths = compact
-    ? ["M180 129 79 70Q70 65 60 65H45", "M180 129 79 194Q70 199 60 199H45"]
-    : [
-        "M540 172 411 103 Q397 95 381 95H131",
-        "M540 172 442 225 Q428 233 413 233H294",
-      ];
-  const width = compact ? 360 : 1080;
+// Each branch runs from a guide to a port on the stack. Reflect the wiring
+// for the opposite side, keeping the text and icons upright.
+const desktopTraces = [
+  "M76 84 132 51Q142 45 155 45H343Q362 45 378 54L515 133",
+  "M196 84 229 65Q239 59 251 59H342Q361 59 377 68L511 148",
+  "M316 84H345Q363 84 378 92L507 162",
+];
+const phoneTraces = [
+  "M101 52H119Q129 52 129 62V120Q129 129 138 134L177 156",
+  "M101 97H111Q121 97 121 107V126Q121 135 130 140L171 163",
+  "M101 142H111Q117 142 126 147L168 171",
+];
+
+function Trace({ slot, compact = false }: { slot: number; compact?: boolean }) {
+  const d = (compact ? phoneTraces : desktopTraces)[slot];
   return (
     <svg
       className={compact ? "routes-compact" : "routes-wide"}
-      viewBox={compact ? "0 0 360 266" : "0 0 1080 332"}
-      aria-hidden="true"
+      viewBox={compact ? "0 0 180 177" : "0 0 580 178"}
+      preserveAspectRatio="none"
+      aria-hidden
+      fill="none"
     >
-      {[false, true].map((mirror) => (
-        <g
-          key={String(mirror)}
-          transform={mirror ? `translate(${width} 0) scale(-1 1)` : undefined}
-          fill="none"
-          strokeLinejoin="round"
-        >
-          {!compact && (
-            <g stroke="currentColor" strokeWidth="1.15" opacity=".26">
-              <path d="M540 172 375 82Q360 74 345 74H245Q229 74 214 66L154 34H-5M540 172 422 108Q409 101 394 101H128L-5 174M540 172 418 238Q405 245 390 245H207Q191 245 177 253L41 327M540 172 268 320H157" />
-              <path
-                d="M540 172H325Q309 172 294 164L220 124Q207 117 192 117H130L-12 40M540 172 514 186 419 186 358 153 270 153"
-                strokeDasharray="4 5"
-              />
-              <circle cx="270" cy="153" r="3" />
-              <circle cx="157" cy="320" r="3" />
-            </g>
-          )}
-          {paths.map((path, i) => (
-            <g key={i}>
-              <path
-                d={path}
-                stroke="var(--wire)"
-                strokeWidth={compact ? 1.3 : 1.8}
-              />
-              <path
-                d={path}
-                pathLength="100"
-                className="request-packet"
-                strokeLinecap="round"
-                strokeWidth={compact ? 3 : 4}
-                stroke="currentColor"
-              />
-            </g>
-          ))}
-        </g>
-      ))}
+      <g data-port={slot}>
+        <path d={d} stroke="currentColor" className="wire" strokeWidth="1.4" />
+        <path
+          d={d}
+          pathLength="100"
+          className="request-packet"
+          strokeLinecap="round"
+          strokeWidth="3.5"
+          stroke="currentColor"
+        />
+      </g>
     </svg>
   );
 }
@@ -215,41 +262,56 @@ export function CellNetwork() {
       aria-label="Explore Cellar architecture"
       data-visual="architecture"
     >
-      <Routes />
-      <Routes compact />
       <a
         href="#cells"
         className="cell-hub"
         title="Try routing requests to named cells"
-        aria-label="Try routing requests to named cells"
+        aria-label="Counter / alpha. Try routing requests to named cells"
       >
         <Stack />
+        <span>
+          Counter / alpha <ArrowUpRight size={14} />
+        </span>
       </a>
-      {concepts.map(({ id, label, guide, Icon }) => (
-        <a
+      {families.map(({ title, id, guides }, quadrant) => (
+        <div
           key={id}
-          href={href(guide)}
-          className="named-cell"
-          data-cell={id}
-          aria-label={label}
+          className="network-branch"
+          data-family={id}
+          role="group"
+          aria-label={title}
         >
-          <svg viewBox="-120 -68 240 166" aria-hidden="true">
-            <use href="#cell-plate" />
-            <g transform="matrix(2.04 0 0 1.37 -53 -36)">
-              <Icon width="52" height="52" strokeWidth="2.1" />
-            </g>
-            <path
-              d="M50 46l24 -13"
-              stroke="currentColor"
-              strokeWidth="5"
-              strokeLinecap="round"
-            />
-          </svg>
-          <span>
-            {label}
-            <ArrowUpRight size={13} />
-          </span>
-        </a>
+          <span className="network-title">{title}</span>
+          {guides.map(([label, guide, Icon, description], index) => (
+            <div className="guide-trace" key={guide}>
+              <Trace slot={quadrant % 2 ? 2 - index : index} />
+              <Trace compact slot={quadrant >= 2 ? 2 - index : index} />
+              <a
+                href={href(guide)}
+                className="named-cell"
+                aria-describedby={`hint-${id}-${index}`}
+                aria-label={label}
+              >
+                <svg viewBox="-120 -68 240 166" aria-hidden>
+                  <use href="#cell-plate" />
+                  <g transform="matrix(2.04 0 0 1.4 -53 -36)">
+                    <Icon width="52" height="52" strokeWidth="2.2" />
+                  </g>
+                  <path
+                    d="M50 46l24 -13"
+                    stroke="currentColor"
+                    strokeWidth="6"
+                    strokeLinecap="round"
+                  />
+                </svg>
+                <span>{label}</span>
+              </a>
+              <span className="guide-hint" id={`hint-${id}-${index}`}>
+                {description}
+              </span>
+            </div>
+          ))}
+        </div>
       ))}
     </nav>
   );

@@ -219,14 +219,16 @@
   background: #153fc9;
 }
 
-/* Endpoints share a plane with the SVG traces, with full-size HTML labels
-   and native links for keyboard and touch navigation. */
+/* Four local coordinate systems keep the link targets attached to the SVG
+   terminals even when the landscape drawing switches to a portrait layout. */
 .network {
   position: relative;
   isolation: isolate;
-  width: min(1080px, 100%);
-  margin: clamp(26px, 2.7vw, 42px) auto 24px;
-  aspect-ratio: 1080 / 332;
+  display: grid;
+  grid-template: repeat(2, 1fr) / repeat(2, 1fr);
+  width: min(1160px, 94%);
+  margin: clamp(36px, 3.3vw, 52px) auto 34px;
+  aspect-ratio: 1160 / 356;
   color: var(--signal);
 }
 .network::before,
@@ -237,52 +239,91 @@
   pointer-events: none;
 }
 .network::before {
-  inset: -18% -40% -9%;
+  inset: -18% -30% -12%;
   background:
     radial-gradient(circle, var(--grid) 1.05px, transparent 1.25px) center /
       28px 28px,
     radial-gradient(circle, var(--grid) 1.05px, transparent 1.25px)
       calc(50% + 14px) calc(50% + 14px) / 28px 28px;
-  mask-image: radial-gradient(ellipse, #000b 20%, transparent 72%);
+  mask-image: radial-gradient(ellipse, #000b 10%, transparent 72%);
 }
 .network::after {
-  inset: 0 0 5%;
-  background: radial-gradient(closest-side, #548fff30, transparent);
+  inset: 0 8%;
+  background: radial-gradient(closest-side, #548fff38, transparent);
 }
-.network > svg {
+.network-branch {
+  --cell: #2255e7;
+  --side: 1;
+  --row: 1;
+  position: relative;
+  color: var(--cell);
+}
+[data-family="work"] {
+  --cell: #7045d6;
+}
+[data-family="storage"] {
+  --cell: #008274;
+}
+[data-family="fleet"] {
+  --cell: #be4d1d;
+}
+.network-branch:nth-of-type(even) {
+  --side: -1;
+}
+.network-branch:nth-of-type(n + 3) {
+  --row: -1;
+}
+.guide-trace > svg {
+  z-index: -1;
   width: 100%;
   height: 100%;
   position: absolute;
   inset: 0;
+  pointer-events: none;
+  transform: scale(var(--side), var(--row));
+  color: color-mix(in srgb, var(--cell) 78%, var(--signal));
 }
-.routes-wide {
-  mask-image: linear-gradient(90deg, transparent, black 12% 88%, transparent);
+.dark .guide-trace > svg {
+  color: color-mix(in srgb, var(--cell) 46%, white);
 }
 .routes-compact {
   display: none;
 }
-.network a {
+.network-title {
   position: absolute;
+  left: calc(50% - var(--side) * 16.21%);
   transform: translateX(-50%);
-  border-radius: 12px;
+  top: 3%;
+  font: 650 clamp(11px, 1vw, 13px)/1.3 var(--body);
+  color: var(--muted);
+  white-space: nowrap;
+  text-transform: uppercase;
+  letter-spacing: 0.11em;
+  display: flex;
+  align-items: center;
+  gap: 12px;
 }
-.network a::before {
+.network-title::before,
+.network-title::after {
   content: "";
-  position: absolute;
-  inset: 29% 4% -10%;
-  pointer-events: none;
-  background: radial-gradient(
-    closest-side,
-    #275ed354 0,
-    #4779e121 72%,
-    transparent
-  );
+  width: 42px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--wire));
 }
-.network a > svg {
+.network-title::after {
+  transform: scaleX(-1);
+}
+:where(.network) a {
+  position: absolute;
+  border-radius: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink);
+}
+:where(.network) a > svg {
   position: relative;
-  width: 100%;
-  height: auto;
-  filter: drop-shadow(0 5px 5px #194eaa21);
+  filter: drop-shadow(0 5px 5px #194eaa29);
   transition:
     transform 0.24s ease,
     filter 0.24s ease;
@@ -292,71 +333,106 @@
   filter: drop-shadow(0 9px 8px #194eaa3d);
 }
 .cell-hub {
-  width: 25%;
-  left: 50%;
-  top: 7%;
+  width: 24%;
+  left: 38%;
+  top: 10%;
+  z-index: 1;
 }
-.network .cell-hub::before {
-  inset: 33% -15% -13%;
+.cell-hub::before {
+  content: "";
+  position: absolute;
+  inset: 40% -20% -14%;
+  background: radial-gradient(closest-side, #285ed361, transparent);
+}
+.cell-hub > svg {
+  width: 100%;
+}
+.cell-hub > span {
+  position: absolute;
+  top: 102%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font: 500 14px var(--mono);
+}
+.cell-hub > span svg {
+  color: var(--accent);
 }
 .named-cell {
-  width: 11.3%;
+  width: 20%;
+  height: 59%;
+  left: calc(50% - var(--side) * 16.21% + var(--shift, 0%));
+  top: calc(50% - var(--row) * 2.8% + 8%);
+  transform: translate(-50%, -50%);
 }
-[data-cell="routing"] {
-  left: 12%;
-  top: 9%;
-  --cell: #285de7;
+.guide-trace:first-of-type {
+  --shift: -20.69%;
 }
-[data-cell="recovery"] {
-  left: 88%;
-  top: 9%;
-  --cell: #7651cf;
+.guide-trace:last-of-type {
+  --shift: 20.69%;
 }
-[data-cell="state"] {
-  left: 27%;
-  top: 50%;
-  --cell: #078576;
+@media (min-width: 841px) {
+  .network-branch:nth-of-type(n + 3) .named-cell > svg {
+    top: 6%;
+  }
 }
-[data-cell="durability"] {
-  left: 73%;
-  top: 50%;
-  --cell: #cf5723;
-}
-.named-cell > svg {
+.network .named-cell > svg {
   color: var(--cell);
+  width: 73%;
+  position: absolute;
+  top: 13%;
 }
 .named-cell span {
   position: absolute;
-  left: 50%;
-  transform: translateX(-50%);
-  top: calc(100% + 10px);
-  font: 14px/1.5 var(--mono);
-  color: var(--ink);
-  display: flex;
-  align-items: center;
-  gap: 4px;
+  top: 78%;
+  font: 600 clamp(14px, 1.35vw, 16px)/1.25 var(--body);
 }
-.named-cell span svg {
-  color: var(--muted);
-}
-.named-cell:is(:hover, :focus-visible) span {
+.network a:is(:hover, :focus-visible) > span {
   color: var(--accent);
   text-decoration: underline;
-  text-underline-offset: 3px;
+  text-underline-offset: 4px;
+}
+.wire {
+  opacity: var(--trace-opacity, 0.42);
+  transition: opacity 0.2s;
 }
 .request-packet {
   stroke-dasharray: 3 97;
-  stroke-dashoffset: -59;
+  stroke-dashoffset: -66;
 }
-.network > svg > g:nth-child(2) .request-packet {
-  stroke-dashoffset: -71;
+.guide-trace [data-port="1"] .request-packet {
+  stroke-dashoffset: -58;
+}
+.guide-trace [data-port="2"] .request-packet {
+  stroke-dashoffset: -49;
+}
+.guide-trace:has(a:focus-visible),
+.network:not(:has(:focus-visible)) .guide-trace:has(a:hover) {
+  --trace-opacity: 1;
+  --hint-display: block;
+  --trace-animation: trace-guide 1.65s linear infinite;
+}
+.guide-hint {
+  position: absolute;
+  pointer-events: none;
+  display: var(--hint-display, none);
+  left: calc(50% + var(--side) * 50%);
+  top: calc(120% + var(--row) * 50%);
+  transform: translate(-50%, -15%);
+  width: 64%;
+  color: var(--accent);
+  font: 600 clamp(14px, 1.25vw, 16px)/1.35 var(--body);
+  text-wrap: balance;
+}
+.network:has(.named-cell:is(:hover, :focus-visible)) .cell-hub > span {
+  visibility: hidden;
 }
 @media (prefers-reduced-motion: no-preference) {
   .request-packet {
-    animation: route-cell 3.8s ease-in-out 1 both;
+    animation: var(--trace-animation, route-cell 2.8s ease-out backwards);
   }
-  .network > svg > g:nth-child(2) .request-packet {
-    animation-delay: 0.4s;
+  .network-branch:nth-of-type(even) .request-packet {
+    animation-delay: 0.25s;
   }
 }
 @keyframes route-cell {
@@ -364,9 +440,76 @@
     stroke-dashoffset: 0;
   }
 }
+@keyframes trace-guide {
+  from {
+    stroke-dashoffset: 0;
+  }
+  to {
+    stroke-dashoffset: -100;
+  }
+}
+@media (max-width: 840px) {
+  .network {
+    width: min(100%, 540px);
+    height: 342px;
+    aspect-ratio: auto;
+    margin: 18px auto 18px;
+  }
+  .routes-wide,
+  .guide-hint,
+  .cell-hub > span {
+    display: none;
+  }
+  .routes-compact {
+    display: block;
+  }
+  .cell-hub {
+    width: 32%;
+    left: 34%;
+    top: 50%;
+    transform: translateY(-50%);
+  }
+  .network-title {
+    left: calc(50% - var(--side) * 9%);
+    top: calc(50% - var(--row) * 70px);
+    transform: translate(-50%, -50%);
+    letter-spacing: 0.065em;
+  }
+  .network-title::before,
+  .network-title::after {
+    display: none;
+  }
+  .network .named-cell {
+    height: 44px;
+    width: 65%;
+    top: calc(50% + var(--row) * 8.5px + var(--slot, 0px));
+    left: calc(50% - var(--side) * 16%);
+    justify-content: flex-start;
+    gap: 4%;
+  }
+  .network-branch:nth-of-type(odd) a {
+    flex-direction: row-reverse;
+  }
+  .guide-trace:first-of-type {
+    --slot: -45px;
+  }
+  .guide-trace:last-of-type {
+    --slot: 45px;
+  }
+  .network .named-cell > svg {
+    position: relative;
+    width: 32%;
+    top: auto;
+    flex: none;
+  }
+  .named-cell span {
+    position: static;
+    font-size: clamp(13px, 3.65vw, 16px);
+  }
+}
 @media (max-width: 740px) {
   .hero {
-    padding-top: 121px;
+    padding-top: 109px;
   }
   .hero h1 {
     margin-block: 14px 17px;
@@ -398,48 +541,6 @@
     font-size: 15px;
     padding-inline: 13px;
     gap: 6px;
-  }
-  .network {
-    width: min(100%, 440px);
-    aspect-ratio: 360/266;
-    margin: 10px auto 26px;
-  }
-  .routes-wide {
-    display: none;
-  }
-  .routes-compact {
-    display: block;
-  }
-  .cell-hub {
-    width: 41%;
-    top: 19%;
-  }
-  .named-cell {
-    width: 20%;
-  }
-  .named-cell span {
-    font-size: 12px;
-    gap: 1px;
-    top: calc(100% + 5px);
-  }
-  .named-cell span svg {
-    display: none;
-  }
-  [data-cell="routing"],
-  [data-cell="state"] {
-    left: 15%;
-  }
-  [data-cell="recovery"],
-  [data-cell="durability"] {
-    left: 85%;
-  }
-  [data-cell="routing"],
-  [data-cell="recovery"] {
-    top: 11%;
-  }
-  [data-cell="state"],
-  [data-cell="durability"] {
-    top: 63%;
   }
 }
 @media (max-width: 374px) {

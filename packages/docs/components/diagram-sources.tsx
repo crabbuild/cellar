@@ -13,6 +13,7 @@ const sources = {
   },
   raft: {
     Directory: "rangeLookup",
+    Version: "cellVersion",
     Publication: "stronger",
     Receipt: "commandPermit",
   },

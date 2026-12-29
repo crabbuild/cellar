@@ -7,6 +7,12 @@ export const excerpts = {
     "    }",
     "Look up a cell in a specific directory view to obtain the group route.",
   ],
+  cellVersion: [
+    "crates/cellar-logic/cell_group.rs",
+    "pub struct CellVersion {",
+    "}",
+    "A cell keeps its own mutation sequence and image within its history.",
+  ],
   commandPermit: [
     "crates/cellar-logic/raft_command.rs",
     "    pub fn finish(&mut self, identity: &CommandIdentity) -> Result<OutputPermit, Refusal> {",

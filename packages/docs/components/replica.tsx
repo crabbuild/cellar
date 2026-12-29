@@ -93,6 +93,7 @@ export function Replica({
 export function TileGradients() {
   return (
     <defs>
+      <path id="replica-arrow" d="M-4 -4L0 0 4 -4" />
       <filter id="tile-soft" x="-60%" y="-100%" width="220%" height="300%">
         <feGaussianBlur stdDeviation="5" />
       </filter>
@@ -104,5 +105,65 @@ export function TileGradients() {
         </linearGradient>
       ))}
     </defs>
+  );
+}
+
+// A shared rail above the tiles reaches every live follower, including one
+// beyond an offline server. The columns are 84 units wide in both drawings.
+export function ReplicationLinks({
+  group,
+  leader,
+  voters,
+  columns,
+}: {
+  group: number;
+  leader: number | null;
+  voters: number[];
+  columns: number;
+}) {
+  if (leader === null) return null;
+  const column = (id: number) => id * 84 + 42;
+  const start = column(leader);
+  const followers = voters.filter((id) => id !== leader);
+  return (
+    <svg
+      height="36"
+      width="100%"
+      aria-hidden
+      fill="none"
+      stroke={colors[group][0]}
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className="replication-links"
+      style={{ "--link-light": colors[group][1] } as React.CSSProperties}
+    >
+      <svg
+        viewBox={`0 0 ${columns * 84} 36`}
+        preserveAspectRatio="none"
+        width="100%"
+        height="36"
+      >
+        {followers.map((id) => {
+          const end = column(id);
+          const bend = 10 * Math.sign(end - start);
+          return (
+            <path
+              key={id}
+              d={`M${start} 35V23Q${start} 13 ${start + bend} 13H${end - bend}Q${end} 13 ${end} 23V29`}
+            />
+          );
+        })}
+      </svg>
+      {/* Keep arrowheads square when the docs stretch the row to full width. */}
+      {followers.map((id) => (
+        <use
+          key={id}
+          href="#replica-arrow"
+          x={((id + 0.5) * 100) / columns + "%"}
+          y="29"
+        />
+      ))}
+    </svg>
   );
 }

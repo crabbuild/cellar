@@ -1015,15 +1015,6 @@ td {
   position: relative;
   margin-block: 6px 20px;
 }
-.group-line .replicas:before {
-  content: "";
-  position: absolute;
-  top: 21px;
-  left: 12%;
-  right: 12%;
-  height: 2px;
-  background: var(--dot);
-}
 .flow button {
   display: flex;
   align-items: center;
@@ -1131,6 +1122,21 @@ td {
 .switches button:hover,
 .cell-value:hover {
   border-color: var(--blue);
+}
+.group-line .row {
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.group-line .replicas {
+  gap: 0;
+  padding-top: 34px;
+  margin-top: 1px;
+}
+.group-line .replication-links {
+  position: absolute;
+  top: 0;
+  width: 100%;
+  height: 36px;
 }
 .group-line {
   border: 1px solid var(--line);

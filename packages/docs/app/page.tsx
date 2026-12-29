@@ -215,8 +215,13 @@ export default function Home() {
             <span className="eyebrow">Multi-Raft</span>
             <h2 id="fleet-title">How does a fleet fail over?</h2>
             <p>
-              Each group needs two of its three voters to commit. Turn off A and
-              B, then compare Carts with Rooms.
+              Groups share servers. Each has its own leader and needs two of
+              three voters to commit. Turn off A and B, then compare Carts with
+              Rooms.
+            </p>
+            <p>
+              Within a group, cells share a log. Select a cart to see which
+              SQLite image changes when the group publishes a new root.
             </p>
             <Link
               className="text-link"

@@ -47,17 +47,35 @@ test("homepage links the Cellar runtime to its guides and routing demo", async (
   const network = page.getByRole("navigation", {
     name: "Explore Cellar architecture",
   });
+  const hub = network.getByRole("link", { name: "Try routing requests" });
+  const center = await hub.boundingBox();
+  if (!center) throw Error("Missing center link");
   for (const [name, slug] of [
+    ["HTTP", "primitives/http"],
+    ["RPC", "primitives/rpc"],
     ["Routing", "architecture/routing-flow"],
     ["SQLite", "primitives/cell-storage"],
+    ["KV", "primitives/kv"],
+    ["Blobs", "primitives/blob"],
+    ["Alarms", "primitives/alarms"],
+    ["Queues", "primitives/queue"],
+    ["Workflows", "primitives/workflow"],
+    ["Multi-Raft", "architecture/multi-raft"],
     ["Durability", "durability"],
     ["Recovery", "operate/recovery"],
   ]) {
     const link = network.getByRole("link", { name, exact: true });
     await expect(link).toBeInViewport({ ratio: 0.95 });
     await expect(link).toHaveAttribute("href", "/docs/" + slug + "/");
+    const target = await link.boundingBox();
+    if (!target) throw Error("Missing " + name);
+    expect(
+      target.x + target.width <= center.x ||
+        target.x >= center.x + center.width,
+      name,
+    ).toBe(true);
   }
-  await network.getByRole("link", { name: "Try routing requests" }).click();
+  await hub.click();
   await expect(page).toHaveURL(/\/#cells$/);
   await expect(
     page.locator("#cells").getByRole("button", { name: "Increment alpha" }),
@@ -66,6 +84,36 @@ test("homepage links the Cellar runtime to its guides and routing demo", async (
   await expect(page.locator("#use-cases")).toBeVisible();
   await network.getByRole("link", { name: "SQLite" }).click();
   await expect(page).toHaveURL(/\/docs\/primitives\/cell-storage\/$/);
+});
+
+test("hero guides highlight one wire and explain the focused primitive", async ({
+  page,
+}) => {
+  await page.goto("/");
+  const map = page.getByRole("navigation", {
+    name: "Explore Cellar architecture",
+  });
+  const link = map.getByRole("link", { name: "HTTP", exact: true });
+  const hubLink = map.getByRole("link", { name: "Try routing requests" });
+  await expect(hubLink).toHaveAccessibleName(/Counter \/ alpha/);
+  await hubLink.focus();
+  await page.keyboard.press("Tab");
+  await expect(link).toBeFocused();
+  await expect(link).toHaveAccessibleDescription("Handle an HTTP request");
+  await expect(map.locator(".guide-hint:visible")).toHaveText(
+    "Handle an HTTP request",
+  );
+  await page.keyboard.press("Tab");
+  await expect(map.locator(".guide-hint:visible")).toHaveText(
+    "Call a method on another cell",
+  );
+  await expect(
+    map.locator(".guide-trace:has(a:focus) .wire:visible"),
+  ).toHaveCSS("opacity", "1");
+  const hub = await map.locator(".cell-hub svg").first().boundingBox();
+  const hint = await map.locator(".guide-hint:visible").boundingBox();
+  if (!hub || !hint) throw Error("Missing hub or guide hint");
+  expect(hint.y).toBeGreaterThan(hub.y + hub.height);
 });
 
 test("homepage chapters stay in the document during keyboard navigation and scrolling", async ({
@@ -126,6 +174,48 @@ test("jump between homepage sections from the phone menu", async ({ page }) => {
   await expect(page.locator("#durability h2")).toBeInViewport();
   await page.goBack();
   await expect(page.locator("#handlers h2")).toBeInViewport();
+});
+
+test("shared log publication changes only the selected image", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.goto("/");
+  const map = page.locator(".fleet-map");
+  const tree = page.locator(".publication-tree");
+  const images = tree.locator(".cell-image");
+  await expect(images.first()).toContainText("Image v7 → v8");
+  await map.getByRole("button", { name: /Write to Cart · beta/ }).click();
+  await expect(images.first()).not.toContainText("v8");
+  await expect(images.last()).toContainText("Image v3 → v4");
+  await map.getByRole("button", { name: "Server B" }).click();
+  await expect(
+    map.locator(".map-row[aria-pressed=true] .replication-links path"),
+  ).toHaveCount(1);
+  await map.getByRole("button", { name: "Server A" }).click();
+  await expect(tree).toContainText("No majority");
+  await expect(tree).not.toContainText("v4");
+  await map.getByRole("button", { name: /Trace Rooms/ }).click();
+  await expect(images).toHaveCount(1);
+  await expect(images).toContainText("Image v12 → v13");
+
+  await page.goto("/docs/architecture/multi-raft/");
+  await page.getByRole("button", { name: "Cart · beta" }).click();
+  await expect(images.last()).toContainText("Image v3 → v4");
+  await page.getByRole("switch", { name: "Publish durable image" }).click();
+  await expect(tree).toContainText("Committed");
+  await expect(tree).toContainText("Pending");
+  await expect(tree).not.toContainText("v4");
+  await expect(page.getByRole("status")).toContainText("previous root");
+  for (const width of [320, 390, 768, 1280]) {
+    await page.setViewportSize({ width, height: 840 });
+    const log = await tree.locator(".group-log").boundingBox();
+    const cell = await images.first().boundingBox();
+    if (!log || !cell) throw Error("Missing log or image");
+    expect(log.x + log.width <= cell.x || log.y + log.height <= cell.y).toBe(
+      true,
+    );
+  }
 });
 
 test("multi-raft election and loss of quorum", async ({ page }) => {

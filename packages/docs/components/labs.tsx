@@ -23,7 +23,8 @@ import {
   ArrowRight,
 } from "lucide-react";
 import { RouteLine } from "./route-line";
-import { Replica, TileGradients } from "./replica";
+import { GroupPublication, sampleCells } from "./group-publication";
+import { Replica, TileGradients, ReplicationLinks } from "./replica";
 import { ArchiveChart } from "./concept-labs";
 import { majority, raftProof } from "@/lib/proof";
 import { href } from "@/lib/model";
@@ -63,7 +64,8 @@ export function RaftLab({ mode }: { mode: "multi-raft" | "quorum" | "s3" }) {
     archive = mode === "s3";
   const [total, size] = useState(3);
   const [offline, setOffline] = useState<number[]>([]);
-  const [group, choose] = useState(0);
+  const [selection, choose] = useState({ group: 0, target: 0 });
+  const { group: selectedGroup, target } = selection;
   const [image, publish] = useState(true);
   const [stored, store] = useState(false);
   const [min, minimum] = useState(false);
@@ -83,10 +85,9 @@ export function RaftLab({ mode }: { mode: "multi-raft" | "quorum" | "s3" }) {
     minimum(false);
     lose(false);
     size(3);
-    choose(0);
+    choose({ group: 0, target: 0 });
   };
   const viewGroups = topology ? [0, 1] : [0];
-  const selectedGroup = group === 2 ? 1 : 0;
   const leader = lead(selectedGroup);
   const committed = votes >= majority(total);
   const published = committed && image;
@@ -113,15 +114,17 @@ export function RaftLab({ mode }: { mode: "multi-raft" | "quorum" | "s3" }) {
       <div className="lab-body">
         {topology ? (
           <div className="segmented">
-            {["Cart · alpha", "Cart · beta", "Room · 7"].map((name, i) => (
-              <InteractiveButton
-                key={name}
-                aria-pressed={i === group}
-                onClick={() => choose(i)}
-              >
-                {name}
-              </InteractiveButton>
-            ))}
+            {viewGroups.map((group) =>
+              sampleCells[group].map(({ name }, i) => (
+                <InteractiveButton
+                  key={name}
+                  aria-pressed={group === selectedGroup && i === target}
+                  onClick={() => choose({ group, target: i })}
+                >
+                  {name}
+                </InteractiveButton>
+              )),
+            )}
           </div>
         ) : (
           <div className="segmented">
@@ -141,7 +144,7 @@ export function RaftLab({ mode }: { mode: "multi-raft" | "quorum" | "s3" }) {
         )}
         <p className="lab-help">
           {topology
-            ? "Choose a cell, then turn off its leader to trigger an election."
+            ? "Choose a cell for entry 42. Turn off a node to see which group needs a new leader."
             : "Toggle voters to test a new command at log position 42. A majority needs " +
               majority(total) +
               " votes."}
@@ -153,7 +156,7 @@ export function RaftLab({ mode }: { mode: "multi-raft" | "quorum" | "s3" }) {
               {
                 icon: Box,
                 label: "Cell",
-                detail: ["Cart alpha", "Cart beta", "Room 7"][group],
+                detail: sampleCells[selectedGroup][target].name,
                 state: "active",
               },
               {
@@ -182,21 +185,24 @@ export function RaftLab({ mode }: { mode: "multi-raft" | "quorum" | "s3" }) {
           </svg>
           {viewGroups.map((g) => {
             const active = g === selectedGroup;
+            const primary = lead(g);
             return (
               <div className="group-line" key={g} data-selected={active}>
                 <div className="row between">
                   <strong>
-                    {topology
-                      ? g
-                        ? "G2 · Room 7"
-                        : "G1 · Cart alpha + beta"
-                      : "Group 1"}
+                    {topology ? (g ? "G2 · Room 7" : "G1 · Carts") : "Group 1"}
                   </strong>
                   <small>
-                    {votes}/{total} online
+                    {votes}/{total} online · {majority(total)} needed
                   </small>
                 </div>
                 <div className="replicas">
+                  <ReplicationLinks
+                    columns={total}
+                    group={g}
+                    leader={primary === -1 ? null : primary}
+                    voters={voters}
+                  />
                   {members.map((id) => (
                     <div
                       className="replica"
@@ -204,7 +210,7 @@ export function RaftLab({ mode }: { mode: "multi-raft" | "quorum" | "s3" }) {
                       data-state={
                         offline.includes(id)
                           ? "down"
-                          : lead(g) === id
+                          : primary === id
                             ? "leader"
                             : "voter"
                       }
@@ -214,14 +220,14 @@ export function RaftLab({ mode }: { mode: "multi-raft" | "quorum" | "s3" }) {
                           group={g}
                           x={0}
                           y={0}
-                          leader={lead(g) === id}
+                          leader={primary === id}
                           online={!offline.includes(id)}
                         />
                       </svg>
                       <span>
                         {offline.includes(id)
                           ? "Offline"
-                          : lead(g) === id
+                          : primary === id
                             ? "Leader"
                             : "Voter"}
                       </span>
@@ -252,21 +258,46 @@ export function RaftLab({ mode }: { mode: "multi-raft" | "quorum" | "s3" }) {
           </div>
         </div>
         {topology ? (
-          <Result
-            ok={votes >= majority(total)}
-            title={
-              committed
-                ? "Group " + (selectedGroup + 1) + " routes to N" + (leader + 1)
-                : "No group can elect a leader"
-            }
-            text={
-              !committed
-                ? "Both groups use the same three nodes here. Each needs two voters. Restore a node before admitting another write."
-                : group === 2
-                  ? "Room 7 has its own group log. The same machines also host the two cart replicas."
-                  : "Alpha and beta share a group leader and an ordered log. Each has separate SQLite state and receipts."
-            }
-          />
+          <>
+            <div className="publication-panel">
+              <div className="map-outcome">
+                <strong>Write at position 42</strong>
+                <Toggle
+                  label="Publish durable image"
+                  on={image}
+                  toggle={() => publish(!image)}
+                />
+              </div>
+              <GroupPublication
+                group={selectedGroup}
+                target={target}
+                committed={committed}
+                published={image}
+              />
+            </div>
+            <Result
+              ok={published}
+              title={
+                committed
+                  ? "Group " +
+                    (selectedGroup + 1) +
+                    " routes to N" +
+                    (leader + 1)
+                  : "No group can elect a leader"
+              }
+              text={
+                !committed
+                  ? "Both groups use the same three nodes here. Each needs two voters. Restore a node before admitting another write."
+                  : !published
+                    ? "The log has committed entry 42. The previous root remains visible until publication. The reply must wait."
+                    : selectedGroup === 1
+                      ? "Room 7 advances in its own group. The same nodes also host the carts, whose log stays at 41."
+                      : "Entry 42 changes only " +
+                        sampleCells[0][target].name +
+                        ". The new group root still points to the other cart’s previous SQLite image."
+              }
+            />
+          </>
         ) : (
           <>
             {archive ? (
