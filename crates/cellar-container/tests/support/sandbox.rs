@@ -247,12 +247,47 @@ pub(super) async fn invoke(provider: &Unkernel, ctx: &Context, phase: &str) -> R
                 )
                 .await?;
             ensure!(!session.quiescent());
+            ensure!(!cat.is_terminal() && cat.resize(ctx, 24, 80).await.is_err());
             cat.write_stdin(ctx, b"one").await?;
             cat.write_stdin(ctx, b"two").await?;
             cat.close_stdin(ctx).await?;
             ensure!(cat.stdout(ctx).await? == b"onetwo");
             ensure!(cat.stderr(ctx).await? == b"error");
             ensure!(cat.wait(ctx).await? == 0);
+            ensure!(session.terminal(ctx, ["true"], 0, 80).await.is_err());
+            let terminal = session
+                .terminal(
+                    ctx,
+                    [
+                        "sh",
+                        "-ec",
+                        "test -t 0; stty -echo; stty size; read line; stty size; echo \"$line\"",
+                    ],
+                    24,
+                    80,
+                )
+                .await?;
+            ensure!(terminal.is_terminal());
+            ensure!(terminal.resize(ctx, 40, 0).await.is_err());
+            let mut first = Vec::new();
+            while first.len() < 7 {
+                let chunk = terminal.stdout(ctx).await?;
+                ensure!(!chunk.is_empty());
+                first.extend(chunk);
+            }
+            ensure!(first == b"24 80\r\n");
+            terminal.resize(ctx, 40, 120).await?;
+            terminal.write_stdin(ctx, b"ready\n").await?;
+            let mut remaining = Vec::new();
+            loop {
+                let chunk = terminal.stdout(ctx).await?;
+                if chunk.is_empty() {
+                    break;
+                }
+                remaining.extend(chunk);
+            }
+            ensure!(remaining == b"40 120\r\nready\r\n");
+            ensure!(terminal.wait(ctx).await? == 0 && session.quiescent());
             let server = session
                 .spawn(
                     ctx,
@@ -295,8 +330,9 @@ pub(super) async fn invoke(provider: &Unkernel, ctx: &Context, phase: &str) -> R
                 .await?
                 .session(Duration::from_secs(5))
                 .await?;
-            let process = session.spawn(ctx, ["cat"]).await?;
+            let process = session.terminal(ctx, ["cat"], 24, 80).await?;
             let new_owner = provider.workspace(ctx, "stale").await?;
+            ensure!(process.resize(ctx, 40, 120).await.is_err());
             ensure!(process.write_stdin(ctx, b"late").await.is_err());
             drop(process);
             drop(session);
