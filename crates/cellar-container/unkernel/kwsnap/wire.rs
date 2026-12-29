@@ -188,7 +188,7 @@ mod tests {
             (PAGE * 2, &[9][..]),
         ];
         let bytes = state.encode("linux", parts.into_iter())?;
-        let read = |raw| State::decode(raw, "linux", state.size).map(|_| ());
+        let read = |raw: &[u8]| State::decode(raw, "linux", state.size).map(|_| ());
         let (restored, pages) = State::decode(&bytes, "linux", state.size)?;
         assert_eq!(restored.monotonic, state.monotonic);
         assert_eq!((restored.cid, restored.max), (3, 4096));
