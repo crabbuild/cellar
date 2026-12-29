@@ -778,11 +778,15 @@ jobs:
         with:
           persist-credentials: false
       - name: Build and check the governor
+        shell: bash
         run: |
+          set -euo pipefail
           rustup toolchain install "$RUST_VERSION" --profile minimal
           python3 tools/qualification/unkernel/fetch.py
           cargo build --locked -p cellar-container --features unkernel-wasmtime --example unkernel-governor
-          cargo test --locked -p cellar-container --features unkernel-wasmtime --lib governor
+          cargo test --locked -p cellar-container --features unkernel-wasmtime --lib -- \
+            governor wasm::host::park_tests | tee "$RUNNER_TEMP/governor-tests.log"
+          grep -F 'only_smp_park_busy_can_request_one_more_checkpoint ... ok' "$RUNNER_TEMP/governor-tests.log"
       - name: Qualify SMP fork, isolation and clean-page reuse at 2, 4, 8 and 16 vCPUs
         env:
           CELLAR_UNKERNEL_SMP_MATRIX: "1"

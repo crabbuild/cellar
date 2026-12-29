@@ -322,7 +322,7 @@ impl Guest {
     }
 
     pub(super) async fn checkpoint(&self) -> Result<Checkpoint> {
-        let result = self.client.checkpoint().await;
+        let result = self.client.checkpoint(self.cpus).await;
         self.check_cpu()?;
         result
     }

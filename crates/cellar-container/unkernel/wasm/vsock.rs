@@ -33,7 +33,12 @@ const CREDIT_REQUEST: u16 = 7;
 
 type Ack = oneshot::Sender<()>;
 
-pub(super) type Capture = oneshot::Sender<Result<super::Checkpoint>>;
+pub(super) enum Park {
+    Busy,
+    Saved(super::Checkpoint),
+}
+
+pub(super) type Capture = oneshot::Sender<Result<Park>>;
 
 enum Request {
     Stop,
@@ -121,12 +126,25 @@ impl Client {
         let _ = self.tx.send((0, Request::Stop));
     }
 
-    pub(super) async fn checkpoint(&self) -> Result<super::Checkpoint> {
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send((0, Request::Checkpoint(tx)))
-            .map_err(|_| anyhow::anyhow!("kernel stopped"))?;
-        rx.await.context("kernel stopped during checkpoint")?
+    pub(super) async fn checkpoint(&self, cpus: u32) -> Result<super::Checkpoint> {
+        let mut retry = cpus > 1;
+        loop {
+            let (tx, rx) = oneshot::channel();
+            self.tx
+                .send((0, Request::Checkpoint(tx)))
+                .map_err(|_| anyhow::anyhow!("kernel stopped"))?;
+            match rx.await.context("kernel stopped during checkpoint")?? {
+                Park::Saved(saved) => return Ok(saved),
+                Park::Busy if retry => {
+                    // A secondary CPU can miss Linux's park deadline under
+                    // load. Give the resumed tasks a turn, then raise IRQ 8
+                    // once more inside the same cancellable operation.
+                    retry = false;
+                    asyncrt::sleep(Duration::from_millis(10)).await;
+                }
+                Park::Busy => anyhow::bail!("kernel refused checkpoint (-16) on {cpus} vCPUs"),
+            }
+        }
     }
 
     pub async fn connect(&self) -> Result<Stream> {

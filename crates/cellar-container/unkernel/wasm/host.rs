@@ -1,7 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! The pinned unkernel ABI. Only the bundled initramfs is visible to WASI.
-use super::vsock::Bus;
+use super::vsock::{Bus, Park};
 use anyhow::{ensure, Context as _, Result};
 use cellar::asyncrt;
 use rand::RngCore;
@@ -275,6 +275,13 @@ impl Host {
                     return Ok(-16);
                 };
                 let status = args[0].unwrap_i32();
+                // Linux reports -EBUSY after abandoning the park cycle.
+                // No consistent memory exists and no save has begun. Keep
+                // this distinct from device, capture and publication errors.
+                if status == -16 {
+                    let _ = reply.send(Ok(Park::Busy));
+                    return Ok(0);
+                }
                 let saved = (|| {
                     ensure!(status == 0, "kernel refused checkpoint ({status})");
                     ensure!(self.bus.len() == 0, "vsock packets pending");
@@ -293,7 +300,7 @@ impl Host {
                     })
                 })();
                 let ok = saved.is_ok();
-                let _ = reply.send(saved);
+                let _ = reply.send(saved.map(Park::Saved));
                 return Ok(if ok || status != 0 { 0 } else { -16 });
             }
             "wasm_driver_net_init" => {
@@ -516,6 +523,10 @@ impl Host {
         Ok(0)
     }
 }
+
+#[cfg(test)]
+#[path = "park_tests.rs"]
+mod park_tests;
 
 #[cfg(test)]
 mod tests {
