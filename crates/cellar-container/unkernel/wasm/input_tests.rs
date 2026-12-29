@@ -97,3 +97,77 @@ fn host_grants_pin_the_original_file_and_reject_links() -> Result<()> {
     assert_eq!(std::fs::read(file)?, b"new");
     Ok(())
 }
+
+#[test]
+fn trees_validate_parents_and_directory_budgets() -> Result<()> {
+    for name in ["a//b", "a/../b", "a/./b", "dir/", "/dir/x"] {
+        assert!(Input::new([(name.into(), Bytes::new())]).is_err());
+    }
+    let file = |path: &str| (path.to_string(), Bytes::new());
+    assert!(Input::new([file("root"), file("root/child")]).is_err());
+    assert!(Input::new((0..128).map(|n| file(&format!("dir/{n}")))).is_err());
+    assert!(Input::private(vec![("missing/file".to_string(), vec![])]).is_err());
+    assert!(Input::private(vec![("dir/".to_string(), vec![1])]).is_err());
+    let input = Input::new([file("a/b/c"), file("a/b/d")])?;
+    let mut server = Server::new(input);
+    server.bind(1, ROOT).unwrap();
+    let mut replies = Vec::new();
+    let walk = frame(110, b"\x01\0\0\0\x02\0\0\0\x03\0\x01\0a\x01\0b\x01\0d");
+    server.feed(&walk, &mut replies)?;
+    assert_eq!(replies[4], 111);
+    assert_eq!(&replies[7..9], &[3, 0]);
+    assert_eq!([replies[9], replies[22], replies[35]], [0x80, 0x80, 0]);
+    assert_eq!(server.fids[&2], 2);
+    Ok(())
+}
+
+#[test]
+fn directory_mutations_preserve_qids_and_committed_tree() -> Result<()> {
+    let input = Input::private(vec![])?;
+    let mut server = Server::new(input.clone());
+    server.bind(1, ROOT).unwrap();
+    let mut send = |kind, body: &[u8]| -> Result<Vec<u8>> {
+        let mut reply = Vec::new();
+        server.feed(&frame(kind, body), &mut reply)?;
+        Ok(reply)
+    };
+    let mkdir = send(72, b"\x01\0\0\0\x01\0a\0\0\0\0\0\0\0\0")?;
+    assert_eq!(mkdir[4], 73);
+    assert_eq!(mkdir[7], 0x80);
+    let walk = send(110, b"\x01\0\0\0\x02\0\0\0\x01\0\x01\0a")?;
+    assert_eq!(&mkdir[7..], &walk[9..]);
+    let _ = send(110, b"\x02\0\0\0\x03\0\0\0\0\0")?;
+    assert_eq!(
+        send(14, b"\x03\0\0\0\x01\0x\0\0\0\0\0\0\0\0\0\0\0\0")?[4],
+        15
+    );
+    assert_eq!(
+        send(76, b"\x01\0\0\0\x01\0a\0\x02\0\0")?,
+        frame(7, &39u32.to_le_bytes())
+    );
+    assert_eq!(
+        send(74, b"\x01\0\0\0\x01\0a\x02\0\0\0\x01\0b")?,
+        frame(7, &22u32.to_le_bytes())
+    );
+    assert_eq!(send(74, b"\x01\0\0\0\x01\0a\x01\0\0\0\x01\0b")?[4], 75);
+    assert_eq!(
+        send(118, b"\x03\0\0\0\0\0\0\0\0\0\0\0\x02\0\0\0hi")?[4],
+        119
+    );
+    let listing = send(40, b"\x02\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0")?;
+    assert_eq!(listing[4], 41);
+    assert!(listing.ends_with(b"\x08\x01\0x"));
+    let entries = input.contents()?;
+    assert_eq!(
+        entries,
+        vec![("b/".into(), vec![]), ("b/x".into(), b"hi".to_vec())]
+    );
+    let loaded = Input::private(entries)?;
+    let mut server = Server::new(loaded.clone());
+    server.bind(2, 1).unwrap();
+    let mut reply = Vec::new();
+    server.feed(&frame(76, b"\x02\0\0\0\x01\0x\0\0\0\0"), &mut reply)?;
+    assert_eq!(reply, frame(77, &[]));
+    assert_eq!(loaded.contents()?, vec![("b/".into(), vec![])]);
+    Ok(())
+}

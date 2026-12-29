@@ -100,9 +100,11 @@ Command deadlines include pipe backpressure and exclude setup and persistence.
 ## Shared guest files
 
 `Job::read_only_inputs` supplies immutable files at `/mnt/input`.
-For a writable flat directory use `Unkernel::run_shared(context, name, job)`.
-The cell publishes at most 128 files and 8 MiB after a successful command
-and unmount. A concurrent generation change refuses publication.
+Use relative paths for nested files. For a writable tree use `Unkernel::run_shared(context, name, job)`.
+The cell publishes at most 128 entries and 8 MiB after a successful command
+and unmount.
+
+Paths can have 32 components. Empty directories persist. Rename and unlink operate inside the share. Removed entries count toward the limits until unmount. A concurrent generation change refuses publication.
 
 On Unix, `Job::host_files` accepts an open directory and explicit existing
 regular file names. The host pins each descriptor before launch.

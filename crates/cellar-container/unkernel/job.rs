@@ -61,8 +61,8 @@ impl Job {
         }
     }
 
-    /// Mount up to 128 immutable files (64 MiB total) at /mnt/input
-    /// for a fresh native guest. Supply simple file names and owned bytes.
+    /// Mount an immutable tree of up to 128 files and directories (64 MiB total) at /mnt/input
+    /// for a fresh native guest. Supply relative paths and owned bytes.
     /// The guest never sees a host filesystem path.
     ///
     /// ```
