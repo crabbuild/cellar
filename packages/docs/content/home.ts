@@ -1,10 +1,12 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
+import { navGroups } from "../lib/model.ts";
+
 // The reading map, scroll indicator and phone menu share fragment targets.
 type Topic = [id: string, label: string];
 export const walkthrough: { title: string; topics: Topic[] }[] = [
   {
-    title: "Build a cell",
+    title: navGroups[0][0],
     topics: [
       ["cells", "Cell identity"],
       ["handlers", "Handlers"],
@@ -12,7 +14,7 @@ export const walkthrough: { title: string; topics: Topic[] }[] = [
     ],
   },
   {
-    title: "Add behavior",
+    title: navGroups[1][0],
     topics: [
       ["recipes", "Primitives"],
       ["alarms", "Alarms"],
@@ -20,7 +22,7 @@ export const walkthrough: { title: string; topics: Topic[] }[] = [
     ],
   },
   {
-    title: "Run a fleet",
+    title: navGroups[2][0],
     topics: [
       ["placement", "Placement"],
       ["fleet", "Multi-Raft"],

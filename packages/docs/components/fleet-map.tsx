@@ -20,7 +20,7 @@ import {
 } from "lucide-react";
 import { InteractiveButton as Button } from "./interactive";
 import { nodes, placements } from "@/lib/placement";
-import { Replica, TileGradients, ReplicaRow } from "./replica";
+import { NodeBands, Replica, TileGradients, ReplicaRow } from "./replica";
 import { GroupPublication, sampleCells } from "./group-publication";
 
 export function ReplicationSketch() {
@@ -211,7 +211,9 @@ export function FleetMap({
           ? "Fewer than two voters remain for " +
             blocked.join(" and ") +
             ". Other groups keep their own quorum."
-          : "Choose a group to trace entry 42. The two carts share a log. Select a cart to see which SQLite image changes.";
+          : offline.length
+            ? "Every group still has a majority. Select a group to follow its new write through the current leader."
+            : "Server C hosts replicas for all three groups. Stop it to see which group elects a new leader.";
   const simulation = (
     <figure
       className="fleet-map"
@@ -241,76 +243,80 @@ export function FleetMap({
           Reset
         </Button>
       </div>
-      <div
-        className="map-servers"
-        role="group"
-        aria-label="Toggle a server to simulate an outage"
-      >
-        {nodes.map((node, i) => (
-          <Button
-            key={node}
-            aria-label={"Server " + node}
-            title={
-              "Turn server " + node + (offline.includes(i) ? " on" : " off")
-            }
-            aria-pressed={!offline.includes(i)}
-            onClick={() =>
-              setOffline(
-                offline.includes(i)
-                  ? offline.filter((n) => n !== i)
-                  : [...offline, i],
-              )
-            }
-          >
-            <Power size={14} />
-            {node}
-          </Button>
-        ))}
-      </div>
-      <svg width="0" height="0" aria-hidden style={{ position: "absolute" }}>
-        <TileGradients />
-      </svg>
-      <div className="map-groups" role="group" aria-label="Trace a group">
-        {view.map(({ name, members, voters, quorum, leader }, i) => (
-          <Button
-            key={name}
-            className="map-row"
-            aria-pressed={selected === i}
-            onClick={() => {
-              select(i);
-              write(0);
-            }}
-            aria-description={
-              "Voters " +
-              members
-                .map(
-                  (id) => nodes[id] + (offline.includes(id) ? " offline" : ""),
+      <div className="node-matrix">
+        <NodeBands count={nodes.length} offline={offline} />
+        <div
+          className="map-servers"
+          role="group"
+          aria-label="Toggle a server to simulate an outage"
+        >
+          {nodes.map((node, i) => (
+            <Button
+              key={node}
+              aria-label={"Server " + node}
+              title={
+                "Turn server " + node + (offline.includes(i) ? " on" : " off")
+              }
+              aria-pressed={!offline.includes(i)}
+              onClick={() =>
+                setOffline(
+                  offline.includes(i)
+                    ? offline.filter((n) => n !== i)
+                    : [...offline, i],
                 )
-                .join(", ") +
-              ". " +
-              (leader === null ? "No majority" : "Leader " + nodes[leader])
-            }
-          >
-            <span>
-              <span className="sr-only">Trace </span>
-              {name}
-              <small>G{i + 1}</small>
-            </span>
-            <ReplicaRow
-              columns={nodes.length}
-              group={i}
-              leader={leader}
-              voters={voters}
-              members={members}
-            />
-            <span>
-              {voters.length}/3
-              <small className={quorum && published ? "ready" : "held"}>
-                {quorum ? (published ? "Ready" : "Held") : "Paused"}
-              </small>
-            </span>
-          </Button>
-        ))}
+              }
+            >
+              <Power size={14} />
+              {node}
+            </Button>
+          ))}
+        </div>
+        <svg width="0" height="0" aria-hidden style={{ position: "absolute" }}>
+          <TileGradients />
+        </svg>
+        <div className="map-groups" role="group" aria-label="Trace a group">
+          {view.map(({ name, members, voters, quorum, leader }, i) => (
+            <Button
+              key={name}
+              className="map-row"
+              aria-pressed={selected === i}
+              onClick={() => {
+                select(i);
+                write(0);
+              }}
+              aria-description={
+                "Voters " +
+                members
+                  .map(
+                    (id) =>
+                      nodes[id] + (offline.includes(id) ? " offline" : ""),
+                  )
+                  .join(", ") +
+                ". " +
+                (leader === null ? "No majority" : "Leader " + nodes[leader])
+              }
+            >
+              <span>
+                <span className="sr-only">Trace </span>
+                {name}
+                <small>G{i + 1}</small>
+              </span>
+              <ReplicaRow
+                columns={nodes.length}
+                group={i}
+                leader={leader}
+                voters={voters}
+                members={members}
+              />
+              <span>
+                {voters.length}/3
+                <small className={quorum && published ? "ready" : "held"}>
+                  {quorum ? (published ? "Ready" : "Held") : "Paused"}
+                </small>
+              </span>
+            </Button>
+          ))}
+        </div>
       </div>
       <div className="map-legend">
         <span>
@@ -325,7 +331,7 @@ export function FleetMap({
           <X size={15} />
           Offline
         </span>
-        <span>Toggle A–E to stop a server</span>
+        <span>Dashed column = one server</span>
       </div>
       <div className="map-proof" aria-live="polite">
         <RouteLine

@@ -1,16 +1,21 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 import type { Section } from "../lib/model.ts";
 
+export const learningTasks: Record<string, string> = {
+  "concepts/cells": "Name a cell",
+  "primitives/handlers": "Write a handler",
+  "start/quickstart": "Run a counter",
+  "build/transactions": "Save changes",
+  "primitives/alarms": "Schedule an alarm",
+  "primitives/websocket": "Open a socket",
+  "concepts/cellularization": "Place a cell",
+  "architecture/multi-raft": "Replicate a write",
+  "operate/recovery": "Recover a node",
+};
+
 // A short, ordered tour at the top of every collection.
 export const tours: Record<Section, string[]> = {
-  "": [
-    "start/quickstart",
-    "concepts/cellularization",
-    "concepts/cells",
-    "build/transactions",
-    "deploy/first-deployment",
-    "operate/recovery",
-  ],
+  "": Object.keys(learningTasks),
   start: ["start/overview", "start/quickstart", "examples/native-counter"],
   concepts: [
     "concepts/cellularization",

@@ -1,4 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+import { checkpoints } from "@/content/checkpoints";
+import { tours } from "@/content/paths";
 import type { ReactNode } from "react";
 import Link from "next/link";
 import { notFound } from "next/navigation";
@@ -44,6 +46,8 @@ import {
   type Item,
   type Section,
 } from "@/lib/model";
+import "./reading-paths.css";
+import { GuidePath, StudyMap } from "@/components/study-map";
 import { Directory, Explorer } from "@/components/explorer";
 import { RaftLab, StorageLab, ModePicker } from "@/components/labs";
 import { languages } from "@/content/languages";
@@ -92,26 +96,10 @@ const icons: Record<Section, typeof Library> = {
   design: ChartNetwork,
   contribute: FileText,
 };
-const order = [
-  "start/overview",
-  "start/quickstart",
-  "concepts/cellularization",
-  "concepts/cells",
-  "architecture/overview",
-  "architecture/multi-raft",
-  "durability/local",
-  "durability/bucket",
-  "durability/fleet",
-  "durability/quorum",
-  "durability/s3",
-  "deploy/first-deployment",
-  "languages/rust",
-  "languages/python",
-  "languages/javascript",
-  "languages/typescript",
-];
-const weight = (s: string) => (order.includes(s) ? order.indexOf(s) : 100);
 function children(section: Section) {
+  const order = tours[section];
+  const weight = (s: string) =>
+    order.includes(s) ? order.indexOf(s) : order.length;
   return pages
     .filter((i) => i.section === section && i.slug !== section)
     .sort((a, b) => weight(a.slug) - weight(b.slug));
@@ -234,6 +222,7 @@ export default async function Docs({ params }: Props) {
     overview,
     diagramReference,
   } = getArticle(slug);
+  const stage = navGroups.findIndex(([, keys]) => keys.includes(section));
   const siblings = children(section);
   const landing = slug === section;
   const peers = landing
@@ -283,6 +272,7 @@ export default async function Docs({ params }: Props) {
     !overview &&
     !landing &&
     scene.name === "Section explorer";
+  const check = checkpoints.find((x) => x.pages.includes(slug));
   const walkthrough = (
     <>
       {visual ??
@@ -299,9 +289,24 @@ export default async function Docs({ params }: Props) {
           </figure>
         ) : record ? (
           <RecordMap headings={headings} />
+        ) : landing ? (
+          <GuidePath scene={scene} />
         ) : (
           <Explorer scene={scene} />
         ))}
+      {check && (
+        <details className="checkpoint">
+          <summary>
+            {check.question}
+            <ChevronRight size={17} aria-hidden />
+          </summary>
+          <p>{check.answer}</p>
+          <a className="text-link" href={check.href}>
+            {check.experiment}
+            <ArrowRight size={15} aria-hidden />
+          </a>
+        </details>
+      )}
       {[
         "architecture/multi-raft",
         "durability/quorum",
@@ -338,6 +343,12 @@ export default async function Docs({ params }: Props) {
 
   if (quickstarts) {
     chapters.push(
+      {
+        id: "walkthrough",
+        title: "Learning paths",
+        icon: Route,
+        content: <StudyMap scene={scene} />,
+      },
       {
         id: "try-counter",
         title: "Try a counter",
@@ -382,7 +393,7 @@ export default async function Docs({ params }: Props) {
       ),
     });
   }
-  if (landing && !visual && !quickstarts) {
+  if (landing && !quickstarts) {
     chapters.push({
       id: "all-pages",
       title: "Directory",
@@ -398,16 +409,19 @@ export default async function Docs({ params }: Props) {
       content: walkthrough,
     });
   } else if (!quickstarts) {
-    chapters.push({
+    chapters.unshift({
       id: "walkthrough",
       icon: visual ? Play : Boxes,
-      title: visual
-        ? "Interactive example"
-        : figure || overview
-          ? "Diagram"
-          : record
-            ? "Section map"
-            : "Walkthrough",
+      title:
+        landing && !visual
+          ? "Suggested path"
+          : visual
+            ? "Interactive example"
+            : figure || overview
+              ? "Diagram"
+              : record
+                ? "Section map"
+                : "Walkthrough",
       content: walkthrough,
     });
   }
@@ -445,26 +459,18 @@ export default async function Docs({ params }: Props) {
     };
     // Lead language records with the working implementation. Keep the
     // counter walkthrough together before starting unrelated topics.
-    if (record && section === "languages") chapters.unshift(examples);
-    else if (quickstarts) chapters.splice(1, 0, examples);
+    if (section === "languages" && !landing) chapters.splice(1, 0, examples);
+    else if (quickstarts) chapters.splice(2, 0, examples);
     else chapters.push(examples);
   }
   if (quickstarts) {
-    chapters.push(
-      {
-        id: "all-pages",
-        alias: "guides",
-        title: "Guides",
-        icon: Library,
-        content: <Directory items={directory} />,
-      },
-      {
-        id: "walkthrough",
-        title: "Suggested path",
-        icon: Route,
-        content: walkthrough,
-      },
-    );
+    chapters.push({
+      id: "all-pages",
+      alias: "guides",
+      title: "Guides",
+      icon: Library,
+      content: <Directory items={directory} />,
+    });
   }
   const toc = chapters.flatMap(({ id, title, topics = [] }) => [
     { id, title, depth: 2 },
@@ -508,6 +514,15 @@ export default async function Docs({ params }: Props) {
                 <Link prefetch={false} href="/docs/">
                   Docs
                 </Link>
+                <ChevronRight size={14} aria-hidden />
+                <a
+                  href={
+                    href("") +
+                    (stage === 3 ? "#all-pages" : "#path-" + (stage + 1))
+                  }
+                >
+                  {navGroups[stage][0]}
+                </a>
                 {section && !landing && (
                   <>
                     <ChevronRight size={14} />

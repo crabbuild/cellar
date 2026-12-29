@@ -1,6 +1,48 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 // First and last inclusive source markers. The importer verifies each range.
 export const excerpts = {
+  guestLimits: [
+    "crates/cellar-guest/lib.rs",
+    "pub struct Limits {",
+    "}",
+    "Check the limits on a guest operation before choosing a value size or a batch size.",
+  ],
+  allocation: [
+    "crates/cellar-container/unkernel/governor/mod.rs",
+    "pub struct RuntimeLimits {",
+    "}",
+    "Compare the provider limits with the limits for a single cell.",
+  ],
+  ltxHeader: [
+    "crates/cellar-ltx/src/ltx.rs",
+    "pub struct Header {",
+    "}",
+    "Read the page size and the first and last transaction IDs before processing the pages.",
+  ],
+  ltxSnapshot: [
+    "crates/cellar-ltx/src/ltx.rs",
+    "    pub fn is_snapshot(&self) -> bool {",
+    "    }",
+    "A snapshot starts at transaction one. Compare its lower bound with an incremental file.",
+  ],
+  fleetPath: [
+    "packages/console/src/lib/api.ts",
+    "export function fleetPath(fleet: string, path: string) {",
+    "}",
+    "Build a management URL with the fleet ID encoded as a single path segment.",
+  ],
+  consoleOperation: [
+    "packages/console/src/lib/api.ts",
+    "export type Operation = {",
+    "}",
+    "Identify the actor and target, then check the status and completion time.",
+  ],
+  buildCounter: [
+    "docs/23-cli-reference.md",
+    "cellar build examples/native-counter/project.json --output counter-package",
+    "cellar build examples/native-counter/project.json --output counter-package",
+    "Build the counter package from the checkout root with the Cellar CLI on your path.",
+  ],
   rangeLookup: [
     "crates/cellar/durability/raft/cell_groups/directory/mod.rs",
     "    pub async fn lookup(",

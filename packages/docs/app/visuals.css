@@ -45,13 +45,75 @@
 .map-title button:hover {
   text-decoration: underline;
 }
+
+.node-matrix,
+.topology {
+  position: relative;
+  isolation: isolate;
+}
+.node-matrix {
+  margin-top: 12px;
+  align-self: center;
+}
+.node-bands {
+  position: absolute;
+  pointer-events: none;
+  display: flex;
+  inset: 0 var(--axis) 6px;
+}
+.node-bands span {
+  flex: 1;
+  margin-inline: 0.8%;
+  --band: var(--blue);
+  border: 1px dashed color-mix(in srgb, var(--band) 32%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--band) 4%, transparent);
+}
+.node-bands span[data-offline="true"] {
+  --band: var(--warning);
+  background: color-mix(in srgb, var(--band) 9%, transparent);
+}
+.topology .node-bands {
+  --axis: calc(var(--inset) + 1px);
+}
+.topology .node-bands span {
+  margin-inline: 1.55%;
+}
+.topology:has(.node-bands) .switches button {
+  margin-inline: 3.3%;
+}
+.topology .node-status {
+  display: grid;
+  position: relative;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  text-align: center;
+  margin-bottom: 10px;
+  font-size: clamp(13px, 3.1vw, 16px);
+}
+.topology .node-status > * {
+  padding-inline: 6%;
+  text-wrap: balance;
+}
+.topology .node-status small {
+  font-size: inherit;
+}
+.node-matrix .map-servers,
+.topology .switches,
+.group-line .row,
+.map-row > span {
+  position: relative;
+}
+.node-matrix .map-servers,
+.topology .switches {
+  padding-top: 6px;
+}
 .map-servers {
   display: grid;
   grid-template-columns: repeat(5, 1fr);
-  margin: 22px var(--axis) 9px;
+  margin: 0 var(--axis) 10px;
 }
 .map-servers button {
-  margin-inline: 5%;
+  margin-inline: 9%;
   justify-content: center;
   background: var(--panel);
   border: 1px solid var(--line);
@@ -104,22 +166,21 @@
   box-shadow: inset 0 0 0 1px var(--blue);
 }
 @container (max-width: 460px) {
-  .map-servers {
-    margin-inline: 0;
+  .node-matrix {
+    --axis: 0px;
   }
   .map-row {
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: 2fr 1fr 2fr;
     padding-block: 10px;
   }
   .map-row > span:first-child,
   .map-row > span:last-child {
-    display: flex;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     align-items: baseline;
-    gap: 6px;
-    padding-inline: 12px;
   }
   .map-row > span:last-child {
-    justify-content: end;
+    grid-column: 3;
   }
   .map-row .replica-row {
     grid-column: 1/-1;
@@ -1217,7 +1278,8 @@ button.cell-image:hover {
   border-color: #5684d4;
   background: #193760;
 }
-.proof-voters button:is(:hover, :focus-visible) {
+.proof-voters button:enabled:is(:hover, :focus-visible) {
+  color: #f3f7ff;
   border-color: #badaff;
   background: #23477a;
 }

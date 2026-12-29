@@ -33,7 +33,7 @@ import { architecture } from "../content/architecture.ts";
 import { referenceFor, type DiagramReference } from "./diagram-references.ts";
 import { architectureSvg } from "./diagram-art.ts";
 import { diagrams } from "../content/diagrams.ts";
-import { tours, recipes } from "../content/paths.ts";
+import { learningTasks, tours, recipes } from "../content/paths.ts";
 import {
   entries,
   flows,
@@ -225,7 +225,7 @@ function graph(
         const target = entries.find((item) => item.slug === slug);
         if (!target) throw Error("Missing tour destination " + slug);
         return {
-          label: target.title,
+          label: e.section ? target.title : learningTasks[slug],
           description: target.summary,
           url: href(slug),
         };

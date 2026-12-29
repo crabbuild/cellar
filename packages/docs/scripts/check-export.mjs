@@ -33,6 +33,9 @@ for (const route of routes) {
     errors.add("Native picker on " + route);
   children.set(route, new Set());
   if (route.startsWith("/docs/")) {
+    if (!$("article pre code").length)
+      errors.add("Missing source or command example " + route);
+    if (!$("#walkthrough").length) errors.add("Missing walkthrough " + route);
     const chapters = $("article > .doc-chapter");
     const outline = $(".outline-topics a[data-depth='2']");
     if (

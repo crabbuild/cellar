@@ -986,11 +986,14 @@
     margin-bottom: 24px;
     border-bottom: 1px solid var(--line);
   }
+  .fleet-map .node-matrix {
+    margin-top: 0;
+  }
   .fleet-map .map-servers {
     margin-block: 0 12px;
   }
   .fleet-map .map-proof {
-    grid-area: 2 / 2 / 5 / 3;
+    grid-area: 2 / 2 / 4 / 3;
     display: grid;
     align-content: center;
     padding-top: 0;

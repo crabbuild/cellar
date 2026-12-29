@@ -1,6 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 // Rendered to static SVG by the content build. Share only where an example
 // demonstrates the same contract as its primitive.
+import { readingFlows } from "./reading-flows.ts";
 import { systems, type SystemMap } from "./systems.ts";
 export type Connection = [
   from: string,
@@ -543,6 +544,7 @@ const guides: Record<string, Diagram> = {
 
 export const diagrams: Partial<Record<string, Diagram>> = {
   ...guides,
+  ...readingFlows,
   "examples/bindings": guides["primitives/cells"],
   "examples/rpc": guides["primitives/rpc"],
   "examples/team-services": guides["primitives/service"],

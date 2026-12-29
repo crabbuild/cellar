@@ -131,6 +131,112 @@ const examples: Record<string, Excerpts> = {
   "primitive-guest-storage": { Fixture: "guest" },
 };
 const guides: Record<string, Excerpts> = {
+  "reference/cli": { Package: "buildCounter", Factory: "host" },
+  "reference/crates/cellar-guest": {
+    Limits: "guestLimits",
+    Python: "pyUpdate",
+    TypeScript: "tsUpdate",
+  },
+  "reference/crates/cellar-logic": {
+    Events: "events",
+    Authorization: "ownerCheck",
+  },
+  "reference/crates/cellar-ltx/reference/ltx-format": {
+    Header: "ltxHeader",
+    Snapshot: "ltxSnapshot",
+  },
+  "reference/crates/cellar-ltx": {
+    Snapshot: "ltxSnapshot",
+    Replication: "replicationLog",
+  },
+  "reference/crates/cellar-container/resource-governor": {
+    Limits: "allocation",
+  },
+  "reference/crates/cellar-container": {
+    Capabilities: "capabilities",
+    Startup: "container",
+  },
+  "reference/crates/cellar-container/bindings": {
+    Startup: "container",
+    Process: "exec",
+  },
+  "reference/crates/cellar-container/unkernel": {
+    Limits: "allocation",
+    Request: "linuxJob",
+  },
+  "reference/crates/cellar/application": {
+    Handler: "handler",
+    Storage: "receipt",
+    Alarm: "alarm",
+  },
+  "reference/crates/cellar/application/blob": { Upload: "blob" },
+  "reference/crates/cellar/application/filesystem": {
+    Append: "file",
+    Rollback: "localStores",
+  },
+  "reference/crates/cellar-native": { Values: "values", HTTP: "web" },
+  "reference/crates/cellar-python": { Counter: "pyUpdate", Routing: "pyRoute" },
+  "reference/crates/cellar-javascript": { V8: "javascript", Node: "node" },
+  "reference/crates/cellar-axum": { Extract: "axum" },
+  "reference/crates/cellar-admin": { Operation: "consoleOperation" },
+  "reference/crates/cellar": { Host: "host", Handler: "handler" },
+  "reference/tools/multi-raft": {
+    Command: "increment",
+    Receipt: "testReceipt",
+  },
+  "reference/tools/multi-raft/release": {
+    Proof: "commandPermit",
+    Receipt: "testReceipt",
+  },
+  "reference/tools/perf/javascript": { V8: "javascript", Node: "node" },
+  "reference/tools/python": { Handler: "pythonCounter" },
+  "operate/console": { Route: "fleetPath", Operation: "consoleOperation" },
+  "contribute/delivery": { Shutdown: "shutdown", Evidence: "testReceipt" },
+  "contribute/templates/application-brief": {
+    Identity: "identity",
+    Transaction: "receipt",
+  },
+  "contribute/templates/service-contract": {
+    Receipt: "receipt",
+    Replay: "pythonReceipt",
+  },
+  "contribute/templates/release-checklist": {
+    Package: "buildCounter",
+    Evidence: "testReceipt",
+  },
+  "contribute/templates/incident-record": {
+    Operation: "consoleOperation",
+    Shutdown: "shutdown",
+  },
+  design: { Authority: "ownerCheck", Proof: "gate" },
+  "design/decisions": { Factory: "host", Lifecycle: "shutdown" },
+  "design/decisions/002-cell-authority-and-proof": {
+    Authority: "ownerCheck",
+    Proof: "gate",
+  },
+  "design/decisions/003-explicit-host-lifetimes": {
+    Executors: "executors",
+    Shutdown: "shutdown",
+  },
+  "design/decisions/004-embedded-python": {
+    Invocation: "pythonCounter",
+    Storage: "pyUpdate",
+  },
+  "design/decisions/005-embedded-javascript": {
+    Counter: "javascript",
+    Limits: "guestLimits",
+  },
+  "design/cloud-deployment": { Package: "buildCounter" },
+  "design/containers": { Provider: "provider", Startup: "container" },
+  "design/management-console": {
+    Route: "fleetPath",
+    Operation: "consoleOperation",
+  },
+  "design/multi-raft/fleet-operations": {
+    Snapshot: "snapshot",
+    Inventory: "inventory",
+  },
+  "design/multi-raft/idle-state": { Version: "cellVersion" },
   "reference/crates/cellar-container/compatibility": {
     Capabilities: "capabilities",
     Provider: "provider",

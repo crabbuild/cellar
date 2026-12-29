@@ -1,6 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { readingFlows } from "../content/reading-flows.ts";
 import { repo } from "../lib/model.ts";
 import { root, sha, tracked, type Entry } from "./inventory.ts";
 
@@ -299,7 +300,11 @@ export function referenceFor(
   const proposed = /^Status: \*\*Proposed\*\*/m.test(e.md);
   let source: Reference | undefined =
     byImage[image?.split("/").pop() ?? ""] ?? references[e.slug];
-  if (proposed && e.source) source = [e.source];
+  if (
+    (proposed || (readingFlows[e.slug] && e.section !== "examples")) &&
+    e.source
+  )
+    source = [e.source];
   const provider = e.slug.match(
     /^reference\/crates\/cellar-container\/(cloudflare|daytona|e2b|runloop|unkernel|vercel)$/,
   );

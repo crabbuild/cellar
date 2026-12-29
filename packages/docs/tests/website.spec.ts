@@ -350,6 +350,33 @@ test("Multi-Raft connections stay centered on live voters and cell images", asyn
         ...document.querySelectorAll(".map-servers button, .switches button"),
       ].map(center);
       const offsets: number[] = [];
+      const bands = document.querySelectorAll(".node-bands > span");
+      if (
+        document.querySelectorAll(".replica-row").length > 1 &&
+        bands.length !== controls.length
+      )
+        throw Error("Each server must span every replication group");
+      bands.forEach((band, i) => {
+        offsets.push(center(band) - controls[i]);
+        const box = band.getBoundingClientRect();
+        if (getComputedStyle(band).borderStyle !== "dashed")
+          throw Error("Missing host boundary");
+        const button = document.querySelectorAll(
+          ".map-servers button, .switches button",
+        )[i];
+        if (
+          band.getAttribute("data-offline") !==
+          String(button.getAttribute("aria-pressed") === "false")
+        )
+          throw Error("Server status and column disagree");
+        for (const row of document.querySelectorAll(".replica-row")) {
+          const cell = row
+            .querySelectorAll(":scope > span.replica, :scope > .empty-slot")
+            [i].getBoundingClientRect();
+          if (cell.top < box.top || cell.bottom > box.bottom)
+            throw Error("An incomplete server column");
+        }
+      });
       for (const row of document.querySelectorAll(".replica-row")) {
         const columns = row.querySelectorAll(
           ":scope > span.replica, :scope > .empty-slot",
@@ -1809,4 +1836,63 @@ test("arrow keys follow the displayed path when the card grid reflows", async ({
   await expect(page.locator("#step-0")).toBeFocused();
   await page.keyboard.press("End");
   await expect(page.locator("#step-5")).toBeFocused();
+});
+
+test("learning paths lead to diagrams, experiments and working code", async ({
+  page,
+}) => {
+  await page.goto("/docs/");
+  const paths = page.getByRole("navigation", { name: "Learning paths" });
+  await expect(paths.locator("a")).toHaveCount(9);
+  await paths.getByText("Replicate a write").click();
+  await expect(page).toHaveURL(/\/architecture\/multi-raft\/$/);
+  const question = page.locator(".checkpoint");
+  await question.locator("summary").click();
+  await expect(question).toContainText("existing image");
+  await page.locator(".crumb").getByText("Run a fleet").click();
+  await expect(page.locator("#path-3")).toBeInViewport();
+  await page.goto("/docs/operate/");
+  await page.locator(".guide-path a").nth(1).click();
+  await expect(page).toHaveURL(/\/observability\/#example-code$/);
+  await expect(page.locator("#example-code pre").first()).toBeInViewport();
+});
+
+test("a reference drawing can step, switch to text and open the implementation", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/docs/reference/crates/cellar-guest/");
+  const drawing = page.locator("#walkthrough .diagram");
+  await expect(drawing.locator("img")).toBeVisible();
+  await drawing.locator("[data-hop]").last().click();
+  await expect(drawing).toContainText("2 / 4");
+  await drawing.locator("[data-switch]").click();
+  await expect(drawing.locator(".diagram-lines")).toBeVisible();
+  await expect(page.locator("#example-code-0")).toContainText(
+    "max_batch_operations",
+  );
+});
+
+test("voter labels remain light against the navy fill in both themes", async ({
+  page,
+}) => {
+  await page.goto("/#durability");
+  const voter = page.locator(".proof-voters button").nth(1);
+  for (const dark of [false, true]) {
+    if (dark) await page.getByLabel("Toggle theme").first().click();
+    await voter.hover();
+    await expect(voter.locator("span").first()).toHaveCSS(
+      "color",
+      "rgb(243, 247, 255)",
+    );
+    await voter.click();
+    await page.mouse.move(1, 1);
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Shift+Tab");
+    await expect(voter).toBeFocused();
+    await expect(voter.locator("span").first()).toHaveCSS(
+      "color",
+      "rgb(243, 247, 255)",
+    );
+  }
 });

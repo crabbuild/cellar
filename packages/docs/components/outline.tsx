@@ -69,27 +69,49 @@ export function PageOutline({
       line = parseFloat(getComputedStyle(root).scrollPaddingTop) + 16;
       track();
     }
-    // A browser can follow a fragment before the saved language reorders
-    // the sources. Correct that initial jump only, never a later selection.
+    // WebKit can restore a fragment before the fonts, responsive figure
+    // and saved language have settled. Check once after the first layout,
+    // and yield immediately if the reader has already started navigating.
     const hash = location.hash;
+    const interaction = new AbortController();
     let frame = 0;
+    function stopOpening() {
+      cancelAnimationFrame(frame);
+      opening.current = false;
+      interaction.abort();
+    }
     function checkBookmark() {
-      frame = requestAnimationFrame(() => {
-        opening.current = false;
-        if (location.hash !== hash) return;
-        const target = document.getElementById(hash.slice(1));
-        if (!target?.closest("article")) return;
-        const top = target.getBoundingClientRect().top;
-        // WebKit can also reload at the top despite a fragment.
-        if (
-          (scrollY === 0 && top >= innerHeight) ||
-          (headings !== outline && (top < line - 32 || top > innerHeight - 60))
-        )
-          target.scrollIntoView({ behavior: "instant" });
+      void document.fonts.ready.then(() => {
+        if (interaction.signal.aborted) return;
+        frame = requestAnimationFrame(() => {
+          // Give the diagram observer a chance to install the compact SVG.
+          frame = requestAnimationFrame(() => {
+            stopOpening();
+            if (location.hash !== hash) return;
+            const target = document.getElementById(hash.slice(1));
+            if (!target?.closest("article")) return;
+            const top = target.getBoundingClientRect().top;
+            const inOutline = sections.includes(target);
+            if (
+              (scrollY === 0 && top >= innerHeight) ||
+              ((inOutline || headings !== outline) &&
+                (top < line - 32 || top > line))
+            ) {
+              target.scrollIntoView({ behavior: "instant" });
+              track();
+            }
+          });
+        });
       });
     }
     if (!hash) opening.current = false;
     if (opening.current) {
+      for (const event of ["wheel", "touchstart", "pointerdown", "keydown"]) {
+        window.addEventListener(event, stopOpening, {
+          passive: true,
+          signal: interaction.signal,
+        });
+      }
       if (document.readyState === "complete") checkBookmark();
       else window.addEventListener("load", checkBookmark, { once: true });
     }
@@ -102,6 +124,7 @@ export function PageOutline({
       window.removeEventListener("scroll", track);
       window.removeEventListener("resize", measure);
       resize.disconnect();
+      interaction.abort();
       window.removeEventListener("load", checkBookmark);
       cancelAnimationFrame(frame);
     };

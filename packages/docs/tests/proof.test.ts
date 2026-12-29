@@ -14,7 +14,9 @@ import { languages } from "../content/languages.ts";
 import { projectCommands, quickstarts } from "../scripts/quickstarts.ts";
 import { entries } from "../scripts/inventory.ts";
 import { primitives } from "../content/primitives.ts";
-import { recipes } from "../content/paths.ts";
+import { checkpoints } from "../content/checkpoints.ts";
+import { navGroups, sections } from "../lib/model.ts";
+import { tours, recipes } from "../content/paths.ts";
 
 test("fixed membership majority and proof combinations", () => {
   assert.equal(majority(3), 2);
@@ -267,4 +269,27 @@ test("each homepage language has matching handlers, primitives and a runnable pr
         "Counter",
       );
   });
+});
+
+test("the reading paths cover every collection once and point to working examples", () => {
+  assert.deepEqual(
+    navGroups.flatMap(([, names]) => names).sort(),
+    Object.keys(sections).sort(),
+  );
+  const pages = new Map(entries.map((item) => [item.slug, item]));
+  for (const slugs of Object.values(tours)) {
+    for (const slug of slugs) {
+      const page = pages.get(slug);
+      assert.ok(page, slug);
+      assert.ok(panels(page, "test").length, slug);
+    }
+  }
+  const topics = new Set<string>();
+  for (const check of checkpoints) {
+    assert.ok(check.answer.split(/\s+/).length <= 40, check.question);
+    for (const slug of check.pages) {
+      assert.ok(pages.has(slug) && !topics.has(slug), slug);
+      topics.add(slug);
+    }
+  }
 });

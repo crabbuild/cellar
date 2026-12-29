@@ -84,6 +84,12 @@ diagrams, guide and source examples in reading order. Derive both
 [outlines](components/outline.tsx) from that order. Keep each target in the
 static document so readers can follow links without JavaScript.
 
+The homepage and docs navigation share [three stages](lib/model.ts).
+[Collection paths](content/paths.ts) link to guides and their examples.
+[Practice questions](content/checkpoints.ts) connect a topic to a specific
+experiment. [Reference and example diagrams](content/reading-flows.ts) use
+the same SVG viewer as architecture guides.
+
 The order, placement and limit diagrams have [dedicated layouts](scripts/feature-flows.ts).
 Keep labels and connections in the flow definitions. The generator checks the
 endpoints and renders both screen sizes with the same step order.

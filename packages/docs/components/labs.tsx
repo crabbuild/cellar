@@ -24,7 +24,7 @@ import {
 } from "lucide-react";
 import { RouteLine } from "./route-line";
 import { GroupPublication, sampleCells } from "./group-publication";
-import { ReplicaRow, TileGradients } from "./replica";
+import { NodeBands, ReplicaRow, TileGradients } from "./replica";
 import { ArchiveChart } from "./concept-labs";
 import { majority, raftProof } from "@/lib/proof";
 import { href } from "@/lib/model";
@@ -144,7 +144,7 @@ export function RaftLab({ mode }: { mode: "multi-raft" | "quorum" | "s3" }) {
         )}
         <p className="lab-help">
           {topology
-            ? "Choose a cell for entry 42. Turn off a node to see which group needs a new leader."
+            ? "Each dashed column is one node with replicas for both groups. Choose a cell, then stop its leader to trigger an election."
             : "Toggle voters to test a new command at log position 42. A majority needs " +
               majority(total) +
               " votes."}
@@ -175,6 +175,7 @@ export function RaftLab({ mode }: { mode: "multi-raft" | "quorum" | "s3" }) {
           />
         )}
         <div className="topology">
+          {topology && <NodeBands count={total} offline={offline} />}
           <svg
             width="0"
             height="0"
@@ -207,13 +208,14 @@ export function RaftLab({ mode }: { mode: "multi-raft" | "quorum" | "s3" }) {
             const primary = lead(g);
             return (
               <div className="group-line" key={g} data-selected={active}>
-                <div className="row between">
+                <div className={topology ? "node-status" : "row between"}>
                   <strong>
                     {topology ? (g ? "G2 · Room 7" : "G1 · Carts") : "Group 1"}
                   </strong>
                   <small>
-                    {votes}/{total} online · {majority(total)} needed
+                    {votes}/{total} online
                   </small>
+                  <small>{majority(total)} needed</small>
                 </div>
                 <ReplicaRow
                   group={g}

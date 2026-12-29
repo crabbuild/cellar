@@ -22,9 +22,9 @@ export const navLabels = {
   start: "First steps",
 };
 export const navGroups: [string, Section[]][] = [
-  ["Get started", ["", "start", "concepts"]],
-  ["Development", ["build", "primitives", "languages", "examples"]],
-  ["Infrastructure", ["architecture", "durability", "deploy", "operate"]],
+  ["Build a cell", ["", "start", "concepts", "languages"]],
+  ["Add behavior", ["build", "primitives", "examples"]],
+  ["Run a fleet", ["architecture", "durability", "deploy", "operate"]],
   ["Resources", ["reference", "design", "contribute"]],
 ];
 export type Item = {

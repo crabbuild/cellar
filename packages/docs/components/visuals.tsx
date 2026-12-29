@@ -41,7 +41,9 @@ export function GuideFigure({
       <figcaption className="lab-head">{figure.caption}</figcaption>
       <div dangerouslySetInnerHTML={{ __html: figure.html }} />
       <details>
-        <summary>{scene.name}</summary>
+        <summary>
+          {scene.name === "Section explorer" ? "Jump to a topic" : scene.name}
+        </summary>
         {scene.steps.map(({ label, description, url }, i) => (
           <p key={i}>
             <strong>{url ? <a href={url}>{label}</a> : label}</strong>{" "}

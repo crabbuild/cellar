@@ -7,6 +7,23 @@ export const colors = [
   ["#087767", "#62dfcd", "#065649"],
 ];
 
+// Keep host boundaries independent of the group rows and their elections.
+export function NodeBands({
+  count,
+  offline,
+}: {
+  count: number;
+  offline: number[];
+}) {
+  return (
+    <div className="node-bands" aria-hidden>
+      {Array.from({ length: count }, (_, id) => (
+        <span key={id} data-offline={offline.includes(id)} />
+      ))}
+    </div>
+  );
+}
+
 export function Replica({
   group,
   leader,
