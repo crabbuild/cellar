@@ -9,7 +9,12 @@ executes guest user code on one CPU. Use trusted disposable workloads only.
 
 The process must have the hypervisor entitlement. A second hardware VM
 is refused until the first has retired. The governor reserves guest RAM
-plus a 32 MiB page-table pool. Budget other host memory separately.
+plus a 32 MiB page-table pool.
+
+The probe budgets 128 MiB more for
+checkpoint pages and scratch buffers while the 256 MiB guest is live.
+It checks both peaks and verifies release after deletion. Budget other host
+memory separately.
 
 ```sh
 cargo build --locked -p cellar-container --features unkernel-hvf --example unkernel-hvf
