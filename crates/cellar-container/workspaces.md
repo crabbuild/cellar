@@ -157,6 +157,20 @@ Remote effects can survive failure.
 Do not keep guest network clients, cached DNS results or credentials in
 templates. See the [restart and revocation test](tests/support/gateway_resume.rs).
 
+### Wisp relay routes
+
+`Gateway::allow_wisp_tcp` and `allow_wisp_udp` bind one guest DNS name and
+port to a fixed IP endpoint via a trusted Wisp v1 relay. Use a private WSS
+URL without credentials or query parameters. Plain WebSocket transport is
+limited to IPv4 loopback. The relay sees plaintext application traffic
+unless the guest uses its own end-to-end encryption.
+
+Each flow owns a WebSocket. TCP uses Wisp credit and a full close, with no
+half-close guarantee. UDP preserves datagrams. The existing per-cell flow
+and payload limits apply to guest data in both directions. WebSocket and
+Wisp framing bytes are excluded. Fragmented WebSocket messages and Wisp v2
+negotiation are unsupported. There is no direct connection fallback.
+
 ## Hibernation and retention
 
 Idle guests retire after 30 seconds by default, on slot pressure or at the

@@ -24,6 +24,10 @@ pub(super) enum Protocol {
 #[serde(untagged)]
 pub(super) enum Destination {
     Fixed(SocketAddr),
+    Wisp {
+        relay: String,
+        target: SocketAddr,
+    },
     Public {
         fqdn: String,
         port: u16,
@@ -40,6 +44,7 @@ impl Destination {
     // connect, and never treat a failed lookup as a grant for a pinned IP.
     pub(super) async fn endpoint(self) -> io::Result<SocketAddr> {
         let (hostname, port, allowed) = match self {
+            Self::Wisp { .. } => return Err(io::ErrorKind::PermissionDenied.into()),
             Self::Fixed(socket) => return Ok(socket),
             Self::Public { fqdn, port } => {
                 let lookup = tokio::net::lookup_host((fqdn.as_str(), port));
@@ -177,6 +182,48 @@ impl Gateway {
     fn allow(self, name: &str, address: SocketAddr, protocol: Protocol) -> Result<Self> {
         Self::validate(address)?;
         self.insert(name, address.port(), protocol, Destination::Fixed(address))
+    }
+
+    /// Send only this pinned TCP endpoint via a trusted Wisp v1 relay.
+    pub fn allow_wisp_tcp(self, name: &str, target: SocketAddr, relay: &str) -> Result<Self> {
+        self.via_wisp(name, target, relay, Protocol::Tcp)
+    }
+
+    /// Send only this pinned UDP endpoint via a trusted Wisp v1 relay.
+    pub fn allow_wisp_udp(self, name: &str, target: SocketAddr, relay: &str) -> Result<Self> {
+        self.via_wisp(name, target, relay, Protocol::Udp)
+    }
+
+    fn via_wisp(
+        self,
+        name: &str,
+        target: SocketAddr,
+        relay: &str,
+        protocol: Protocol,
+    ) -> Result<Self> {
+        Self::validate(target)?;
+        let url = url::Url::parse(relay).context(Validation)?;
+        ensure!(
+            relay.len() <= 2048
+                && url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && (url.scheme() == "wss"
+                    || (url.scheme() == "ws"
+                        && matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback()))),
+            Validation
+        );
+        self.insert(
+            name,
+            target.port(),
+            protocol,
+            Destination::Wisp {
+                relay: url.to_string(),
+                target,
+            },
+        )
     }
 
     fn validate(address: SocketAddr) -> Result<()> {

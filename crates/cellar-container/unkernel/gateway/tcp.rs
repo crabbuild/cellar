@@ -22,9 +22,40 @@ use tokio::{io::AsyncWriteExt, net::TcpStream};
 
 const BUFFER: usize = 16384;
 
+enum Transport {
+    Direct(TcpStream),
+    Relay(super::wisp::Tunnel),
+}
+
+impl Transport {
+    fn try_write(&mut self, data: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Direct(s) => s.try_write(data),
+            Self::Relay(s) => s.write(data),
+        }
+    }
+
+    fn try_read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Direct(s) => s.try_read(data),
+            Self::Relay(s) => s.read(data),
+        }
+    }
+
+    async fn shutdown(&mut self) -> io::Result<()> {
+        match self {
+            Self::Direct(s) => s.shutdown().await,
+            Self::Relay(s) => {
+                s.finish();
+                Ok(())
+            }
+        }
+    }
+}
+
 enum Upstream {
-    Connecting(BoxFuture<'static, io::Result<TcpStream>>),
-    Open(TcpStream),
+    Connecting(BoxFuture<'static, io::Result<Transport>>),
+    Open(Transport),
 }
 
 struct Flow<'a> {
@@ -218,7 +249,12 @@ impl<'a> Tcp<'a> {
     }
 }
 
-async fn connect(target: Destination) -> io::Result<TcpStream> {
+async fn connect(target: Destination) -> io::Result<Transport> {
+    if let Destination::Wisp { relay, target } = target {
+        return super::wisp::Tunnel::open(relay, target, Protocol::Tcp)
+            .await
+            .map(Transport::Relay);
+    }
     let target = target.endpoint().await?;
     asyncrt::timeout(
         std::time::Duration::from_secs(5),
@@ -226,4 +262,5 @@ async fn connect(target: Destination) -> io::Result<TcpStream> {
     )
     .await
     .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+    .map(Transport::Direct)
 }

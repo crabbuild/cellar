@@ -11,6 +11,7 @@ mod services;
 mod tcp;
 mod udp;
 mod usage;
+mod wisp;
 
 use super::{EthernetPort, Network};
 use anyhow::Result;
