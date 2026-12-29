@@ -52,6 +52,7 @@ pub(super) struct Basis {
     slot: [u8; 32],
     pub(super) histories: u64,
     namespaces: u64,
+    pub(super) directory_digest: [u8; 32],
     separation: FleetReplicaSeparation,
     #[serde(deserialize_with = "nullable")]
     pub(super) finalization: Option<[u8; 16]>,
@@ -116,6 +117,7 @@ impl Basis {
             slot: active.slot(),
             histories: inventory.histories(),
             namespaces: inventory.namespaces() as u64,
+            directory_digest: inventory.directory_digest,
             separation: snapshot.replica_separation(),
             finalization: None,
         };
@@ -137,6 +139,7 @@ impl Basis {
         result.tables = BASIS_TABLES.map(|table| snapshot.head.tables[table.slot()]);
         result.histories = inventory.histories();
         result.namespaces = inventory.namespaces() as u64;
+        result.directory_digest = inventory.directory_digest;
         result.separation = snapshot.replica_separation();
         result.finalization = Some(fence.request.id);
         result.validate()?;
@@ -147,6 +150,7 @@ impl Basis {
         if self.format != 1
             || self.catalog == [0; 32]
             || self.slot == [0; 32]
+            || self.directory_digest == [0; 32]
             || self.cluster == [0; 16]
             || self.fleet == [0; 16]
             || self.operation == [0; 16]
@@ -225,8 +229,8 @@ impl Basis {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::raft::fleet_catalog) struct Publication {
-    root: GroupManifest,
-    configuration_digest: [u8; 32],
+    pub(super) root: GroupManifest,
+    pub(super) configuration_digest: [u8; 32],
 }
 
 impl From<&FleetPublishedCut> for Publication {
@@ -576,7 +580,17 @@ impl Candidate {
         let Some(bytes) = catalog.inner.lookup(self.index, key).await? else {
             return Ok(None);
         };
-        let stored: StoredEntry = decode(ENTRY_KIND, &bytes, ENTRY_LIMIT)?;
+        self.scanned_entry(catalog, key, &bytes).await.map(Some)
+    }
+
+    /// The terminal walk already read this entry from the immutable index.
+    pub(super) async fn scanned_entry(
+        &self,
+        catalog: &FleetCatalog,
+        key: &str,
+        bytes: &[u8],
+    ) -> Result<Entry> {
+        let stored: StoredEntry = decode(ENTRY_KIND, bytes, ENTRY_LIMIT)?;
         let evidence = match stored.evidence {
             StoredEvidence::Cancelled { operation } => Evidence::Cancelled { operation },
             StoredEvidence::Retired {
@@ -614,7 +628,7 @@ impl Candidate {
         if hex::encode(entry.history) != key {
             return Err(FleetCatalogError::Corrupt("receipt entry key"));
         }
-        Ok(Some(entry))
+        Ok(entry)
     }
 
     fn validate(&self) -> Result<()> {

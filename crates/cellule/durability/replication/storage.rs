@@ -75,6 +75,22 @@ pub(crate) fn normalize_prefix(prefix: &str) -> anyhow::Result<String> {
     })
 }
 
+/// Every epoch of a cell or facet that has files below `prefix`, ascending.
+pub(crate) async fn list_epochs(
+    store: &dyn ObjectStore,
+    prefix: &str,
+    cell: &str,
+) -> object_store::Result<Vec<u64>> {
+    let base = object_store::path::Path::from(format!("{prefix}cells/{cell}/ltx"));
+    let listing = store.list_with_delimiter(Some(&base)).await?;
+    let names = listing.common_prefixes.iter().filter_map(|p| p.filename());
+    let mut epochs: Vec<u64> = names
+        .filter_map(|name| name.strip_prefix('e')?.parse().ok())
+        .collect();
+    epochs.sort_unstable();
+    Ok(epochs)
+}
+
 impl ReplicaStorage {
     /// Use an already configured client for any object-store backend. Paged
     /// reads use this exact client unless a custom reader factory is supplied.

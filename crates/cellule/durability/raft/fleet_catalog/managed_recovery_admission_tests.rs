@@ -27,6 +27,7 @@ fn record(catalog: &FleetCatalog, snapshot: &FleetSnapshot) -> anyhow::Result<Re
         directory_root: [4; 32],
         input_root: root_digest(snapshot)?,
         groups: vec![([5; 16], [6; 16]), ([7; 16], [8; 16])],
+        parent: None,
         request: FleetRequestIdentity {
             id: [9; 16],
             operation: [10; 16],
@@ -60,6 +61,34 @@ async fn stable_recovery_slot_refuses_generic_writers_and_competing_disruptions(
     let initial = catalog.initialize(timeout).await?;
     let admitted = record(&catalog, &initial)?;
     admitted.validate(&catalog)?;
+
+    // Every advertised selection must fit, including an escalated slot
+    // with maximum-width IDs and an escaped 256-byte principal.
+    let mut full = admitted.clone();
+    full.groups = (1..=64).map(|n| ([n; 16], [255; 16])).collect();
+    full.request.principal = "\"".repeat(256);
+    full.request.expected_revision = u64::MAX - 1;
+    full.request.operation = [254; 16];
+    full.request.id = [255; 16];
+    full.parent = Some(Parent {
+        operation: [253; 16],
+        slot: [252; 32],
+        node: [251; 16],
+        isolation: [250; 32],
+    });
+    full.validate(&catalog)?;
+    full.mutation()?.validate()?;
+    let bytes = encode(KIND, &full, LIMIT)?;
+    assert_eq!(decode::<Record>(KIND, &bytes, LIMIT)?, full);
+    assert!(catalog
+        .next_disruption(
+            &initial,
+            &full.mutation()?,
+            None,
+            Some(&bytes),
+            Authority::ManagedStableRecovery
+        )
+        .is_err());
 
     // Invalid selections refuse before any catalog write.
     let mut duplicate = admitted.clone();

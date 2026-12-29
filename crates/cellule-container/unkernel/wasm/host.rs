@@ -1,7 +1,7 @@
 // Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! The pinned unkernel ABI. Only the bundled initramfs is visible to WASI.
-use super::vsock::Bus;
+use super::vsock::{Bus, Park};
 use anyhow::{ensure, Context as _, Result};
 use cellule::asyncrt;
 use rand::RngCore;
@@ -72,10 +72,33 @@ pub(super) fn read_into(m: &SharedMemory, p: usize, bytes: &mut [u8]) -> Result<
 }
 
 pub(super) fn put(m: &SharedMemory, p: usize, data: &[u8]) -> Result<()> {
-    for (dst, b) in region(m, p, data.len())?.iter().zip(data) {
+    store(region(m, p, data.len())?, data);
+    Ok(())
+}
+
+fn store(dest: &[AtomicU8], data: &[u8]) {
+    debug_assert_eq!(dest.len(), data.len());
+    for (dst, b) in dest.iter().zip(data) {
         dst.store(*b, Ordering::Relaxed);
     }
-    Ok(())
+}
+
+fn put_packet(
+    m: &SharedMemory,
+    dirty: Option<&SharedMemory>,
+    at: usize,
+    limit: usize,
+    packet: &super::vsock::Packet,
+) -> Result<()> {
+    let n = limit.min(packet.len());
+    // Validate the entire destination before writing even the header.
+    // The ABI permits a truncated prefix and returns the full packet length.
+    let dest = region(m, at, n)?;
+    // Two contiguous loops keep a segment check out of each byte store.
+    let (header, payload) = dest.split_at(n.min(packet.header.len()));
+    store(header, &packet.header[..header.len()]);
+    store(payload, &packet.payload[..payload.len()]);
+    super::dirty::mark(dirty, at, n)
 }
 
 impl Host {
@@ -252,6 +275,13 @@ impl Host {
                     return Ok(-16);
                 };
                 let status = args[0].unwrap_i32();
+                // Linux reports -EBUSY after abandoning the park cycle.
+                // No consistent memory exists and no save has begun. Keep
+                // this distinct from device, capture and publication errors.
+                if status == -16 {
+                    let _ = reply.send(Ok(Park::Busy));
+                    return Ok(0);
+                }
                 let saved = (|| {
                     ensure!(status == 0, "kernel refused checkpoint ({status})");
                     ensure!(self.bus.len() == 0, "vsock packets pending");
@@ -270,7 +300,7 @@ impl Host {
                     })
                 })();
                 let ok = saved.is_ok();
-                let _ = reply.send(saved);
+                let _ = reply.send(saved.map(Park::Saved));
                 return Ok(if ok || status != 0 { 0 } else { -16 });
             }
             "wasm_driver_net_init" => {
@@ -321,7 +351,7 @@ impl Host {
                 if let Some(pkt) = self.bus.pop() {
                     self.vsock_pending = self.bus.len() != 0;
                     if p(0) != 0 {
-                        put(m, p(0), &pkt[..a(1).min(pkt.len())])?;
+                        put_packet(m, flags.as_ref(), p(0), a(1), &pkt)?;
                     }
                     return Ok(pkt.len() as i32);
                 }
@@ -434,31 +464,56 @@ impl Host {
             }
             "poll_oneoff" => {
                 ensure!(a(2) <= 1024, "too many poll subscriptions");
-                let mut clocks = Vec::new();
+
+                // hvc_wasm probes fd 0 alongside a zero-duration clock
+                // before reading. The interrupt alone cannot deliver input.
+                enum Watch {
+                    Clock(u32, u64),
+                    Stdin,
+                }
+                let mut subscriptions = Vec::new();
                 let mut wait = Duration::from_millis(30);
+                let mut stdin = false;
                 for i in 0..a(2) {
                     let b = a(0) + 48 * i;
-                    if get::<1>(m, b + 8)? != [0] {
-                        continue;
-                    }
-                    let clock = u32::from_le_bytes(get(m, b + 16)?);
-                    let mut deadline = u64::from_le_bytes(get(m, b + 24)?);
-                    let now = self.now(clock);
-                    if get::<1>(m, b + 40)?[0] & 1 == 0 {
-                        deadline = deadline.saturating_add(now);
-                    }
-                    wait = wait.min(Duration::from_nanos(deadline.saturating_sub(now)));
-                    clocks.push((get::<8>(m, b)?, clock, deadline));
+                    let watch = match get::<1>(m, b + 8)?[0] {
+                        0 => {
+                            let clock = u32::from_le_bytes(get(m, b + 16)?);
+                            let mut deadline = u64::from_le_bytes(get(m, b + 24)?);
+                            let now = self.now(clock);
+                            if get::<1>(m, b + 40)?[0] & 1 == 0 {
+                                deadline = deadline.saturating_add(now);
+                            }
+                            wait = wait.min(Duration::from_nanos(deadline.saturating_sub(now)));
+                            Watch::Clock(clock, deadline)
+                        }
+                        1 if get::<4>(m, b + 16)? == [0; 4] => {
+                            stdin = true;
+                            Watch::Stdin
+                        }
+                        _ => continue,
+                    };
+                    subscriptions.push((get::<8>(m, b)?, watch));
+                }
+                if stdin && !wait.is_zero() && self.bus.console.queued() != 0 {
+                    wait = Duration::ZERO;
                 }
                 self.service(m, wait)?;
+                let available = if stdin { self.bus.console.queued() } else { 0 };
                 let mut count = 0u32;
-                for (id, clock, deadline) in clocks {
-                    if self.now(clock) >= deadline {
-                        let b = a(1) + 32 * count as usize;
-                        put(m, b, &[0; 32])?;
-                        put(m, b, &id)?;
-                        count += 1;
+                for (id, watch) in subscriptions {
+                    let mut event = [0; 32];
+                    match watch {
+                        Watch::Clock(clock, deadline) if self.now(clock) >= deadline => {}
+                        Watch::Stdin if available != 0 => {
+                            event[10] = 1; // WASI EVENTTYPE_FD_READ
+                            event[16..24].copy_from_slice(&(available as u64).to_le_bytes());
+                        }
+                        _ => continue,
                     }
+                    event[..8].copy_from_slice(&id);
+                    put(m, a(1) + 32 * count as usize, &event)?;
+                    count += 1;
                 }
                 put(m, a(3), &count.to_le_bytes())?;
             }
@@ -466,5 +521,100 @@ impl Host {
             _ => anyhow::bail!("unsupported kernel import {op}"),
         }
         Ok(0)
+    }
+}
+
+#[cfg(test)]
+#[path = "park_tests.rs"]
+mod park_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasmtime::{Config, Engine, MemoryType};
+
+    #[test]
+    fn packet_prefix_is_checked_before_writing_and_marks_only_touched_pages() -> Result<()> {
+        let engine = Engine::new(Config::new().wasm_threads(true).shared_memory(true))?;
+        let memory = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
+        let dirty = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
+        let packet = super::super::vsock::Packet {
+            header: [9; 44],
+            payload: bytes::Bytes::from_static(b"tail"),
+        };
+        let start = 4096 - 45;
+        for limit in [0, 7, 44, 45, 46, usize::MAX] {
+            put(&memory, start, &[0; 49])?;
+            put(&dirty, 0, &[0; 3])?;
+            put_packet(&memory, Some(&dirty), start, limit, &packet)?;
+            let n = limit.min(48);
+            let mut expected = [0; 49];
+            expected[..n.min(44)].fill(9);
+            if n > 44 {
+                expected[44..n].copy_from_slice(&b"tail"[..n - 44]);
+            }
+            assert_eq!(get::<49>(&memory, start)?, expected);
+            assert_eq!(get::<3>(&dirty, 0)?, [u8::from(n > 0), u8::from(n > 45), 0]);
+        }
+        // A valid header and invalid tail must leave no partial header.
+        let last = memory.data_size() - 44;
+        assert!(put_packet(&memory, Some(&dirty), last, 48, &packet).is_err());
+        assert_eq!(get::<44>(&memory, last)?, [0; 44]);
+        assert_eq!(get::<1>(&dirty, 15)?, [0]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn polling_stdin_reports_pending_bytes_and_clock_until_read_or_detach() -> Result<()> {
+        let domain = asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+        let result = domain.run(async { check_stdin_polling() }).await;
+        domain.shutdown().await;
+        result?
+    }
+
+    fn check_stdin_polling() -> Result<()> {
+        let engine = Engine::new(Config::new().wasm_threads(true).shared_memory(true))?;
+        let m = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
+        let (_client, bus) = Bus::new();
+        let tap = bus.console.subscribe()?;
+        let mut host = Host::new(bus, CancellationToken::new(), Arc::from([]));
+        // Stdin, expired clock, and an unrelated fd in the same call.
+        put(&m, 0, &7u64.to_le_bytes())?;
+        put(&m, 8, &[1])?;
+        put(&m, 48, &8u64.to_le_bytes())?;
+        put(&m, 64, &1u32.to_le_bytes())?;
+        put(&m, 96, &9u64.to_le_bytes())?;
+        put(&m, 104, &[1])?;
+        put(&m, 112, &4u32.to_le_bytes())?;
+        let poll = |host: &mut Host, bytes: u64| -> Result<()> {
+            let args = [0, 256, 3, 400].map(Val::I32);
+            assert_eq!(host.call("poll_oneoff", &m, &args)?, 0);
+            let ready = bytes != 0;
+            assert_eq!(u32::from_le_bytes(get(&m, 400)?), 1 + u32::from(ready));
+            if ready {
+                assert_eq!(u64::from_le_bytes(get(&m, 256)?), 7);
+                assert_eq!(get::<3>(&m, 264)?, [0, 0, 1]);
+                assert_eq!(u64::from_le_bytes(get(&m, 272)?), bytes);
+            }
+            let clock = if ready { 288 } else { 256 };
+            assert_eq!(u64::from_le_bytes(get(&m, clock)?), 8);
+            assert_eq!(get::<24>(&m, clock + 8)?, [0; 24]);
+            Ok(())
+        };
+        poll(&mut host, 0)?;
+        tap.enqueue(b"abc")?;
+        poll(&mut host, 3)?;
+        poll(&mut host, 3)?;
+        put(&m, 416, &512u32.to_le_bytes())?;
+        put(&m, 420, &2u32.to_le_bytes())?;
+        let read = [0, 416, 1, 424].map(Val::I32);
+        assert_eq!(host.call("fd_read", &m, &read)?, 0);
+        assert_eq!(get::<2>(&m, 512)?, *b"ab");
+        poll(&mut host, 1)?;
+        drop(tap);
+        let _other = host.bus.console.subscribe()?;
+        poll(&mut host, 0)?;
+        assert_eq!(host.call("fd_read", &m, &read)?, 6);
+        Ok(())
     }
 }

@@ -6,6 +6,40 @@ use cellule::sdk::Request;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 
+/// Validate a standard base64 payload without retaining a second copy.
+/// The decoded length is needed for combined stdout and stderr budgets.
+pub(crate) fn binary_len(encoded: &str, limit: usize, message: &'static str) -> Result<usize> {
+    ensure!(
+        encoded.len() <= limit.div_ceil(3).saturating_mul(4),
+        message
+    );
+
+    // End each block on a quartet boundary. Only the final block may be
+    // padded, even if a padded prefix would decode successfully by itself.
+    const BLOCK: usize = 4096;
+    let mut scratch = [0; BLOCK / 4 * 3];
+    let mut remaining = encoded.as_bytes();
+    let mut length = 0;
+    while remaining.len() > BLOCK {
+        let (block, rest) = remaining.split_at(BLOCK);
+        let n = STANDARD.decode_slice(block, &mut scratch)?;
+        ensure!(n == scratch.len(), base64::DecodeError::InvalidPadding);
+        length += n;
+        remaining = rest;
+    }
+    length += STANDARD.decode_slice(remaining, &mut scratch)?;
+    ensure!(length <= limit, message);
+    Ok(length)
+}
+
+/// Move each encoded buffer into the result so JSON construction keeps one copy.
+pub(crate) fn exec_output(code: i64, stdout: Vec<u8>, stderr: Vec<u8>) -> Value {
+    let mut result = json!({"exit_code":code});
+    result["stdout"] = Value::String(STANDARD.encode(stdout));
+    result["stderr"] = Value::String(STANDARD.encode(stderr));
+    result
+}
+
 pub fn input(value: &Value, limit: usize) -> Result<Request> {
     let bytes = STANDARD.decode(field(value, "body")?)?;
     input_body(value, bytes, limit)
@@ -27,7 +61,7 @@ pub fn input_body(value: &Value, bytes: Vec<u8>, limit: usize) -> Result<Request
 
 pub async fn response(response: cellule::engine_api::HttpResponse, limit: usize) -> Result<Value> {
     let (mut metadata, bytes) = response_parts(response, limit).await?;
-    metadata["body"] = json!(STANDARD.encode(bytes));
+    metadata["body"] = Value::String(STANDARD.encode(bytes));
     Ok(metadata)
 }
 
@@ -99,4 +133,37 @@ pub fn check_depth(value: &Value) -> Result<()> {
         Ok(())
     }
     visit(value, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exec_result_preserves_binary_output_and_status() {
+        let result = exec_output(-1, vec![0, 255], vec![42]);
+        assert_eq!(
+            result,
+            json!({"exit_code":-1,"stdout":"AP8=","stderr":"Kg=="})
+        );
+    }
+
+    #[test]
+    fn validation_matches_standard_decoding_across_chunk_boundaries() {
+        let mut bytes = vec![b'A'; 8200];
+        for pos in [
+            0, 4092, 4093, 4094, 4095, 4096, 8190, 8191, 8192, 8197, 8198, 8199,
+        ] {
+            for byte in *b"=! /Z\n" {
+                bytes[pos] = byte;
+                let text = std::str::from_utf8(&bytes).unwrap();
+                for len in [4096, 4097, 4100, 8192, 8196, 8200] {
+                    let data = &text[..len];
+                    let expected = STANDARD.decode(data).ok().map(|v| v.len());
+                    assert_eq!(binary_len(data, usize::MAX, "limit").ok(), expected);
+                }
+            }
+            bytes[pos] = b'A';
+        }
+    }
 }

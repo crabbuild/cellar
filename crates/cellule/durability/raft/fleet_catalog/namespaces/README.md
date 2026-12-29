@@ -57,6 +57,12 @@ It walks every namespace in the registry and every group record in the fleet, an
 them both ways. A namespace you leave out is an error, not a smaller answer. Node removal
 runs the same check before it starts.
 
+The range cursor carries one verified path through the immutable tree. Batched
+lookups share index reads while checking each identity separately. At most 16
+birth checks run together. The removal receipt binds the sorted namespace IDs
+and directory head digests. Recheck those heads after probing the survivors,
+even when the number of groups is unchanged.
+
 ## Rules to keep
 
 - **The registry only grows.** A namespace keeps its class, schema, owner and data prefix

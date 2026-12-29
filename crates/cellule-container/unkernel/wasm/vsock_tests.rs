@@ -21,7 +21,7 @@ async fn connection() -> Result<(Bus, Stream)> {
     assert!(futures_util::poll!(&mut open).is_pending());
     bus.pump(Duration::ZERO)?;
     let req = bus.pop().unwrap();
-    let port = u32::from_le_bytes(req[16..20].try_into()?);
+    let port = u32::from_le_bytes(req.header[16..20].try_into()?);
     bus.send(packet(port, RESPONSE, 0), Vec::new())?;
     Ok((bus, open.now_or_never().unwrap()?.into_tcp()))
 }
@@ -40,27 +40,27 @@ async fn wasi_port_requires_a_listener_and_one_guest_peer() -> Result<()> {
         h
     };
     bus.send(frame(8243, REQUEST, 0), Vec::new())?;
-    assert_eq!(bus.pop().unwrap()[30], RESET as u8);
+    assert_eq!(bus.pop().unwrap().header[30], RESET as u8);
     let accept = client.listen_wasi()?;
     bus.pump(Duration::ZERO)?;
     assert!(bus.pop().is_none());
     bus.send(frame(8243, REQUEST, 0), Vec::new())?;
     let mut stream = accept.await?;
     let reply = bus.pop().unwrap();
-    assert_eq!(reply[30], RESPONSE as u8);
-    assert_eq!(&reply[20..24], &8243u32.to_le_bytes());
+    assert_eq!(reply.header[30], RESPONSE as u8);
+    assert_eq!(&reply.header[20..24], &8243u32.to_le_bytes());
     bus.send(frame(8299, REQUEST, 0), Vec::new())?;
-    assert_eq!(bus.pop().unwrap()[30], RESET as u8);
+    assert_eq!(bus.pop().unwrap().header[30], RESET as u8);
     bus.send(frame(8299, DATA, 1), vec![9])?;
     bus.send(frame(8243, DATA, 1), vec![7])?;
     assert_eq!(stream.read(1).await?[0], 7);
     bus.pump(Duration::ZERO)?;
     let update = bus.pop().unwrap();
-    assert_eq!(&update[20..24], &8243u32.to_le_bytes());
-    assert_eq!(&update[40..44], &1u32.to_le_bytes());
+    assert_eq!(&update.header[20..24], &8243u32.to_le_bytes());
+    assert_eq!(&update.header[40..44], &1u32.to_le_bytes());
     drop(stream);
     bus.pump(Duration::ZERO)?;
-    assert_eq!(bus.pop().unwrap()[30], SHUTDOWN as u8);
+    assert_eq!(bus.pop().unwrap().header[30], SHUTDOWN as u8);
     assert!(bus.sockets.is_empty());
     Ok(())
 }
@@ -78,7 +78,7 @@ async fn peer_fin_delivers_buffered_data_and_keeps_reverse_path_writable() -> Re
     assert_eq!(stream.next().now_or_never(), Some(None));
     bus.pump(Duration::ZERO)?;
     let credit = bus.pop().unwrap();
-    assert_eq!(&credit[30..32], &CREDIT_UPDATE.to_le_bytes());
+    assert_eq!(&credit.header[30..32], &CREDIT_UPDATE.to_le_bytes());
     {
         let mut write = std::pin::pin!(stream.write_all(b"payload"));
         assert!(futures_util::poll!(&mut write).is_pending());
@@ -88,10 +88,13 @@ async fn peer_fin_delivers_buffered_data_and_keeps_reverse_path_writable() -> Re
     drop(stream);
     bus.pump(Duration::ZERO)?;
     let data = bus.pop().unwrap();
-    assert_eq!(&data[44..], b"payload");
+    assert_eq!(&data.payload[..], b"payload");
     let end = bus.pop().unwrap();
-    assert_eq!(&end[30..32], &SHUTDOWN.to_le_bytes());
-    assert_eq!(&end[32..36], &(SHUTDOWN_RCV | SHUTDOWN_SEND).to_le_bytes());
+    assert_eq!(&end.header[30..32], &SHUTDOWN.to_le_bytes());
+    assert_eq!(
+        &end.header[32..36],
+        &(SHUTDOWN_RCV | SHUTDOWN_SEND).to_le_bytes()
+    );
     assert!(bus.sockets.is_empty());
     Ok(())
 }
@@ -112,7 +115,7 @@ async fn peer_receive_shutdown_refuses_writes_but_still_delivers_reads() -> Resu
     bus.send(packet(port, SHUTDOWN, SHUTDOWN_SEND), Vec::new())?;
     assert_eq!(stream.next().now_or_never().unwrap().unwrap(), &b"last"[..]);
     assert_eq!(stream.next().now_or_never(), Some(None));
-    assert_eq!(&bus.pop().unwrap()[30..32], &RESET.to_le_bytes());
+    assert_eq!(&bus.pop().unwrap().header[30..32], &RESET.to_le_bytes());
     assert!(bus.sockets.is_empty());
     Ok(())
 }
@@ -180,4 +183,87 @@ async fn smp_request_wakes_only_the_bound_guest_and_releases_ram() -> Result<()>
         .await?;
     domain.shutdown().await;
     result
+}
+
+#[tokio::test]
+async fn queued_fragments_share_one_write_until_all_credits_arrive() -> Result<()> {
+    let (mut bus, stream) = connection().await?;
+    let port = stream.port;
+    let mut grant = packet(port, CREDIT_UPDATE, 0);
+    grant[36..40].copy_from_slice(&4103u32.to_le_bytes());
+    bus.send(grant, Vec::new())?;
+
+    let bytes = Bytes::from((0..4200).map(|n| n as u8).collect::<Vec<_>>());
+    let writer = stream.writer();
+    let mut write = std::pin::pin!(writer.send(bytes.clone()));
+    assert!(futures_util::poll!(&mut write).is_pending());
+    bus.pump(Duration::ZERO)?;
+    assert!(futures_util::poll!(&mut write).is_pending());
+    for (at, n) in [(0, 4096), (4096, 7)] {
+        assert_eq!(bus.len(), 44 + n);
+        let part = bus.pop().unwrap();
+        let fields = [
+            2,
+            0,
+            3,
+            0,
+            port,
+            PORT,
+            n as u32,
+            1 | (u32::from(DATA) << 16),
+            0,
+            WINDOW,
+            0,
+        ];
+        assert_eq!(
+            part.header.as_slice(),
+            fields.map(u32::to_le_bytes).as_flattened()
+        );
+        assert_eq!(part.payload.as_ptr(), bytes[at..].as_ptr());
+        assert_eq!(part.payload, &bytes[at..at + n]);
+    }
+    assert_eq!(bus.len(), 0);
+    grant[40..44].copy_from_slice(&4103u32.to_le_bytes());
+    bus.send(grant, Vec::new())?;
+    write.now_or_never().unwrap()?;
+    let last = bus.pop().unwrap();
+    assert_eq!(last.payload.as_ptr(), bytes[4103..].as_ptr());
+    assert_eq!(last.payload, &bytes[4103..]);
+    assert_eq!(bus.len(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn full_queue_rejects_the_last_fragment_without_acknowledging_it() -> Result<()> {
+    let (mut bus, stream) = connection().await?;
+    for _ in 0..4096 {
+        bus.packet(stream.port, CREDIT_UPDATE, Bytes::new())?;
+    }
+    let writer = stream.writer();
+    let mut write = std::pin::pin!(writer.send(Bytes::from_static(b"x")));
+    assert!(futures_util::poll!(&mut write).is_pending());
+    let error = bus.pump(Duration::ZERO).unwrap_err();
+    assert_eq!(error.to_string(), "vsock queue full");
+    assert!(write.now_or_never().unwrap().is_err());
+    assert_eq!(bus.packets.len(), 4096);
+    Ok(())
+}
+
+#[tokio::test]
+async fn tcp_writes_bound_storage_and_report_the_accepted_prefix() -> Result<()> {
+    let (mut bus, mut stream) = connection().await?;
+    let bytes: Vec<_> = (0..WINDOW).map(|n| n as u8).collect();
+    let mut write = std::pin::pin!(stream.write(&bytes));
+    assert!(futures_util::poll!(&mut write).is_pending());
+    bus.pump(Duration::ZERO)?;
+    let n = write.now_or_never().unwrap()?;
+    assert_eq!(n, WINDOW as usize / 4);
+    let mut at = 0;
+    while let Some(packet) = bus.pop() {
+        let next = at + packet.payload.len();
+        assert_eq!(packet.payload, &bytes[at..next]);
+        at = next;
+    }
+    assert_eq!(at, n);
+    Ok(())
 }

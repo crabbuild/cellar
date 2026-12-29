@@ -66,6 +66,8 @@ mod follower_index;
 mod follower_journal;
 mod follower_state;
 mod follower_upkeep;
+#[cfg(test)]
+mod history_deletion_tests;
 mod lane_batch;
 pub(crate) mod latency;
 mod profile;
@@ -4733,6 +4735,10 @@ const EPOCH_GC_SETTLED_RETRY_MS: u64 = 60 * 60 * 1000;
 /// still keeps one tick from listing the bucket thousands of times.
 pub(crate) const EPOCH_GC_CELLS_PER_PASS: usize = 32;
 
+/// How many cells delete replaced history files at once. Each needs about three
+/// requests, so a pass over many busy cells still ends before the next tick.
+const HISTORY_DELETIONS: usize = 8;
+
 /// One node record as a dead-leader sweep last saw it.
 struct SweptRecord {
     /// The entity tag in the listing, which changes with every write. Not every
@@ -7614,7 +7620,8 @@ impl NodeLogManager {
     /// Does the ownership record still name this node at `epoch`? Epoch GC
     /// reads it only after the owner's own opener is listed; see
     /// [`crate::ltx_repl::LtxRepl::gc_superseded_epochs`] for why that order
-    /// is the fence.
+    /// is the fence. The deletion of replaced history files reads it after
+    /// its listing for the same reason, see [`cellule_logic::history`].
     async fn owns_epoch(&self, cell: &str, epoch: u64) -> anyhow::Result<bool> {
         Ok(matches!(
             self.ownership.read_owner(cell).await?,
@@ -7701,6 +7708,19 @@ impl NodeLogManager {
                 .insert((cell, epoch), next);
         }
         Ok(())
+    }
+
+    /// Deletes the history files that a merge replaced, for every stream of
+    /// this node that is due. `CELLULE_LTX_DELETE_REPLACED=0` keeps them.
+    async fn delete_replaced_history(&self, now_ms: u64) {
+        let due = self.ltx.replaced_history_due(now_ms);
+        futures_util::stream::iter(due)
+            .for_each_concurrent(HISTORY_DELETIONS, |history| async move {
+                history
+                    .delete_replaced(now_ms, |root, epoch| self.owns_epoch(root, epoch))
+                    .await;
+            })
+            .await;
     }
 
     // Only periodic discovery backs off. Explicit passes after recovery
@@ -8131,6 +8151,10 @@ impl NodeLogManager {
 /// and starts this loop, and a takeover runs `ensure_recovered` before the
 /// restore. The actor reaches that interlock through the manager in every
 /// posture, so neither step depends on the fleet phases here.
+///
+/// The deletion of replaced history files has a loop of its own in every
+/// posture. A phase above can wait for a slow peer, and busy cells go on
+/// replacing files meanwhile.
 fn spawn_maintenance(
     manager: Arc<NodeLogManager>,
     stop: crate::ltx_repl::StopToken,
@@ -8200,6 +8224,28 @@ fn spawn_maintenance(
                         }
                     }
                 }
+            }
+        }
+    });
+    let history_manager = Arc::downgrade(&manager);
+    let history_stop = stop.clone();
+    roots.spawn_owned("node_log_history", async move {
+        let mut tick =
+            crate::asyncrt::interval(std::time::Duration::from_millis(LOG_MAINTENANCE_TICK_MS));
+        tick.set_missed_tick_behavior(crate::asyncrt::MissedTickBehavior::Delay);
+        loop {
+            crate::asyncrt::select_biased! {
+                "a stop signal that ties the history tick starts no further deletion";
+                _ = history_stop.stopped() => break,
+                _ = tick.tick() => {},
+            }
+            let Some(manager) = history_manager.upgrade() else {
+                break;
+            };
+            crate::asyncrt::select_biased! {
+                "a stop signal leaves replaced files to the next activation";
+                _ = history_stop.stopped() => break,
+                _ = manager.delete_replaced_history(mono_ms()) => {},
             }
         }
     });

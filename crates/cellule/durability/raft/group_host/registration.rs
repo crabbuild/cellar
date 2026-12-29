@@ -495,50 +495,7 @@ pub(super) fn refresh_routes(
         } else {
             None
         };
-        let members = if let Some(group) = &retained {
-            let cache = group.read()?;
-            let members = crate::raft::member_state::members(&cache.conf_state);
-            anyhow::ensure!(
-                members.contains(&group.identity().member.get()),
-                CatalogError::Fenced
-            );
-            members
-                .into_iter()
-                .map(|id| {
-                    let member = cellule_logic::consensus::MemberId::new(id)?;
-                    let node = if let Some((binding, _)) = cache.membership.joined(member)? {
-                        binding.node
-                    } else {
-                        assignment
-                            .birth
-                            .voters()
-                            .iter()
-                            .chain(assignment.birth.learners())
-                            .find(|m| m.member == member)
-                            .ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "retained membership has no birth or joined binding"
-                                )
-                            })?
-                            .node
-                    };
-                    Ok((member, node))
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?
-        } else {
-            let learners = if managed_router {
-                &[]
-            } else {
-                assignment.birth.learners()
-            };
-            assignment
-                .birth
-                .voters()
-                .iter()
-                .chain(learners)
-                .map(|m| (m.member, m.node))
-                .collect()
-        };
+        let members = assignment_members(assignment, retained.as_ref(), managed_router)?;
         if managed_router
             && members
                 .iter()
@@ -598,4 +555,89 @@ pub(super) fn refresh_routes(
         }
     }
     Ok(())
+}
+
+// Startup discovery and attachment must interpret both halves of joint
+// consensus, learned bindings and initial voters identically.
+fn assignment_members(
+    assignment: &Assignment,
+    retained: Option<&crate::raft::cache::GroupLog<GroupHistory>>,
+    managed_router: bool,
+) -> anyhow::Result<
+    Vec<(
+        cellule_logic::consensus::MemberId,
+        cellule_logic::consensus::NodeId,
+    )>,
+> {
+    let members = if let Some(group) = retained {
+        let cache = group.read()?;
+        let members = crate::raft::member_state::members(&cache.conf_state);
+        anyhow::ensure!(
+            members.contains(&group.identity().member.get()),
+            CatalogError::Fenced
+        );
+        members
+            .into_iter()
+            .map(|id| {
+                let member = cellule_logic::consensus::MemberId::new(id)?;
+                let node = if let Some((binding, _)) = cache.membership.joined(member)? {
+                    binding.node
+                } else {
+                    assignment
+                        .birth
+                        .voters()
+                        .iter()
+                        .chain(assignment.birth.learners())
+                        .find(|m| m.member == member)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("retained membership has no birth or joined binding")
+                        })?
+                        .node
+                };
+                Ok((member, node))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?
+    } else {
+        let learners = if managed_router {
+            &[]
+        } else {
+            assignment.birth.learners()
+        };
+        assignment
+            .birth
+            .voters()
+            .iter()
+            .chain(learners)
+            .map(|m| (m.member, m.node))
+            .collect()
+    };
+
+    Ok(members)
+}
+
+pub(super) fn endpoint_dependencies(
+    prepared: &Prepared,
+    log: &crate::raft::storage::ReplicaLog,
+) -> anyhow::Result<BTreeSet<cellule_logic::consensus::NodeId>> {
+    let mut nodes = BTreeSet::new();
+    for assignment in &prepared.groups {
+        let router = assignment.placement == RaftGroupPlacement::QueryRouter;
+        let retained = if router {
+            None
+        } else {
+            match log.cell_group(&assignment.birth.route().history) {
+                Ok(group) => Some(group),
+                Err(crate::raft::storage::LogError::NotFound) => None,
+                Err(error) => return Err(error.into()),
+            }
+        };
+        nodes.extend(
+            assignment_members(assignment, retained.as_ref(), router)?
+                .into_iter()
+                .map(|(_, node)| node),
+        );
+    }
+    nodes.extend(prepared.command_origins.iter().map(|o| o.peer.node));
+    nodes.extend(prepared.query_origins.iter().map(|o| o.peer.node));
+    Ok(nodes)
 }

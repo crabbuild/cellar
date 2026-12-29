@@ -9,6 +9,7 @@ use crate::raft::{
         GroupSnapshot, History, LocalObservation, RaftPeerFleetMembershipObservation,
         RESPONSE_BYTES,
     },
+    fleet_quorum_batch::{Batch, FleetQuorumCheck, MAX_CHECKS},
     inspection::InspectionError,
 };
 use cellule_logic::consensus::{CommandFailure, NodeId};
@@ -70,7 +71,13 @@ impl RaftCells {
             let (deadline, started, _memory, remote) = admitted?;
             owner.metadata_live(deadline).map_err(inspection_error)?;
             let local = if let Some(delivery) = remote {
-                delivery.receive().await?.observation
+                let [observation]: [LocalObservation; 1] = delivery
+                    .receive()
+                    .await?
+                    .observations
+                    .try_into()
+                    .map_err(|_| InspectionError::Refused)?;
+                observation
             } else {
                 owner
                     .local_fleet_at(
@@ -280,6 +287,107 @@ impl RaftCellsOperator<'_> {
     {
         self.cells
             .observe_peer_fleet_mode(node, authorization, minimum_revision, timeout, false)
+    }
+
+    /// Recheck 1–32 distinct group publications on the same boot. The
+    /// operation and nonzero candidate digest bind the request, never
+    /// authorize a read. Replies are in input order. A missing, stale or
+    /// conflicting row fails the entire request, including earlier frames.
+    pub fn recheck_fleet_memberships(
+        &self,
+        node: NodeId,
+        operation: cellule_logic::consensus::ProposalId,
+        candidate: [u8; 32],
+        checks: Vec<FleetQuorumCheck>,
+        minimum_revision: u64,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<Vec<RaftPeerFleetMembershipObservation>, InspectionError>>
+           + Send
+           + 'static {
+        let admitted = (|| {
+            if minimum_revision == 0
+                || minimum_revision >= u64::MAX - 2
+                || !(1..=MAX_CHECKS).contains(&checks.len())
+                || self.cells.handle.core.managed.is_none()
+            {
+                return Err(InspectionError::Refused);
+            }
+            let (deadline, memory) = self
+                .cells
+                .metadata_admission(timeout, RESPONSE_BYTES * checks.len())
+                .map_err(inspection_error)?;
+            let started = deadline
+                .checked_sub(timeout.as_millis() as u64)
+                .ok_or(InspectionError::Unavailable)?;
+            let batch = Batch {
+                operation: operation.bytes(),
+                basis: candidate,
+                targets: checks.iter().map(|check| check.target.clone()).collect(),
+            };
+            let frames = batch.frames(node).map_err(|_| InspectionError::Refused)?;
+            Ok((deadline, started, memory, frames))
+        })();
+        let owner = self.cells.internal_observer();
+        async move {
+            let (deadline, started, _memory, frames) = admitted?;
+            let mut rows = Vec::with_capacity(checks.len());
+            for frame in frames {
+                owner.metadata_live(deadline).map_err(inspection_error)?;
+                if node == owner.handle.core.node.node {
+                    for target in frame.targets {
+                        let row = owner
+                            .local_fleet_at(target.history, minimum_revision, deadline)
+                            .await
+                            .map_err(inspection_error)?;
+                        rows.push(row);
+                    }
+                } else {
+                    let count = frame.targets.len();
+                    let delivery = owner.handle.core.transport.inspect_fleet_batch(
+                        node,
+                        frame,
+                        minimum_revision,
+                        deadline,
+                    )?;
+                    let received = delivery.receive().await?;
+                    if received.observations.len() != count {
+                        return Err(InspectionError::Refused);
+                    }
+                    rows.extend(received.observations);
+                }
+            }
+            if rows.len() != checks.len() {
+                return Err(InspectionError::Refused);
+            }
+            let mut results = Vec::with_capacity(rows.len());
+            for (row, check) in rows.into_iter().zip(checks) {
+                owner
+                    .handle
+                    .core
+                    .transport
+                    .validate_fleet_node_observation(&row.node, minimum_revision)?;
+                check
+                    .target
+                    .confirm(&row)
+                    .map_err(|_| InspectionError::Refused)?;
+                results.push(
+                    row.into_peer(&check.authorization, 0)
+                        .map_err(|_| InspectionError::Refused)?,
+                );
+            }
+            owner.metadata_live(deadline).map_err(inspection_error)?;
+            let age = owner
+                .handle
+                .domain
+                .mono_ms()
+                .ok()
+                .and_then(|now| now.checked_sub(started))
+                .ok_or(InspectionError::Unavailable)?;
+            for row in &mut results {
+                row.record_delivery_age(age)?;
+            }
+            Ok(results)
+        }
     }
 
     /// Read the actual leader's bounded partition counters and geometry through

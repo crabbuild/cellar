@@ -1047,3 +1047,67 @@ fn sparse_scale_in_large_fleets() {
         assert!(plan.batches.iter().any(|b| b.moves.len() > 1) || total <= 20);
     }
 }
+
+#[test]
+fn balance_thousand_nodes_and_verify_each_single_loss() {
+    let (mut view, _) = fixture(4, &[[0, 1, 2]]);
+    let id = |n: usize| ((n + 1) as u128).to_be_bytes();
+    let base = view.nodes[0].clone();
+    view.nodes = (0..1000)
+        .map(|n| {
+            let mut host = base.clone();
+            let scope = &mut host.ledger.scope;
+            scope.node.node = NodeId::new(id(n)).unwrap();
+            scope.node.disk = DiskLineage::new(id(n)).unwrap();
+            scope.engine = EngineInstanceId::new(id(n)).unwrap();
+            host.ledger.sample.scope = *scope;
+            host.ledger.sample.physical = resources(0, 0, 0);
+            host.host = format!("host-{n}");
+            host.zone = format!("zone-{}", n % 3);
+            host
+        })
+        .collect();
+    let template = view.groups[0].clone();
+    view.groups = (0..8192)
+        .map(|g| {
+            let mut group = template.clone();
+            group.scope.group = GroupId::new(id(g)).unwrap();
+            group.voters = [0, 1, 2].map(|z| {
+                let n = (g % 320) * 3 + z;
+                let host = &mut view.nodes[n];
+                let count = host.ledger.sample.physical.engine_slots + 1;
+                host.ledger.sample.physical = resources(count, 10 * count, 10 * count);
+                host.ledger.scope.node.node
+            });
+            group.occupied = group.voters.to_vec();
+            group
+        })
+        .collect();
+    let plan = balance_topology(&view, policy(), 101).unwrap();
+    assert_eq!(plan.recovery.len(), 1000);
+    assert_eq!(
+        plan.recovery.iter().map(|r| r.moves.len()).sum::<usize>(),
+        24576
+    );
+    assert!(plan
+        .recovery
+        .iter()
+        .all(|r| (24..=25).contains(&r.moves.len()) && r.peaks.len() <= r.moves.len()));
+    assert!(plan.moves.len() >= 40 * 24);
+    assert!(plan.search_work < 1_000_000);
+    view.nodes.reverse();
+    view.groups.reverse();
+    assert_eq!(balance_topology(&view, policy(), 101).unwrap(), plan);
+    assert_eq!(
+        preview_topology(&view, policy(), &plan.assignments, 101)
+            .unwrap()
+            .recovery,
+        plan.recovery
+    );
+    let mut small = policy();
+    small.max_work = plan.search_work - 1;
+    assert_eq!(
+        balance_topology(&view, small, 101),
+        Err(TopologyError::SearchExhausted)
+    );
+}

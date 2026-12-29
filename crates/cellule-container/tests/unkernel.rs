@@ -447,10 +447,27 @@ impl Cell for Root {
                         let file = dir.path().join("granted");
                         std::fs::write(&file, b"old-data")?;
                         std::fs::write(dir.path().join("other"), b"unlisted")?;
+                        let nested = dir.path().join("reports/daily");
+                        std::fs::create_dir_all(&nested)?;
+                        std::fs::write(nested.join("count"), b"41")?;
+                        std::fs::write(nested.join("other"), b"private")?;
                         let root = std::fs::File::open(dir.path())?;
-                        let job=Job::new(["sh","-ec",
-                            "test ! -e /mnt/input/other; test $(cat /mnt/input/granted) = old-data; printf new >/mnt/input/granted"])
-                            .host_files(&root,&["granted".into()],true)?;
+                        let job = Job::new([
+                            "sh",
+                            "-ec",
+                            "cd /mnt/input; test ! -e other; test $(cat granted) = old-data; \
+                             printf new >granted; cd reports/daily; test ! -e other; \
+                             test $(cat count) = 41; printf 42 >count",
+                        ])
+                        .host_files(
+                            &root,
+                            &["granted".into(), "reports/daily/count".into()],
+                            true,
+                        )?;
+                        let moved = dir.path().join("saved");
+                        std::fs::rename(&nested, &moved)?;
+                        std::fs::create_dir(&nested)?;
+                        std::fs::write(nested.join("count"), b"replacement")?;
                         ensure!(self
                             .0
                             .run_once(&context, "live", job.clone())
@@ -462,6 +479,17 @@ impl Cell for Root {
                             "{out:?}"
                         );
                         ensure!(std::fs::read(dir.path().join("other"))? == b"unlisted");
+                        ensure!(std::fs::read(moved.join("count"))? == b"42");
+                        ensure!(std::fs::read(moved.join("other"))? == b"private");
+                        ensure!(std::fs::read(nested.join("count"))? == b"replacement");
+                        std::fs::create_dir(nested.join("empty"))?;
+                        let tree = Job::new(["sh","-ec","cd /mnt/input; test -d reports/daily/empty; test ! -e late; test $(cat saved/count) = 42; printf tree >reports/daily/count"]).host_directory(&root,true)?;
+                        std::fs::write(dir.path().join("late"), b"later")?;
+                        let result = self.0.run(&context, tree).await?;
+                        ensure!(
+                            result.exit_code == 0
+                                && std::fs::read(nested.join("count"))? == b"tree"
+                        );
                     }
                     for (cmd, status) in [
                         ("cd /mnt/input; mkdir -p src/nested; printf saved >src/nested/file; mv src dst", 0),
@@ -474,11 +502,14 @@ impl Cell for Root {
                         ("cd /mnt/input; mkdir links; ln -s ../report links/latest; mv links renamed", 0),
                         ("cd /mnt/input; rm renamed/latest; exit 7", 7),
                         ("cd /mnt/input; test -L renamed/latest; test $(readlink renamed/latest) = ../report; test $(cat renamed/latest) = retained; rm renamed/latest; rmdir renamed", 0),
-                        ("cd /mnt/input; mkdir refs; ln report refs/a; printf shared >refs/a; test $(cat report) = shared; ln refs/a refs/b", 0),
-                        ("cd /mnt/input; test $(stat -c %h report) = 3; test $(stat -c %i refs/a) = $(stat -c %i report); rm report; mv refs moved", 0),
-                        ("cd /mnt/input; printf failed >moved/a; rm moved/b; exit 7", 7),
-                        ("cd /mnt/input; test $(cat moved/b) = shared; test $(stat -c %h moved/a) = 2; rm moved/a; printf final >moved/b", 0),
-                        ("cd /mnt/input; test ! -e report; test $(cat moved/b) = final; test $(stat -c %h moved/b) = 1", 0),
+                        ("cd /mnt/input; mkdir refs; ln report refs/a; printf shared >refs/a; test $(cat report) = shared; ln refs/a refs/b; chmod 751 refs/b; chmod 750 refs", 0),
+                        ("cd /mnt/input; test $(stat -c %h report) = 3; test $(stat -c %a report) = 751; test $(stat -c %i refs/a) = $(stat -c %i report); rm report; mv refs moved", 0),
+                        ("cd /mnt/input; printf failed >moved/a; chmod 600 moved/a; chmod 700 moved; rm moved/b; exit 7", 7),
+                        ("cd /mnt/input; test $(cat moved/b) = shared; test $(stat -c %a moved) = 750; test $(stat -c %a moved/a) = 751; test $(stat -c %h moved/a) = 2; rm moved/a; printf final >moved/b", 0),
+                        ("cd /mnt/input; test ! -e report; test $(cat moved/b) = final; test $(stat -c %a moved/b) = 751; test $(stat -c %h moved/b) = 1", 0),
+                        ("cd /mnt/input; head -c 65553 /dev/zero >moved/b; printf tail >>moved/b; ln moved/b moved/c", 0),
+                        ("cd /mnt/input; test $(wc -c <moved/c) = 65557; test $(tail -c 4 moved/c) = tail; printf short >moved/c; test $(cat moved/b) = short", 0),
+                        ("cd /mnt/input; test $(wc -c <moved/b) = 5; test $(cat moved/c) = short; test $(stat -c %h moved/b) = 2", 0),
                     ] {
                         let out = self
                             .0

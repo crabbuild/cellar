@@ -374,6 +374,94 @@ fn split(
     Box::pin(exercise_split(cluster, rooted, decision))
 }
 
+// The split has two independent ReadIndex barriers on each destination.
+// Recheck both in one request, in reverse order, locally and over TLS.
+fn recheck_children<'a>(
+    cluster: &'a ManagedCluster,
+    directory: &'a RangeDirectory,
+    operation: ProposalId,
+    children: Vec<GroupHistory>,
+) -> impl std::future::Future<Output = Result<()>> + 'a {
+    Box::pin(recheck_children_inner(
+        cluster, directory, operation, children,
+    ))
+}
+
+async fn recheck_children_inner(
+    cluster: &ManagedCluster,
+    directory: &RangeDirectory,
+    operation: ProposalId,
+    mut children: Vec<GroupHistory>,
+) -> Result<()> {
+    use cellule::raft::hosting::{FleetQuorumCheck, InspectionError};
+    let fixture = &cluster.fixtures[0];
+    let cut = fixture.catalog.read(TIMEOUT).await?;
+    let basis = fixture.domain.run(directory.observe()).await??.digest();
+    let source = RaftCellsOperator::new(&cluster.hosts[3]);
+    ensure!(children.len() == 2 && children[0] != children[1]);
+    children.reverse();
+    for destination in &cluster.hosts[3..5] {
+        let node = RaftCellsOperator::new(destination).identity().node;
+        let mut checks = Vec::new();
+        let mut previous = Vec::new();
+        for history in &children {
+            let auth = fixture
+                .catalog
+                .authorize_group(&cut, history, TIMEOUT)
+                .await?;
+            let row = source
+                .observe_peer_fleet_membership(node, auth.clone(), cut.revision(), TIMEOUT)
+                .await?;
+            checks.push(FleetQuorumCheck::new(auth, row.published_cut())?);
+            previous.push(row);
+        }
+        for invalid in [
+            vec![checks[0].clone(), checks[0].clone()],
+            vec![checks[1].clone(); 33],
+        ] {
+            ensure!(matches!(
+                source
+                    .recheck_fleet_memberships(
+                        node,
+                        operation,
+                        basis,
+                        invalid,
+                        cut.revision(),
+                        TIMEOUT
+                    )
+                    .await,
+                Err(InspectionError::Refused)
+            ));
+        }
+        let wrong = RaftCellsOperator::new(&cluster.hosts[5]).identity().node;
+        ensure!(matches!(
+            source
+                .recheck_fleet_memberships(
+                    wrong,
+                    operation,
+                    basis,
+                    checks.clone(),
+                    cut.revision(),
+                    TIMEOUT
+                )
+                .await,
+            Err(InspectionError::Refused)
+        ));
+        let fresh = source
+            .recheck_fleet_memberships(node, operation, basis, checks, cut.revision(), TIMEOUT)
+            .await?;
+        ensure!(fresh.len() == 2);
+        for ((row, earlier), history) in fresh.iter().zip(previous).zip(&children) {
+            ensure!(
+                row.progress().history == *history
+                    && row.membership().replica().node == node
+                    && row.published_cut().covers(earlier.published_cut())?
+            );
+        }
+    }
+    Ok(())
+}
+
 async fn exercise_split(
     cluster: &mut ManagedCluster,
     rooted: bool,
@@ -846,6 +934,14 @@ async fn exercise_split(
             .await
             .context("resume pending deliveries on the children")?;
         if matches!(decision, Decision::Retirement) {
+            recheck_children(
+                cluster,
+                directory,
+                operation,
+                children.iter().map(|r| r.history).collect(),
+            )
+            .await
+            .context("batch both live children on the same destination boot")?;
             Box::pin(retirement::qualify_parent_cleanup(
                 cluster, directory, &recovered, &registry, &held, &cells, archived,
             ))

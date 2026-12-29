@@ -9,7 +9,6 @@ use crate::ltx::{
     PAGE_HEADER_FLAG_SIZE, PAGE_HEADER_SIZE, TRAILER_SIZE,
 };
 use crate::CHECKSUM_FLAG;
-use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,7 +30,7 @@ enum PageCompressor {
 }
 
 pub(crate) struct Decoder<R> {
-    reader: R,
+    pub(crate) reader: R,
     state: DecoderState,
     pub(crate) header: Header,
     pub(crate) trailer: Trailer,
@@ -174,7 +173,8 @@ pub(crate) struct Encoder<W> {
     pub(crate) header: Header,
     pub(crate) trailer: Trailer,
     hash: Crc64,
-    index: BTreeMap<u32, (u64, u64)>,
+    /// The page index as the file will hold it. Pages arrive in its order.
+    index: Vec<u8>,
     compressor: PageCompressor,
     bytes_written: u64,
     previous_page_number: u32,
@@ -200,7 +200,7 @@ impl<W: Write> Encoder<W> {
             header: Header::default(),
             trailer: Trailer::default(),
             hash: Crc64::new(),
-            index: BTreeMap::new(),
+            index: Vec::new(),
             compressor,
             bytes_written: 0,
             previous_page_number: 0,
@@ -278,8 +278,9 @@ impl<W: Write> Encoder<W> {
         self.hash.update(data);
 
         self.previous_page_number = page.pgno;
-        self.index
-            .insert(page.pgno, (offset, self.bytes_written - offset));
+        write_uvarint(&mut self.index, u64::from(page.pgno));
+        write_uvarint(&mut self.index, offset);
+        write_uvarint(&mut self.index, self.bytes_written - offset);
         Ok(())
     }
 
@@ -290,14 +291,9 @@ impl<W: Write> Encoder<W> {
 
         self.write_hashed(&[0; PAGE_HEADER_SIZE])?;
         let index_offset = self.bytes_written;
-        let mut index_bytes = Vec::new();
-        for (&page_number, &(offset, size)) in &self.index {
-            write_uvarint(&mut index_bytes, page_number as u64);
-            write_uvarint(&mut index_bytes, offset);
-            write_uvarint(&mut index_bytes, size);
-        }
-        write_uvarint(&mut index_bytes, 0);
-        self.write_hashed(&index_bytes)?;
+        let mut index = std::mem::take(&mut self.index);
+        write_uvarint(&mut index, 0);
+        self.write_hashed(&index)?;
         self.write_hashed(&(self.bytes_written - index_offset).to_be_bytes())?;
 
         self.trailer.post_apply_checksum = post_apply_checksum;
@@ -333,7 +329,7 @@ fn legacy_frames() -> lz4_flex::frame::FrameEncoder<Vec<u8>> {
 }
 
 fn verify_page_index(bytes: &[u8]) -> Result<()> {
-    decode_page_index(bytes).map(|_| ())
+    visit_page_index(bytes, |_, _, _| {})
 }
 
 /// Decodes a page index into its `(pgno, frame_offset, frame_size)` entries.
@@ -342,8 +338,15 @@ fn verify_page_index(bytes: &[u8]) -> Result<()> {
 /// the file, `frame_size` bytes long. Paged restore builds its page map from
 /// these, so it can range-read one frame without the object.
 pub(crate) fn decode_page_index(bytes: &[u8]) -> Result<Vec<(u32, u64, u64)>> {
-    let mut position = 0;
     let mut entries = Vec::new();
+    visit_page_index(bytes, |page_number, offset, size| {
+        entries.push((page_number as u32, offset, size));
+    })?;
+    Ok(entries)
+}
+
+fn visit_page_index(bytes: &[u8], mut entry: impl FnMut(u64, u64, u64)) -> Result<()> {
+    let mut position = 0;
     loop {
         let page_number = read_uvarint(bytes, &mut position)?;
         if page_number == 0 {
@@ -351,12 +354,12 @@ pub(crate) fn decode_page_index(bytes: &[u8]) -> Result<Vec<(u32, u64, u64)>> {
         }
         let offset = read_uvarint(bytes, &mut position)?;
         let size = read_uvarint(bytes, &mut position)?;
-        entries.push((page_number as u32, offset, size));
+        entry(page_number, offset, size);
     }
     if position != bytes.len() {
         return Err(Error::LTXCorrupted);
     }
-    Ok(entries)
+    Ok(())
 }
 
 /// Decodes one page frame — the `[header][optional 4-byte size][LZ4 body]` a

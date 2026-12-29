@@ -4,27 +4,17 @@
 //! verification. Platform/occupancy assertions are fixtures, not Docker fences.
 use super::*;
 use cellule::raft::hosting::{
-    Catalog, CatalogOptions, DirectoryLimits, FleetCatalog, FleetFailureDetectionOptions,
-    FleetFailureRecoveryContext, FleetFailureRecoveryOptions, FleetFailureRecoveryPhase,
-    FleetFailureRecoveryPlatform, FleetGroupArchiveVerifier, FleetIsolatedRepairContext,
-    FleetIsolatedRepairEvidence, FleetIsolatedRepairInputs, FleetIsolationAttestation,
-    FleetMovementEvidence, FleetMovementExecutionRequest, FleetMovementService,
-    FleetMovementServiceOptions, FleetMovementServiceStatus, FleetPendingMovement,
-    FleetResourceAttestation, FleetResourceBounds, FleetTopologyHistoryResources,
-    FleetTopologyNodeResources, FleetTopologyPolicy, NodeRaft, RaftCellsOperator,
-    RaftHostObservation,
+    Catalog, CatalogOptions, DirectoryLimits, FleetFailureRecoveryPhase, FleetResourceBounds,
+    FleetTopologyPolicy, NodeRaft, RaftCellsOperator,
 };
 use cellule::raft::verification::cell_groups::RangeDirectory;
-use std::{
-    future::Future,
-    pin::Pin,
-    sync::{
-        atomic::{AtomicBool, AtomicUsize},
-        Mutex,
-    },
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize},
+    Mutex,
 };
-
-type CatalogResult<T> = std::result::Result<T, FleetCatalogError>;
+#[path = "cell_group_managed_failure_service.rs"]
+mod failure_service;
+use failure_service::{occupancy, start, wait, Inputs, Platform};
 
 fn service_usage(
     host: &RaftCells,
@@ -43,231 +33,6 @@ fn service_usage(
     // between samples. Worker admission/release is owned by the joined registry,
     // not by equality of the shared bank's unrelated transient reservations.
     Ok(usage.control_services)
-}
-
-struct Callback(Arc<AtomicUsize>);
-
-impl Drop for Callback {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-struct Platform {
-    catalog: FleetCatalog,
-    directory: RangeDirectory,
-    boot: FleetBootBinding,
-    stopped: RaftCells,
-    hold: AtomicBool,
-    active: Arc<AtomicUsize>,
-    entered: tokio::sync::Notify,
-    contexts: Mutex<Vec<FleetFailureRecoveryContext>>,
-}
-
-impl FleetFailureRecoveryPlatform for Platform {
-    fn namespaces<'a>(
-        &'a self,
-        _: Duration,
-    ) -> Pin<Box<dyn Future<Output = CatalogResult<Vec<RangeDirectory>>> + Send + 'a>> {
-        Box::pin(async move { Ok(vec![self.directory.clone()]) })
-    }
-
-    fn isolate<'a>(
-        &'a self,
-        context: &'a FleetFailureRecoveryContext,
-        timeout: Duration,
-    ) -> Pin<Box<dyn Future<Output = CatalogResult<FleetIsolationAttestation>> + Send + 'a>> {
-        Box::pin(async move {
-            if context.boot() != &self.boot || !RaftCellsOperator::new(&self.stopped).is_closed() {
-                return Err(FleetCatalogError::Invalid(
-                    "fixture isolation boot not joined",
-                ));
-            }
-            let cut = self.catalog.read(timeout).await?;
-            let admission = self
-                .catalog
-                .evacuation_admission(&cut, context.operation(), timeout)
-                .await?;
-            if admission.node().bytes() != self.boot.node {
-                return Err(FleetCatalogError::Invalid(
-                    "fixture isolation before exclusion",
-                ));
-            }
-            {
-                let mut contexts = self.contexts.lock().unwrap();
-                if contexts.last().is_some_and(|old| old != context) {
-                    return Err(FleetCatalogError::Conflict);
-                }
-                contexts.push(context.clone());
-            }
-            self.active.fetch_add(1, Ordering::AcqRel);
-            let _callback = Callback(self.active.clone());
-            self.entered.notify_one();
-            while self.hold.load(Ordering::Acquire) {
-                cellule::asyncrt::sleep(Duration::from_millis(10)).await;
-            }
-            Ok(FleetIsolationAttestation {
-                boot: self.boot.clone(),
-                evidence_digest: [92; 32],
-                evidence_reference: "fixture/complete-node-joined-and-restart-disabled".into(),
-            })
-        })
-    }
-}
-
-struct Inputs {
-    hosts: Vec<RaftCells>,
-    directory: RangeDirectory,
-    history: GroupHistory,
-    failed: FleetBootBinding,
-    calls: AtomicUsize,
-}
-
-fn occupancy(view: RaftHostObservation) -> CatalogResult<FleetResourceAttestation> {
-    Ok(FleetResourceAttestation {
-        boot: view.fleet_boot.ok_or(FleetCatalogError::Unconfirmed)?,
-        profile_revision: 1,
-        used: FleetResourceBounds {
-            engine_slots: view.node.groups,
-            durable_bytes: 1024 * 1024,
-            memory_bytes: 64 * 1024 * 1024,
-        },
-        evidence_digest: [73; 32],
-        evidence_reference: "fixture-only/automatic-group-repair-occupancy".into(),
-    })
-}
-
-impl FleetIsolatedRepairEvidence for Inputs {
-    fn refresh<'a>(
-        &'a self,
-        context: &'a FleetIsolatedRepairContext,
-        timeout: Duration,
-    ) -> Pin<Box<dyn Future<Output = CatalogResult<FleetIsolatedRepairInputs>> + Send + 'a>> {
-        Box::pin(async move {
-            if context.group != self.history || context.failed_boot != self.failed {
-                return Err(FleetCatalogError::Conflict);
-            }
-            self.calls.fetch_add(1, Ordering::AcqRel);
-            let mut nodes = Vec::new();
-            let mut bytes = 0;
-            for host in &self.hosts {
-                let view = RaftCellsOperator::new(host)
-                    .observe_node(timeout)
-                    .await
-                    .map_err(|_| FleetCatalogError::Unconfirmed)?;
-                bytes = bytes.max(view.node.profile.bytes_per_group);
-                nodes.push(FleetTopologyNodeResources {
-                    attestation: occupancy(view)?,
-                    reserve: FleetResourceBounds {
-                        engine_slots: 0,
-                        durable_bytes: 0,
-                        memory_bytes: 8 * 1024 * 1024,
-                    },
-                });
-            }
-            let bounds = FleetResourceBounds {
-                engine_slots: 1,
-                durable_bytes: bytes,
-                memory_bytes: 8 * 1024 * 1024,
-            };
-            Ok(FleetIsolatedRepairInputs {
-                policy: FleetTopologyPolicy {
-                    revision: 1,
-                    distinct_zones: false,
-                    distinct_regions: false,
-                    max_work: 1_000_000,
-                },
-                history: FleetTopologyHistoryResources {
-                    group: self.history,
-                    resident: bounds,
-                    peak: bounds,
-                },
-                nodes,
-                namespaces: vec![self.directory.clone()],
-            })
-        })
-    }
-}
-
-impl FleetMovementEvidence for Inputs {
-    fn refresh<'a>(
-        &'a self,
-        movement: &'a FleetPendingMovement,
-        timeout: Duration,
-    ) -> Pin<Box<dyn Future<Output = CatalogResult<FleetMovementExecutionRequest>> + Send + 'a>>
-    {
-        Box::pin(async move {
-            let host = self
-                .hosts
-                .iter()
-                .find(|host| {
-                    RaftCellsOperator::new(host).identity().node == movement.plan.replacement.node
-                })
-                .ok_or(FleetCatalogError::InventoryIncomplete)?;
-            Ok(FleetMovementExecutionRequest {
-                reservation: movement.reservation,
-                attestation: occupancy(
-                    RaftCellsOperator::new(host)
-                        .observe_node(timeout)
-                        .await
-                        .map_err(|_| FleetCatalogError::Unconfirmed)?,
-                )?,
-                from_s3: true,
-            })
-        })
-    }
-}
-
-fn options() -> FleetMovementServiceOptions {
-    FleetMovementServiceOptions {
-        reclaim_removed_members: false,
-        interval: Duration::from_millis(50),
-        retry_max_interval: Duration::from_millis(500),
-        turn_timeout: TIMEOUT,
-    }
-}
-
-async fn start(
-    catalog: &FleetCatalog,
-    observer: &RaftCells,
-    inputs: &Arc<Inputs>,
-    platform: &Arc<Platform>,
-    verifier: &FleetGroupArchiveVerifier,
-) -> Result<FleetMovementService> {
-    Ok(catalog
-        .start_failure_recovery_service(
-            observer.clone(),
-            inputs.clone(),
-            inputs.clone(),
-            platform.clone(),
-            options(),
-            FleetFailureRecoveryOptions {
-                detection: FleetFailureDetectionOptions::default(),
-                archive: verifier.clone(),
-            },
-        )
-        .await?)
-}
-
-async fn wait(
-    service: &FleetMovementService,
-    ready: impl Fn(&FleetMovementServiceStatus) -> bool,
-) -> Result<()> {
-    // Keep the existing automatic fleet fixture's sixteen five-second round
-    // envelope. Individual calls, failure grace and service turns stay bounded.
-    tokio::time::timeout(TIMEOUT * 16, async {
-        loop {
-            let status = service.status();
-            if ready(&status) {
-                return Ok::<_, anyhow::Error>(());
-            }
-            ensure!(status.running, "failure recovery stopped: {status:?}");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .with_context(|| format!("automatic group recovery deadline: {:?}", service.status()))??;
-    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -298,11 +63,195 @@ async fn rustfs_managed_failure_recovery_restarts_and_verifies_s3_before_removal
 }
 
 async fn recover(rooted: bool, store: Arc<fault::Store>) -> Result<()> {
-    let mut cluster = Box::pin(ManagedCluster::start_with_store(
-        rooted,
+    recover_with_discovery(rooted, store, Discovery::Disabled).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn foca_thousand_enrollments_voter_rotation_repair_and_archive_verification() -> Result<()> {
+    Box::pin(recover_with_discovery(
+        false,
+        Arc::new(fault::Store::default()),
+        Discovery::ThousandEnrollments,
+    ))
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires explicit owned RustFS endpoint, bucket and isolated prefix"]
+async fn rustfs_foca_voter_rotation_repair_and_archive_verification() -> Result<()> {
+    for rooted in [false, true] {
+        let store = Arc::new(fault::Store::around(rustfs::store(
+            "foca-voter-rotation",
+            rooted,
+        )?));
+        Box::pin(recover_with_discovery(rooted, store, Discovery::FourHosts)).await?;
+    }
+    Ok(())
+}
+
+async fn rotate_serving_voter(cluster: &ManagedCluster, index: usize) -> Result<()> {
+    let f = &cluster.fixtures[index];
+    let ca = f.discovery.as_ref().context("discovery issuer")?;
+    let handle = f
+        .rotation
+        .lock()
+        .unwrap()
+        .clone()
+        .context("live rotation handle")?;
+    let control = cellule::fleet::management::RaftFleetControl::new(
+        &f.domain,
+        f.catalog.clone(),
+        Vec::new(),
+    )?
+    .with_node_observer(cluster.hosts[index].clone());
+    let operator = RaftCellsOperator::new(&cluster.hosts[index]);
+    let before = operator.observe_node(TIMEOUT).await?.fleet_boot;
+    let first = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let page = control.discovery(None, 1)?;
+            if page.fresh && page.observed_peers == 3 && page.exchange_age_ms.is_some() {
+                return Ok::<_, anyhow::Error>(page);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await??;
+    ensure!(first.eligible_peers == 3 && first.generation == 1);
+    let cursor = first.next_cursor.context("next discovery page")?;
+    let next = control.discovery(Some(&cursor), 2)?;
+    ensure!(next.members.len() == 2 && next.next_cursor.is_none());
+    let key = rcgen::KeyPair::generate()?;
+    let cert = rcgen::CertificateParams::new(vec![f.spec.server_name.clone()])?
+        .signed_by(&key, ca.as_ref())?;
+    let activate_at = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis(),
+    )? + 500;
+    let generation = tokio::time::timeout(
+        TIMEOUT,
+        handle.rotate_at(
+            activate_at,
+            vec![ca.der().clone()],
+            vec![cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        ),
+    )
+    .await??;
+    ensure!(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis()
+            >= u128::from(activate_at)
+    );
+    ensure!(generation == 2 && control.discovery(Some(&cursor), 1).is_err());
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let status = control.discovery(None, 3)?;
+            if status.generation == 2
+                && status.renewals == 1
+                && status.observed_peers == 3
+                && status.exchange_age_ms.is_some()
+            {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .context("Foca convergence after rotation")??;
+    Box::pin(managed_fixture::operator::discovery(
+        f,
+        &cluster.directory,
+        &cluster.hosts[index],
+    ))
+    .await?;
+    ensure!(operator.observe_node(TIMEOUT).await?.fleet_boot == before);
+    Ok(())
+}
+
+enum Discovery {
+    Disabled,
+    FourHosts,
+    ThousandEnrollments,
+}
+
+// Four active owners plus one registered observer join these unbooted
+// enrollments. The large roster must trigger the witness gate on its own.
+async fn enroll_standbys(first: &Fixture) -> Result<()> {
+    let mut cut = first.catalog.read(TIMEOUT).await?;
+    for n in 1..=995u128 {
+        let mut peer = first.spec.clone();
+        peer.node = NodeId::new(n.to_be_bytes())?;
+        peer.disk = DiskLineage::new(n.to_be_bytes())?;
+        peer.physical_host = IncarnationId::new(n.to_be_bytes())?;
+        peer.storage_instance = Some(EngineInstanceId::new(n.to_be_bytes())?);
+        peer.label = format!("standby-{n}");
+        let mut identity = managed_fixture::request(1, cut.revision());
+        identity.id = (10000 + n).to_be_bytes();
+        identity.operation = (20000 + n).to_be_bytes();
+        cut = first
+            .catalog
+            .register_node(&cut, &identity, &peer, TIMEOUT)
+            .await?
+            .snapshot;
+    }
+    Ok(())
+}
+
+async fn archive_seed(observer: &RaftCells, seed: &managed_fixture::SeededCells) -> Result<()> {
+    // Establish an explicit complete S3 cut before failing a voter; do not
+    // execute new business mutations to drive the subsequent repair.
+    for (i, original) in seed.receipts.iter().enumerate() {
+        let handle = observer.cell(seed.cells[i].clone())?;
+        let mut options = CommandOptions::new(original.id, seed.retry);
+        options.durability = Durability::S3;
+        let receipt = handle
+            .command(
+                &handle.contract("Add")?,
+                [7i64, 11][i].to_be_bytes().to_vec(),
+                options,
+            )
+            .await?;
+        ensure!(
+            receipt.result == original.result
+                && receipt.version == original.version
+                && receipt.durability == Durability::S3
+        );
+    }
+    Ok(())
+}
+
+async fn recover_with_discovery(
+    rooted: bool,
+    store: Arc<fault::Store>,
+    mode: Discovery,
+) -> Result<()> {
+    let foca = !matches!(mode, Discovery::Disabled);
+    let mut first = Fixture::with_store(rooted, managed_fixture::counter_class()?, store).await?;
+    if matches!(mode, Discovery::ThousandEnrollments) {
+        Box::pin(enroll_standbys(&first)).await?;
+    }
+    if foca {
+        first.discovery = Some(Arc::new(crate::discovery_issuer()?));
+        first.placement_domains = Some(
+            (4u8..=7)
+                .map(|id| {
+                    Ok((
+                        NodeId::new([id; 16])?,
+                        ("local".into(), format!("zone-{id}")),
+                    ))
+                })
+                .collect::<Result<_>>()?,
+        );
+    }
+    let mut cluster = Box::pin(ManagedCluster::start_with_applications(
+        first,
         &[7],
         ArchiveSetup::Initialized,
-        store,
+        false,
+        None,
+        managed_fixture::FirstGroupSetup::Normal,
     ))
     .await?;
     let mut stopped_index = None;
@@ -312,27 +261,12 @@ async fn recover(rooted: bool, store: Arc<fault::Store>) -> Result<()> {
         let seed = seed_cells(&cluster.hosts, cluster.history).await?;
         discover(&cluster).await?;
         let index = leader(&cluster.hosts[..3], cluster.history).await?;
+        if foca {
+            Box::pin(rotate_serving_voter(&cluster, index)).await?;
+        }
         let obsolete = (index + 1) % 3;
         let observer = &cluster.hosts[index];
-        // Establish an explicit complete S3 cut before failing a voter; do not
-        // execute new business mutations to drive the subsequent repair.
-        for (i, original) in seed.receipts.iter().enumerate() {
-            let handle = observer.cell(seed.cells[i].clone())?;
-            let mut options = CommandOptions::new(original.id, seed.retry);
-            options.durability = Durability::S3;
-            let receipt = handle
-                .command(
-                    &handle.contract("Add")?,
-                    [7i64, 11][i].to_be_bytes().to_vec(),
-                    options,
-                )
-                .await?;
-            ensure!(
-                receipt.result == original.result
-                    && receipt.version == original.version
-                    && receipt.durability == Durability::S3
-            );
-        }
+        archive_seed(observer, &seed).await?;
         let boot = RaftCellsOperator::new(&cluster.hosts[obsolete])
             .observe_node(TIMEOUT)
             .await?
@@ -380,8 +314,9 @@ async fn recover(rooted: bool, store: Arc<fault::Store>) -> Result<()> {
             .deny_group_payload_reads
             .store(true, Ordering::Release);
         let platform = Arc::new(Platform {
+            cross_zone: matches!(mode, Discovery::FourHosts),
             catalog: f.catalog.clone(),
-            directory: verifier_directory,
+            directories: vec![verifier_directory],
             boot: boot.clone(),
             stopped: cluster.hosts[obsolete].clone(),
             hold: AtomicBool::new(true),
@@ -397,10 +332,11 @@ async fn recover(rooted: bool, store: Arc<fault::Store>) -> Result<()> {
                 .filter(|(i, _)| *i != obsolete)
                 .map(|(_, host)| host.clone())
                 .collect(),
-            directory: cluster.directory.clone(),
-            history: cluster.history,
+            directories: vec![cluster.directory.clone()],
+            histories: vec![cluster.history],
             failed: boot.clone(),
             calls: AtomicUsize::new(0),
+            closed_evidence: None,
         });
         let registered = peer_fixture(f, 8).await?;
         let registered_root = tempfile::tempdir()?;
@@ -443,12 +379,56 @@ async fn recover(rooted: bool, store: Arc<fault::Store>) -> Result<()> {
             platform.contexts.lock().unwrap().is_empty(),
             "registered boot entered isolation"
         );
+        if matches!(mode, Discovery::ThousandEnrollments) {
+            let spare = &cluster.hosts[3];
+            let small = RaftCellsOperator::new(spare).resource_usage().control;
+            ensure!(small.max_bytes == 32 * 1024 * 1024);
+            let trial = start(&f.catalog, spare, &inputs, &platform, &verifier).await?;
+            let rejected = wait(&trial, |s| {
+                s.last_round_failure
+                    == Some(cellule::raft::hosting::FleetMovementServiceFailure::Rejected)
+                    && s.failure_detection.as_ref().is_some_and(|d| {
+                        d.nodes
+                            .iter()
+                            .any(|n| n.boot == boot && n.consecutive_failures >= 3)
+                    })
+            })
+            .await;
+            trial.shutdown().await;
+            rejected?;
+            ensure!(platform.contexts.lock().unwrap().is_empty());
+            ensure!(
+                f.catalog.read(TIMEOUT).await?.revision() == revision,
+                "undersized controller published an irreversible isolation intent"
+            );
+        }
         let limits = RaftCellsOperator::new(observer).resource_usage().control;
         let baseline = service_usage(observer, limits)?;
         service = Some(start(&f.catalog, observer, &inputs, &platform, &verifier).await?);
-        tokio::time::timeout(TIMEOUT * 4, platform.entered.notified())
-            .await
-            .context("failure detector did not enter rooted platform isolation")?;
+        if foca {
+            let worker = service.as_ref().context("running recovery")?;
+            wait(worker, |status| {
+                status.failure_detection.as_ref().is_some_and(|d| {
+                    d.witness_target.as_ref() == Some(&boot)
+                        && d.witness_failures >= 3
+                        && d.witness_boot.as_ref().is_some_and(|other| {
+                            other.node != boot.node
+                                && other.node != cluster.fixtures[index].spec.node.bytes()
+                        })
+                })
+            })
+            .await?;
+            ensure!(
+                platform.contexts.lock().unwrap().is_empty(),
+                "early isolation during cross-zone grace"
+            );
+        }
+        tokio::time::timeout(
+            TIMEOUT * if foca { 10 } else { 4 },
+            platform.entered.notified(),
+        )
+        .await
+        .context("failure detector did not enter rooted platform isolation")?;
         let context = platform
             .contexts
             .lock()
@@ -614,4 +594,333 @@ async fn recover(rooted: bool, store: Arc<fault::Store>) -> Result<()> {
     }
     joined?;
     work
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn foca_overlapping_failures_survive_controller_handoff_and_review() -> Result<()> {
+    Box::pin(overlap_scenario(
+        Arc::new(fault::Store::default()),
+        Overlap::Persistent,
+    ))
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated RustFS and a real five-minute health window"]
+async fn rustfs_foca_overlapping_loss_rejoins_and_releases_after_clean_window() -> Result<()> {
+    let store = Arc::new(fault::Store::around(rustfs::store("foca-overlap", false)?));
+    Box::pin(overlap_scenario(store, Overlap::Restore)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn foca_overlapping_loss_preserves_dispatched_isolation_and_repair() -> Result<()> {
+    Box::pin(overlap_scenario(
+        Arc::new(fault::Store::default()),
+        Overlap::Dispatched,
+    ))
+    .await
+}
+
+enum Overlap {
+    Persistent,
+    Restore,
+    Dispatched,
+}
+
+async fn overlap_scenario(store: Arc<fault::Store>, scenario: Overlap) -> Result<()> {
+    let dispatched = matches!(scenario, Overlap::Dispatched);
+    let restore = matches!(scenario, Overlap::Restore);
+    let mut first = Fixture::with_store(false, managed_fixture::counter_class()?, store).await?;
+    first.discovery = Some(Arc::new(crate::discovery_issuer()?));
+    let mut cluster = Box::pin(ManagedCluster::start_with_applications(
+        first,
+        &[7],
+        ArchiveSetup::Initialized,
+        false,
+        None,
+        managed_fixture::FirstGroupSetup::Normal,
+    ))
+    .await?;
+    let mut service = None;
+    let mut removed = Vec::new();
+    let replay_root = tempfile::tempdir()?;
+    let work = async {
+        discover(&cluster).await?;
+        let seed = seed_cells(&cluster.hosts, cluster.history).await?;
+        if dispatched {
+            let index = leader(&cluster.hosts[..3], cluster.history).await?;
+            archive_seed(&cluster.hosts[index], &seed).await?;
+        }
+        let boot = RaftCellsOperator::new(&cluster.hosts[1])
+            .observe_node(TIMEOUT)
+            .await?
+            .fleet_boot
+            .context("failed boot")?;
+        for idx in [2, 1].into_iter().filter(|idx| !dispatched || *idx == 1) {
+            let node = cluster.nodes.remove(idx);
+            removed.push(idx);
+            ensure!(matches!(
+                node.shutdown(ShutdownMode::Preserve).await?,
+                NodeOutcome::Stopped(_)
+            ));
+            RaftCellsOperator::new(&cluster.hosts[idx]).close().await?;
+        }
+        let f = &cluster.fixtures[0];
+        let verifier = crate::managed_fixture::verifier::open(
+            f,
+            replay_root.path(),
+            false,
+            Default::default(),
+        )
+        .await?;
+        let platform = Arc::new(Platform {
+            cross_zone: false,
+            catalog: f.catalog.clone(),
+            directories: vec![cluster.directory.clone()],
+            boot: boot.clone(),
+            stopped: cluster.hosts[1].clone(),
+            hold: AtomicBool::new(true),
+            active: Arc::new(AtomicUsize::new(0)),
+            entered: tokio::sync::Notify::new(),
+            contexts: Mutex::new(Vec::new()),
+        });
+        let inputs = Arc::new(Inputs {
+            hosts: vec![cluster.hosts[0].clone(), cluster.hosts[3].clone()],
+            directories: vec![cluster.directory.clone()],
+            histories: vec![cluster.history],
+            failed: boot,
+            calls: AtomicUsize::new(0),
+            closed_evidence: None,
+        });
+        service = Some(start(&f.catalog, &cluster.hosts[0], &inputs, &platform, &verifier).await?);
+        if dispatched {
+            tokio::time::timeout(TIMEOUT * 6, platform.entered.notified()).await?;
+            ensure!(platform.active.load(Ordering::Acquire) == 1);
+            // Host 1 is already absent from nodes, so node 1 now owns host 2.
+            let node = cluster.nodes.remove(1);
+            removed.push(2);
+            ensure!(matches!(
+                node.shutdown(ShutdownMode::Preserve).await?,
+                NodeOutcome::Stopped(_)
+            ));
+            RaftCellsOperator::new(&cluster.hosts[2]).close().await?;
+        }
+        let id = managed_fixture::operator::await_hold(f, &cluster.directory, None).await?;
+        service.take().unwrap().shutdown().await;
+        if restore || dispatched {
+            // Resume only the original engines. No replacement or new votes
+            // are authorized by the hold or the operator acknowledgement.
+            while let Some(&idx) = removed.last() {
+                let fixture = &cluster.fixtures[idx];
+                let node = start_node(
+                    cluster.roots[idx].path(),
+                    fixture.application.clone(),
+                    &fixture.spec.label,
+                )
+                .await?;
+                let opened = async {
+                    let (mut config, services) = fixture
+                        .config(&node, LogOpenMode::Resume, 81 + idx as u8)
+                        .await?;
+                    archives::configure(&mut config);
+                    NodeRaft::new(&node)
+                        .start_raft_cells(config, services)
+                        .await
+                }
+                .await;
+                let host = match opened {
+                    Ok(host) => host,
+                    Err(error) => {
+                        node.shutdown(ShutdownMode::Preserve).await?;
+                        return Err(error).context("resume original voter under hold");
+                    }
+                };
+                cluster.hosts[idx] = host;
+                cluster.nodes.insert(idx - usize::from(dispatched), node);
+                removed.pop();
+                // A retained disk preserves the voter, never the prior boot's
+                // capacity attestation. Qualify the successor before repair.
+                let cut = fixture.catalog.read(TIMEOUT).await?;
+                ensure!(matches!(
+                    fixture
+                        .catalog
+                        .authorize_capacity(&cut, fixture.spec.node, TIMEOUT)
+                        .await,
+                    Err(FleetCatalogError::Conflict)
+                ));
+                managed_fixture::admit_capacity(
+                    fixture,
+                    &cluster.hosts[idx],
+                    &cluster.directory,
+                    220 + 2 * idx as u8,
+                )
+                .await?;
+                if dispatched {
+                    break;
+                }
+            }
+            if dispatched {
+                discover_survivors(&cluster, Some(1)).await?;
+                let inputs = Arc::new(Inputs {
+                    hosts: [0, 2, 3].map(|i| cluster.hosts[i].clone()).to_vec(),
+                    directories: vec![cluster.directory.clone()],
+                    histories: vec![cluster.history],
+                    failed: inputs.failed.clone(),
+                    calls: AtomicUsize::new(0),
+                    closed_evidence: None,
+                });
+                let original = platform.contexts.lock().unwrap()[0].clone();
+                platform.hold.store(false, Ordering::Release);
+                service = Some(
+                    start(&f.catalog, &cluster.hosts[0], &inputs, &platform, &verifier).await?,
+                );
+                wait(service.as_ref().unwrap(), |status| {
+                    status.failure_recovery.as_ref().is_some_and(|r| {
+                        r.phase == FleetFailureRecoveryPhase::Removed && r.context == original
+                    })
+                })
+                .await?;
+                ensure!(inputs.calls.load(Ordering::Acquire) > 0);
+                ensure!(platform
+                    .contexts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|ctx| *ctx == original));
+                ensure!(
+                    managed_fixture::operator::await_hold(f, &cluster.directory, None).await? == id
+                );
+                Box::pin(check_placement_hold(&cluster, true)).await?;
+                return Ok(());
+            }
+            discover(&cluster).await?;
+            let index = leader(&cluster.hosts[..3], cluster.history).await?;
+            verify_cells(&cluster.hosts[index], &seed, 2).await?;
+        }
+        let before_review = tokio::time::Instant::now();
+        Box::pin(managed_fixture::operator::review_hold(
+            f,
+            &cluster.directory,
+            &id,
+        ))
+        .await?;
+        let standby = &cluster.fixtures[3];
+        Box::pin(check_placement_hold(&cluster, true)).await?;
+        service = Some(
+            start(
+                &standby.catalog,
+                &cluster.hosts[3],
+                &inputs,
+                &platform,
+                &verifier,
+            )
+            .await?,
+        );
+        if restore {
+            Box::pin(managed_fixture::operator::await_release(
+                standby,
+                &cluster.directory,
+                &id,
+                service.as_ref().unwrap(),
+            ))
+            .await?;
+            ensure!(
+                before_review.elapsed() >= Duration::from_secs(300),
+                "hold released early"
+            );
+            leader(&cluster.hosts[..3], cluster.history).await?;
+            service.take().unwrap().shutdown().await;
+            Box::pin(check_placement_hold(&cluster, false)).await?;
+        } else {
+            managed_fixture::operator::await_hold(standby, &cluster.directory, Some(&id)).await?;
+        }
+        ensure!(platform.contexts.lock().unwrap().is_empty());
+        ensure!(inputs.calls.load(Ordering::Acquire) == 0);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    if let Some(service) = service {
+        service.shutdown().await;
+    }
+    for idx in removed {
+        cluster.hosts.remove(idx);
+    }
+    let joined = close(std::mem::take(&mut cluster.nodes), &cluster.hosts).await;
+    cluster.fixtures[0].domain.shutdown().await;
+    work?;
+    joined
+}
+
+async fn check_placement_hold(cluster: &ManagedCluster, held: bool) -> Result<()> {
+    use cellule::raft::hosting::{
+        FleetRequestIdentity, FleetResourceRequest, FleetTopologyIntentRequest,
+    };
+    let catalog = &cluster.fixtures[3].catalog;
+    let cut = catalog.read(TIMEOUT).await?;
+    let request = FleetTopologyIntentRequest {
+        identity: FleetRequestIdentity {
+            id: [217; 16],
+            operation: [218; 16],
+            principal: "standby".into(),
+            expected_revision: cut.revision(),
+        },
+        keep: cluster.fixtures.iter().map(|f| f.spec.node).collect(),
+        policy: FleetTopologyPolicy {
+            revision: 1,
+            distinct_zones: false,
+            distinct_regions: false,
+            max_work: 1000,
+        },
+    };
+    let result = catalog
+        .begin_topology(
+            &cut,
+            &request,
+            std::slice::from_ref(&cluster.directory),
+            TIMEOUT,
+        )
+        .await;
+    if held {
+        ensure!(
+            matches!(result, Err(FleetCatalogError::DisruptionInProgress { .. })),
+            "a hold must block elective placement"
+        );
+        let standby = &cluster.hosts[3];
+        let local = RaftCellsOperator::new(standby)
+            .observe_node(TIMEOUT)
+            .await?;
+        let direct = FleetResourceRequest {
+            identity: FleetRequestIdentity {
+                id: [215; 16],
+                operation: [216; 16],
+                ..request.identity
+            },
+            group: cluster.history,
+            peak: FleetResourceBounds {
+                engine_slots: 1,
+                durable_bytes: local.node.profile.bytes_per_group,
+                memory_bytes: 8 * 1024 * 1024,
+            },
+            attestation: occupancy(local)?,
+        };
+        let reservation = Box::pin(catalog.reserve_resources(
+            &cut,
+            &direct,
+            standby,
+            std::slice::from_ref(&cluster.directory),
+            TIMEOUT,
+        ))
+        .await;
+        ensure!(
+            matches!(
+                reservation,
+                Err(FleetCatalogError::DisruptionInProgress { .. })
+            ),
+            "a direct reservation bypassed the hold"
+        );
+        ensure!(catalog.read(TIMEOUT).await?.revision() == cut.revision());
+    } else {
+        result?;
+    }
+    Ok(())
 }

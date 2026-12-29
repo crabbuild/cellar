@@ -6,6 +6,7 @@ use super::snapshots::{read_bulk_head, Wire};
 use super::*;
 use crate::application::consensus::{CommandFailure, RaftCells};
 use crate::raft::completion::RuntimeError;
+use crate::raft::fleet_stop::BootBinding;
 use crate::raft::group_host::{RouterRefreshClient, RouterRefreshKey, RouterRefreshOutcome};
 use crate::raft::host::RaftHostObservation;
 use crate::raft::hosting::RaftCellsOperator;
@@ -33,6 +34,14 @@ struct RequestHead {
     nonce: String,
     timeout_ms: u64,
     physical: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    witness: Option<Box<BootBinding>>,
+}
+
+enum InspectionKind {
+    Metadata,
+    Physical,
+    Witness(Box<BootBinding>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -102,8 +111,7 @@ impl RaftTransport {
         registry
             .fleet_trust
             .as_ref()
-            .and_then(|trust| trust.node(node))
-            .cloned()
+            .and_then(|trust| trust.current_authorization(node))
             .ok_or(TransportError::Refused)
     }
 
@@ -114,8 +122,39 @@ impl RaftTransport {
         deadline: u64,
         physical: bool,
     ) -> Result<Delivery<Received>, InspectionError> {
-        self.begin_node_inspection(node, minimum_revision, deadline, physical)
-            .map_err(|error| classify(error, 0))
+        self.begin_node_inspection(
+            node,
+            minimum_revision,
+            deadline,
+            if physical {
+                InspectionKind::Physical
+            } else {
+                InspectionKind::Metadata
+            },
+        )
+        .map_err(|error| classify(error, 0))
+    }
+
+    /// Only a successful, authenticated witness response counts. An error
+    /// connecting to the witness says nothing about the target.
+    pub(crate) async fn witness_failure(
+        &self,
+        witness: NodeId,
+        target: &BootBinding,
+        revision: u64,
+        deadline: u64,
+    ) -> Result<Box<RaftHostObservation>, InspectionError> {
+        let reply = self
+            .begin_node_inspection(
+                witness,
+                revision,
+                deadline,
+                InspectionKind::Witness(Box::new(target.clone())),
+            )
+            .map_err(|error| classify(error, 0))?
+            .receive()
+            .await?;
+        Ok(reply.view)
     }
 
     /// A local inspection needs the same installed revision floor as a remote
@@ -146,7 +185,7 @@ impl RaftTransport {
         node: NodeId,
         minimum_revision: u64,
         deadline: u64,
-        physical: bool,
+        kind: InspectionKind,
     ) -> Result<Delivery<Received>, TransportError> {
         let state = self.handle.0.clone();
         let now = state.domain.mono_ms().map_err(|_| TransportError::Closed)?;
@@ -183,7 +222,7 @@ impl RaftTransport {
                 };
                 let InspectionTarget { peer, route, epoch, memory } = target;
                 let io = Box::pin(operation.node_inspection_exchange(
-                    &peer, &route, nonce, deadline, stage.clone(), physical,
+                    &peer, &route, nonce, deadline, stage.clone(), kind,
                 ));
                 let (view, inventory) = if *cancelled.borrow() {
                     return Err(TransportError::Closed);
@@ -531,6 +570,7 @@ impl State {
     ) -> Result<(RaftPeerNode, NodeRoute, Arc<Budget>), TransportError> {
         let mut registry = self.registry.lock().map_err(|_| TransportError::Closed)?;
         self.admit(&registry)?;
+        registry.request_view(node);
         let trust = registry
             .fleet_trust
             .as_ref()
@@ -639,7 +679,7 @@ impl State {
         nonce: u64,
         deadline: u64,
         stage: Arc<AtomicU8>,
-        physical: bool,
+        kind: InspectionKind,
     ) -> Result<
         (
             Box<RaftHostObservation>,
@@ -647,6 +687,11 @@ impl State {
         ),
         TransportError,
     > {
+        let physical = matches!(kind, InspectionKind::Physical);
+        let witness = match kind {
+            InspectionKind::Witness(target) => Some(target),
+            _ => None,
+        };
         let _connection = self.outgoing_connections.acquire(Lane::Control);
         let tcp = super::inspections::dial(
             &self.domain,
@@ -687,6 +732,7 @@ impl State {
             nonce: nonce.to_string(),
             timeout_ms: remaining,
             physical,
+            witness,
         };
         let head = wire.encode(REQUEST_MAGIC, REQUEST_PURPOSE, &[], &request, &[])?;
         write_head(&mut stream, &head).await?;
@@ -713,7 +759,8 @@ impl State {
             return Err(TransportError::Protocol);
         }
         match received.status {
-            0 => (),
+            0 if request.witness.is_none() => (),
+            4 if request.witness.is_some() => (),
             1 if bytes.is_empty() => return Err(TransportError::Overloaded),
             2 if bytes.is_empty() => return Err(TransportError::Refused),
             3 if bytes.is_empty() => return Err(TransportError::StalePeer),
@@ -806,7 +853,10 @@ impl State {
             max_body: crate::raft::physical_inventory::MAX_BODY,
         };
         let request: RequestHead = wire.decode(REQUEST_MAGIC, REQUEST_PURPOSE, &head, None)?;
-        if frame::decimal(&request.nonce)? == 0 || !(1..=60_000).contains(&request.timeout_ms) {
+        if (request.physical && request.witness.is_some())
+            || frame::decimal(&request.nonce)? == 0
+            || !(1..=60_000).contains(&request.timeout_ms)
+        {
             return Err(TransportError::Protocol);
         }
         let deadline = admitted
@@ -871,10 +921,28 @@ impl State {
                     Err(error) => Err(error),
                 }
             } else {
-                match RaftCellsOperator::new(&RaftCells::from_internal_handle(handle))
+                let cells = RaftCells::from_internal_handle(handle);
+                let witness_ok = match request.witness.as_deref() {
+                    None => true,
+                    Some(target) => {
+                        let (source, _) = request.route.identities()?;
+                        let revision = request.route.minimum_revision()?;
+                        let timeout = std::time::Duration::from_millis(remaining.min(500));
+                        Box::pin(confirm_unreachable(
+                            &cells,
+                            source.identity.node,
+                            target,
+                            revision,
+                            timeout,
+                        ))
+                        .await
+                    }
+                };
+                match RaftCellsOperator::new(&cells)
                     .observe_node(std::time::Duration::from_millis(remaining))
                     .await
                 {
+                    Ok(_) if !witness_ok => Err(CommandFailure::Unavailable),
                     Ok(node) => {
                         self.validate_node_observation(&node, request.route.minimum_revision()?)?;
                         Ok(body::encode(&node)?)
@@ -883,6 +951,7 @@ impl State {
                 }
             };
             let (status, bytes) = match result {
+                Ok(bytes) if request.witness.is_some() => (4, bytes),
                 Ok(bytes) => (0, bytes),
                 Err(CommandFailure::Overloaded) => (1, vec![]),
                 _ => (2, vec![]),
@@ -903,4 +972,45 @@ impl State {
         })
         .await
     }
+}
+
+// An authenticated request names an enrolled boot, never a dial address.
+// The nested request is ordinary metadata, so forwarding stops after one hop.
+async fn confirm_unreachable(
+    cells: &RaftCells,
+    source: NodeId,
+    target: &BootBinding,
+    revision: u64,
+    timeout: std::time::Duration,
+) -> bool {
+    let Ok(node) = NodeId::new(target.node) else {
+        return false;
+    };
+    let operator = RaftCellsOperator::new(cells);
+    let Ok(controller) = cells.transport().installed_fleet_node(source) else {
+        return false;
+    };
+    if controller.state() != crate::raft::fleet_catalog::FleetNodeState::Active
+        || controller.revision() < revision
+    {
+        return false;
+    }
+    let current = || {
+        cells
+            .transport()
+            .installed_fleet_node(node)
+            .is_ok_and(|owner| {
+                owner.state() == crate::raft::fleet_catalog::FleetNodeState::Active
+                    && owner.revision() >= revision
+                    && owner.boot_binding().as_ref().ok() == Some(target)
+            })
+    };
+    node != source
+        && node != operator.identity().node
+        && current()
+        && matches!(
+            operator.inspect_peer_node(node, revision, timeout).await,
+            Err(InspectionError::Unreachable)
+        )
+        && current()
 }

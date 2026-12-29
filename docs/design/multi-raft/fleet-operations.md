@@ -191,12 +191,29 @@ moves of a rebalance.
 
 ## Limits
 
-- A `--keep` set has 4 to 64 nodes. Each group has three voters.
+- A `--keep` set has 4 to 1,024 nodes. Each group has three voters.
+- Above 64 hosts the [planner](../../../crates/cellule-logic/raft_fleet/topology/large.rs)
+  uses deterministic direct moves. It can refuse a feasible layout that
+  needs swaps. The recovery preview lists changed target peaks per loss.
+- The controller retains inspection metadata for the enrolled roster.
+  Budget for eight probes plus full inventory. Replication pools retain `max_peers`. Managed hosts can opt into
+  up to 1 GiB of control memory. The 16 MiB default is too small for 1,000
+  hosts. Stale or over-budget plans fail.
+- At 1,000 enrollments, allow at least 44 MiB for the isolated repair
+  model and two root buffers, plus room for concurrent work. The
+  [recovery controller](../../../crates/cellule/durability/raft/fleet_catalog/resources/execution/service/recovery.rs)
+  checks this budget before creating an isolation intent. Planning checks again
+  after platform confirmation.
+- [Repair](../../../crates/cellule/durability/raft/fleet_catalog/resources/repair/planning.rs)
+  keeps both survivors and rotates through 32 spares per unsuccessful pass
+  above 64 inputs. Every selected target requires fresh guarded admission.
 - Cellule starts and stops no machines. You do, at the marked steps.
 - There is no force option. A group that lost two voters needs
   [disaster recovery](recovery.md).
 - Automatic scale-in and repair are SDK services, off by default. Repair also needs your
-  platform to prove that the failed node can never write again.
+  platform to prove that the failed node can never write again. More than
+  64 enrolled records require a [cross-zone witness](fleet-control.md#decide-when-to-repair)
+  before automatic isolation.
 - Formats can change without a migration. Expect to create a new fleet after an upgrade.
 
 ## Decisions

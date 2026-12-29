@@ -15,6 +15,16 @@ use std::collections::BTreeMap;
 
 const MAX_AGE_MS: u64 = 5000;
 const PROBES_PER_ROUND: usize = 4;
+const CLEAN_MS: u64 = 300_000;
+
+// Only a continuously running controller can attest a clean window. A
+// restart, observation gap, roster change or renewed hold starts from zero.
+struct CleanWindow {
+    review: u64,
+    nodes: Option<[u8; 32]>,
+    start: u64,
+    last: u64,
+}
 
 #[derive(Clone, Debug)]
 pub struct FleetFailureDetectionOptions {
@@ -57,6 +67,10 @@ impl FleetFailureDetectionOptions {
 /// closure or eviction proof. Unavailable still requires platform isolation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FleetNodeFailureStatus {
+    /// Only an active enrollment may enter a new evacuation. Registered
+    /// control observers remain visible with unknown health. They do not
+    /// consume probes or count toward a clean recovery window.
+    pub active: bool,
     pub boot: BootBinding,
     pub health: FleetNodeHealth,
     pub consecutive_failures: u32,
@@ -66,7 +80,17 @@ pub struct FleetNodeFailureStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FleetFailureDetectionStatus {
+    /// Minimum catalog revision checked by the direct probes and witness.
+    /// Signed discovery-only publications can advance the head beyond it.
     pub observed_revision: u64,
+    /// Independent direct probe streak, scoped to the exact target and witness.
+    pub witness_target: Option<BootBinding>,
+    pub witness_boot: Option<BootBinding>,
+    pub witness_failures: u32,
+    pub witness_age_ms: Option<u64>,
+    /// Local hold on new autonomous isolation and elective placement. Previously
+    /// admitted work and permanent exclusion receipts remain authoritative.
+    pub correlated_hold_ms: u64,
     /// Other enrolled boots. This monitor never diagnoses its own process.
     pub nodes: Vec<FleetNodeFailureStatus>,
     captured_at: u64,
@@ -75,6 +99,18 @@ pub struct FleetFailureDetectionStatus {
 impl FleetFailureDetectionStatus {
     pub(super) fn age(&mut self, now: Option<u64>) {
         let elapsed = now.and_then(|now| now.checked_sub(self.captured_at));
+        if let Some(age) = elapsed {
+            self.correlated_hold_ms = self.correlated_hold_ms.saturating_sub(age);
+        }
+        self.witness_age_ms = self
+            .witness_age_ms
+            .and_then(|age| age.checked_add(elapsed?));
+        if self.witness_age_ms.is_none_or(|age| age > MAX_AGE_MS) {
+            self.witness_boot = None;
+            self.witness_target = None;
+            self.witness_failures = 0;
+            self.witness_age_ms = None;
+        }
         for node in &mut self.nodes {
             node.sample_age_ms = node.sample_age_ms.and_then(|age| age.checked_add(elapsed?));
             if node.sample_age_ms.is_none_or(|age| age > MAX_AGE_MS) {
@@ -86,15 +122,31 @@ impl FleetFailureDetectionStatus {
 }
 
 struct Node {
+    active: bool,
     boot: BootBinding,
     tracker: HealthTracker,
     error: Option<InspectionError>,
 }
 
+// The immutable node root covers enrollment, boot and isolation state.
+// This caches only the input to probe scheduling, never a health sample.
+struct ProbeRoster {
+    catalog: [u8; 32],
+    root: Option<[u8; 32]>,
+    origin: NodeId,
+    active_boots_valid: bool,
+}
+
 pub(super) struct Detection {
     options: FleetFailureDetectionOptions,
     nodes: BTreeMap<NodeId, Node>,
+    roster: Option<ProbeRoster>,
+    active: Vec<NodeId>,
     after: Option<NodeId>,
+    correlated_until: u64,
+    clean: Option<CleanWindow>,
+    pub(super) enrollment_count: usize,
+    pub(super) witness: super::witness::WitnessGate,
     revision: u64,
     origin: Option<NodeId>,
 }
@@ -119,17 +171,29 @@ impl Detection {
         Self {
             options,
             nodes: BTreeMap::new(),
+            roster: None,
+            active: Vec::new(),
             after: None,
+            correlated_until: 0,
+            clean: None,
+            enrollment_count: 0,
+            witness: Default::default(),
             revision: 0,
             origin: None,
         }
     }
 
     pub fn set_origin(&mut self, node: NodeId) {
+        if self.origin.is_some_and(|previous| previous != node) {
+            self.invalidate();
+        }
         self.origin = Some(node);
     }
 
     pub fn invalidate(&mut self) {
+        self.roster = None;
+        self.witness.reset();
+        self.clean = None;
         for node in self.nodes.values_mut() {
             node.tracker = HealthTracker::default();
             node.error = None;
@@ -138,13 +202,20 @@ impl Detection {
 
     pub fn view(&self, now: u64) -> FleetFailureDetectionStatus {
         let policy = self.options.policy();
+        let witness = self.witness.status(now);
         FleetFailureDetectionStatus {
+            witness_target: witness.as_ref().map(|s| s.0.clone()),
+            witness_boot: witness.as_ref().map(|s| s.1.clone()),
+            witness_failures: witness.as_ref().map_or(0, |s| s.2),
+            witness_age_ms: witness.map(|s| s.3),
             observed_revision: self.revision,
+            correlated_hold_ms: self.correlated_until.saturating_sub(now),
             captured_at: now,
             nodes: self
                 .nodes
                 .values()
                 .map(|node| FleetNodeFailureStatus {
+                    active: node.active,
                     boot: node.boot.clone(),
                     health: node.tracker.state(policy, now),
                     consecutive_failures: node.tracker.consecutive_failures(policy, now),
@@ -155,22 +226,181 @@ impl Detection {
         }
     }
 
-    fn refresh_inventory(&mut self, current: BTreeMap<NodeId, BootBinding>) {
+    // The automatic platform grant covers one failed host. Overlapping
+    // failures require investigation even when the affected groups differ.
+    fn update_hold(&mut self, now: u64) {
+        if self.overlap(now, None).is_some() {
+            self.correlated_until = now.saturating_add(CLEAN_MS);
+        }
+    }
+
+    pub(super) fn needs_confirmation(&self, now: u64, isolated: &BootBinding) -> bool {
+        let policy = self.options.policy();
+        self.nodes.values().any(|n| {
+            n.active
+                && n.boot.node != isolated.node
+                && n.tracker.consecutive_failures(policy, now) == 1
+        })
+    }
+
+    pub(super) fn overlap(
+        &self,
+        now: u64,
+        isolated: Option<&BootBinding>,
+    ) -> Option<[BootBinding; 2]> {
+        let policy = self.options.policy();
+        let mut failed = isolated.into_iter().chain(
+            self.nodes
+                .values()
+                .filter(|n| {
+                    n.active
+                        && isolated.is_none_or(|boot| boot.node != n.boot.node)
+                        && n.tracker.consecutive_failures(policy, now) >= 2
+                })
+                .map(|n| &n.boot),
+        );
+        Some([failed.next()?.clone(), failed.next()?.clone()])
+    }
+
+    fn observe_clean(
+        &mut self,
+        review: Option<u64>,
+        root: Option<[u8; 32]>,
+        now: u64,
+        healthy: bool,
+    ) {
+        let Some(review) = review.filter(|_| healthy) else {
+            self.clean = None;
+            return;
+        };
+        if let Some(clean) = &mut self.clean {
+            if clean.review == review
+                && clean.nodes == root
+                && now
+                    .checked_sub(clean.last)
+                    .is_some_and(|gap| gap <= MAX_AGE_MS)
+            {
+                clean.last = now;
+                return;
+            }
+        }
+        self.clean = Some(CleanWindow {
+            review,
+            nodes: root,
+            start: now,
+            last: now,
+        });
+    }
+
+    pub(super) fn clean_review(&self, now: u64) -> Option<u64> {
+        let window = self.clean.as_ref()?;
+        if now.checked_sub(window.last)? > MAX_AGE_MS
+            || window.last.checked_sub(window.start)? < CLEAN_MS
+        {
+            return None;
+        }
+        // Every active peer must have supplied an authenticated responsive
+        // sample in the window. Missing, refused or stale peers cannot count.
+        let mut covered = 0;
+        for node in self.nodes.values().filter(|n| n.active) {
+            let age = node.tracker.age_ms(now)?;
+            let sample = now.checked_sub(age)?;
+            if node.error.is_some()
+                || age > CLEAN_MS
+                || sample < window.start
+                || node.tracker.state(self.options.policy(), sample) != FleetNodeHealth::Healthy
+            {
+                return None;
+            }
+            covered += 1;
+        }
+        (covered > 0).then_some(window.review)
+    }
+
+    pub(super) fn held(&self, now: u64) -> bool {
+        self.correlated_until > now
+    }
+
+    fn refresh_inventory(&mut self, current: BTreeMap<NodeId, (BootBinding, bool)>) {
+        self.roster = None;
+        self.active.clear();
         self.nodes.retain(|id, _| current.contains_key(id));
-        for (id, boot) in current {
+        for (id, (boot, active)) in current {
+            if active {
+                self.active.push(id);
+            }
             let old = self.nodes.entry(id).or_insert_with(|| Node {
+                active,
                 boot: boot.clone(),
                 tracker: HealthTracker::default(),
                 error: None,
             });
-            if old.boot != boot {
+            if old.boot != boot || old.active != active {
                 *old = Node {
+                    active,
                     boot,
                     tracker: HealthTracker::default(),
                     error: None,
                 };
             }
         }
+    }
+
+    // Keep at least half of each turn for the independent sweep. A recent
+    // direct failure needs a second sample before the tracker expires, even
+    // if a full circuit takes minutes. Rumors never touch the tracker.
+    fn batch(&mut self, now: u64, hint: Option<(NodeId, BootBinding)>) -> Vec<NodeId> {
+        let mut batch = Vec::with_capacity(PROBES_PER_ROUND);
+        let policy = self.options.policy();
+
+        // Reserve at most half the probes for the longest failure streaks.
+        // Keep the same node-ID tie break without sorting a failure storm.
+        const PRIORITY: usize = PROBES_PER_ROUND / 2;
+        let mut failures = Vec::with_capacity(PRIORITY);
+        for &id in &self.active {
+            let count = self.nodes[&id].tracker.consecutive_failures(policy, now);
+            if count > 0 {
+                let rank = (std::cmp::Reverse(count), id);
+                let index = failures.partition_point(|old| *old < rank);
+                if index < PRIORITY {
+                    if failures.len() == PRIORITY {
+                        failures.pop();
+                    }
+                    failures.insert(index, rank);
+                }
+            }
+        }
+        for (_, id) in failures {
+            batch.push(id);
+        }
+        if let Some((id, boot)) = hint {
+            if batch.len() < PRIORITY
+                && !batch.contains(&id)
+                && self
+                    .nodes
+                    .get(&id)
+                    .is_some_and(|n| n.active && n.boot == boot)
+            {
+                batch.push(id);
+            }
+        }
+        // A discovery boot can be registered before its Raft endpoint exists.
+        // Keep those boots in the roster and enrollment count, but never let
+        // a join wave delay observations of active placement and repair hosts.
+        let ids = &self.active;
+        let start = self
+            .after
+            .map_or(0, |after| ids.partition_point(|id| *id <= after));
+        for id in ids[start..].iter().chain(&ids[..start]).copied() {
+            if batch.len() == PROBES_PER_ROUND {
+                break;
+            }
+            self.after = Some(id);
+            if !batch.contains(&id) {
+                batch.push(id);
+            }
+        }
+        batch
     }
 
     pub async fn round(
@@ -192,22 +422,35 @@ impl Detection {
         result
     }
 
-    async fn observe_round(
+    async fn prepare_roster(
         &mut self,
         catalog: &FleetCatalog,
-        observer: &RaftCells,
         cut: &FleetSnapshot,
         deadline: &Deadline<'_>,
-    ) -> Result<()> {
-        let records = catalog
-            .run(deadline.remaining()?, catalog.node_records(cut))
-            .await?;
+    ) -> Result<bool> {
+        catalog.check_snapshot(cut)?;
         let owner = catalog.birth_owner()?;
+        let root = cut.head.tables[FleetTable::Nodes.slot()];
         let origin = self
             .origin
             .ok_or(FleetCatalogError::Invalid("failure detection origin"))?;
+        if let Some(prior) = &self.roster {
+            if prior.catalog == owner.catalog && prior.root == root && prior.origin == origin {
+                return Ok(prior.active_boots_valid);
+            }
+        }
+        let records = catalog
+            .run(deadline.remaining()?, catalog.node_records(cut))
+            .await?;
+        let count = records.len();
         let mut current = BTreeMap::new();
+        let mut healthy = true;
         for record in records {
+            if record.state == FleetNodeState::Active
+                && (record.boot.is_none() || record.isolation.is_some())
+            {
+                healthy = false;
+            }
             if record.boot.is_none()
                 || record.isolation.is_some()
                 || record.state == FleetNodeState::Removed
@@ -220,27 +463,42 @@ impl Detection {
             if id == origin {
                 continue;
             }
-            current.insert(id, boot);
+            current.insert(id, (boot, record.state == FleetNodeState::Active));
         }
         self.refresh_inventory(current);
-        let ids = self.nodes.keys().copied().collect::<Vec<_>>();
-        let start = self
-            .after
-            .and_then(|after| ids.iter().position(|id| *id > after))
-            .unwrap_or(0);
-        let batch = ids
-            .iter()
-            .cycle()
-            .skip(start)
-            .take(ids.len().min(PROBES_PER_ROUND))
-            .copied()
-            .collect::<Vec<_>>();
+        self.enrollment_count = count;
+        self.roster = Some(ProbeRoster {
+            catalog: owner.catalog,
+            root,
+            origin,
+            active_boots_valid: healthy,
+        });
+        Ok(healthy)
+    }
+
+    async fn observe_round(
+        &mut self,
+        catalog: &FleetCatalog,
+        observer: &RaftCells,
+        cut: &FleetSnapshot,
+        deadline: &Deadline<'_>,
+    ) -> Result<()> {
+        let required = cut.head.control_revision;
+        // An uncommitted isolation decision must never carry a witness
+        // streak across a control change, even if the boot IDs recur.
+        if self.revision != required {
+            self.witness.reset();
+        }
+        let mut healthy = self.prepare_roster(catalog, cut, deadline).await?;
+        let now = catalog.resource_now()?;
+        let hint = observer.discovery_monitor().next_probe();
+        let batch = self.batch(now, hint);
         let timeout = self.options.probe_timeout.min(deadline.remaining()?);
         let domain = &catalog.inner.domain;
         let mut probes = stream::iter(batch.iter().copied().map(|id| async move {
             let started = domain.mono_ms().map_err(|_| FleetCatalogError::Closed)?;
             let result = RaftCellsOperator::new(observer)
-                .inspect_peer_node(id, cut.revision(), timeout)
+                .inspect_peer_node(id, required, timeout)
                 .await;
             let finished = domain.mono_ms().map_err(|_| FleetCatalogError::Closed)?;
             Ok::<_, FleetCatalogError>((id, started, finished, result))
@@ -267,20 +525,25 @@ impl Detection {
             };
             node.tracker
                 .observe(self.options.policy(), finished, age, observation);
+            if node.active
+                && node.tracker.state(self.options.policy(), finished) != FleetNodeHealth::Healthy
+            {
+                healthy = false;
+            }
             node.error = error;
         }
-        // Root changes can replace the observed boot or quarantine it. Never
-        // publish this batch against a different authoritative node inventory.
-        catalog
-            .run(deadline.remaining()?, async {
-                if catalog.inner.current().await?.token != cut.token {
-                    return Err(FleetCatalogError::Conflict);
-                }
-                Ok(())
-            })
-            .await?;
-        self.after = batch.last().copied();
-        self.revision = cut.revision();
+        // Check the full control state after all probes. Discovery alone
+        // cannot replace a boot, revoke trust or change isolation policy.
+        cut.check_probe_successor(&catalog.read(deadline.remaining()?).await?)?;
+        let now = catalog.resource_now()?;
+        self.update_hold(now);
+        self.observe_clean(
+            cut.automation_hold().and_then(|h| h.reviewed_revision),
+            cut.head.tables[FleetTable::Nodes.slot()],
+            now,
+            healthy && !cut.disruption_held(),
+        );
+        self.revision = required;
         Ok(())
     }
 }

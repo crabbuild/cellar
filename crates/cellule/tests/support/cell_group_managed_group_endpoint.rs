@@ -10,13 +10,18 @@ use std::sync::atomic::AtomicUsize;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn membership_inspection_discovers_retained_voter_with_one_original_request() -> Result<()> {
-    qualify(false).await
+    qualify(false, None).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rooted_membership_inspection_discovers_retained_voter_with_one_original_request(
 ) -> Result<()> {
-    qualify(true).await
+    qualify(true, None).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn targeted_foca_control_host_discovers_restarted_voter() -> Result<()> {
+    qualify(false, Some(discovery_issuer()?)).await
 }
 
 fn endpoint_owners(host: &RaftCells) -> Result<u64> {
@@ -30,7 +35,7 @@ fn endpoint_owners(host: &RaftCells) -> Result<u64> {
         .value)
 }
 
-async fn qualify(rooted: bool) -> Result<()> {
+async fn qualify(rooted: bool, issuer: Option<DiscoveryIssuer>) -> Result<()> {
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
     let class = counter_class_with_callback(move || {
@@ -59,7 +64,10 @@ async fn qualify(rooted: bool) -> Result<()> {
         let node = start_node(root.path(), sender.application.clone(), &sender.spec.label).await?;
         nodes.push(node);
         let node = nodes.last().context("control-only sender")?;
-        let (config, services) = sender.config(node, LogOpenMode::Create, 100).await?;
+        let (mut config, services) = sender.config(node, LogOpenMode::Create, 100).await?;
+        if let Some(ca) = &issuer {
+            enable_foca(&mut config.host, ca).await?;
+        }
         hosts.push(
             NodeRaft::new(node)
                 .start_raft_cells(config, services)
@@ -74,7 +82,7 @@ async fn qualify(rooted: bool) -> Result<()> {
                 .groups
                 == 0
         );
-        exercise(&mut cluster, &sender, control).await?;
+        exercise(&mut cluster, &sender, control, issuer.as_ref()).await?;
         ensure!(
             calls.load(Ordering::Acquire) == 0,
             "metadata discovery entered application code"
@@ -161,7 +169,11 @@ async fn transfer(cluster: &ManagedCluster, target: usize) -> Result<()> {
     Ok(())
 }
 
-async fn restart(cluster: &mut ManagedCluster, index: usize) -> Result<FleetBootBinding> {
+async fn restart(
+    cluster: &mut ManagedCluster,
+    index: usize,
+    issuer: Option<&DiscoveryIssuer>,
+) -> Result<FleetBootBinding> {
     let previous = RaftCellsOperator::new(&cluster.hosts[index])
         .observe_node(TIMEOUT)
         .await?
@@ -178,7 +190,10 @@ async fn restart(cluster: &mut ManagedCluster, index: usize) -> Result<FleetBoot
     )
     .await?;
     let opened = async {
-        let (config, services) = fixture.config(&node, LogOpenMode::Resume, 81).await?;
+        let (mut config, services) = fixture.config(&node, LogOpenMode::Resume, 81).await?;
+        if let Some(ca) = issuer {
+            enable_foca(&mut config.host, ca).await?;
+        }
         NodeRaft::new(&node)
             .start_raft_cells(config, services)
             .await
@@ -212,6 +227,7 @@ async fn exercise(
     cluster: &mut ManagedCluster,
     sender: &Fixture,
     control: &RaftCells,
+    issuer: Option<&DiscoveryIssuer>,
 ) -> Result<()> {
     transfer(cluster, 0).await?;
     let target = 2;
@@ -226,7 +242,7 @@ async fn exercise(
     })
     .await
     .context("hold control sender's process-view reader")?;
-    let boot = restart(cluster, target).await?;
+    let boot = restart(cluster, target, issuer).await?;
     // A retained process is a new Fleet boot. Qualify its capacity and let
     // the ordinary voters discover it before asking it to lead; the independent
     // control-only sender's held process view remains deliberately stale.

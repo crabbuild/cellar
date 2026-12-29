@@ -94,6 +94,16 @@ impl<W: Write, R: Read> Compactor<W, R> {
         self.encoder.writer
     }
 
+    pub(crate) fn readers(&self) -> impl Iterator<Item = &R> {
+        self.inputs.iter().map(|input| &input.decoder.reader)
+    }
+
+    pub(crate) fn readers_mut(&mut self) -> impl Iterator<Item = &mut R> {
+        self.inputs
+            .iter_mut()
+            .map(|input| &mut input.decoder.reader)
+    }
+
     pub fn compact(&mut self) -> Result<()> {
         self.compact_inner(None)
     }
@@ -107,6 +117,15 @@ impl<W: Write, R: Read> Compactor<W, R> {
     }
 
     fn compact_inner(&mut self, range: Option<(TXID, &[(TXID, TXID)])>) -> Result<()> {
+        self.begin(range)?;
+        while self.merge_page()? {}
+        self.finish()
+    }
+
+    /// The first step of a merge whose inputs arrive bit by bit. After it,
+    /// [`Self::merge_page`] runs until it returns false, and [`Self::finish`]
+    /// ends the output.
+    pub(crate) fn begin(&mut self, range: Option<(TXID, &[(TXID, TXID)])>) -> Result<()> {
         if self.inputs.is_empty() {
             return Err(Error::LTXCorrupted);
         }
@@ -162,15 +181,22 @@ impl<W: Write, R: Read> Compactor<W, R> {
         for input in &mut self.inputs {
             input.data.resize(first.page_size as usize, 0);
         }
+        Ok(())
+    }
 
-        loop {
-            let Some(page_number) = self.fill_page_buffers()? else {
-                break;
-            };
-            self.write_page_buffer(page_number)?;
-            self.page_number.store(page_number, Ordering::Relaxed);
-        }
+    /// Merges the next page, for which it reads at most one page of each input.
+    /// False says that no input has another one.
+    pub(crate) fn merge_page(&mut self) -> Result<bool> {
+        let Some(page_number) = self.fill_page_buffers()? else {
+            return Ok(false);
+        };
+        self.write_page_buffer(page_number)?;
+        self.page_number.store(page_number, Ordering::Relaxed);
+        Ok(true)
+    }
 
+    /// Reads the rest of every input, which proves its pages, and ends the output.
+    pub(crate) fn finish(&mut self) -> Result<()> {
         for input in &mut self.inputs {
             input.decoder.close()?;
         }

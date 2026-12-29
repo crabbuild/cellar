@@ -698,6 +698,7 @@ async fn command_line_replication_adapter_validates_and_captures_policy() -> Res
         assert_eq!(policy.hydrate_bytes_per_second, 2 << 20);
         assert_eq!(policy.paged_min_bytes, 5 << 20);
         assert!(!policy.paged_restore);
+        assert!(!policy.delete_replaced);
         assert_eq!(policy.truncate_pages, 0);
         assert_eq!(policy.coverage_cache_entries, 2);
         assert_eq!(
@@ -723,6 +724,7 @@ async fn command_line_replication_adapter_validates_and_captures_policy() -> Res
             ("CELLULE_LTX_HYDRATE_MBPS", "18446744073709551615"),
             ("CELLULE_LTX_PAGED_MIN_MB", "18446744073709551615"),
             ("CELLULE_LTX_PAGED", "unusable"),
+            ("CELLULE_LTX_DELETE_REPLACED", "unusable"),
             ("CELLULE_LTX_COMPACTION_MIN_MB", "18446744073709551615"),
             ("CELLULE_LTX_TRUNCATE_PAGES", "4294967296"),
             ("CELLULE_LTX_COVERAGE_CACHE_ENTRIES", "1048577"),
@@ -759,6 +761,7 @@ async fn command_line_replication_adapter_validates_and_captures_policy() -> Res
         .env("CELLULE_LTX_HYDRATE_MBPS", "2")
         .env("CELLULE_LTX_PAGED_MIN_MB", "5")
         .env("CELLULE_LTX_PAGED", "0")
+        .env("CELLULE_LTX_DELETE_REPLACED", "0")
         .env("CELLULE_LTX_TRUNCATE_PAGES", "0")
         .env("CELLULE_LTX_COVERAGE_CACHE_ENTRIES", "2")
         .env("CELLULE_LTX_COMPACTION", "1")

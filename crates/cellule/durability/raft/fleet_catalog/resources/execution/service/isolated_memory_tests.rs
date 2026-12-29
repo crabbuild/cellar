@@ -65,3 +65,14 @@ fn isolated_repair_memory_preserves_full_model_misfit_refusal() {
         assert_eq!(bank.usage(), (0, 0));
     }
 }
+
+#[test]
+fn thousand_node_repair_charges_compact_rows_and_reuses_buffers() {
+    let bank = Budget::new(64 * ROOT_LIMIT, 16);
+    let mut memory = Memory::new(&bank, 1000).unwrap();
+    memory.planning().unwrap();
+    assert_eq!(bank.usage(), (34 * ROOT_LIMIT + 936 * 8192, 1));
+    memory.admission().unwrap();
+    drop(memory);
+    assert_eq!(bank.usage(), (0, 0));
+}

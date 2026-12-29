@@ -1316,6 +1316,25 @@ SUITES = {
         "source version floors and independent merged S3 image replay. "
         "Sustained load, additional split/merge cycles and process-crash schedules remain separate gates.",
     ),
+    "managed-foca-disaster": (
+        "native_cell_groups_disaster",
+        ("rustfs_foca_second_loss_retains_evacuation_through_cold_recovery",
+         "rustfs_stable_disaster_preserves_late_archive_write"),
+        "recover isolated and ordinary stable groups with fresh voters and independent cold fence verification",
+        "Both image modes use owned disks, local TLS and fixture isolation. Permanent platform fencing, "
+        "joint membership loss and distributed scale require separate qualification.",
+    ),
+    "managed-foca-recovery": (
+        "native_cell_groups_managed",
+        ("bootstrap::lifecycle::trust_rollout::rustfs_foca_revocation_blocks_only_discovery_until_reissue",
+         "bootstrap::lifecycle::trust_rollout::rustfs_foca_trust_rollout_waits_for_standby_and_preserves_quorum",
+         "bootstrap::lifecycle::recovery::rustfs_foca_overlapping_loss_rejoins_and_releases_after_clean_window",
+         "bootstrap::lifecycle::recovery::rustfs_foca_voter_rotation_repair_and_archive_verification",
+         "bootstrap::lifecycle::recovery::rustfs_managed_failure_recovery_restarts_and_verifies_s3_before_removal"),
+        "two-voter rejoin, reviewed hold release, issuer and leaf rotation and restartable repair with and without Foca",
+        "Both image modes, four hosts in one process and fixture platform isolation. "
+        "Independent machine failures and 1,000-host convergence require separate qualification.",
+    ),
     "managed-minority": (
         "native_cell_groups_managed",
         ("bootstrap::lifecycle::s3::rustfs_managed_minority_cannot_reconfigure_from_s3",),
@@ -1715,7 +1734,7 @@ def main():
     args = parser.parse_args()
     docker_suite = args.suite in ("native-docker", "native-docker-sessions")
     formal = args.suite in ("cg13-recovery", "cg15-reclaim")
-    isolated_cases = formal or docker_suite or args.suite in ("binding-capacity", "queue-primitives", KV_PAYLOAD_SUITE)
+    isolated_cases = formal or docker_suite or args.suite in ("managed-foca-recovery", "managed-foca-disaster", "binding-capacity", "queue-primitives", KV_PAYLOAD_SUITE)
     if args.keep_going and not isolated_cases and args.suite not in ADAPTER_PACKAGES and args.suite not in ("controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-primitives", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "auxiliary-streams", "shared-worker-loader", "shared-tcp-sockets"):
         parser.error("--keep-going requires a process-isolated primitive or binding recovery suite")
     target, cases, scope, limitations = SUITES[args.suite]
@@ -1881,7 +1900,7 @@ def main():
                 shutil.copy2(executable, destination)
                 record["executable"] = {"path": destination.name, "sha256": selected_hash}
             if args.suite in (
-                "managed-ingress", "managed-lifecycle", "ordinary-sql-bindings",
+                "managed-ingress", "managed-lifecycle", "managed-foca-recovery", "ordinary-sql-bindings",
                 "ordinary-kv-bindings", "queue-primitives", *ROUTING_SUITES
             ) and result.returncode == 0:
                 current_cli = binaries / "cellule" if match else None
@@ -1901,7 +1920,7 @@ def main():
                     env["CELLULE_CELL_GROUPS_QUEUE_CLI"] = str(operator_cli)
                 if args.suite == "ordinary-kv-bindings":
                     env["CELLULE_CELL_GROUPS_KV_CLI"] = str(operator_cli)
-            if args.suite in ("cg13-recovery", "managed-transition-disaster-closure", "managed-disaster-outbox", "managed-disaster-retry"):
+            if args.suite in ("cg13-recovery", "managed-transition-disaster-closure", "managed-disaster-outbox", "managed-disaster-retry", "managed-foca-disaster"):
                 current_operator = binaries / "cellule-perf-cell-group" if match else None
                 if current_operator is None or not current_operator.is_file():
                     raise RuntimeError("missing cold managed recovery operator provenance")

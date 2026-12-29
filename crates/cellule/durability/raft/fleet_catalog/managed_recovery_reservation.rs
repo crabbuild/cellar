@@ -151,9 +151,19 @@ impl FleetHostAuthorization {
                     }
                 }
                 let old = fenced.request().intent().required_voter_lineages();
-                let old_nodes: BTreeSet<_> = old.iter().map(|member| member.node.bytes()).collect();
+                let mut old_nodes: BTreeSet<_> =
+                    old.iter().map(|member| member.node.bytes()).collect();
                 for node in catalog.node_records(&snapshot).await? {
-                    if old_nodes.contains(&node.node) && node.storage_instance == Some(boot.engine)
+                    if old_nodes.remove(&node.node) && node.storage_instance == Some(boot.engine) {
+                        return Err(FleetCatalogError::Conflict);
+                    }
+                }
+                for id in old_nodes {
+                    if catalog
+                        .retired_record(&snapshot, id)
+                        .await?
+                        .storage_instance
+                        == Some(boot.engine)
                     {
                         return Err(FleetCatalogError::Conflict);
                     }

@@ -37,6 +37,7 @@ pub(super) fn next_namespace_count(previous: u64, bytes: Option<&[u8]>) -> Resul
 /// still CAS that exact root and establish its operation-specific proofs.
 #[derive(Clone, Debug)]
 pub struct FleetInventory {
+    pub(super) directory_digest: [u8; 32],
     revision: u64,
     namespaces: usize,
     histories: u64,

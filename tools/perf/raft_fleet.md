@@ -19,6 +19,22 @@ flowchart LR
 Every node is a container in one VM, so the lab shows what a container failure
 does. It says nothing about losing a host.
 
+## Model discovery traffic offline
+
+Generate a [synthetic inventory](raft_fleet_baseline.py) without provisioning
+hosts or changing the managed catalog limits. Add `--output PATH` to save
+the inventory for replay. The command refuses to overwrite a file.
+
+```sh
+python3 tools/perf/raft_fleet_baseline.py --nodes 1000 --groups 8192 --seed 1
+```
+
+Compare ordered pairs of hosts across all possible routes and across RF3
+voter dependencies. The latter excludes learners, routers and pending moves.
+Terminal verification still needs every replica observation. Its batch count
+assumes at most 32 rows per host request before byte limits and retries.
+These counts do not measure network traffic or establish fleet capacity.
+
 ## Prepare the VM and the image
 
 ```sh

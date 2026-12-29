@@ -4,6 +4,7 @@
 //! Endpoints and rooted membership are independent of current-term Raft authority.
 use super::*;
 use crate::application::consensus::group_client::ControlServiceKind;
+use crate::raft::discovery;
 use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::{
     catalog::NodeRegistration,
@@ -15,8 +16,7 @@ use crate::raft::{
 };
 use rand::RngCore;
 use std::{collections::BTreeMap, time::Duration};
-
-const METADATA_BYTES: usize = FleetTrustReader::RESERVATION_BYTES;
+use tokio::sync::watch;
 
 #[derive(Clone)]
 enum Trusted {
@@ -30,6 +30,12 @@ pub(super) struct Directory {
     trusted: Vec<Trusted>,
     reader: Option<FleetTrustReader>,
     rooted: Option<FleetTrustSnapshot>,
+    targeted: bool,
+    foca: Option<discovery::Service>,
+    hints: discovery::Queue,
+    safety: Option<watch::Receiver<discovery::Trust>>,
+    reservation: usize,
+    checked: u64,
     cursor: usize,
     own_revision: u64,
     routers: Option<super::router_directory::RouterDirectory>,
@@ -99,6 +105,14 @@ pub(super) async fn prepare(
         // Check the rooted descriptor before either a permanent storage pin or
         // a boot CAS. Advertised addresses may differ from local bind addresses.
         managed.authorization.check_boot_endpoint(&own)?;
+        if let Some(foca) = &options.foca {
+            crate::asyncrt::timeout(
+                Duration::from_millis(settings.timeout_ms),
+                foca.preflight(managed.authorization.server_name().to_owned()),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("discovery boot preflight deadline"))??;
+        }
     }
     let deadline = log
         .domain()
@@ -119,6 +133,16 @@ pub(super) async fn prepare(
                 .await?,
         );
     }
+    let targeted = options.targeted_directory;
+    let discovery = options.foca.as_ref().map(|f| f.advertise);
+    let listener = match options.foca.clone() {
+        Some(config) => Some((tokio::net::TcpListener::bind(config.bind).await?, config)),
+        None => None,
+    };
+    let checked = log.domain().mono_ms()?;
+    let dependencies = targeted
+        .then(|| super::registration::endpoint_dependencies(prepared, log))
+        .transpose()?;
     let mut rooted = None;
     let mut reader = None;
     // Bind once for the complete host, before publishing any process endpoint or
@@ -133,8 +157,15 @@ pub(super) async fn prepare(
         let host = &managed.authorization;
         let (bound, update) =
             if host.state() == crate::raft::fleet_catalog::FleetNodeState::RestartPending {
-                host.bind_restart_boot(log, id, join_key, deadline, remaining(log, deadline)?)
-                    .await?
+                host.bind_restart_boot(
+                    log,
+                    id,
+                    join_key,
+                    discovery,
+                    deadline,
+                    remaining(log, deadline)?,
+                )
+                .await?
             } else {
                 let bound = host
                     .bind_boot(
@@ -142,6 +173,7 @@ pub(super) async fn prepare(
                         local.process,
                         id,
                         join_key,
+                        discovery,
                         remaining(log, deadline)?,
                     )
                     .await?;
@@ -165,7 +197,7 @@ pub(super) async fn prepare(
             .await?;
         require_local(&trust, log)?;
         anyhow::ensure!(
-            trust.nodes().len() <= transport.peer_limit(),
+            targeted || trust.nodes().len() <= transport.peer_limit(),
             "fleet exceeds transport peer bound"
         );
         prepared.isolated_peers = Some(
@@ -188,11 +220,13 @@ pub(super) async fn prepare(
         own_revision = own_revision.max(view.revision());
         transport.accept_node_view(view, &own)?;
         if let Some(trust) = &rooted {
-            for node in trust
-                .nodes()
-                .iter()
-                .filter(|n| n.node() != local.node && n.permits_transport())
-            {
+            for node in trust.nodes().iter().filter(|n| {
+                n.node() != local.node
+                    && n.permits_transport()
+                    && dependencies
+                        .as_ref()
+                        .is_none_or(|set| set.contains(&n.node()))
+            }) {
                 if let Some(view) = registration
                     .observe_fleet_node(node, remaining(log, deadline)?)
                     .await?
@@ -218,12 +252,27 @@ pub(super) async fn prepare(
         )
     });
     prepared.peers = peers.into_values().collect();
+    let hints = discovery::Queue::default();
+    let foca = listener.map(|(listener, options)| discovery::Service {
+        monitor: Default::default(),
+        listener: Some(listener),
+        options,
+        local: local.node,
+        revision: own_revision,
+        hints: hints.clone(),
+    });
     Ok(Some(Directory {
+        reservation: options.directory_reservation(),
+        checked,
+        foca,
+        hints,
+        safety: None,
         options: settings,
         registrations,
         trusted: selected,
         reader,
         rooted,
+        targeted,
         cursor: 0,
         own_revision,
         routers,
@@ -250,66 +299,150 @@ pub(crate) fn require_local(trust: &FleetTrustSnapshot, log: &ReplicaLog) -> any
     Ok(())
 }
 
+// Independent of endpoint queues, dial deadlines and application traffic.
+// Only a complete pin/head read and successful installation renew freshness.
+async fn safety_poll(
+    log: &ReplicaLog,
+    transport: &RaftTransport,
+    reader: FleetTrustReader,
+    updates: watch::Sender<discovery::Trust>,
+    mut stop: watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    use crate::raft::fleet_catalog::FleetCatalogError;
+    let mut current = updates.borrow().1.clone();
+    while !*stop.borrow() {
+        let at = log.domain().mono_ms()?;
+        match reader.refresh(Some(&current), Duration::from_secs(5)).await {
+            Ok(trust) => {
+                require_local(&trust, log)?;
+                current = transport.install_refreshed_fleet_trust(trust)?;
+                require_local(&current, log)?;
+                updates.send_replace((at, current.clone()));
+            }
+            Err(error @ (FleetCatalogError::Conflict | FleetCatalogError::Corrupt(_))) => {
+                return Err(error.into())
+            }
+            Err(error) => tracing::debug!(%error, "targeted trust check unavailable"),
+        }
+        crate::asyncrt::select! {
+            _ = stop.changed() => break,
+            _ = crate::asyncrt::sleep(Duration::from_millis(250)) => (),
+        }
+    }
+    Ok(())
+}
+
 impl Directory {
+    fn fresh(&self) -> bool {
+        self.safety.as_ref().is_none_or(|s| {
+            s.has_changed().is_ok() && crate::asyncrt::mono_ms().saturating_sub(s.borrow().0) < 5000
+        })
+    }
+
     pub(super) fn start(
-        self,
+        mut self,
         service: &RaftCells,
         log: ReplicaLog,
         transport: RaftTransport,
     ) -> anyhow::Result<()> {
         let lease =
-            service.register_control_service(ControlServiceKind::Directory, METADATA_BYTES)?;
+            service.register_control_service(ControlServiceKind::Directory, self.reservation)?;
+        let mut foca = self.foca.take();
+        let monitor = if self.targeted {
+            let trust = self
+                .rooted
+                .clone()
+                .context("targeted discovery requires initial trust")?;
+            let reader = self
+                .reader
+                .as_ref()
+                .context("missing trust reader")?
+                .independent();
+            let (tx, rx) = watch::channel((self.checked, trust));
+            if let Some(owner) = &mut foca {
+                owner.monitor = service.discovery_monitor();
+                owner.monitor.attach(owner.local, log.domain(), rx.clone());
+            }
+            self.safety = Some(rx);
+            Some((tx, reader))
+        } else {
+            None
+        };
         let mut stop = lease.stop_receiver();
         let mut requests = service.bind_router_refresh()?;
         let observer = service.internal_observer();
         log.domain().spawn_cleanup(async move {
             let _lease = lease;
-            let mut directory = self;
-            loop {
-                if *stop.borrow() { break; }
-                // Entered discovery work is retained until its original bounded
-                // operation finishes. Shutdown never drops it at a select edge.
-                if let Err(error) = directory.refresh(&log, &transport, &observer, None).await {
-                    tracing::debug!(%error, "shared node directory fenced local owner");
-                    drop(RaftCellsOperator::new(&observer).close()); // requests independently owned joined closure
-                    break;
+            let check_stop = stop.clone();
+            let gossip_stop = stop.clone();
+            let updates = self.safety.clone();
+            let renewal = self.reader.as_ref().map(FleetTrustReader::independent);
+            let safety = async {
+                if let Some((tx, reader)) = monitor {
+                    if let Err(error) = safety_poll(&log, &transport, reader, tx, check_stop).await {
+                        tracing::warn!(%error, "independent directory check fenced local owner");
+                        drop(RaftCellsOperator::new(&observer).close());
+                    }
                 }
-                let sleep = crate::asyncrt::sleep(Duration::from_millis(directory.options.poll_ms));
-                tokio::pin!(sleep);
+            };
+            let gossip = async {
+                if let (Some(owner), Some(trust),Some(reader)) = (foca, updates,renewal) {
+                    let observed=owner.monitor.clone();
+                    if let Err(error) = owner.supervise(reader,trust,gossip_stop,|cut|require_local(cut,&log)).await {
+                        observed.phase("stopped");
+                        tracing::warn!(%error, "Foca stopped, continuing targeted discovery");
+                    }
+                }
+            };
+            let endpoints = async {
+                let mut directory = self;
                 loop {
                     if *stop.borrow() { break; }
-                    crate::asyncrt::select! {
-                        _ = stop.changed() => break,
-                        _ = &mut sleep => break,
-                        Some(request) = requests.recv() => {
-                            match request {
-                                super::RouterRefreshRequest::Track { history, _memory } => {
-                                    if let Some(routers) = &mut directory.routers {
-                                        if let Err(error) = routers.track_hint(&transport, history) {
-                                            tracing::debug!(?history, %error, "router hint tracking deferred");
+                    // Entered discovery work is retained until its original bounded
+                    // operation finishes. Shutdown never drops it at a select edge.
+                    if let Err(error) = directory.refresh(&log, &transport, &observer, None).await {
+                        tracing::debug!(%error, "shared node directory fenced local owner");
+                        drop(RaftCellsOperator::new(&observer).close()); // requests independently owned joined closure
+                        break;
+                    }
+                    let sleep = crate::asyncrt::sleep(Duration::from_millis(directory.options.poll_ms));
+                    tokio::pin!(sleep);
+                    loop {
+                        if *stop.borrow() { break; }
+                        crate::asyncrt::select! {
+                            _ = stop.changed() => break,
+                            _ = &mut sleep => break,
+                            Some(request) = requests.recv() => {
+                                match request {
+                                    super::RouterRefreshRequest::Track { history, _memory } => {
+                                        if let Some(routers) = &mut directory.routers {
+                                            if let Err(error) = routers.track_hint(&transport, history) {
+                                                tracing::debug!(?history, %error, "router hint tracking deferred");
+                                            }
                                         }
                                     }
-                                }
-                                super::RouterRefreshRequest::Observe { owner } => {
-                                    let target = owner.target();
-                                    let deadline = owner.deadline();
-                                    // A dropped caller cannot cancel entered discovery;
-                                    // retain its reservation through the original deadline.
-                                    let result = match target {
-                                        super::RouterRefreshTarget::Membership(history) => Box::pin(directory.refresh_target(&log, &transport, &observer, history, deadline)).await,
-                                        super::RouterRefreshTarget::Endpoint { cluster, node } => Box::pin(directory.refresh_endpoint(&log, &transport, &observer, cluster, node, deadline)).await,
-                                    };
-                                    owner.complete(result);
+                                    super::RouterRefreshRequest::Observe { owner } => {
+                                        let target = owner.target();
+                                        let deadline = owner.deadline();
+                                        // A dropped caller cannot cancel entered discovery;
+                                        // retain its reservation through the original deadline.
+                                        let result = match target {
+                                            super::RouterRefreshTarget::Membership(history) => Box::pin(directory.refresh_target(&log, &transport, &observer, history, deadline)).await,
+                                            super::RouterRefreshTarget::Endpoint { cluster, node } => Box::pin(directory.refresh_endpoint(&log, &transport, &observer, cluster, node, deadline)).await,
+                                        };
+                                        owner.complete(result);
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
-            // Retire every queued reservation and notify its waiters before
-            // releasing the directory service lease observed by joined close.
-            requests.close();
-            while requests.try_recv().is_ok() {}
+                // Retire every queued reservation and notify its waiters before
+                // releasing the directory service lease observed by joined close.
+                requests.close();
+                while requests.try_recv().is_ok() {}
+            };
+            futures_util::join!(safety, gossip, endpoints);
         })?.detach();
         Ok(())
     }
@@ -324,10 +457,18 @@ impl Directory {
     ) -> Result<super::RouterRefreshOutcome, crate::raft::completion::RuntimeError> {
         use crate::raft::completion::RuntimeError;
         remaining(log, deadline).map_err(|_| RuntimeError::DeadlineExceeded)?;
-        if let Err(error) = self.refresh(log, transport, observer, Some(deadline)).await {
+        let refreshed = if self.targeted {
+            self.refresh_trust(log, transport, deadline).await
+        } else {
+            self.refresh(log, transport, observer, Some(deadline)).await
+        };
+        if let Err(error) = refreshed {
             tracing::debug!(%error, "targeted directory refresh fenced local owner");
             drop(RaftCellsOperator::new(observer).close());
             return Err(RuntimeError::Closed);
+        }
+        if !self.fresh() {
+            return Err(RuntimeError::NotReady);
         }
         let (Some(routers), Some(reader), Some(trust)) =
             (&mut self.routers, &self.reader, &self.rooted)
@@ -387,6 +528,9 @@ impl Directory {
             drop(RaftCellsOperator::new(observer).close());
             return Err(RuntimeError::Closed);
         }
+        if !self.fresh() {
+            return Err(RuntimeError::NotReady);
+        }
         let trusted = self
             .trusted
             .iter()
@@ -422,6 +566,9 @@ impl Directory {
                     crate::raft::catalog::CatalogError::Log(error) => RuntimeError::Storage(error),
                     _ => RuntimeError::NotReady,
                 })?;
+            if !self.fresh() {
+                return Err(RuntimeError::NotReady);
+            }
             let Some(view) = view else {
                 continue;
             };
@@ -444,6 +591,19 @@ impl Directory {
         transport: &RaftTransport,
         deadline: u64,
     ) -> anyhow::Result<()> {
+        if let Some(safety) = &self.safety {
+            let trust = safety.borrow().1.clone();
+            require_local(&trust, log)?;
+            if self
+                .rooted
+                .as_ref()
+                .is_none_or(|old| !std::ptr::eq(old.nodes(), trust.nodes()))
+            {
+                self.trusted = trusted(&trust);
+            }
+            self.rooted = Some(trust);
+            return Ok(());
+        }
         if let Some(reader) = &self.reader {
             let result = transport
                 .seed_control_until(deadline, async {
@@ -486,10 +646,27 @@ impl Directory {
             .ok_or_else(|| anyhow::anyhow!("directory deadline overflow"))?;
         let deadline = original_deadline.map_or(deadline, |original| original.min(deadline));
         self.refresh_trust(log, transport, deadline).await?;
+        if !self.fresh() {
+            return Ok(());
+        }
+        let targets = self
+            .targeted
+            .then(|| transport.directory_targets())
+            .transpose()?;
+        let selected: Vec<_> = self
+            .trusted
+            .iter()
+            .filter(|entry| match entry {
+                Trusted::Configured(_) => true,
+                Trusted::Enrolled(host) => targets
+                    .as_ref()
+                    .is_none_or(|set| set.contains(&host.node())),
+            })
+            .collect();
         let total = self
             .registrations
             .len()
-            .checked_mul(self.trusted.len())
+            .checked_mul(selected.len())
             .ok_or_else(|| anyhow::anyhow!("directory inventory overflow"))?;
         if total == 0 {
             return Ok(());
@@ -498,10 +675,23 @@ impl Directory {
         for _ in 0..self.options.batch_nodes.min(total) {
             self.cursor %= total;
             batch.push((
-                self.registrations[self.cursor / self.trusted.len()].clone(),
-                self.trusted[self.cursor % self.trusted.len()].clone(),
+                self.registrations[self.cursor / selected.len()].clone(),
+                (*selected[self.cursor % selected.len()]).clone(),
             ));
             self.cursor = (self.cursor + 1) % total;
+        }
+        // One slot can favor a hint. Never trade away the rotating lane.
+        if self.targeted && batch.len() >= 2 {
+            let hints = std::mem::take(&mut *self.hints.lock());
+            if let Some(Trusted::Enrolled(host)) = selected.into_iter().find(|t| {
+                matches!(t, Trusted::Enrolled(h) if hints.contains(&h.node())
+                    && !batch.iter().any(|(_, b)| matches!(b, Trusted::Enrolled(p) if p.node() == h.node())))
+            }) {
+                // Return the displaced position to the next pass.
+                self.cursor = (self.cursor + total - 1) % total;
+                batch.pop();
+                batch.push((self.registrations[0].clone(), Trusted::Enrolled(host.clone())));
+            }
         }
         let results = futures_util::future::join_all(batch.into_iter().map(
             |(registration, trusted)| async move {
@@ -523,6 +713,9 @@ impl Directory {
             },
         ))
         .await;
+        if !self.fresh() {
+            return Ok(());
+        }
         for (trusted, result) in results {
             let view = match result {
                 Ok(Ok(Some(view))) => view,

@@ -19,6 +19,11 @@ COMMAND = ['tcpdump', '-i', 'any', '-l', '-tt', '-nn', '-A', '-s', '256', '-B', 
 _HEADER = re.compile(r'^(\d+\.\d+) \S+ +In +IP ')
 _REQUEST = re.compile(r'(GET|PUT|HEAD|POST|DELETE) (/\S*) HTTP/1\.[01]')
 _DROPPED = re.compile(r'^(\d+) packets dropped by kernel$', re.M)
+# The same content-addressed page store backs every fleet table. The path
+# identifies index traffic, but cannot identify the table that triggered it.
+_ENDPOINT = re.compile(r'/raft/[^/]+/nodes/[^/]+/(pin|view)$')
+_CATALOG = re.compile(r'/raft/[^/]+/fleet/(head|pin|objects/[^/]+)$')
+_RANGES = re.compile(r'/namespaces/[^/]+/cell-groups/')
 _FAMILIES = (('cell-group-archives/', 'archive'), ('/nodes/', 'leases'), ('cell-retirement', 'retirement'),
              ('/ltx/', 'ltx'), ('/cells/', 'cells'), ('/raft/', 'raft-directory'), ('/namespaces/', 'catalog'),
              ('/fleet/', 'fleet'))
@@ -27,6 +32,16 @@ _FAMILIES = (('cell-group-archives/', 'archive'), ('/nodes/', 'leases'), ('cell-
 def family(target):
     """Name the store area of one request target, or `list` for a bucket listing."""
     path, _, query = target.partition('?')
+    # Check the scoped paths first. In particular, /nodes/ also occurs in
+    # ordinary leases, and /raft/ covers both discovery and the fleet catalog.
+    endpoint = _ENDPOINT.search(path)
+    if endpoint:
+        return 'storage-pin' if endpoint[1] == 'pin' else 'process-view'
+    catalog = _CATALOG.search(path)
+    if catalog:
+        return 'fleet-index' if catalog[1].startswith('objects/') else 'fleet-' + catalog[1]
+    if _RANGES.search(path):
+        return 'group-ranges'
     for marker, name in _FAMILIES:
         if marker in path:
             return name

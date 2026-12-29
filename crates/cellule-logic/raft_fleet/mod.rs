@@ -4,6 +4,9 @@
 //! membership, resource-release or platform authority. Adapters must authenticate
 //! observations and atomically persist reservations before admitting work.
 
+/// Maximum roster size for one managed fleet. A proven terminal removal frees a slot.
+pub const MAX_FLEET_NODES: usize = 1024;
+
 mod health;
 mod ledger;
 mod repair;

@@ -99,9 +99,9 @@ Keep these with the copy: your configuration, the executable, and the node names
 
 | Do not | Because |
 | --- | --- |
-| Copy a running fleet and call it a backup | Object-store copies are not atomic. A cell can arrive without its newest history |
+| Copy a running fleet and call it a backup | Object-store copies are not atomic. A cell can arrive without its newest history, or with a gap that no restore accepts |
 | Copy SQLite files from a live node | They are not consistent across files, and the owner can change |
-| Let a lifecycle rule expire objects under the prefix | Cellule cannot tell that they are gone until it needs them |
+| Let a lifecycle rule expire objects under the prefix | Cellule cannot tell that they are gone until it needs them. A rule may abort unfinished uploads |
 | Leave the copy open to more people than production | It holds customer data and the signing key |
 
 For a project that you run with `cellule dev`, stop it and copy its whole `.cellule`
@@ -129,6 +129,37 @@ CELLULE_NODE=restore-a ./my-app \
 
 To replace production, stop the old fleet for good, then point clients and nodes to
 the restored prefix.
+
+## What the bucket keeps
+
+Every write adds to a cell's history in the bucket, and the owner merges that history
+as it grows. However long a cell stays busy, a restore reads about 16 merged files at
+most, and the writes since the last merge.
+
+```text
+ newest writes   ▪▪▪▪▪▪▪▪▪▪▪▪   ──merge──▶   ■
+ merged files    ■■■■■■■■■■■■   ──merge──▶   ███   the same data, once
+                 └── replaced: deleted about a minute later
+```
+
+| History | Kept |
+| --- | --- |
+| Files that a restore needs now | Always |
+| Files that a merge replaced | About a minute, so that a reader can finish. `CELLULE_LTX_DELETE_REPLACED=0` keeps them |
+| Files of earlier owners | Forever. `CELLULE_LTX_RETENTION_SECS` sets a limit. Try `cellule cell gc --dry-run` first |
+
+- A node deletes a file only after it found a larger one with the same data in the
+  bucket. Right before that, it checks that it still owns the cell.
+- A crash can leave replaced files behind. The next owner does not read them, and they
+  count as files of an earlier owner.
+- Merging copies data in the background, up to about five extra bytes for each byte that
+  a cell uploads. A database that only grows costs more after many millions of writes.
+
+| Set up the bucket so that | Because |
+| --- | --- |
+| Nodes may delete objects under `cells/` | Without that right every file stays, and each busy cell logs a warning every five minutes |
+| A lifecycle rule aborts unfinished multipart uploads after a few days | A crash can leave part of an upload. Stores bill it, but do not list it |
+| A rule removes old versions, if bucket versioning is on | The store keeps each deleted file as an old version |
 
 ## Practice it
 
@@ -169,8 +200,8 @@ Repeat after every change of store, topology or version. Use the
 - A backup restores every cell to the moment of the copy. You cannot pick a time for
   one cell.
 - Each node judges lease expiry with its own clock, so keep clocks synchronized.
-- Superseded history grows forever unless you set `CELLULE_LTX_RETENTION_SECS`. Try
-  `cellule cell gc --dry-run` first.
+- Files of earlier owners stay forever unless you set a
+  [limit](#what-the-bucket-keeps).
 - Raft cell groups have [their own recovery](design/multi-raft/recovery.md), which
   needs proof that the old voters can never return.
 
@@ -179,3 +210,4 @@ Repeat after every change of store, topology or version. Use the
 | Log recovery and sealing | [durability/log](../crates/cellule/durability/log/mod.rs) |
 | Ownership, leases and claims | [ownership.rs](../crates/cellule/fleet/ownership.rs) |
 | Cell history format | [LTX format](../crates/cellule-ltx/reference/ltx-format.md) |
+| Merging and deleting history | [rules](../crates/cellule-logic/history.rs), [work](../crates/cellule/durability/replication/history.rs) |

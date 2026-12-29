@@ -60,7 +60,10 @@ impl FleetAutomaticTopologyOptions {
         mut keep: Vec<cellule_logic::consensus::NodeId>,
     ) -> Result<FleetTopologyIntentRequest> {
         self.validate()?;
-        if catalog == [0; 32] || revision == 0 || !(4..=64).contains(&keep.len()) {
+        if catalog == [0; 32]
+            || revision == 0
+            || !(4..=cellule_logic::raft_fleet::MAX_FLEET_NODES).contains(&keep.len())
+        {
             return Err(FleetCatalogError::Invalid("automatic topology intent"));
         }
         keep.sort_unstable();

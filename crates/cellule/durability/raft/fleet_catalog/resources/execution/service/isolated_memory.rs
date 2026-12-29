@@ -12,9 +12,15 @@ pub(super) struct Memory {
 
 impl Memory {
     pub(super) fn new(budget: &Arc<Budget>, nodes: usize) -> Result<Self> {
+        if nodes > cellule_logic::raft_fleet::MAX_FLEET_NODES {
+            return Err(FleetCatalogError::Limit);
+        }
+        // Inventory buffers are reused across bounded probe batches. Only
+        // compact model rows and attestations accumulate across batches.
         let planning_bytes = ROOT_LIMIT
             .checked_mul(2)
-            .and_then(|n| n.checked_add(nodes.checked_mul(512 * 1024)?))
+            .and_then(|n| n.checked_add(nodes.min(64).checked_mul(512 * 1024)?))
+            .and_then(|n| n.checked_add(nodes.saturating_sub(64).checked_mul(8192)?))
             .ok_or(FleetCatalogError::Limit)?;
         // Preserve the full model's intrinsic-fit check and initial admission.
         let mut retained =
@@ -38,7 +44,7 @@ impl Memory {
 
     pub(super) fn admission(&mut self) -> Result<()> {
         // No per-node physical inventories/model survive Planning::plan. The
-        // validated inputs (<=64 small attestations/namespace handles) and the
+        // validated inputs (bounded attestations/namespace handles) and the
         // selected scalar request remain within the two root-buffer envelope.
         if !self.retained.shrink_to(2 * ROOT_LIMIT) {
             return Err(FleetCatalogError::Corrupt("isolated admission reservation"));

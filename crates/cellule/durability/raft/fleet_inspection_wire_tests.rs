@@ -7,6 +7,10 @@ use cellule_logic::{
 };
 
 fn observation(cells: bool) -> LocalObservation {
+    observation_for(3, cells)
+}
+
+pub(crate) fn observation_for(id: u8, cells: bool) -> LocalObservation {
     let mut node = super::super::node_inspection_wire::tests::view();
     node.node.groups = 1;
     node.node.reserved_bytes = node.node.profile.bytes_per_group;
@@ -14,7 +18,7 @@ fn observation(cells: bool) -> LocalObservation {
     let history = GroupHistory {
         cluster: ClusterId::new([1; 16]).unwrap(),
         namespace: NamespaceId::new([2; 16]).unwrap(),
-        group: GroupId::new([3; 16]).unwrap(),
+        group: GroupId::new([id; 16]).unwrap(),
         incarnation: IncarnationId::new([4; 16]).unwrap(),
     };
     let route = GroupRoute {
@@ -180,4 +184,37 @@ fn fleet_quorum_body_refuses_legacy_single_image_shapes_missing_fields_and_lengt
         .unwrap()
         .remove("last_mutation_index");
     assert!(serde_json::from_value::<Body>(old_root).is_err());
+}
+
+#[test]
+fn terminal_check_requires_the_selected_voter_and_publication() {
+    use crate::raft::fleet_quorum_batch::Target;
+    let observed = observation(true);
+    let s = &observed.snapshot;
+    let history: History = serde_json::from_value(serde_json::json!({
+        "binding":s.membership.fleet_status().unwrap().binding,
+        "birth":vec![6;32], "schema":vec![5;32], "partition":false,
+    }))
+    .unwrap();
+    let mut check = Target {
+        history,
+        node: s.replica.node.bytes(),
+        disk: s.replica.disk.bytes(),
+        process: s.replica.process.bytes(),
+        engine: s.engine.bytes(),
+        member: s.replica.member.get(),
+        configuration: crate::raft::host::group_membership_digest(&s.membership, &s.configuration)
+            .unwrap(),
+        fixed: s.root.clone(),
+    };
+    check.confirm(&observed).unwrap();
+    assert!(check.confirm(&observation(false)).is_err());
+    check.member += 1;
+    assert!(check.confirm(&observed).is_err());
+    check.member -= 1;
+    check.configuration[0] ^= 1;
+    assert!(check.confirm(&observed).is_err());
+    check.configuration[0] ^= 1;
+    check.engine[0] ^= 1;
+    assert!(check.confirm(&observed).is_err());
 }

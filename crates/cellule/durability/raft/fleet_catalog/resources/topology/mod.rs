@@ -74,7 +74,7 @@ struct GroupInput {
 
 /// Incremental complete-inventory collection at one immutable root. Each call
 /// consumes at most one history and owns its three safe-ReadIndex RPCs. The
-/// object retains at most 64 bounded physical inventories and 10,000 compact
+/// object retains at most 1024 bounded physical inventories and 65,536 compact
 /// group records, never a membership ledger for every business cell.
 pub struct FleetTopologyVerification {
     catalog: FleetCatalog,
@@ -83,6 +83,9 @@ pub struct FleetTopologyVerification {
     policy: TopologyPolicy,
     keep: BTreeSet<NodeId>,
     nodes: Vec<NodeInput>,
+    by_node: BTreeMap<NodeId, usize>,
+    occupied: BTreeMap<[u8; 32], Vec<usize>>,
+    max_resident: u64,
     bounds: BTreeMap<String, FleetTopologyHistoryResources>,
     groups: Vec<GroupInput>,
     retired: BTreeMap<[u8; 32], [u8; 32]>,
@@ -209,43 +212,54 @@ impl FleetCatalog {
                     return Err(resource_error(LedgerError::MovementLimit));
                 }
                 self.check_resource_permits(snapshot, &[]).await?;
+                let by_boot: BTreeMap<_, _> = request
+                    .nodes
+                    .iter()
+                    .map(|n| (n.attestation.boot.node, n))
+                    .collect();
                 let mut result = Vec::new();
-                for record in self.node_records(snapshot).await? {
-                    if record.state == FleetNodeState::Removed || record.isolation.is_some() {
-                        continue;
-                    }
-                    let node = NodeId::new(record.node)
-                        .map_err(|_| FleetCatalogError::Corrupt("topology node"))?;
-                    let capacity = match self.capacity_from(snapshot, node).await {
-                        Ok(capacity) => capacity,
-                        // An unqualified spare supplies no capacity and cannot
-                        // fund a move. If a live voter refers to it, the later
-                        // complete group walk still refuses missing evidence.
-                        Err(FleetCatalogError::Conflict)
-                            if record.state == FleetNodeState::Registered =>
-                        {
-                            continue
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    let host = self.host_record(snapshot, record)?;
-                    let input = request
-                        .nodes
-                        .iter()
-                        .find(|input| input.attestation.boot.node == host.node().bytes())
-                        .ok_or(FleetCatalogError::InventoryIncomplete)?;
-                    if input.attestation.boot != capacity.attestation().boot
-                        || input.attestation.profile_revision
-                            != capacity.attestation().profile_revision
-                    {
-                        return Err(FleetCatalogError::Conflict);
-                    }
-                    result.push((host, capacity.attestation().clone(), input.clone()));
+                let records = self.node_records(snapshot).await?;
+                let by_boot = &by_boot;
+                for batch in records.chunks(probe_width(records.len())) {
+                    let rows =
+                        futures_util::future::try_join_all(batch.iter().map(|record| async move {
+                            if record.state == FleetNodeState::Removed || record.isolation.is_some()
+                            {
+                                return Ok(None);
+                            }
+                            let node = NodeId::new(record.node)
+                                .map_err(|_| FleetCatalogError::Corrupt("topology node"))?;
+                            let capacity = match self.capacity_from(snapshot, node).await {
+                                Ok(capacity) => capacity,
+                                // An unqualified spare supplies no capacity and cannot
+                                // fund a move. If a live voter refers to it, the later
+                                // complete group walk still refuses missing evidence.
+                                Err(FleetCatalogError::Conflict)
+                                    if record.state == FleetNodeState::Registered =>
+                                {
+                                    return Ok(None)
+                                }
+                                Err(error) => return Err(error),
+                            };
+                            let host = self.host_record(snapshot, record.clone())?;
+                            let input = by_boot
+                                .get(&host.node().bytes())
+                                .copied()
+                                .ok_or(FleetCatalogError::InventoryIncomplete)?;
+                            if input.attestation.boot != capacity.attestation().boot
+                                || input.attestation.profile_revision
+                                    != capacity.attestation().profile_revision
+                            {
+                                return Err(FleetCatalogError::Conflict);
+                            }
+                            Ok(Some((host, capacity.attestation().clone(), input.clone())))
+                        }))
+                        .await?;
+                    result.extend(rows.into_iter().flatten());
                 }
                 if result.len() != request.nodes.len()
-                    || keep
-                        .iter()
-                        .any(|n| !result.iter().any(|(h, _, _)| h.node() == *n))
+                    || by_boot.len() != request.nodes.len()
+                    || keep.iter().any(|n| !by_boot.contains_key(&n.bytes()))
                 {
                     return Err(FleetCatalogError::InventoryIncomplete);
                 }
@@ -269,33 +283,71 @@ impl FleetCatalog {
         transcript.update((hosts.len() as u32).to_be_bytes());
         transcript.update((bounds.len() as u64).to_be_bytes());
         let mut nodes = Vec::with_capacity(hosts.len());
-        for (host, capacity, resources) in hosts {
-            let physical = RaftCellsOperator::new(observer)
-                .inspect_peer_physical_inventory(
-                    host.node(),
-                    snapshot.revision(),
-                    deadline.remaining()?,
-                )
-                .await
-                .map_err(FleetCatalogError::Observation)?;
-            inputs::check_node(&host, &capacity, &physical)?;
-            transcript.update(
-                serde_json::to_vec(&resources.attestation)
-                    .map_err(|_| FleetCatalogError::Invalid("topology attestation"))?,
-            );
-            transcript.update(
-                serde_json::to_vec(&resources.reserve)
-                    .map_err(|_| FleetCatalogError::Invalid("topology reserve"))?,
-            );
-            transcript.update(inputs::identity_digest(&physical)?);
-            nodes.push(NodeInput {
-                host,
-                capacity,
-                resources,
-                physical,
-            });
+        let mut by_node = BTreeMap::new();
+        let mut occupied = BTreeMap::<_, Vec<usize>>::new();
+        let mut max_resident = 0;
+        let width = probe_width(hosts.len());
+        let mut hosts = hosts.into_iter();
+        loop {
+            let batch: Vec<_> = hosts.by_ref().take(width).collect();
+            if batch.is_empty() {
+                break;
+            }
+            let deadline = &deadline;
+            let responses = futures_util::future::join_all(batch.into_iter().map(
+                |(host, capacity, resources)| async move {
+                    let physical = RaftCellsOperator::new(observer)
+                        .inspect_peer_physical_inventory(
+                            host.node(),
+                            snapshot.revision(),
+                            deadline.remaining()?,
+                        )
+                        .await
+                        .map_err(FleetCatalogError::Observation)?;
+                    Ok::<_, FleetCatalogError>((host, capacity, resources, physical))
+                },
+            ))
+            .await;
+            for response in responses {
+                let (host, capacity, resources, physical) = response?;
+                inputs::check_node(&host, &capacity, &physical)?;
+                by_node.insert(host.node(), nodes.len());
+                max_resident = max_resident.max(physical.view.node.profile.bytes_per_group);
+                for row in physical
+                    .inventory
+                    .as_ref()
+                    .ok_or(FleetCatalogError::InventoryIncomplete)?
+                    .histories()
+                {
+                    occupied
+                        .entry(row.scope_digest())
+                        .or_default()
+                        .push(nodes.len());
+                    if occupied.len() > HISTORY_LIMIT as usize {
+                        return Err(FleetCatalogError::InventoryIncomplete);
+                    }
+                }
+                transcript.update(
+                    serde_json::to_vec(&resources.attestation)
+                        .map_err(|_| FleetCatalogError::Invalid("topology attestation"))?,
+                );
+                transcript.update(
+                    serde_json::to_vec(&resources.reserve)
+                        .map_err(|_| FleetCatalogError::Invalid("topology reserve"))?,
+                );
+                transcript.update(inputs::identity_digest(&physical)?);
+                nodes.push(NodeInput {
+                    host,
+                    capacity,
+                    resources,
+                    physical,
+                });
+            }
         }
         let value = FleetTopologyVerification {
+            by_node,
+            occupied,
+            max_resident,
             catalog: self.clone(),
             snapshot: snapshot.clone(),
             observer: observer.clone(),
@@ -340,11 +392,15 @@ impl FleetTopologyVerification {
         {
             return Err(FleetCatalogError::Conflict);
         }
+        let by_boot: BTreeMap<_, _> = request
+            .nodes
+            .iter()
+            .map(|n| (n.attestation.boot.node, n))
+            .collect();
         for node in &self.nodes {
-            let fresh = request
-                .nodes
-                .iter()
-                .find(|n| n.attestation.boot.node == node.host.node().bytes())
+            let fresh = by_boot
+                .get(&node.host.node().bytes())
+                .copied()
                 .ok_or(FleetCatalogError::InventoryIncomplete)?;
             if fresh.attestation.boot != node.resources.attestation.boot
                 || fresh.attestation.profile_revision != node.resources.attestation.profile_revision
@@ -366,10 +422,9 @@ impl FleetTopologyVerification {
         // Commit no partial update if validation above fails. These are trusted
         // deployment inputs; final authenticated node probes remain mandatory.
         for node in &mut self.nodes {
-            node.resources = request
-                .nodes
-                .iter()
-                .find(|n| n.attestation.boot.node == node.host.node().bytes())
+            node.resources = by_boot
+                .get(&node.host.node().bytes())
+                .copied()
                 .ok_or(FleetCatalogError::InventoryIncomplete)?
                 .clone();
         }
@@ -522,19 +577,13 @@ impl FleetTopologyVerification {
             .iter()
             .map(|group| {
                 let scope = group.resources.group;
-                let mut occupied = Vec::new();
-                for node in &self.nodes {
-                    if node
-                        .physical
-                        .inventory
-                        .as_ref()
-                        .ok_or(FleetCatalogError::InventoryIncomplete)?
-                        .group_history(&scope)
-                        .is_some()
-                    {
-                        occupied.push(node.host.node());
-                    }
-                }
+                let occupied = self
+                    .occupied
+                    .get(&crate::raft::physical_inventory::group_digest(&scope))
+                    .into_iter()
+                    .flatten()
+                    .map(|&index| self.nodes[index].host.node())
+                    .collect();
                 Ok(TopologyGroup {
                     scope,
                     revision: group.revision,
@@ -609,5 +658,15 @@ impl FleetTopologyVerification {
             },
             oldest,
         })
+    }
+}
+
+// Preserve single-probe budgets for small installations. Large controllers
+// explicitly provision concurrent inspection and control permits.
+pub(super) fn probe_width(nodes: usize) -> usize {
+    if nodes > 64 {
+        8
+    } else {
+        1
     }
 }

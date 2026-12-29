@@ -1,0 +1,1026 @@
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
+
+//! One catalog, live discovery-only participants and two managed RF3 groups.
+//! Compile in the library test target so test boots never need a public API.
+#![allow(clippy::disallowed_methods)]
+use super::{
+    tests::{converge, with_owners},
+    Monitor, Queue, RaftDiscoveryMode, RaftFocaOptions, Service, Trust,
+};
+use anyhow::{ensure, Context as _, Result};
+use cellule::bucket::{Bucket, StorageBackend};
+use cellule::raft::hosting::{
+    Catalog, CatalogOptions, DirectoryLimits, FleetCatalogError, FleetFailureRecoveryContext,
+    FleetFailureRecoveryPhase, FleetFailureRecoveryPlatform, FleetIsolationAttestation,
+    NamespaceCommandOrigin, NamespaceQueryOrigin, RaftCellsOperator,
+};
+use cellule::raft::verification::cell_groups::RangeDirectory;
+use cellule::sdk::{consensus::*, *};
+use std::{
+    future::Future,
+    path::Path,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+use tokio::sync::watch;
+
+#[path = "cell_group_discovery_fixture.rs"]
+mod fixture;
+use fixture::{
+    cluster::*,
+    node::{request, Fixture},
+    TIMEOUT,
+};
+#[path = "cell_group_managed_failure_service.rs"]
+mod failure_service;
+use failure_service::{start, wait, Inputs, Platform};
+
+type Issuer = rcgen::CertifiedIssuer<'static, rcgen::KeyPair>;
+
+// Force a publication after witness confirmation but before exclusion.
+// The old controller used the pre-witness head and lost this admission.
+struct RenewDuringAdmission {
+    platform: Arc<Platform>,
+    owner: Monitor,
+    admissions: AtomicUsize,
+}
+
+impl FleetFailureRecoveryPlatform for RenewDuringAdmission {
+    fn require_cross_zone_witness(&self) -> bool {
+        self.platform.require_cross_zone_witness()
+    }
+
+    fn namespaces<'a>(
+        &'a self,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<RangeDirectory>, FleetCatalogError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let cut = self.platform.catalog.read(timeout).await?;
+            if !cut.disruption_held() {
+                self.admissions.fetch_add(1, Ordering::AcqRel);
+                for mode in [RaftDiscoveryMode::TargetedOnly, RaftDiscoveryMode::Active] {
+                    self.owner
+                        .set_mode(mode)
+                        .await
+                        .map_err(|_| FleetCatalogError::Unconfirmed)?;
+                }
+                if self
+                    .owner
+                    .loopback_trust()
+                    .is_none_or(|t| t.revision() <= cut.revision())
+                {
+                    return Err(FleetCatalogError::Unconfirmed);
+                }
+            }
+            self.platform.namespaces(timeout).await
+        })
+    }
+
+    fn isolate<'a>(
+        &'a self,
+        context: &'a FleetFailureRecoveryContext,
+        timeout: Duration,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<FleetIsolationAttestation, FleetCatalogError>> + Send + 'a>,
+    > {
+        self.platform.isolate(context, timeout)
+    }
+}
+
+#[test]
+#[ignore = "1,000 live Foca owners sharing one catalog with two RF3 groups and a repair spare"]
+fn thousand_live_owners_rotate_repair_and_remove() -> Result<()> {
+    large_trial(false, 1)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "managed recovery with discovery-only participants"]
+async fn live_owners_rotate_repair_and_remove() -> Result<()> {
+    run(4, 0, false, 1, tokio::runtime::Handle::current()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "targeted-only repair with live discovery retirement and rejoin"]
+async fn targeted_fallback_rejoins_after_managed_voter_loss() -> Result<()> {
+    run(4, 0, true, 1, tokio::runtime::Handle::current()).await
+}
+
+#[test]
+#[ignore = "stop 1,000 listeners during two-group repair and resume survivors"]
+fn thousand_targeted_fallback_rejoins_after_managed_voter_loss() -> Result<()> {
+    large_trial(true, 1)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "cross-partition TLS, voter rotation, repair and replacement"]
+async fn partitioned_owners_repair_across_three_partitions() -> Result<()> {
+    run(12, 0, false, 3, tokio::runtime::Handle::current()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "suspend all partitions, repair two groups, rejoin local rosters"]
+async fn partitioned_owners_rejoin_after_managed_voter_loss() -> Result<()> {
+    run(12, 0, true, 3, tokio::runtime::Handle::current()).await
+}
+
+#[test]
+#[ignore = "1,000 live owners in seven gossip partitions sharing two RF3 groups"]
+fn thousand_partitioned_owners_rotate_repair_and_remove() -> Result<()> {
+    large_trial(false, 7)
+}
+
+#[test]
+#[ignore = "disable and rejoin seven gossip partitions across a managed voter loss"]
+fn thousand_partitioned_owners_rejoin_after_managed_voter_loss() -> Result<()> {
+    large_trial(true, 7)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "service-only owners share discovery with two real RF3 groups"]
+async fn service_only_owners_stay_out_of_repair_and_voting() -> Result<()> {
+    run(12, 24, false, 3, tokio::runtime::Handle::current()).await
+}
+
+#[test]
+#[ignore = "1,024 service-only owners and 16 managed registrations during voter loss"]
+fn service_only_fleet_repairs_across_seven_partitions() -> Result<()> {
+    pooled_trial(12, 1024, false, 7)
+}
+
+/// Keep the same ten workers, but don't queue four hosts' lease renewals
+/// behind the other 996 machines' gossip. The actual managed owners still
+/// run with their storage hosts. Join the domain before dropping either pool.
+fn large_trial(fallback: bool, partitions: u16) -> Result<()> {
+    pooled_trial(996, 0, fallback, partitions)
+}
+
+fn pooled_trial(count: u128, services: u128, fallback: bool, partitions: u16) -> Result<()> {
+    let remote = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()?;
+    let hosts = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    hosts.block_on(Box::pin(run(
+        count,
+        services,
+        fallback,
+        partitions,
+        remote.handle().clone(),
+    )))
+}
+
+async fn run(
+    count: u128,
+    services: u128,
+    fallback: bool,
+    partitions: u16,
+    remote: tokio::runtime::Handle,
+) -> Result<()> {
+    if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .try_init();
+    }
+    let mut ca = rcgen::CertificateParams::new(Vec::<String>::new())?;
+    ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca = Arc::new(Issuer::self_signed(ca, rcgen::KeyPair::generate()?)?);
+    let application: Arc<dyn Application> = Arc::new(
+        Registry::new(|_, _| Box::pin(async { Ok(Output::Done) })).raft_class(counter_class()?)?,
+    );
+    let class = application.resolve_raft_class("Counter")?;
+    let mut first = Box::pin(Fixture::with_discovery_partitions(
+        false,
+        vec![
+            (class.clone(), Durability::Quorum),
+            (class, Durability::Quorum),
+        ],
+        application,
+        Arc::new(fixture::fault::Store::default()),
+        partitions.try_into()?,
+    ))
+    .await?;
+    ensure!(
+        first
+            .catalog
+            .read(TIMEOUT)
+            .await?
+            .discovery_partitions()
+            .get()
+            == partitions
+    );
+    first.discovery = Some(ca.clone());
+    first.placement_domains = Some(
+        (4u8..=7)
+            .map(|n| Ok((NodeId::new([n; 16])?, ("local".into(), format!("zone-{n}")))))
+            .collect::<Result<_>>()?,
+    );
+    let domain = first.domain.clone();
+    let result = Box::pin(boot(first, ca, count, services, fallback, remote)).await;
+    domain.shutdown().await;
+    result
+}
+
+async fn boot(
+    first: Fixture,
+    ca: Arc<Issuer>,
+    count: u128,
+    services: u128,
+    fallback: bool,
+    remote: tokio::runtime::Handle,
+) -> Result<()> {
+    let mut owners = Vec::new();
+    let mut keys = Vec::new();
+    for n in 1..=count {
+        let mut spec = first.spec.clone();
+        let id = NodeId::new(n.to_be_bytes())?;
+        let disk = EngineInstanceId::new(n.to_be_bytes())?;
+        spec.node = id;
+        spec.disk = DiskLineage::new(n.to_be_bytes())?;
+        spec.physical_host = IncarnationId::new(n.to_be_bytes())?;
+        spec.storage_instance = Some(disk);
+        spec.label = format!("discovery-{n}");
+        let cut = first.catalog.read(TIMEOUT).await?;
+        let mut req = request(1, cut.revision());
+        req.id = (10000 + n).to_be_bytes();
+        req.operation = (20000 + n).to_be_bytes();
+        let registered = first
+            .catalog
+            .register_node(&cut, &req, &spec, TIMEOUT)
+            .await?;
+        let host = first
+            .catalog
+            .authorize_host(&registered.snapshot, id, TIMEOUT)
+            .await?;
+        let listener = first
+            .domain
+            .spawn_on(&remote, fixture::node::discovery_listener())?
+            .await??;
+        let addr = listener.local_addr()?;
+        let key = rcgen::KeyPair::generate()?;
+        let cert =
+            rcgen::CertificateParams::new(vec![spec.server_name.clone()])?.signed_by(&key, &ca)?;
+        let options = RaftFocaOptions::new(
+            addr,
+            addr,
+            vec![ca.der().clone()],
+            vec![cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        )?;
+        let signer = crate::peer_probe::PeerProbeSigner::generate();
+        host.bind_boot(
+            disk,
+            ProcessGeneration::new(n.to_be_bytes())?,
+            ProposalId::new((30000 + n).to_be_bytes())?,
+            signer.public_key_bytes(),
+            Some(options.advertise),
+            TIMEOUT,
+        )
+        .await?;
+        keys.push(signer);
+        owners.push(Service {
+            monitor: Monitor::default(),
+            options: if fallback {
+                options.observe_only()
+            } else {
+                options
+            },
+            listener: Some(listener),
+            local: id,
+            revision: 1,
+            hints: Queue::default(),
+        });
+    }
+    let mut listeners = Vec::new();
+    let mut expected = Vec::new();
+    if services != 0 {
+        ensure!(!fallback);
+        let mut cut = first.catalog.read(TIMEOUT).await?;
+        for n in 20_001..=20_000 + services {
+            let socket = first
+                .domain
+                .spawn_on(&remote, async {
+                    tokio::net::TcpListener::bind("127.0.0.1:0").await
+                })?
+                .await??;
+            let tls = super::service_owner_tests::options(&ca, socket.local_addr()?)?;
+            let (reg, boot) =
+                super::service_owner_tests::publish(&first.catalog, &mut cut, n, &tls).await?;
+            let node = reg.reservation.spec.node;
+            expected.push(super::Peer {
+                service_only: true,
+                node,
+                boot,
+                process: reg.process,
+                epoch: cut.revision(),
+                generation: std::num::NonZeroU64::MIN,
+            });
+            listeners.push((
+                super::FleetDiscoveryListener::new(&first.catalog, node, boot, reg.process, tls)?,
+                socket,
+            ));
+        }
+        eprintln!(
+            "verified {} service-only publications outside the managed roster",
+            listeners.len()
+        );
+    }
+    let domain = first.domain.clone();
+    let mut cluster = Box::pin(ManagedCluster::start_with_applications(
+        first,
+        &[7],
+        ArchiveSetup::Initialized,
+        false,
+        None,
+        FirstGroupSetup::Normal,
+    ))
+    .await?;
+    let result = async {
+        let catalog = &cluster.fixtures[0].catalog;
+        let cut = catalog.read(TIMEOUT).await?;
+        let auth = catalog
+            .authorize_host(&cut, owners[0].local, TIMEOUT)
+            .await?;
+        let trust = auth.trust_snapshot(TIMEOUT).await?;
+        ensure!(trust.nodes().len() == owners.len() + 4);
+        let previous = trust.clone();
+        let challenge = super::partition_tests::Challenge::prepare(&owners, &trust)?;
+        let cluster = &mut cluster;
+        let fixture = &cluster.fixtures[0];
+        let catalog = fixture.catalog.clone();
+        let spec = fixture.spec.clone();
+        let pool = remote.clone();
+        let owner_domain = domain.clone();
+        domain
+            .run(with_owners(
+                &domain,
+                &remote,
+                owners,
+                keys,
+                trust,
+                |rx, mut monitors| async move {
+                    let (shutdown, stop) = watch::channel(false);
+                    let mut tasks = Vec::new();
+                    for (listener, socket) in listeners {
+                        let monitor = listener.monitor();
+                        let done = stop.clone();
+                        tasks.push(owner_domain.spawn_on(&pool, async move {
+                            listener.run_bound(socket, done).await
+                        })?);
+                        monitors.push(monitor);
+                        if services > 64 {
+                            crate::asyncrt::sleep(Duration::from_millis(25)).await;
+                        }
+                    }
+                    let outcome = async {
+                        let start = crate::asyncrt::mono_ms();
+                        while !monitors.iter().all(|m| m.loopback_trust().is_some()) {
+                            ensure!(
+                                crate::asyncrt::mono_ms() - start < 15_000,
+                                "owner startup deadline"
+                            );
+                            crate::asyncrt::sleep(Duration::from_millis(50)).await;
+                        }
+                        Box::pin(exercise(
+                            cluster, rx, monitors, &ca, fallback, challenge, &expected,
+                        ))
+                        .await
+                    }
+                    .await;
+                    shutdown.send_replace(true);
+                    for task in futures_util::future::join_all(tasks).await {
+                        task??;
+                    }
+                    outcome
+                },
+            ))
+            .await??;
+        if !fallback {
+            Box::pin(replace_after_removal(&catalog, &auth, previous, spec)).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    let joined = fixture::movement::close(std::mem::take(&mut cluster.nodes), &cluster.hosts).await;
+    result?;
+    joined
+}
+
+async fn exercise(
+    cluster: &mut ManagedCluster,
+    rx: watch::Receiver<Trust>,
+    mut monitors: Vec<Monitor>,
+    ca: &Issuer,
+    fallback: bool,
+    challenge: Option<super::partition_tests::Challenge>,
+    services: &[super::Peer],
+) -> Result<()> {
+    let second = Box::pin(activate_additional_group(cluster, "second-archive", 0, 3)).await?;
+    let histories = [cluster.history, second];
+    ensure!(second.namespace != cluster.history.namespace);
+    fixture::movement::discover(cluster).await?;
+    let index = leader(&cluster.hosts[..3], cluster.history).await?;
+    let observer = cluster.hosts[index].clone();
+    let f = &cluster.fixtures[index];
+    let total = monitors.len() + cluster.hosts.len();
+    let managed_total = total - services.len();
+    let mut before = monitors.clone();
+    before.extend(cluster.hosts.iter().map(RaftCells::discovery_monitor));
+    converge(&rx, &before, total, 0, services)
+        .await
+        .context("before rotation")?;
+    if let Some(challenge) = challenge {
+        if !services.is_empty() {
+            let count = rx.borrow().1.discovery_partitions.get();
+            challenge.rejoin_service(services, &before, count).await?;
+        }
+        challenge.reject(&rx).await?;
+        let root = f.catalog.read(TIMEOUT).await?;
+        let shards: std::collections::BTreeSet<_> = cluster.peers[..3]
+            .iter()
+            .map(|p| root.discovery_partition(p.node))
+            .collect();
+        ensure!(shards.len() > 1, "fixture must span gossip partitions");
+        eprintln!(
+            "verified RF3 placement across {} gossip partitions",
+            shards.len()
+        );
+    }
+    let voter = RaftCellsOperator::new(&observer);
+    let original = voter
+        .observe_node(TIMEOUT)
+        .await?
+        .fleet_boot
+        .context("voter boot")?;
+    let generation = voter
+        .discovery(None, 1)?
+        .context("voter discovery")?
+        .generation;
+    if fallback {
+        for monitor in &monitors {
+            let page = monitor.page(None, 1)?.context("observe-only owner")?;
+            ensure!(
+                page.mode == RaftDiscoveryMode::ObserveOnly
+                    && page.proposed_refreshes > 0
+                    && page.suppressed_refreshes == page.proposed_refreshes
+            );
+        }
+        for host in &cluster.hosts {
+            RaftCellsOperator::new(host)
+                .set_discovery_mode(RaftDiscoveryMode::ObserveOnly)
+                .await?;
+        }
+    }
+    let handle = f
+        .rotation
+        .lock()
+        .unwrap()
+        .clone()
+        .context("rotation handle")?;
+    let key = rcgen::KeyPair::generate()?;
+    let cert =
+        rcgen::CertificateParams::new(vec![f.spec.server_name.clone()])?.signed_by(&key, ca)?;
+    let installed = tokio::time::timeout(
+        TIMEOUT * 6,
+        handle.rotate(
+            vec![ca.der().clone()],
+            vec![cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        ),
+    )
+    .await??;
+    ensure!(installed > generation);
+    let revision = f.catalog.read(TIMEOUT).await?.revision();
+    converge(&rx, &before, total, revision, services)
+        .await
+        .context("after voter rotation")?;
+    ensure!(voter.observe_node(TIMEOUT).await?.fleet_boot.as_ref() == Some(&original));
+    // The observer issues commands across both namespaces. Authorize just
+    // that verified endpoint on the other voters and the prospective spare.
+    // Foca membership and a consensus seat confer no application permission.
+    let origin = &cluster.peers[index];
+    for (i, host) in cluster.hosts.iter().enumerate() {
+        if i == index {
+            continue;
+        }
+        inspect_current(host, origin.node, revision).await?;
+        for history in histories {
+            let operator = RaftCellsOperator::new(host);
+            operator.grant_command_origin(NamespaceCommandOrigin {
+                cluster: history.cluster,
+                namespace: history.namespace,
+                revision: 1,
+                peer: origin.clone(),
+            })?;
+            operator.grant_query_origin(NamespaceQueryOrigin {
+                cluster: history.cluster,
+                namespace: history.namespace,
+                revision: 1,
+                peer: origin.clone(),
+            })?;
+        }
+    }
+    // Exercise forwarding to the other leader before losing it.
+    let obsolete = (leader(&cluster.hosts[..3], cluster.history).await? + 1) % 3;
+    let obsolete = if obsolete == index {
+        (obsolete + 1) % 3
+    } else {
+        obsolete
+    };
+    move_leader(&cluster.hosts[..3], second, obsolete).await?;
+    let adapter = Catalog::new(
+        f.store.clone(),
+        CatalogOptions {
+            prefix: "managed/".into(),
+            ..Default::default()
+        },
+    )?;
+    let second_directory = RangeDirectory::new(
+        adapter
+            .existing_namespace(f.additional_namespaces[0].namespace.clone())
+            .await?,
+        DirectoryLimits::default(),
+    )?;
+    let directories = vec![cluster.directory.clone(), second_directory];
+    let mut seeds = Vec::new();
+    for (number, history) in histories.iter().enumerate() {
+        let seed = Box::pin(seed_group(
+            &cluster.hosts,
+            *history,
+            2,
+            2 * (number + 1) as u64,
+        ))
+        .await
+        .with_context(|| format!("seed managed group {number}"))?;
+        for (i, previous) in seed.receipts.iter().enumerate() {
+            let cell = observer.cell(seed.cells[i].clone())?;
+            let mut options = CommandOptions::new(previous.id, seed.retry);
+            options.durability = Durability::S3;
+            let durable = cell
+                .command(
+                    &cell.contract("Add")?,
+                    [7i64, 11][i].to_be_bytes().to_vec(),
+                    options,
+                )
+                .await?;
+            ensure!(
+                durable.result == previous.result
+                    && durable.version == previous.version
+                    && durable.durability == Durability::S3
+            );
+        }
+        seeds.push(seed);
+    }
+    if fallback {
+        let observed = voter.discovery(None, 1)?.context("rotated owner")?;
+        ensure!(
+            observed.mode == RaftDiscoveryMode::ObserveOnly && observed.suppressed_refreshes > 0
+        );
+        tokio::time::timeout(
+            TIMEOUT * 3,
+            futures_util::future::try_join_all(
+                before
+                    .iter()
+                    .map(|m| m.set_mode(RaftDiscoveryMode::TargetedOnly)),
+            ),
+        )
+        .await??;
+        for monitor in &before {
+            suspended(monitor, revision)?;
+        }
+        ensure!(voter.observe_node(TIMEOUT).await?.fleet_boot.as_ref() == Some(&original));
+        // Ensure the listener was actually released. A failed rebind
+        // must leave the owner suspended without consuming a generation.
+        let endpoint = rx
+            .borrow()
+            .1
+            .participants()
+            .find(|(id, _)| id.bytes() == original.node)
+            .context("voter advertisement")?
+            .1
+            .address;
+        let occupied = tokio::net::TcpListener::bind(endpoint).await?;
+        ensure!(voter
+            .set_discovery_mode(RaftDiscoveryMode::Active)
+            .await
+            .is_err());
+        let paused = voter.discovery(None, 1)?.context("suspended voter")?;
+        ensure!(paused.mode == RaftDiscoveryMode::TargetedOnly && paused.generation == installed);
+        drop(occupied);
+        eprintln!("all {total} Foca listeners suspended before loss");
+    }
+    // Lose a follower of the first group and the leader of the second.
+    // Both histories must regain RF3 before the one boot can be removed.
+    ensure!(leader(&cluster.hosts[..3], second).await? == obsolete);
+    ensure!(leader(&cluster.hosts[..3], cluster.history).await? != obsolete);
+    let boot = RaftCellsOperator::new(&cluster.hosts[obsolete])
+        .observe_node(TIMEOUT)
+        .await?
+        .fleet_boot
+        .context("lost boot")?;
+    let failed = cluster.hosts.remove(obsolete);
+    let node = cluster.nodes.remove(obsolete);
+    let stopped = node.shutdown(ShutdownMode::Preserve).await;
+    let report = RaftCellsOperator::new(&failed).close().await?;
+    ensure!(matches!(stopped?, NodeOutcome::Stopped(_)));
+    ensure!(report.groups_total == 2);
+    let replay = tempfile::tempdir()?;
+    let verifier = fixture::verifier::open(f, replay.path(), false, Default::default()).await?;
+    let platform = Arc::new(Platform {
+        // The large roster must trigger witness admission on its own.
+        cross_zone: managed_total <= 64,
+        catalog: f.catalog.clone(),
+        directories: directories.clone(),
+        boot: boot.clone(),
+        stopped: failed,
+        hold: AtomicBool::new(false),
+        active: Arc::new(AtomicUsize::new(0)),
+        entered: tokio::sync::Notify::new(),
+        contexts: Mutex::new(Vec::new()),
+    });
+    let inputs = Arc::new(Inputs {
+        hosts: cluster.hosts.clone(),
+        directories,
+        histories: histories.to_vec(),
+        failed: boot.clone(),
+        calls: AtomicUsize::new(0),
+        closed_evidence: (managed_total <= 64).then(Default::default),
+    });
+    let renewal = (total == 8 && !fallback).then(|| {
+        Arc::new(RenewDuringAdmission {
+            platform: platform.clone(),
+            owner: monitors[0].clone(),
+            admissions: AtomicUsize::new(0),
+        })
+    });
+    let worker = if let Some(race) = &renewal {
+        start(&f.catalog, &observer, &inputs, race, &verifier).await?
+    } else {
+        start(&f.catalog, &observer, &inputs, &platform, &verifier).await?
+    };
+    let completed = async {
+        wait(&worker, |status| {
+            status.failure_detection.as_ref().is_some_and(|view| {
+                view.nodes.len() == managed_total - 1
+                    && view.nodes.iter().filter(|n| n.active).count() == 3
+                    && view
+                        .nodes
+                        .iter()
+                        .filter(|n| !n.active)
+                        .all(|n| n.sample_age_ms.is_none())
+                    && view.witness_target.as_ref() == Some(&boot)
+                    && view.witness_failures >= 3
+                    && view
+                        .witness_boot
+                        .as_ref()
+                        .is_some_and(|other| other.node != original.node && other.node != boot.node)
+            })
+        })
+        .await?;
+        ensure!(platform.contexts.lock().unwrap().is_empty());
+        wait(&worker, |status| {
+            status.failure_recovery.as_ref().is_some_and(|r| {
+                r.phase == FleetFailureRecoveryPhase::Removed
+                    && r.removed_revision.is_some()
+                    && r.verified_histories == 2
+                    && r.total_histories == 2
+            })
+        })
+        .await
+    }
+    .await;
+    worker.shutdown().await;
+    completed.with_context(|| format!("controller host closed={}", voter.is_closed()))?;
+    if let Some(race) = renewal {
+        ensure!(race.admissions.load(Ordering::Acquire) == 1);
+    }
+    if let Some(attempts) = &inputs.closed_evidence {
+        let attempts = attempts.lock().unwrap();
+        ensure!(inputs.calls.load(Ordering::Acquire) >= 3);
+        ensure!(attempts.len() == 2 && attempts.values().all(|n| *n >= 2));
+    }
+    ensure!(
+        platform.active.load(Ordering::Acquire) == 0 && inputs.calls.load(Ordering::Acquire) >= 2
+    );
+    let context = platform
+        .contexts
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .context("no confirmed isolation")?;
+    let cut = f.catalog.read(TIMEOUT).await?;
+    let receipt = f
+        .catalog
+        .isolated_removal_receipt(&cut, context.operation(), TIMEOUT)
+        .await?
+        .context("terminal removal")?;
+    ensure!(
+        receipt.node() == boot.node
+            && receipt.candidate_digest() != [0; 32]
+            && receipt.isolation_digest() != [0; 32]
+    );
+    ensure!(
+        f.catalog.pending_movements(&cut, TIMEOUT).await?.is_empty()
+            && f.catalog
+                .pending_reservations(&cut, TIMEOUT)
+                .await?
+                .is_empty()
+    );
+    let expected: Vec<_> = (1..=4).filter(|id| *id != obsolete as u64 + 1).collect();
+    // Removing a host compacts the fixture vector. Raft member IDs remain
+    // stable, including the replacement's original ID of four.
+    ensure!(cluster.hosts.len() == expected.len());
+    for (history, seed) in histories.into_iter().zip(&seeds) {
+        let current = fixture::movement::current_leader(&cluster.hosts, &expected, history).await?;
+        let primary = &cluster.hosts[current];
+        let proof = RaftCellsOperator::new(primary)
+            .group(history)?
+            .quorum_membership(TIMEOUT)
+            .await?;
+        let mut voters = proof.configuration().voters.clone();
+        voters.sort_unstable();
+        ensure!(
+            voters == expected
+                && proof.configuration().voters_outgoing.is_empty()
+                && proof.configuration().learners.is_empty()
+        );
+        fixture::movement::verify_cells(&observer, seed, 2).await?;
+    }
+    let inventory = f
+        .catalog
+        .check_inventory(&cut, &platform.directories, TIMEOUT)
+        .await?;
+    ensure!(inventory.histories() == 2);
+    eprintln!("verified two repaired RF3 groups, four cell receipts and terminal removal");
+    monitors.extend(cluster.hosts.iter().map(RaftCells::discovery_monitor));
+    let mut required_revision = receipt.applied_revision();
+    if fallback {
+        // The safety poll must still invalidate the removed boot on every
+        // owner while all Foca transport, timers and hints are absent.
+        tokio::time::timeout(TIMEOUT * 6, async {
+            while !monitors.iter().all(|m| m.loopback_current(cut.revision())) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .context("targeted safety polls after removal")?;
+        for monitor in &monitors {
+            suspended(monitor, receipt.applied_revision())?;
+            let page = monitor.page(None, 1)?.context("post-removal trust")?;
+            ensure!(page.eligible_peers + page.remote_participants == total - 2);
+        }
+        // Stagger generation changes and require each new publisher to
+        // have observed its predecessor before submitting the next CAS.
+        // An automatic rejoin can advance the catalog twice between
+        // polls. Check the entire verified predecessor cut in that case.
+        let mut previous = monitors[0].loopback_trust().context("removal cut")?;
+        ensure!(previous.revision() == cut.revision());
+        let mut skipped = 0usize;
+        for (index, monitor) in monitors.iter().rev().enumerate() {
+            let prior = monitor.page(None, 1)?.context("suspended owner")?;
+            tokio::time::timeout(TIMEOUT * 6, async {
+                loop {
+                    if let Some(next) = monitor.loopback_trust() {
+                        if next.revision() >= previous.revision() {
+                            next.check_successor(&previous)?;
+                            skipped += usize::from(next.revision() > previous.revision());
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                monitor.set_mode(RaftDiscoveryMode::Active).await
+            })
+            .await
+            .with_context(|| {
+                let state = monitor.page(None, 1).ok().flatten()
+                    .map(|p| (p.phase, p.observed_revision, p.trust_age_ms, p.generation));
+                format!("rejoin timeout at owner {index} after revision {}, phase/revision/age/generation {state:?}", previous.revision())
+            })??;
+            let page = monitor.page(None, 1)?.context("rejoined owner")?;
+            ensure!(
+                page.mode == RaftDiscoveryMode::Active
+                    && page.generation == prior.generation + 1
+                    && page.last_renewal.as_deref() == Some("resume")
+                    && page.automatic_renewals == prior.automatic_renewals
+            );
+            let published = monitor.loopback_trust().context("published successor")?;
+            ensure!(
+                published.revision() >= page.observed_revision
+                    && page.observed_revision > previous.revision()
+            );
+            published.check_successor(&previous)?;
+            previous = published;
+            if index % 100 == 0 {
+                eprintln!("resumed {} of {} owners", index + 1, monitors.len());
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        required_revision = previous.revision();
+        eprintln!("resumed all survivors, {skipped} publishers observed a later verified revision");
+        let observation = voter.observe_node(TIMEOUT).await.with_context(|| {
+            let status = voter
+                .discovery(None, 1)
+                .ok()
+                .flatten()
+                .map(|page| (page.phase, page.observed_revision, page.trust_age_ms));
+            format!(
+                "after resume, voter closed={}, phase/revision/age {status:?}",
+                voter.is_closed()
+            )
+        })?;
+        ensure!(observation.fleet_boot.as_ref() == Some(&original));
+    }
+    converge(&rx, &monitors, total - 1, required_revision, services)
+        .await
+        .context("after isolated removal")?;
+    for host in &cluster.hosts {
+        let op = RaftCellsOperator::new(host);
+        let page = op.discovery(None, 1)?.context("survivor discovery")?;
+        ensure!(
+            page.fresh
+                && page.eligible_peers + page.remote_participants == total - 2
+                && page.observed_peers == page.eligible_peers
+        );
+        ensure!(op.observe_node(TIMEOUT).await?.node.groups == 2);
+    }
+    Ok(())
+}
+
+fn suspended(monitor: &Monitor, revision: u64) -> Result<()> {
+    let page = monitor.page(None, 1)?.context("suspended owner")?;
+    ensure!(
+        page.mode == RaftDiscoveryMode::TargetedOnly
+            && page.phase == "suspended"
+            && page.observed_peers == 0
+            && page.exchange_age_ms.is_none()
+            && page.observed_revision >= revision
+            && monitor.next_probe().is_none()
+    );
+    Ok(())
+}
+
+// Run after joining the independent gossip workers. Keep the pre-failure
+// trust cut to exercise readers that missed isolation, removal and enrollments.
+async fn replace_after_removal(
+    catalog: &cellule::raft::hosting::FleetCatalog,
+    auth: &crate::raft::fleet_catalog::FleetHostAuthorization,
+    before: crate::raft::fleet_catalog::FleetTrustSnapshot,
+    spec: cellule::raft::hosting::FleetNodeSpec,
+) -> Result<()> {
+    use cellule::raft::hosting::FleetNodeState;
+    use cellule::raft::verification::{FleetChange, FleetMutation, FleetTable};
+    let reader = auth.trust_reader();
+    let current = reader.refresh(Some(&before), TIMEOUT).await?;
+    current.check_successor(&before)?;
+    let count = before.nodes().len();
+    ensure!(current.nodes().len() + 1 == count);
+    let lost = before
+        .nodes()
+        .iter()
+        .find(|host| current.node(host.node()).is_none())
+        .context("terminal node still occupies a slot")?;
+    let boot = lost.boot_binding()?;
+    let mut cut = catalog.read(TIMEOUT).await?;
+    let key = hex::encode(boot.node);
+    let tombstone = catalog
+        .get(&cut, FleetTable::Nodes, &key, TIMEOUT)
+        .await?
+        .context("permanent node")?;
+    ensure!(
+        catalog
+            .describe_node(&cut, lost.node(), TIMEOUT)
+            .await?
+            .state
+            == FleetNodeState::Removed
+    );
+    ensure!(catalog
+        .authorize_host(&cut, lost.node(), TIMEOUT)
+        .await
+        .is_err());
+    let erase = FleetMutation {
+        id: 65000u128.to_be_bytes(),
+        operation: 66000u128.to_be_bytes(),
+        principal: "test".to_owned(),
+        expected_revision: cut.revision(),
+        changes: vec![FleetChange {
+            table: FleetTable::Nodes,
+            key: key.clone(),
+            value: None,
+        }],
+    };
+    ensure!(matches!(
+        catalog.commit(&cut, &erase, TIMEOUT).await,
+        Err(FleetCatalogError::Conflict)
+    ));
+    let standby = |n: u128| -> Result<_> {
+        let mut spec = spec.clone();
+        spec.node = NodeId::new(n.to_be_bytes())?;
+        spec.disk = DiskLineage::new(n.to_be_bytes())?;
+        spec.physical_host = IncarnationId::new(n.to_be_bytes())?;
+        spec.storage_instance = Some(EngineInstanceId::new(n.to_be_bytes())?);
+        spec.label = format!("replacement-{n}");
+        Ok(spec)
+    };
+    for i in 0..3u128 {
+        let mut duplicate = standby(70000 + i)?;
+        match i {
+            0 => duplicate.node = lost.node(),
+            1 => duplicate.disk = lost.disk(),
+            _ => duplicate.storage_instance = lost.storage_instance(),
+        }
+        let mut req = request(1, cut.revision());
+        req.id = (71000 + i).to_be_bytes();
+        req.operation = (72000 + i).to_be_bytes();
+        ensure!(matches!(
+            catalog.reserve_node(&cut, &req, &duplicate, TIMEOUT).await,
+            Err(FleetCatalogError::Conflict)
+        ));
+        ensure!(matches!(
+            catalog.register_node(&cut, &req, &duplicate, TIMEOUT).await,
+            Err(FleetCatalogError::Conflict)
+        ));
+    }
+    ensure!(catalog.read(TIMEOUT).await?.revision() == cut.revision());
+    let limit = cellule_logic::raft_fleet::MAX_FLEET_NODES;
+    // Exercise a short replacement on the small live test and cross the
+    // previous permanent-record ceiling in the large managed trial.
+    let additions = if count == 1000 { limit + 1 - count } else { 1 };
+    for n in 0..additions as u128 {
+        let replacement = standby(80000 + n)?;
+        let mut req = request(1, cut.revision());
+        req.id = (90000 + n).to_be_bytes();
+        req.operation = (100000 + n).to_be_bytes();
+        let added = catalog
+            .register_node(&cut, &req, &replacement, TIMEOUT)
+            .await?;
+        cut = added.snapshot;
+        let replay = catalog
+            .register_node(&cut, &req, &replacement, TIMEOUT)
+            .await?;
+        ensure!(replay.applied_revision == added.applied_revision);
+        if n == 0 {
+            let host = catalog
+                .authorize_host(&cut, replacement.node, TIMEOUT)
+                .await?;
+            let (_, old) = before
+                .discovery_for(lost)
+                .context("retired discovery leaf")?;
+            ensure!(!current.revoked(old.certificate));
+            let signer = crate::peer_probe::PeerProbeSigner::generate();
+            ensure!(matches!(
+                host.bind_boot(
+                    replacement.storage_instance.unwrap(),
+                    ProcessGeneration::new([95; 16])?,
+                    ProposalId::new([96; 16])?,
+                    signer.public_key_bytes(),
+                    Some(old),
+                    TIMEOUT
+                )
+                .await,
+                Err(FleetCatalogError::Conflict)
+            ));
+            ensure!(catalog.read(TIMEOUT).await?.revision() == cut.revision());
+            eprintln!("verified permanent discovery certificate reservation after removal");
+        }
+        ensure!(
+            catalog
+                .authorize_host(&cut, replacement.node, TIMEOUT)
+                .await?
+                .state()
+                == FleetNodeState::Registered
+        );
+    }
+    if count == 1000 {
+        let mut req = request(1, cut.revision());
+        req.id = 110000u128.to_be_bytes();
+        ensure!(matches!(
+            catalog
+                .register_node(&cut, &req, &standby(120000)?, TIMEOUT)
+                .await,
+            Err(FleetCatalogError::Limit)
+        ));
+    }
+    let next = reader.refresh(Some(&before), TIMEOUT).await?;
+    next.check_successor(&before)?;
+    let cold = reader.independent().refresh(None, TIMEOUT).await?;
+    cold.check_successor(&next)?;
+    ensure!(next.node(lost.node()).is_none() && next.nodes().len() == count - 1 + additions);
+    ensure!(catalog.get(&cut, FleetTable::Nodes, &key, TIMEOUT).await? == Some(tombstone));
+    eprintln!(
+        "verified {} roster slots after {} lifetime registrations, with permanent identity claims",
+        next.nodes().len(),
+        count + additions
+    );
+    Ok(())
+}

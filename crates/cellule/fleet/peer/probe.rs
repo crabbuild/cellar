@@ -60,6 +60,12 @@ impl PeerProbeSigner {
         self.key.sign(&payload).to_bytes()
     }
 
+    pub(crate) fn discovery_signature(&self, digest: [u8; 32]) -> [u8; 64] {
+        let mut payload = b"cellule-foca-renewal-1\0".to_vec();
+        payload.extend_from_slice(&digest);
+        self.key.sign(&payload).to_bytes()
+    }
+
     pub fn respond(
         &self,
         node: &str,

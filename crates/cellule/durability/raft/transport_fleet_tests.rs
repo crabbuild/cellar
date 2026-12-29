@@ -168,6 +168,14 @@ async fn rooted_trust_rejects_unenrolled_views_and_changed_pins() -> anyhow::Res
         Err(TransportError::StalePeer)
     );
     let publisher = Publisher::new(peer(2)?).await?;
+    assert!(fixture
+        .transport
+        .observed_peer(publisher.peer.node)?
+        .is_none());
+    assert!(!fixture
+        .transport
+        .directory_targets()?
+        .contains(&publisher.peer.node));
     let view = publisher.view().await?;
     assert_eq!(
         fixture
@@ -209,6 +217,14 @@ async fn rooted_trust_rejects_unenrolled_views_and_changed_pins() -> anyhow::Res
     .await?;
     let next = authorization.trust_snapshot(TIMEOUT).await?;
     fixture.transport.install_fleet_trust(next.clone())?;
+    assert!(fixture
+        .transport
+        .observed_peer(publisher.peer.node)?
+        .is_none());
+    assert!(fixture
+        .transport
+        .directory_targets()?
+        .contains(&publisher.peer.node));
     let registration = publisher
         .namespace
         .register_node_storage(&fixture.log, TIMEOUT)
@@ -221,7 +237,15 @@ async fn rooted_trust_rejects_unenrolled_views_and_changed_pins() -> anyhow::Res
     fixture
         .transport
         .accept_node_view(view.clone(), &publisher.peer)?;
+    assert!(!fixture
+        .transport
+        .directory_targets()?
+        .contains(&publisher.peer.node));
     fixture.transport.grant_query_origin(query)?;
+    assert!(fixture
+        .transport
+        .directory_targets()?
+        .contains(&publisher.peer.node));
     let same = authorization.refresh_trust(Some(&next), TIMEOUT).await?;
     fixture.transport.install_fleet_trust(same)?;
     assert_eq!(
@@ -281,6 +305,7 @@ async fn inspection_endpoint_discovery_refuses_unknown_and_superseded_callers() 
         publisher.peer.process,
         ProposalId::new([31; 16])?,
         crate::peer_probe::PeerProbeSigner::from_secret([61; 32]).public_key_bytes(),
+        None,
         TIMEOUT,
     )
     .await?;
@@ -579,6 +604,7 @@ async fn rooted_boot_refresh_restores_only_retained_routes() -> anyhow::Result<(
         publisher.peer.process,
         cellule_logic::consensus::ProposalId::new([21; 16])?,
         join_key,
+        None,
         TIMEOUT,
     )
     .await?;
@@ -626,6 +652,7 @@ async fn rooted_boot_refresh_restores_only_retained_routes() -> anyhow::Result<(
             publisher.peer.process,
             cellule_logic::consensus::ProposalId::new([22; 16])?,
             join_key,
+            None,
             TIMEOUT,
         )
         .await?;

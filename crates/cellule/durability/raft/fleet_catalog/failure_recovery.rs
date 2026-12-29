@@ -11,6 +11,7 @@ impl FleetCatalog {
         snapshot: &FleetSnapshot,
         mutation: &FleetMutation,
         authority: resources::Authority,
+        restore: Option<[u8; 32]>,
     ) -> Result<()> {
         for change in &mutation.changes {
             if change.table == FleetTable::Policy && change.key == disruption::SLOT_KEY {
@@ -20,6 +21,7 @@ impl FleetCatalog {
                     {
                         if record.failure_boot().is_some()
                             && authority != resources::Authority::FailureAdmission
+                            && restore != Some(hash(bytes))
                         {
                             return Err(FleetCatalogError::Invalid(
                                 "owned failure admission required",
@@ -75,6 +77,14 @@ impl FleetCatalog {
                 }
             }
             if change.table == FleetTable::Policy && change.key == disruption::SLOT_KEY {
+                // Only an admitted stable child may temporarily replace this
+                // exact slot. The admission checks the committed isolation
+                // proof and next_disruption compares the predecessor digest.
+                if authority == resources::Authority::ManagedStableRecovery
+                    && change.value.is_some()
+                {
+                    continue;
+                }
                 // Only terminal node removal may release this slot. Timeout,
                 // service shutdown and operator cancellation cannot undo a
                 // platform action whose response may have been lost.

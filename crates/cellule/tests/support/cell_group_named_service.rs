@@ -3,9 +3,8 @@
 //! Managed group activation, grants and retained restart for named services.
 use super::*;
 use cellule::raft::hosting::{
-    Catalog, CatalogOptions, CellGroupBirthSpec, CellRange, DirectoryLimits, InitialMember,
     LogOpenMode, NamespaceCommandOrigin, NamespaceQueryOrigin, NodeRaft, RaftCellsOperator,
-    RaftManagedFirstGroupRequest, RaftPerformanceSnapshot, RouteEpoch,
+    RaftPerformanceSnapshot,
 };
 
 pub async fn activate(cluster: &ManagedCluster, archive_name: &str) -> Result<GroupHistory> {
@@ -25,90 +24,13 @@ pub async fn activate_at(
     archive_name: &str,
     index: usize,
 ) -> Result<GroupHistory> {
-    let fixture = &cluster.fixtures[0];
-    let declaration = &fixture.additional_namespaces[index];
-    let adapter = Catalog::new(
-        fixture.store.clone(),
-        CatalogOptions {
-            prefix: "managed/".into(),
-            ..Default::default()
-        },
-    )?;
-    let standby = fixture
-        .catalog
-        .observe_managed_standby(&adapter, declaration, DirectoryLimits::default(), TIMEOUT)
-        .await?;
-    let history = GroupHistory {
-        cluster: declaration.namespace.cluster,
-        namespace: declaration.namespace.namespace,
-        group: GroupId::new([u8::try_from(181 + 2 * index)?; 16])?,
-        incarnation: IncarnationId::new([u8::try_from(182 + 2 * index)?; 16])?,
-    };
-    let cut = fixture.catalog.read(TIMEOUT).await?;
-    let reserved = fixture
-        .catalog
-        .reserve_managed_first_group(
-            &adapter,
-            declaration,
-            RaftManagedFirstGroupRequest {
-                reservation: managed_fixture::request(
-                    u8::try_from(210 + 2 * index)?,
-                    cut.revision(),
-                ),
-                standby,
-                publication: ProposalId::new([u8::try_from(183 + index)?; 16])?,
-                group: CellGroupBirthSpec {
-                    history,
-                    range: CellRange::all(),
-                    epoch: RouteEpoch::new(1)?,
-                    creation: ProposalId::new([u8::try_from(184 + index)?; 16])?,
-                    voters: cluster
-                        .fixtures
-                        .iter()
-                        .enumerate()
-                        .map(|(index, fixture)| {
-                            Ok(InitialMember {
-                                member: MemberId::new(index as u64 + 1)?,
-                                node: fixture.spec.node,
-                            })
-                        })
-                        .collect::<Result<_>>()?,
-                    learners: vec![],
-                },
-            },
-            DirectoryLimits::default(),
-            TIMEOUT,
-        )
-        .await
-        .with_context(|| format!("reserve named service group {index}"))?;
-    let cut = fixture.catalog.read(TIMEOUT).await?;
-    let authorization = fixture
-        .catalog
-        .publish_managed_first_group(
-            &reserved,
-            &managed_fixture::request(u8::try_from(211 + 2 * index)?, cut.revision()),
-            TIMEOUT,
-        )
-        .await
-        .with_context(|| format!("publish named service group {index}"))?;
-    let mut database_fixture = fixture.clone();
-    database_fixture.declaration = declaration.clone();
-    let intent_root = cluster.roots[0].path().join(archive_name);
-    let filesystem = fixture.filesystem.clone();
-    let directory = intent_root.clone();
-    fixture
-        .domain
-        .blocking(move || {
-            cellule_ltx::host::create_dir_all_durable(filesystem.as_ref(), &directory)
-        })?
-        .await??;
-    managed_fixture::archives::initialize(&database_fixture, &adapter, history, &intent_root)
-        .await?;
-    for host in &cluster.hosts {
-        RaftCellsOperator::new(host)
-            .activate_managed_initial_group(authorization.clone(), TIMEOUT)
-            .await?;
-    }
+    let history = managed_fixture::activate_additional_group(
+        cluster,
+        archive_name,
+        index,
+        cluster.hosts.len(),
+    )
+    .await?;
     grant(cluster).await?;
     managed_fixture::leader(&cluster.hosts, history).await?;
     Ok(history)

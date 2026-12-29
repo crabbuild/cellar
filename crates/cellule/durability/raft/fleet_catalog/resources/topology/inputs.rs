@@ -17,9 +17,9 @@ pub(super) fn validate(
     request: &FleetTopologyRequest,
 ) -> Result<Validated> {
     if request.nodes.is_empty()
-        || request.nodes.len() > 64
+        || request.nodes.len() > cellule_logic::raft_fleet::MAX_FLEET_NODES
         || request.keep.is_empty()
-        || request.keep.len() > 64
+        || request.keep.len() > cellule_logic::raft_fleet::MAX_FLEET_NODES
         || request.histories.len() > HISTORY_LIMIT as usize
     {
         return Err(FleetCatalogError::Limit);
@@ -126,120 +126,133 @@ impl FleetTopologyVerification {
                         && (row.parked_retired_source() || !row.in_configuration())
             })
         };
-        for node in &self.nodes {
-            let original = node
-                .physical
-                .inventory
-                .as_ref()
-                .ok_or(FleetCatalogError::InventoryIncomplete)?;
-            if !known(original) {
-                return Err(FleetCatalogError::InventoryIncomplete);
-            }
-            let observed = RaftCellsOperator::new(&self.observer)
-                .inspect_peer_physical_inventory(
-                    node.host.node(),
-                    self.snapshot.revision(),
-                    deadline.remaining()?,
-                )
-                .await
-                .map_err(FleetCatalogError::Observation)?;
-            check_node(&node.host, &node.capacity, &observed)?;
-            if !observed.inventory.as_deref().is_some_and(&known)
-                || identity_digest(&observed)? != identity_digest(&node.physical)?
-            {
-                return Err(FleetCatalogError::Conflict);
-            }
-            let now = catalog.resource_now()?;
-            let started = now
-                .checked_sub(observed.sample_age_ms)
-                .ok_or(FleetCatalogError::Unconfirmed)?;
-            catalog.require_resource_age(started)?;
-            oldest = oldest.min(started);
-            let physical = catalog
+        for batch in self.nodes.chunks(probe_width(self.nodes.len())) {
+            let floors = catalog
                 .run(deadline.remaining()?, async {
                     if catalog.inner.current().await?.token != self.snapshot.token {
                         return Err(FleetCatalogError::Conflict);
                     }
-                    let qualified = &node.capacity;
-                    let view = &observed.view;
-                    Ok(node
-                        .resources
-                        .attestation
-                        .used
-                        .high_water(FleetResourceBounds {
-                            engine_slots: view.node.groups,
-                            durable_bytes: view
-                                .node
-                                .reserved_bytes
-                                .max(qualified.used_durable_bytes),
-                            memory_bytes: view
-                                .startup_bounds
-                                .bounded_buffer_bytes
-                                .max(qualified.used_memory_bytes),
-                        })
-                        .high_water(
-                            catalog
-                                .admission_floor(&self.snapshot, &node.resources.attestation)
-                                .await?,
-                        ))
+                    futures_util::future::try_join_all(batch.iter().map(|node| {
+                        catalog.admission_floor(&self.snapshot, &node.resources.attestation)
+                    }))
+                    .await
                 })
                 .await?;
-            let view = &observed.view;
-            let limits = &view.startup_bounds;
-            let qualified = &node.capacity;
-            transcript.update(
-                serde_json::to_vec(&node.resources.attestation)
-                    .map_err(|_| FleetCatalogError::Limit)?,
-            );
-            transcript.update(
-                serde_json::to_vec(&node.resources.reserve)
-                    .map_err(|_| FleetCatalogError::Limit)?,
-            );
-            transcript.update(serde_json::to_vec(&physical).map_err(|_| FleetCatalogError::Limit)?);
-            result.push(TopologyNode {
-                ledger: LedgerSnapshot {
-                    scope: super::super::admission::capacity_scope(
-                        catalog,
-                        &node.resources.attestation,
-                    )?,
-                    policy: LedgerPolicy {
-                        capacity: Resources {
-                            engine_slots: u64::from(
-                                qualified
-                                    .engine_slots
-                                    .min(view.node.profile.group_capacity)
-                                    .min(limits.host_groups)
-                                    .min(limits.consensus_groups)
-                                    .min(limits.engine_groups),
-                            ),
-                            durable_bytes: qualified
-                                .durable_bytes
-                                .min(view.node.profile.byte_capacity),
-                            memory_bytes: qualified.memory_bytes,
-                        },
-                        reserve: node.resources.reserve.resources(),
-                        max_active_moves: MAX_MOVES as u32,
-                        max_sample_age_ms: MAX_SAMPLE_AGE_MS,
-                    },
-                    sample: PhysicalSample {
+            let responses =
+                futures_util::future::join_all(batch.iter().zip(floors).map(|(node, floor)| {
+                    let known = &known;
+                    async move {
+                        let original = node
+                            .physical
+                            .inventory
+                            .as_ref()
+                            .ok_or(FleetCatalogError::InventoryIncomplete)?;
+                        if !known(original) {
+                            return Err(FleetCatalogError::InventoryIncomplete);
+                        }
+                        let observed = RaftCellsOperator::new(&self.observer)
+                            .inspect_peer_physical_inventory(
+                                node.host.node(),
+                                self.snapshot.revision(),
+                                deadline.remaining()?,
+                            )
+                            .await
+                            .map_err(FleetCatalogError::Observation)?;
+                        check_node(&node.host, &node.capacity, &observed)?;
+                        if !observed.inventory.as_deref().is_some_and(&known)
+                            || identity_digest(&observed)? != identity_digest(&node.physical)?
+                        {
+                            return Err(FleetCatalogError::Conflict);
+                        }
+                        let now = catalog.resource_now()?;
+                        let started = now
+                            .checked_sub(observed.sample_age_ms)
+                            .ok_or(FleetCatalogError::Unconfirmed)?;
+                        catalog.require_resource_age(started)?;
+
+                        let qualified = &node.capacity;
+                        let view = &observed.view;
+                        let physical = node
+                            .resources
+                            .attestation
+                            .used
+                            .high_water(FleetResourceBounds {
+                                engine_slots: view.node.groups,
+                                durable_bytes: view
+                                    .node
+                                    .reserved_bytes
+                                    .max(qualified.used_durable_bytes),
+                                memory_bytes: view
+                                    .startup_bounds
+                                    .bounded_buffer_bytes
+                                    .max(qualified.used_memory_bytes),
+                            })
+                            .high_water(floor);
+                        Ok::<_, FleetCatalogError>((node, observed, started, physical))
+                    }
+                }))
+                .await;
+            for response in responses {
+                let (node, observed, started, physical) = response?;
+                oldest = oldest.min(started);
+                let view = &observed.view;
+                let limits = &view.startup_bounds;
+                let qualified = &node.capacity;
+                transcript.update(
+                    serde_json::to_vec(&node.resources.attestation)
+                        .map_err(|_| FleetCatalogError::Limit)?,
+                );
+                transcript.update(
+                    serde_json::to_vec(&node.resources.reserve)
+                        .map_err(|_| FleetCatalogError::Limit)?,
+                );
+                transcript
+                    .update(serde_json::to_vec(&physical).map_err(|_| FleetCatalogError::Limit)?);
+                result.push(TopologyNode {
+                    ledger: LedgerSnapshot {
                         scope: super::super::admission::capacity_scope(
                             catalog,
                             &node.resources.attestation,
                         )?,
-                        sequence: self.snapshot.revision(),
-                        observed_ms: started,
-                        physical: physical.resources(),
+                        policy: LedgerPolicy {
+                            capacity: Resources {
+                                engine_slots: u64::from(
+                                    qualified
+                                        .engine_slots
+                                        .min(view.node.profile.group_capacity)
+                                        .min(limits.host_groups)
+                                        .min(limits.consensus_groups)
+                                        .min(limits.engine_groups),
+                                ),
+                                durable_bytes: qualified
+                                    .durable_bytes
+                                    .min(view.node.profile.byte_capacity),
+                                memory_bytes: qualified.memory_bytes,
+                            },
+                            reserve: node.resources.reserve.resources(),
+                            max_active_moves: MAX_MOVES as u32,
+                            max_sample_age_ms: MAX_SAMPLE_AGE_MS,
+                        },
+                        sample: PhysicalSample {
+                            scope: super::super::admission::capacity_scope(
+                                catalog,
+                                &node.resources.attestation,
+                            )?,
+                            sequence: self.snapshot.revision(),
+                            observed_ms: started,
+                            physical: physical.resources(),
+                        },
+                        reservations: Vec::new(),
+                        complete: true,
                     },
-                    reservations: Vec::new(),
-                    complete: true,
-                },
-                host: hex::encode(node.host.physical_host().bytes()),
-                region: view.node.profile.region.clone(),
-                zone: view.node.profile.zone.clone(),
-                keep: self.keep.contains(&node.host.node()),
-                receives_replicas: node.host.eligibility().receive_replicas
-                    && super::super::admission::registration_room(view, 0)?,
-            });
+                    host: hex::encode(node.host.physical_host().bytes()),
+                    region: view.node.profile.region.clone(),
+                    zone: view.node.profile.zone.clone(),
+                    keep: self.keep.contains(&node.host.node()),
+                    receives_replicas: node.host.eligibility().receive_replicas
+                        && super::super::admission::registration_room(view, 0)?,
+                });
+            }
         }
         transcript.update(b"cellule-topology-final-history-bounds-1");
         for group in &self.groups {

@@ -46,6 +46,13 @@ pub use repair::{
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Authority {
+    NodeReservation,
+    DiscoveryService,
+    ServiceRenewal,
+    TrustRollout,
+    RevokeDiscovery,
+    AutomationHold,
+    Discovery,
     None,
     Admission,
     Completion,

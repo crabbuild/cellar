@@ -84,7 +84,7 @@ impl Registry {
         if let Some(budget) = self.inspection_peers.get(&node) {
             return Ok(budget.clone());
         }
-        if self.inspection_peers.len() >= limit {
+        if self.inspection_peers.len() >= self.metadata_peer_limit(limit) {
             return Err(TransportError::Overloaded);
         }
         let budget = Budget::new(META_BYTES * 2, 2);

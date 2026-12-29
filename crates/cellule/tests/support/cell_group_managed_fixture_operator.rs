@@ -865,3 +865,216 @@ async fn exercise(
     ensure!(cut.revision() == confirmation_revision + 2);
     Ok(f.catalog.authorize_group(&cut, &history, TIMEOUT).await?)
 }
+
+/// Exercise the reader grant and the shipped CLI over the actual admin router.
+pub async fn discovery(
+    fixture: &Fixture,
+    directory: &RangeDirectory,
+    observer: &RaftCells,
+) -> Result<()> {
+    let root = operator_root()?;
+    let cli = open_cli(
+        fixture,
+        directory,
+        root.path(),
+        "discovery-reader",
+        Some(observer),
+    )
+    .await?;
+    let result = async {
+        let status = cli
+            .call(&["discovery", "status"], READER)
+            .await?
+            .success()?;
+        ensure!(status["generation"] == 2 && status["fresh"] == true);
+        ensure!(status["partition"] == 0 && status["partitions"] == 1);
+        ensure!(status["remote_participants"] == 0 && status["eligible_peers"] == 3);
+        ensure!(status["mode"] == "active" && status["suppressed_refreshes"] == 0);
+        ensure!(
+            status["last_renewal"] == "certificate_rotation" && status["automatic_renewals"] == 0
+        );
+        let client = reqwest::Client::builder()
+            .timeout(TIMEOUT)
+            .no_proxy()
+            .build()?;
+        let url = format!("{}/api/v1/fleets/{FLEET}/raft/discovery/metrics", cli.url);
+        ensure!(client.get(&url).send().await?.status().is_client_error());
+        let metrics = client
+            .get(&url)
+            .bearer_auth(READER)
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        for sample in [
+            "trust_fresh 1",
+            "targeted_only 0",
+            "observe_only 0",
+            "suppressed_refreshes_total 0",
+            "partition 0",
+            "partitions 1",
+            "remote_participants 0",
+            "eligible_peers 3",
+            "renewals_total 1",
+            "automatic_renewals_total 0",
+            "recent_exchange 1",
+        ] {
+            ensure!(metrics
+                .lines()
+                .any(|row| row == format!("cellule_raft_discovery_{sample}")));
+        }
+        let count = |key: &str| -> Result<u64> {
+            let prefix = format!("cellule_raft_discovery_{key}_total ");
+            Ok(metrics
+                .lines()
+                .find_map(|line| line.strip_prefix(&prefix))
+                .with_context(|| format!("missing counter {key}"))?
+                .parse()?)
+        };
+        ensure!(count("proposed_refreshes")? > 0);
+        let mut sample_total = 0u64;
+        let mut scrape_total = 0u64;
+        for key in [
+            "inbound_errors",
+            "inbound_timeouts",
+            "outbound_errors",
+            "outbound_timeouts",
+        ] {
+            sample_total += status["connection_failures"][key]
+                .as_u64()
+                .context("connection outcome")?;
+            scrape_total += count(key)?;
+        }
+        ensure!(Some(sample_total) == status["failed_connections"].as_u64());
+        ensure!(scrape_total == count("failed_connections")? && scrape_total >= sample_total);
+        ensure!(!metrics.contains(status["observer"].as_str().context("observer")?));
+        let members = cli
+            .call(&["discovery", "members", "--limit", "1"], READER)
+            .await?
+            .success()?;
+        ensure!(members["members"].as_array().is_some_and(|v| v.len() == 1));
+        let cursor = members["next_cursor"]
+            .as_str()
+            .context("discovery page cursor")?;
+        let next = cli
+            .call(&["discovery", "members", "--cursor", cursor], READER)
+            .await?
+            .success()?;
+        ensure!(next["members"].as_array().is_some_and(|v| v.len() == 2));
+        let diagnosis = cli
+            .call(&["discovery", "diagnose"], READER)
+            .await?
+            .success()?;
+        ensure!(diagnosis["recommendation"].is_string());
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    cli.close().await?;
+    result
+}
+
+pub async fn await_hold(
+    fixture: &Fixture,
+    directory: &RangeDirectory,
+    previous: Option<&str>,
+) -> Result<String> {
+    let (_, control) = control(fixture, directory)?;
+    tokio::time::timeout(TIMEOUT * 6, async {
+        loop {
+            if let Some(hold) = control.status(TIMEOUT).await?.automation_hold {
+                if Some(hold.hold_id.as_str()) != previous {
+                    ensure!(hold.reviewed_revision.is_none());
+                    ensure!(hold.failures[0].node == "05".repeat(16));
+                    ensure!(hold.failures[1].node == "06".repeat(16));
+                    return Ok(hold.hold_id);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .context("waiting for a durable overlapping-failure hold")?
+}
+
+pub async fn review_hold(fixture: &Fixture, directory: &RangeDirectory, id: &str) -> Result<()> {
+    let root = operator_root()?;
+    let cli = open_cli(fixture, directory, root.path(), "hold-reviewer", None).await?;
+    let result = async {
+        let status = cli.call(&["status"], READER).await?.success()?;
+        ensure!(status["automation_hold"]["hold_id"] == id);
+        let client = reqwest::Client::builder()
+            .timeout(TIMEOUT)
+            .no_proxy()
+            .build()?;
+        let url = format!("{}/api/v1/fleets/{FLEET}/raft/status/metrics", cli.url);
+        ensure!(client.get(&url).send().await?.status().is_client_error());
+        let read_metrics = || async {
+            client
+                .get(&url)
+                .bearer_auth(READER)
+                .send()
+                .await?
+                .error_for_status()?
+                .text()
+                .await
+        };
+        let metrics = read_metrics().await?;
+        ensure!(
+            !metrics.contains(id) && metrics.contains("cellule_raft_automation_review_pending 1")
+        );
+
+        let revision = status["observed_revision"].as_u64().context("revision")?;
+        let expected = revision.to_string();
+        let request = "ac".repeat(16);
+        let mut command = [
+            "operation",
+            "review-hold",
+            id,
+            "--request-id",
+            &request,
+            "--expected-revision",
+            &expected,
+        ];
+        ensure!(cli.call(&command, READER).await?.code == 4);
+        let receipt = cli.call(&command, OWNER).await?.success()?;
+        ensure!(receipt["applied_revision"] == revision + 1);
+        ensure!(cli.call(&command, OWNER).await?.success()? == receipt);
+        let different = "ad".repeat(16);
+        command[4] = &different;
+        ensure!(cli.call(&command, OWNER).await?.code != 0);
+        let status = cli.call(&["status"], READER).await?.success()?;
+        let metrics = read_metrics().await?;
+        ensure!(
+            metrics.contains("cellule_raft_automation_held 1")
+                && metrics.contains("cellule_raft_automation_review_pending 0")
+        );
+        ensure!(status["automation_hold"]["reviewed_revision"] == revision + 1);
+        ensure!(status["automation_hold"]["hold_id"] == id);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    cli.close().await?;
+    result
+}
+
+pub async fn await_release(
+    fixture: &Fixture,
+    directory: &RangeDirectory,
+    id: &str,
+    service: &cellule::raft::hosting::FleetMovementService,
+) -> Result<()> {
+    let (_, control) = control(fixture, directory)?;
+    tokio::time::timeout(Duration::from_secs(350), async {
+        loop {
+            ensure!(service.status().running);
+            let Some(hold) = control.status(TIMEOUT).await?.automation_hold else {
+                return Ok(());
+            };
+            ensure!(hold.hold_id == id && hold.reviewed_revision.is_some());
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await
+    .with_context(|| format!("clean window did not complete: {:?}", service.status()))?
+}

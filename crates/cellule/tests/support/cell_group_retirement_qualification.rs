@@ -94,13 +94,7 @@ impl ArchiveCheck {
                 .clone();
             let (refused, attempted) = fault::count_reads(fault::missing_read(
                 key.clone(),
-                fleet.release_managed_transfer_parent_holds(
-                    &retained,
-                    &fresh,
-                    &pool,
-                    &cluster.hosts[3],
-                    TIMEOUT,
-                ),
+                release_holds(&fleet, &retained, &fresh, &pool, &cluster.hosts[3]),
             ))
             .await;
             ensure!(
@@ -116,15 +110,8 @@ impl ArchiveCheck {
             );
             let denied = f.store.denied_prefix_reads.load(Ordering::Acquire);
             *f.store.denied_prefix.lock().unwrap() = Some(ObjectPath::from(key));
-            let unavailable = fleet
-                .release_managed_transfer_parent_holds(
-                    &retained,
-                    &fresh,
-                    &pool,
-                    &cluster.hosts[3],
-                    TIMEOUT,
-                )
-                .await;
+            let unavailable =
+                release_holds(&fleet, &retained, &fresh, &pool, &cluster.hosts[3]).await;
             *f.store.denied_prefix.lock().unwrap() = None;
             ensure!(
                 f.store.denied_prefix_reads.load(Ordering::Acquire) > denied,

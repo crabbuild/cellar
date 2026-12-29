@@ -53,6 +53,8 @@ pub struct NamespaceInspectionOrigin {
 
 #[derive(Clone, Debug)]
 pub struct TransportOptions {
+    /// Concurrent replication pools. Managed node metadata and process
+    /// fences have their own bound covering the full enrolled roster.
     pub max_peers: usize,
     pub max_groups: usize,
     pub max_query_origins: usize,

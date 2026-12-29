@@ -329,7 +329,7 @@ impl FleetCatalog {
             if self.inner.current().await?.token != snapshot.token {
                 return Err(FleetCatalogError::Conflict);
             }
-            let mut node = target.record.clone();
+            let mut node = target.record.as_ref().clone();
             node.activate_capacity(request.action.state())?;
             let node_bytes = encode(NODE_KIND, &node, 4096)?;
             let record = Record {
@@ -421,7 +421,7 @@ impl FleetCatalog {
         if target.state() != record.request.action.state()
             || target.epoch() != record.epoch
             || target.boot_binding()? != record.request.attestation.boot
-            || hash(&encode(NODE_KIND, &target.record, 4096)?) != record.node_digest
+            || hash(&encode(NODE_KIND, target.record.as_ref(), 4096)?) != record.node_digest
         {
             return Err(FleetCatalogError::Conflict);
         }

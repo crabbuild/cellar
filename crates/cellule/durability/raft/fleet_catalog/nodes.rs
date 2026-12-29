@@ -2,9 +2,54 @@
 use super::*;
 use cellule_logic::consensus::{DiskLineage, EngineInstanceId, NodeId, ProposalId};
 use serde::Deserialize;
+use std::collections::BTreeSet;
 
 pub(super) const NODE_KIND: u8 = 47;
-const MAX_NODES: usize = 64;
+
+// One live roster. Only journaled terminal removals leave it.
+const MAX_NODES: usize = cellule_logic::raft_fleet::MAX_FLEET_NODES;
+const NODE_PAGE: usize = 64;
+
+// One compact cache per enrollment client. Its sole authority is the exact
+// immutable table root already verified by this client. Never publish it for
+// an ambiguous write or advance it past an intervening mutation.
+#[derive(Default)]
+pub(super) struct NodeClaims {
+    root: Option<[u8; 32]>,
+    ids: BTreeSet<[u8; 16]>,
+    disks: BTreeSet<[u8; 16]>,
+    engines: BTreeSet<[u8; 16]>,
+    labels: BTreeSet<String>,
+}
+
+impl NodeClaims {
+    // A sole boot mutation can add an engine pin to an existing node.
+    // An intervening mutation invalidates the shortcut.
+    pub(super) fn follow_boot(
+        &mut self,
+        previous: &FleetSnapshot,
+        commit: &FleetCommit,
+        instance: EngineInstanceId,
+    ) {
+        let slot = FleetTable::Nodes.slot();
+        if self.root == previous.head.tables[slot]
+            && previous.revision().checked_add(1) == Some(commit.applied_revision)
+            && commit.snapshot.revision() == commit.applied_revision
+        {
+            self.engines.insert(instance.bytes());
+            self.root = commit.snapshot.head.tables[slot];
+        }
+    }
+
+    fn insert(&mut self, record: &NodeRecord) -> bool {
+        self.ids.insert(record.node)
+            && self.disks.insert(record.disk)
+            && record
+                .storage_instance
+                .is_none_or(|id| self.engines.insert(id))
+            && (record.state == FleetNodeState::Removed || self.labels.insert(record.label.clone()))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FleetNodeState {
@@ -41,7 +86,7 @@ impl FleetNodeState {
         }
     }
 
-    fn permits_boot(self) -> bool {
+    pub(super) fn permits_boot(self) -> bool {
         !matches!(self, Self::Finalizing | Self::Evacuated | Self::Removed)
     }
 }
@@ -102,6 +147,40 @@ fn required_nullable<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
 }
 
 impl NodeRecord {
+    pub(super) fn reservation(&self) -> Result<FleetNodeReservation> {
+        if self.state != FleetNodeState::Registered || self.epoch != 1 || self.boot.is_some() {
+            return Err(FleetCatalogError::Corrupt("reservation state"));
+        }
+        Ok(FleetNodeReservation {
+            id: self.registration,
+            spec: FleetNodeSpec {
+                node: NodeId::new(self.node).map_err(|_| FleetCatalogError::Corrupt("node"))?,
+                disk: self.disk_identity()?,
+                physical_host: IncarnationId::new(self.physical_host)
+                    .map_err(|_| FleetCatalogError::Corrupt("physical host"))?,
+                label: self.label.clone(),
+                server_name: self.server_name.clone(),
+                capability_digest: self.capability_digest,
+                storage_instance: self
+                    .storage_instance
+                    .map(EngineInstanceId::new)
+                    .transpose()
+                    .map_err(|_| FleetCatalogError::Corrupt("storage instance"))?,
+            },
+        })
+    }
+
+    pub(super) fn reservation_claims(&self) -> Vec<String> {
+        let mut keys = vec![
+            format!("disk/{}", hex::encode(self.disk)),
+            format!("label/{}", self.label),
+        ];
+        if let Some(id) = self.storage_instance {
+            keys.push(format!("engine/{}", hex::encode(id)));
+        }
+        keys
+    }
+
     pub(super) fn view(&self) -> super::FleetNodeView {
         super::FleetNodeView {
             node: self.node,
@@ -355,9 +434,10 @@ impl NodeRecord {
 #[derive(Clone)]
 pub struct FleetHostAuthorization {
     pub(super) catalog: FleetCatalog,
-    pub(super) record: NodeRecord,
+    pub(super) record: Arc<NodeRecord>,
     revision: u64,
     node: NodeId,
+    discovery_partition: u16,
     disk: DiskLineage,
     physical_host: IncarnationId,
     cluster: ClusterId,
@@ -375,6 +455,15 @@ impl fmt::Debug for FleetHostAuthorization {
 }
 
 impl FleetHostAuthorization {
+    /// Stable zero-based gossip partition for this registration.
+    pub fn discovery_partition(&self) -> u16 {
+        self.discovery_partition
+    }
+
+    pub(super) fn into_record(self) -> NodeRecord {
+        Arc::unwrap_or_clone(self.record)
+    }
+
     pub(crate) fn same_boot_owner(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.catalog.inner, &other.catalog.inner)
             && self
@@ -425,13 +514,14 @@ impl FleetHostAuthorization {
                 cluster: source.cluster,
                 incarnation: source.incarnation,
                 turn: Mutex::new(()),
+                node_claims: Default::default(),
             }),
         };
         FleetTrustReader { authorization }
     }
 
     /// One current, complete rooted node cut. Process-view objects cannot add
-    /// entries, and removed identities remain in this cut as tombstones.
+    /// entries. Released identities remain in the permanent Nodes table.
     pub(crate) async fn trust_snapshot(&self, timeout: Duration) -> Result<FleetTrustSnapshot> {
         self.refresh_trust(None, timeout).await
     }
@@ -484,46 +574,13 @@ impl FleetHostAuthorization {
         previous: Option<&FleetTrustSnapshot>,
         timeout: Duration,
     ) -> Result<FleetTrustSnapshot> {
-        self.catalog
-            .run(timeout, async {
-                let snapshot = self.catalog.inner.current().await?;
-                let catalog = self.catalog.birth_owner()?.catalog;
-                let root_digest = hash(&encode(HEAD_KIND, &snapshot.head, ROOT_LIMIT)?);
-                if let Some(previous) = previous {
-                    if previous.fleet != self.fleet()
-                        || previous.cluster != self.cluster()
-                        || previous.catalog != catalog
-                    {
-                        return Err(FleetCatalogError::Conflict);
-                    }
-                    if previous.revision == snapshot.revision() {
-                        if previous.root_digest != root_digest {
-                            return Err(FleetCatalogError::Conflict);
-                        }
-                        return Ok(previous.clone());
-                    }
-                }
-                let records = self.catalog.node_records(&snapshot).await?;
-                let nodes = records
-                    .into_iter()
-                    .map(|record| self.catalog.host_record(&snapshot, record))
-                    .collect::<Result<Vec<_>>>()?;
-                let local = nodes
-                    .iter()
-                    .find(|node| node.node == self.node)
-                    .ok_or(FleetCatalogError::Conflict)?;
-                self.require_running_successor(local)?;
-                Ok(FleetTrustSnapshot {
-                    revision: snapshot.revision(),
-                    fleet: self.fleet(),
-                    catalog,
-                    cluster: self.cluster(),
-                    replica_separation: snapshot.replica_separation(),
-                    root_digest,
-                    nodes: nodes.into(),
-                })
-            })
-            .await
+        let verified = self.catalog.base_trust(previous, timeout).await?;
+        self.require_running_successor(
+            verified
+                .node(self.node)
+                .ok_or(FleetCatalogError::Conflict)?,
+        )?;
+        Ok(verified)
     }
 
     pub(crate) fn permits_transport(&self) -> bool {
@@ -680,6 +737,7 @@ impl FleetHostAuthorization {
         let a = &self.record;
         let b = &current.record;
         if a.node != b.node
+            || self.discovery_partition != current.discovery_partition
             || a.disk != b.disk
             || a.physical_host != b.physical_host
             || a.label != b.label
@@ -690,6 +748,18 @@ impl FleetHostAuthorization {
             || a.storage_instance.is_some() && a.storage_instance != b.storage_instance
             || b.epoch < a.epoch
             || a.isolation.is_some() && a.isolation != b.isolation
+        {
+            return Err(FleetCatalogError::Conflict);
+        }
+        Ok(())
+    }
+
+    // Trust readers may skip epochs, but any change requires a new epoch.
+    // A retired node cannot reclaim a label now owned by another node.
+    fn require_trust_successor(&self, current: &Self) -> Result<()> {
+        self.require_successor(current)?;
+        if self.record.epoch == current.record.epoch && self.record != current.record
+            || self.state() == FleetNodeState::Removed && current.state() != FleetNodeState::Removed
         {
             return Err(FleetCatalogError::Conflict);
         }
@@ -708,13 +778,22 @@ impl FleetHostAuthorization {
     }
 }
 
-/// Read-only surface of a separately budgeted metadata adapter.
+/// Separately budgeted metadata adapter with boot-scoped discovery renewal.
 #[derive(Clone)]
 pub(crate) struct FleetTrustReader {
-    authorization: FleetHostAuthorization,
+    pub(super) authorization: FleetHostAuthorization,
 }
 
 impl FleetTrustReader {
+    pub(crate) fn service_reader(&self) -> FleetCatalog {
+        self.independent().authorization.stop_catalog()
+    }
+
+    /// Keep the freshness probe independent of router authorization turns.
+    pub(crate) fn independent(&self) -> Self {
+        self.authorization.trust_reader()
+    }
+
     /// Conservative complete-cut memory envelope shared with directory reads.
     pub(crate) const RESERVATION_BYTES: usize = 4 * 1024 * 1024;
 
@@ -822,13 +901,32 @@ impl FleetTrustReader {
 /// transport available until final removal has resolved membership work.
 #[derive(Clone, Debug)]
 pub(crate) struct FleetTrustSnapshot {
+    pub(crate) discovery_partitions: NonZeroU16,
+    pub(super) service_root: Option<[u8; 32]>,
+    pub(crate) service_count: u32,
+    pub(crate) services: Arc<ServicePartition>,
+    pub(super) partitions: Arc<super::discovery_index::Partitions>,
+    pub(crate) disruption_held: bool,
+    pub(super) revocations: super::revocation::Revocations,
+    pub(crate) rollout: Option<Box<super::trust_rollout::Rollout>>,
     revision: u64,
     fleet: [u8; 16],
     catalog: [u8; 32],
     cluster: ClusterId,
     replica_separation: FleetReplicaSeparation,
-    root_digest: [u8; 32],
+    pub(super) root_digest: [u8; 32],
+    node_root: Option<[u8; 32]>,
+    node_delta: Option<Arc<NodeDelta>>,
+    pub(super) discovery: super::discovery_index::Index,
     nodes: Arc<[FleetHostAuthorization]>,
+}
+
+// Produced only after checking all changed records against this exact
+// immutable predecessor. A lifecycle transition need not change any route.
+#[derive(Debug)]
+struct NodeDelta {
+    from: Option<[u8; 32]>,
+    discovery: Vec<NodeId>,
 }
 
 /// Verified endpoint exclusions only. Configuration and quorum stay in the log.
@@ -868,26 +966,50 @@ impl FleetTrustSnapshot {
     }
 
     pub(crate) fn node(&self, node: NodeId) -> Option<&FleetHostAuthorization> {
-        self.nodes.iter().find(|entry| entry.node == node)
+        self.nodes
+            .binary_search_by_key(&node, |entry| entry.node)
+            .ok()
+            .map(|index| &self.nodes[index])
+    }
+
+    // A reused immutable roster can predate the head. An inspection attests
+    // to the installed head, even when the node index did not change.
+    pub(crate) fn current_authorization(&self, node: NodeId) -> Option<FleetHostAuthorization> {
+        let mut host = self.node(node)?.clone();
+        host.revision = self.revision;
+        Some(host)
+    }
+
+    pub(super) fn changed_bindings(&self, previous: &Self) -> Option<&[NodeId]> {
+        let delta = self.node_delta.as_ref()?;
+        (self.fleet == previous.fleet
+            && self.catalog == previous.catalog
+            && self.cluster == previous.cluster
+            && self.revision > previous.revision
+            && delta.from == previous.node_root)
+            .then_some(delta.discovery.as_slice())
     }
 
     pub(crate) fn check_successor(&self, previous: &Self) -> Result<()> {
         if self.fleet != previous.fleet
             || self.catalog != previous.catalog
             || self.cluster != previous.cluster
+            || self.discovery_partitions != previous.discovery_partitions
             || self.revision < previous.revision
         {
             return Err(FleetCatalogError::Conflict);
         }
-        for old in previous.nodes.iter() {
-            let current = self.node(old.node).ok_or(FleetCatalogError::Conflict)?;
-            old.require_successor(current)?;
-            if old.record.epoch == current.record.epoch && old.record != current.record
-                || old.state() == FleetNodeState::Removed
-                    && current.state() != FleetNodeState::Removed
-            {
+        self.revocations.latest(&previous.revocations)?;
+        self.check_discovery_successor(previous)?;
+        if Arc::ptr_eq(&self.nodes, &previous.nodes) || self.changed_bindings(previous).is_some() {
+            if self.revision == previous.revision && self.root_digest != previous.root_digest {
                 return Err(FleetCatalogError::Conflict);
             }
+            return Ok(());
+        }
+        for old in previous.nodes.iter() {
+            let current = self.node(old.node).ok_or(FleetCatalogError::Conflict)?;
+            old.require_trust_successor(current)?;
         }
         if self.revision == previous.revision
             && (self.root_digest != previous.root_digest
@@ -911,14 +1033,37 @@ pub(crate) struct NodeDescription {
 }
 
 impl FleetCatalog {
-    pub async fn register_node(
+    // Called only for a first pin. host_from has already validated all
+    // claims at this cut, but another reader may have displaced the cache.
+    pub(super) async fn require_unclaimed_engine(
         &self,
         snapshot: &FleetSnapshot,
+        instance: EngineInstanceId,
+    ) -> Result<()> {
+        let root = snapshot.head.tables[FleetTable::Nodes.slot()];
+        let claimed = |claims: &NodeClaims| claims.engines.contains(&instance.bytes());
+        let cached = self
+            .inner
+            .node_claims
+            .lock()
+            .as_ref()
+            .filter(|c| c.root == root)
+            .map(claimed);
+        let taken = match cached {
+            Some(taken) => taken,
+            None => claimed(&self.read_node_records(snapshot).await?.1),
+        };
+        if taken {
+            return Err(FleetCatalogError::Conflict);
+        }
+        Ok(())
+    }
+
+    pub(super) fn registration_record(
+        &self,
         request: &FleetRequestIdentity,
         spec: &FleetNodeSpec,
-        timeout: Duration,
-    ) -> Result<FleetCommit> {
-        self.check_snapshot(snapshot)?;
+    ) -> Result<NodeRecord> {
         if spec.label.len() > 128 || spec.server_name.len() > 255 || request.principal.len() > 256 {
             return Err(FleetCatalogError::Limit);
         }
@@ -943,6 +1088,58 @@ impl FleetCatalog {
         record
             .validate(&self.inner)
             .map_err(|_| FleetCatalogError::Invalid("node descriptor"))?;
+        Ok(record)
+    }
+
+    // The managed roster stays bounded. An unchanged root lets a stream of
+    // reservations reuse the same verified managed claims without rescans.
+    pub(super) async fn check_new_identity(
+        &self,
+        snapshot: &FleetSnapshot,
+        record: &NodeRecord,
+        admitting: bool,
+    ) -> Result<()> {
+        let root = snapshot.head.tables[FleetTable::Nodes.slot()];
+        let check = |c: &NodeClaims| {
+            if admitting && c.ids.len() >= MAX_NODES {
+                return Err(FleetCatalogError::Limit);
+            }
+            if c.ids.contains(&record.node)
+                || c.disks.contains(&record.disk)
+                || c.labels.contains(&record.label)
+                || record
+                    .storage_instance
+                    .is_some_and(|id| c.engines.contains(&id))
+            {
+                return Err(FleetCatalogError::Conflict);
+            }
+            Ok(())
+        };
+        if let Some(result) = self
+            .inner
+            .node_claims
+            .lock()
+            .as_ref()
+            .filter(|c| c.root == root)
+            .map(check)
+        {
+            return result;
+        }
+        let claims = self.read_node_records(snapshot).await?.1;
+        let result = check(&claims);
+        *self.inner.node_claims.lock() = Some(claims);
+        result
+    }
+
+    pub async fn register_node(
+        &self,
+        snapshot: &FleetSnapshot,
+        request: &FleetRequestIdentity,
+        spec: &FleetNodeSpec,
+        timeout: Duration,
+    ) -> Result<FleetCommit> {
+        self.check_snapshot(snapshot)?;
+        let record = self.registration_record(request, spec)?;
         let mutation = FleetMutation {
             id: request.id,
             operation: request.operation,
@@ -963,21 +1160,30 @@ impl FleetCatalog {
                 .inner
                 .committed(&snapshot.head, &hex::encode(mutation.id), digest)
                 .await?
-                .is_none()
+                .is_some()
             {
-                let nodes = self.node_records(snapshot).await?;
-                if nodes.len() >= MAX_NODES {
-                    return Err(FleetCatalogError::Limit);
-                }
-                if nodes.iter().any(|n| {
-                    n.node == record.node
-                        || n.disk == record.disk
-                        || n.label == record.label && n.state != FleetNodeState::Removed
-                }) {
-                    return Err(FleetCatalogError::Conflict);
-                }
+                return self.commit_inner(snapshot, &mutation).await;
             }
-            self.commit_inner(snapshot, &mutation).await
+            let root = snapshot.head.tables[FleetTable::Nodes.slot()];
+            let cached = self.inner.node_claims.lock().take();
+            let mut claims = match cached.filter(|c| c.root == root) {
+                Some(claims) => claims,
+                None => self.read_node_records(snapshot).await?.1,
+            };
+            if claims.ids.len() >= MAX_NODES {
+                return Err(FleetCatalogError::Limit);
+            }
+            if !claims.insert(&record) {
+                return Err(FleetCatalogError::Conflict);
+            }
+            let commit = self.commit_inner(snapshot, &mutation).await?;
+            if commit.applied_revision == commit.snapshot.revision()
+                && snapshot.revision().checked_add(1) == Some(commit.applied_revision)
+            {
+                claims.root = commit.snapshot.head.tables[FleetTable::Nodes.slot()];
+                *self.inner.node_claims.lock() = Some(claims);
+            }
+            Ok(commit)
         })
         .await
     }
@@ -1017,36 +1223,263 @@ impl FleetCatalog {
         self.run(timeout, self.host_from(snapshot, node)).await
     }
 
-    pub(super) async fn node_records(&self, snapshot: &FleetSnapshot) -> Result<Vec<NodeRecord>> {
-        let page = self
-            .inner
-            .scan(
-                snapshot.head.tables[FleetTable::Nodes.slot()],
-                None,
-                MAX_NODES + 1,
-            )
-            .await?;
-        if page.next.is_some() || page.entries.len() > MAX_NODES {
-            return Err(FleetCatalogError::Limit);
-        }
-        let mut nodes: Vec<NodeRecord> = Vec::with_capacity(page.entries.len());
-        for entry in page.entries {
-            let record: NodeRecord = decode(NODE_KIND, &entry.value, 4096)?;
-            record.validate(&self.inner)?;
-            if entry.key != hex::encode(record.node)
-                || nodes.iter().any(|n| {
-                    n.node == record.node
-                        || n.disk == record.disk
-                        || n.label == record.label
-                            && n.state != FleetNodeState::Removed
-                            && record.state != FleetNodeState::Removed
-                })
-            {
-                return Err(FleetCatalogError::Corrupt("duplicate node identity"));
+    // A read-only view used by both roles. Managed hosts additionally
+    // require their own exact running boot before accepting this cut.
+    pub(crate) async fn base_trust(
+        &self,
+        previous: Option<&FleetTrustSnapshot>,
+        timeout: Duration,
+    ) -> Result<FleetTrustSnapshot> {
+        self.run(timeout, async {
+            let snapshot = self.inner.current().await?;
+            let catalog = self.birth_owner()?.catalog;
+            let cluster = ClusterId::new(self.inner.cluster)
+                .map_err(|_| FleetCatalogError::Corrupt("cluster"))?;
+            let root_digest = hash(&encode(HEAD_KIND, &snapshot.head, ROOT_LIMIT)?);
+            if let Some(previous) = previous {
+                if previous.fleet != self.inner.incarnation
+                    || previous.cluster != cluster
+                    || previous.catalog != catalog
+                    || previous.discovery_partitions != snapshot.discovery_partitions()
+                {
+                    return Err(FleetCatalogError::Conflict);
+                }
+                if previous.revision == snapshot.revision() {
+                    if previous.root_digest != root_digest {
+                        return Err(FleetCatalogError::Conflict);
+                    }
+                    return Ok(previous.clone());
+                }
             }
-            nodes.push(record);
+            let node_root = snapshot.head.tables[FleetTable::Nodes.slot()];
+            // Unrelated catalog traffic must not cause a full roster read.
+            // The immutable node index is bound by the freshly verified head.
+            if let Some(old) = previous.filter(|old| old.node_root == node_root) {
+                if snapshot.revision() < old.revision {
+                    return Err(FleetCatalogError::Conflict);
+                }
+                let mut refreshed = old.clone();
+                refreshed.disruption_held = snapshot.disruption_held();
+                refreshed.revocations = snapshot.revocations(previous).await?;
+                refreshed.rollout = snapshot.head.trust_rollout.clone();
+                refreshed.revision = snapshot.revision();
+                refreshed.service_root = snapshot.head.services;
+                refreshed.service_count = snapshot.head.service_count;
+                refreshed.services = Arc::default();
+                refreshed.replica_separation = snapshot.replica_separation();
+                refreshed.root_digest = root_digest;
+                refreshed.discovery = super::discovery_index::Index::load(
+                    self,
+                    &snapshot,
+                    &old.nodes,
+                    Some(old),
+                    None,
+                )
+                .await?;
+                refreshed.refresh_partitions(old);
+                return Ok(refreshed);
+            }
+            let (nodes, node_delta) = self.trust_roster(&snapshot, previous).await?;
+            Ok(FleetTrustSnapshot {
+                disruption_held: snapshot.disruption_held(),
+                revocations: snapshot.revocations(previous).await?,
+                rollout: snapshot.head.trust_rollout.clone(),
+                revision: snapshot.revision(),
+                fleet: self.inner.incarnation,
+                catalog,
+                cluster,
+                replica_separation: snapshot.replica_separation(),
+                discovery_partitions: snapshot.discovery_partitions(),
+                partitions: Arc::default(),
+                service_root: snapshot.head.services,
+                service_count: snapshot.head.service_count,
+                services: Arc::default(),
+                root_digest,
+                node_root,
+                discovery: super::discovery_index::Index::load(
+                    self,
+                    &snapshot,
+                    &nodes,
+                    previous,
+                    node_delta.as_ref().map(|d| d.discovery.as_slice()),
+                )
+                .await?,
+                node_delta,
+                nodes: nodes.into(),
+            })
+        })
+        .await
+    }
+
+    // Compare immutable radix paths before falling back to a full scan.
+    // Only reuse records verified for the caller's exact fleet and catalog.
+    // Insertions must recheck claims across pages. Replacements pin every
+    // claim in require_trust_successor and can only release a label.
+    async fn trust_roster(
+        &self,
+        cut: &FleetSnapshot,
+        previous: Option<&FleetTrustSnapshot>,
+    ) -> Result<(Vec<FleetHostAuthorization>, Option<Arc<NodeDelta>>)> {
+        let root = cut.head.tables[FleetTable::Nodes.slot()];
+        if let Some(old) = previous {
+            if cut.revision() <= old.revision() {
+                return Err(FleetCatalogError::Conflict);
+            }
+            if let Some(changed) = crate::raft::coordination_index::Index::new(self.inner.as_ref())
+                .append_delta(old.node_root, root, NODE_PAGE)
+                .await?
+            {
+                let mut hosts = old.nodes.to_vec();
+                let mut discovery = Vec::new();
+                let mut check_claims = false;
+                for entry in changed {
+                    let record: NodeRecord = decode(NODE_KIND, &entry.value, 4096)?;
+                    record.validate(&self.inner)?;
+                    if entry.key != hex::encode(record.node) {
+                        return Err(FleetCatalogError::Corrupt("node index key mismatch"));
+                    }
+                    let current = self.host_record(cut, record)?;
+                    let position = hosts.binary_search_by_key(&current.node, |h| h.node);
+                    if current.state() == FleetNodeState::Removed
+                        && cut.head.retirements.is_some()
+                        && self
+                            .inner
+                            .lookup(cut.head.roster_root(), &entry.key)
+                            .await?
+                            .is_none()
+                    {
+                        // A transport-ineligible row alone is not a release.
+                        // Require its permanent tombstone and claim paths.
+                        let removed = self.retired_host(cut, current.node).await?;
+                        if let Ok(i) = position {
+                            hosts[i].require_trust_successor(&removed)?;
+                            hosts.remove(i);
+                            discovery.push(current.node);
+                        }
+                        continue;
+                    }
+                    match position {
+                        Ok(i) => {
+                            let prior = &hosts[i];
+                            prior.require_trust_successor(&current)?;
+                            check_claims |= prior.storage_instance() != current.storage_instance();
+                            if prior.permits_transport() != current.permits_transport()
+                                || prior.record.boot != current.record.boot
+                            {
+                                discovery.push(current.node);
+                            }
+                            hosts[i] = current;
+                        }
+                        Err(i) => {
+                            // Radix order can put a replacement before the
+                            // retirement. The delta itself is page bounded.
+                            check_claims = true;
+                            discovery.push(current.node);
+                            hosts.insert(i, current);
+                        }
+                    }
+                }
+                if hosts.len() > MAX_NODES {
+                    return Err(FleetCatalogError::Limit);
+                }
+                if check_claims {
+                    let mut claims = NodeClaims::default();
+                    if hosts.iter().any(|host| !claims.insert(&host.record)) {
+                        return Err(FleetCatalogError::Corrupt("duplicate node identity"));
+                    }
+                }
+                for host in &mut hosts {
+                    host.revision = cut.revision();
+                }
+                return Ok((
+                    hosts,
+                    Some(Arc::new(NodeDelta {
+                        from: old.node_root,
+                        discovery,
+                    })),
+                ));
+            }
         }
-        Ok(nodes)
+        let mut nodes = self
+            .node_records(cut)
+            .await?
+            .into_iter()
+            .map(|record| self.host_record(cut, record))
+            .collect::<Result<Vec<_>>>()?;
+        nodes.sort_unstable_by_key(|host| host.node);
+        // A reader that skipped more than a page can still prove every
+        // disappearance against permanent claims. Do not infer removal
+        // from the absence of a live row.
+        if let Some(old) = previous {
+            let mut changed = Vec::new();
+            for prior in old.nodes() {
+                match nodes.binary_search_by_key(&prior.node, |h| h.node) {
+                    Ok(i) => {
+                        let current = &nodes[i];
+                        prior.require_trust_successor(current)?;
+                        if prior.permits_transport() != current.permits_transport()
+                            || prior.record.boot != current.record.boot
+                        {
+                            changed.push(prior.node);
+                        }
+                    }
+                    Err(_) => {
+                        let removed = self.retired_host(cut, prior.node).await?;
+                        prior.require_trust_successor(&removed)?;
+                        changed.push(prior.node);
+                    }
+                }
+            }
+            changed.extend(
+                nodes
+                    .iter()
+                    .filter(|n| old.node(n.node).is_none())
+                    .map(|n| n.node),
+            );
+            return Ok((
+                nodes,
+                Some(Arc::new(NodeDelta {
+                    from: old.node_root,
+                    discovery: changed,
+                })),
+            ));
+        }
+        Ok((nodes, None))
+    }
+
+    pub(super) async fn node_records(&self, snapshot: &FleetSnapshot) -> Result<Vec<NodeRecord>> {
+        Ok(self.read_node_records(snapshot).await?.0)
+    }
+
+    async fn read_node_records(
+        &self,
+        snapshot: &FleetSnapshot,
+    ) -> Result<(Vec<NodeRecord>, NodeClaims)> {
+        let index = snapshot.head.roster_root();
+        let mut cursor = None;
+        let mut nodes = Vec::new();
+        let mut claims = NodeClaims {
+            root: snapshot.head.tables[FleetTable::Nodes.slot()],
+            ..Default::default()
+        };
+        loop {
+            let page = self.inner.scan(index, cursor.as_ref(), NODE_PAGE).await?;
+            if nodes.len() + page.entries.len() > MAX_NODES {
+                return Err(FleetCatalogError::Limit);
+            }
+            for entry in page.entries {
+                let record: NodeRecord = decode(NODE_KIND, &entry.value, 4096)?;
+                record.validate(&self.inner)?;
+                if entry.key != hex::encode(record.node) || !claims.insert(&record) {
+                    return Err(FleetCatalogError::Corrupt("duplicate node identity"));
+                }
+                nodes.push(record);
+            }
+            // A full last page has a cursor too. Read its successor to prove EOF.
+            let Some(next) = page.next else { break };
+            cursor = Some(next);
+        }
+        Ok((nodes, claims))
     }
 
     pub(super) async fn host_from(
@@ -1066,12 +1499,38 @@ impl FleetCatalog {
         snapshot: &FleetSnapshot,
         node: NodeId,
     ) -> Result<FleetHostAuthorization> {
-        let record = self
-            .node_records(snapshot)
+        // A point read is sufficient only after validating all cross-record
+        // uniqueness constraints at this exact root.
+        let root = snapshot.head.tables[FleetTable::Nodes.slot()];
+        if !self
+            .inner
+            .node_claims
+            .lock()
+            .as_ref()
+            .is_some_and(|c| c.root == root)
+        {
+            let (nodes, claims) = self.read_node_records(snapshot).await?;
+            *self.inner.node_claims.lock() = Some(claims);
+            if let Some(record) = nodes.into_iter().find(|n| n.node == node.bytes()) {
+                return self.host_record(snapshot, record);
+            }
+            if snapshot.head.retirements.is_none() {
+                return Err(FleetCatalogError::Conflict);
+            }
+        }
+        let bytes = self
+            .inner
+            .lookup(
+                snapshot.head.tables[FleetTable::Nodes.slot()],
+                &hex::encode(node.bytes()),
+            )
             .await?
-            .into_iter()
-            .find(|n| n.node == node.bytes())
             .ok_or(FleetCatalogError::Conflict)?;
+        let record: NodeRecord = decode(NODE_KIND, &bytes, 4096)?;
+        record.validate(&self.inner)?;
+        if record.node != node.bytes() {
+            return Err(FleetCatalogError::Corrupt("node index key mismatch"));
+        }
         self.host_record(snapshot, record)
     }
 
@@ -1080,8 +1539,10 @@ impl FleetCatalog {
         snapshot: &FleetSnapshot,
         record: NodeRecord,
     ) -> Result<FleetHostAuthorization> {
+        let node = NodeId::new(record.node).map_err(|_| FleetCatalogError::Corrupt("node"))?;
         Ok(FleetHostAuthorization {
-            node: NodeId::new(record.node).map_err(|_| FleetCatalogError::Corrupt("node"))?,
+            node,
+            discovery_partition: snapshot.discovery_partition(node),
             disk: DiskLineage::new(record.disk).map_err(|_| FleetCatalogError::Corrupt("disk"))?,
             physical_host: IncarnationId::new(record.physical_host)
                 .map_err(|_| FleetCatalogError::Corrupt("physical host"))?,
@@ -1093,7 +1554,7 @@ impl FleetCatalog {
                 .transpose()
                 .map_err(|_| FleetCatalogError::Corrupt("storage instance"))?,
             catalog: self.clone(),
-            record,
+            record: Arc::new(record),
             revision: snapshot.revision(),
         })
     }

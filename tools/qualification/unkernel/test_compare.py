@@ -69,12 +69,23 @@ class Paired(unittest.TestCase):
         self.assertEqual(validate(data, 1, "compute", False), data)
         for changes in (dict(profile="serial"), dict(cache_hit=True), dict(rewrite_hit=True),
                         dict(compile_us=0), dict(samples=[]), dict(samples=[[1] * 8]),
-                        dict(samples=[[1, 1, 3, 2, 1, 1, 1, 1, 1]])):
+                        dict(samples=[[1] * (len(METRICS) - 2)]),
+                        dict(samples=[[1] * (len(METRICS) - 2) + [0, 1]]),
+                        dict(samples=[[1] * (len(METRICS) - 1) + [0]]),
+                        dict(samples=[[1, 1, 3, 2] + [1] * (len(METRICS) - 4)])):
             with self.assertRaises(ValueError):
                 validate({**data, **changes}, 1, "compute", False)
         with self.assertRaises(ValueError):
             validate(data, 1, "compute", True)
         self.assertEqual(validate(data["samples"], 1, None, False)["samples"], data["samples"])
+
+    def test_transfer_directions_are_distinct_from_guest_file_io(self):
+        row = [1] * len(METRICS)
+        row[-2:] = [42, 17]
+        data = summarize([dict(samples=[row], peak_rss_bytes=1, cpu_seconds=1, seconds=1)])
+        self.assertEqual(data["file_us"]["p50"], 1)
+        self.assertEqual(data["upload_us"]["p50"], 42)
+        self.assertEqual(data["download_us"]["p50"], 17)
 
     def test_reject_missing_measurements(self):
         self.data["cellule"]["observations"] = 39

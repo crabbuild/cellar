@@ -6,6 +6,7 @@ mod archive_holds;
 mod cancellation;
 mod fencing;
 pub(super) mod receipts;
+mod refresh;
 mod survivors;
 mod terminal;
 pub use cancellation::{
@@ -46,6 +47,8 @@ pub struct FleetEvacuationArchive<'a> {
 pub struct FleetEvacuationVerification {
     catalog: FleetCatalog,
     snapshot: FleetSnapshot,
+    // Validated once against the exact node root pinned by the receipt basis.
+    hosts: std::collections::BTreeMap<NodeId, FleetHostAuthorization>,
     book: Book,
     cursor: Option<FleetCursor>,
     pending: Option<(FleetEntry, FleetHistory)>,
@@ -121,7 +124,7 @@ impl FleetCatalog {
             return Err(FleetCatalogError::Limit);
         }
         let deadline = Deadline::new(self, timeout)?;
-        let (book, prior) = self
+        let (book, prior, hosts) = self
             .run(deadline.remaining()?, async {
                 if self.inner.current().await?.token != snapshot.token {
                     return Err(FleetCatalogError::Conflict);
@@ -157,14 +160,20 @@ impl FleetCatalog {
                     let active = self.checked_active_evacuation(snapshot, operation).await?;
                     (Basis::capture(self, snapshot, &active, &inventory)?, None)
                 };
+                let mut hosts = std::collections::BTreeMap::new();
+                for record in self.node_records(snapshot).await? {
+                    let host = self.host_record(snapshot, record)?;
+                    hosts.insert(host.node(), host);
+                }
                 basis.check_current(self).await?;
-                Ok((Book::new(basis), prior))
+                Ok((Book::new(basis), prior, hosts))
             })
             .await?;
         deadline.remaining()?;
         Ok(FleetEvacuationVerification {
             catalog: self.clone(),
             snapshot: snapshot.clone(),
+            hosts,
             book,
             cursor: None,
             pending: None,
@@ -392,9 +401,7 @@ impl FleetEvacuationVerification {
                     }
                     fixed = saved;
                 }
-                let survivors =
-                    survivors::verify(&catalog, &self.snapshot, history, &observations, &fixed)
-                        .await?;
+                let survivors = survivors::verify(self, history, &observations, &fixed).await?;
                 Ok((fixed, survivors))
             })
             .await?;

@@ -47,7 +47,7 @@ impl FleetCatalog {
             let node = NodeId::new(preparation.node.node)
                 .map_err(|_| FleetCatalogError::Corrupt("restart node"))?;
             let current = self.host_from_record(snapshot, node).await?;
-            if current.record != preparation.node {
+            if *current.record != preparation.node {
                 // The only supported successor is the exact journal-confirmed
                 // reversible gate; cancellation/stop/rejoin cannot reuse this.
                 self.checked_restart_gate(snapshot, operation.bytes())

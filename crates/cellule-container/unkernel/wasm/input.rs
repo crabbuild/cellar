@@ -13,6 +13,7 @@ use std::{
 };
 
 const LIMIT: usize = 64 << 10;
+const REPLY_LIMIT: usize = 1 << 20;
 const ROOT: usize = 0;
 const NOT_FOUND: u32 = 2;
 const INVALID: u32 = 22;
@@ -35,7 +36,10 @@ impl Input {
         let mut sorted = BTreeMap::new();
         let mut remaining = 64usize << 20;
         for (name, data) in files {
-            ensure!(sorted.len() < 128 && tree::valid(&name), Validation);
+            ensure!(
+                sorted.len() < share::MAX_ENTRIES && tree::valid(&name),
+                Validation
+            );
             remaining = remaining.checked_sub(data.len()).ok_or(Validation)?;
             ensure!(sorted.insert(name, data).is_none(), Validation);
         }
@@ -63,14 +67,16 @@ impl Input {
     }
 
     pub(in crate::unkernel) fn private(files: Vec<(String, Vec<u8>)>) -> Result<Self> {
-        ensure!(files.len() <= 128, Validation);
+        ensure!(files.len() <= share::MAX_ENTRIES, Validation);
         let mut aliases = Vec::new();
         let mut budget = share::MAX;
         let mut entries = Vec::new();
         for (name, bytes) in files {
             budget = budget.checked_sub(bytes.len()).ok_or(Validation)?;
             // SQLite can return aliases before their primary names.
-            if let Some(record) = name.strip_prefix("//") {
+            if !name.starts_with('/') || name.starts_with(tree::MODE_PREFIX) {
+                entries.push(tree::stored_file(&name, bytes)?);
+            } else if let Some(record) = name.strip_prefix("//") {
                 let (link, target) = record.split_once("//").ok_or(Validation)?;
                 ensure!(
                     bytes.is_empty() && tree::valid(link) && tree::valid(target),
@@ -80,11 +86,6 @@ impl Input {
             } else if let Some(link) = name.strip_prefix('/') {
                 let file = tree::symlink(String::from_utf8(bytes)?).map_err(|_| Validation)?;
                 entries.push((link.to_string(), file));
-            } else if let Some(dir) = name.strip_suffix('/') {
-                ensure!(bytes.is_empty(), Validation);
-                entries.push((dir.to_string(), File::Directory));
-            } else {
-                entries.push((name, File::Private(bytes)));
             }
         }
         Ok(Self {
@@ -102,13 +103,23 @@ impl Input {
         names: &[String],
         writable: bool,
     ) -> Result<Self> {
-        Ok(Self {
-            files: Arc::new(Mutex::new(share::grant(root, names, writable)?)),
+        Ok(Self::pinned(share::grant(root, names, writable)?, writable))
+    }
+
+    #[cfg(unix)]
+    pub(in crate::unkernel) fn directory(root: &std::fs::File, writable: bool) -> Result<Self> {
+        Ok(Self::pinned(share::directory(root, writable)?, writable))
+    }
+
+    #[cfg(unix)]
+    fn pinned(files: Files, writable: bool) -> Self {
+        Self {
+            files: Arc::new(Mutex::new(files)),
             writable,
             create: false,
             live: true,
             digest: [0; 32],
-        })
+        }
     }
 
     pub(in crate::unkernel) fn contents(&self) -> Result<Vec<(String, Vec<u8>)>> {
@@ -165,6 +176,16 @@ impl<'a> Reader<'a> {
 const QT_DIR: u8 = 0x80;
 const QT_SYMLINK: u8 = 0x02;
 
+// A client may send either permission bits alone or the matching file
+// type. Never apply special privilege bits, or turn a file into a device.
+fn permissions(mode: u32, dir: bool) -> Response<u32> {
+    let kind = mode & !0o777;
+    if kind != 0 && kind != if dir { 0o040000 } else { 0o100000 } {
+        return Err(INVALID);
+    }
+    Ok(mode & 0o777)
+}
+
 fn qtype(files: &Files, id: usize) -> u8 {
     if tree::is_dir(files, id) {
         QT_DIR
@@ -200,38 +221,68 @@ impl Server {
     /// A vsock transfer may contain fragments or multiple messages.
     pub fn feed(&mut self, data: &[u8], replies: &mut Vec<u8>) -> Result<()> {
         ensure!(
-            self.pending.len() + data.len() <= 2 * LIMIT,
+            data.len() <= 2 * LIMIT - self.pending.len(),
             "input request limit"
         );
-        self.pending.extend_from_slice(data);
+        if self.pending.is_empty() {
+            // Most packets contain whole frames. Only retain the incomplete tail.
+            let consumed = self.frames(data, replies)?;
+            self.pending.extend_from_slice(&data[consumed..]);
+        } else {
+            let mut pending = std::mem::take(&mut self.pending);
+            pending.extend_from_slice(data);
+            let consumed = self.frames(&pending, replies)?;
+            pending.drain(..consumed);
+            self.pending = pending;
+        }
+        Ok(())
+    }
+
+    fn frames(&mut self, data: &[u8], replies: &mut Vec<u8>) -> Result<usize> {
         let mut consumed = 0;
-        while let Some(header) = self.pending[consumed..].get(..7) {
+        while let Some(header) = data[consumed..].get(..7) {
             let size = u32::from_le_bytes(header[..4].try_into()?) as usize;
             ensure!((7..=self.limit).contains(&size), "invalid 9p frame");
-            if self.pending.len() - consumed < size {
+            let Some(frame) = data[consumed..].get(..size) else {
                 break;
+            };
+            let room = REPLY_LIMIT.saturating_sub(replies.len());
+            ensure!(room >= 7, "input response limit");
+            if room >= self.limit {
+                self.reply(frame, replies)?;
+            } else {
+                // Near the credit limit, a rejected reply must not make
+                // the retained queue grow beyond its byte budget.
+                let mut reply = Vec::new();
+                self.reply(frame, &mut reply)?;
+                ensure!(reply.len() <= room, "input response limit");
+                replies.extend_from_slice(&reply);
             }
-            let kind = header[4];
-            let mut reply = header.to_vec();
-            let body = self.pending[consumed + 7..consumed + size].to_vec();
             consumed += size;
-            match self.request(kind, Reader(&body), &mut reply) {
-                Ok(()) => reply[4] = kind + 1,
-                Err(errno) => {
-                    reply.truncate(7);
-                    reply[4] = 7; // Rlerror
-                    reply.extend(errno.to_le_bytes());
-                }
-            }
-            let n = reply.len();
-            ensure!(
-                n <= self.limit && replies.len() + n <= 1 << 20,
-                "input response limit"
-            );
-            reply[..4].copy_from_slice(&(n as u32).to_le_bytes());
-            replies.extend(reply);
         }
-        self.pending.drain(..consumed);
+        Ok(consumed)
+    }
+
+    fn reply(&mut self, frame: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        // A previous frame may still be waiting for peer credit. Only
+        // replace the current response if the operation fails partway.
+        let start = out.len();
+        let kind = frame[4];
+        out.extend_from_slice(&frame[..7]);
+        match self.request(kind, Reader(&frame[7..]), out) {
+            Ok(()) => out[start + 4] = kind + 1,
+            Err(errno) => {
+                out.truncate(start + 7);
+                out[start + 4] = 7; // Rlerror
+                out.extend(errno.to_le_bytes());
+            }
+        }
+        let n = out.len() - start;
+        if n > self.limit {
+            out.truncate(start);
+            anyhow::bail!("input response limit");
+        }
+        out[start..start + 4].copy_from_slice(&(n as u32).to_le_bytes());
         Ok(())
     }
 
@@ -314,26 +365,18 @@ impl Server {
             }
             24 => {
                 // Tgetattr, Linux basic attributes
-                let (mode, len) = if dir {
+                let (mode, len) = if node == ROOT {
                     (
                         if self.input.create {
                             0o40700u32
                         } else {
                             0o40555u32
                         },
-                        0u64,
+                        0,
                     )
                 } else {
-                    (
-                        if ty == QT_SYMLINK {
-                            0o120777
-                        } else if writable {
-                            0o100600
-                        } else {
-                            0o100444
-                        },
-                        files[node - 1].1.len().map_err(|_| 5u32)? as u64,
-                    )
+                    let file = &files[node - 1].1;
+                    (file.mode(writable), file.len().map_err(|_| 5u32)? as u64)
                 };
                 out.extend(0x7ffu64.to_le_bytes());
                 qid(out, node, ty);
@@ -402,9 +445,14 @@ impl Server {
             116 if !dir => {
                 // Tread
                 let (offset, count) = input.range(self.limit)?;
-                let bytes = files[node - 1].1.read(offset, count).map_err(|_| 5u32)?;
-                out.extend((bytes.len() as u32).to_le_bytes());
-                out.extend(bytes);
+                let start = out.len();
+                out.extend(0u32.to_le_bytes());
+                files[node - 1]
+                    .1
+                    .read_into(offset, count, out)
+                    .map_err(|_| 5u32)?;
+                let len = out.len() - start - 4;
+                out[start..start + 4].copy_from_slice(&(len as u32).to_le_bytes());
             }
             14 if self.input.create && dir => {
                 // Tlcreate creates a regular file and retargets this fid.
@@ -412,10 +460,11 @@ impl Server {
                 let _flags = input.word()?;
                 let mode = input.word()?;
                 let _gid = input.word()?;
-                if !input.0.is_empty() || mode & 0o170000 != 0 && mode & 0o170000 != 0o100000 {
+                if !input.0.is_empty() {
                     return Err(INVALID);
                 }
-                let child = tree::create(&mut files, id, name, File::Private(Vec::new()))?;
+                let mode = permissions(mode, false)?;
+                let child = tree::create(&mut files, id, name, File::Private(Vec::new(), mode))?;
                 self.fids.insert(fid, child);
                 qid(out, child, 0);
                 out.extend(0u32.to_le_bytes());
@@ -431,11 +480,12 @@ impl Server {
             }
             72 if self.input.create && dir => {
                 let name = input.text()?;
-                input.take(8)?;
+                let mode = permissions(input.word()?, true)?;
+                let _gid = input.word()?;
                 if !input.0.is_empty() {
                     return Err(INVALID);
                 }
-                let child = tree::create(&mut files, id, name, File::Directory)?;
+                let child = tree::create(&mut files, id, name, File::Directory(mode))?;
                 qid(out, child, QT_DIR);
             }
             20 | 74 if self.input.create => {
@@ -476,22 +526,49 @@ impl Server {
                 share::change(&mut files, node - 1, offset, Some(input.0)).map_err(|_| 28u32)?;
                 out.extend((count as u32).to_le_bytes());
             }
-            26 if writable && !dir => {
-                // Tsetattr. Support size and the accompanying kernel time hints.
+            26 if writable && node != ROOT => {
+                // Tsetattr. Validate the whole request before applying either
+                // change. Linux may include time hints with mode or size.
+                const MODE: u32 = 1;
+                const SIZE: u32 = 8;
+                const TIME_HINTS: u32 = 0x70;
                 let mask = input.word()?;
-                input.take(12)?;
+                let mode = input.word()?;
+                input.take(8)?;
                 let len = u64::from_le_bytes(input.take(8)?.try_into().map_err(|_| INVALID)?);
                 input.take(32)?;
-                if mask & 8 == 0 || mask & !0x78 != 0 || !input.0.is_empty() {
+                if mask & (MODE | SIZE) == 0
+                    || mask & !(MODE | SIZE | TIME_HINTS) != 0
+                    || !input.0.is_empty()
+                {
                     return Err(UNSUPPORTED);
                 }
-                share::change(
-                    &mut files,
-                    node - 1,
-                    usize::try_from(len).map_err(|_| INVALID)?,
-                    None,
-                )
-                .map_err(|_| 28u32)?;
+                let new_mode = if mask & MODE != 0 {
+                    if !self.input.create {
+                        return Err(READ_ONLY);
+                    }
+                    Some(permissions(mode, dir)?)
+                } else {
+                    None
+                };
+                if mask & SIZE != 0 {
+                    if dir {
+                        return Err(21);
+                    }
+                    share::change(
+                        &mut files,
+                        node - 1,
+                        usize::try_from(len).map_err(|_| INVALID)?,
+                        None,
+                    )
+                    .map_err(|_| 28u32)?;
+                }
+                if let Some(mode) = new_mode {
+                    match &mut files[node - 1].1 {
+                        File::Directory(bits) | File::Private(_, bits) => *bits = mode,
+                        _ => return Err(READ_ONLY),
+                    }
+                }
             }
             50 if writable && !dir => {
                 input.word()?;
@@ -500,37 +577,52 @@ impl Server {
             40 if dir => {
                 // Treaddir
                 let (offset, count) = input.range(self.limit)?;
-                let mut entries = Vec::new();
+                let start = out.len();
+                out.extend(0u32.to_le_bytes());
                 for i in offset..files.len() {
                     let Some(name) = tree::entry(&files, id, i)? else {
                         continue;
                     };
-                    if entries.len() + 24 + name.len() > count {
+                    if out.len() - start - 4 + 24 + name.len() > count {
                         break;
                     }
                     let ty = qtype(&files, i + 1);
-                    qid(&mut entries, tree::inode(&files, i + 1), ty);
-                    entries.extend((i as u64 + 1).to_le_bytes());
-                    entries.push(match ty {
+                    qid(out, tree::inode(&files, i + 1), ty);
+                    out.extend((i as u64 + 1).to_le_bytes());
+                    out.push(match ty {
                         QT_DIR => 4,
                         QT_SYMLINK => 10,
                         _ => 8,
                     });
-                    entries.extend((name.len() as u16).to_le_bytes());
-                    entries.extend(name.as_bytes());
+                    out.extend((name.len() as u16).to_le_bytes());
+                    out.extend(name.as_bytes());
                 }
-                out.extend((entries.len() as u32).to_le_bytes());
-                out.extend(entries);
+                let len = out.len() - start - 4;
+                out[start..start + 4].copy_from_slice(&(len as u32).to_le_bytes());
             }
             8 => {
                 // Tstatfs
                 out.extend(0x01021997u32.to_le_bytes());
                 out.extend(4096u32.to_le_bytes());
+                let mut used = 0u64;
                 let mut blocks = 0u64;
                 for (_, file) in files.iter() {
-                    blocks += file.len().map_err(|_| 5u32)?.div_ceil(4096) as u64;
+                    let bytes = file.len().map_err(|_| 5u32)? as u64;
+                    used += bytes;
+                    blocks += bytes.div_ceil(4096);
                 }
-                for v in [blocks, 0, 0, files.len() as u64 + 1, 0, 1] {
+                // Private writes consume bytes, not rounded file blocks.
+                // Names and unlinked inodes remain charged until unmount.
+                // The synthetic root never consumes a guest entry.
+                let (total, free, entries, remaining) = if self.input.create {
+                    let capacity = share::MAX as u64;
+                    let free = capacity.checked_sub(used).ok_or(5u32)? / 4096;
+                    let slots = share::MAX_ENTRIES as u64;
+                    (capacity / 4096, free, slots + 1, slots - files.len() as u64)
+                } else {
+                    (blocks, 0, files.len() as u64 + 1, 0)
+                };
+                for v in [total, free, free, entries, remaining, 1] {
                     out.extend(v.to_le_bytes());
                 }
                 out.extend(255u32.to_le_bytes());

@@ -360,7 +360,7 @@ impl FleetEvacuationCandidate {
                 {
                     return Err(FleetCatalogError::Conflict);
                 }
-                catalog
+                let inventory = catalog
                     .inner
                     .domain
                     .run(Box::pin(
@@ -368,6 +368,9 @@ impl FleetEvacuationCandidate {
                     ))
                     .await
                     .map_err(|_| FleetCatalogError::Closed)??;
+                if inventory.directory_digest != self.candidate.basis.directory_digest {
+                    return Err(FleetCatalogError::Conflict);
+                }
                 let node = NodeId::new(self.candidate.basis.node)
                     .map_err(|_| FleetCatalogError::Corrupt("candidate node"))?;
                 let target = match &source {
@@ -409,7 +412,10 @@ impl FleetEvacuationCandidate {
                     return Err(FleetCatalogError::Conflict);
                 }
                 self.candidate.basis.check_current(catalog).await?;
-                let mut node = target.record.clone();
+                catalog
+                    .check_directory_heads(namespaces, self.candidate.basis.directory_digest)
+                    .await?;
+                let mut node = target.record.as_ref().clone();
                 node.begin_finalization(request.operation)?;
                 let record = Record {
                     format: 1,
@@ -680,7 +686,7 @@ impl FleetCatalog {
             .await?;
         let node =
             NodeId::new(record.node.node).map_err(|_| FleetCatalogError::Corrupt("stop node"))?;
-        if self.host_from_record(snapshot, node).await?.record != record.node {
+        if *self.host_from_record(snapshot, node).await?.record != record.node {
             return Err(FleetCatalogError::Conflict);
         }
         Ok(record)

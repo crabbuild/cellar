@@ -16,10 +16,12 @@ use cellule_logic::raft_fleet::{
     CapacityScope, LedgerPolicy, LedgerSnapshot, PhysicalSample, Reservation, ResourceLedger,
 };
 
-#[derive(Default)]
-pub(super) struct AdmissionOptions {
-    pub topology: bool,
-    pub reserve: FleetResourceBounds,
+pub(super) enum AdmissionOptions {
+    Direct,
+    Topology,
+    // Only the isolated repair planner can select this path. An operator
+    // supplied movement or a matching principal never grants this exception.
+    IsolatedRepair(FleetResourceBounds),
 }
 
 // Registration and the engine have separate slot limits. Registered metadata
@@ -60,7 +62,7 @@ impl FleetCatalog {
             Request::new(self, request)?,
             observer,
             namespaces,
-            AdmissionOptions::default(),
+            AdmissionOptions::Direct,
             timeout,
         )
         .await
@@ -80,6 +82,7 @@ impl FleetCatalog {
             return Err(FleetCatalogError::Limit);
         }
         let deadline = super::super::deadline::Deadline::new(self, timeout)?;
+        let topology = matches!(options, AdmissionOptions::Topology);
         let start = self
             .run(deadline.remaining()?, async {
                 let current = self.inner.current().await?;
@@ -97,6 +100,9 @@ impl FleetCatalog {
                     || canonical.identity.expected_revision != snapshot.revision()
                 {
                     return Err(FleetCatalogError::Conflict);
+                }
+                if !matches!(options, AdmissionOptions::IsolatedRepair(_)) {
+                    snapshot.permit_elective()?;
                 }
                 self.inner
                     .domain
@@ -158,7 +164,7 @@ impl FleetCatalog {
             self.require_resource_age(started)?;
             Ok::<_, FleetCatalogError>((observation, started))
         };
-        let checked_inventory = if options.topology {
+        let checked_inventory = if topology {
             // Returning nodes may need a collection receipt and a settled
             // voter proof per original assignment. This walk depends only on
             // the root, exact boot and inventory. Re-probe afterwards so its
@@ -222,7 +228,10 @@ impl FleetCatalog {
                     &capacity,
                     &observation,
                     &rows,
-                    options.reserve,
+                    match options {
+                        AdmissionOptions::IsolatedRepair(reserve) => reserve,
+                        _ => FleetResourceBounds::default(),
+                    },
                 )
                 .await?;
             let record = Record::new(
@@ -251,7 +260,7 @@ impl FleetCatalog {
             });
             book.rows.sort_by_key(|row| row.id);
             let mut mutation = self.resource_mutation(&record, row_bytes, &book)?;
-            if options.topology {
+            if topology {
                 self.append_topology_movement(snapshot, &record, &mut mutation)
                     .await?;
             }
@@ -260,7 +269,7 @@ impl FleetCatalog {
                     snapshot,
                     &mutation,
                     None,
-                    if options.topology {
+                    if topology {
                         Authority::TopologyAdmission
                     } else if canonical.movement.is_some() {
                         Authority::Admission

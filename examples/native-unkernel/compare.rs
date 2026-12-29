@@ -7,6 +7,7 @@
 mod host;
 
 use anyhow::{ensure, Context as _, Result};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellule::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
 use cellule_container::{
     unkernel::{Config, Image, Job, Unkernel},
@@ -51,7 +52,7 @@ impl Cell for Comparison {
             progress(0, "start");
             let session = self.adapter.session();
             let limits = Limits {
-                max_body_bytes: 4096,
+                max_body_bytes: 128 << 10,
             };
             let call = async |op, input| session.execute(&ctx, op, input, &limits).await;
             call(Operation::Start, json!({"options":{}})).await?;
@@ -88,7 +89,24 @@ impl Cell for Comparison {
                         "failed {script}: {out}"
                     );
                 }
-                warm.push((uname, shell, times));
+                // One byte pattern per round catches stale files, truncation
+                // and text conversion. Include the public adapter's codec.
+                let payload: Vec<u8> = (0..65553).map(|i| (i ^ round) as u8).collect();
+                progress(round, "upload");
+                let start = cellule::asyncrt::instant();
+                let input =
+                    json!({"path":"/tmp/transfer","mode":384,"data":STANDARD.encode(&payload)});
+                let result = call(Operation::WriteFile, input).await?;
+                let upload = start.elapsed().as_micros();
+                ensure!(result.is_null(), "unexpected upload response");
+                progress(round, "download");
+                let start = cellule::asyncrt::instant();
+                let input = json!({"path":"/tmp/transfer","max_bytes":payload.len()});
+                let result = call(Operation::ReadFile, input).await?;
+                let data = STANDARD.decode(result.as_str().context("missing downloaded file")?)?;
+                let download = start.elapsed().as_micros();
+                ensure!(data == payload, "binary transfer mismatch");
+                warm.push((uname, shell, times, upload, download));
             }
             progress(0, "destroy warm guest");
             call(Operation::Destroy, json!({})).await?;
@@ -100,7 +118,7 @@ impl Cell for Comparison {
             progress(0, "initialize parent");
             check(parent.run(&ctx, shell("echo parent >/tmp/id")).await?, b"")?;
             let mut samples = Vec::new();
-            for (warm_us, shell_us, [file, hash, compression]) in warm {
+            for (warm_us, shell_us, [file, hash, compression], upload, download) in warm {
                 let round = samples.len() + 1;
                 progress(round, "restore prepared guest");
                 let start = cellule::asyncrt::instant();
@@ -144,6 +162,8 @@ impl Cell for Comparison {
                     file,
                     hash,
                     compression,
+                    upload,
+                    download,
                 ]);
             }
             progress(0, "delete parent");

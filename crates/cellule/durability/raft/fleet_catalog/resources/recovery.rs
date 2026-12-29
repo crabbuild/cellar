@@ -12,7 +12,7 @@ impl FleetCatalog {
         &self,
         snapshot: &FleetSnapshot,
         groups: &BTreeMap<String, GroupHistory>,
-        lineages: &mut RecoveryLineages,
+        lineages: &mut RecoveryLineages<'_>,
     ) -> Result<()> {
         let operations = snapshot.head.tables[FleetTable::Operations.slot()];
         let mut cursor = None;
@@ -41,12 +41,14 @@ impl FleetCatalog {
                     .ok_or(FleetCatalogError::Corrupt("recovery movement plan"))?
                     .plan()?
                     .replacement;
-                lineages.include(
-                    history,
-                    replacement.member,
-                    replacement.node,
-                    Some(replacement.disk),
-                )?;
+                lineages
+                    .include(
+                        history,
+                        replacement.member,
+                        replacement.node,
+                        Some(replacement.disk),
+                    )
+                    .await?;
                 for owner in admitted
                     .seed_owners
                     .as_ref()
@@ -56,7 +58,7 @@ impl FleetCatalog {
                         .map_err(|_| FleetCatalogError::Corrupt("recovery seed node"))?;
                     let member = MemberId::new(owner.member)
                         .map_err(|_| FleetCatalogError::Corrupt("recovery seed member"))?;
-                    lineages.include(history, member, node, None)?;
+                    lineages.include(history, member, node, None).await?;
                 }
             }
             let Some(next) = page.next else {

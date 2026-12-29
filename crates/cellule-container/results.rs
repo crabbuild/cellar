@@ -3,20 +3,13 @@
 //! Validate provider results after dispatch without claiming effect rollback.
 use crate::Operation;
 use anyhow::{ensure, Context as _, Result};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::Value;
 
 fn binary(value: &Value, limit: usize) -> Result<usize> {
     let encoded = value
         .as_str()
         .context("provider binary result must be base64")?;
-    ensure!(
-        encoded.len() <= limit.div_ceil(3).saturating_mul(4),
-        "provider binary result exceeds limit"
-    );
-    let bytes = STANDARD.decode(encoded)?;
-    ensure!(bytes.len() <= limit, "provider binary result exceeds limit");
-    Ok(bytes.len())
+    crate::values::binary_len(encoded, limit, "provider binary result exceeds limit")
 }
 
 pub(crate) fn validate(operation: Operation, value: &Value, limit: usize) -> Result<()> {
@@ -144,6 +137,7 @@ pub(crate) fn validate(operation: Operation, value: &Value, limit: usize) -> Res
 mod tests {
     use super::*;
     use crate::Validation;
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
     use serde_json::json;
 
     #[test]

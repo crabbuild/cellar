@@ -1593,17 +1593,17 @@ impl FleetCatalog {
             .managed_retired_sources(&plan, &permit)
             .await
             .map_err(catalog_error)?;
-        if !journal.parent_holds_released()
-            || journal.retired_parents() != Some(retirement)
-            || !parents.iter().any(|source| {
-                &source.route == route
-                    && source
-                        .members
-                        .iter()
-                        .all(|member| known_nodes.iter().any(|node| node.node == member.node))
-            })
-        {
+        if !journal.parent_holds_released() || journal.retired_parents() != Some(retirement) {
             return Err(FleetCatalogError::InventoryIncomplete);
+        }
+        let source = parents
+            .iter()
+            .find(|source| &source.route == route)
+            .ok_or(FleetCatalogError::InventoryIncomplete)?;
+        for member in &source.members {
+            if !known_nodes.iter().any(|node| node.node == member.node) {
+                self.retired_record(snapshot, member.node).await?;
+            }
         }
         Ok(())
     }

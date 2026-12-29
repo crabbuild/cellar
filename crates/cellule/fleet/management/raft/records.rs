@@ -21,7 +21,7 @@ impl RaftFleetBegin {
         catalog_id(&self.catalog_id)?;
         id(&self.operation_id)?;
         revision(self.expected_revision)?;
-        if !(4..=64).contains(&self.keep.len())
+        if !(4..=cellule_logic::raft_fleet::MAX_FLEET_NODES).contains(&self.keep.len())
             || self.policy.revision == 0
             || !(1..=50_000_000).contains(&self.policy.max_work)
         {
@@ -146,6 +146,8 @@ impl RaftFleetOperation {
 pub struct RaftFleetStatus {
     pub catalog_id: String,
     pub observed_revision: u64,
+    /// Rooted pause for new automatic isolation and elective placement.
+    pub automation_hold: Option<RaftFleetAutomationHold>,
     pub active: Option<RaftFleetOperation>,
     /// The retained keep policy may belong to an already completed operation.
     pub placement: Option<RaftFleetOperation>,
@@ -218,4 +220,54 @@ pub(super) fn revision(value: u64) -> Result<()> {
     } else {
         Ok(())
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RaftFleetHoldSubject {
+    pub node: String,
+    pub epoch: u64,
+    pub process: String,
+    pub boot: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RaftFleetAutomationHold {
+    pub hold_id: String,
+    pub raised_revision: u64,
+    pub reviewed_revision: Option<u64>,
+    pub observer: String,
+    pub failures: [RaftFleetHoldSubject; 2],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RaftFleetAutomationReview {
+    pub catalog_id: String,
+    pub hold_id: String,
+    pub request_id: String,
+    pub expected_revision: u64,
+}
+
+impl RaftFleetAutomationReview {
+    pub fn validate(&self) -> Result<()> {
+        catalog_id(&self.catalog_id)?;
+        id(&self.hold_id)?;
+        id(&self.request_id)?;
+        revision(self.expected_revision)?;
+        if self.request_id == self.hold_id {
+            return Err(RaftFleetFailure::invalid(
+                "review requires a distinct request ID",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RaftFleetAutomationReceipt {
+    pub request: RaftFleetAutomationReview,
+    pub applied_revision: u64,
 }

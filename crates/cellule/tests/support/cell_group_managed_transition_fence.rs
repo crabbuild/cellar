@@ -233,16 +233,18 @@ impl TransitionFence {
         roots: &mut Vec<tempfile::TempDir>,
         nodes: &mut Vec<Node>,
         hosts: &mut Vec<RaftCells>,
+        joined: &[PathBuf],
     ) -> Result<Self> {
         let voters = fixtures.len();
         ensure!(
-            voters > 0 && roots.len() == voters && nodes.len() == voters && hosts.len() == voters
+            voters > 0
+                && roots.len() == voters
+                && nodes.len() + joined.len() == voters
+                && hosts.len() == voters
         );
         let mut owners = BTreeSet::new();
         let mut disks = BTreeSet::new();
-        for (((fixture, root), node), host) in
-            fixtures.iter().zip(&*roots).zip(&*nodes).zip(&*hosts)
-        {
+        for (i, ((fixture, root), host)) in fixtures.iter().zip(&*roots).zip(&*hosts).enumerate() {
             let spec = &fixture.spec;
             let identity = RaftCellsOperator::new(host).identity();
             ensure!(
@@ -252,8 +254,14 @@ impl TransitionFence {
             );
             // NodeDirectory canonicalizes its path when taking ownership.
             let owned_root = root.path().canonicalize()?;
+            let owner = if let Some(node) = nodes.get(i) {
+                node.info().data_dir.clone()
+            } else {
+                ensure!(RaftCellsOperator::new(host).is_closed());
+                joined[i - nodes.len()].clone()
+            };
             ensure!(
-                node.info().data_dir == owned_root,
+                owner == owned_root,
                 "foreign test disk owner for {}",
                 spec.label
             );

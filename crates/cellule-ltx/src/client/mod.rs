@@ -9,6 +9,7 @@
 //! Go's `ReplicaClient` uses `io.Reader`/`io.ReadCloser`. We take/return owned
 //! byte buffers (`&[u8]` / `Vec<u8>`) for ordinary replication. Oversized
 //! compaction uses ranged reads and uploads a scratch file in bounded chunks.
+//! A merge of a cell's history uploads its output while it writes it.
 
 use crate::error::Result;
 use crate::ltx::FileInfo;
@@ -24,6 +25,8 @@ pub mod bundle;
 pub mod epochs;
 pub mod file;
 pub mod object_store;
+mod parts;
+pub use parts::{FileParts, FilePartsWriter};
 
 /// One bounded read from a scratch file, dispatched through its host.
 pub(crate) async fn read_upload_chunk(
@@ -142,6 +145,22 @@ pub trait ReplicaClient: Send + Sync {
             std::io::ErrorKind::Unsupported,
             "the replica does not support file uploads",
         )))
+    }
+
+    /// Uploads a file while [`FilePartsWriter`] still writes it. A file whose
+    /// writer stops early is an error and publishes nothing.
+    ///
+    /// The default collects the whole file, so a backend without a native
+    /// streamed upload still works.
+    async fn write_ltx_file_from_parts(
+        &self,
+        level: i32,
+        min_txid: TXID,
+        max_txid: TXID,
+        mut parts: FileParts,
+    ) -> Result<FileInfo> {
+        let data = parts.next(usize::MAX).await?;
+        self.write_ltx_file(level, min_txid, max_txid, &data).await
     }
 
     /// Deletes the given LTX files.

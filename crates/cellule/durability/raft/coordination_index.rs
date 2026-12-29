@@ -249,6 +249,73 @@ impl<S: PageStore> Index<'_, S> {
         Ok(None)
     }
 
+    /// Point reads at one immutable root. Visit each shared radix path once,
+    /// keeping absent values in their original slots. A missing referenced
+    /// object is an error for the whole page, never a negative lookup.
+    pub(crate) async fn lookup_many(
+        &self,
+        root: Option<[u8; 32]>,
+        keys: &[&str],
+    ) -> Result<Vec<Option<Vec<u8>>>, S::Error> {
+        const READS: usize = 16;
+        if keys.len() > LEAF_LIMIT {
+            return Err(CatalogError::Limit.into());
+        }
+        let mut slots = Vec::with_capacity(keys.len());
+        for (slot, key) in keys.iter().enumerate() {
+            validate_key(key)?;
+            slots.push((hash(key.as_bytes()), slot));
+        }
+        let mut values = vec![None; keys.len()];
+        let Some(root) = root.filter(|_| !slots.is_empty()) else {
+            return Ok(values);
+        };
+        slots.sort_unstable();
+        let mut pending = vec![(root, [0; DEPTH_LIMIT], slots.as_slice())];
+        for depth in 0..=DEPTH_LIMIT {
+            let level = std::mem::take(&mut pending);
+            for window in level.chunks(READS) {
+                let pages = futures_util::future::try_join_all(
+                    window
+                        .iter()
+                        .map(|(id, path, _)| self.load(*id, depth, path)),
+                )
+                .await?;
+                for ((_, path, wanted), page) in window.iter().zip(pages) {
+                    match page {
+                        Page::Leaf { entries, .. } => {
+                            for &(_, slot) in *wanted {
+                                if let Some(entry) =
+                                    entries.iter().find(|entry| entry.key == keys[slot])
+                                {
+                                    values[slot] = Some(entry.value.clone());
+                                }
+                            }
+                        }
+                        Page::Branch { children, .. } => {
+                            for group in
+                                wanted.chunk_by(|a, b| digit(&a.0, depth) == digit(&b.0, depth))
+                            {
+                                let branch = digit(&group[0].0, depth);
+                                if let Some(child) =
+                                    children.iter().find(|child| child.digit == branch)
+                                {
+                                    let mut path = *path;
+                                    path[depth] = branch;
+                                    pending.push((child.page, path, group));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if pending.is_empty() {
+                return Ok(values);
+            }
+        }
+        Err(CatalogError::Limit.into())
+    }
+
     pub(crate) fn update<'a>(
         &'a self,
         root: Option<[u8; 32]>,
@@ -372,6 +439,79 @@ impl<S: PageStore> Index<'_, S> {
         })
     }
 
+    /// Compare two roots of an index that permits inserts and replacements
+    /// only. Reuse a previously verified subtree only at the same radix path.
+    /// A split can turn one old leaf into many new pages. Compare its values
+    /// by key so a split does not consume the change budget. None requests
+    /// a full bounded scan, never a partial result.
+    pub(crate) async fn append_delta(
+        &self,
+        previous: Option<[u8; 32]>,
+        current: Option<[u8; 32]>,
+        limit: usize,
+    ) -> Result<Option<Vec<IndexEntry>>, S::Error> {
+        let mut work = vec![(previous, current, 0usize, [0; DEPTH_LIMIT])];
+        let mut before = std::collections::BTreeMap::new();
+        let mut changed = Vec::new();
+        while let Some((old, new, depth, path)) = work.pop() {
+            if old == new {
+                continue;
+            }
+            let id = new.ok_or(CatalogError::Corrupt("missing index subtree"))?;
+            let mut children = [None; 16];
+            if let Some(id) = old {
+                match self.load(id, depth, &path).await? {
+                    Page::Branch { children: old, .. } => {
+                        for child in old {
+                            children[child.digit as usize] = Some(child.page);
+                        }
+                    }
+                    Page::Leaf { entries, .. } => {
+                        if before.len() + entries.len() > LEAF_LIMIT {
+                            return Ok(None);
+                        }
+                        for entry in entries {
+                            before.insert(entry.key, hash(&entry.value));
+                        }
+                    }
+                }
+            }
+            match self.load(id, depth, &path).await? {
+                Page::Branch { children: new, .. } => {
+                    for child in new {
+                        let mut path = path;
+                        path[depth] = child.digit;
+                        let old = children[child.digit as usize].take();
+                        if old != Some(child.page) {
+                            work.push((old, Some(child.page), depth + 1, path));
+                        }
+                    }
+                }
+                Page::Leaf { entries, .. } => {
+                    for entry in entries {
+                        if before.remove(&entry.key) == Some(hash(&entry.value)) {
+                            continue;
+                        }
+                        if changed.len() == limit {
+                            return Ok(None);
+                        }
+                        changed.push(IndexEntry {
+                            key: entry.key,
+                            value: entry.value,
+                        });
+                    }
+                }
+            }
+            if children.iter().any(Option::is_some) {
+                return Err(CatalogError::Corrupt("removed index child").into());
+            }
+        }
+        if !before.is_empty() {
+            return Err(CatalogError::Corrupt("removed index entry").into());
+        }
+        Ok(Some(changed))
+    }
+
     pub(crate) async fn scan(
         &self,
         root: Option<[u8; 32]>,
@@ -439,7 +579,10 @@ mod tests {
     use std::{collections::HashMap, sync::Mutex};
 
     #[derive(Default)]
-    struct Pages(Mutex<HashMap<[u8; 32], Bytes>>);
+    struct Pages(
+        Mutex<HashMap<[u8; 32], Bytes>>,
+        std::sync::atomic::AtomicUsize,
+    );
 
     impl PageStore for Pages {
         type Error = CatalogError;
@@ -449,6 +592,7 @@ mod tests {
         }
 
         fn read_page(&self, id: [u8; 32]) -> BoxFuture<'_, Result<Bytes, CatalogError>> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let page = self.0.lock().unwrap().get(&id).cloned();
             Box::pin(async move { page.ok_or(CatalogError::Corrupt("missing index page")) })
         }
@@ -461,6 +605,114 @@ mod tests {
             self.0.lock().unwrap().insert(id, bytes.into());
             Box::pin(async { Ok(()) })
         }
+    }
+
+    #[tokio::test]
+    async fn batched_reads_share_paths_and_preserve_missing_and_repeated_slots() {
+        use std::sync::atomic::Ordering;
+        let store = Pages::default();
+        let index = Index::new(&store);
+        let root = index
+            .build((0u32..8192).map(|n| (format!("group/{n}"), n.to_be_bytes().to_vec())))
+            .await
+            .unwrap();
+        let names = (0..125)
+            .rev()
+            .map(|i| format!("group/{}", i * 63))
+            .collect::<Vec<_>>();
+        let mut keys = names.iter().map(String::as_str).collect::<Vec<_>>();
+        keys.extend(["absent", "group/0", "group/0"]);
+        let mut expected = Vec::new();
+        for key in &keys {
+            expected.push(index.lookup(root, key).await.unwrap());
+        }
+        let separate = store.1.swap(0, Ordering::Relaxed);
+        let values = index.lookup_many(root, &keys).await.unwrap();
+        let combined = store.1.swap(0, Ordering::Relaxed);
+        assert_eq!(values, expected);
+        assert!(
+            combined * 2 < separate,
+            "{combined} shared reads vs {separate} separate"
+        );
+        assert!(index.lookup_many(root, &[]).await.unwrap().is_empty());
+        assert_eq!(
+            index.lookup_many(None, &keys).await.unwrap(),
+            vec![None; keys.len()]
+        );
+        assert!(index.lookup_many(root, &[""; 1]).await.is_err());
+        assert!(index.lookup_many(root, &["key"; 129]).await.is_err());
+        assert_eq!(store.1.load(Ordering::Relaxed), 0);
+        let id = root.unwrap();
+        let Page::Branch { children, .. } = index.load(id, 0, &[0; DEPTH_LIMIT]).await.unwrap()
+        else {
+            panic!("expected a split root");
+        };
+        let digit = digit(&hash(keys[0].as_bytes()), 0);
+        let child = children.iter().find(|c| c.digit == digit).unwrap().page;
+        let object = store.0.lock().unwrap().remove(&child).unwrap();
+        assert!(index.lookup_many(root, &keys).await.is_err());
+        store
+            .0
+            .lock()
+            .unwrap()
+            .insert(child, Bytes::from_static(b"bad page"));
+        assert!(index.lookup_many(root, &keys).await.is_err());
+        store.0.lock().unwrap().insert(child, object);
+        assert_eq!(index.lookup_many(root, &keys).await.unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn discovery_delta_reads_only_changed_paths_and_rejects_deletion() {
+        use std::sync::atomic::Ordering;
+        let store = Pages::default();
+        let index = Index::new(&store);
+        let rows = (0..1000).map(|i| (format!("discovery/{i}"), vec![1; 1024]));
+        let old = index.build(rows).await.unwrap();
+        let new = index
+            .update(old, "discovery/499", Some(vec![2; 1024]), 0)
+            .await
+            .unwrap();
+        store.1.store(0, Ordering::Relaxed);
+        let delta = index.append_delta(old, new, 64).await.unwrap().unwrap();
+        let reads = store.1.load(Ordering::Relaxed);
+        assert_eq!(
+            delta,
+            vec![IndexEntry {
+                key: "discovery/499".into(),
+                value: vec![2; 1024]
+            }]
+        );
+        assert!(reads <= 10, "read {reads} pages for one leaf");
+        assert_eq!(
+            index.append_delta(new, new, 64).await.unwrap(),
+            Some(vec![])
+        );
+        assert_eq!(reads, store.1.load(Ordering::Relaxed));
+        let removed = index.update(new, "discovery/797", None, 0).await.unwrap();
+        assert!(index.append_delta(old, removed, 64).await.is_err());
+        assert!(index.append_delta(old, None, 64).await.is_err());
+        assert!(index.append_delta(None, new, 64).await.unwrap().is_none());
+        let base = index
+            .build((0..128).map(|i| (format!("peer/{i}"), vec![1])))
+            .await
+            .unwrap();
+        let split = index
+            .update(base, "peer/128", Some(vec![2]), 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            index.append_delta(base, split, 1).await.unwrap().unwrap(),
+            vec![IndexEntry {
+                key: "peer/128".into(),
+                value: vec![2]
+            }]
+        );
+        store
+            .0
+            .lock()
+            .unwrap()
+            .insert(new.unwrap(), Bytes::from_static(b"broken"));
+        assert!(index.append_delta(old, new, 64).await.is_err());
     }
 
     #[tokio::test]

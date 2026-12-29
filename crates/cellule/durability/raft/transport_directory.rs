@@ -12,6 +12,33 @@ fn same_registration(left: &RaftPeerNode, right: &RaftPeerNode) -> bool {
 }
 
 impl Registry {
+    /// A managed sweep can inspect every enrolled boot without retaining
+    /// a replication pool per node. Epoch tombstones must survive idle time.
+    pub(super) fn metadata_peer_limit(&self, pool_limit: usize) -> usize {
+        if self.fleet_trust.is_some() {
+            cellule_logic::raft_fleet::MAX_FLEET_NODES
+        } else {
+            pool_limit
+        }
+    }
+
+    pub(super) fn request_view(&mut self, node: NodeId) {
+        if self
+            .fleet_trust
+            .as_ref()
+            .and_then(|t| t.node(node))
+            .is_some_and(|host| {
+                host.permits_transport()
+                    && self
+                        .node_views
+                        .get(&node)
+                        .is_none_or(|v| !host.matches_peer(v.peer()))
+            })
+        {
+            self.requested_views.insert(node);
+        }
+    }
+
     /// Once observed, a process view also fences later route/grant installs.
     /// Membership changes cannot reintroduce an older physical endpoint.
     pub(super) fn check_node_view(&self, peer: &RaftPeerNode) -> Result<(), TransportError> {
@@ -32,6 +59,31 @@ impl RaftTransport {
         self.handle.0.auth.source()
     }
 
+    /// Snapshot demand without holding a transport lock during object reads.
+    pub(crate) fn directory_targets(&self) -> Result<BTreeSet<NodeId>, TransportError> {
+        let state = &self.handle.0;
+        let registry = state.registry.lock().map_err(|_| TransportError::Closed)?;
+        state.admit(&registry)?;
+        let mut targets = registry.requested_views.clone();
+        targets.insert(state.runtime.log().limits().node);
+        targets.extend(
+            registry
+                .physical_groups
+                .values()
+                .chain(registry.cell_query_groups.values())
+                .flat_map(|route| route.peers.iter().map(|peer| peer.replica.node)),
+        );
+        targets.extend(
+            registry
+                .origins
+                .keys()
+                .chain(registry.command_origins.keys())
+                .chain(registry.inspection_origins.keys())
+                .map(|(_, _, node)| *node),
+        );
+        Ok(targets)
+    }
+
     /// Accepted physical metadata only. This grants neither group membership
     /// nor application authority; route installation rechecks the current cut.
     pub(crate) fn observed_peer(
@@ -39,8 +91,9 @@ impl RaftTransport {
         node: NodeId,
     ) -> Result<Option<RaftPeerNode>, TransportError> {
         let state = &self.handle.0;
-        let registry = state.registry.lock().map_err(|_| TransportError::Closed)?;
+        let mut registry = state.registry.lock().map_err(|_| TransportError::Closed)?;
         state.admit(&registry)?;
+        registry.request_view(node);
         let Some(view) = registry.node_views.get(&node) else {
             return Ok(None);
         };
@@ -106,7 +159,9 @@ impl RaftTransport {
             if old.revision() == view.revision() {
                 return Ok(());
             }
-        } else if registry.node_views.len() > state.options.max_peers {
+        } else if registry.fleet_trust.is_none()
+            && registry.node_views.len() > state.options.max_peers
+        {
             return Err(TransportError::Overloaded);
         }
         // Validate every scope before replacing any pool, route or permission.
@@ -211,6 +266,7 @@ impl RaftTransport {
                 };
             }
         }
+        registry.requested_views.remove(&peer.node);
         registry.node_views.insert(peer.node, view.clone());
         drop(registry);
         state.start_pools(starts)
@@ -271,7 +327,7 @@ impl State {
                 Err(TransportError::StalePeer)
             };
         }
-        if registry.seed_peers.len() >= self.options.max_peers {
+        if registry.seed_peers.len() >= registry.metadata_peer_limit(self.options.max_peers) {
             return Err(TransportError::Overloaded);
         }
         if registry

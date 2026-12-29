@@ -133,6 +133,9 @@ impl FleetCatalog {
                     Disruption::Recovery(record) => {
                         self.confirm_managed_stable_recovery(snapshot, record)
                             .await?;
+                        if let Some(parent) = record.parent {
+                            Box::pin(self.confirm_recovery_parent(snapshot, parent)).await?;
+                        }
                     }
                 }
                 Ok(Some(record))
@@ -150,11 +153,18 @@ impl FleetCatalog {
         bytes: Option<&[u8]>,
         authority: resources::Authority,
     ) -> Result<[u8; 32]> {
-        if previous.is_some() {
-            return Err(FleetCatalogError::Invalid("unsettled disruption slot"));
-        }
         let bytes = bytes.ok_or(FleetCatalogError::Invalid("disruption slot deletion"))?;
         let record = Disruption::decode(bytes)?;
+        let predecessor = match &record {
+            Disruption::Recovery(r) => r.parent.map(|parent| parent.slot),
+            _ => None,
+        };
+        if previous != predecessor {
+            return Err(FleetCatalogError::Invalid("unsettled disruption slot"));
+        }
+        if matches!(record, Disruption::Restart(_) | Disruption::Evacuation(_)) {
+            snapshot.permit_elective()?;
+        }
         if matches!(record, Disruption::Transition(_))
             && authority != resources::Authority::ManagedTransition
         {

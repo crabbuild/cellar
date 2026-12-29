@@ -163,6 +163,39 @@ async fn unmanaged_sealed_split_recovery_survives_lost_replies() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn foca_second_loss_restores_stable_group_without_releasing_evacuation() -> Result<()> {
+    for rooted in [false, true] {
+        Box::pin(bootstrap::transition::merge::stable::run(
+            rooted,
+            Durability::Quorum,
+            Arc::new(catalog_fault::Store::default()),
+            true,
+        ))
+        .await
+        .with_context(|| format!("stable recovery under isolated evacuation, extents={rooted}"))?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires explicit owned RustFS endpoint, bucket and isolated prefix"]
+async fn rustfs_foca_second_loss_retains_evacuation_through_cold_recovery() -> Result<()> {
+    for rooted in [false, true] {
+        Box::pin(with_operator_store("foca-second-loss", rooted, |store| {
+            bootstrap::transition::merge::stable::run(
+                rooted,
+                Durability::Quorum,
+                Arc::new(catalog_fault::Store::around(store)),
+                true,
+            )
+        }))
+        .await
+        .with_context(|| format!("RustFS stable recovery under evacuation, extents={rooted}"))?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_stable_disaster_restores_all_cells() -> Result<()> {
     for rooted in [false, true] {
         Box::pin(bootstrap::transition::merge::stable::qualify(

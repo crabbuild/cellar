@@ -97,11 +97,132 @@ python3 tools/multi-raft/cell_groups.py --suite archive \
 | `ordinary-*`, `binding-*`, `queue-*`, `workflow-*`, `shared-*` | The public SDK inside a shared group |
 | `javascript-*`, `python-*` | The same through the language adapters |
 | `native-docker*`, `controller-provider`, `provider-journals` | Containers that belong to cells in a group |
+| `managed-foca-recovery` | Rotate a live voter certificate, inspect peers, resume two original voters under a hold and verify repair against RustFS |
+| `managed-foca-disaster` | Restore stable histories under an existing evacuation and verify fence receipts from a cold process against RustFS |
 | `managed-*` | Placement, split, merge, repair and retirement in a managed fleet |
 | `cg13-recovery`, `managed-disaster-*`, `filesystem-disaster`, `cg15-reclaim` | Recovery after every voter is lost, and reclamation of old objects |
 
 `record.json` says `PASSED` only when every case in the set ran and passed, and no
 source changed meanwhile. Its `limitations` field says what the set does not prove.
+
+Run the [discovery checks](discovery_scale.py) from the repository root.
+The runner checks the exact test names and stops on missing or failed cases.
+
+```sh
+python3 tools/multi-raft/discovery_scale.py
+promtool test rules tools/multi-raft/discovery.rules.test.yml
+```
+
+The runner covers these scenarios.
+
+- Placement and single-host loss across 8,192 groups, plus batch scheduling
+  for 24,576 voter slots. A split rechecks two groups on local and remote
+  voters. Removal latency still needs measurement on a live fleet.
+- Seed selection and generation replacement over 1,000, 10,000 and 50,000
+  identities. These are local index tests, without sockets or fleet admission.
+- Race two provisioners, reconcile retries and test stale cancellation,
+  first-boot engine conflicts and promotion into a live TLS discovery pair.
+- Test service-only TLS replacement, revocation, targeted lookup and withdrawal.
+  Run two managed RF3 groups alongside 24 service listeners. Require the
+  failure detector to inspect only managed hosts.
+- Verify the catalog pin and compute assignments for 50,000 proposed IDs.
+  Run 16 live owners across three partitions. Reject an authenticated
+  cross-partition announcement and verify cross-partition Raft repair.
+- Deterministic loss and partition healing across 1,000 Foca instances,
+  plus catalog TLS preflights, signed updates and cold reads with 1,000 signers.
+- Direct replies on the caller's TLS connection, exact probe matching, relay
+  routing and rejection of oversized, truncated or trailing response data.
+- Two live RF3 groups with eight discovery owners. Rotate a voter certificate
+  and force another owner's signed renewal between witness confirmation and
+  exclusion. Require one admission attempt. Check that a trust floor change
+  or hold still invalidates probe authority.
+- Interrupt planning and each movement's evidence source, then require retries
+  against the same reservations and check both groups after removal.
+  Repeat with gossip suspended during both repairs, then rejoin the survivors.
+- Managed repair with four active hosts, one observer and 995 unbooted
+  enrollments. This checks witness selection, budget refusal, live rotation
+  and S3 verification in memory.
+- Stable history recovery with an empty slot or an isolated evacuation.
+  After two voter losses and verified isolation, retirement must restore
+  the original operation. The fixture owns the disks and simulates platform
+  authority.
+
+Use `--reservations` for an additional in-memory catalog trial. Stage
+10,000 pending identities across 37 partitions, read every page from a
+cold client, fill the managed roster and require admission to fail without
+losing the reservation. Separately publish 10,000 service boots with TLS
+preflight, read all 40 partitions independently and verify a targeted lookup
+in each. These trials open no listeners.
+
+Run `python3 tools/multi-raft/discovery_scale.py --quorum-loopback` on an isolated
+host or use the [manual workflow](../../.github/workflows/discovery-scale.yml).
+This runs the default checks and a cold inventory walk over 8,192
+histories on 1,000 nodes. Removing a physical birth must invalidate inventory.
+Live trials run last to avoid exhausting ports.
+
+### Mixed fleets on loopback
+
+The final trial combines 1,024 services with 16 managed registrations,
+forces a service rejoin and repairs two groups. Check every local generation
+against the catalog and confirmed renewals. Use `--loopback` to also run
+both catalog stress trials and 2,049 listeners without storage groups.
+
+Use `--extended-loopback` on a dedicated host for 10,000 service listeners
+and one managed owner across 80 partitions. It includes the catalog trials.
+Add `--loopback` to include the smaller live trials too. Reserve at least
+10,000 available loopback ports in 17000–31999 outside the ephemeral range
+and allow headroom for simultaneous connections and open file descriptors.
+
+Use the workflow profile below. Track startup failures, trust freshness,
+inbound traffic and directed peer coverage separately.
+
+```sh
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+CARGO_PROFILE_TEST_OPT_LEVEL=1 CARGO_PROFILE_TEST_DEBUG_ASSERTIONS=true \
+CARGO_PROFILE_TEST_OVERFLOW_CHECKS=true CARGO_INCREMENTAL=0 \
+python3 tools/multi-raft/discovery_scale.py --extended-loopback
+```
+
+Both mixed discovery trials replace one remote service after convergence.
+Change the certificate, process and addresses under the same reservation.
+Check the new endpoint through a separate catalog client before starting
+the successor. Require the original listener to stop and all observers
+to converge again with the new publication epoch.
+
+The loopback cases use independent signing keys, trust polls, mutual TLS and Foca timers.
+Require a fresh, matching catalog revision and recent inbound traffic at
+every observer. The in-memory store and local network share one machine.
+
+- Three voters host two groups alongside one spare and 996 discovery-only
+  participants on separate workers. Keep one-second leases. Verify full
+  coverage before and after rotation. Stop
+  a follower that leads the other group. Verify both RF3 memberships, four
+  cells, both archives and discovery coverage after witnessed replacement.
+- Recheck inventory, reject retired identities and fill the freed live slot.
+  Require 1,025 lifetime registrations while limiting the roster to 1,024.
+- The discovery-only case starts from a shared verified roster. Each of the
+  1,000 owners polls independently and verifies the new certificate binding.
+
+The runner repeats the two-group case in a fresh process after the
+discovery-only case. Both trials must pass independently. A separate trial
+observes without scheduling hints, closes all listeners before voter loss
+and checks both repairs with targeted resolution alone. Require every
+survivor to observe removal, resume with a signed successor in staggered
+order and converge on the remaining roster.
+
+## Partitioned loopback and external storage
+
+Repeat rotation, repair and targeted fallback across seven gossip partitions.
+Check the raw observers against independently calculated partition rosters
+and verify the public member pages and remote counts. Keep the original
+single-partition all-peer checks.
+
+Use `managed-foca-recovery` for the separate RustFS run. It covers
+leader certificate revocation, reissue and a four-host issuer change with
+a delayed standby. Allow at least five minutes for its real health
+window after operator review. The two-voter rejoin case uses local images.
+Both image modes cover single-voter repair. Qualify real network convergence
+independently.
 
 The `native-docker*` suites also need the Docker socket of the same VM, and an image
 with BusyBox that the VM already holds:
@@ -272,10 +393,16 @@ runs in a container instead.
 ```sh
 python3 tools/multi-raft/models/scale_in_model.py
 python3 tools/multi-raft/models/scale_in_failures.py
+python3 tools/multi-raft/models/incident.py
 python3 tools/multi-raft/tla/check.py /path/to/tla2tools.jar
 ```
 
-The first two explore node retirement and need only Python. The last one needs Java
+The Python models explore node retirement and [overlapping failures](models/incident.py).
+The incident model checks a proposed takeover of the disruption slot, including
+lost platform replies, joint membership and two recovery batches. It assumes
+evidence can eventually be obtained.
+
+The last command needs Java
 and the TLA+ tools. It checks every model, then breaks one rule at a time and requires
 TLC to find the fault.
 

@@ -55,6 +55,8 @@ pub async fn peer_fixture(f: &Fixture, id: u8) -> Result<Fixture> {
         .register_node(&cut, &request(id, cut.revision()), &spec, TIMEOUT)
         .await?;
     Ok(Fixture {
+        discovery: f.discovery.clone(),
+        rotation: Default::default(),
         peer_ports: f.peer_ports.clone(),
         domain: f.domain.clone(),
         store: Arc::new(fault::Store::around(f.store.clone())),
@@ -660,6 +662,11 @@ impl ManagedCluster {
                 let node = nodes
                     .last()
                     .expect("started node retained before Raft setup");
+                // A full-roster repair needs more than the discovery-only
+                // allowance. Keep the spare small to test admission refusal.
+                if i < 3 && config.host.foca.is_some() {
+                    config.host.max_control_bytes = 64 * 1024 * 1024;
+                }
                 if !spares.is_empty() || archives != ArchiveSetup::Disabled {
                     config.shared.checkpoints = Some(checkpoint_limits());
                 }
@@ -871,6 +878,99 @@ impl ManagedCluster {
     }
 }
 
+/// Reserve, publish, archive and activate one more namespace on the first
+/// voters in the fixture. Any remaining hosts are repair spares.
+pub async fn activate_additional_group(
+    cluster: &ManagedCluster,
+    archive_name: &str,
+    index: usize,
+    voters: usize,
+) -> Result<GroupHistory> {
+    ensure!((1..=cluster.hosts.len()).contains(&voters));
+    let fixture = &cluster.fixtures[0];
+    let declaration = &fixture.additional_namespaces[index];
+    let adapter = Catalog::new(
+        fixture.store.clone(),
+        CatalogOptions {
+            prefix: "managed/".into(),
+            ..Default::default()
+        },
+    )?;
+    let standby = fixture
+        .catalog
+        .observe_managed_standby(&adapter, declaration, DirectoryLimits::default(), TIMEOUT)
+        .await?;
+    let history = GroupHistory {
+        cluster: declaration.namespace.cluster,
+        namespace: declaration.namespace.namespace,
+        group: GroupId::new([u8::try_from(181 + 2 * index)?; 16])?,
+        incarnation: IncarnationId::new([u8::try_from(182 + 2 * index)?; 16])?,
+    };
+    let cut = fixture.catalog.read(TIMEOUT).await?;
+    let reserved = fixture
+        .catalog
+        .reserve_managed_first_group(
+            &adapter,
+            declaration,
+            RaftManagedFirstGroupRequest {
+                reservation: request(u8::try_from(210 + 2 * index)?, cut.revision()),
+                standby,
+                publication: ProposalId::new([u8::try_from(183 + index)?; 16])?,
+                group: CellGroupBirthSpec {
+                    history,
+                    range: CellRange::all(),
+                    epoch: RouteEpoch::new(1)?,
+                    creation: ProposalId::new([u8::try_from(184 + index)?; 16])?,
+                    voters: cluster
+                        .fixtures
+                        .iter()
+                        .take(voters)
+                        .enumerate()
+                        .map(|(index, fixture)| {
+                            Ok(InitialMember {
+                                member: MemberId::new(index as u64 + 1)?,
+                                node: fixture.spec.node,
+                            })
+                        })
+                        .collect::<Result<_>>()?,
+                    learners: vec![],
+                },
+            },
+            DirectoryLimits::default(),
+            TIMEOUT,
+        )
+        .await
+        .with_context(|| format!("reserve named service group {index}"))?;
+    let cut = fixture.catalog.read(TIMEOUT).await?;
+    let authorization = fixture
+        .catalog
+        .publish_managed_first_group(
+            &reserved,
+            &request(u8::try_from(211 + 2 * index)?, cut.revision()),
+            TIMEOUT,
+        )
+        .await
+        .with_context(|| format!("publish named service group {index}"))?;
+    let mut database_fixture = fixture.clone();
+    database_fixture.declaration = declaration.clone();
+    let intent_root = cluster.roots[0].path().join(archive_name);
+    let filesystem = fixture.filesystem.clone();
+    let directory = intent_root.clone();
+    fixture
+        .domain
+        .blocking(move || {
+            cellule_ltx::host::create_dir_all_durable(filesystem.as_ref(), &directory)
+        })?
+        .await??;
+    archives::initialize(&database_fixture, &adapter, history, &intent_root).await?;
+    for host in &cluster.hosts[..voters] {
+        RaftCellsOperator::new(host)
+            .activate_managed_initial_group(authorization.clone(), TIMEOUT)
+            .await?;
+    }
+    Ok(history)
+}
+
 pub struct SeededCells {
     pub cells: Vec<CellHistory>,
     pub receipts: Vec<CommandReceipt>,
@@ -993,6 +1093,15 @@ async fn verify_first_group_replay(
 }
 
 pub async fn seed_cells(hosts: &[RaftCells], history: GroupHistory) -> Result<SeededCells> {
+    seed_group(hosts, history, 1, 2).await
+}
+
+pub async fn seed_group(
+    hosts: &[RaftCells],
+    history: GroupHistory,
+    expected_groups: usize,
+    expected_cells: u64,
+) -> Result<SeededCells> {
     let index = leader(&hosts[..3], history).await?;
     let retry = u64::try_from(
         std::time::SystemTime::now()
@@ -1040,11 +1149,11 @@ pub async fn seed_cells(hosts: &[RaftCells], history: GroupHistory) -> Result<Se
                     .host
                     .controller
                     .groups
-                    == 1
+                    == expected_groups
                     && RaftCellsOperator::new(host)
                         .resource_usage()
                         .retained_manifest_cells
-                        == Some(2)
+                        == Some(expected_cells)
             }) {
                 break;
             }

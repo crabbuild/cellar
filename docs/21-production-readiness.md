@@ -58,7 +58,7 @@ migration, so rehearse every upgrade on a restored copy.
 | The load fits with a node missing | Send your expected rate and mix, then remove a node | [Capacity](16-capacity-scaling.md#measure-your-own-workload) |
 | Only peers and operators reach the internal listener | Try it from a client's network, and expect no connection | [Security](14-security-tenancy.md#keep-the-internal-listener-private) |
 | Nodes stop in time | Check that your platform waits longer than `CELLULE_SHUTDOWN_TOTAL_MS` | [Stop a node](17-operations.md#stop-a-node) |
-| Nothing expires your data | Look for lifecycle rules and cleanup jobs on the fleet's prefix | [Backup](18-recovery-backup.md#back-up-a-fleet) |
+| Nothing expires your data | Look for lifecycle rules and cleanup jobs on the fleet's prefix. Only unfinished uploads may expire | [Backup](18-recovery-backup.md#back-up-a-fleet) |
 
 ## Prove the operation
 

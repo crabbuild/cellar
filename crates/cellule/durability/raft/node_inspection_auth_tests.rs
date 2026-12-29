@@ -12,6 +12,7 @@ fn request() -> RequestHead {
         nonce: "12".into(),
         timeout_ms: 1000,
         physical: false,
+        witness: None,
     }
 }
 

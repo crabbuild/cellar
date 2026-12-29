@@ -79,8 +79,9 @@ pub use nodes::{
     RaftFleetNodeStatus, RaftFleetRegisterNode,
 };
 pub use records::{
-    RaftFleetAcceptance, RaftFleetBegin, RaftFleetCancel, RaftFleetMovement, RaftFleetMovements,
-    RaftFleetOperation, RaftFleetStatus,
+    RaftFleetAcceptance, RaftFleetAutomationHold, RaftFleetAutomationReceipt,
+    RaftFleetAutomationReview, RaftFleetBegin, RaftFleetCancel, RaftFleetHoldSubject,
+    RaftFleetMovement, RaftFleetMovements, RaftFleetOperation, RaftFleetStatus,
 };
 pub use recovery_selection::RaftFleetTransitionRecoverySelection;
 pub use stable_recovery::{
@@ -250,6 +251,35 @@ impl RaftFleetControl {
         }
     }
 
+    /// Advisory observer-local discovery, independent of catalog access and Raft quorum.
+    pub fn discovery(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<crate::raft::hosting::RaftDiscoveryPage> {
+        if !(1..=128).contains(&limit) || cursor.is_some_and(|c| c.len() > 160) {
+            return Err(RaftFleetFailure::invalid("invalid discovery page"));
+        }
+        let observer = self
+            .node_observer
+            .as_ref()
+            .ok_or_else(RaftFleetFailure::unsupported)?;
+        let page = crate::raft::hosting::RaftCellsOperator::new(observer)
+            .discovery(cursor, limit)
+            .map_err(|_| {
+                RaftFleetFailure::unavailable(
+                    "Discovery cut unavailable or cursor expired. Refresh the first page.",
+                )
+            })?
+            .ok_or_else(RaftFleetFailure::unsupported)?;
+        if page.catalog_id != self.catalog_id {
+            return Err(RaftFleetFailure::unavailable(
+                "Discovery observer belongs to another catalog.",
+            ));
+        }
+        Ok(page)
+    }
+
     pub async fn status(&self, timeout: Duration) -> Result<RaftFleetStatus> {
         self.observe(timeout, |timeout| self.status_once(timeout))
             .await
@@ -271,8 +301,51 @@ impl RaftFleetControl {
         Ok(RaftFleetStatus {
             catalog_id: self.catalog_id.clone(),
             observed_revision: root.revision(),
+            automation_hold: root.automation_hold().map(|h| RaftFleetAutomationHold {
+                hold_id: hex::encode(h.id),
+                raised_revision: h.raised_revision,
+                reviewed_revision: h.reviewed_revision,
+                observer: hex::encode(h.observer.node),
+                failures: h.failures.clone().map(|s| RaftFleetHoldSubject {
+                    node: hex::encode(s.node),
+                    epoch: s.epoch,
+                    process: hex::encode(s.process),
+                    boot: hex::encode(s.boot),
+                }),
+            }),
             active,
             placement,
+        })
+    }
+
+    /// A review permits a controller to start fresh observation. The
+    /// original receipt remains replayable after release or a new incident.
+    pub async fn review_automation_hold(
+        &self,
+        principal: &str,
+        request: RaftFleetAutomationReview,
+        timeout: Duration,
+    ) -> Result<RaftFleetAutomationReceipt> {
+        request.validate()?;
+        self.check_catalog(&request.catalog_id)?;
+        let turn = Turn::new(&self.domain, timeout)?;
+        let root = self.catalog.read(turn.remaining()?).await?;
+        let commit = self
+            .catalog
+            .review_automation_hold(
+                &root,
+                &FleetRequestIdentity {
+                    id: records::id(&request.request_id)?,
+                    operation: records::id(&request.hold_id)?,
+                    principal: principal.into(),
+                    expected_revision: request.expected_revision,
+                },
+                turn.remaining()?,
+            )
+            .await?;
+        Ok(RaftFleetAutomationReceipt {
+            request,
+            applied_revision: commit.applied_revision,
         })
     }
 

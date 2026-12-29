@@ -45,7 +45,8 @@ that no commit leaves the WAL before it is captured.
 | Restore, up to a transaction if you like | `restore` | [replica.rs](src/replica.rs) |
 | Store replicas somewhere new | `ReplicaClient` | [client](src/client/mod.rs) |
 | Use a directory or an object store | `FileReplicaClient`, `ObjectStoreClient` | [file.rs](src/client/file.rs), [object_store.rs](src/client/object_store.rs) |
-| Keep history short | `ReplicaCompactor` | [replica_compactor.rs](src/replica_compactor.rs) |
+| Merge a level into the next one | `ReplicaCompactor` | [replica_compactor.rs](src/replica_compactor.rs) |
+| Merge any files that follow each other, up to a whole database | `FileMerge` | [merge.rs](src/merge.rs) |
 | Open a database before it is fully downloaded | `paged`, `paged_vfs` | [paged.rs](src/paged.rs), [paged_vfs.rs](src/paged_vfs.rs) |
 | Pack the files of many cells into one object | `bundle` | [bundle.rs](src/bundle.rs) |
 | Read or write the file format | `ltx` | [ltx.rs](src/ltx.rs), [format reference](reference/ltx-format.md) |

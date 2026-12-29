@@ -636,6 +636,7 @@ fn explicit_actor_policy_survives_unusable_process_environment() -> Result<()> {
         "CELLULE_LTX_COMPACTIONS",
         "CELLULE_LTX_COMPACTION_MIN_MB",
         "CELLULE_LTX_COMPACTION_MIN_TXIDS",
+        "CELLULE_LTX_DELETE_REPLACED",
         "CELLULE_LTX_HYDRATE_MBPS",
         "CELLULE_LTX_PAGED",
         "CELLULE_LTX_PAGED_MIN_MB",

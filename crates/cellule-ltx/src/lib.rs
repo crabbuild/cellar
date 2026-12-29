@@ -31,6 +31,7 @@ mod generation_vfs;
 pub mod host;
 pub mod ltx;
 mod lz4_block;
+pub mod merge;
 pub mod paged;
 pub mod paged_vfs;
 pub mod replica;

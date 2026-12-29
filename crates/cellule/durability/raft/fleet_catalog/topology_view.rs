@@ -16,6 +16,8 @@ pub struct FleetTopologyView {
     pub revision: u64,
     pub replica_separation: FleetReplicaSeparation,
     pub namespaces: Vec<FleetNamespaceView>,
+    /// Current roster slots. Journaled removals remain in the permanent
+    /// Nodes index and the operation-specific removal receipts.
     pub nodes: Vec<FleetNodeView>,
     pub histories: Vec<FleetHistoryView>,
     /// More history rows exist beyond the requested bound.

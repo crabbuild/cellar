@@ -177,7 +177,7 @@ impl FleetCatalog {
             let mut node = self
                 .host_from(snapshot, active.admission().node())
                 .await?
-                .record;
+                .into_record();
             if node.state != FleetNodeState::Draining
                 || node.boot_binding(self.birth_owner()?.catalog)? != request.attestation.boot
                 || node.isolation.is_some()
@@ -346,7 +346,7 @@ impl FleetCatalog {
                     NodeId::new(record.node.node).map_err(|_| invalid())?,
                 )
                 .await?
-                .record;
+                .into_record();
             if original.state != FleetNodeState::Draining
                 || original.operation() != Some(record.request.identity.operation)
                 || original.isolation.is_some()

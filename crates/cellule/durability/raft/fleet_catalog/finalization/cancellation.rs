@@ -229,7 +229,7 @@ impl FleetCatalog {
                     return Err(FleetCatalogError::Conflict);
                 }
                 let host = self.host_from_record(snapshot, request.node).await?;
-                let mut node = host.record;
+                let mut node = host.into_record();
                 let from = node.state;
                 let dispatch = match from {
                     FleetNodeState::Draining => {

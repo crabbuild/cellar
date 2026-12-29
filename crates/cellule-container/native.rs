@@ -286,8 +286,12 @@ pub(crate) fn validate(name: &str, value: &Value, limits: &Limits) -> Result<()>
                 "WebSocket text exceeds limit"
             );
         }
-        "container.websocket.send_binary" => {
-            bytes(value, limits.max_body_bytes)?;
+        "container.websocket.send_binary" | "container.exec.write" | "container.socket.write" => {
+            values::binary_len(
+                values::field(value, "data")?,
+                limits.max_body_bytes,
+                "container bytes exceed body limit",
+            )?;
         }
         "container.websocket.close" => {
             let code = integer(value, "code", 4999)?;
@@ -300,9 +304,6 @@ pub(crate) fn validate(name: &str, value: &Value, limits: &Limits) -> Result<()>
                 values::field(value, "reason")?.len() <= 123,
                 "WebSocket close reason too long"
             );
-        }
-        "container.exec.write" | "container.socket.write" => {
-            bytes(value, limits.max_body_bytes)?;
         }
         "container.response.read"
         | "container.response.cancel"
@@ -405,9 +406,11 @@ pub(crate) async fn execute_on(
                     integer(&value, "max_bytes", limits.max_body_bytes as u64)? as usize,
                 )
                 .await?;
-            Ok(
-                json!({"exit_code":output.exit_code,"stdout":STANDARD.encode(output.stdout),"stderr":STANDARD.encode(output.stderr)}),
-            )
+            Ok(values::exec_output(
+                output.exit_code,
+                output.stdout,
+                output.stderr,
+            ))
         }
         "container.exec" => {
             resources.available().context(Validation)?;
@@ -425,7 +428,7 @@ pub(crate) async fn execute_on(
                 data.len() <= limits.max_body_bytes,
                 "exec chunk exceeds body limit"
             );
-            Ok(json!(STANDARD.encode(data)))
+            Ok(Value::String(STANDARD.encode(data)))
         }
         "container.exec.write" => {
             resources
@@ -634,7 +637,7 @@ pub(crate) async fn execute_on(
                 data.len() <= limits.max_body_bytes,
                 "socket chunk exceeds body limit"
             );
-            Ok(json!(STANDARD.encode(data)))
+            Ok(Value::String(STANDARD.encode(data)))
         }
         "container.socket.write" => {
             resources

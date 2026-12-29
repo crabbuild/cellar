@@ -36,6 +36,12 @@ impl FleetFailureRecoveryContext {
 /// stopped, with restart prevented. Retain the volume, engine and resources.
 /// Network failure, missing container discovery and timeouts are not proof.
 pub trait FleetFailureRecoveryPlatform: Send + Sync {
+    /// Require a second active host in another zone to confirm direct
+    /// failure for at least 30 seconds. Mandatory above 64 enrollments.
+    fn require_cross_zone_witness(&self) -> bool {
+        false
+    }
+
     /// Complete managed namespace handles; the catalog independently checks
     /// rooted coverage before admitting exclusion and at terminal removal.
     /// Called throughout verification; this callback performs no platform mutation.
@@ -79,6 +85,8 @@ pub(super) struct Target {
 
 pub(super) struct Recovery {
     origin: Option<BootBinding>,
+    pending_hold: Option<[BootBinding; 2]>,
+    last_overlap_check: Option<u64>,
     pub detection: super::detection::Detection,
     platform: Arc<dyn FleetFailureRecoveryPlatform>,
     evidence: Arc<dyn FleetIsolatedRepairEvidence>,
@@ -95,6 +103,8 @@ impl Recovery {
     ) -> Self {
         Self {
             origin: None,
+            pending_hold: None,
+            last_overlap_check: None,
             detection: super::detection::Detection::new(options.detection.clone()),
             removal: super::removal::Removal::new(options, platform.clone()),
             last: None,
@@ -110,6 +120,109 @@ impl Recovery {
         }
         self.origin = Some(host.boot_binding()?);
         self.detection.set_origin(host.node());
+        Ok(())
+    }
+
+    // Preserve an observation across a losing CAS or ambiguous response.
+    // Only a rooted hold or a checked release supersedes this local barrier.
+    async fn reconcile_hold(
+        &mut self,
+        catalog: &FleetCatalog,
+        cut: &FleetSnapshot,
+        isolated: Option<&BootBinding>,
+        deadline: &Deadline<'_>,
+    ) -> Result<bool> {
+        let now = catalog.resource_now()?;
+        let origin = self.origin.as_ref().ok_or(FleetCatalogError::Closed)?;
+        let hold = cut.automation_hold();
+        if hold.is_some_and(|h| h.reviewed_revision.is_none()) {
+            self.pending_hold = None;
+            return Ok(true);
+        }
+        if let Some(failures) = self.detection.overlap(now, isolated) {
+            self.pending_hold = Some(failures);
+        }
+        if let Some([a, b]) = &self.pending_hold {
+            let current = catalog.read(deadline.remaining()?).await?;
+            cut.check_probe_successor(&current)?;
+            catalog
+                .hold_automation(&current, origin, [a, b], deadline.remaining()?)
+                .await?;
+            self.pending_hold = None;
+            return Ok(true);
+        }
+        if let Some(review) = self.detection.clean_review(now) {
+            if hold.is_some_and(|h| h.reviewed_revision == Some(review)) {
+                let current = catalog.read(deadline.remaining()?).await?;
+                cut.check_probe_successor(&current)?;
+                catalog
+                    .clear_automation_hold(&current, origin, review, deadline.remaining()?, || {
+                        if self.detection.clean_review(catalog.resource_now()?) == Some(review) {
+                            Ok(())
+                        } else {
+                            Err(FleetCatalogError::Unconfirmed)
+                        }
+                    })
+                    .await?;
+            }
+        }
+        Ok(hold.is_some())
+    }
+
+    /// Use a fraction of the turn to keep inspecting the other boots while
+    /// an existing disruption owns the slot. Its receipts always take priority.
+    pub(super) async fn check_overlap(
+        &mut self,
+        catalog: &FleetCatalog,
+        observer: &RaftCells,
+        cut: &FleetSnapshot,
+        deadline: &Deadline<'_>,
+    ) -> Result<()> {
+        let now = catalog.resource_now()?;
+        if self
+            .last_overlap_check
+            .is_some_and(|last| now.saturating_sub(last) < 1000)
+        {
+            return Ok(());
+        }
+        self.last_overlap_check = Some(now);
+        let Some(origin) = &self.origin else {
+            return Ok(());
+        };
+        let isolated = catalog
+            .run(deadline.remaining()?, async {
+                let node = NodeId::new(origin.node).map_err(|_| FleetCatalogError::Closed)?;
+                let host = catalog.host_from(cut, node).await?;
+                if host.boot_binding()? != *origin || host.state() != FleetNodeState::Active {
+                    return Err(FleetCatalogError::Conflict);
+                }
+                Ok(match catalog.active_disruption(cut).await? {
+                    Some(Disruption::Evacuation(record)) => record.failure_boot().cloned(),
+                    _ => None,
+                })
+            })
+            .await?;
+        self.detection
+            .round(catalog, observer, cut, deadline)
+            .await?;
+        // A platform callback can consume the entire remaining turn. Confirm
+        // a second loss within the same reserved budget before its sample
+        // expires. This can only pause work, never authorize an isolation.
+        if let Some(boot) = &isolated {
+            let now = catalog.resource_now()?;
+            if self.detection.overlap(now, Some(boot)).is_none()
+                && self.detection.needs_confirmation(now, boot)
+                && cut
+                    .automation_hold()
+                    .is_none_or(|h| h.reviewed_revision.is_some())
+            {
+                self.detection
+                    .round(catalog, observer, cut, deadline)
+                    .await?;
+            }
+        }
+        self.reconcile_hold(catalog, cut, isolated.as_ref(), deadline)
+            .await?;
         Ok(())
     }
 
@@ -167,9 +280,7 @@ impl Recovery {
         Box::pin(async move {
             let active = catalog
                 .run(deadline.remaining()?, async {
-                    if catalog.inner.current().await?.token != cut.token {
-                        return Err(FleetCatalogError::Conflict);
-                    }
+                    cut.check_probe_successor(&catalog.inner.current().await?)?;
                     let origin = self.origin.as_ref().ok_or(FleetCatalogError::Closed)?;
                     let node = NodeId::new(origin.node)
                         .map_err(|_| FleetCatalogError::Corrupt("recovery origin"))?;
@@ -179,6 +290,9 @@ impl Recovery {
                         return Err(FleetCatalogError::Conflict);
                     }
                     let Some(disruption) = catalog.active_disruption(cut).await? else {
+                        if host.state() != FleetNodeState::Active {
+                            return Err(FleetCatalogError::Conflict);
+                        }
                         return Ok(None);
                     };
                     let operation = disruption.operation();
@@ -241,19 +355,47 @@ impl Recovery {
                 self.detection
                     .round(catalog, observer, cut, deadline)
                     .await?;
+                if Box::pin(self.reconcile_hold(catalog, cut, None, deadline)).await? {
+                    self.detection.witness.reset();
+                    return Ok(());
+                }
                 let now = catalog
                     .inner
                     .domain
                     .mono_ms()
                     .map_err(|_| FleetCatalogError::Closed)?;
                 let view = self.detection.view(now);
-                let Some(failed) = view
-                    .nodes
-                    .iter()
-                    .find(|n| n.health == FleetNodeHealth::Unavailable)
-                else {
+                let mut suspects = view.nodes.iter().filter(|n| {
+                    n.active
+                        && matches!(
+                            n.health,
+                            FleetNodeHealth::Suspect | FleetNodeHealth::Unavailable
+                        )
+                });
+                let Some(failed) = suspects.next() else {
+                    self.detection.witness.reset();
                     return Ok(());
                 };
+                if view.correlated_hold_ms > 0
+                    || suspects.next().is_some()
+                    || failed.health != FleetNodeHealth::Unavailable
+                    || failed.consecutive_failures < 3
+                {
+                    self.detection.witness.reset();
+                    return Ok(());
+                }
+                let count = self.detection.enrollment_count;
+                super::isolated::IsolatedRepairService::preflight(observer, count)?;
+                if (count > 64 || self.platform.require_cross_zone_witness())
+                    && !Box::pin(
+                        self.detection
+                            .witness
+                            .confirmed(catalog, observer, &view, failed, deadline),
+                    )
+                    .await?
+                {
+                    return Ok(());
+                }
                 let expires_at = now
                     .checked_add(
                         5000u64
@@ -264,6 +406,12 @@ impl Recovery {
                     )
                     .ok_or(FleetCatalogError::Limit)?;
                 let namespaces = self.platform.namespaces(deadline.remaining()?).await?;
+                // Discovery may have advanced during direct witness and
+                // inventory reads. Construct the first request at the fresh
+                // head without extending evidence age or retrying a mutation.
+                let current = catalog.read(deadline.remaining()?).await?;
+                cut.check_probe_successor(&current)?;
+                let cut = &current;
                 let operation = identity(b"operation", &failed.boot, cut.revision())?;
                 let request = FleetRequestIdentity {
                     id: identity(b"exclusion", &failed.boot, cut.revision())?,

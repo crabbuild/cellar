@@ -300,9 +300,10 @@ impl FleetCatalog {
                 canonical,
                 observer,
                 namespaces,
-                super::admission::AdmissionOptions {
-                    topology,
-                    reserve: FleetResourceBounds::default(),
+                if topology {
+                    super::admission::AdmissionOptions::Topology
+                } else {
+                    super::admission::AdmissionOptions::Direct
                 },
                 timeout,
             )

@@ -84,7 +84,7 @@ owner, so the load balancer needs no knowledge of cells. Probe
 | A stable, unique name | A restarted node finds its own lease and log | `CELLULE_NODE` |
 | A persistent, private directory | It holds SQLite files and follower logs for other nodes | `--data-dir` |
 | A private address that every peer can reach | Peers forward requests and stream commits | `--internal-listen`, `--advertise` |
-| Read and write access to the bucket | Ownership, leases and uploads live there | Standard provider credentials |
+| Read, write and delete access to the bucket | Ownership, leases and uploads live there | Standard provider credentials |
 | A synchronized clock | Nodes compare lease expiry with their own clock | Your operating system |
 | A stop grace longer than the shutdown budget | Otherwise the drain is cut short | `CELLULE_SHUTDOWN_TOTAL_MS` |
 

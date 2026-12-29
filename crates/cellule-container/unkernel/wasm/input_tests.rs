@@ -15,6 +15,160 @@ fn exchange(server: &mut Server, op: u8, payload: &[u8]) -> Result<Vec<u8>> {
     Ok(reply)
 }
 
+fn setattr(fid: u32, mask: u32, mode: u32, size: u64) -> Vec<u8> {
+    let mut payload = Vec::new();
+    for word in [fid, mask, mode, 0, 0] {
+        payload.extend(word.to_le_bytes());
+    }
+    payload.extend(size.to_le_bytes());
+    payload.extend([0; 32]);
+    payload
+}
+
+fn attributes(server: &mut Server, fid: u32) -> Result<(u32, u64, u64)> {
+    let mut request = fid.to_le_bytes().to_vec();
+    request.extend(0x7ffu64.to_le_bytes());
+    let stat = exchange(server, 24, &request)?;
+    assert_eq!(stat[4], 25);
+    Ok((
+        u32::from_le_bytes(stat[28..32].try_into()?),
+        u64::from_le_bytes(stat[40..48].try_into()?),
+        u64::from_le_bytes(stat[56..64].try_into()?),
+    ))
+}
+
+#[test]
+fn modes_follow_inodes_across_link_promotion_and_reload() -> Result<()> {
+    let input = Input::private(vec![
+        ("dir/".into(), vec![]),
+        ("dir/file".into(), b"abc".to_vec()),
+        ("//other//dir/file".into(), vec![]),
+    ])?;
+    let mut server = Server::new(input.clone());
+    for node in 0..=3 {
+        server.bind(node as u32 + 1, node).unwrap();
+    }
+    assert_eq!(attributes(&mut server, 1)?, (0o40700, 3, 0));
+    assert_eq!(attributes(&mut server, 2)?, (0o40700, 2, 0));
+    assert_eq!(attributes(&mut server, 3)?, (0o100600, 2, 3));
+    assert_eq!(
+        exchange(&mut server, 26, &setattr(2, 1, 0o40750, 0))?,
+        frame(27, &[])
+    );
+    assert_eq!(
+        exchange(&mut server, 26, &setattr(4, 0x49, 0o751, 2))?,
+        frame(27, &[])
+    );
+    assert_eq!(attributes(&mut server, 3)?, (0o100751, 2, 2));
+    assert_eq!(attributes(&mut server, 4)?, (0o100751, 2, 2));
+    assert_eq!(
+        exchange(&mut server, 122, &3u32.to_le_bytes())?,
+        frame(123, &[])
+    );
+    let rows = input.contents()?;
+    assert_eq!(
+        rows,
+        vec![
+            ("///750/dir/".into(), vec![]),
+            ("///751/other".into(), b"ab".to_vec())
+        ]
+    );
+    let mut restored = Server::new(Input::private(rows)?);
+    restored.bind(2, 1).unwrap();
+    restored.bind(3, 2).unwrap();
+    assert_eq!(attributes(&mut restored, 2)?, (0o40750, 2, 0));
+    assert_eq!(attributes(&mut restored, 3)?, (0o100751, 1, 2));
+    Ok(())
+}
+
+#[test]
+fn invalid_setattr_preserves_bytes_and_permissions() -> Result<()> {
+    let input = Input::private(vec![("f".into(), b"abc".to_vec()), ("d/".into(), vec![])])?;
+    let mut server = Server::new(input.clone());
+    server.bind(1, 1).unwrap();
+    server.bind(2, 2).unwrap();
+    server.bind(3, ROOT).unwrap();
+    for (fid, mask, mode, size, errno) in [
+        (1, 9, 0o4755, 0, INVALID),
+        (1, 9, 0o40700, 0, INVALID),
+        (1, 9, 0o700, share::MAX as u64 + 1, 28),
+        (1, 3, 0o700, 0, UNSUPPORTED),
+        (2, 9, 0o750, 0, 21),
+        (3, 1, 0o750, 0, READ_ONLY),
+    ] {
+        assert_eq!(
+            exchange(&mut server, 26, &setattr(fid, mask, mode, size))?,
+            frame(7, &errno.to_le_bytes())
+        );
+    }
+    assert_eq!(attributes(&mut server, 1)?, (0o100600, 1, 3));
+    assert_eq!(attributes(&mut server, 2)?, (0o40700, 2, 0));
+    assert_eq!(
+        input.contents()?,
+        vec![("f".into(), b"abc".to_vec()), ("d/".into(), vec![])]
+    );
+    let mut frozen = Server::new(Input::new([("f".into(), Bytes::new())])?);
+    frozen.bind(1, 1).unwrap();
+    assert_eq!(
+        exchange(&mut frozen, 26, &setattr(1, 1, 0o755, 0))?,
+        frame(7, &READ_ONLY.to_le_bytes())
+    );
+    Ok(())
+}
+
+#[test]
+fn statfs_counts_payload_once_and_retains_detached_charges() -> Result<()> {
+    fn stats(server: &mut Server) -> Result<[u64; 5]> {
+        let response = exchange(server, 8, &1u32.to_le_bytes())?;
+        assert_eq!(response[4], 9);
+        assert_eq!(u32::from_le_bytes(response[11..15].try_into()?), 4096);
+        let mut result = [0; 5];
+        for (i, field) in result.iter_mut().enumerate() {
+            let p = 15 + i * 8;
+            *field = u64::from_le_bytes(response[p..p + 8].try_into()?);
+        }
+        Ok(result)
+    }
+    let input = Input::private(vec![
+        ("a".into(), vec![3; 4095]),
+        ("b".into(), vec![4]),
+        ("//c//a".into(), vec![]),
+    ])?;
+    let mut server = Server::new(input.clone());
+    server.bind(1, ROOT).unwrap();
+    assert_eq!(stats(&mut server)?, [2048, 2047, 2047, 129, 125]);
+    for id in 1..=3 {
+        tree::unlink(&mut input.files.lock().unwrap(), id, false).unwrap();
+    }
+    assert_eq!(stats(&mut server)?, [2048, 2047, 2047, 129, 125]);
+    let mut fresh = Server::new(Input::private(input.contents()?)?);
+    fresh.bind(1, ROOT).unwrap();
+    assert_eq!(stats(&mut fresh)?, [2048, 2048, 2048, 129, 128]);
+    let mut frozen = Server::new(Input::new([("a".into(), Bytes::from_static(b"file"))])?);
+    frozen.bind(1, ROOT).unwrap();
+    assert_eq!(stats(&mut frozen)?, [1, 0, 0, 2, 0]);
+    Ok(())
+}
+
+#[test]
+fn reject_invalid_mode_records() {
+    for key in [
+        "///7/x",
+        "///7777/x",
+        "///+77/x",
+        "///888/x",
+        "///600/x",
+        "///700/d/",
+        "///777/",
+        "///777/../x",
+        "///777//link",
+        "///777///alias//target",
+    ] {
+        assert!(Input::private(vec![(key.into(), vec![])]).is_err(), "{key}");
+    }
+    assert!(Input::private(vec![("///755/x".into(), vec![]), ("x".into(), vec![])]).is_err());
+}
+
 #[test]
 fn links_round_trip_as_opaque_guest_text_and_keep_their_qids() -> Result<()> {
     let input = Input::private(vec![])?;
@@ -168,12 +322,96 @@ fn host_grants_pin_the_original_file_and_reject_links() -> Result<()> {
         assert!(Input::live(&root, &[name.to_owned()], true).is_err());
     }
     let input = Input::live(&root, &["x".into()], true)?;
+    let mut live = Server::new(input.clone());
+    live.bind(1, 1).unwrap();
+    assert_eq!(
+        exchange(&mut live, 26, &setattr(1, 9, 0o755, 0))?,
+        frame(7, &READ_ONLY.to_le_bytes())
+    );
+    assert_eq!(std::fs::read(&file)?, b"abc");
+    let read = b"\x01\0\0\0\x01\0\0\0\0\0\0\0\x08\0\0\0";
+    assert_eq!(exchange(&mut live, 116, read)?, frame(117, b"\x02\0\0\0bc"));
     let old = directory.path().join("old");
     std::fs::rename(&file, &old)?;
     std::fs::write(&file, b"new")?;
     super::share::change(&mut input.files.lock().unwrap(), 0, 0, Some(b"xyz"))?;
+    assert_eq!(exchange(&mut live, 116, read)?, frame(117, b"\x02\0\0\0yz"));
     assert_eq!(std::fs::read(old)?, b"xyz");
     assert_eq!(std::fs::read(file)?, b"new");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn nested_grants_export_only_pinned_leaves_and_synthetic_parents() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let nested = dir.path().join("docs/été");
+    std::fs::create_dir_all(&nested)?;
+    for file in ["a", "b", "unlisted"] {
+        std::fs::write(nested.join(file), file)?;
+    }
+    let root = std::fs::File::open(dir.path())?;
+    let names = ["docs/été/a".into(), "docs/été/b".into()];
+    let input = Input::live(&root, &names, true)?;
+    let mut files = input.files.lock().unwrap();
+    assert_eq!(files.len(), 4);
+    let docs = tree::walk(&files, ROOT, "docs").unwrap();
+    let child = tree::walk(&files, docs, "été").unwrap();
+    assert_eq!(files[child - 1].1.mode(true), 0o40555);
+    assert_eq!(tree::walk(&files, child, "unlisted"), Err(NOT_FOUND));
+    let a = tree::walk(&files, child, "a").unwrap();
+    let b = tree::walk(&files, child, "b").unwrap();
+    let old = dir.path().join("moved");
+    std::fs::rename(&nested, &old)?;
+    std::fs::create_dir(&nested)?;
+    std::fs::write(nested.join("a"), "replacement")?;
+    share::change(&mut files, a - 1, 0, Some(b"original"))?;
+    let mut data = Vec::new();
+    files[b - 1].1.read_into(0, 2, &mut data)?;
+    assert_eq!(data, b"b");
+    assert_eq!(std::fs::read(old.join("a"))?, b"original");
+    assert_eq!(std::fs::read(nested.join("a"))?, b"replacement");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn nested_grants_check_each_component_and_count_shared_parents_once() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let nested = dir.path().join("dir");
+    std::fs::create_dir(&nested)?;
+    let root = std::fs::File::open(dir.path())?;
+    let names: Vec<_> = (0..share::MAX_ENTRIES)
+        .map(|i| format!("dir/{i}"))
+        .collect();
+    for name in &names {
+        std::fs::write(dir.path().join(name), [])?;
+    }
+    assert!(Input::live(&root, &names, false).is_err());
+    let input = Input::live(&root, &names[1..], false)?;
+    assert_eq!(input.files.lock().unwrap().len(), share::MAX_ENTRIES);
+    drop(input);
+    std::os::unix::fs::symlink("dir", dir.path().join("alias"))?;
+    std::os::unix::fs::symlink("0", nested.join("link"))?;
+    std::fs::hard_link(nested.join("1"), nested.join("hard"))?;
+    for name in [
+        "dir",
+        "alias/0",
+        "dir/link",
+        "dir/1",
+        "dir/hard",
+        "dir/0/x",
+        "dir//0",
+        "/dir/0",
+        "dir/./0",
+        "dir/../dir/0",
+        "dir/0/",
+    ] {
+        assert!(Input::live(&root, &[name.into()], false).is_err(), "{name}");
+    }
+    assert!(Input::live(&root, &["dir/0".into(), "dir/0".into()], true).is_err());
     Ok(())
 }
 
@@ -239,7 +477,10 @@ fn directory_mutations_preserve_qids_and_committed_tree() -> Result<()> {
     let entries = input.contents()?;
     assert_eq!(
         entries,
-        vec![("b/".into(), vec![]), ("b/x".into(), b"hi".to_vec())]
+        vec![
+            ("///000/b/".into(), vec![]),
+            ("///000/b/x".into(), b"hi".to_vec())
+        ]
     );
     let loaded = Input::private(entries)?;
     let mut server = Server::new(loaded.clone());
@@ -247,7 +488,7 @@ fn directory_mutations_preserve_qids_and_committed_tree() -> Result<()> {
     let mut reply = Vec::new();
     server.feed(&frame(76, b"\x02\0\0\0\x01\0x\0\0\0\0"), &mut reply)?;
     assert_eq!(reply, frame(77, &[]));
-    assert_eq!(loaded.contents()?, vec![("b/".into(), vec![])]);
+    assert_eq!(loaded.contents()?, vec![("///000/b/".into(), vec![])]);
     Ok(())
 }
 
@@ -290,7 +531,7 @@ fn hard_links_share_io_and_survive_rename_replacement_and_unlink() -> Result<()>
         let owner = tree::walk(&files, ROOT, "b").unwrap();
         let alias = tree::walk(&files, ROOT, "c").unwrap();
         assert_eq!(tree::inode(&files, alias), owner);
-        let d = tree::create(&mut files, ROOT, "d", File::Private(vec![1])).unwrap();
+        let d = tree::create(&mut files, ROOT, "d", File::Private(vec![1], 0o600)).unwrap();
         tree::rename(&mut files, d, ROOT, "b").unwrap();
         assert_eq!(tree::links(&files, owner), 1);
     }
@@ -374,5 +615,158 @@ fn detached_link_fids_cannot_resurrect_an_unlinked_file() -> Result<()> {
         frame(7, &NOT_FOUND.to_le_bytes())
     );
     assert!(input.contents()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn batched_reads_and_partial_walk_failures_preserve_queued_replies() -> Result<()> {
+    let mut server = Server::new(Input::new([("x".into(), Bytes::from_static(b"abcd"))])?);
+    server.bind(1, ROOT).unwrap();
+    server.bind(2, 1).unwrap();
+    let read = frame(116, b"\x02\0\0\0\x01\0\0\0\0\0\0\0\x02\0\0\0");
+    // The first component emits a QID. The second is truncated.
+    let mut bad = frame(110, b"\x01\0\0\0\x03\0\0\0\x02\0\x01\0x\x03\0z");
+    bad[5] = 17;
+    let mut error = frame(7, &INVALID.to_le_bytes());
+    error[5] = 17;
+    let expected = frame(117, b"\x02\0\0\0bc");
+    let batch = [read.clone(), bad, read].concat();
+    for cut in 0..=batch.len() {
+        let mut replies = vec![1, 2, 3];
+        server.feed(&batch[..cut], &mut replies)?;
+        server.feed(&batch[cut..], &mut replies)?;
+        assert_eq!(&replies[..3], &[1, 2, 3]);
+        assert_eq!(&replies[3..], [&expected[..], &error, &expected].concat());
+        assert!(!server.fids.contains_key(&3));
+        assert!(server.pending.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn maximum_read_fits_exactly_and_excess_replies_leave_the_queue_intact() -> Result<()> {
+    let bytes = Bytes::from(vec![0xab; LIMIT]);
+    let mut server = Server::new(Input::new([("x".into(), bytes)])?);
+    server.bind(1, 1).unwrap();
+    let read = frame(116, b"\x01\0\0\0\0\0\0\0\0\0\0\0\xff\xff\xff\xff");
+    let mut replies = Vec::new();
+    for _ in 0..16 {
+        server.feed(&read, &mut replies)?;
+    }
+    assert_eq!(replies.len(), 1 << 20);
+    assert!(server.feed(&read, &mut replies).is_err());
+    assert_eq!(replies.len(), 1 << 20);
+    let (frames, tail) = replies.as_chunks::<LIMIT>();
+    assert!(tail.is_empty());
+    for reply in frames {
+        assert_eq!(&reply[..4], &(LIMIT as u32).to_le_bytes());
+        assert_eq!(&reply[4..7], &[117, 9, 0]);
+        assert_eq!(&reply[7..11], &((LIMIT - 11) as u32).to_le_bytes());
+        assert!(reply[11..].iter().all(|&b| b == 0xab));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_nearly_full_reply_queue_accepts_only_fitting_messages() -> Result<()> {
+    let mut server = Server::new(Input::new([("x".into(), Bytes::from_static(b"abcd"))])?);
+    server.bind(1, 1).unwrap();
+    let read = frame(116, b"\x01\0\0\0\0\0\0\0\0\0\0\0\x04\0\0\0");
+    let mut replies = Vec::with_capacity(REPLY_LIMIT);
+    replies.resize(REPLY_LIMIT - 11, 7);
+    let initial = replies.capacity();
+    assert!(server.feed(&read, &mut replies).is_err());
+    assert_eq!(replies.capacity(), initial);
+    assert_eq!(replies.len(), REPLY_LIMIT - 11);
+    assert!(replies.iter().all(|b| *b == 7));
+    // A read of an unknown fid produces an 11-byte error.
+    server.feed(&frame(116, &2u32.to_le_bytes()), &mut replies)?;
+    assert_eq!(
+        &replies[REPLY_LIMIT - 11..],
+        frame(7, &NOT_FOUND.to_le_bytes())
+    );
+    Ok(())
+}
+
+#[test]
+fn truncating_large_files_releases_storage_and_preserves_link_identity() -> Result<()> {
+    let input = Input::private(vec![
+        ("a".into(), vec![42; 1 << 20]),
+        ("//b//a".into(), vec![]),
+        ("c".into(), vec![7; 1 << 20]),
+    ])?;
+    let mut server = Server::new(input.clone());
+    for (fid, name) in [(1, "b"), (2, "c")] {
+        let id = tree::walk(&input.files.lock().unwrap(), ROOT, name).unwrap();
+        server.bind(fid, id).unwrap();
+    }
+    assert_eq!(
+        exchange(&mut server, 26, &setattr(1, 8, 0, 12))?,
+        frame(27, &[])
+    );
+    assert_eq!(
+        exchange(&mut server, 26, &setattr(2, 8, 0, 0))?,
+        frame(27, &[])
+    );
+    let entries = input.contents()?;
+    let a = entries.iter().find(|(name, _)| name == "a").unwrap();
+    let c = entries.iter().find(|(name, _)| name == "c").unwrap();
+    assert_eq!(a.1, [42; 12]);
+    assert!(a.1.capacity() <= 4096);
+    assert!(c.1.is_empty() && c.1.capacity() <= 4096);
+    assert!(entries.iter().any(|(name, _)| name == "//b//a"));
+    Ok(())
+}
+
+#[test]
+fn private_write_handles_overlap_sparse_gaps_and_rejected_growth() -> Result<()> {
+    let mut files = vec![("f".into(), File::Private(b"abcdef".to_vec(), 0o640))];
+    share::change(&mut files, 0, 2, Some(b"XY"))?;
+    share::change(&mut files, 0, 5, Some(b"123"))?;
+    share::change(&mut files, 0, 10, Some(b"!"))?;
+    share::change(&mut files, 0, share::MAX, Some(&[]))?;
+    assert!(share::change(&mut files, 0, share::MAX, Some(b"x")).is_err());
+    assert!(share::change(&mut files, 0, usize::MAX, Some(b"x")).is_err());
+    let File::Private(bytes, mode) = &files[0].1 else {
+        anyhow::bail!("missing private inode")
+    };
+    assert_eq!(bytes, b"abXYe123\0\0!");
+    assert_eq!(*mode, 0o640);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::disallowed_methods)] // Synchronous test fixture on the test thread.
+fn directory_mount_freezes_names_and_rejects_links_and_overflow() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = std::fs::File::open(tmp.path())?;
+    std::fs::create_dir_all(tmp.path().join("dir/empty"))?;
+    let leaf = tmp.path().join("dir/.leaf");
+    std::fs::write(&leaf, b"old")?;
+    let mount = Input::directory(&root, false)?;
+    assert!(mount.live && !mount.writable && !mount.create);
+    let moved = tmp.path().join("moved");
+    std::fs::rename(&leaf, &moved)?;
+    std::fs::write(&leaf, b"new")?;
+    let snapshot = mount.files.lock().unwrap();
+    assert_eq!(snapshot.len(), 3);
+    assert_eq!(snapshot[1].0, "dir/.leaf");
+    let mut bytes = Vec::new();
+    snapshot[1].1.read_into(0, 3, &mut bytes)?;
+    assert_eq!(bytes, b"old");
+    assert_eq!(snapshot[2].0, "dir/empty");
+    drop(snapshot);
+    let alias = tmp.path().join("link");
+    std::os::unix::fs::symlink("dir", &alias)?;
+    assert!(Input::directory(&root, true).is_err());
+    std::fs::remove_file(&alias)?;
+    std::fs::hard_link(&leaf, &alias)?;
+    assert!(Input::directory(&root, false).is_err());
+    std::fs::remove_file(&alias)?;
+    for i in 0..128 {
+        std::fs::write(tmp.path().join(i.to_string()), [])?;
+    }
+    assert!(Input::directory(&root, false).is_err());
     Ok(())
 }

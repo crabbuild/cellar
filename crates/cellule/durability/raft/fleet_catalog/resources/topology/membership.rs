@@ -32,7 +32,23 @@ impl FleetTopologyVerification {
         }
         // Unmaterialized genesis remains debt. A privately settled collection
         // can close an obsolete birth member; current voters must still exist.
-        for input in &self.nodes {
+        if resources.resident.durable_bytes < self.max_resident {
+            return Err(FleetCatalogError::Invalid(
+                "topology resident byte reservation",
+            ));
+        }
+        let mut required: BTreeSet<_> = voters.keys().copied().collect();
+        for birth in history.voters.iter().chain(&history.learners) {
+            required.insert(
+                NodeId::new(birth.node)
+                    .map_err(|_| FleetCatalogError::Corrupt("topology birth node"))?,
+            );
+        }
+        for node in required {
+            let Some(&index) = self.by_node.get(&node) else {
+                continue;
+            };
+            let input = &self.nodes[index];
             let inventory = input
                 .physical
                 .inventory
@@ -79,9 +95,9 @@ impl FleetTopologyVerification {
         let mut retained = BTreeMap::new();
         for (node, member) in &voters {
             let input = self
-                .nodes
-                .iter()
-                .find(|input| input.host.node() == *node)
+                .by_node
+                .get(node)
+                .map(|&i| &self.nodes[i])
                 .ok_or(FleetCatalogError::InventoryIncomplete)?;
             let sample = RaftCellsOperator::new(&self.observer)
                 .observe_peer_fleet_membership(
@@ -174,7 +190,13 @@ impl FleetTopologyVerification {
             }
             // Validate all occupied bindings, including original/retired copies,
             // while the one bounded membership ledger is still in memory.
-            for input in &self.nodes {
+            for &index in self
+                .occupied
+                .get(&crate::raft::physical_inventory::group_digest(&scope))
+                .into_iter()
+                .flatten()
+            {
+                let input = &self.nodes[index];
                 let inventory = input
                     .physical
                     .inventory
@@ -224,13 +246,6 @@ impl FleetTopologyVerification {
                     if physical.birth_digest() != history.birth_digest() || !binding {
                         return Err(FleetCatalogError::Conflict);
                     }
-                }
-                if resources.resident.durable_bytes
-                    < input.physical.view.node.profile.bytes_per_group
-                {
-                    return Err(FleetCatalogError::Invalid(
-                        "topology resident byte reservation",
-                    ));
                 }
             }
             previous = Some(proof.status().clone());

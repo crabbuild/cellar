@@ -15,6 +15,35 @@ use cellule::raft::hosting::{
 };
 use object_store::list::*;
 
+/// A suspended discovery listener must reclaim its published address. Keep
+/// the fixture's ports below the default macOS and Linux ephemeral ranges so
+/// an outbound connection cannot claim the port while the listener is down.
+/// Only pre-publication allocation may choose a different port.
+pub(crate) async fn discovery_listener() -> std::io::Result<tokio::net::TcpListener> {
+    use std::{
+        io::ErrorKind,
+        net::Ipv4Addr,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    const PORTS: usize = 12_000;
+    for _ in 0..PORTS {
+        let offset = NEXT
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(std::process::id() as usize);
+        let port = 19_000 + (offset % PORTS) as u16;
+        match tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
+            Err(error) if error.kind() == ErrorKind::AddrInUse => continue,
+            result => return result,
+        }
+    }
+    Err(std::io::Error::new(
+        ErrorKind::AddrNotAvailable,
+        "fixture discovery ports exhausted",
+    ))
+}
+
 pub struct NoListing;
 
 #[async_trait::async_trait]
@@ -32,6 +61,8 @@ impl PaginatedListStore for NoListing {
 
 #[derive(Clone)]
 pub struct Fixture {
+    pub(crate) discovery: Option<Arc<rcgen::CertifiedIssuer<'static, rcgen::KeyPair>>>,
+    pub(crate) rotation: Arc<std::sync::Mutex<Option<cellule::raft::hosting::RaftFocaRotation>>>,
     pub(super) peer_ports: Arc<super::peer_ports::PeerPorts>,
     pub domain: Arc<ExecutionDomain>,
     pub store: Arc<fault::Store>,
@@ -199,10 +230,33 @@ impl Fixture {
         application: Arc<dyn Application>,
         store: Arc<fault::Store>,
     ) -> Result<Self> {
+        Self::with_discovery_partitions(
+            rooted,
+            definitions,
+            application,
+            store,
+            std::num::NonZeroU16::MIN,
+        )
+        .await
+    }
+
+    pub async fn with_discovery_partitions(
+        rooted: bool,
+        definitions: Vec<(Arc<RaftClass>, Durability)>,
+        application: Arc<dyn Application>,
+        store: Arc<fault::Store>,
+        partitions: std::num::NonZeroU16,
+    ) -> Result<Self> {
         ensure!(!definitions.is_empty());
         let domain = Arc::new(ExecutionDomain::new(tokio::runtime::Handle::current()));
         let catalog = Self::open_catalog(&domain, store.clone(), ClusterId::new([1; 16])?)?;
-        catalog.initialize(TIMEOUT).await?;
+        catalog
+            .initialize_with_discovery_partitions(
+                cellule::raft::hosting::FleetReplicaSeparation::PhysicalHosts,
+                partitions,
+                TIMEOUT,
+            )
+            .await?;
         let namespace_catalog = Catalog::new(
             store.clone(),
             CatalogOptions {
@@ -266,6 +320,8 @@ impl Fixture {
             .register_node(&cut, &request(2, cut.revision()), &spec, TIMEOUT)
             .await?;
         Ok(Self {
+            discovery: None,
+            rotation: Default::default(),
             peer_ports: Arc::new(super::peer_ports::PeerPorts::default()),
             domain,
             store,
@@ -478,6 +534,24 @@ impl Fixture {
             draining: false,
         });
         host.node_directory = Some(RaftNodeDirectoryOptions::default());
+        if let Some(ca) = &self.discovery {
+            let key = rcgen::KeyPair::generate()?;
+            let cert = rcgen::CertificateParams::new(vec![self.spec.server_name.clone()])?
+                .signed_by(&key, ca.as_ref())?;
+            let address = discovery_listener().await?.local_addr()?;
+            let (options, handle) = cellule::raft::hosting::RaftFocaOptions::new(
+                address,
+                address,
+                vec![ca.der().clone()],
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            )?
+            .with_rotation();
+            host.max_control_bytes = 32 * 1024 * 1024;
+            host.foca = Some(options);
+            host.targeted_directory = true;
+            *self.rotation.lock().unwrap() = Some(handle);
+        }
         host.managed = Some(RaftManagedHostOptions {
             authorization,
             namespaces: std::iter::once(self.declaration.clone())

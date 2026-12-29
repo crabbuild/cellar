@@ -198,6 +198,18 @@ impl<C: ReplicaClient> ReplicaClient for BundleOverlayClient<C> {
             .await
     }
 
+    async fn write_ltx_file_from_parts(
+        &self,
+        level: i32,
+        min_txid: TXID,
+        max_txid: TXID,
+        parts: super::FileParts,
+    ) -> Result<FileInfo> {
+        self.inner
+            .write_ltx_file_from_parts(level, min_txid, max_txid, parts)
+            .await
+    }
+
     async fn delete_ltx_files(&self, files: &[FileInfo]) -> Result<()> {
         // Bundle rows cannot be carved out of their object; deleting the
         // per-cell twins (when present) is the inner client's business, and

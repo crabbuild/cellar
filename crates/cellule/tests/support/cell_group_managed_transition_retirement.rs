@@ -3,7 +3,7 @@
 //! A retained sealed parent reopens for retirement after the route switch.
 use super::*;
 use cellule::raft::hosting::{
-    FleetCatalogError, FleetRequestIdentity, LogOpenMode, RaftCellsOperator,
+    FleetCatalog, FleetCatalogError, FleetRequestIdentity, LogOpenMode, RaftCellsOperator,
     ReopenedManagedCellGroupTransition, RuntimeError,
 };
 use cellule::raft::verification::{cell_groups::TransitionJournal, FleetHistoryState};
@@ -124,6 +124,21 @@ pub(super) async fn park_and_release_parent(
     release_parent(cluster, directory, transition, None).await
 }
 
+// Construct the release future outside the poll frames of the nested fault adapters.
+fn release_holds<'a>(
+    fleet: &'a FleetCatalog,
+    transition: &'a ReopenedManagedCellGroupTransition,
+    directory: &'a RangeDirectory,
+    archives: &'a CellGroupArchivePool,
+    observer: &'a RaftCells,
+) -> impl std::future::Future<Output = Result<TransitionJournal, FleetCatalogError>> + 'a {
+    Box::pin(
+        fleet.release_managed_transfer_parent_holds(
+            transition, directory, archives, observer, TIMEOUT,
+        ),
+    )
+}
+
 async fn release_parent(
     cluster: &mut ManagedCluster,
     directory: &RangeDirectory,
@@ -145,11 +160,7 @@ async fn release_parent(
         .await?;
     }
     ensure!(matches!(
-        fleet
-            .release_managed_transfer_parent_holds(
-                transition, directory, &archives, observer, TIMEOUT,
-            )
-            .await,
+        release_holds(&fleet, transition, directory, &archives, observer).await,
         Err(FleetCatalogError::Unconfirmed)
     ));
     ensure!(!domain
@@ -187,9 +198,7 @@ async fn release_parent(
     }
     let store = &cluster.fixtures[0].store;
     store.deny_registry_writes.store(true, Ordering::Release);
-    let denied = fleet
-        .release_managed_transfer_parent_holds(transition, directory, &archives, observer, TIMEOUT)
-        .await;
+    let denied = release_holds(&fleet, transition, directory, &archives, observer).await;
     store.deny_registry_writes.store(false, Ordering::Release);
     ensure!(matches!(denied, Err(FleetCatalogError::Unconfirmed)));
     ensure!(!domain
@@ -200,8 +209,7 @@ async fn release_parent(
         .parent_holds_released());
     // A background read can take a store-wide lost read, so lose only the one
     // that confirms this release's directory CAS.
-    let work = fleet
-        .release_managed_transfer_parent_holds(transition, directory, &archives, observer, TIMEOUT);
+    let work = release_holds(&fleet, transition, directory, &archives, observer);
     let (completed, delivered) = Box::pin(fault::lose_directory_confirmation(work)).await;
     let completed = completed?;
     ensure!(
@@ -210,14 +218,7 @@ async fn release_parent(
     );
     ensure!(completed.phase() == TransitionPhase::Retired && completed.parent_holds_released());
     ensure!(domain.run(directory.active_transition()).await??.is_none());
-    ensure!(
-        fleet
-            .release_managed_transfer_parent_holds(
-                transition, directory, &archives, observer, TIMEOUT,
-            )
-            .await?
-            == completed
-    );
+    ensure!(release_holds(&fleet, transition, directory, &archives, observer).await? == completed);
     let cut = fleet.read(TIMEOUT).await?;
     ensure!(cut.revision() == revision);
     Box::pin(complete_fleet_transfer(

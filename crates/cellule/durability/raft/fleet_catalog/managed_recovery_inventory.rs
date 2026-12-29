@@ -25,23 +25,31 @@ pub struct FleetRecoveryVoterLineage {
     pub physical_host: IncarnationId,
 }
 
-pub(super) struct RecoveryLineages {
+pub(super) struct RecoveryLineages<'a> {
+    catalog: &'a FleetCatalog,
+    snapshot: &'a FleetSnapshot,
     nodes: BTreeMap<NodeId, (DiskLineage, IncarnationId)>,
     required: BTreeSet<FleetRecoveryVoterLineage>,
 }
 
-impl RecoveryLineages {
-    pub(super) fn include(
+impl RecoveryLineages<'_> {
+    pub(super) async fn include(
         &mut self,
         group: GroupHistory,
         member: MemberId,
         node: NodeId,
         expected_disk: Option<DiskLineage>,
     ) -> Result<()> {
-        let &(disk, physical_host) = self
-            .nodes
-            .get(&node)
-            .ok_or(FleetCatalogError::InventoryIncomplete)?;
+        let (disk, physical_host) = if let Some(ids) = self.nodes.get(&node) {
+            *ids
+        } else {
+            // The live roster omits prior owners. The fence must still
+            // cover their disks, including owners named only by an archive.
+            let host = self.catalog.retired_host(self.snapshot, node).await?;
+            let ids = (host.disk(), host.physical_host());
+            self.nodes.insert(node, ids);
+            ids
+        };
         if expected_disk.is_some_and(|expected| expected != disk) {
             return Err(FleetCatalogError::Conflict);
         }
@@ -94,6 +102,8 @@ impl FleetCatalog {
             nodes.insert(node.node(), (node.disk(), node.physical_host()));
         }
         let mut lineages = RecoveryLineages {
+            catalog: self,
+            snapshot,
             nodes,
             required: BTreeSet::new(),
         };
@@ -112,7 +122,7 @@ impl FleetCatalog {
                     .map_err(|_| FleetCatalogError::Corrupt("recovery initial member"))?;
                 let node = NodeId::new(member.node)
                     .map_err(|_| FleetCatalogError::Corrupt("recovery initial node"))?;
-                lineages.include(route.history, id, node, None)?;
+                lineages.include(route.history, id, node, None).await?;
             }
             groups.insert(key, route.history);
         }
@@ -120,12 +130,14 @@ impl FleetCatalog {
             for member in archive.recovery().membership().retained_lineages() {
                 let member = member
                     .map_err(|_| FleetCatalogError::Corrupt("recovery archive membership"))?;
-                lineages.include(
-                    archive.marker().route().history,
-                    member.member,
-                    member.node,
-                    Some(member.disk),
-                )?;
+                lineages
+                    .include(
+                        archive.marker().route().history,
+                        member.member,
+                        member.node,
+                        Some(member.disk),
+                    )
+                    .await?;
             }
         }
         self.collect_recovery_movements(snapshot, &groups, &mut lineages)

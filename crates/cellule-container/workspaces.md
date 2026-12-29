@@ -155,11 +155,21 @@ until unmount. Concurrent generation changes prevent publication.
 
 - Private symbolic links cost up to 4095 UTF-8 bytes per target. Linux can
   resolve them outside the share inside the guest. Cellule never follows them.
+- The guest can change ordinary permission bits on private files and
+  directories. Modes follow the inode through renames, hard links and
+  successful commits. The mount root and host grants keep fixed permissions.
 - Hard links to private files or symlinks share one payload. Each name counts
   toward the entry limit. Host grants exclude links and special files.
 
-On Unix, `Job::host_files` accepts an open directory and explicit existing
-regular file names. The host pins each descriptor before launch.
+On Unix, `Job::host_files` accepts an open directory and explicit relative
+paths to existing regular files, such as `reports/summary.csv`. Only the
+listed files and their parent directories appear under `/mnt/input`.
+Parents count toward the 128 entries. The host pins each file before launch
+and refuses links and paths that cross onto another filesystem.
+
+Use `Job::host_directory(&root, false)` to include all files, even hidden ones,
+and empty directories. The 128-entry and 8 MiB limits apply to the whole tree.
+Names are fixed at setup. The guest cannot create, remove or rename host entries.
 Writable host grants are live. Changes can survive cancellation and failure.
 Keep host grants out of receipts, templates, workers and portable workspaces.
 

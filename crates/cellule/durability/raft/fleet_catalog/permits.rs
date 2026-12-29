@@ -14,6 +14,54 @@ pub struct FleetGroupAuthorization {
     owner: super::super::catalog::ManagedBirthOwner,
 }
 
+pub(super) struct PinnedHistory {
+    history: FleetHistory,
+    digest: [u8; 32],
+    owner: super::super::catalog::ManagedBirthOwner,
+}
+
+impl PinnedHistory {
+    fn decode(catalog: &FleetCatalog, key: &str, bytes: &[u8]) -> Result<Self> {
+        let history = FleetHistory::decode(bytes)?;
+        let binding = history.binding();
+        let scope = binding
+            .scope()
+            .map_err(|_| FleetCatalogError::Corrupt("history scope"))?;
+        if binding
+            .key()
+            .map_err(|_| FleetCatalogError::Corrupt("history key"))?
+            != key
+            || catalog.binding(&scope)? != *binding
+        {
+            return Err(FleetCatalogError::Corrupt("history index binding"));
+        }
+        Ok(Self {
+            history,
+            digest: hash(bytes),
+            owner: catalog.birth_owner()?,
+        })
+    }
+
+    pub(super) fn history(&self) -> &FleetHistory {
+        &self.history
+    }
+
+    pub(super) fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
+    pub(super) fn authorize(self, expected: FleetGroupBinding) -> Result<FleetGroupAuthorization> {
+        if self.history.binding() != &expected || *self.history.state() != FleetHistoryState::Live {
+            return Err(FleetCatalogError::Conflict);
+        }
+        Ok(FleetGroupAuthorization {
+            binding: expected,
+            history: Box::new(self.history),
+            owner: self.owner,
+        })
+    }
+}
+
 /// Rooted hints locate observations; only the separate authorization and
 /// destination's actual quorum observation permit installing an advisory route.
 pub(crate) struct RouterDiscovery {
@@ -28,6 +76,10 @@ pub(crate) struct RouterVoter {
 }
 
 impl FleetGroupAuthorization {
+    pub(super) fn authorized_history(&self) -> &FleetHistory {
+        &self.history
+    }
+
     pub(crate) fn matches_replica<S>(
         &self,
         replica: &cellule_logic::consensus::ReplicaIdentity<S>,
@@ -233,16 +285,31 @@ impl FleetCatalog {
             .lookup(snapshot.head.tables[FleetTable::Histories.slot()], key)
             .await?
             .ok_or(FleetCatalogError::Conflict)?;
-        let history = super::histories::FleetHistory::decode(&bytes)?;
-        let actual = history.binding().clone();
-        if actual != expected || *history.state() != FleetHistoryState::Live {
-            return Err(FleetCatalogError::Conflict);
+        PinnedHistory::decode(self, key, &bytes)?.authorize(expected)
+    }
+
+    /// Only the catalog can construct these rows. A decoded receipt or an
+    /// arbitrary history supplied by a caller cannot mint a capability.
+    pub(super) async fn pinned_histories(
+        &self,
+        snapshot: &FleetSnapshot,
+        keys: &[&str],
+    ) -> Result<Vec<PinnedHistory>> {
+        self.check_snapshot(snapshot)?;
+        let values = self
+            .inner
+            .lookup_many(snapshot.head.tables[FleetTable::Histories.slot()], keys)
+            .await?;
+        if values.len() != keys.len() {
+            return Err(FleetCatalogError::InventoryIncomplete);
         }
-        Ok(FleetGroupAuthorization {
-            binding: actual,
-            history: Box::new(history),
-            owner: self.birth_owner()?,
-        })
+        keys.iter()
+            .zip(values)
+            .map(|(key, row)| {
+                let bytes = row.ok_or(FleetCatalogError::InventoryIncomplete)?;
+                PinnedHistory::decode(self, key, &bytes)
+            })
+            .collect()
     }
 
     pub(super) async fn authorize_router_history(

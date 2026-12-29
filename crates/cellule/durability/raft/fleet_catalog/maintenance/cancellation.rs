@@ -154,7 +154,10 @@ impl FleetCatalog {
             {
                 return Err(FleetCatalogError::PayloadConflict);
             }
-            let mut node = self.host_from_record(snapshot, request.node).await?.record;
+            let mut node = self
+                .host_from_record(snapshot, request.node)
+                .await?
+                .into_record();
             // Strict equality is intentional: a later readiness/rejoin epoch
             // cannot be treated as the original pre-capability preparation.
             if node != origin.node {

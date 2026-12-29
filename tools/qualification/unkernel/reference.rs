@@ -3,7 +3,7 @@
 //! Built only in the independent, pinned WasmKernel checkout by compare.py.
 use serde_json::json;
 use std::{error::Error, path::PathBuf, time::Instant};
-use wasmkernel_sandbox::{Config, Exit, KernelSet, Kernels, Limits, Sandbox, Sandboxes};
+use wasmkernel_sandbox::{Config, Exit, KernelSet, Kernels, Limits, Sandbox, Sandboxes, Who};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -34,7 +34,7 @@ fn main() -> Result<()> {
     })?;
     let session = runtime.open("session")?;
     let mut timings = Vec::new();
-    for _ in 0..rounds {
+    for round in 1..=rounds {
         let start = Instant::now();
         check(&session, "uname -s", b"Linux\n")?;
         let warm = start.elapsed().as_micros();
@@ -52,14 +52,24 @@ fn main() -> Result<()> {
             check(&session, &command, b"ok\n")?;
             *time = start.elapsed().as_micros();
         }
-        timings.push((warm, shell, times));
+        let payload: Vec<u8> = (0..65553).map(|i| (i ^ round) as u8).collect();
+        let start = Instant::now();
+        session.write_file("/tmp/transfer", &payload, Who::Root)?;
+        let upload = start.elapsed().as_micros();
+        let start = Instant::now();
+        let data = session.read_file("/tmp/transfer", Who::Root)?;
+        let download = start.elapsed().as_micros();
+        if data != payload {
+            return Err("binary transfer mismatch".into());
+        }
+        timings.push((warm, shell, times, upload, download));
     }
     session.close()?;
     let parent = runtime.open("parent")?;
     check(&parent, "echo parent >/tmp/id", b"")?;
     parent.save()?;
     let mut samples = Vec::new();
-    for (warm, shell_us, [file, hash, compression]) in timings {
+    for (warm, shell_us, [file, hash, compression], upload, download) in timings {
         let start = Instant::now();
         let fresh = runtime.open("fresh")?;
         check(&fresh, "uname -s", b"Linux\n")?;
@@ -89,7 +99,9 @@ fn main() -> Result<()> {
             shell_us,
             file,
             hash,
-            compression
+            compression,
+            upload,
+            download
         ]));
     }
     parent.close()?;

@@ -330,3 +330,31 @@ fn isolated_repair_refuses_rebound_unresolved_reservations() {
         Err(TopologyError::Ledger(LedgerError::InvalidReservation))
     );
 }
+
+#[test]
+fn isolated_repair_accounts_for_999_surviving_nodes() {
+    let (mut view, mut nodes, mut policy) = fixture();
+    policy.max_work = 2000;
+    for n in 6..=1000u128 {
+        let mut node = nodes[2].clone();
+        node.host = format!("host-{n}");
+        let scope = &mut node.ledger.scope;
+        scope.node.node = NodeId::new(n.to_be_bytes()).unwrap();
+        scope.node.disk = DiskLineage::new(n.to_be_bytes()).unwrap();
+        scope.engine = EngineInstanceId::new(n.to_be_bytes()).unwrap();
+        node.ledger.sample.scope = *scope;
+        nodes.push(node);
+    }
+    view.occupied
+        .extend(nodes[2..998].iter().map(|n| n.ledger.scope.node.node));
+    let last = nodes[998].ledger.scope.node.node;
+    let plan = select_isolated_repair(&view, &nodes, policy, 100).unwrap();
+    assert_eq!(plan.replacement.node, last);
+    nodes.reverse();
+    assert_eq!(
+        select_isolated_repair(&view, &nodes, policy, 100).unwrap(),
+        plan
+    );
+    view.occupied.push(last);
+    assert!(select_isolated_repair(&view, &nodes, policy, 100).is_err());
+}

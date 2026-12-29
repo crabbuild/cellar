@@ -67,36 +67,55 @@ impl Evidence {
                     }
                     let mut keep = Vec::new();
                     let mut nodes = Vec::new();
-                    for node in self.catalog.node_records(cut).await? {
-                        if node.state == FleetNodeState::Removed || node.isolation.is_some() {
-                            continue;
-                        }
-                        let id = NodeId::new(node.node)
-                            .map_err(|_| FleetCatalogError::Corrupt("automatic topology node"))?;
-                        let capacity = match self.catalog.capacity_from(cut, id).await {
-                            Ok(capacity) => capacity,
-                            Err(FleetCatalogError::Conflict)
-                                if node.state == FleetNodeState::Registered =>
-                            {
-                                continue
+                    let records = self.catalog.node_records(cut).await?;
+                    for batch in records.chunks(
+                        crate::raft::fleet_catalog::resources::topology::probe_width(records.len()),
+                    ) {
+                        let results = futures_util::future::try_join_all(batch.iter().map(
+                            |node| async move {
+                                if node.state == FleetNodeState::Removed || node.isolation.is_some()
+                                {
+                                    return Ok(None);
+                                }
+                                let id = NodeId::new(node.node).map_err(|_| {
+                                    FleetCatalogError::Corrupt("automatic topology node")
+                                })?;
+                                let capacity = match self.catalog.capacity_from(cut, id).await {
+                                    Ok(capacity) => capacity,
+                                    Err(FleetCatalogError::Conflict)
+                                        if node.state == FleetNodeState::Registered =>
+                                    {
+                                        return Ok(None)
+                                    }
+                                    Err(error) => return Err(error),
+                                };
+                                let attested = capacity.attestation();
+                                let profile = self.catalog.capacity_profile(attested).await?;
+                                let eligible = capacity.receive_replicas() && !profile.draining;
+                                let mut attestation =
+                                    managed_transition_capacity::resource_attestation(attested);
+                                // These are retained, rooted deployment lower bounds, not
+                                // a new measurement or a zero-occupancy assumption. The
+                                // executor independently probes complete physical inventory.
+                                attestation.used =
+                                    self.catalog.resource_floor(cut, &attestation).await?;
+                                Ok(Some((
+                                    id,
+                                    eligible,
+                                    FleetTopologyNodeResources {
+                                        attestation,
+                                        reserve: self.options.reserve,
+                                    },
+                                )))
+                            },
+                        ))
+                        .await?;
+                        for (id, eligible, row) in results.into_iter().flatten() {
+                            if eligible {
+                                keep.push(id);
                             }
-                            Err(error) => return Err(error),
-                        };
-                        let attested = capacity.attestation();
-                        let profile = self.catalog.capacity_profile(attested).await?;
-                        if capacity.receive_replicas() && !profile.draining {
-                            keep.push(id);
+                            nodes.push(row);
                         }
-                        let mut attestation =
-                            managed_transition_capacity::resource_attestation(attested);
-                        // These are retained, rooted deployment lower bounds, not
-                        // a new measurement or a zero-occupancy assumption. The
-                        // executor independently probes complete physical inventory.
-                        attestation.used = self.catalog.resource_floor(cut, &attestation).await?;
-                        nodes.push(FleetTopologyNodeResources {
-                            attestation,
-                            reserve: self.options.reserve,
-                        });
                     }
                     keep.sort();
                     if self.catalog.inner.current().await?.token != cut.token {
