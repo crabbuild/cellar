@@ -8,18 +8,19 @@ use bytes::Bytes;
 use std::io;
 
 pub(super) enum File {
-    Directory,
+    Directory(u32),
     // One-based slot of the private inode. Count the name against the
     // entry limit. Only its original slot owns bytes, even after unlink.
     HardLink(usize),
     // Opaque Linux link text. Never resolve it on the host.
     Symlink(String),
     Frozen(Bytes),
-    Private(Vec<u8>),
+    Private(Vec<u8>, u32),
     #[cfg(unix)]
     Live(std::fs::File),
 }
 
+pub(super) const MAX_ENTRIES: usize = 128;
 pub(super) const MAX: usize = 8 << 20;
 
 pub(super) type Files = Vec<(String, File)>;
@@ -29,12 +30,24 @@ pub(super) fn valid(name: &str) -> bool {
 }
 
 impl File {
+    // Guest mode bits belong to the private inode. Frozen inputs and
+    // pinned host descriptors have fixed permissions derived from the grant.
+    pub(super) fn mode(&self, writable: bool) -> u32 {
+        match self {
+            Self::Directory(mode) => 0o040000 | mode,
+            Self::Private(_, mode) => 0o100000 | mode,
+            Self::Symlink(_) => 0o120777,
+            _ if writable => 0o100600,
+            _ => 0o100444,
+        }
+    }
+
     pub fn len(&self) -> io::Result<usize> {
         Ok(match self {
-            Self::Directory | Self::HardLink(_) => 0,
+            Self::Directory(_) | Self::HardLink(_) => 0,
             Self::Symlink(target) => target.len(),
             Self::Frozen(b) => b.len(),
-            Self::Private(b) => b.len(),
+            Self::Private(b, _) => b.len(),
             #[cfg(unix)]
             Self::Live(f) => {
                 use std::os::unix::fs::MetadataExt;
@@ -53,11 +66,11 @@ impl File {
             return Ok(Vec::new());
         }
         Ok(match self {
-            Self::Directory | Self::HardLink(_) | Self::Symlink(_) => {
+            Self::Directory(_) | Self::HardLink(_) | Self::Symlink(_) => {
                 return Err(io::ErrorKind::InvalidInput.into())
             }
             Self::Frozen(b) => b[offset..offset + n].to_vec(),
-            Self::Private(b) => b[offset..offset + n].to_vec(),
+            Self::Private(b, _) => b[offset..offset + n].to_vec(),
             #[cfg(unix)]
             Self::Live(file) => {
                 use std::os::unix::fs::FileExt;
@@ -98,7 +111,7 @@ pub(super) fn change(
             .ok_or(Validation)?;
     }
     match &mut files[index].1 {
-        File::Private(data) => {
+        File::Private(data, _) => {
             data.resize(new, 0);
             if let Some(bytes) = write {
                 data[offset..offset + bytes.len()].copy_from_slice(bytes);
@@ -113,7 +126,7 @@ pub(super) fn change(
                 f.set_len(new as u64)?;
             }
         }
-        File::Directory | File::HardLink(_) | File::Symlink(_) | File::Frozen(_) => {
+        File::Directory(_) | File::HardLink(_) | File::Symlink(_) | File::Frozen(_) => {
             anyhow::bail!(Validation)
         }
     }
@@ -129,7 +142,7 @@ pub(super) fn grant(root: &std::fs::File, names: &[String], writable: bool) -> R
     use std::os::unix::fs::MetadataExt;
     let directory = root.metadata()?;
     ensure!(
-        directory.is_dir() && (1..=128).contains(&names.len()),
+        directory.is_dir() && (1..=MAX_ENTRIES).contains(&names.len()),
         Validation
     );
     let mut files = Files::new();

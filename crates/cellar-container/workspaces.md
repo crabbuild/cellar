@@ -144,6 +144,9 @@ until unmount. Concurrent generation changes prevent publication.
 
 - Private symbolic links cost up to 4095 UTF-8 bytes per target. Linux can
   resolve them outside the share inside the guest. Cellar never follows them.
+- The guest can change ordinary permission bits on private files and
+  directories. Modes follow the inode through renames, hard links and
+  successful commits. The mount root and host grants keep fixed permissions.
 - Hard links to private files or symlinks share one payload. Each name counts
   toward the entry limit. Host grants exclude links and special files.
 

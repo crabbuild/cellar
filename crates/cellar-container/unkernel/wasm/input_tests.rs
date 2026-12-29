@@ -15,6 +15,160 @@ fn exchange(server: &mut Server, op: u8, payload: &[u8]) -> Result<Vec<u8>> {
     Ok(reply)
 }
 
+fn setattr(fid: u32, mask: u32, mode: u32, size: u64) -> Vec<u8> {
+    let mut payload = Vec::new();
+    for word in [fid, mask, mode, 0, 0] {
+        payload.extend(word.to_le_bytes());
+    }
+    payload.extend(size.to_le_bytes());
+    payload.extend([0; 32]);
+    payload
+}
+
+fn attributes(server: &mut Server, fid: u32) -> Result<(u32, u64, u64)> {
+    let mut request = fid.to_le_bytes().to_vec();
+    request.extend(0x7ffu64.to_le_bytes());
+    let stat = exchange(server, 24, &request)?;
+    assert_eq!(stat[4], 25);
+    Ok((
+        u32::from_le_bytes(stat[28..32].try_into()?),
+        u64::from_le_bytes(stat[40..48].try_into()?),
+        u64::from_le_bytes(stat[56..64].try_into()?),
+    ))
+}
+
+#[test]
+fn modes_follow_inodes_across_link_promotion_and_reload() -> Result<()> {
+    let input = Input::private(vec![
+        ("dir/".into(), vec![]),
+        ("dir/file".into(), b"abc".to_vec()),
+        ("//other//dir/file".into(), vec![]),
+    ])?;
+    let mut server = Server::new(input.clone());
+    for node in 0..=3 {
+        server.bind(node as u32 + 1, node).unwrap();
+    }
+    assert_eq!(attributes(&mut server, 1)?, (0o40700, 3, 0));
+    assert_eq!(attributes(&mut server, 2)?, (0o40700, 2, 0));
+    assert_eq!(attributes(&mut server, 3)?, (0o100600, 2, 3));
+    assert_eq!(
+        exchange(&mut server, 26, &setattr(2, 1, 0o40750, 0))?,
+        frame(27, &[])
+    );
+    assert_eq!(
+        exchange(&mut server, 26, &setattr(4, 0x49, 0o751, 2))?,
+        frame(27, &[])
+    );
+    assert_eq!(attributes(&mut server, 3)?, (0o100751, 2, 2));
+    assert_eq!(attributes(&mut server, 4)?, (0o100751, 2, 2));
+    assert_eq!(
+        exchange(&mut server, 122, &3u32.to_le_bytes())?,
+        frame(123, &[])
+    );
+    let rows = input.contents()?;
+    assert_eq!(
+        rows,
+        vec![
+            ("///750/dir/".into(), vec![]),
+            ("///751/other".into(), b"ab".to_vec())
+        ]
+    );
+    let mut restored = Server::new(Input::private(rows)?);
+    restored.bind(2, 1).unwrap();
+    restored.bind(3, 2).unwrap();
+    assert_eq!(attributes(&mut restored, 2)?, (0o40750, 2, 0));
+    assert_eq!(attributes(&mut restored, 3)?, (0o100751, 1, 2));
+    Ok(())
+}
+
+#[test]
+fn invalid_setattr_preserves_bytes_and_permissions() -> Result<()> {
+    let input = Input::private(vec![("f".into(), b"abc".to_vec()), ("d/".into(), vec![])])?;
+    let mut server = Server::new(input.clone());
+    server.bind(1, 1).unwrap();
+    server.bind(2, 2).unwrap();
+    server.bind(3, ROOT).unwrap();
+    for (fid, mask, mode, size, errno) in [
+        (1, 9, 0o4755, 0, INVALID),
+        (1, 9, 0o40700, 0, INVALID),
+        (1, 9, 0o700, share::MAX as u64 + 1, 28),
+        (1, 3, 0o700, 0, UNSUPPORTED),
+        (2, 9, 0o750, 0, 21),
+        (3, 1, 0o750, 0, READ_ONLY),
+    ] {
+        assert_eq!(
+            exchange(&mut server, 26, &setattr(fid, mask, mode, size))?,
+            frame(7, &errno.to_le_bytes())
+        );
+    }
+    assert_eq!(attributes(&mut server, 1)?, (0o100600, 1, 3));
+    assert_eq!(attributes(&mut server, 2)?, (0o40700, 2, 0));
+    assert_eq!(
+        input.contents()?,
+        vec![("f".into(), b"abc".to_vec()), ("d/".into(), vec![])]
+    );
+    let mut frozen = Server::new(Input::new([("f".into(), Bytes::new())])?);
+    frozen.bind(1, 1).unwrap();
+    assert_eq!(
+        exchange(&mut frozen, 26, &setattr(1, 1, 0o755, 0))?,
+        frame(7, &READ_ONLY.to_le_bytes())
+    );
+    Ok(())
+}
+
+#[test]
+fn statfs_counts_payload_once_and_retains_detached_charges() -> Result<()> {
+    fn stats(server: &mut Server) -> Result<[u64; 5]> {
+        let response = exchange(server, 8, &1u32.to_le_bytes())?;
+        assert_eq!(response[4], 9);
+        assert_eq!(u32::from_le_bytes(response[11..15].try_into()?), 4096);
+        let mut result = [0; 5];
+        for (i, field) in result.iter_mut().enumerate() {
+            let p = 15 + i * 8;
+            *field = u64::from_le_bytes(response[p..p + 8].try_into()?);
+        }
+        Ok(result)
+    }
+    let input = Input::private(vec![
+        ("a".into(), vec![3; 4095]),
+        ("b".into(), vec![4]),
+        ("//c//a".into(), vec![]),
+    ])?;
+    let mut server = Server::new(input.clone());
+    server.bind(1, ROOT).unwrap();
+    assert_eq!(stats(&mut server)?, [2048, 2047, 2047, 129, 125]);
+    for id in 1..=3 {
+        tree::unlink(&mut input.files.lock().unwrap(), id, false).unwrap();
+    }
+    assert_eq!(stats(&mut server)?, [2048, 2047, 2047, 129, 125]);
+    let mut fresh = Server::new(Input::private(input.contents()?)?);
+    fresh.bind(1, ROOT).unwrap();
+    assert_eq!(stats(&mut fresh)?, [2048, 2048, 2048, 129, 128]);
+    let mut frozen = Server::new(Input::new([("a".into(), Bytes::from_static(b"file"))])?);
+    frozen.bind(1, ROOT).unwrap();
+    assert_eq!(stats(&mut frozen)?, [1, 0, 0, 2, 0]);
+    Ok(())
+}
+
+#[test]
+fn reject_invalid_mode_records() {
+    for key in [
+        "///7/x",
+        "///7777/x",
+        "///+77/x",
+        "///888/x",
+        "///600/x",
+        "///700/d/",
+        "///777/",
+        "///777/../x",
+        "///777//link",
+        "///777///alias//target",
+    ] {
+        assert!(Input::private(vec![(key.into(), vec![])]).is_err(), "{key}");
+    }
+    assert!(Input::private(vec![("///755/x".into(), vec![]), ("x".into(), vec![])]).is_err());
+}
+
 #[test]
 fn links_round_trip_as_opaque_guest_text_and_keep_their_qids() -> Result<()> {
     let input = Input::private(vec![])?;
@@ -168,6 +322,13 @@ fn host_grants_pin_the_original_file_and_reject_links() -> Result<()> {
         assert!(Input::live(&root, &[name.to_owned()], true).is_err());
     }
     let input = Input::live(&root, &["x".into()], true)?;
+    let mut live = Server::new(input.clone());
+    live.bind(1, 1).unwrap();
+    assert_eq!(
+        exchange(&mut live, 26, &setattr(1, 9, 0o755, 0))?,
+        frame(7, &READ_ONLY.to_le_bytes())
+    );
+    assert_eq!(std::fs::read(&file)?, b"abc");
     let old = directory.path().join("old");
     std::fs::rename(&file, &old)?;
     std::fs::write(&file, b"new")?;
@@ -239,7 +400,10 @@ fn directory_mutations_preserve_qids_and_committed_tree() -> Result<()> {
     let entries = input.contents()?;
     assert_eq!(
         entries,
-        vec![("b/".into(), vec![]), ("b/x".into(), b"hi".to_vec())]
+        vec![
+            ("///000/b/".into(), vec![]),
+            ("///000/b/x".into(), b"hi".to_vec())
+        ]
     );
     let loaded = Input::private(entries)?;
     let mut server = Server::new(loaded.clone());
@@ -247,7 +411,7 @@ fn directory_mutations_preserve_qids_and_committed_tree() -> Result<()> {
     let mut reply = Vec::new();
     server.feed(&frame(76, b"\x02\0\0\0\x01\0x\0\0\0\0"), &mut reply)?;
     assert_eq!(reply, frame(77, &[]));
-    assert_eq!(loaded.contents()?, vec![("b/".into(), vec![])]);
+    assert_eq!(loaded.contents()?, vec![("///000/b/".into(), vec![])]);
     Ok(())
 }
 
@@ -290,7 +454,7 @@ fn hard_links_share_io_and_survive_rename_replacement_and_unlink() -> Result<()>
         let owner = tree::walk(&files, ROOT, "b").unwrap();
         let alias = tree::walk(&files, ROOT, "c").unwrap();
         assert_eq!(tree::inode(&files, alias), owner);
-        let d = tree::create(&mut files, ROOT, "d", File::Private(vec![1])).unwrap();
+        let d = tree::create(&mut files, ROOT, "d", File::Private(vec![1], 0o600)).unwrap();
         tree::rename(&mut files, d, ROOT, "b").unwrap();
         assert_eq!(tree::links(&files, owner), 1);
     }
