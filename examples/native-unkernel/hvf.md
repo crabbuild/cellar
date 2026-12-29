@@ -47,7 +47,11 @@ cargo build --locked --release -p cellar-container --features unkernel-hvf --exa
 python3 tools/qualification/unkernel/hvf.py target/release/examples/unkernel-hvf --reference "$WK" --rounds 20
 ```
 
-Both runs time a fresh one-vCPU, 256 MiB guest through a checked shell loop
-and retirement after priming. Cellar reuses its compiled image and dispatches
+The comparison runs each host twice in separate processes and reverses
+the order for the second pass. Each process measures the requested number
+of fresh one-vCPU, 256 MiB guests through a checked shell loop and retirement
+after priming. Ratios below one favor Cellar.
+
+Cellar reuses its compiled image and dispatches
 through a cell. WasmKernel starts its machine API with a private code cache.
 These measurements include host lifecycle work.

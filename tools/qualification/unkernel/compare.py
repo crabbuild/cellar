@@ -25,7 +25,7 @@ DIGESTS = {
 }
 METRICS = ("warm_us", "prepared_uname_close_us", "fork_handle_us",
            "fork_write_save_us", "reopen_read_save_us", "shell_loop_us",
-           "file_us", "sha256_us", "gzip_roundtrip_us")
+           "file_us", "sha256_us", "gzip_roundtrip_us", "upload_us", "download_us")
 
 
 def digest(path):
@@ -96,6 +96,7 @@ def validate(data, rounds, profile, hit):
     if (not isinstance(rows, list) or len(rows) != rounds or
             any(not isinstance(row, list) or len(row) != len(METRICS)
                 or any(type(v) is not int or v < 0 for v in row) or row[2] > row[3]
+                or min(row[-2:]) <= 0
                 for row in rows)):
         raise ValueError("invalid benchmark samples")
     return data
@@ -198,6 +199,7 @@ def main():
     ratios = compare_profiles(summary["cellar"], summary["optimized"])
     print(json.dumps(dict(host=platform.platform(), cpus=args.cpus, memory_mib=256,
                           reference=REVISION, reference_set=SET, kernel_sha256=digest(kernel),
+                          transfer_bytes=65553,
                           binaries=binaries,
                           metrics=METRICS, runs=runs,
                           summary=summary, optimized_over_baseline=ratios,
