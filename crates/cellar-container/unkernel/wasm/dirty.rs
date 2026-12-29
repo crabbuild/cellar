@@ -28,6 +28,17 @@ pub(super) fn instrument(
     code: &mut wasm_encoder::CodeSection,
 ) -> Result<()> {
     let original = body.as_bytes();
+    // Full scans only need the wait32 timeout rewrite. An atomic opcode
+    // starts with 0xfe and its subopcode is unsigned LEB128. Include padded
+    // encodings. A match in an immediate simply takes the ordinary parser.
+    if marks == Marks::FullScan
+        && !original
+            .windows(2)
+            .any(|b| b[0] == 0xfe && b[1] & 0x7f == 1)
+    {
+        code.raw(original);
+        return Ok(());
+    }
     let mut reader = body.get_operators_reader()?;
     // Preserve parameter and local indices. Use locals rather than
     // Store globals so the compiler can keep operands in registers.
@@ -282,4 +293,45 @@ pub(super) fn write(
 ) -> Result<()> {
     super::host::put(memory, at, bytes)?;
     mark(flags, at, bytes.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_scan_bounds_canonical_and_padded_atomic_waits() -> Result<()> {
+        for opcode in [&[1u8][..], &[0x81, 0][..]] {
+            // No locals, address 0, expected 0, timeout -1, wait32, drop.
+            let mut raw = vec![0, 0x41, 0, 0x41, 0, 0x42, 0x7f, 0xfe];
+            raw.extend_from_slice(opcode);
+            raw.extend_from_slice(&[2, 0, 0x1a, 0x0b]);
+            let body = wasmparser::FunctionBody::new(wasmparser::BinaryReader::new(&raw, 0));
+            let mut code = wasm_encoder::CodeSection::new();
+            instrument(body, 0, Marks::FullScan, &mut code)?;
+            let mut module = wasm_encoder::Module::new();
+            let mut types = wasm_encoder::TypeSection::new();
+            types.ty().function([], []);
+            module.section(&types);
+            module.section(wasm_encoder::FunctionSection::new().function(0));
+            module.section(&code);
+            let mut limits = 0;
+            let mut waits = 0;
+            for item in wasmparser::Parser::new(0).parse_all(&module.finish()) {
+                if let wasmparser::Payload::CodeSectionEntry(body) = item? {
+                    for op in body.get_operators_reader()? {
+                        match op? {
+                            Operator::I64Const {
+                                value: super::super::cpu::MAX_WAIT_NS,
+                            } => limits += 1,
+                            Operator::MemoryAtomicWait32 { .. } => waits += 1,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            assert_eq!((limits, waits), (2, 1));
+        }
+        Ok(())
+    }
 }
