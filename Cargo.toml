@@ -221,3 +221,4 @@ wasmkernel-lane = "=0.1.1"
 wasmparser = { version = "0.264", default-features = false }
 wasmtime = { version = "52.0.1", default-features = false, features = ["anyhow", "async", "cranelift", "parallel-compilation", "runtime", "std", "threads"] }
 webpki-roots = "1"
+zstd = { version = "0.14", default-features = false }

@@ -123,3 +123,20 @@ fn exported_slices_retain_their_memory_charge() -> Result<()> {
     drop(slice);
     Pages::new(Some(account)).grow(SIZE)
 }
+
+#[test]
+fn zstd_templates_pin_the_frame_and_bound_decoding() -> Result<()> {
+    let before = sample()?;
+    let raw = encode(&before, None)?;
+    let frame = compress(raw.clone(), None)?;
+    assert!(frame.starts_with(ZSTD) && frame.len() < raw.len());
+    assert_eq!(read(&frame)?.memory, before.memory);
+    assert!(decode(&frame, Sha256::digest(&raw).into(), SIZE, None, BANNER).is_err());
+    assert!(read(&frame[..frame.len() - 1]).is_err());
+    assert!(read(&[frame.as_ref(), frame.as_ref()].concat()).is_err());
+    assert!(read(&[frame.as_ref(), &[0]].concat()).is_err());
+    assert!(expand(&frame, raw.len() - 1, None).is_err());
+    let streamed = zstd::stream::encode_all(raw.as_ref(), 1)?;
+    assert_eq!(read(&streamed)?.memory, before.memory);
+    Ok(())
+}
