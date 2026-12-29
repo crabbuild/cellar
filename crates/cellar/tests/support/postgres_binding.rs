@@ -15,6 +15,7 @@ use object_store::{memory::InMemory, ObjectStore};
 use std::path::Path;
 
 const REQUESTS: u64 = 500;
+
 // Smoke tests load at most a 128 MiB heap. The owner reserves three
 // working copies each on the source and standby volumes.
 const SMALL_STANDBY_DATABASE_BYTES: u64 = 1 << 30;
