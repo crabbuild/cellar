@@ -227,10 +227,12 @@ jobs:
           for count in 1 2 4 8 16; do
             report="$RUNNER_TEMP/paired-$count.json"
             python3 tools/qualification/unkernel/compare.py --scratch "$scratch" --cpus "$count" --rounds 20 > "$report"
-            jq -e --argjson n "$count" '.cpus == $n and .memory_mib == 256 and
-              (.summary | keys) == ["cellar","optimized","wasmkernel"] and
-              all(.summary[]; .observations == 40) and
-              (.relative_to_wasmkernel | keys) == ["cellar","optimized"]' "$report"
+            jq -e --argjson n "$count" '
+              (if $n == 1 then ["cellar","compute","optimized"] else ["cellar","optimized"] end) as $profiles |
+              .cpus == $n and .memory_mib == 256 and
+              (.summary | keys) == ($profiles + ["wasmkernel"]) and
+              all(.summary[]; .observations == 40 and .mean_wall_seconds > 0) and
+              (.relative_to_wasmkernel | keys) == $profiles' "$report"
             jq '{host,cpus,relative_to_wasmkernel}' "$report"
           done
       - uses: actions/upload-artifact@v6
@@ -259,18 +261,21 @@ jobs:
           set -euo pipefail
           python3 tools/qualification/unkernel/compare.py --scratch "$(mktemp -d)" --rounds 20 \
             > "$RUNNER_TEMP/paired.json"
-          jq -e '(.runs | keys) == ["cellar","optimized","wasmkernel"] and
+          jq -e '(.runs | keys) == ["cellar","compute","optimized","wasmkernel"] and
+            (.relative_to_wasmkernel | keys) == ["cellar","compute","optimized"] and
+            all(.runs.compute[]; .profile == "compute" and .compile_us > 0 and
+              .cache_hit == false and .rewrite_hit == false) and
             all(.summary[]; .observations == 40 and .shell_loop_us.p50 > 0 and
                 .mean_peak_mib > 0 and .mean_cpu_seconds > 0) and
             all(.runs[]; length == 2 and all(.[]; (.samples | length) == 20 and .peak_rss_bytes > 0))' \
             "$RUNNER_TEMP/paired.json"
-          jq '.summary, .optimized_over_baseline' "$RUNNER_TEMP/paired.json"
+          jq '.summary, .optimized_over_baseline, .relative_to_wasmkernel' "$RUNNER_TEMP/paired.json"
       - uses: actions/upload-artifact@v6
         with:
           name: unkernel-paired-release
           path: ${{ runner.temp }}/paired.json
           if-no-files-found: error
-      - name: Compare optimized serial and default kernel compilation across process restarts
+      - name: Compare portable, serial and compute kernel compilation across process restarts
         run: |
           python3 tools/qualification/unkernel/codegen.py --scratch "$(mktemp -d)" > "$RUNNER_TEMP/codegen.json"
           jq '.runs[] | del(.samples)' "$RUNNER_TEMP/codegen.json"
