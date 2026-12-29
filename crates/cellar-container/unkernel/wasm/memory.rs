@@ -167,7 +167,7 @@ impl Tracker {
                         let bytes = &mut scratch[..end - at];
                         read += bytes.len();
                         host::read_into(memory, at, bytes)?;
-                        retain_pages(&mut runs, &account, at, bytes)?;
+                        retain_dirty(&mut runs, &account, &image, at, bytes)?;
                         at = end;
                     } else {
                         while index < image.ranges.len() && image.ranges[index].end <= at {
@@ -224,6 +224,49 @@ fn pages(
             start.get_or_insert(at);
             None
         }
+    })
+}
+
+// Flags record writes, not changes. Several CPUs can touch the same page,
+// restore its original contents, or dirty a neighboring page conservatively.
+// Keep matching pages on the charged, immutable backing. Compare the parked
+// copy only, never live RAM. A zero page remains a hole even over a nonzero
+// base. Group adjacent pages to avoid allocating a payload per page.
+fn retain_dirty(
+    runs: &mut Vec<Run>,
+    account: &Option<Account>,
+    image: &cow::Image,
+    offset: usize,
+    bytes: &[u8],
+) -> Result<()> {
+    nonzero(offset, bytes, &mut |at, data| {
+        let mut start = 0;
+        let mut shared = false;
+        let mut index = image.ranges.partition_point(|r| r.end <= at);
+        let mut append = |from, end, reuse| -> Result<()> {
+            let slice = if reuse {
+                image.data.slice(at + from..at + end)
+            } else {
+                Payload::copy(account, &data[from..end])?
+            };
+            runs.push((at + from, slice));
+            Ok(())
+        };
+        for (i, page) in data.chunks(PAGE).enumerate() {
+            let pos = at + i * PAGE;
+            while index < image.ranges.len() && image.ranges[index].end <= pos {
+                index += 1;
+            }
+            // Avoid faulting untouched holes into the base mapping.
+            let matches = image.ranges.get(index).is_some_and(|r| r.start <= pos)
+                && page == &image.data[pos..pos + page.len()];
+            if i > 0 && matches != shared {
+                append(start, i * PAGE, shared)?;
+                start = i * PAGE;
+            }
+            shared = matches;
+        }
+        append(start, data.len(), shared)
     })
 }
 
