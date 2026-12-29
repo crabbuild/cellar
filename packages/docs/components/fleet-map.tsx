@@ -1,11 +1,23 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 "use client";
+import { WorkPlate } from "./work-plate";
 import { SwitchControl } from "./controls";
 
 import Link from "next/link";
 import { useState } from "react";
 import { RouteLine } from "./route-line";
-import { Crown, Power, RotateCcw, Map, Check, X, Box } from "lucide-react";
+import {
+  Crown,
+  ScrollText,
+  ArrowDown,
+  ArrowRight,
+  Power,
+  RotateCcw,
+  Map,
+  Check,
+  X,
+  Box,
+} from "lucide-react";
 import { InteractiveButton as Button } from "./interactive";
 import { nodes, placements } from "@/lib/placement";
 import { Replica, TileGradients, ReplicaRow } from "./replica";
@@ -41,7 +53,139 @@ export function ReplicationSketch() {
   );
 }
 
-export function FleetMap({ children }: { children: React.ReactNode }) {
+// Five cells in three groups. Use the same selection and live leaders in both views.
+const directory = sampleCells.flatMap((cells, group) =>
+  cells.map(({ name }, target) => ({ name, group, target })),
+);
+
+function Placement({
+  view,
+  selected,
+  target,
+  choose,
+}: {
+  view: ReturnType<typeof placements>;
+  selected: number;
+  target: number;
+  choose: (group: number, cell: number) => void;
+}) {
+  const group = view[selected];
+  const cell = sampleCells[selected][target].name;
+  const active = (entry: (typeof directory)[number]) =>
+    entry.group === selected && entry.target === target;
+  return (
+    <section
+      id="placement"
+      className="wrap start-panel lookup"
+      aria-labelledby="lookup-title"
+    >
+      <div>
+        <span className="eyebrow">Placement</span>
+        <h2 id="lookup-title">Where does a write go?</h2>
+        <p>
+          In experimental Multi-Raft, a directory maps each cell to a group. The
+          leader runs the handler. Voters replicate the change in the group’s
+          log.
+        </p>
+        <p>
+          Select a cart and follow its write. The two carts share a log and keep
+          separate SQLite databases.
+        </p>
+        <Link
+          prefetch={false}
+          href="/docs/architecture/routing-flow/"
+          className="text-link"
+        >
+          See how routing works <ArrowRight size={16} />
+        </Link>
+      </div>
+      <figure className="work-trace" aria-label="Cell placement simulation">
+        <div className="diagram-bar">
+          <span>Cell directory</span>
+          <code>
+            {directory.length} cells · {view.length} groups
+          </code>
+        </div>
+        <div className="work-canvas lookup-canvas">
+          <div className="lookup-keys" role="group" aria-label="Select a cell">
+            {directory.map((entry) => {
+              const [kind, key] = entry.name.split(" · ");
+              return (
+                <Button
+                  key={entry.name}
+                  aria-pressed={active(entry)}
+                  onClick={() => choose(entry.group, entry.target)}
+                >
+                  <Box size={18} />
+                  <strong>{kind}</strong>
+                  <span>{key}</span>
+                </Button>
+              );
+            })}
+          </div>
+          <svg className="lookup-wires" fill="none" aria-hidden>
+            <svg viewBox="0 0 300 72" preserveAspectRatio="none">
+              {directory.map((entry, i) => {
+                const x = ((i + 0.5) * 300) / directory.length;
+                const end = ((entry.group + 0.5) * 300) / view.length;
+                return (
+                  <path
+                    key={entry.name}
+                    data-active={active(entry)}
+                    vectorEffect="non-scaling-stroke"
+                    d={`M${x} 0 C${x} 36 ${end} 26 ${end} 66`}
+                  />
+                );
+              })}
+            </svg>
+            {view.map(({ name }, i) => (
+              <circle
+                key={name}
+                cx={((i + 0.5) * 100) / view.length + "%"}
+                cy="91.67%"
+                r="3"
+                fill="var(--paper)"
+                data-active={i === selected}
+              />
+            ))}
+          </svg>
+          <div className="lookup-groups">
+            {view.map(({ name, leader }, i) => (
+              <WorkPlate
+                key={name}
+                active={i === selected}
+                icon={ScrollText}
+                label={name + " · G" + (i + 1)}
+                detail={
+                  leader === null ? "No leader" : "Leader " + nodes[leader]
+                }
+              />
+            ))}
+          </div>
+        </div>
+        <figcaption>
+          <p role="status">
+            {cell} → G{selected + 1} →{" "}
+            {group.leader === null
+              ? "No majority"
+              : "Server " + nodes[group.leader]}
+          </p>
+          <a href="#fleet" className="text-link">
+            Trace this write <ArrowDown size={16} />
+          </a>
+        </figcaption>
+      </figure>
+    </section>
+  );
+}
+
+export function FleetMap({
+  children,
+  sources,
+}: {
+  children: React.ReactNode;
+  sources: React.ReactNode;
+}) {
   const [offline, setOffline] = useState<number[]>([]);
   const [published, publish] = useState(true);
   const [selected, select] = useState(0);
@@ -68,7 +212,7 @@ export function FleetMap({ children }: { children: React.ReactNode }) {
             blocked.join(" and ") +
             ". Other groups keep their own quorum."
           : "Choose a group to trace entry 42. The two carts share a log. Select a cart to see which SQLite image changes.";
-  return (
+  const simulation = (
     <figure
       className="fleet-map"
       data-visual="multi-raft-map"
@@ -232,8 +376,31 @@ export function FleetMap({ children }: { children: React.ReactNode }) {
           Each scenario starts at position 41 with fixed voters, valid authority
           and caught-up replicas after elections.
         </small>
-        {children}
+        {sources}
       </figcaption>
     </figure>
+  );
+  return (
+    <>
+      <Placement
+        view={view}
+        selected={selected}
+        target={target}
+        choose={(i, cell) => {
+          select(i);
+          write(cell);
+        }}
+      />
+      <section
+        className="fleet-section"
+        id="fleet"
+        aria-labelledby="fleet-title"
+      >
+        <div className="wrap start-panel fleet-layout">
+          {children}
+          {simulation}
+        </div>
+      </section>
+    </>
   );
 }

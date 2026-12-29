@@ -2,18 +2,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-
-const chapters = [
-  ["overview", "Overview"],
-  ["cells", "Cell identity"],
-  ["handlers", "Handlers"],
-  ["recipes", "Primitives"],
-  ["durability", "Durability"],
-  ["fleet", "Multi-Raft"],
-  ["quickstart", "Quickstart"],
-  ["use-cases", "Use cases"],
-  ["guides", "Guides"],
-];
+import { chapters } from "@/content/home";
 
 export function HomeIndex({ close }: { close?: () => void }) {
   const [current, setCurrent] = useState("overview");

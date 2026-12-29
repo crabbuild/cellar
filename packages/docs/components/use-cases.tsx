@@ -140,10 +140,10 @@ export function UseCases() {
     >
       <div className="chapter-heading">
         <span className="eyebrow">Use cases</span>
-        <h2 id="cases-title">What happens after a failure?</h2>
+        <h2 id="cases-title">What can you safely retry?</h2>
         <p>
-          Try a lost reply, a server restart or an interrupted job in these
-          simulations.
+          A missing reply can hide a committed write. Try recovering with a
+          receipt, an outbox or a checkpoint.
         </p>
       </div>
       <div className="scenarios">

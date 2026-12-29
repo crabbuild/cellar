@@ -28,11 +28,14 @@ import { UseCases } from "@/components/use-cases";
 import { DiagramSources } from "@/components/diagram-sources";
 import { CellNetwork } from "@/components/cell-network";
 import "./home.css";
+import "./journey.css";
+import { walkthrough } from "@/content/home";
+import { AlarmExample, RoomExample } from "@/components/home-work";
 import { FleetMap } from "@/components/fleet-map";
 import { href } from "@/lib/model";
 import { languages } from "@/content/languages";
 import { LanguageLinks, LanguagePicker } from "@/components/language";
-import { bindingCommands, getArticle } from "@/lib/source";
+import { bindingCommands, getArticle, streamingCommands } from "@/lib/source";
 import { HomeExamples } from "@/components/home-examples";
 import { ArticleTools } from "@/components/copy";
 import { HomeIndex } from "@/components/home-index";
@@ -46,16 +49,16 @@ const paths = [
     Box,
   ],
   [
-    "architecture/multi-raft",
-    "Multi-Raft",
-    "Take a voter offline and follow the election.",
-    Network,
-  ],
-  [
     "primitives",
     "Primitives",
     "Find APIs for storage, messaging and compute.",
     Database,
+  ],
+  [
+    "architecture/multi-raft",
+    "Multi-Raft",
+    "Take a voter offline and follow the election.",
+    Network,
   ],
   [
     "durability",
@@ -90,6 +93,10 @@ const icons = {
 
 export default function Home() {
   const handlers = getArticle("languages").panels;
+  const alarm = getArticle("primitives/alarms").panels.find(
+    (p) => p.label === "Handle",
+  );
+  if (!alarm) throw Error("Missing alarm handler example");
   return (
     <main id="main" className="landing">
       <HomeIndex />
@@ -127,6 +134,26 @@ export default function Home() {
         <CellNetwork />
       </section>
 
+      <nav className="wrap walkthrough" aria-label="Homepage walkthrough">
+        {walkthrough.map(({ title, topics }, index) => {
+          const Icon = [Box, Braces, Network][index];
+          return (
+            <div key={title}>
+              <strong>
+                <Icon aria-hidden size={19} />
+                {title}
+              </strong>
+              <div>
+                {topics.map(([id, label]) => (
+                  <a key={id} href={"#" + id}>
+                    {label}
+                  </a>
+                ))}
+              </div>
+            </div>
+          );
+        })}
+      </nav>
       <IdentityDemo />
 
       <section
@@ -160,11 +187,33 @@ export default function Home() {
           <span className="eyebrow">Handlers</span>
           <h2 id="handlers-title">Write a cell handler.</h2>
           <p>
-            Increment a counter without losing a concurrent update. Rust uses a
-            transaction. The other three handlers check a snapshot before
-            writing.
+            Two requests can reach the same counter. Rust reads and writes in
+            one transaction. The other handlers check that the value hasn’t
+            changed before saving it.
           </p>
         </HomeExamples>
+      </section>
+
+      <section id="quickstart" aria-labelledby="start-title">
+        <div className="wrap start-panel">
+          <div>
+            <span className="eyebrow">Quickstart</span>
+            <h2 id="start-title">Run the counter locally.</h2>
+            <p>
+              Write to alpha. Stop the server with Ctrl-C, then repeat the first
+              command block. Read through the alias to see what SQLite kept.
+            </p>
+            <LanguagePicker anchor="quickstart" />
+            <Link
+              prefetch={false}
+              className="text-link"
+              href="/docs/examples/bindings/"
+            >
+              Follow the bindings guide <ArrowRight size={16} />
+            </Link>
+          </div>
+          <IntroCode commands={bindingCommands} />
+        </div>
       </section>
 
       <section id="recipes" aria-labelledby="recipes-title">
@@ -200,61 +249,34 @@ export default function Home() {
         >
           <span className="eyebrow">Primitives</span>
           <h2 id="recipes-title">What can a cell do?</h2>
-          <p>Choose a language to see tasks from working examples.</p>
+          <p>
+            Choose a task to see the code for your language. Each example links
+            to a runnable project.
+          </p>
         </HomeExamples>
       </section>
 
+      <AlarmExample handler={alarm} />
+      <RoomExample commands={streamingCommands} />
+      <FleetMap sources={<DiagramSources topic="raft" />}>
+        <div className="chapter-heading">
+          <span className="eyebrow">Multi-Raft</span>
+          <h2 id="fleet-title">How does a fleet fail over?</h2>
+          <p>
+            Groups share servers, but each elects its own leader. Turn off A and
+            B to see which groups still have the two votes needed to commit.
+          </p>
+          <Link
+            className="text-link"
+            href="/docs/architecture/multi-raft/"
+            prefetch={false}
+          >
+            Explore Multi-Raft <ArrowRight size={16} />
+          </Link>
+        </div>
+      </FleetMap>
+
       <ReplicationDemo />
-      <section
-        className="fleet-section"
-        id="fleet"
-        aria-labelledby="fleet-title"
-      >
-        <div className="wrap start-panel fleet-layout">
-          <div className="chapter-heading">
-            <span className="eyebrow">Multi-Raft</span>
-            <h2 id="fleet-title">How does a fleet fail over?</h2>
-            <p>
-              Groups share servers, but each elects its own leader. Turn off A
-              and B to see which groups still have the two votes needed to
-              commit.
-            </p>
-            <Link
-              className="text-link"
-              href="/docs/architecture/multi-raft/"
-              prefetch={false}
-            >
-              Explore Multi-Raft <ArrowRight size={16} />
-            </Link>
-          </div>
-          <FleetMap>
-            <DiagramSources topic="raft" />
-          </FleetMap>
-        </div>
-      </section>
-
-      <section id="quickstart" aria-labelledby="start-title">
-        <div className="wrap start-panel">
-          <div>
-            <span className="eyebrow">Quickstart</span>
-            <h2 id="start-title">Try a restart on your machine.</h2>
-            <p>
-              Start the counter from a Cellar checkout. Stop it with Ctrl-C,
-              repeat the first command block and read the same cell.
-            </p>
-            <LanguagePicker anchor="quickstart" />
-            <Link
-              prefetch={false}
-              className="text-link"
-              href="/docs/examples/bindings/"
-            >
-              Open the walkthrough <ArrowRight size={16} />
-            </Link>
-          </div>
-          <IntroCode commands={bindingCommands} />
-        </div>
-      </section>
-
       <UseCases />
       <section
         className="wrap library"
@@ -263,10 +285,10 @@ export default function Home() {
       >
         <div className="chapter-heading">
           <span className="eyebrow">Guides</span>
-          <h2 id="guides-title">Explore Cellar.</h2>
+          <h2 id="guides-title">Choose your next step.</h2>
           <p>
-            Start with a cell’s state boundary. Then follow a request from the
-            SDK to the machine that owns the cell.
+            Decide which changes belong in one transaction. Use that boundary to
+            choose a name for each cell.
           </p>
           <Link
             prefetch={false}

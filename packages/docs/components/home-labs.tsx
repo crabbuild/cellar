@@ -49,13 +49,14 @@ export function IdentityDemo({ inGuide = false }: { inGuide?: boolean }) {
         </h2>
         {!inGuide && (
           <p>
-            Cellar resolves a binding to a class. The class and name together
-            select the SQLite database.
+            A cell is a named instance of a class. A binding selects the class,
+            then the name selects the database. Here, alpha and beta are
+            separate counters.
           </p>
         )}
         <p>
-          Increment alpha, then select its alias. Change the class or name to
-          open a separate database.
+          Increment alpha. Switch to COUNTER_ALIAS to read the same count, then
+          try beta.
         </p>
         <div className="model-options">
           <label>
@@ -172,12 +173,16 @@ export function ReplicationDemo() {
     >
       <div className="wrap start-panel proof-demo">
         <div>
-          <span className="eyebrow">Durability · Multi-Raft simulation</span>
-          <h2>When is a write durable?</h2>
+          <span className="eyebrow">Durability · Experimental Multi-Raft</span>
+          <h2>When can the leader reply?</h2>
           <p>
-            Select a voter or drag the slider to set the number of
-            acknowledgements for entry 42. Switch to S3 to require archive
-            coverage before Cellar replies.
+            Follow entry 42 in one group. Quorum needs a majority, a published
+            image and a verified receipt. S3 also needs verified archive
+            coverage.
+          </p>
+          <p>
+            Drag the slider to change the vote count. Switch to S3 and bring the
+            archive online.
           </p>
           <Segments
             items={["Quorum", "S3"]}
@@ -201,12 +206,8 @@ export function ReplicationDemo() {
             checked={archive}
             onChange={setArchive}
           />
-          <Link
-            prefetch={false}
-            className="text-link"
-            href="/docs/architecture/multi-raft/"
-          >
-            Simulate an election <ArrowRight size={16} />
+          <Link prefetch={false} className="text-link" href="/docs/durability/">
+            Compare durability modes <ArrowRight size={16} />
           </Link>
         </div>
         <figure data-visual="replication">

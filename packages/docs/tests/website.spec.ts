@@ -187,15 +187,98 @@ test("homepage chapters stay in the document during keyboard navigation and scro
     "overview",
     "cells",
     "handlers",
-    "recipes",
-    "durability",
-    "fleet",
     "quickstart",
+    "recipes",
+    "alarms",
+    "connections",
+    "placement",
+    "fleet",
+    "durability",
     "use-cases",
     "guides",
   ]);
   await page.getByRole("link", { name: "Back to top" }).click();
   await expect(page.locator("h1")).toBeInViewport();
+});
+
+test("the walkthrough links to each chapter in reading order", async ({
+  page,
+}) => {
+  await page.goto("/");
+  const map = page.getByRole("navigation", { name: "Homepage walkthrough" });
+  const chapters = await page
+    .locator("main > section")
+    .evaluateAll((rows) => rows.map((el) => "#" + el.id));
+  await expect(
+    map
+      .locator("a")
+      .evaluateAll((links) => links.map((a) => a.getAttribute("href"))),
+  ).resolves.toEqual(chapters.slice(1, -2));
+  await map.getByRole("link", { name: "Alarms" }).click();
+  await expect(page.locator("#alarms h2")).toBeInViewport();
+  const alarm = page.locator("#alarms");
+  await expect(alarm.locator("pre")).toContainText('tx.put_json("done"');
+  const state = alarm.getByRole("status");
+  await alarm.getByRole("button", { name: "Restart host" }).click();
+  await expect(state).toContainText("still holds");
+  await alarm
+    .getByRole("button", { name: "Deliver alarm", exact: true })
+    .click();
+  await expect(alarm).toContainText("done = 1");
+  await alarm.getByRole("button", { name: "Redeliver alarm" }).click();
+  await expect(state).toContainText("skips the update");
+  await expect(alarm).toContainText("done = 1");
+  await alarm.getByRole("button", { name: "Reset" }).click();
+  await expect(alarm).toContainText("Pending");
+});
+
+test("the room keeps its count across a simulated restart and a change of SDK", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/#connections");
+  const room = page.locator("#connections");
+  const send = room.getByRole("button", { name: "Send message" });
+  await send.click();
+  await room.getByRole("button", { name: "Restart", exact: true }).click();
+  await expect(send).toHaveCount(0);
+  await expect(room).toContainText("count = 1");
+  await room.getByRole("combobox", { name: "Language Rust" }).click();
+  await page.getByRole("option", { name: "Python", exact: true }).click();
+  await expect(room.locator("pre").first()).toContainText(
+    "examples/streaming/project-python.json",
+  );
+  await room.getByRole("button", { name: "Reconnect" }).click();
+  await send.click();
+  await expect(room.getByRole("status")).toContainText('{"messages":2}');
+  await expect(page.locator("#quickstart pre").first()).toContainText(
+    "examples/bindings/project-python.json",
+  );
+});
+
+test("directory and failover show the same cell and current leader", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.goto("/#placement");
+  const directory = page.locator("#placement");
+  const map = page.locator("#fleet");
+  await directory.getByRole("button", { name: /Cart beta/ }).click();
+  await directory.getByRole("link", { name: "Trace this write" }).click();
+  await expect(page).toHaveURL(/#fleet$/);
+  await expect(map.locator(".cell-image").last()).toContainText(
+    "Image v3 → v4",
+  );
+  await map.getByRole("button", { name: "Server A" }).click();
+  await expect(directory.getByRole("status")).toContainText(
+    "Cart · beta → G1 → Server B",
+  );
+  await map.getByRole("button", { name: "Server B" }).click();
+  await expect(directory.getByRole("status")).toContainText("No majority");
+  await map.getByRole("button", { name: /Trace Rooms/ }).click();
+  await expect(directory.getByRole("status")).toContainText(
+    "Room · 7 → G2 → Server C",
+  );
 });
 
 test("jump between homepage sections from the phone menu", async ({ page }) => {
@@ -460,7 +543,12 @@ test("phone, tablet, desktop and reduced motion", async ({ page }) => {
 test("read without scripts", async ({ browser, baseURL }) => {
   const page = await browser.newPage({ javaScriptEnabled: false, baseURL });
   await page.goto("/#handlers");
-  await expect(page.locator("main > section:visible")).toHaveCount(9);
+  await expect(page.locator("main > section:visible")).toHaveCount(12);
+  await expect(page.locator("#alarms pre")).toContainText('tx.put_json("done"');
+  await expect(page.locator("#connections pre:visible")).toHaveCount(3);
+  await expect(
+    page.locator("#placement .lookup-keys button:visible"),
+  ).toHaveCount(5);
   await expect(page.locator("#handlers pre")).toContainText("transaction_sync");
   await expect(page.locator(".hero-languages a")).toHaveCount(4);
   await page
@@ -1479,6 +1567,9 @@ test("the language choice follows the counter, primitives and restart commands",
     );
     await expect(start.locator("li").last()).toContainText(
       "COUNTER_ALIAS/alpha",
+    );
+    await expect(page.locator("#connections pre").first()).toContainText(
+      "examples/streaming/project-" + project + ".json",
     );
   }
   await start.getByRole("combobox", { name: "Language Rust" }).click();

@@ -99,19 +99,20 @@ The [routing demo](components/request-maps.tsx) follows the
 [bindings manifest](../../examples/bindings/project-rust.json).
 Picking a binding or destination updates the same route as the keyboard controls.
 
-The [homepage map](components/fleet-map.tsx) shows overlapping, fixed three-voter groups.
-Each switch models a new command after election and catch-up with valid authority.
-A ready majority can commit, and Quorum output requires publication.
+The [homepage walkthrough](content/home.ts) runs simulations in the browser.
+It sends no requests to a live fleet.
 
-The [lost reply demo](components/cell-scene.tsx) illustrates the
-[account handler’s receipt pattern](../../examples/multi-tenant/README.md)
-in a simulated fleet. The example’s local development command runs on one
-host. The [use cases](components/use-cases.tsx) separate application
-responsibilities from the runtime guarantees for each example.
-
-The [other simulations](components/home-labs.tsx) model binding aliases and
-fixed-membership command proofs in the browser. They issue no live requests
-to a fleet. The homepage recipes reuse the primitive snippets.
+- [Alarms and WebSockets](components/home-work.tsx) follow the
+  [alarm handler](../../examples/alarm/main.rs) and
+  [streaming client](../../examples/streaming/check.mjs).
+- [Placement and failover](components/fleet-map.tsx) share a selected cell
+  and three-voter groups. Each switch models a new command after election
+  and catch-up with valid authority. Quorum replies require publication.
+- The [lost reply demo](components/cell-scene.tsx) illustrates the
+  [account handler’s receipt pattern](../../examples/multi-tenant/README.md).
+  Its local development command runs on one host.
+- The [recovery examples](components/use-cases.tsx) separate application
+  responsibilities from runtime guarantees.
 
 ## Check the exported site
 
