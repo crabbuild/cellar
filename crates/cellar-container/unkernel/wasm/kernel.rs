@@ -214,11 +214,24 @@ impl Image {
     /// single-stepped by the kernel. Only use for qualification workloads.
     #[cfg(feature = "unkernel-kvm")]
     pub fn compile_kvm_loops(bytes: &[u8]) -> Result<Self> {
+        Self::load_kvm_loops(bytes, None)
+    }
+
+    /// Compile the KVM profile with a private, trusted native module cache.
+    /// The hardware kernel is always validated and rewritten from its source.
+    /// The directory must be absolute and writable only by this application.
+    #[cfg(feature = "unkernel-kvm")]
+    pub fn compile_kvm_loops_cached(bytes: &[u8], directory: &std::path::Path) -> Result<Self> {
+        Self::load_kvm_loops(bytes, Some(directory))
+    }
+
+    #[cfg(feature = "unkernel-kvm")]
+    fn load_kvm_loops(bytes: &[u8], directory: Option<&std::path::Path>) -> Result<Self> {
         ensure!(
             cfg!(all(target_os = "linux", target_arch = "aarch64")),
             "KVM loops require Linux ARM64"
         );
-        Self::load(bytes, None, 1, Profile::KvmLoops)
+        Self::load(bytes, directory, 1, Profile::KvmLoops)
     }
 
     /// Successful hardware loop iterations across all guests of this image.

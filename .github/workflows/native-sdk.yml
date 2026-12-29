@@ -110,7 +110,7 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal
           cargo test --locked -p cellar-container --features unkernel-kvm --lib wasm::kvm::
           cargo build --locked -p cellar-container --features unkernel-kvm --example unkernel-kvm
-      - name: Require KVM MMIO exits and a checked Linux process result
+      - name: Require KVM MMIO exits, cancellation, cache reuse and a checked Linux result
         run: |
           cargo test --locked -p cellar-container --features unkernel-kvm --lib repeated_native_exits -- --ignored
           cd tools/qualification/unkernel
@@ -123,7 +123,16 @@ jobs:
               raise ValueError("set R kernel mismatch")
           pathlib.Path("smp.wasm").write_bytes(data)
           PYTHON
-          timeout 330 "$GITHUB_WORKSPACE/target/debug/examples/unkernel-kvm" smp.wasm "$RUNNER_TEMP/sum"
+          timeout 330 "$GITHUB_WORKSPACE/target/debug/examples/unkernel-kvm" smp.wasm "$RUNNER_TEMP/sum" > "$RUNNER_TEMP/kvm.json"
+          jq -e '.engine == "kvm-loops" and .cache_hit == true and
+            (.cancelled_iterations | type == "number" and . >= 65536) and
+            (.iterations | type == "number" and . >= 65536) and
+            .sum == 2147516416' "$RUNNER_TEMP/kvm.json"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: linux-kvm
+          path: ${{ runner.temp }}/kvm.json
+          if-no-files-found: error
   unkernel_images:
     if: inputs.mode == 'linux-images' || inputs.mode == 'qualification' || inputs.mode == 'linux-release' || inputs.mode == 'linux-coverage'
     name: Native unkernel images and PDF extraction
