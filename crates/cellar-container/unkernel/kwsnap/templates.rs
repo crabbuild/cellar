@@ -41,18 +41,44 @@ impl Unkernel {
     /// artifact private. It can contain secrets, and anyone with a copy can
     /// replay it. The returned bytes retain their checkpoint budget charge.
     pub async fn export_kwsnap1(&self, context: &Context, template: &Template) -> Result<Bytes> {
+        self.export_template(context, template, false).await
+    }
+
+    /// Export one Zstandard frame readable by WasmKernel with zstd support.
+    /// Compression provides no confidentiality. Pin the compressed bytes.
+    pub async fn export_kwsnap1_zstd(
+        &self,
+        context: &Context,
+        template: &Template,
+    ) -> Result<Bytes> {
+        self.export_template(context, template, true).await
+    }
+
+    async fn export_template(
+        &self,
+        context: &Context,
+        template: &Template,
+        compress: bool,
+    ) -> Result<Bytes> {
         let account = self.host.config.exchange_account(context)?;
         let authority = context.container_provider_authority()?;
         authority.check(context)?;
         let snapshot = template.offline_snapshot()?;
         snapshot.check_owner(self, context)?;
-        let artifact =
-            asyncrt::try_blocking(move || wire::encode(&snapshot.saved, account))?.await??;
+        let artifact = asyncrt::try_blocking(move || {
+            let raw = wire::encode(&snapshot.saved, account.clone())?;
+            if compress {
+                wire::compress(raw, account)
+            } else {
+                Ok(raw)
+            }
+        })?
+        .await??;
         authority.check(context)?;
         Ok(artifact)
     }
 
-    /// Bind an offline, trusted KWSNAP1 to this cell as a new prepared
+    /// Bind a trusted raw or single-frame Zstandard KWSNAP1 to this cell as a new prepared
     /// template. Supply a SHA-256 digest obtained independently from a trusted
     /// publisher. Do not accept an artifact and its digest from a tenant.
     /// No guest executes until the caller runs a prepared job.

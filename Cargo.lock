@@ -476,6 +476,7 @@ dependencies = [
  "wasmkernel-lane",
  "wasmparser",
  "wasmtime",
+ "zstd 0.14.4",
 ]
 
 [[package]]

@@ -12,7 +12,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let kernel = PathBuf::from(args.next().ok_or("missing kernel")?);
     let before = PathBuf::from(args.next().ok_or("missing Cellar checkpoint")?);
     let after = PathBuf::from(args.next().ok_or("missing output path")?);
-    let saved = Snapshot::decode(&fs::read(before)?).map_err(|e| format!("decode: {e:?}"))?;
+    let prepared = match args.next() {
+        None => false,
+        Some(flag) if flag == "--prepared-zstd" => true,
+        Some(_) => return Err("unexpected exchange mode".into()),
+    };
+    let saved = Snapshot::read_file(&before).map_err(|e| format!("decode: {e:?}"))?;
     let options = Options {
         kernel: Some(kernel),
         restore: Some(Arc::new(saved)),
@@ -42,6 +47,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         echo $! >/tmp/pid
         cat /tmp/pid
         echo "$marker""#;
+    let script = if prepared {
+        r#"test "$(cat /tmp/marker)" = pristine
+           echo wasmkernel >/tmp/marker"#
+    } else {
+        script
+    };
     let result = vm.exec(
         &Command::new("/bin/sh")
             .args(["-ec", script])
@@ -65,6 +76,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (bytes, snapshot) = result?;
     if exit.code != 0 {
         return Err("failed to stop reference VM".into());
+    }
+    if prepared {
+        snapshot.write_file_zstd(&after, 1)?;
+        return Ok(());
     }
     let text = std::str::from_utf8(&bytes)?;
     let fields: Vec<_> = text.lines().collect();
