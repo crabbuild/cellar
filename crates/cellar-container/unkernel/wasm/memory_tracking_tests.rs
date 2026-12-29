@@ -36,8 +36,28 @@ fn write_guest(
     module.section(&imports);
     module.section(wasm_encoder::FunctionSection::new().function(0));
     module.section(ExportSection::new().export("run", ExportKind::Func, 0));
-    let mut f = Function::new([]);
+    let mut f = Function::new([(1, wasm_encoder::ValType::I64)]);
     for op in [
+        I64Const((1 << 32) + 7 * 4096 + 4095),
+        LocalSet(0),
+        LocalGet(0),
+        I32WrapI64,
+        I64Const(1),
+        I64Store(MemArg {
+            offset: 0,
+            align: 0,
+            target: MemArgTarget::Memory(0),
+            ordering: None,
+        }),
+        LocalGet(0),
+        I32WrapI64,
+        I64Const(2),
+        I64Store(MemArg {
+            offset: 4088,
+            align: 0,
+            target: MemArgTarget::Memory(0),
+            ordering: None,
+        }),
         I32Const(4085),
         I64Const(-1),
         I64Store(MemArg {
@@ -199,7 +219,7 @@ fn dirty_and_full_captures_agree_across_cow_siblings_and_reuse() -> Result<()> {
     dirty::write(&a, Some(&fa), 9 * PAGE - 2, &[21; 5])?;
     assert_eq!(
         host::read(&fa, 0, 12)?,
-        [1, 1, 0, 1, 0, 1, 1, 0, 1, 1, 1, 1]
+        [1, 1, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1]
     );
     assert_eq!(host::read(&fa, 12, 4)?, [0, 1, 1, 1]);
     assert_eq!(host::read(&a, 10 * PAGE, 8)?, 42u64.to_le_bytes());
@@ -274,9 +294,11 @@ fn paired_store_marks_cover_unaligned_writes_and_preserve_neighbors() -> Result<
     write_guest(dirty::Marks::Paired, &engine, &ram, Some(&flags))?;
     assert_eq!(
         host::read(&flags, 0, 12)?,
-        [1, 1, 0, 1, 0, 1, 1, 0, 0, 0, 1, 1]
+        [1, 1, 0, 1, 0, 1, 1, 1, 1, 0, 1, 1]
     );
     assert_eq!(host::read(&flags, 12, 4)?, [1, 1, 1, 1]);
+    assert_eq!(host::read(&ram, 8 * PAGE - 1, 8)?, 1u64.to_le_bytes());
+    assert_eq!(host::read(&ram, 9 * PAGE - 9, 8)?, 2u64.to_le_bytes());
     assert_eq!(host::read(&ram, 14 * PAGE - 9, 8)?, [255; 8]);
     assert_eq!(host::read(&ram, 15 * PAGE - 2, 8)?, [255; 8]);
     let changed = compare(&mut tracker, &ram, &flags, &[], 0)?;
@@ -306,5 +328,70 @@ fn compute_restores_atomic_stores_and_holes_without_a_dirty_memory() -> Result<(
     assert_eq!(host::read(&ram, 0, 65536)?, host::read(&child, 0, 65536)?);
     host::put(&child, 10 * PAGE, &[0; 8])?;
     assert_eq!(host::read(&ram, 10 * PAGE, 8)?, 42u64.to_le_bytes());
+    Ok(())
+}
+
+#[test]
+fn serial_field_stores_reuse_flags_only_within_a_straight_line() -> Result<()> {
+    use wasm_encoder::{CodeSection, Function, Instruction::*, MemArg, MemArgTarget, ValType};
+    // Each case is a valid function body with two i32 locals. Place the
+    // first field at a page boundary and vary the following instruction.
+    for (between, local, offset, expected) in [
+        (vec![], 0, 4088, 1),
+        (vec![], 0, 4089, 2),
+        (vec![], 0, 4096, 2),
+        (vec![], 1, 8, 2),
+        (vec![I32Const(8192), LocalSet(0)], 0, 8, 2),
+        (vec![Block(wasm_encoder::BlockType::Empty), End], 0, 8, 2),
+        (vec![Call(0)], 0, 8, 2),
+    ] {
+        let store = |offset| {
+            I64Store(MemArg {
+                offset,
+                align: 0,
+                target: MemArgTarget::Memory(0),
+                ordering: None,
+            })
+        };
+        let mut f = Function::new([(2, ValType::I32)]);
+        for op in [LocalGet(0), I64Const(1), store(0)]
+            .into_iter()
+            .chain(between)
+            .chain([LocalGet(local), I64Const(2), store(offset), End])
+        {
+            f.instruction(&op);
+        }
+        let raw = f.into_raw_body();
+        for marks in [dirty::Marks::Paired, dirty::Marks::Exact] {
+            let mut code = CodeSection::new();
+            let body = wasmparser::FunctionBody::new(wasmparser::BinaryReader::new(&raw, 0));
+            dirty::instrument(body, 0, marks, &mut code)?;
+            let mut module = wasm_encoder::Module::new();
+            module.section(wasm_encoder::FunctionSection::new().function(0));
+            module.section(&code);
+            let (mut stores, mut flags) = (0, 0);
+            for item in wasmparser::Parser::new(0).parse_all(&module.finish()) {
+                if let wasmparser::Payload::CodeSectionEntry(body) = item? {
+                    for op in body.get_operators_reader()? {
+                        match op? {
+                            wasmparser::Operator::I64Store { .. } => stores += 1,
+                            wasmparser::Operator::I32Store16 { .. }
+                            | wasmparser::Operator::I32Store8 { .. } => flags += 1,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            assert_eq!(stores, 2);
+            assert_eq!(
+                flags,
+                if marks == dirty::Marks::Paired {
+                    expected
+                } else {
+                    4
+                }
+            );
+        }
+    }
     Ok(())
 }
