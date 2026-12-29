@@ -574,6 +574,16 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Verify WASI binary output in disposable ARM64 Linux
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          sudo apt-get update -qq
+          sudo apt-get install -y g++-aarch64-linux-gnu
+          bash tools/qualification/unkernel/build_iwasm.sh "$RUNNER_TEMP/wamr"
+          python3 tools/qualification/unkernel/fetch.py
+          cargo build --locked -p cellar-container --features unkernel-wasmtime --example unkernel-wasi
+          python3 tools/qualification/unkernel/wasi.py target/debug/examples/unkernel-wasi \
+            tools/qualification/unkernel/unkernel.wasm "$RUNNER_TEMP/wamr/build/iwasm"
       - name: Verify a GiB of writes, snapshot recycling and connection lifetimes
         shell: bash
         run: |
