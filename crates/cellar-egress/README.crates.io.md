@@ -75,7 +75,7 @@ The image needs the `cellar-egress` program and `nft`. Save this as `helper.Dock
 in the repository root:
 
 ```dockerfile
-FROM rust:1.98.1-bookworm AS build
+FROM rust:1.100.1-bookworm AS build
 WORKDIR /src
 COPY . .
 RUN cargo build --release --locked -p cellar-egress --features helper --bin cellar-egress

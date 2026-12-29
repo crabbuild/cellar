@@ -187,7 +187,7 @@ impl HostFileIo for File {
         if self
             .metrics
             .corrupt_read_countdown
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
                 remaining.checked_sub(1)
             })
             .is_ok_and(|before| before == 1)
@@ -217,7 +217,7 @@ impl HostFileIo for File {
         if let Some(hook) = hook {
             hook();
         }
-        let countdown = self.metrics.fail_file_sync_countdown.fetch_update(
+        let countdown = self.metrics.fail_file_sync_countdown.try_update(
             Ordering::AcqRel,
             Ordering::Acquire,
             |n| n.checked_sub(1),
@@ -362,7 +362,7 @@ impl FileSystem for BoundedFiles {
             if let Some(hook) = hook {
                 hook();
             }
-            let countdown = self.metrics.fail_dir_sync_countdown.fetch_update(
+            let countdown = self.metrics.fail_dir_sync_countdown.try_update(
                 Ordering::AcqRel,
                 Ordering::Acquire,
                 |n| n.checked_sub(1),

@@ -1618,7 +1618,7 @@ def cargo_target_directory(env):
     fixed build layout ignores that variable and reports the checkout's `target`.
     """
     metadata = subprocess.run(
-        ["cargo", "+1.98.1", "metadata", "--format-version", "1", "--no-deps", "--locked"],
+        ["cargo", "+1.100.1", "metadata", "--format-version", "1", "--no-deps", "--locked"],
         cwd=ROOT, env=env, check=True, capture_output=True, text=True)
     return Path(json.loads(metadata.stdout)["target_directory"])
 
@@ -1809,7 +1809,7 @@ def main():
         package, features = ADAPTER_PACKAGES.get(args.suite, ("cellar-main", None))
         if args.suite in ("binding-settlement", "binding-settlement-output-loss"):
             features = "qualification-sql-reply-loss"
-        cargo = ["cargo", "+1.98.1", "test", "-p", package,
+        cargo = ["cargo", "+1.100.1", "test", "-p", package,
                  *(["--features", features] if features else []),
                  "--locked", "--test", target, "--"]
         if args.suite in ("ordinary-filesystem", "filesystem-conformance", "ordinary-event-stream", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", KV_PAYLOAD_SUITE):

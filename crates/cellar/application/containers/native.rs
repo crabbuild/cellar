@@ -647,7 +647,7 @@ impl Exec {
                     }
                     anyhow::ensure!(
                         remaining
-                            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n
+                            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n
                                 .checked_sub(bytes.len()))
                             .is_ok(),
                         "container exec output exceeds byte limit"

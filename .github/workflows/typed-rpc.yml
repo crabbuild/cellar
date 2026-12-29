@@ -42,8 +42,8 @@ jobs:
           python-version: '${{ matrix.python }}'
       - name: Rust toolchain
         run: |
-          rustup toolchain install 1.98.1 --profile minimal --component clippy --component rustfmt
-          rustup default 1.98.1
+          rustup toolchain install 1.100.1 --profile minimal --component clippy --component rustfmt
+          rustup default 1.100.1
       - name: Locked guest fixtures
         run: |
           python -c "import os, sysconfig; assert bool(sysconfig.get_config_var('Py_GIL_DISABLED')) == (os.environ['CELLAR_RPC_PYTHON_MODE'] == 'free-threaded')"

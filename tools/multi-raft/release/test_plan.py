@@ -31,6 +31,7 @@ class PlanTests(unittest.TestCase):
         self.executable = "b" * 64
         self.profile_digest = "c" * 64
         self.host_package = plan.read_host_package((plan.ROOT / plan.HOST_MANIFEST).read_bytes())
+        self.toolchain = self.manifest["toolchain"]
 
     def contract(self):
         return plan.validate_contract(self.manifest, self.baseline, self.profiles, plan.ROOT)
@@ -55,7 +56,8 @@ class PlanTests(unittest.TestCase):
                   "executable_sha256": self.executable, "environment": "Synthetic validator fixture only",
                   "limitations": "Not runtime evidence", "source_inputs": [], "commands": [], "profiles": []}
         for path in sorted(paths):
-            record["source_inputs"].append({"path": path, "sha256": hashlib.sha256(path.encode()).hexdigest()})
+            content = self.source_bytes(self.root, self.revision, path)
+            record["source_inputs"].append({"path": path, "sha256": hashlib.sha256(content).hexdigest()})
         for index, command in enumerate(plan.commands_for(task, self.manifest, self.host_package)):
             output = "Command exited successfully.\n"
             if command[-1] == "--list":
@@ -75,6 +77,9 @@ class PlanTests(unittest.TestCase):
         return record
 
     def source_bytes(self, root, revision, path):
+        if path == plan.SDK_WORKFLOW:
+            self.assertEqual(revision, self.revision)
+            return f"env:\n  RUST_VERSION: {self.toolchain}\n".encode()
         if path == plan.HOST_MANIFEST:
             self.assertEqual(revision, self.revision)
             return f'[package]\nname = "{self.host_package}"\n'.encode()
@@ -435,6 +440,19 @@ class PlanTests(unittest.TestCase):
             self.verify_evidence(before_rename)
         self.assertEqual(self.verify_evidence(self.evidence())["source_revision"], self.revision)
 
+    def test_old_commands_must_match_the_tested_revision_toolchain(self):
+        self.toolchain = "1.98.1"
+        with patch.dict(self.manifest, toolchain=self.toolchain):
+            record = self.evidence()
+        self.assertEqual(self.verify_evidence(record)["source_revision"], self.revision)
+        with self.assertRaisesRegex(plan.PlanError, "Missing required command evidence"):
+            self.verify_evidence(self.evidence())
+
+    def test_plan_rejects_toolchain_drift(self):
+        self.manifest["toolchain"] = "1.98.1"
+        with self.assertRaisesRegex(plan.PlanError, "CI/toolchain"):
+            self.contract()
+
     def test_missing_command_evidence_refuses(self):
         record = self.evidence()
         record["commands"].pop()
@@ -714,7 +732,9 @@ class PlanTests(unittest.TestCase):
         paths.update(plan.PRIMITIVE_CONTRACT_FILES)
         for path in paths:
             self.put(path, path)
-        self.put(plan.HOST_MANIFEST, '[package]\nname = "cellar-main"\n')
+        self.put("rust-toolchain.toml", (plan.ROOT / "rust-toolchain.toml").read_text())
+        for path in (plan.SDK_WORKFLOW, plan.HOST_MANIFEST):
+            self.put(path, self.source_bytes(self.root, self.revision, path).decode())
         self.put((plan.PACKAGE_PATH / "baseline.json").as_posix(), self.baseline)
         self.put((plan.PACKAGE_PATH / "plan.py").as_posix(), "validator test fixture\n")
         self.git("add", ".")

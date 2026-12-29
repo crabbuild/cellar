@@ -680,7 +680,7 @@ impl State {
         // binds replay protection to the exact TLS exporter on each connection.
         let sequence = self
             .sequence
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
             .map_err(|_| TransportError::Closed)?
             + 1;
         let header = wire::RequestHead::new(route, sequence, &body);

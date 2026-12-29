@@ -286,7 +286,7 @@ impl CommandIo {
                     return Ok::<_, anyhow::Error>(buffer);
                 }
                 remaining
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                         n.checked_sub(bytes.len())
                     })
                     .map_err(|_| anyhow::anyhow!("guest output exceeds limit"))?;

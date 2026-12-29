@@ -2,7 +2,7 @@
 # Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 
-ARG RUST_VERSION=1.98.1
+ARG RUST_VERSION=1.100.1
 ARG CELLAR_COMMIT=unknown
 
 FROM rust:${RUST_VERSION}-bookworm AS build

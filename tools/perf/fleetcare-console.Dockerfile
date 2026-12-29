@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-ARG RUST_IMAGE=rust:1.98.1-bookworm
+ARG RUST_IMAGE=rust:1.100.1-bookworm
 ARG NODE_IMAGE=node:24-bookworm-slim
 ARG RUNTIME_IMAGE=debian:bookworm-slim
 # `prebuilt-browser` copies an existing packages/console/dist instead of running npm.

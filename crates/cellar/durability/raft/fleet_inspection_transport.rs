@@ -98,7 +98,7 @@ impl RaftTransport {
             .ok_or(TransportError::Overloaded)?;
         let nonce = state
             .sequence
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
             .map_err(|_| TransportError::Closed)?
             + 1;
         let (cancel, mut cancelled) = watch::channel(false);

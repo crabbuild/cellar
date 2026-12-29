@@ -89,7 +89,7 @@ impl Broker {
                         )
                     })?;
                 self.waiters
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                         if count < limits.max_waiters {
                             count.checked_add(1)
                         } else {

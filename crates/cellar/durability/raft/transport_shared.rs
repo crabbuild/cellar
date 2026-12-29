@@ -972,7 +972,7 @@ impl RaftTransport {
         }
         let sequence = state
             .sequence
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
             .map_err(|_| TransportError::Closed)?
             + 1;
         header.set_sequence(sequence);

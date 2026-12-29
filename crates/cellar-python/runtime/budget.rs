@@ -65,7 +65,7 @@ impl Budget {
     pub fn reserve(self: &Arc<Self>, bytes: usize) -> Result<Reservation> {
         let admitted = self
             .used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes).filter(|next| *next <= self.maximum)
             });
         if admitted.is_err() {

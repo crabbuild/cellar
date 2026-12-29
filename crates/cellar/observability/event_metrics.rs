@@ -205,7 +205,7 @@ pub(crate) struct Registry {
 }
 
 fn add(value: &AtomicU64, amount: u64) {
-    let _ = value.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+    let _ = value.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
         Some(value.saturating_add(amount))
     });
 }

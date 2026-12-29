@@ -4,7 +4,7 @@
 name = "cellar-axum"
 version = "0.4.1"
 edition = "2021"
-rust-version = "1.94.1"
+rust-version.workspace = true
 license = "Apache-2.0"
 readme = "README.crates.io.md"
 repository = "https://github.com/crabbuild/cellar"

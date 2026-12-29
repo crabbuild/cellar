@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-FROM rust:1.98.1-bookworm AS build
+FROM rust:1.100.1-bookworm AS build
 ARG BUILD_JOBS=1
 ARG TARGET_CACHE_ID=cellar-3617-cell-group-dr-target
 # `dev` keeps the debug-info-free development build of the drills; `lab` builds

@@ -124,7 +124,7 @@ impl Coordination {
         };
         let Ok(attempt) =
             self.next_attempt
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |before| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |before| {
                     before.checked_add(1)
                 })
         else {

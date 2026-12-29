@@ -82,7 +82,7 @@ impl Custody {
         match self {
             Self::Invocation(deadline) | Self::InvocationRelay(deadline) => now >= *deadline,
             Self::Leased { expires, .. } => expires
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |deadline| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |deadline| {
                     (now >= deadline).then_some(0)
                 })
                 .is_ok(),
@@ -503,7 +503,7 @@ impl Session {
             return Ok(());
         }
         expires
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |deadline| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |deadline| {
                 let now = cellar::asyncrt::mono_ms();
                 (now < deadline).then(|| now.saturating_add(*lifetime_ms))
             })

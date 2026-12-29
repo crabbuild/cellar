@@ -18,6 +18,7 @@ from run import routing_cache_checkpoints, validate_routing_cache, validate_pyth
 
 def summarize(root):
     metadata = json.loads((root / "metadata.json").read_text())
+    rust = (metadata.get("image_labels") or {}).get("cellar.rust.version", "version unrecorded")
     results = json.loads((root / "results.json").read_text())
     # A failed load never returned to the caller's successful-measurement list
     # in older runs. Read its saved sample too, so analysis cannot hide errors.
@@ -126,7 +127,7 @@ def summarize(root):
             "operation": "transaction: increment persistent counter and overwrite JSON value with changing seeded random ASCII payload (64-symbol alphabet)",
             "load_model": "closed loop; one in-flight request per worker; disjoint cell partitions; rotating ingress; no write retries",
             "latency": "request start through complete HTTP response JSON; warmup excluded; percentile ranges across repetitions, not pooled percentiles",
-            "build": "Linux ARM64; Rust 1.98.1; repository release profile (opt-level=s, fat LTO)",
+            "build": f"Linux ARM64; Rust {rust}; repository release profile (opt-level=s, fat LTO)",
             "rebalance_interval_ms": 0},
         "summary": summary, "measurements": results["measurements"], "recovery": results["recovery"], "node_snapshots": nodes, "cpu_samples": cpu_summary,
         "shutdown_handoff_stalls": stalls,

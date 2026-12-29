@@ -733,7 +733,7 @@ impl CellGroupOwner {
     fn advance_source_epoch(&self) {
         if self
             .source_epoch
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
                 (epoch != 0).then(|| epoch.checked_add(1)).flatten()
             })
             .is_err()
@@ -2256,11 +2256,11 @@ impl CellGroupOwner {
         self.expire_park_preparation()?;
         if self.durable_lag() == 0 {
             self.root_unsealed_since_ms = None;
-            let _ =
-                self.durable_wanted
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |ticks| {
-                        ticks.checked_sub(1)
-                    });
+            let _ = self
+                .durable_wanted
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |ticks| {
+                    ticks.checked_sub(1)
+                });
         } else if self.apply.is_empty() && self.applying.is_none() && self.idle_root_flush_due()? {
             self.request_flush();
         }

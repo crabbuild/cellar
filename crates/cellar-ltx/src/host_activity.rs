@@ -21,7 +21,7 @@ impl IoActivity {
     pub fn record(&self) {
         let _ = self
             .0
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |before| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |before| {
                 Some(before.saturating_add(1))
             });
     }

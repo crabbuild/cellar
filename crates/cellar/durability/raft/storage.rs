@@ -262,7 +262,7 @@ impl Permit {
         maximum_items: usize,
     ) -> Result<Self, LogError> {
         items
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 current
                     .checked_add(1)
                     .filter(|&total| total <= maximum_items)
@@ -275,7 +275,7 @@ impl Permit {
         };
         permit
             .pending
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 current.checked_add(bytes).filter(|&total| total <= maximum)
             })
             .map_err(|_| LogError::Overloaded)?;

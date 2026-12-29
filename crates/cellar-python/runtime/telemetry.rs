@@ -100,7 +100,7 @@ impl Histogram {
         self.samples.fetch_add(1, Ordering::Relaxed);
         let _ = self
             .total
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
                 Some(total.saturating_add(ns))
             });
         self.maximum.fetch_max(ns, Ordering::Relaxed);

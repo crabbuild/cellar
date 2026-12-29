@@ -202,7 +202,7 @@ impl RaftTransport {
             .ok_or(TransportError::Timeout)?;
         let nonce = state
             .sequence
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
             .map_err(|_| TransportError::Closed)?
             .checked_add(1)
             .ok_or(TransportError::Closed)?;

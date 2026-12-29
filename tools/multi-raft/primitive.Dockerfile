@@ -9,7 +9,7 @@ ARG NODE_IMAGE=node:24.13.1-bookworm-slim@sha256:a81a03dd965b4052269a57fac857004
 ARG PYTHON_IMAGE=python:3.14.5-slim-bookworm@sha256:a9bee15510a364124aa24692899d269835683b883de42f7ebec8c293cf679ccb
 ARG QUALIFICATION_SQL_REPLY_LOSS=0
 ARG QUEUE_FEATURE=native
-FROM rust:1.98.1-bookworm AS sources
+FROM rust:1.100.1-bookworm AS sources
 ARG BUILD_JOBS=1
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
