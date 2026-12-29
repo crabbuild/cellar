@@ -458,7 +458,7 @@ impl Guest {
                     ExecInfo => return Ok(json!({"pid":process.pid,"is_pty":process.tty})),
                     ReadStdout | ReadStderr => {
                         return Ok(Value::String(
-                            STANDARD.encode(process.read(op == ReadStderr, limit).await?),
+                            STANDARD.encode(process.read_pipe(op == ReadStderr, limit).await?),
                         ))
                     }
                     WriteStdin => {

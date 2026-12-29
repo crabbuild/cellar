@@ -152,7 +152,8 @@ fn exit(data: &[u8]) -> Result<i64> {
 // round trip. The vsock driver still fragments on credit and packet size.
 // Bound each outstanding write to less than one third of a receive window.
 const FRAME_BYTES: usize = 4096;
-const BATCH_BYTES: usize = 8 * FRAME_BYTES;
+const BATCH_BYTES: usize = super::super::command::STDIN_BATCH;
+const PIPE_FRAMES: usize = 8;
 
 fn input_batch(data: &[u8]) -> Bytes {
     let mut bytes = Vec::with_capacity(data.len() + 4 * data.len().div_ceil(FRAME_BYTES));
@@ -222,6 +223,31 @@ pub(in crate::unkernel) struct Process {
     end: watch::Receiver<Option<i64>>,
 }
 
+// Amortize the provider's base64 envelope only over already queued pipe
+// frames. Never wait to fill a batch or remove a frame that might not fit.
+// Internal line protocols and interactive readers require single frames.
+async fn pipe_output(rx: &mut mpsc::Receiver<Bytes>, limit: usize, batch: bool) -> Result<Vec<u8>> {
+    let first = rx.recv().await.unwrap_or_default();
+    ensure!(first.len() <= limit, "pipe read exceeds limit");
+    if !batch || first.is_empty() {
+        return Ok(first.into());
+    }
+    let mut bytes = Vec::from(first);
+    for _ in 0..rx.len().min(PIPE_FRAMES - 1) {
+        // The wire length is u16. There is no peek operation on the queue.
+        if limit - bytes.len() < u16::MAX as usize {
+            break;
+        }
+        let Ok(next) = rx.try_recv() else { break };
+        ensure!(
+            !next.is_empty() && next.len() <= u16::MAX as usize,
+            "invalid pipe frame"
+        );
+        bytes.extend_from_slice(&next);
+    }
+    Ok(bytes)
+}
+
 impl Process {
     pub(super) async fn spawn(
         client: &Client,
@@ -231,8 +257,8 @@ impl Process {
     ) -> Result<Self> {
         let (mut stream, pid) = launch(client, base, opts).await?;
         let writer = stream.writer();
-        let (stdout, out) = mpsc::channel(8);
-        let (stderr, err) = mpsc::channel(8);
+        let (stdout, out) = mpsc::channel(PIPE_FRAMES);
+        let (stderr, err) = mpsc::channel(PIPE_FRAMES);
         let (exit_tx, end) = watch::channel(None);
         let tty = !opts["pty"].is_null();
         if main {
@@ -276,22 +302,31 @@ impl Process {
     }
 
     pub async fn read(&self, stderr: bool, limit: usize) -> Result<Vec<u8>> {
+        self.read_frames(stderr, limit, false).await
+    }
+
+    pub(super) async fn read_pipe(&self, stderr: bool, limit: usize) -> Result<Vec<u8>> {
+        self.read_frames(stderr, limit, !self.tty).await
+    }
+
+    async fn read_frames(&self, stderr: bool, limit: usize, batch: bool) -> Result<Vec<u8>> {
         if self.tty && stderr {
             return Ok(Vec::new());
         }
         let rx = if stderr { &self.err } else { &self.out };
         let buf = self
             .released
-            .run_until_cancelled(async { rx.lock().await.recv().await })
+            .run_until_cancelled(async {
+                let mut rx = rx.lock().await;
+                pipe_output(&mut rx, limit, batch).await
+            })
             .await
-            .context("process handle released")?
-            .unwrap_or_default();
-        ensure!(buf.len() <= limit, "pipe read exceeds limit");
+            .context("process handle released")??;
         ensure!(
             !buf.is_empty() || self.end.borrow().is_some(),
             "guest process lost"
         );
-        Ok(buf.into())
+        Ok(buf)
     }
 
     pub async fn wait(&self) -> Result<i64> {
@@ -354,6 +389,26 @@ impl Drop for Process {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pipe_batches_respect_frame_boundaries_and_read_limits() -> Result<()> {
+        let (tx, mut rx) = mpsc::channel(PIPE_FRAMES);
+        for byte in 0..8 {
+            tx.try_send(Bytes::from(vec![byte]))?;
+        }
+        let one = u16::MAX as usize;
+        assert_eq!(pipe_output(&mut rx, one, true).await?, [0]);
+        assert_eq!(pipe_output(&mut rx, one * 2, false).await?, [1]);
+        assert_eq!(pipe_output(&mut rx, one + 1, true).await?, [2, 3]);
+        assert_eq!(pipe_output(&mut rx, one * 2, true).await?, [4, 5, 6, 7]);
+        tx.try_send(Bytes::from_static(b"x"))?;
+        tx.try_send(Bytes::from(vec![7; one]))?;
+        assert_eq!(pipe_output(&mut rx, one, true).await?, b"x");
+        assert_eq!(pipe_output(&mut rx, one, true).await?, vec![7; one]);
+        drop(tx);
+        assert!(pipe_output(&mut rx, one, true).await?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn stdin_batch_preserves_frames_across_partial_writes() -> Result<()> {
