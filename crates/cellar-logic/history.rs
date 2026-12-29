@@ -108,6 +108,9 @@ pub struct History {
     level_one: Vec<HistoryFile>,
     /// The first transaction that level 1 holds, or will hold.
     base: u64,
+    /// Where the last level 1 file begins that a restore does not read. It can
+    /// overlap others, so `level_one` begins after it.
+    needless: u64,
     /// The bucket can hold more than this owner knows.
     unsure: bool,
     /// When this owner first saw a file, for the last [`REMEMBER_MS`].
@@ -130,6 +133,7 @@ impl History {
             base: first,
             older: earlier,
             level_one: Vec::new(),
+            needless: 0,
             unsure: false,
             seen: HashMap::new(),
             replaced_ms: None,
@@ -180,6 +184,12 @@ impl History {
         let known: HashSet<_> = self.files().map(HistoryFile::name).collect();
         let new = listed.iter().filter(|file| !known.contains(&file.name()));
         self.saw(new, now_ms);
+        let read: HashSet<_> = files.iter().map(HistoryFile::name).collect();
+        let level_one = listed
+            .iter()
+            .filter(|file| file.epoch == self.epoch && file.level == 1);
+        let needless = level_one.filter(|file| !read.contains(&file.name()));
+        self.needless = needless.map(|file| file.min_txid).max().unwrap_or(0);
         self.level_one.clear();
         self.older = files;
         self.adopt([]);
@@ -200,7 +210,8 @@ impl History {
             .take_while(|file| {
                 let follows = next.is_none_or(|min| file.max_txid + 1 == min);
                 next = Some(file.min_txid);
-                file.epoch == self.epoch && file.level == 1 && follows
+                let own = file.epoch == self.epoch && file.level == 1;
+                own && follows && file.min_txid > self.needless
             })
             .count();
         self.level_one = self.older.split_off(self.older.len() - level_one);
@@ -212,7 +223,7 @@ impl History {
     }
 
     /// Where level 1 begins. Older level 1 files can still be listed, but a
-    /// merged file holds them.
+    /// merged file holds them, or they overlap.
     pub fn base(&self) -> u64 {
         self.base
     }
@@ -265,9 +276,11 @@ impl History {
     /// for one merge, these are the neighbours among them that are smallest
     /// together, so that a merge does not read what the last one wrote.
     ///
-    /// A merge that reads earlier epochs also reads their last file. Once this
-    /// epoch has an image, a restore looks at no earlier one, so it would miss
-    /// whatever lies between the image and this epoch's first transaction.
+    /// A merge that reads earlier epochs also reads their last file, so that a
+    /// restore never goes back to them. And an image reaches this epoch's first
+    /// transaction, because a restore looks at no earlier epoch once this one has
+    /// an image. A merged file between the two would not do. If it holds what
+    /// this owner wrote after it lost the cell, a restore ignores it.
     pub fn next_merge(&self) -> Option<Merge> {
         let files: Vec<_> = self.files().copied().collect();
         if self.unsure || files.len() < MAX_FILES {
@@ -281,7 +294,11 @@ impl History {
         }
         let earlier = files.iter().rposition(|file| file.epoch != self.epoch);
         let own = earlier.map_or(0, |last| last + 1);
-        let first = from.max(own.saturating_sub(MAX_SOURCES));
+        let image = &files[..files.len().min(MAX_SOURCES)];
+        let too_short = end(image) + 1 < self.first;
+        let first = from
+            .max(own.saturating_sub(MAX_SOURCES))
+            .max(usize::from(too_short));
         let last = from.max(files.len().saturating_sub(MAX_SOURCES));
         let part = (first..=last)
             .map(|from| from..files.len().min(from + MAX_SOURCES))

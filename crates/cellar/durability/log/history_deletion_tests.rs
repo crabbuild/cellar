@@ -78,8 +78,8 @@ fn is_due(manager: &NodeLogManager, cell: &str) -> bool {
 
 /// The files of level 0.
 async fn uploads(manager: &NodeLogManager, cell: &str) -> anyhow::Result<usize> {
-    let files = manager.bucket.list(&format!("cells/{cell}/ltx/e1/0000/"));
-    Ok(files.await?.len())
+    let level_zero = format!("cells/{cell}/ltx/e1/0000/");
+    Ok(manager.bucket.list(&level_zero).await?.len())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

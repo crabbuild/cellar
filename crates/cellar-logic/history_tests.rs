@@ -197,6 +197,52 @@ fn a_cell_stays_busy_while_its_long_history_becomes_short() {
     assert!(history.files().all(|file| file.epoch == EPOCH));
 }
 
+/// How far a restore reads what this epoch left, if the next one began after
+/// `cut`. It ignores every file that ends later, and it looks at no earlier epoch
+/// once this one has an image.
+fn restored_until(files: &[HistoryFile], cut: u64) -> u64 {
+    let files = files.iter().filter(|file| file.max_txid <= cut);
+    let is_own = |file: &&HistoryFile| file.epoch == EPOCH;
+    let image = files.clone().filter(is_own).any(|file| file.level == 9);
+    let files = files.filter(|file| is_own(file) || !image);
+    end(&plan(files.copied().collect()))
+}
+
+#[test]
+fn an_owner_that_lost_the_cell_hides_nothing_from_the_next_one() {
+    let mut random = Uneven(0x9E37_79B9_7F4A_7C15);
+    for count in 1..=200 {
+        let earlier = (0..count).map(|at| {
+            let size = random.below(1_000);
+            file(3, 1, at * 10 + 1, at * 10 + 10, size)
+        });
+        let mut files: Vec<_> = earlier.collect();
+        let mut history = History::new(EPOCH, files.clone());
+        let first = count * 10 + 1;
+        // The next owner has planned its reads. This one goes on for a while.
+        let cut = first + random.below(20);
+        files.extend((first..=cut).map(|txid| own(0, txid, txid)));
+        for at in 0..4 {
+            let output = file(EPOCH, 1, first + at * 10, first + at * 10 + 9, 100);
+            files.push(output);
+            history.set_level_one([output], true, 0);
+            while let Some(merge) = history.next_merge() {
+                let size = merge.bytes();
+                files.push(file(
+                    EPOCH,
+                    merge.level,
+                    merge.min_txid,
+                    merge.max_txid,
+                    size,
+                ));
+                history.merged(&merge, size, 0);
+                let until = restored_until(&files, cut);
+                assert_eq!(until, cut, "{count} files, then {:?}", files.last());
+            }
+        }
+    }
+}
+
 #[test]
 fn a_large_old_file_waits_until_the_newer_ones_are_as_large() {
     let files = |second| {
@@ -398,14 +444,30 @@ fn a_late_upload_does_not_stop_level_one_for_good() {
     let mut listed = vec![earlier, own(1, 101, 200), own(1, 101, 250)];
     history.found(listed.clone(), 0);
     assert!(history.files().eq(&[earlier, listed[2]]));
+    // Level 1 goes on after both, whether or not the late one is deleted.
+    assert_eq!(history.base(), 251);
+    history.set_level_one([own(1, 251, 260)], false, 0);
+    history.set_level_one([own(1, 251, 260), own(1, 261, 270)], false, 0);
+    assert_eq!(history.base(), 251);
+    assert_complete(&history, 270);
     let late = history.replaced(listed.clone(), KEEP_REPLACED_MS);
     assert_eq!(late, [listed[1]]);
 
-    // Here the longer file arrives last. Level 1 goes on after both.
+    // Here the longer file arrives last.
     listed.push(own(1, 201, 300));
     let history = reopened(&listed);
     assert_complete(&history, 300);
     assert_eq!(history.base(), 201);
+
+    // A file that lies within another one can also be the late one.
+    let history = reopened(&[
+        earlier,
+        own(1, 101, 250),
+        own(1, 201, 240),
+        own(1, 251, 300),
+    ]);
+    assert_complete(&history, 300);
+    assert_eq!(history.base(), 251);
 }
 
 #[test]
