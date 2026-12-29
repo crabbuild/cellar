@@ -134,7 +134,8 @@ fn a_worker_returns_to_its_executor_at_the_next_turn() {
 fn the_tasks_of_a_domain_run_on_threads_of_their_executor() {
     const HOST: &str = "executor-thread";
     let calls = || *relief().unwrap().calls.lock().unwrap();
-    let elsewhere = |workers| {
+    let started = Instant::now();
+    let elsewhere = |workers| loop {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(workers)
             .thread_name(HOST)
@@ -166,13 +167,42 @@ fn the_tasks_of_a_domain_run_on_threads_of_their_executor() {
         });
         let elsewhere = runtime.block_on(turns.unwrap()).unwrap();
         runtime.block_on(domain.shutdown());
-        assert!(calls() > before, "no turn needed a relief thread");
-        elsewhere
+        if calls() > before {
+            break elsewhere;
+        }
+        // The turns of other tests can hold all relief threads for a while.
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "no turn needed a relief thread"
+        );
     };
     // A busy machine can start the thread of an executor too late, so try again.
     for workers in [1, 2] {
         assert!((0..50).any(|_| elsewhere(workers) == 0));
     }
+}
+
+#[test]
+fn a_task_of_the_host_can_use_more_than_the_default_stack() {
+    /// Uses 4 MiB, twice what a thread has by default.
+    #[inline(never)]
+    fn descend(frames: usize) -> usize {
+        let mut frame = [0_u8; 16 * 1024];
+        std::hint::black_box(&mut frame);
+        let below = if frames > 1 { descend(frames - 1) } else { 0 };
+        below + std::hint::black_box(&frame).len()
+    }
+    let (runtime, _) = executor(1);
+    let started = Instant::now();
+    let used = loop {
+        on_worker(&runtime, wait_for_a_task());
+        let task = async { STANDS_IN.get().then(|| descend(256)) };
+        if let Some(used) = on_worker(&runtime, task) {
+            break used;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60));
+    };
+    assert_eq!(used, 4 * 1024 * 1024);
 }
 
 #[test]
