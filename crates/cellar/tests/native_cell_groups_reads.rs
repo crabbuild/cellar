@@ -606,6 +606,53 @@ async fn minority_strong_read_refused() -> Result<()> {
     fixture.close().await
 }
 
+/// A version token proves that its cell exists. A replica that missed the
+/// enrollment is behind, so the read waits instead of denying the cell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn minimum_version_read_waits_for_a_new_cell() -> Result<()> {
+    let fixture = Fixture::start(Arc::new(get)).await?;
+    let primary = fixture.cluster.leader(None).await?;
+    let follower = (primary + 1) % 3;
+    fixture.cluster.isolate(follower).await?;
+    let cell = CellHistory {
+        cluster: fixture.cluster.history.cluster,
+        namespace: fixture.cluster.history.namespace,
+        cell: CellId::new("Counter:two")?,
+        incarnation: IncarnationId::new([9; 16])?,
+    };
+    let writer = fixture.cluster.services[primary].cell(cell.clone())?;
+    writer
+        .enroll(
+            CellEnrollmentRequest {
+                creation: ProposalId::new([10; 16])?,
+                durability: Durability::Quorum,
+            },
+            TIMEOUT,
+        )
+        .await?;
+    let written = increment(&writer, &fixture.definition, 1, 7).await?;
+    let reader = fixture.cluster.services[follower].cell(cell)?;
+    let mut brief = at_least(&written);
+    brief.timeout = Duration::from_millis(250);
+    assert_unavailable(
+        reader
+            .query(query_id(), &fixture.definition.get, vec![], brief)
+            .await,
+    );
+    fixture.cluster.heal();
+    let read = reader
+        .query(
+            query_id(),
+            &fixture.definition.get,
+            vec![],
+            at_least(&written),
+        )
+        .await?;
+    assert_eq!(read.served_by, MemberId::new(follower as u64 + 1)?);
+    assert_eq!(read.result, 7_i64.to_be_bytes());
+    fixture.close().await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn native_readiness_reports_voters_learners_and_empty_image() -> Result<()> {
     use cellar::raft::hosting::RaftReplicaRole;

@@ -1989,6 +1989,16 @@ async fn rooted_linearizable_change_reads_wait_for_the_exact_cell() -> Result<()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn version_reads_wait_for_an_unapplied_cell() -> Result<()> {
+    runtime_fixture::unapplied_cell_reads(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn rooted_version_reads_wait_for_an_unapplied_cell() -> Result<()> {
+    runtime_fixture::unapplied_cell_reads(true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn leader_read_barrier_recovers_lost_heartbeats_without_clock_ticks() -> Result<()> {
     for rooted in [false, true] {
         Box::pin(runtime_fixture::leader_read_retry(rooted)).await?;

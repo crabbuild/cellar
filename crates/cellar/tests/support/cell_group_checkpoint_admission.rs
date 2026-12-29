@@ -214,6 +214,12 @@ pub async fn qualify(rooted: bool, real: bool, end: End) -> Result<()> {
         );
         match end {
             End::Release => {
+                // A receipt lookup that meets the full bank waits for a slot
+                // inside its own deadline instead of refusing at once.
+                let mut lookup = Box::pin(holder.receipt(request_for(1)?, 2 * TIMEOUT));
+                if let Ok(early) = cellar::asyncrt::timeout(Duration::from_millis(50), lookup.as_mut()).await {
+                    anyhow::bail!("receipt lookup ended while both S3 proofs were held: {:?}", early.err());
+                }
                 drop(first);
                 // Both observations share the prior verification lease. Its
                 // last consumer must release before a new cut can be verified.
@@ -221,6 +227,9 @@ pub async fn qualify(rooted: bool, real: bool, end: End) -> Result<()> {
                 let result = pending.await.context("held checkpoint after S3 capacity release")?;
                 ensure!(result.result == b"1" && result.durability == Durability::S3);
                 drop(result);
+                let found = lookup.await.context("receipt lookup after S3 capacity release")?;
+                ensure!(found.receipt().is_some() && found.durability() == Durability::S3);
+                drop(found);
                 let replay = source.command(&checkpoint, b"{}".to_vec(), request).await?;
                 ensure!(replay.result == b"1" && replay.durability == Durability::S3);
                 ensure!(calls.load(Ordering::Acquire) == 1 && continued.load(Ordering::Acquire) == 1, "checkpoint retry replayed native code");

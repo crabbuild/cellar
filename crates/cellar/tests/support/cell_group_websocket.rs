@@ -742,7 +742,19 @@ async fn sessions(cluster: &mut ManagedCluster, track: &Track) -> Result<()> {
 
     // A reconnect through a surviving node lists only live sessions.
     let leader = self::leader(cluster, &members).await?;
-    let mut c = connect(cluster, leader).await.context("reconnect")?;
+    let group = RaftCellsOperator::new(&cluster.hosts[leader]).group(cluster.history)?;
+    let before = group.status().await?;
+    let mut c = match connect(cluster, leader).await {
+        Ok(client) => client,
+        // The server refuses an upgrade on purpose if its leader changes.
+        Err(error) => {
+            let after = group.status().await?;
+            return Err(error.context(format!(
+                "reconnect through the leader in {:?}; now member {:?} leads in {:?}",
+                before.term, after.leader, after.term
+            )));
+        }
+    };
     ensure!(text(&mut c).await? == "welcome");
     send(&mut c, "count").await?;
     ensure!(

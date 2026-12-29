@@ -8,7 +8,7 @@ use crate::raft::{
     storage::ReplicaLog,
     transport::{GroupRoute, RaftPeer, RaftTransport},
 };
-use cellar_logic::consensus::ReplicaIdentity;
+use cellar_logic::consensus::{NodeId, ReplicaIdentity};
 use std::{collections::VecDeque, time::Duration};
 
 pub(super) struct TargetRefresh<'a> {
@@ -35,6 +35,13 @@ pub(super) struct RouterDirectory {
     next_history: usize,
     installed: VecDeque<GroupHistory>,
     max_installed: usize,
+}
+
+/// Whether this service may inspect `node`. An inspection without a current
+/// address asks this same service to look it up. The service is waiting for
+/// that inspection, so both would wait until the time is up.
+fn has_address(transport: &RaftTransport, node: NodeId) -> bool {
+    matches!(transport.observed_peer(node), Ok(Some(_)))
 }
 
 impl RouterDirectory {
@@ -160,7 +167,8 @@ impl RouterDirectory {
                 (node != local
                     && trust
                         .node(node)
-                        .is_some_and(|host| host.permits_transport()))
+                        .is_some_and(|host| host.permits_transport())
+                    && has_address(transport, node))
                 .then_some(node)
             })
         } else {
@@ -169,7 +177,10 @@ impl RouterDirectory {
             let nodes = trust.nodes();
             (0..nodes.len()).find_map(|offset| {
                 let host = &nodes[(ordinal + offset) % nodes.len()];
-                (host.node() != local && host.permits_transport()).then_some(host.node())
+                (host.node() != local
+                    && host.permits_transport()
+                    && has_address(transport, host.node()))
+                .then_some(host.node())
             })
         };
         let Some(source) = source else {
@@ -278,6 +289,9 @@ impl RouterDirectory {
                     let peer = view.peer().clone();
                     transport.accept_node_view(view, &peer)?;
                 }
+            }
+            if !has_address(transport, node) {
+                continue;
             }
             let proof = RaftCellsOperator::new(observer)
                 .observe_peer_fleet_membership(

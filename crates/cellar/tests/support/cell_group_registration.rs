@@ -593,16 +593,11 @@ pub(crate) async fn registration_recovery() -> Result<()> {
         mutate(&f, &controllers[0], &dispatch, &class, &cell, retry).await?;
         wait_for(async || {
             for runtime in &f.runtimes {
-                if runtime
-                    .reconciliation_authority(group, cell.clone())
-                    .await?
-                    .cell()
-                    .version
-                    .sequence
-                    .get()
-                    != 2
-                {
-                    return Ok(false);
+                match runtime.reconciliation_authority(group, cell.clone()).await {
+                    Ok(selected) if selected.cell().version.sequence.get() == 2 => (),
+                    // A follower that is behind may not have the cell yet.
+                    Ok(_) | Err(RuntimeError::NotFound) => return Ok(false),
+                    Err(error) => return Err(error.into()),
                 }
             }
             Ok(true)

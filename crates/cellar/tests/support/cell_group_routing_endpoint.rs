@@ -80,6 +80,37 @@ fn options(sequence: u64) -> Result<CommandOptions> {
     })
 }
 
+/// Membership questions that the entry node asked on its own account.
+fn background(cluster: &nodes::Cluster) -> Result<u64> {
+    let sample = RaftCellsOperator::new(&cluster.managed.hosts[INGRESS]).performance();
+    ensure!(sample.available && !sample.saturated);
+    sample
+        .counters
+        .iter()
+        .find(|counter| counter.name == "cell_membership_background_observations")
+        .map(|counter| counter.value)
+        .context("endpoint background observation")
+}
+
+/// Keeps an admitted S3 command in flight until this is dropped.
+struct HeldArchive(Arc<fault::Store>);
+
+impl HeldArchive {
+    fn new(store: Arc<fault::Store>) -> Self {
+        store.group_archive_puts_hang.store(true, Ordering::Release);
+        Self(store)
+    }
+}
+
+impl Drop for HeldArchive {
+    fn drop(&mut self) {
+        self.0
+            .group_archive_puts_hang
+            .store(false, Ordering::Release);
+        self.0.group_archive_puts_resume.notify_waiters();
+    }
+}
+
 struct Metadata(Arc<fault::Store>);
 
 impl Drop for Metadata {
@@ -322,6 +353,11 @@ async fn exercise_target(
             "old process inspection={refused:?}"
         );
         ensure!(callbacks.load(Ordering::Acquire) == before_callbacks);
+        // The entry node asks one voter of a busy group per directory turn. Hold
+        // the first command until each voter had its turn, this follower too.
+        let mut held = (!repairing_leader && ordinal == 0)
+            .then(|| HeldArchive::new(cluster.managed.fixtures[0].store.clone()));
+        let before_background = background(cluster)?;
         let before = work(cluster)?;
         let before_stages = sql_stages(cluster)?;
         selected = options(ordinal as u64 + 2)?;
@@ -351,6 +387,18 @@ async fn exercise_target(
             if !repairing_leader {
                 // The healthy leader must finish while this follower's endpoint
                 // remains unavailable. There is no metadata release to await.
+                if let Some(held) = held.take() {
+                    let rotation = cluster.managed.hosts.len() as u64;
+                    tokio::time::timeout_at(deadline, async {
+                        while background(cluster)? < before_background + rotation {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                        Ok::<_, anyhow::Error>(())
+                    })
+                    .await
+                    .context("each voter has its turn while the command is in flight")??;
+                    drop(held);
+                }
                 return Ok::<_, anyhow::Error>(before_stages);
             }
             tokio::time::timeout_at(deadline, async {

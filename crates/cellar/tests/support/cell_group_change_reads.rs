@@ -230,3 +230,101 @@ pub(crate) async fn run(rooted: bool) -> Result<()> {
     closed?;
     joined
 }
+
+/// Deliver protocol traffic until this read is selected or refused.
+async fn finish(
+    fixture: &mut RuntimeCluster,
+    mut read: std::pin::Pin<
+        &mut impl std::future::Future<Output = std::result::Result<CellReadAuthority, RuntimeError>>,
+    >,
+) -> Result<CellReadAuthority> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(result) = read.as_mut().now_or_never() {
+                return result.map_err(anyhow::Error::from);
+            }
+            fixture.pump(&[], &mut BTreeMap::new()).await?;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?
+}
+
+/// A version proves that its cell exists. A replica that has yet to apply the
+/// cell's enrollment is behind, so reads with a version wait for it.
+pub(crate) async fn unapplied(rooted: bool) -> Result<()> {
+    let (mut fixture, route, _, _) = enrolled_sql_cells(rooted).await?;
+    let pool = pool(&fixture, 0)?;
+    let work = async {
+        let group = route.history;
+        let cell = history(&route, "sql-late")?;
+        let image = images::image(None, "CREATE TABLE value(n); INSERT INTO value VALUES (0);")?;
+        let enrollment = apply::enrollment_bytes(&route, &cell, &image, rooted)?;
+        let enrolled = fixture.runtimes[0].propose(group, enrollment).await?;
+        // The other follower completes the quorum. This one hears nothing yet.
+        let mut held = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while fixture.applied[&group][0] < enrolled.position.index {
+                fixture
+                    .pump_with_network(&[], &mut BTreeMap::new(), |scope, message| {
+                        let late = message.to == 2;
+                        if late {
+                            held.push((scope, message.clone()));
+                        }
+                        !late
+                    })
+                    .await?;
+                tokio::task::yield_now().await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        let version = fixture.runtimes[0]
+            .execution_authority(group, cell.clone())
+            .await?
+            .cell()
+            .version
+            .clone();
+        let follower = fixture.runtimes[1].clone();
+        let end = deadline(&fixture, 5000).await?;
+        let read =
+            |consistency| Box::pin(follower.read_authority(group, cell.clone(), consistency, end));
+        let mut minimum = read(CellReadConsistency::AtLeast(version.clone()));
+        let mut changed = read(CellReadConsistency::LinearizableAfter(version.clone()));
+        assert!(minimum.as_mut().now_or_never().is_none());
+        assert!(changed.as_mut().now_or_never().is_none());
+        // Without a version, the replica can only report its own state. It
+        // takes reads in order, so this answer follows its first look at both.
+        assert!(matches!(
+            read(CellReadConsistency::Stale).await,
+            Err(RuntimeError::NotFound)
+        ));
+        for waiting in [&mut minimum, &mut changed] {
+            let ended = waiting.as_mut().now_or_never();
+            assert!(
+                ended.is_none(),
+                "a replica denied a cell that it has yet to apply: {:?}",
+                ended.and_then(Result::err)
+            );
+        }
+        fixture.network.extend(held);
+        let authority = finish(&mut fixture, minimum.as_mut()).await?;
+        assert_eq!(authority.cell().version, version);
+        drop(authority);
+        assert!(
+            changed.as_mut().now_or_never().is_none(),
+            "the enrollment itself ended a wait for a later version"
+        );
+        mutate(&mut fixture, &pool, &cell, 233, false, &mut Vec::new()).await?;
+        let authority = finish(&mut fixture, changed.as_mut()).await?;
+        assert!(authority.cell().version.sequence > version.sequence);
+        assert!(authority.barrier().is_some());
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    let closed = pool.close().await;
+    let joined = fixture.close().await;
+    work?;
+    closed?;
+    joined
+}
