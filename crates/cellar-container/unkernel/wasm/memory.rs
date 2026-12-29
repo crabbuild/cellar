@@ -88,9 +88,23 @@ impl PartialEq for Memory {
 #[derive(Default)]
 pub(super) struct Tracker {
     image: Weak<cow::Image>,
+    compute: bool,
 }
 
 impl Tracker {
+    pub(super) fn compute() -> Self {
+        Self {
+            compute: true,
+            ..Self::default()
+        }
+    }
+
+    // A hardware guest also has no dirty flags, but the hypervisor can
+    // already own a stage-two mapping. Keep untracked RAM pinned by default.
+    fn can_remap(&self, flags: Option<&SharedMemory>) -> bool {
+        self.compute || flags.is_some()
+    }
+
     fn arm(
         &mut self,
         image: &Arc<cow::Image>,
@@ -181,11 +195,13 @@ impl Tracker {
         // Building a private mapping does not require write tracking. The
         // compute profile still scans every live page on its next capture.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if let Some(saved) = Memory::capture_backed(memory, &free, bits, &account)? {
-            if let (Some(image), Some(flags)) = (&saved.image, flags) {
-                self.arm(image, flags, &free, bits)?;
+        if self.can_remap(flags) {
+            if let Some(saved) = Memory::capture_backed(memory, &free, bits, &account)? {
+                if let (Some(image), Some(flags)) = (&saved.image, flags) {
+                    self.arm(image, flags, &free, bits)?;
+                }
+                return Ok(saved);
             }
-            return Ok(saved);
         }
         // A host may forbid sealed files. The guest remains parked so a
         // failed backing can be dropped before the portable fallback scan.
@@ -526,7 +542,7 @@ impl Memory {
         tracker: &mut Tracker,
     ) -> Result<()> {
         ensure!(memory.data_size() == self.size, "snapshot size mismatch");
-        if let Some(image) = &self.image {
+        if let Some(image) = self.image.as_ref().filter(|_| tracker.can_remap(flags)) {
             // SAFETY: the caller holds the initial barrier. The pinned
             // Wasmtime engine allocates fixed, mmap-backed shared memory.
             unsafe {

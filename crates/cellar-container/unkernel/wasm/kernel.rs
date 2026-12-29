@@ -117,7 +117,8 @@ impl Image {
 
     /// Optimize a single-CPU guest for long computations with infrequent
     /// snapshots. Skip store instrumentation and scan RAM on each checkpoint.
-    /// Restore copies the saved pages. Use the same private cache precautions
+    /// Linux and macOS can restore a private copy-on-write image. Other
+    /// restores copy the saved pages. Use the same private cache precautions
     /// as for `compile_cached`. The first compile can take longer. This uses
     /// the same reduced debug metadata as [`Self::compile_cached_serial`].
     pub fn compile_cached_compute(bytes: &[u8], directory: &std::path::Path) -> Result<Self> {
@@ -599,7 +600,9 @@ impl Image {
         ensure!(meter.sample(), "CPU budget exhausted");
         let memory = SharedMemory::new(&self.engine, MemoryType::shared(mib * 16, mib * 16)?)?;
         let mut host = Host::new(bus, stop.clone(), self.initrd.clone());
-        if self.profile != Profile::Compute {
+        if self.profile == Profile::Compute {
+            host.tracker = super::memory::Tracker::compute();
+        } else {
             // Reserve one sentinel byte for a paired mark on the final page.
             let pages = (mib * 256 + u32::from(self.paired_flags)).div_ceil(65536);
             host.dirty = Some(SharedMemory::new(

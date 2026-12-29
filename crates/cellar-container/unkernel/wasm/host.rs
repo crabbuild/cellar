@@ -26,7 +26,7 @@ pub(super) struct Host {
     pub data: Option<super::disk::Data>,
     pub disk: Option<bytes::Bytes>,
     pub dirty: Option<SharedMemory>,
-    tracker: super::memory::Tracker,
+    pub(super) tracker: super::memory::Tracker,
     pub irq: usize,
     pub stop: CancellationToken,
     pub tasks: Arc<tokio::sync::Semaphore>,
