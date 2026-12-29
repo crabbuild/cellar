@@ -189,6 +189,7 @@ impl Cell for Root {
                     // boot check. No user job may run on the resulting clone.
                     let setup = Job::new(["sh", "-ec", ": > /run/kw-base"]);
                     let template = self.0.prepare(&context, setup).await?;
+                    ensure!(self.0.export_kwsnap1(&context, &template).await.is_err());
                     let error = self
                         .0
                         .run_prepared(&context, &template, Job::new(["true"]))
@@ -240,6 +241,28 @@ impl Cell for Root {
                         (1..96 * 1024 * 1024).contains(&template.retained_bytes()),
                         "template did not skip free pages"
                     );
+                    use sha2::{Digest, Sha256};
+                    let bytes = self.0.export_kwsnap1(&context, &template).await?;
+                    ensure!(bytes.starts_with(b"KWSNAP1\n"));
+                    ensure!(self
+                        .0
+                        .import_kwsnap1(&context, bytes.clone(), [0; 32])
+                        .await
+                        .is_err());
+                    // This test is both the trusted publisher and the consumer.
+                    let digest = Sha256::digest(&bytes).into();
+                    let exchanged = self.0.import_kwsnap1(&context, bytes, digest).await?;
+                    ensure!(exchanged.retained_bytes() == template.retained_bytes());
+                    let result = self
+                        .0
+                        .run_prepared(
+                            &context,
+                            &exchanged,
+                            Job::new(["sh", "-ec", "test \"$(cat /tmp/marker)\" = pristine"]),
+                        )
+                        .await?;
+                    ensure!(result.exit_code == 0);
+                    exchanged.invalidate();
                     *self.1.lock().unwrap() = Some(template);
                 }
                 #[cfg(feature = "unkernel-wasmtime")]
@@ -249,6 +272,12 @@ impl Cell for Root {
                     ensure!(self.0.retained_template_bytes() == retained);
                     let run = |job| self.0.run_prepared(&context, &template, job);
                     if phase == "template-other" {
+                        ensure!(self
+                            .0
+                            .export_kwsnap1(&context, &template)
+                            .await
+                            .unwrap_err()
+                            .is::<Validation>());
                         ensure!(run(Job::new(["true"]))
                             .await
                             .unwrap_err()
@@ -1289,7 +1318,17 @@ async fn prepared_guests_are_disposable_and_cell_bound() -> Result<()> {
             matches!(config.template_memory_limits(total, per_cell), Err(e) if e.is::<Validation>())
         );
     }
+    let ns = cellar::native::cell_id::Namespace::new(
+        "Counter",
+        format!(
+            "cells:v1:{}:{}:Counter",
+            native::SCRIPT.len(),
+            native::SCRIPT
+        ),
+    );
+    let scope = ns.id_from_name("alice").scope();
     let config = Config::wasmtime("Counter", image.clone(), Ownership::LocalChecksAndExpiry)?
+        .trusted_template_exchange(scope)?
         .template_memory_limits(128 << 20, 96 << 20)?;
     exercise(
         &tempfile::tempdir()?,

@@ -159,6 +159,22 @@ Remote effects can survive failure.
 Do not keep guest network clients, cached DNS results or credentials in
 templates. See the [restart and revocation test](tests/support/gateway_resume.rs).
 
+For offline exchange, opt in for one trusted scope. Pick either
+[one-use checkpoints](unkernel/kwsnap/mod.rs) or
+[reusable templates](unkernel/kwsnap/templates.rs) per provider.
+
+| Operation | Boundary |
+| --- | --- |
+| `Config::kwsnap1` | The native checkpoint example uses `kwsnap-save DATA_DIR FILE` and `kwsnap-resume DATA_DIR FILE TRUSTED_DIGEST_FILE`. Provision the digest as 32 raw bytes. SQLite claims each digest before execution. |
+| `Config::trusted_template_exchange` | Enables reusable offline setups only. Workspace and gateway templates cannot be exported. |
+| `export_kwsnap1` | Returns replayable plaintext guest RAM. Keep it private. |
+| `import_kwsnap1` | Binds a template to the current cell. Pin its SHA-256 digest independently through a trusted publisher. Never accept the digest and file together from a tenant. |
+
+Use raw KWSNAP1 from the pinned one-CPU Wasmtime kernel with the base
+initramfs, matching RAM, default console and idle vsock. Disks, mounts,
+networking, open TTYs, queued input and other devices are refused.
+Use authenticated Cellar checkpoints for durable recovery.
+
 ## Hibernation and retention
 
 Idle guests retire after 30 seconds by default, on slot pressure or at the

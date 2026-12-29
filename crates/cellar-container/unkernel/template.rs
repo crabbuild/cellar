@@ -9,21 +9,31 @@ use std::sync::{Arc, Mutex};
 /// ownership epoch. Cloning a handle shares the saved state, never a running VM.
 /// Drop the last handle or invalidate it to reclaim the saved pages.
 #[derive(Clone)]
-pub struct Template(Arc<Mutex<Option<Arc<Snapshot>>>>);
+pub struct Template {
+    snapshot: Arc<Mutex<Option<Arc<Snapshot>>>>,
+    offline: bool,
+}
 
 impl Template {
-    pub(super) fn from_snapshot(provider: &Unkernel, mut snapshot: Snapshot) -> Result<Self> {
+    pub(super) fn from_snapshot(
+        provider: &Unkernel,
+        mut snapshot: Snapshot,
+        offline: bool,
+    ) -> Result<Self> {
         let saved = Arc::get_mut(&mut snapshot.saved).context("template already shared")?;
         saved.memory.freeze()?;
         let budget = &provider.host.config.template_memory;
         saved.template_charge =
             budget.reserve(&snapshot.identity.scope, saved.memory.retained())?;
-        Ok(Self(Arc::new(Mutex::new(Some(Arc::new(snapshot))))))
+        Ok(Self {
+            snapshot: Arc::new(Mutex::new(Some(Arc::new(snapshot)))),
+            offline,
+        })
     }
 
     /// Saved guest RAM bytes, excluding metadata. Zero after invalidation.
     pub fn retained_bytes(&self) -> usize {
-        self.0
+        self.snapshot
             .lock()
             .unwrap()
             .as_ref()
@@ -32,12 +42,20 @@ impl Template {
 
     /// Retire every handle. Jobs that already acquired the state may finish.
     pub fn invalidate(&self) {
-        let retired = self.0.lock().unwrap().take();
+        let retired = self.snapshot.lock().unwrap().take();
         drop(retired);
     }
 
+    pub(super) fn offline_snapshot(&self) -> Result<Arc<Snapshot>> {
+        ensure!(
+            self.offline,
+            "only offline prepared templates can be exported"
+        );
+        self.acquire()
+    }
+
     fn acquire(&self) -> Result<Arc<Snapshot>> {
-        self.0
+        self.snapshot
             .lock()
             .unwrap()
             .clone()
@@ -50,6 +68,7 @@ impl Unkernel {
     /// without secrets, open sessions or stateful application random generators.
     /// A failed command or unsupported device never publishes a template.
     pub async fn prepare(&self, context: &Context, setup: Job) -> Result<Template> {
+        let offline = !setup.gateway;
         let done = Box::pin(self.execute_job(context, setup, Mode::Prepare)).await?;
         let output = done.output;
         let snapshot = done.snapshot.context("missing prepared checkpoint")?;
@@ -58,7 +77,7 @@ impl Unkernel {
             "Linux template setup exited with status {}",
             output.exit_code
         );
-        Template::from_snapshot(self, snapshot)
+        Template::from_snapshot(self, snapshot, offline)
     }
 
     /// Restore an independent disposable guest, stage job files, run one command
