@@ -6,10 +6,10 @@ use wasmtime::{Config, Engine, Linker, MemoryType, Module, Store};
 
 // Run actual Wasm stores and bulk operations through the kernel rewriter.
 fn write_guest(
-    paired: bool,
+    marks: dirty::Marks,
     engine: &Engine,
     ram: &SharedMemory,
-    flags: &SharedMemory,
+    flags: Option<&SharedMemory>,
 ) -> Result<()> {
     use wasm_encoder::{
         CodeSection, ExportKind, ExportSection, Function, ImportSection, Instruction::*, MemArg,
@@ -20,7 +20,7 @@ fn write_guest(
     types.ty().function([], []);
     module.section(&types);
     let mut imports = ImportSection::new();
-    for name in ["ram", "flags"] {
+    for name in std::iter::once("ram").chain(flags.map(|_| "flags")) {
         imports.import(
             "env",
             name,
@@ -87,13 +87,15 @@ fn write_guest(
     let mut code = CodeSection::new();
     let raw = f.into_raw_body();
     let body = wasmparser::FunctionBody::new(wasmparser::BinaryReader::new(&raw, 0));
-    dirty::instrument(body, 0, paired, &mut code)?;
+    dirty::instrument(body, 0, marks, &mut code)?;
     module.section(&code);
     let module = Module::new(engine, module.finish())?;
     let mut store = Store::new(engine, ());
     let mut linker = Linker::new(engine);
     linker.define(&store, "env", "ram", ram.clone())?;
-    linker.define(&store, "env", "flags", flags.clone())?;
+    if let Some(flags) = flags {
+        linker.define(&store, "env", "flags", flags.clone())?;
+    }
     let guest = linker.instantiate(&mut store, &module)?;
     guest
         .get_typed_func::<(), ()>(&mut store, "run")?
@@ -175,7 +177,7 @@ fn dirty_and_full_captures_agree_across_cow_siblings_and_reuse() -> Result<()> {
         base.restore(&a, 0, Some(&fa), &mut ta)?;
         base.restore(&b, 0, Some(&fb), &mut tb)?;
     }
-    write_guest(false, &engine, &a, &fa)?;
+    write_guest(dirty::Marks::Exact, &engine, &a, Some(&fa))?;
     dirty::write(&a, Some(&fa), 9 * PAGE - 2, &[21; 5])?;
     assert_eq!(
         host::read(&fa, 0, 12)?,
@@ -250,12 +252,37 @@ fn paired_store_marks_cover_unaligned_writes_and_preserve_neighbors() -> Result<
     let flags = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
     let mut tracker = Tracker::default();
     let base = compare(&mut tracker, &ram, &flags, &[], 0)?;
-    write_guest(true, &engine, &ram, &flags)?;
+    write_guest(dirty::Marks::Paired, &engine, &ram, Some(&flags))?;
     assert_eq!(
         host::read(&flags, 0, 12)?,
         [1, 1, 0, 1, 0, 1, 1, 0, 0, 0, 1, 1]
     );
     let changed = compare(&mut tracker, &ram, &flags, &[], 0)?;
     assert_ne!(base, changed);
+    Ok(())
+}
+
+#[test]
+fn compute_restores_atomic_stores_and_holes_without_a_dirty_memory() -> Result<()> {
+    let engine = Engine::new(Config::new().shared_memory(true).wasm_threads(true))?;
+    let memory = || SharedMemory::new(&engine, MemoryType::shared(1, 1)?);
+    let ram = memory()?;
+    host::put(&ram, 0, &[17; 65536])?;
+    write_guest(dirty::Marks::FullScan, &engine, &ram, None)?;
+    assert_eq!(host::read(&ram, 10 * PAGE, 8)?, 42u64.to_le_bytes());
+    assert_eq!(host::read(&ram, 3 * PAGE, PAGE)?, vec![0; PAGE]);
+    let saved = Tracker::default().capture(&ram, None, 0, 0, None)?;
+    assert_eq!(saved.read_bytes, ram.data_size());
+    assert_eq!(saved.reused_bytes, 0);
+    let child = memory()?;
+    // Model an initialized kernel with nonzero data in the saved hole.
+    host::put(&child, 3 * PAGE, &[1; PAGE])?;
+    // SAFETY: child is a fresh allocation without any executing guest.
+    unsafe {
+        saved.restore(&child, 4 * PAGE, None, &mut Tracker::default())?;
+    }
+    assert_eq!(host::read(&ram, 0, 65536)?, host::read(&child, 0, 65536)?);
+    host::put(&child, 10 * PAGE, &[0; 8])?;
+    assert_eq!(host::read(&ram, 10 * PAGE, 8)?, 42u64.to_le_bytes());
     Ok(())
 }

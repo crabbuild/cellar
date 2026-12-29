@@ -180,7 +180,18 @@ impl Stream {
         Some(data)
     }
 
-    pub async fn read(&mut self, mut n: usize) -> Result<Vec<u8>> {
+    pub async fn read(&mut self, mut n: usize) -> Result<Bytes> {
+        if n == 0 {
+            return Ok(Bytes::new());
+        }
+        if self.data.is_empty() {
+            self.data = self.next().await.context("guest connection lost")?;
+        }
+        // Headers and many payloads fit within one packet. Only allocate
+        // a contiguous buffer for frames spanning multiple packets.
+        if n <= self.data.len() {
+            return Ok(self.data.split_to(n));
+        }
         let mut out = Vec::with_capacity(n);
         while n != 0 {
             if self.data.is_empty() {
@@ -190,7 +201,7 @@ impl Stream {
             out.extend_from_slice(&self.data.split_to(take));
             n -= take;
         }
-        Ok(out)
+        Ok(out.into())
     }
 }
 

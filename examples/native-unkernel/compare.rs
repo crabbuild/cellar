@@ -145,6 +145,7 @@ fn main() -> Result<()> {
     ensure!(args.next().is_none(), "unexpected arguments");
     let start = std::time::Instant::now();
     let image = match profile.as_deref() {
+        Some("compute") if cpus == 1 => Image::compile_cached_compute(&kernel, &cache)?,
         Some("serial") => Image::compile_cached_serial(&kernel, &cache, cpus)?,
         None | Some("portable") => Image::compile_cached_with_cpus(&kernel, &cache, cpus)?,
         _ => anyhow::bail!("unknown compiler profile"),
