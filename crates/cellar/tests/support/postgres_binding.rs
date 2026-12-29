@@ -40,6 +40,17 @@ fn runtime(
     graph: DeploymentGraph,
     epoch: u64,
 ) -> Result<RuntimeManager> {
+    configured_runtime(directory, store, graph, epoch, None, false)
+}
+
+fn configured_runtime(
+    directory: &Path,
+    store: Arc<dyn ObjectStore>,
+    graph: DeploymentGraph,
+    epoch: u64,
+    standby: Option<cellar_pglite::standby::StandbyOptions>,
+    lazy: bool,
+) -> Result<RuntimeManager> {
     let app = Registry::new(move |ctx, _| Box::pin(binding(ctx, epoch)));
     let helper = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/cellar-pglite");
     let generation = Generation::build_native(
@@ -54,7 +65,12 @@ fn runtime(
             Arc::new(app) as Arc<dyn cellar::application::Application>,
         )]),
     )?
-    .with_pglite_helper(helper)?;
+    .with_pglite_helper(helper)?
+    .with_pglite_lazy_restore(lazy);
+    let generation = match standby {
+        Some(options) => generation.with_pglite_standby(options)?,
+        None => generation,
+    };
     let storage = ReplicaStorage::new(store, Default::default())?;
     let replication = Replication::start(directory, storage, Default::default())?;
     RuntimeManager::start(
@@ -162,6 +178,77 @@ async fn exercise_owner(owner: &RuntimeManager, cell: &str) -> Result<()> {
         .await
 }
 
+async fn maintenance(owner: &RuntimeManager, action: &str) -> Result<Value> {
+    let reply = operator(
+        owner,
+        serde_json::to_vec(&json!({
+            "engine":"pglite", "maintenance":action
+        }))?,
+    )
+    .await?;
+    let body: Value = serde_json::from_slice(&reply.body)?;
+    anyhow::ensure!(reply.status == 200, "failed {action}: {body}");
+    Ok(body["result"].clone())
+}
+
+async fn recover_idle_owner(owner: &RuntimeManager, cell: &str) -> Result<()> {
+    let checkpoint = maintenance(owner, "checkpoint").await?;
+    assert_eq!(checkpoint["checkpoints"], 1);
+    let status = maintenance(owner, "snapshot").await?;
+    assert_eq!(status["snapshots"], 1);
+    assert_eq!(status["archive_ticket"], 1 + REQUESTS / 5);
+    // This query itself is a final archived transaction after the base.
+    // The replacement must recover both, without an ownership change.
+    let response = operator(
+        owner,
+        serde_json::to_vec(&json!({
+            "engine":"pglite","exec":{"sql":"SELECT pg_backend_pid()"}
+        }))?,
+    )
+    .await?;
+    let body: Value = serde_json::from_slice(&response.body)?;
+    let pid = body["result"]["results"][0]["rows"][0][0]
+        .as_u64()
+        .ok_or_else(|| anyhow!("no helper PID in {body}"))?;
+    let ticket = response
+        .write_position
+        .ok_or_else(|| anyhow!("missing ticket"))?;
+    owner.await_durable(cell, 1, ticket).await?;
+    cellar::asyncrt::blocking(move || -> Result<()> {
+        use std::process::Command;
+        let pid = pid.to_string();
+        let parent = Command::new("ps")
+            .args(["-o", "ppid=", "-p", &pid])
+            .output()?;
+        let actual = std::str::from_utf8(&parent.stdout)?.trim().parse::<u32>()?;
+        // This test targets a real operating-system child only.
+        #[allow(clippy::disallowed_methods)]
+        let expected = std::process::id();
+        anyhow::ensure!(actual == expected, "helper is not a child of this test");
+        anyhow::ensure!(Command::new("kill")
+            .args(["-KILL", &pid])
+            .status()?
+            .success());
+        Ok(())
+    })
+    .await??;
+    let deadline = cellar::asyncrt::mono_ms() + 60_000;
+    loop {
+        let current = maintenance(owner, "status").await?;
+        if current["restarts"] == 1 && current["fenced"] == false {
+            assert_eq!(current["archive_ticket"], ticket);
+            break;
+        }
+        anyhow::ensure!(
+            cellar::asyncrt::mono_ms() < deadline,
+            "helper did not recover: {current}"
+        );
+        cellar::asyncrt::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(owner.await_durable(cell, 1, ticket).await?.0, ticket);
+    Ok(())
+}
+
 async fn run_owner(store: Arc<dyn ObjectStore>, epoch: u64) -> Result<()> {
     let disk = tempfile::tempdir()?;
     let owner = runtime(disk.path(), store, deployment(), epoch)?;
@@ -207,6 +294,7 @@ async fn run_owner(store: Arc<dyn ObjectStore>, epoch: u64) -> Result<()> {
         );
         assert!(owner.await_durable(&cell, epoch, 2).await.is_err());
         exercise_owner(&owner, &cell).await?;
+        recover_idle_owner(&owner, &cell).await?;
     }
     let history = operator(
         &owner,
@@ -296,3 +384,71 @@ async fn postgres_survives_cold_takeover_and_refuses_engine_rollback() -> Result
     run??;
     Ok(())
 }
+
+/// Run separately with the matching PostgreSQL 17.5 tools installed.
+/// Both data roots must be on the qualification volume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires CELLAR_TEST_PG17_TOOLS and CELLAR_TEST_PG17_SCRATCH"]
+async fn postgres_standby_delta_restore_and_subsequent_wal() -> Result<()> {
+    let tools =
+        std::env::var_os("CELLAR_TEST_PG17_TOOLS").ok_or_else(|| anyhow!("missing tools"))?;
+    let directory =
+        std::env::var_os("CELLAR_TEST_PG17_SCRATCH").ok_or_else(|| anyhow!("missing scratch"))?;
+    let options = cellar_pglite::standby::StandbyOptions {
+        tools: tools.into(),
+        directory: directory.into(),
+    };
+    options.check_tools()?;
+    let store = Arc::new(InMemory::new());
+    let cell = cellar::engine_api::sql_cell_scope(IDENTITY);
+    for epoch in 1..=2 {
+        let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+        let run = domain.run(async {
+            let disk = tempfile::tempdir_in(&options.directory)?;
+            let owner = configured_runtime(disk.path(),store.clone(),deployment(),epoch,Some(options.clone()),false)?;
+            let recovered = owner.restore_cell(&cell,&cellar_logic::RestoreSpec {
+                epoch, fresh:epoch==1, took_over:epoch==2, resume_local:false, prior:None
+            }).await?;
+            assert_eq!(recovered.restored,epoch==2);
+            owner.start_cell(cell.clone(),epoch,!recovered.restored).await?;
+            owner.publish_cell(&cell,epoch)?;
+            let exec = |sql:&str| {
+                let body = serde_json::to_vec(&json!({"engine":"pglite","exec":{"sql":sql}}));
+                let owner = &owner;
+                async move {
+                    let response = operator(owner,body?).await?;
+                    let value: Value = serde_json::from_slice(&response.body)?;
+                    anyhow::ensure!(response.status==200,"unexpected standby fixture result {value}");
+                    anyhow::Ok(value["result"].clone())
+                }
+            };
+            if epoch == 1 {
+                exec("CREATE TABLE s (id int PRIMARY KEY, v int, payload text); INSERT INTO s SELECT i,0,repeat('d',1000) FROM generate_series(1,10000) i").await?;
+                let full = maintenance(&owner,"snapshot").await?;
+                assert_eq!(full["snapshots"],1);
+                for round in 1..=2 {
+                    exec("UPDATE s SET v=v+1 WHERE id%100=0").await?;
+                    let metrics = maintenance(&owner,"snapshot").await?;
+                    assert_eq!(metrics["snapshots"],round+1);
+                    assert_eq!(metrics["incremental_snapshots"],round);
+                    assert_eq!(metrics["restarts"],0);
+                    assert_eq!(metrics["standby_lag_bytes"],0);
+                }
+                exec("INSERT INTO s VALUES (10001,7,'tail')").await?;
+            } else {
+                let result = exec("SELECT count(*),sum(v),count(*) FILTER(WHERE payload='tail') FROM s").await?;
+                assert_eq!(result["results"][0]["rows"],json!([["10001","207","1"]]));
+            }
+            owner.prepare_clean_reload(&[cellar_logic::PresenceCell {id:cell.clone(),epoch}]).await?;
+            drop(owner);
+            disk.close()?;
+            anyhow::Ok(())
+        }).await;
+        domain.shutdown().await;
+        run??;
+    }
+    Ok(())
+}
+
+#[path = "postgres_qualification.rs"]
+mod qualification;

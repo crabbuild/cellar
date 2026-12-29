@@ -12,10 +12,26 @@ pub enum DataType {
     Float64,
     Text,
     Bytes,
+    Numeric,
+    Uuid,
+    Json,
+    Jsonb,
+    Date,
+    Time,
+    TimeTz,
+    Timestamp,
+    TimestampTz,
+    Interval,
+    Inet,
+    Cidr,
 }
 
 /// Positional SQL values. Large integers and floating-point bits cross the
 /// structured RPC boundary as strings, including negative zero and NaNs.
+/// Decimal, temporal, network, UUID and JSON values use PostgreSQL's
+/// typed text input and output. This preserves exact decimal scale,
+/// offsets and special values without parsing them through a JSON number.
+/// Timestamps with time zones are normalized to UTC by PostgreSQL.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Value {
     Null(DataType),
@@ -27,6 +43,18 @@ pub enum Value {
     Float64(#[serde(with = "double")] f64),
     Text(String),
     Bytes(#[serde(with = "binary")] Vec<u8>),
+    Numeric(String),
+    Uuid(String),
+    Json(String),
+    Jsonb(String),
+    Date(String),
+    Time(String),
+    TimeTz(String),
+    Timestamp(String),
+    TimestampTz(String),
+    Interval(String),
+    Inet(String),
+    Cidr(String),
 }
 
 impl Value {
@@ -41,6 +69,18 @@ impl Value {
             Self::Float64(_) => DataType::Float64,
             Self::Text(_) => DataType::Text,
             Self::Bytes(_) => DataType::Bytes,
+            Self::Numeric(_) => DataType::Numeric,
+            Self::Uuid(_) => DataType::Uuid,
+            Self::Json(_) => DataType::Json,
+            Self::Jsonb(_) => DataType::Jsonb,
+            Self::Date(_) => DataType::Date,
+            Self::Time(_) => DataType::Time,
+            Self::TimeTz(_) => DataType::TimeTz,
+            Self::Timestamp(_) => DataType::Timestamp,
+            Self::TimestampTz(_) => DataType::TimestampTz,
+            Self::Interval(_) => DataType::Interval,
+            Self::Inet(_) => DataType::Inet,
+            Self::Cidr(_) => DataType::Cidr,
         }
     }
 }

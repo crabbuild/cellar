@@ -43,7 +43,7 @@ impl Client {
                     Json::String(serde_json::to_string(&results)?),
                 )?)?
             }
-            Outcome::Refused { code, message } => {
+            Outcome::Refused { code, message, .. } => {
                 RpcData::Structured(cellar_native::rpc::encode_error(&message, &code, None)?.into())
             }
             _ => bail!("invalid PostgreSQL query outcome"),
@@ -58,7 +58,10 @@ impl Client {
     pub(crate) async fn operator(&self, method: &str, body: RequestBody) -> Result<HttpResponse> {
         let started = crate::asyncrt::mono_ms();
         let command = match operator_command(method, body) {
-            Ok(command) => command,
+            Ok(Operator::Maintain(action)) => {
+                return Ok(sql::operator::response(self.operate(&action).await))
+            }
+            Ok(Operator::Sql(command)) => command,
             Err(error) => return Ok(sql::operator::response(Err(error))),
         };
         let answer = self.submit(command, None).await?;
@@ -84,7 +87,12 @@ impl Client {
     }
 }
 
-fn operator_command(method: &str, body: RequestBody) -> Result<Command> {
+enum Operator {
+    Sql(Command),
+    Maintain(String),
+}
+
+fn operator_command(method: &str, body: RequestBody) -> Result<Operator> {
     ensure!(method == "POST", "PostgreSQL operator requires POST");
     let RequestBody::Bytes(body) = body else {
         bail!("PostgreSQL operator requires a buffered request")
@@ -95,8 +103,20 @@ fn operator_command(method: &str, body: RequestBody) -> Result<Command> {
     );
     let body: Json = serde_json::from_slice(&body)?;
     ensure!(body["engine"] == "pglite", "SQL engine mismatch");
+    ensure!(
+        body.as_object().is_some_and(|obj| obj.len() == 2),
+        "expected one PostgreSQL action"
+    );
+    if let Some(action) = body.get("maintenance") {
+        return Ok(Operator::Maintain(
+            action
+                .as_str()
+                .context("expected maintenance action")?
+                .to_owned(),
+        ));
+    }
     if body.get("migrations").is_some() {
-        return Ok(Command::Migrations);
+        return Ok(Operator::Sql(Command::Migrations));
     }
     let (input, migration) = match body.get("migrate") {
         Some(m) => (
@@ -114,16 +134,28 @@ fn operator_command(method: &str, body: RequestBody) -> Result<Command> {
         .as_str()
         .context("missing PostgreSQL statement")?;
     ensure!(sql.len() <= MAX_SQL_BYTES, "PostgreSQL script too large");
-    Ok(Command::Script {
+    Ok(Operator::Sql(Command::Script {
         migration,
         sql: sql.to_owned(),
-    })
+    }))
 }
 
 fn operator_value(value: Value) -> Json {
     match value {
         Value::Null(_) => Json::Null,
-        Value::Text(v) => v.into(),
+        Value::Text(v)
+        | Value::Numeric(v)
+        | Value::Uuid(v)
+        | Value::Json(v)
+        | Value::Jsonb(v)
+        | Value::Date(v)
+        | Value::Time(v)
+        | Value::TimeTz(v)
+        | Value::Timestamp(v)
+        | Value::TimestampTz(v)
+        | Value::Interval(v)
+        | Value::Inet(v)
+        | Value::Cidr(v) => v.into(),
         Value::Boolean(v) => v.into(),
         Value::Int16(v) => v.into(),
         Value::Int32(v) => v.into(),

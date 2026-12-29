@@ -39,6 +39,18 @@ fn oid(ty: DataType) -> u32 {
         DataType::Text => 25,
         DataType::Float32 => 700,
         DataType::Float64 => 701,
+        DataType::Numeric => 1700,
+        DataType::Uuid => 2950,
+        DataType::Json => 114,
+        DataType::Jsonb => 3802,
+        DataType::Date => 1082,
+        DataType::Time => 1083,
+        DataType::TimeTz => 1266,
+        DataType::Timestamp => 1114,
+        DataType::TimestampTz => 1184,
+        DataType::Interval => 1186,
+        DataType::Inet => 869,
+        DataType::Cidr => 650,
     }
 }
 
@@ -52,11 +64,39 @@ fn data_type(oid: u32) -> Result<DataType> {
         25 | 1042 | 1043 => DataType::Text,
         700 => DataType::Float32,
         701 => DataType::Float64,
+        1700 => DataType::Numeric,
+        2950 => DataType::Uuid,
+        114 => DataType::Json,
+        3802 => DataType::Jsonb,
+        1082 => DataType::Date,
+        1083 => DataType::Time,
+        1266 => DataType::TimeTz,
+        1114 => DataType::Timestamp,
+        1184 => DataType::TimestampTz,
+        1186 => DataType::Interval,
+        869 => DataType::Inet,
+        650 => DataType::Cidr,
+
         _ => bail!("unsupported PostgreSQL result type {oid}"),
     })
 }
 
-fn binary(ty: DataType, bytes: &[u8]) -> Result<Value> {
+fn format_code(ty: DataType) -> i16 {
+    match ty {
+        DataType::Boolean
+        | DataType::Bytes
+        | DataType::Text
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::Float32
+        | DataType::Float64 => 1,
+        _ => 0,
+    }
+}
+
+fn field(ty: DataType, bytes: &[u8]) -> Result<Value> {
+    let text = || std::str::from_utf8(bytes).map(str::to_owned);
     Ok(match ty {
         DataType::Boolean => match bytes {
             [0] => Value::Boolean(false),
@@ -68,12 +108,25 @@ fn binary(ty: DataType, bytes: &[u8]) -> Result<Value> {
         DataType::Int64 => Value::Int64(i64::from_be_bytes(bytes.try_into()?)),
         DataType::Float32 => Value::Float32(f32::from_be_bytes(bytes.try_into()?)),
         DataType::Float64 => Value::Float64(f64::from_be_bytes(bytes.try_into()?)),
-        DataType::Text => Value::Text(std::str::from_utf8(bytes)?.to_owned()),
+        DataType::Text => Value::Text(text()?),
+        DataType::Numeric => Value::Numeric(text()?),
+        DataType::Uuid => Value::Uuid(text()?),
+        DataType::Json => Value::Json(text()?),
+        DataType::Jsonb => Value::Jsonb(text()?),
+        DataType::Date => Value::Date(text()?),
+        DataType::Time => Value::Time(text()?),
+        DataType::TimeTz => Value::TimeTz(text()?),
+        DataType::Timestamp => Value::Timestamp(text()?),
+        DataType::TimestampTz => Value::TimestampTz(text()?),
+        DataType::Interval => Value::Interval(text()?),
+        DataType::Inet => Value::Inet(text()?),
+        DataType::Cidr => Value::Cidr(text()?),
+
         DataType::Bytes => Value::Bytes(bytes.to_vec()),
     })
 }
 
-fn encode(stmt: &Statement) -> Result<BytesMut> {
+fn parse(stmt: &Statement) -> Result<BytesMut> {
     ensure!(
         stmt.sql.len() <= MAX_SQL_BYTES && stmt.params.len() <= MAX_PARAMS,
         "PostgreSQL statement exceeds limits"
@@ -85,10 +138,18 @@ fn encode(stmt: &Statement) -> Result<BytesMut> {
         stmt.params.iter().map(|v| oid(v.data_type())),
         &mut wire,
     )?;
+    Ok(wire)
+}
+
+fn bind(
+    stmt: &Statement,
+    mut wire: BytesMut,
+    formats: impl IntoIterator<Item = i16>,
+) -> Result<BytesMut> {
     frontend::bind(
         "",
         "",
-        [1],
+        stmt.params.iter().map(|v| format_code(v.data_type())),
         &stmt.params,
         |param, buf| {
             match param {
@@ -99,12 +160,24 @@ fn encode(stmt: &Statement) -> Result<BytesMut> {
                 Value::Int64(x) => buf.put_i64(*x),
                 Value::Float32(x) => buf.put_f32(*x),
                 Value::Float64(x) => buf.put_f64(*x),
-                Value::Text(x) => buf.extend_from_slice(x.as_bytes()),
+                Value::Text(x)
+                | Value::Numeric(x)
+                | Value::Uuid(x)
+                | Value::Json(x)
+                | Value::Jsonb(x)
+                | Value::Date(x)
+                | Value::Time(x)
+                | Value::TimeTz(x)
+                | Value::Timestamp(x)
+                | Value::TimestampTz(x)
+                | Value::Interval(x)
+                | Value::Inet(x)
+                | Value::Cidr(x) => buf.extend_from_slice(x.as_bytes()),
                 Value::Bytes(x) => buf.extend_from_slice(x),
             }
             Ok(IsNull::No)
         },
-        [1],
+        formats,
         &mut wire,
     )
     .map_err(|_| anyhow::anyhow!("invalid PostgreSQL bind"))?;
@@ -114,7 +187,7 @@ fn encode(stmt: &Statement) -> Result<BytesMut> {
     Ok(wire)
 }
 
-fn decode(mut buffer: BytesMut, first: bool) -> Result<ResultSet> {
+fn decode(mut buffer: BytesMut, first: bool, describing: bool) -> Result<ResultSet> {
     let mut result = ResultSet {
         columns: Vec::new(),
         rows: Vec::new(),
@@ -127,10 +200,19 @@ fn decode(mut buffer: BytesMut, first: bool) -> Result<ResultSet> {
             Message::RowDescription(fields) => {
                 let mut fields = fields.fields();
                 while let Some(f) = fields.next()? {
-                    ensure!(f.format() == 1, "unexpected PostgreSQL result encoding");
+                    let data_type = data_type(f.type_oid())?;
+                    ensure!(
+                        f.format()
+                            == if describing {
+                                0
+                            } else {
+                                format_code(data_type)
+                            },
+                        "unexpected PostgreSQL result encoding"
+                    );
                     result.columns.push(Column {
                         name: f.name().into(),
-                        data_type: data_type(f.type_oid())?,
+                        data_type,
                     });
                 }
             }
@@ -147,7 +229,7 @@ fn decode(mut buffer: BytesMut, first: bool) -> Result<ResultSet> {
                 for col in &result.columns {
                     let value = match fields.next()?.context("short PostgreSQL row")? {
                         None => Value::Null(col.data_type),
-                        Some(range) => binary(col.data_type, &row.buffer()[range])?,
+                        Some(range) => field(col.data_type, &row.buffer()[range])?,
                     };
                     values.push(value);
                 }
@@ -187,6 +269,7 @@ fn decode(mut buffer: BytesMut, first: bool) -> Result<ResultSet> {
                 return Err(error.into());
             }
             Message::ReadyForQuery(_) => ready = true,
+            Message::ParameterDescription(_) if describing => {}
             Message::NoData
             | Message::BindComplete
             | Message::ParseComplete
@@ -196,7 +279,7 @@ fn decode(mut buffer: BytesMut, first: bool) -> Result<ResultSet> {
         }
     }
     ensure!(
-        buffer.is_empty() && ready && !result.command.is_empty(),
+        buffer.is_empty() && ready && describing == result.command.is_empty(),
         "incomplete PostgreSQL response"
     );
     Ok(result)
@@ -204,11 +287,34 @@ fn decode(mut buffer: BytesMut, first: bool) -> Result<ResultSet> {
 
 impl Backend {
     pub fn run(&mut self, statement: &Statement) -> Result<ResultSet> {
-        decode(self.exchange(encode(statement)?)?, statement.first)
+        // Describe the unnamed statement inside the existing transaction.
+        // Bind uses one code per result column so the engine handles text
+        // codecs without losing the bits of binary floats or byte arrays.
+        let mut wire = parse(statement)?;
+        frontend::describe(b'S', "", &mut wire)?;
+        frontend::sync(&mut wire);
+        let description = decode(self.exchange(wire)?, false, true)?;
+        let formats = description.columns.iter().map(|c| format_code(c.data_type));
+        let result = decode(
+            self.exchange(bind(statement, BytesMut::new(), formats)?)?,
+            statement.first,
+            false,
+        )?;
+        ensure!(
+            result.columns == description.columns,
+            "PostgreSQL result shape changed"
+        );
+        Ok(result)
     }
 
     pub fn control(&mut self, sql: &str) -> Result<ResultSet> {
-        self.run(&Statement::new(sql))
+        // Private control queries have fixed binary result types.
+        let stmt = Statement::new(sql);
+        decode(
+            self.exchange(bind(&stmt, parse(&stmt)?, [1])?)?,
+            false,
+            false,
+        )
     }
 
     pub fn text(&mut self, sql: &str) -> Result<String> {

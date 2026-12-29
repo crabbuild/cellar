@@ -48,6 +48,19 @@ fn main() {
         let mut input = ruzstd::decoding::StreamingDecoder::new(File::open(src).unwrap()).unwrap();
         io::copy(&mut input, &mut File::create(out.join(name)).unwrap()).unwrap();
     }
+    println!("cargo:rerun-if-changed=helper/buffers.c");
+    println!("cargo:rerun-if-changed=helper/relation_io.c");
+    // Only the helper supplies the fault callback and embeds PostgreSQL.
+    // Never propagate libc interposition into a host or test executable.
+    cc::Build::new()
+        .cargo_metadata(false)
+        .file("helper/buffers.c")
+        .file("helper/relation_io.c")
+        .compile("cellar_pglite_buffers");
+    println!(
+        "cargo:rustc-link-arg-bin=cellar-pglite={}",
+        out.join("libcellar_pglite_buffers.a").display()
+    );
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-env=CELLAR_PGLITE_TARGET={target}");
 }

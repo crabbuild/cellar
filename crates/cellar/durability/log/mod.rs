@@ -68,6 +68,8 @@ mod follower_state;
 mod follower_upkeep;
 mod lane_batch;
 pub(crate) mod latency;
+#[cfg(all(feature = "pglite", unix))]
+mod postgres;
 mod profile;
 mod work;
 pub(crate) use profile::Profile;
@@ -4730,6 +4732,8 @@ pub struct NodeLogManager {
     /// The current ensemble's shipper, swapped whole by the maintenance
     /// loop. The manager itself is the installed `Shipper`, delegating here.
     inner: Mutex<Option<Arc<FleetShipper>>>,
+    #[cfg(all(feature = "pglite", unix))]
+    postgres: Mutex<postgres::Pins>,
     bundle_seq: std::sync::atomic::AtomicU64,
     /// The leader's own index of the bundles it wrote this run. Cell
     /// membership stays complete for the process session, while full row
@@ -5210,7 +5214,16 @@ impl crate::ltx_repl::Shipper for NodeLogManager {
             .unwrap()
             .as_ref()
             .filter(|shipper| shipper.epoch == expected_epoch)
-            .map(|shipper| shipper.ship_batch(batch, covered_seq));
+            .map(|shipper| {
+                #[cfg(all(feature = "pglite", unix))]
+                {
+                    self.ship_sqlite(shipper, batch, covered_seq)
+                }
+                #[cfg(not(all(feature = "pglite", unix)))]
+                {
+                    shipper.ship_batch(batch, covered_seq)
+                }
+            });
         Box::pin(async move {
             match round {
                 Some(round) => round.await,
@@ -5395,6 +5408,8 @@ impl NodeLogManager {
 
             fleet_requested: std::sync::OnceLock::new(),
             inner: Mutex::new(None),
+            #[cfg(all(feature = "pglite", unix))]
+            postgres: Mutex::default(),
             bundle_seq: std::sync::atomic::AtomicU64::new(0),
             index_budget: WorkPool::new(128 << 20),
             scratch_budget: WorkPool::new(8 << 30),
@@ -5725,6 +5740,15 @@ impl NodeLogManager {
             let extensions = extensions.clone();
             async move {
                 let through = rows.last().expect("a gathered cell has at least one row").0;
+                if rows.iter().any(|(_, bytes)| bytes.starts_with(b"CPG1")) {
+                    #[cfg(not(all(feature = "pglite", unix)))]
+                    anyhow::bail!("PostgreSQL node-log recovery requires a PGlite-capable host");
+                    #[cfg(all(feature = "pglite", unix))]
+                    {
+                        let uploaded = crate::postgres::fold(&ltx, &cell, cell_epoch, &rows).await?;
+                        return anyhow::Ok((recovery_progress::CoveredCell { cell, epoch: cell_epoch, through }, uploaded));
+                    }
+                }
                 let watermark = ltx.covered_txid(&cell, cell_epoch, through).await;
                 let rows: Vec<(u64, bytes::Bytes)> = rows
                     .into_iter()
@@ -6413,6 +6437,17 @@ impl NodeLogManager {
         Ok(())
     }
 
+    fn postgres_tiered(&self) -> bool {
+        #[cfg(all(feature = "pglite", unix))]
+        {
+            self.postgres_covered(None)
+        }
+        #[cfg(not(all(feature = "pglite", unix)))]
+        {
+            true
+        }
+    }
+
     fn shipper_batch_in_flight(shipper: &FleetShipper) -> bool {
         shipper.outstanding.load(Ordering::SeqCst) > 0
     }
@@ -6450,7 +6485,7 @@ impl NodeLogManager {
             crate::asyncrt::sleep(std::time::Duration::from_millis(10)).await;
         }
         for _ in 0..50 {
-            if self.ltx.all_shipped_tiered() {
+            if self.ltx.all_shipped_tiered() && self.postgres_tiered() {
                 break;
             }
             crate::asyncrt::sleep(std::time::Duration::from_millis(200)).await;
@@ -6493,7 +6528,8 @@ impl NodeLogManager {
         // hour sealed 1,300 acked rows into orphanhood behind epoch 156.
         // An Open record is always safe: the next incarnation's recovery
         // drains the bundles.
-        let per_cell_complete = self.ltx.all_tails_tiered()
+        let per_cell_complete = self.postgres_tiered()
+            && self.ltx.all_tails_tiered()
             && match self
                 .gather_uncovered_bundles(None, self.recovery_rows())
                 .await
@@ -6886,7 +6922,7 @@ impl NodeLogManager {
                 // abandonable. Wait it out; the next tick retries.
                 if !log_tier::may_reconfigure(
                     current.outstanding.load(Ordering::SeqCst) > 0,
-                    self.ltx.all_fragment_rows_tiered(),
+                    self.ltx.all_fragment_rows_tiered() && self.postgres_tiered(),
                 ) {
                     return Ok(());
                 }
@@ -6911,7 +6947,7 @@ impl NodeLogManager {
         {
             return Ok(());
         }
-        if !self.ltx.all_fragment_rows_tiered() {
+        if !self.ltx.all_fragment_rows_tiered() || !self.postgres_tiered() {
             return Ok(()); // re-checked: the drain may regress between locks
         }
         let ensemble: BTreeSet<String> = members.iter().map(|member| member.node.clone()).collect();

@@ -27,6 +27,7 @@ fn transaction(n: u64) -> Result<Group> {
 async fn previous_owner_cannot_publish_after_takeover() -> Result<()> {
     let store = Arc::new(InMemory::new());
     let mut first = Journal::claim(store.clone(), "prefix/", "cell", 1, true).await?;
+    first.begin_snapshot()?;
     let base = first.put(vec![1, 2, 3]).await?;
     first.replace(base.clone(), position(0)).await?;
     for n in 1..=16 {
@@ -86,6 +87,103 @@ async fn missing_or_sqlite_history_cannot_be_reinitialized() -> Result<()> {
     assert_eq!(
         store.get(&marker).await?.bytes().await?.as_ref(),
         b"sqlite-1"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn resume_fences_late_publication_and_never_reclaims_a_superseded_generation() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let mut owner = Journal::claim(store.clone(), "", "db", 1, true).await?;
+    owner.begin_snapshot()?;
+    let base = owner.put(vec![7]).await?;
+    owner.replace(base, position(0)).await?;
+    let late = owner.version.clone().unwrap();
+    owner.append(transaction(1)?).await?;
+    // Simulate lost proof completion after the store has accepted the write.
+    owner.published = Some(position(0));
+    owner.version = None;
+    owner.resume().await?;
+    assert_eq!(owner.end(), Some(position(1)));
+    assert!(store
+        .put_opts(&owner.key, vec![1].into(), PutMode::Update(late).into())
+        .await
+        .is_err());
+    let fence = owner.version.clone().unwrap();
+    owner.resume().await?;
+    assert!(store
+        .put_opts(&owner.key, vec![2].into(), PutMode::Update(fence).into())
+        .await
+        .is_err());
+    let mut replacement = Journal::claim(store.clone(), "", "db", 1, false).await?;
+    assert!(owner.resume().await.is_err());
+    replacement.append(transaction(2)?).await?;
+    assert_eq!(replacement.end(), Some(position(2)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn takeover_folds_the_retained_peer_suffix_once_and_rejects_forks() -> Result<()> {
+    use super::Record;
+    let store = Arc::new(InMemory::new());
+    let mut source = Journal::claim(store.clone(), "", "pg", 7, true).await?;
+    source.begin_snapshot()?;
+    source
+        .replace(source.put(vec![7]).await?, position(0))
+        .await?;
+    let first = source.record(&transaction(1)?)?;
+    let entry = first.entry()?;
+    let decode = |bytes: &[u8]| Record::decode("pg", 7, 1, bytes);
+    assert!(Record::decode("pg", 8, 1, &entry.bytes).is_err());
+    assert!(Record::decode("pg", 7, 2, &entry.bytes).is_err());
+    assert!(Record::decode("other", 7, 1, &entry.bytes).is_err());
+    assert!(decode(b"LTX1").is_err());
+    let mut damaged = first.clone();
+    damaged.group.inline[0] ^= 1;
+    assert!(decode(&damaged.entry()?.bytes).is_err());
+
+    let mut recoverer = Journal::load(store.clone(), "", "pg").await?;
+    let mut gap = first.clone();
+    gap.previous = position(1);
+    gap.group = transaction(2)?;
+    assert!(recoverer.fold(gap).await.is_err());
+    let mut stale = first.clone();
+    stale.generation += 1;
+    assert!(recoverer.fold(stale).await.is_err());
+    assert!(recoverer.fold(decode(&entry.bytes)?).await?);
+    assert!(!recoverer.fold(first.clone()).await?);
+    damaged.group.wal.pieces[0] = Piece::of(&damaged.group.inline)?;
+    assert!(recoverer.fold(damaged).await.is_err());
+    // Late upload from the former owner is fenced by the recovery CAS.
+    assert!(source.append(transaction(1)?).await.is_err());
+    let mut successor = Journal::claim(store, "", "pg", 8, false).await?;
+    assert_eq!(successor.end(), Some(position(1)));
+    assert!(!successor.fold(first).await?);
+    let second = recoverer.record(&transaction(2)?)?;
+    assert!(successor.fold(second).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn ambiguous_peer_win_is_reconciled_before_reopening() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let mut journal = Journal::claim(store.clone(), "", "pg", 1, true).await?;
+    journal.begin_snapshot()?;
+    journal
+        .replace(journal.put(vec![3]).await?, position(0))
+        .await?;
+    let record = journal.record(&transaction(1)?)?;
+    journal.pending = Some(record.clone());
+    journal.resume().await?;
+    assert!(journal.pending.is_none());
+    assert_eq!(journal.end(), Some(position(1)));
+    assert_eq!(journal.tail().len(), 1);
+    journal.pending = Some(record);
+    journal.resume().await?;
+    assert_eq!(journal.tail().len(), 1);
+    assert_eq!(
+        Journal::load(store, "", "pg").await?.end(),
+        Some(position(1))
     );
     Ok(())
 }

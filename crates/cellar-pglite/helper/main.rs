@@ -4,11 +4,16 @@
 //! A protocol or control error closes the pipe and fences this activation.
 #![allow(clippy::disallowed_methods)]
 
+mod budget;
 mod native;
+mod pager;
 mod protocol;
 mod sql;
+mod stream;
 
 use anyhow::{bail, ensure, Context, Result};
+use budget::Budget;
+use cellar_pglite::limits::StorageLimits;
 use cellar_pglite::{
     receive, send,
     wal::{Cluster, Lsn, SEGMENT_SIZE},
@@ -82,13 +87,18 @@ fn reserve(db: &mut Backend) -> Result<Lsn> {
     db.text("SELECT restart_lsn::text FROM pg_replication_slots WHERE slot_name='cellar_capture' AND slot_type='physical' AND NOT temporary AND NOT active AND invalidation_reason IS NULL")?.parse()
 }
 
-fn dispatch(db: &mut Backend, cmd: Command, backup: &mut Option<Lsn>) -> Result<Outcome> {
+fn dispatch(
+    db: &mut Backend,
+    budget: &mut Budget,
+    cmd: Command,
+    backup: &mut Option<Lsn>,
+) -> Result<Outcome> {
     if backup.is_some() && !matches!(cmd, Command::FinishBackup | Command::Shutdown) {
         bail!("PGlite base copy still in progress");
     }
     Ok(match cmd {
-        Command::Query(q) => sql::transaction(db, q, None)?,
-        Command::Script { migration, sql } => sql::script(db, migration, &sql)?,
+        Command::Query(q) => sql::transaction(db, budget, q, None)?,
+        Command::Script { migration, sql } => sql::script(db, budget, migration, &sql)?,
         Command::Migrations => {
             let rows = db
                 .control("SELECT name FROM cellar_private.history ORDER BY seq")?
@@ -144,7 +154,17 @@ fn dispatch(db: &mut Backend, cmd: Command, backup: &mut Option<Lsn>) -> Result<
                 actual <= through,
                 "retention advanced past durable position"
             );
+            ensure!(actual >= budget.retained, "physical slot moved backwards");
+            budget.retained = actual;
             Outcome::Advanced { through: actual }
+        }
+        Command::FlushBuffers { pages, budget_us } => {
+            let (pages, remaining) = db.flush_buffers(pages, budget_us)?;
+            Outcome::Flushed { pages, remaining }
+        }
+        Command::Materialize => {
+            pager::finish()?;
+            Outcome::Materialized
         }
         Command::Checkpoint => {
             db.control("CHECKPOINT")?;
@@ -154,7 +174,7 @@ fn dispatch(db: &mut Backend, cmd: Command, backup: &mut Option<Lsn>) -> Result<
     })
 }
 
-fn serve(root: &Path, create: bool) -> Result<()> {
+fn serve(root: &Path, create: bool, lazy: bool, limits: StorageLimits) -> Result<()> {
     let data = root.join("data");
     let runtime = root.join("runtime");
     ensure!(
@@ -190,13 +210,24 @@ fn serve(root: &Path, create: bool) -> Result<()> {
     }
     let mut input = BufReader::new(File::from(io::stdin().as_fd().try_clone_to_owned()?));
     let mut output = BufWriter::new(File::from(io::stdin().as_fd().try_clone_to_owned()?));
+    ensure!(
+        root.join("lazy.json").try_exists()? == lazy,
+        "missing or unexpected lazy restore plan"
+    );
+    if lazy {
+        pager::install(root)?;
+    }
     let mut db = Backend::boot(&runtime.join("bin/postgres"), &data)?;
     let cluster = identify(&mut db)?;
     if create {
         sql::bootstrap(&mut db)?;
     }
     sql::verify_role(&mut db)?;
-    let _retained = reserve(&mut db)?;
+    let mut budget = Budget {
+        retained: reserve(&mut db)?,
+        limits,
+    };
+    budget.check_database(&mut db)?;
     let position = position(&mut db)?;
     send(
         &mut output,
@@ -216,7 +247,7 @@ fn serve(root: &Path, create: bool) -> Result<()> {
             request.sequence == sequence,
             "unexpected PGlite request sequence"
         );
-        let result = dispatch(&mut db, request.command, &mut backup)?;
+        let result = dispatch(&mut db, &mut budget, request.command, &mut backup)?;
         if matches!(result, Outcome::Closed) {
             db.close()?;
             env::set_current_dir(root)?;
@@ -232,21 +263,38 @@ fn serve(root: &Path, create: bool) -> Result<()> {
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1);
     let command = args.next().context("expected helper command")?;
+    if command == "standby" {
+        let postgres = args.next().context("missing standby executable")?;
+        let id = args
+            .next()
+            .context("missing system identifier")?
+            .to_string_lossy()
+            .parse()?;
+        let timeline = args
+            .next()
+            .context("missing timeline")?
+            .to_string_lossy()
+            .parse()?;
+        ensure!(args.next().is_none(), "unexpected standby argument");
+        return stream::run(Path::new(&postgres), id, timeline);
+    }
     if command == "version" {
         println!("cellar-pglite {PROTOCOL} {BUILD}");
         return Ok(());
     }
     ensure!(
-        command == "init" || command == "open",
+        command == "init" || command == "open" || command == "lazy",
         "expected init or open"
     );
     let root = fs::canonicalize(args.next().context("expected private directory")?)?;
-    if command == "open" {
+    if command == "open" || command == "lazy" {
         ensure!(
             args.next().as_deref() == Some(std::ffi::OsStr::new(BUILD)),
             "incompatible PostgreSQL archive build"
         );
     }
+    let encoded = args.next().context("missing PostgreSQL storage limits")?;
+    let limits = serde_json::from_slice::<StorageLimits>(encoded.as_encoded_bytes())?.validate()?;
     ensure!(args.next().is_none(), "unexpected argument");
     for (key, value) in [
         ("PGUSER", "postgres"),
@@ -258,5 +306,5 @@ fn main() -> Result<()> {
     ] {
         env::set_var(key, value);
     }
-    serve(&root, command == "init")
+    serve(&root, command == "init", command == "lazy", limits)
 }

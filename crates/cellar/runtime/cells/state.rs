@@ -258,7 +258,7 @@ impl CellRuntime {
     }
 
     #[cfg(all(feature = "pglite", unix))]
-    fn postgres_proof_client(
+    pub(crate) fn postgres_proof_client(
         &self,
         cell: &str,
         epoch: u64,
@@ -312,7 +312,8 @@ impl CellRuntime {
     ) -> anyhow::Result<(u64, cellar_logic::ProofSource)> {
         #[cfg(all(feature = "pglite", unix))]
         if let Some(pg) = self.postgres_proof_client(cell, epoch)? {
-            return Ok((pg.covered(position)?, cellar_logic::ProofSource::Bucket));
+            let (ticket, source, _) = pg.output(position).await?;
+            return Ok((ticket, source));
         }
         match &self.replication {
             Some(replication) => replication.await_durable(cell, epoch, position).await,

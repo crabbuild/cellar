@@ -248,12 +248,17 @@ impl Inventory {
         Ok(size)
     }
 
-    fn entries(&self) -> impl Iterator<Item = (&str, Option<u64>)> {
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&str, Option<u64>)> {
         self.0
             .iter()
             .filter(|(k, _)| k.as_str() != CONTROL)
             .map(|(k, v)| (k.as_str(), *v))
             .chain(std::iter::once((CONTROL, Some(8192))))
+    }
+
+    /// Validate a physical inventory before allocating files for a delta.
+    pub fn check_pieces(&self, pieces: &[Piece]) -> Result<()> {
+        check_length(pieces, self.validate()?)
     }
 
     pub fn reader(&self, root: &Path) -> Result<Files> {
@@ -330,6 +335,24 @@ impl Files {
         }
         buf.truncate(offset);
         Ok(buf)
+    }
+
+    /// Reserve a whole chunk only when the verified plan placed it in
+    /// exactly one file. The helper must start with its pager attached.
+    pub fn defer(&mut self, range: &crate::paging::Range) -> Result<()> {
+        ensure!(self.writing && self.advance()?, "unexpected deferred range");
+        let (file, remaining) = self.current.as_mut().context("missing deferred file")?;
+        let count = u64::from(range.piece.bytes);
+        ensure!(
+            count == PIECE_SIZE as u64
+                && *remaining >= count
+                && file.stream_position()? == range.offset,
+            "misplaced PostgreSQL chunk"
+        );
+        file.set_len(range.offset + count)?;
+        file.seek(SeekFrom::Start(range.offset + count))?;
+        *remaining -= count;
+        Ok(())
     }
 
     pub fn write(&mut self, piece: &Piece, mut buf: &[u8]) -> Result<()> {

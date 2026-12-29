@@ -64,7 +64,7 @@ fn roles_typed_parameters_and_atomic_rollback() -> Result<()> {
         "SELECT * FROM cellar_private.boundary",
         "CREATE UNLOGGED TABLE forbidden(n int)",
         "CREATE TEMP TABLE scratch(n int)",
-        "INSERT INTO t VALUES(1) RETURNING 1::numeric",
+        "INSERT INTO t VALUES(1) RETURNING point(1,2)",
     ] {
         let out = db.call(query(&[sql], false))?;
         ensure!(
@@ -260,5 +260,272 @@ fn physical_recovery_restores_only_the_proven_prefix() -> Result<()> {
     let bad = tempfile::tempdir()?;
     blobs.0.get_mut(&groups[1].pieces[0].sha256).unwrap()[0] ^= 1;
     assert!(blobs.recover(bad.path(), &base, &groups).is_err());
+    Ok(())
+}
+
+#[test]
+fn storage_limits_refuse_writes_before_commit_and_fence_excess_wal() -> Result<()> {
+    use cellar_pglite::{limits::StorageLimits, wal::SEGMENT_SIZE};
+    for (limits, cause) in [
+        (
+            StorageLimits {
+                database_bytes: 16 * 1024 * 1024,
+                ..StorageLimits::default()
+            },
+            "database quota",
+        ),
+        (
+            StorageLimits {
+                wal_bytes: SEGMENT_SIZE,
+                ..StorageLimits::default()
+            },
+            "WAL limit",
+        ),
+    ] {
+        let root = tempfile::tempdir()?;
+        let mut db = Session::init_with_limits(binary(), root.path(), limits)?;
+        let out = db.call(query(&["CREATE TABLE wide(payload text)"], false))?;
+        ensure!(
+            matches!(out, Outcome::Applied { .. }),
+            "create failed {out:?}"
+        );
+        let before = db.position();
+        let out = db.call(query(
+            &["INSERT INTO wide SELECT repeat('x',1024) FROM generate_series(1,20000)"],
+            false,
+        ))?;
+        let Outcome::Refused {
+            code,
+            message,
+            rebuild,
+        } = out
+        else {
+            bail!("expected quota refusal, received {out:?}");
+        };
+        assert_eq!(code, "53100");
+        assert!(message.contains(cause), "{message}");
+        assert_eq!(db.position(), before);
+        if cause == "WAL limit" {
+            assert!(rebuild);
+        }
+        if rebuild {
+            assert!(db.check_alive().is_err());
+            assert!(db.call(query(&["SELECT 1"], true)).is_err());
+        } else {
+            let Outcome::Applied { results, .. } =
+                db.call(query(&["SELECT count(*) FROM wide"], true))?
+            else {
+                bail!("read failed after rollback")
+            };
+            assert_eq!(results[0].rows, vec![vec![Value::Int64(0)]]);
+            db.call(Command::Shutdown)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bounded_buffer_maintenance_keeps_the_commit_boundary() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut db = Session::init(binary(), root.path())?;
+    let reply = db.call(query(
+        &[
+            "CREATE TABLE dirty (n integer, contents text)",
+            "INSERT INTO dirty SELECT n, repeat('x',1000) FROM generate_series(1,5000) n",
+        ],
+        false,
+    ))?;
+    ensure!(
+        matches!(reply, Outcome::Applied { .. }),
+        "setup failed {reply:?}"
+    );
+    let position = db.position();
+    let mut total = 0;
+    for _ in 0..128 {
+        let Outcome::Flushed { pages, remaining } = db.call(Command::FlushBuffers {
+            pages: 16,
+            budget_us: 1500,
+        })?
+        else {
+            bail!("missing maintenance response")
+        };
+        ensure!(pages <= 16 && remaining <= 2048);
+        total += u32::from(pages);
+        if remaining == 0 || pages == 0 {
+            break;
+        }
+    }
+    ensure!(total > 0, "no buffers flushed");
+    assert_eq!(db.position(), position);
+    db.call(Command::Checkpoint)?;
+    let Outcome::Applied { results, .. } = db.call(query(&["SELECT count(*) FROM dirty"], true))?
+    else {
+        bail!("read after checkpoint failed")
+    };
+    assert_eq!(results[0].rows, vec![vec![Value::Int64(5000)]]);
+    db.call(Command::Shutdown)?;
+    Ok(())
+}
+
+#[test]
+fn mixed_postgres_codecs_preserve_scale_nulls_and_binary_values() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut db = Session::init(binary(), root.path())?;
+    let params = vec![
+        Value::Numeric("-12345678901234567890123.04000".into()),
+        Value::Uuid("0dc49806-8106-4a03-838f-a7a84633d227".into()),
+        Value::Json(r#"{"a":0.100,"b":[true]}"#.into()),
+        Value::Jsonb(r#"{"a": 1}"#.into()),
+        Value::Date("2024-02-29".into()),
+        Value::Time("01:02:03.456".into()),
+        Value::TimeTz("05:06:07+02".into()),
+        Value::Timestamp("2025-01-02 03:04:05.000001".into()),
+        Value::TimestampTz("2025-01-02 03:04:05+00".into()),
+        Value::Interval("1 mon 2 days 01:02:03".into()),
+        Value::Inet("2001:db8::1".into()),
+        Value::Cidr("192.0.2.0/24".into()),
+        Value::Null(DataType::Jsonb),
+        Value::Bytes(vec![0, 1, 0, 255]),
+        Value::Int64(i64::MIN),
+    ];
+    let mut statement = Statement::new("SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15");
+    statement.params = params.clone();
+    let result = db.call(Command::Query(Query {
+        statements: vec![statement],
+        read_only: true,
+    }))?;
+    let Outcome::Applied { results, .. } = result else {
+        bail!("unexpected response {result:?}")
+    };
+    assert_eq!(results[0].rows, vec![params]);
+    let mut invalid = Statement::new("SELECT $1");
+    invalid.params = vec![Value::Uuid("invalid".into())];
+    let result = db.call(Command::Query(Query {
+        statements: vec![invalid],
+        read_only: true,
+    }))?;
+    assert!(matches!(result, Outcome::Refused { code, .. } if code == "22P02"));
+    let result = db.call(query(&[
+        "CREATE TABLE tally (id integer PRIMARY KEY, total numeric)",
+        "MERGE INTO tally t USING (VALUES (1,12.30)) AS v(id,total) ON v.id=t.id WHEN NOT MATCHED THEN INSERT VALUES (v.id,v.total)",
+        "CREATE VIEW totals AS SELECT total FROM tally",
+        "SELECT total FROM totals",
+        "TRUNCATE TABLE tally",
+        "DROP VIEW totals",
+    ], false))?;
+    let Outcome::Applied { results, .. } = result else {
+        bail!("unexpected SQL response {result:?}")
+    };
+    assert_eq!(results[1].affected, 1);
+    assert_eq!(results[3].rows, vec![vec![Value::Numeric("12.30".into())]]);
+    db.call(Command::Shutdown)?;
+    Ok(())
+}
+
+#[test]
+fn sparse_restore_fetches_verified_chunks_and_fences_a_bad_fault() -> Result<()> {
+    use cellar_pglite::paging;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let source = tempfile::tempdir()?;
+    let mut db = Session::init(binary(), source.path())?;
+    let mut blobs = Blobs::default();
+    let out = db.call(query(
+        &[
+            "CREATE TABLE cold (id integer PRIMARY KEY, payload text)",
+            "INSERT INTO cold SELECT i, repeat('z',1000) FROM generate_series(1,24000) i",
+        ],
+        false,
+    ))?;
+    ensure!(
+        matches!(out, Outcome::Applied { .. }),
+        "setup failed {out:?}"
+    );
+    let base = blobs.backup(&mut db, &source.path().join("data"))?;
+    db.call(Command::Shutdown)?;
+    let plan = paging::plan(&base.files, &base.pieces)?;
+    assert!(plan.len() >= 4);
+    let blobs = Arc::new(blobs);
+    for corrupt in [false, true] {
+        let root = tempfile::tempdir()?;
+        let data = root.path().join("data");
+        let mut files = base.files.restore(&data)?;
+        for (i, piece) in base.pieces.iter().enumerate() {
+            if let Some(range) = plan.get(&(i as u32)) {
+                files.defer(range)?;
+            } else {
+                files.write(piece, &blobs.0[&piece.sha256])?;
+            }
+        }
+        files.finish(&data, &base.label)?;
+        let mut redo = Redo::new(&data, &base)?;
+        for piece in &base.wal.pieces {
+            redo.write(piece, &blobs.0[&piece.sha256])?;
+        }
+        redo.finish(base.wal.end.flushed)?;
+        #[allow(clippy::disallowed_methods)]
+        std::fs::write(root.path().join("lazy.json"), serde_json::to_vec(&plan)?)?;
+        let count = Arc::new(AtomicUsize::new(0));
+        let requests = count.clone();
+        let archive = blobs.clone();
+        let allowed = plan.clone();
+        let loader = Box::new(move |index| {
+            let range = allowed
+                .get(&index)
+                .ok_or_else(|| anyhow::anyhow!("unlisted fault"))?;
+            let mut bytes = archive.0[&range.piece.sha256].clone();
+            if corrupt {
+                bytes[0] ^= 1;
+            }
+            requests.fetch_add(1, Ordering::Relaxed);
+            Ok(Arc::<[u8]>::from(bytes))
+        });
+        let opened = Session::recover_paged(
+            binary(),
+            root.path(),
+            &base.cluster,
+            base.wal.end,
+            Default::default(),
+            loader,
+        );
+        let mut recovered = match opened {
+            Err(_) if corrupt && count.load(Ordering::Relaxed) > 0 => continue,
+            other => other?,
+        };
+        assert!(recovered.is_paged());
+        assert!(count.load(Ordering::Relaxed) < plan.len());
+        let scan = || {
+            query(
+                &["SELECT count(*), sum(id) FROM cold WHERE length(payload)=1000"],
+                true,
+            )
+        };
+        let answer = recovered.call(scan());
+        if corrupt {
+            assert!(answer.is_err(), "bad chunk entered PostgreSQL: {answer:?}");
+            assert!(recovered.check_alive().is_err());
+            continue;
+        }
+        let Outcome::Applied { results, .. } = answer? else {
+            bail!("failed cold scan")
+        };
+        assert_eq!(
+            results[0].rows,
+            vec![vec![Value::Int64(24000), Value::Int64(288012000)]]
+        );
+        assert_eq!(count.load(Ordering::Relaxed), plan.len());
+        recovered.call(scan())?;
+        assert_eq!(count.load(Ordering::Relaxed), plan.len());
+        recovered.call(Command::Materialize)?;
+        assert!(!recovered.is_paged());
+        let out = recovered.call(query(
+            &["UPDATE cold SET payload='ok' WHERE id=12500"],
+            false,
+        ))?;
+        assert!(matches!(out, Outcome::Applied { .. }));
+        recovered.call(Command::Shutdown)?;
+    }
     Ok(())
 }

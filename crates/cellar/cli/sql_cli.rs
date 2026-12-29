@@ -211,6 +211,17 @@ pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
             };
             note!("Executed {count} statement(s) in {took}");
         }
+        Action::Postgres(action) => {
+            anyhow::ensure!(
+                declaration.engine == crate::application::sql::Engine::Pglite,
+                "PostgreSQL maintenance requires a PGlite database"
+            );
+            let object = database
+                .call(serde_json::json!({"engine":"pglite", "maintenance":action}))
+                .await?;
+            let text = serde_json::to_string_pretty(&object)?;
+            out.row(&Row { object, text })?;
+        }
         Action::MigrationsList => {
             let pending = database.pending(declaration).await?;
             if pending.is_empty() {
@@ -432,6 +443,7 @@ enum Action {
         command: Option<String>,
         file: Option<PathBuf>,
     },
+    Postgres(String),
     MigrationsList,
     MigrationsApply,
 }
@@ -455,6 +467,12 @@ impl Command {
         let action = match first.as_str() {
             "--help" | "-h" | "help" => return Ok(None),
             "execute" => None,
+            "postgres" => match arguments.next().as_deref() {
+                Some(action @ ("status" | "checkpoint" | "snapshot")) => {
+                    Some(Action::Postgres(action.into()))
+                }
+                _ => bail!("expected PostgreSQL status, checkpoint or snapshot"),
+            },
             // An option in the subcommand slot means the subcommand is
             // missing, not that the option names one. Reporting `--bucket` as
             // an unknown subcommand would send an operator looking for a
@@ -535,6 +553,9 @@ impl Command {
                 // Accepting the flag and ignoring it would tell an operator
                 // their SQL ran when nothing read it.
                 if sql.is_some() || file.is_some() {
+                    if matches!(action, Action::Postgres(_)) {
+                        bail!("PostgreSQL maintenance takes no --command or --file");
+                    }
                     bail!(
                         "`cellar sql migrations` takes no --command or --file; \
                          migrations come from the migrations directory"
@@ -571,6 +592,7 @@ USAGE:
   cellar sql execute DATABASE (--command SQL | --file PATH) [PROJECT] --bucket NAME
   cellar sql migrations apply DATABASE [PROJECT] --bucket NAME
   cellar sql migrations list  DATABASE [PROJECT] --bucket NAME
+  cellar sql postgres (status | checkpoint | snapshot) DATABASE [PROJECT] --bucket NAME
 
 DATABASE is the `database_id` of an SQL binding in a native project.json, or a
 `database_name` that `sql_databases` declares in a wrangler.jsonc. PROJECT is

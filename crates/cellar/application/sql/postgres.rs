@@ -5,6 +5,8 @@
 //! write transaction and its physical replication barrier.
 
 use super::{error, Context, Database, Engine, Error, Result};
+#[cfg(unix)]
+pub use cellar_pglite::{limits::StorageLimits, standby::StandbyOptions};
 pub use cellar_pglite::{Column, DataType, ResultSet, Value};
 use cellar_pglite::{Query, Statement};
 use serde_json::json;

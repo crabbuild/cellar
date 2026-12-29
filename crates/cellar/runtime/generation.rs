@@ -320,6 +320,12 @@ pub struct Generation {
     pub(crate) pglite_scopes: Arc<BTreeSet<String>>,
     #[cfg(all(feature = "pglite", unix))]
     pub(crate) pglite_helper: Option<std::path::PathBuf>,
+    #[cfg(all(feature = "pglite", unix))]
+    pub(crate) pglite_lazy: bool,
+    #[cfg(all(feature = "pglite", unix))]
+    pub(crate) pglite_standby: Option<cellar_pglite::standby::StandbyOptions>,
+    #[cfg(all(feature = "pglite", unix))]
+    pub(crate) pglite_limits: cellar_pglite::limits::StorageLimits,
     /// The isolates a Worker script's cells live in — the same `Pool` the
     /// stateless path admits into, because an isolate is an isolate. Cells
     /// of one script share them, so cells of one class share module scope
@@ -343,6 +349,39 @@ impl Generation {
     pub fn with_pglite_helper(mut self, path: std::path::PathBuf) -> anyhow::Result<Self> {
         anyhow::ensure!(path.is_absolute(), "expected absolute PGlite helper path");
         self.pglite_helper = Some(path);
+        Ok(self)
+    }
+
+    /// Set the per-database storage and WAL budget for new PostgreSQL
+    /// activations in this generation. A smaller budget never trims a history.
+    #[cfg(all(feature = "pglite", unix))]
+    pub fn with_pglite_limits(
+        mut self,
+        limits: cellar_pglite::limits::StorageLimits,
+    ) -> anyhow::Result<Self> {
+        self.pglite_limits = limits.validate()?;
+        Ok(self)
+    }
+
+    /// Defer large, immutable PostgreSQL relation chunks for read-only
+    /// activation. A write first materializes and proves a complete base.
+    /// Standby owners and incremental restores always use eager verification.
+    #[cfg(all(feature = "pglite", unix))]
+    pub fn with_pglite_lazy_restore(mut self, enabled: bool) -> Self {
+        self.pglite_lazy = enabled;
+        self
+    }
+
+    /// Enable same-timeline replay on a private PostgreSQL standby and
+    /// incremental backups. A database using incremental backups needs the
+    /// matching client tools on every eligible recovery host.
+    #[cfg(all(feature = "pglite", unix))]
+    pub fn with_pglite_standby(
+        mut self,
+        options: cellar_pglite::standby::StandbyOptions,
+    ) -> anyhow::Result<Self> {
+        options.validate()?;
+        self.pglite_standby = Some(options);
         Ok(self)
     }
 
@@ -972,6 +1011,12 @@ impl Generation {
             pglite_scopes,
             #[cfg(all(feature = "pglite", unix))]
             pglite_helper: None,
+            #[cfg(all(feature = "pglite", unix))]
+            pglite_limits: Default::default(),
+            #[cfg(all(feature = "pglite", unix))]
+            pglite_standby: None,
+            #[cfg(all(feature = "pglite", unix))]
+            pglite_lazy: false,
             cell_isolates,
             default_do_class,
             assets,

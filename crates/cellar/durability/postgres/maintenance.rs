@@ -10,15 +10,32 @@ use std::{io, path::PathBuf, sync::Arc, time::Duration};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 
+pub(super) enum Request {
+    Flush,
+    Collect(super::collection::Sweep),
+}
+
 pub(super) async fn run(
     root: Arc<TempDir>,
     queue: Arc<Admission>,
-    mut requests: mpsc::Receiver<()>,
+    metrics: Arc<super::operations::Metrics>,
+    mut requests: mpsc::Receiver<Request>,
 ) -> anyhow::Result<()> {
     let fs = asyncrt::fs();
-    while requests.recv().await.is_some() {
+    while let Some(request) = requests.recv().await {
         if requests.is_closed() {
             break;
+        }
+        if let Request::Collect(sweep) = request {
+            match sweep.run().await {
+                Ok(bytes) => {
+                    metrics
+                        .reclaimed
+                        .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(error) => tracing::warn!(%error, "PostgreSQL collection deferred"),
+            }
+            continue;
         }
         let guard = root.clone();
         let pressure = queue.clone();

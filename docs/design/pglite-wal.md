@@ -23,6 +23,10 @@ flowchart LR
     E --> F["Physical base and WAL"]
     F --> G["Conditional bucket head"]
     G --> H["Cellar output gate"]
+    F --> I["Eligible fleet log"]
+    I --> H
+    I --> G
+    G --> J["Optional standby"]
     D --> H
 ```
 
@@ -56,7 +60,7 @@ let rows = reports.prepare_read_only("SELECT title FROM reports WHERE id = $1")
 ```
 
 [Prepared statements](../../crates/cellar/application/sql/postgres.rs) use
-typed binary parameters and results. A batch uses a single transaction.
+typed parameters and mixed text and binary results. A batch uses a single transaction.
 Independent requests retain independent commit outcomes even when they share
 a storage publication. PostgreSQL enforces read-only transactions. Application
 SQL runs under a restricted role with a statement allowlist. Transaction
@@ -83,37 +87,66 @@ Use separate migration directories for the two SQL dialects.
    Small ranges travel in the head. Older windows link to hashed objects.
    Each new activation claims a new head version, fencing stale publishers.
    Standalone hosts use the local object store for the same protocol.
-5. Release replies only after publication. The output gate still verifies
-   current authority for bucket proofs. Reads carry the observed ticket.
-   A lost reply can mean a committed write. Reconcile before retrying.
-   A failed proof fences the worker. Recovery must establish the selected
-   history before the database can serve again.
+5. For groups up to 128 KiB, the [fleet path](../../crates/cellar/durability/postgres/fleet.rs)
+   can prove a write through all members of an eligible log epoch. The
+   output gate rechecks that grant. A lost grant requires archive proof.
+   The owner waits for publication before serving the next batch or
+   releasing the physical slot.
+6. [Log pins](../../crates/cellar/durability/log/postgres.rs) prevent
+   truncation or reconfiguration across unarchived PostgreSQL rows. During
+   takeover the existing follower gather folds the predecessor's contiguous
+   suffix before a new generation claims the database. A gap, a mismatched
+   boundary or an incompatible engine prevents recovery.
 
 ## Retain, restore and reopen
 
-Each cold activation verifies a [physical base](../../crates/cellar-pglite/archive.rs),
-its backup label and contiguous WAL. It reconstructs an empty private directory,
-zero-extends the final segment and checks the build before starting redo.
-Admission requires the expected cluster, timeline, ticket and WAL coverage.
-No speculative local tail participates in recovery.
+The [supervisor](../../crates/cellar/durability/postgres/supervision.rs)
+fences pending work after a fault. It reconciles ambiguous publication
+against the same generation and limits replacement attempts. Each backend
+starts from a private reconstruction of the [base](../../crates/cellar-pglite/archive.rs)
+and WAL. The cluster, build, timeline, recovered ticket and flushed end
+must match the selected history before admission. No speculative local tail
+participates in recovery.
 
-With writes quiesced, the owner uses PostgreSQL's
-[backup protocol](https://www.postgresql.org/docs/17/continuous-archiving.html)
-and independently captures through backup stop. It publishes a replacement
-base before serving. It reuses verified identical pieces and advances the
-physical slot only through proven coverage. PostgreSQL retains synchronous
-commit, full-page writes and fsync. [File pre-sync](../../crates/cellar/durability/postgres/maintenance.rs)
-yields to queue pressure and grants no durability credit.
+The default path verifies a full base and takes a replacement with writes
+quiesced. It reuses verified pieces. [Collection](../../crates/cellar/durability/postgres/collection.rs)
+removes unreachable objects in older generations after publication.
+
+An optional [lazy restore](../../crates/cellar-pglite/paging.rs) leaves
+full 4 MiB chunks of large user relations sparse. The helper verifies
+each fault before PostgreSQL accesses that range. A 64 MiB cache shares
+verified bytes across activations of the same database. WAL, catalogs and
+auxiliary forks remain eager. A mutation first completes hydration.
+
+## Standby snapshots
+
+An optional [standby](../../crates/cellar/durability/postgres/standby.rs)
+replays on the source timeline over a private Unix socket. A snapshot takes
+a checkpoint and freezes the feed at a known cut. The worker verifies a
+PostgreSQL full backup or a delta relative to the retained full parent.
+
+The source can serve requests during staging until it must catch up. The
+owner verifies any additional captured WAL before replacing the head.
+Recovery combines the parent and selected delta before replay. The standby
+never serves application reads or proves commits.
 
 ## Operating limits
 
-- This implementation uses bucket proofs. PostgreSQL peer-log proofs,
-  continuous standby recovery and online incremental bases remain separate work.
-- Cold activation reads the full database. Budget space for the working copy,
-  WAL and retained archive objects. There is no automatic archive reclamation.
-- Use a compatible pinned helper and a store with conditional creation and
-  versioned updates. Physical histories are build and architecture specific.
-- Bounded admission can reject a request. Slow storage and checkpoints can
-  still stall admitted queries. There is no hard latency guarantee.
+- [Quotas](../../crates/cellar-pglite/limits.rs) default to 12 GiB of
+  database storage, 256 MiB of retained WAL, a 2 GiB rebase threshold and
+  a 512 MiB free-space floor. The helper checks database size and physical
+  relation count before commit. Statements can consume temporary space
+  before rollback. Reservations account for capacity inside one host.
+- Use a matching pinned build and architecture on every owner. Incremental
+  recovery also requires the 17.5 backup tools. Both native buffer flushing
+  and lazy file access depend on that build's internals.
+- Queue pressure reduces [buffer flushing](../../crates/cellar/durability/postgres/flushing.rs)
+  and [file pre-sync](../../crates/cellar/durability/postgres/maintenance.rs).
+  PostgreSQL retains fsync, synchronous commit and full-page writes.
+  Neither optimization grants durability credit. Slow storage, checkpoints
+  and snapshot catch-up can stall queries beyond 100 ms.
+- [Operator status](../../crates/cellar/durability/postgres/operations.rs)
+  reports per-activation counters and sampled replay lag. Standby backup
+  tools require short paths without whitespace for private socket names.
 
-[Native recovery tests](../../crates/cellar-pglite/tests/native.rs) · [Journal fencing tests](../../crates/cellar/durability/postgres/journal_tests.rs) · [Host integration](../../crates/cellar/tests/support/postgres_binding.rs)
+[Native recovery tests](../../crates/cellar-pglite/tests/native.rs) · [Journal fencing tests](../../crates/cellar/durability/postgres/journal_tests.rs) · [Host qualification](../../crates/cellar/tests/support/postgres_qualification.rs)

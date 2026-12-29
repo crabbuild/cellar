@@ -50,8 +50,11 @@ assert_eq!(row, Some(vec![Value::Int64(42)]));
 
 Use `prepare` for writes, `RETURNING` for generated values and `batch` for
 an atomic transaction. Parameters and rows support typed nulls, booleans,
-signed integers, floats, text and bytes. A failed or lost response after
-submission can mean a write committed. Reconcile it before retrying.
+signed integers, floats, text and bytes. Numeric, UUID, JSON, JSONB,
+date, time, timestamp, interval, inet and cidr values use tagged strings
+and PostgreSQL's text codecs. Timestamps with time zones render in UTC.
+
+A failed or lost response after submission can mean a write committed. Reconcile it before retrying.
 
 ## Durability and limits
 
@@ -61,20 +64,59 @@ flowchart LR
     B --> C["PGlite helper"]
     C --> D["Flushed WAL"]
     D --> E["Conditional archive head"]
+    D --> G["Eligible fleet peers"]
     E --> F["Cellar output gate"]
+    G --> F
+    E --> H["Optional standby"]
 ```
 
 - One active owner serializes transactions. A group can share a storage
   publication. Each transaction retains its own commit outcome.
-- The durable path uses a full physical base and contiguous WAL with bucket
-  proof. The fleet log fast path, Raft SQL, live standby reads and incremental
-  snapshots are outside this implementation.
-- A cold activation downloads and verifies the archive and takes a new base
-  before serving. Plan for a full local copy, WAL space and archive retention.
-  Superseded immutable objects need a separate retention policy.
+- A conditional archive head selects the base and contiguous WAL. An
+  eligible fleet can prove a small WAL group earlier. The next transaction
+  waits for archive coverage. Losing a response requires reconciliation.
+- The default database budget is 12 GiB including indexes and catalogs.
+  A 10 GiB heap needs additional room for indexes, bloat and growth.
+  [StorageLimits](limits.rs) also bounds retained WAL and reserves scratch
+  capacity. Use separate private directories for the source and standby.
+- A helper fault fences admission while Cellar recovers the published
+  history. Do not rely on the temporary data directory as a backup.
+  Collection reclaims old objects after a new base is published.
 - A bounded queue can reject work before execution. Checkpoints and remote
   storage latency can still stall a query. There is no hard latency guarantee.
 - Treat the helper as trusted native code. Keep its executable and scratch
   directory private to the host. Keep cluster builds and architectures identical.
+
+## Host options and operations
+
+Native hosts can configure the [generation](../cellar/runtime/generation.rs)
+before starting the runtime. The standby needs matching PostgreSQL 17.5
+client tools on every recovery node. Supply a short absolute directory
+for private Unix sockets and enough space for the standby and backups.
+
+```rust
+use cellar::sdk::sql::postgres::{StandbyOptions, StorageLimits};
+
+let generation = generation
+    .with_pglite_limits(StorageLimits::default())?
+    .with_pglite_standby(StandbyOptions {
+        directory: "/mnt/standby".into(),
+        tools: "/opt/postgres-17.5/bin".into(),
+    })?;
+```
+
+Alternatively, `with_pglite_lazy_restore(true)` can defer large relation
+chunks on full restores without a standby. The first write hydrates all
+remaining chunks and publishes a complete base. Both options are opt-in.
+
+```sh
+cellar sql postgres status reports-pg --bucket NAME
+cellar sql postgres checkpoint reports-pg --bucket NAME
+cellar sql postgres snapshot reports-pg --bucket NAME
+```
+
+Status includes admission, proof, replay, flushing, cache and recovery
+counters for the current activation. A snapshot with a standby creates
+a full parent on the first request and independent deltas thereafter.
 
 [Helper tests](tests/native.rs) · [Owner recovery test](../cellar/tests/support/postgres_binding.rs)

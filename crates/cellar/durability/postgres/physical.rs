@@ -4,11 +4,15 @@
 //! history can reach PostgreSQL redo. A new activation publishes its own
 //! base before accepting application writes.
 
+use super::collection::{Delta, Snapshot, Sweep};
 use super::journal::{Group, Journal, INLINE_LIMIT};
 use crate::asyncrt;
 use anyhow::{bail, ensure, Context, Result};
+use cellar_pglite::paging::Plan;
+use cellar_pglite::standby::StandbyOptions;
 use cellar_pglite::{
     archive::{self, Base, Inventory, Piece, Redo, Wal},
+    limits::StorageLimits,
     process::Session,
     wal::Lsn,
     Command, Outcome, Position,
@@ -21,10 +25,17 @@ use tempfile::TempDir;
 // archive order is fixed even if concurrent object requests finish out of order.
 const TRANSFERS: usize = 4;
 
+pub(super) type Verified = std::collections::BTreeMap<String, (u32, u64)>;
+
 pub(super) struct Working {
+    pub replica: Option<super::standby::Replica>,
     pub db: Session,
     // Drop and join the child before removing its private files.
     pub root: std::sync::Arc<TempDir>,
+    verified: Verified,
+    pub sweep: Option<Sweep>,
+    pub base_end: Lsn,
+    pub limits: StorageLimits,
 }
 
 impl Working {
@@ -32,7 +43,17 @@ impl Working {
         self.root.path().join("data")
     }
 
-    pub async fn open(binary: PathBuf, dir: PathBuf, journal: &mut Journal) -> Result<Self> {
+    pub async fn open(
+        binary: PathBuf,
+        dir: PathBuf,
+        journal: &mut Journal,
+        limits: StorageLimits,
+        standby: Option<StandbyOptions>,
+        lazy: Option<(
+            super::cache::Cache,
+            std::sync::Arc<super::operations::Metrics>,
+        )>,
+    ) -> Result<Self> {
         let fs = asyncrt::fs();
         let root = asyncrt::blocking(move || {
             let dir = std::path::absolute(dir)?;
@@ -42,39 +63,117 @@ impl Working {
         .await??;
         let data = root.path().join("data");
         let mut verified = std::collections::BTreeMap::new();
+        let mut pager = None;
         let restore = if let Some(reference) = journal.base() {
-            let base: Base = serde_json::from_slice(&journal.get(reference).await?)?;
-            base.validate()?;
-            let cut = restore_files(journal, &data, base.clone()).await?;
-            for piece in base.pieces {
-                verified.insert(piece.sha256, piece.bytes);
+            let snapshot: Snapshot = serde_json::from_slice(&journal.get(reference).await?)?;
+            snapshot.validate(journal.archive())?;
+            let Snapshot {
+                base,
+                origins,
+                delta,
+            } = snapshot;
+            let end = journal.end().context("missing PostgreSQL recovery end")?;
+            ensure!(
+                end.flushed
+                    .0
+                    .checked_sub(base.wal.end.flushed.0)
+                    .is_some_and(|n| n <= limits.recovery_wal_bytes + limits.wal_bytes),
+                "recovery WAL exceeds the reserved space"
+            );
+            let reserved = limits.recovery_space()?;
+            let archive_bytes = base.pieces.iter().map(|p| u64::from(p.bytes)).sum::<u64>();
+            ensure!(
+                archive_bytes <= limits.database_bytes + cellar_pglite::limits::CLUSTER_HEADROOM
+                    && end
+                        .flushed
+                        .0
+                        .checked_sub(base.wal.start.0)
+                        .is_some_and(|redo| redo <= reserved.saturating_sub(archive_bytes)),
+                "PostgreSQL archive exceeds restore reservation"
+            );
+            let mut plan = Plan::default();
+            if let Some((cache, metrics)) = lazy.filter(|_| standby.is_none() && delta.is_none()) {
+                plan = cellar_pglite::paging::plan(&base.files, &base.pieces)?;
+                if !plan.is_empty() {
+                    let path = root.path().join("lazy.json");
+                    let body = serde_json::to_vec(&plan)?;
+                    let fs = asyncrt::fs();
+                    asyncrt::blocking(move || fs.write(&path, &body)).await??;
+                    pager = Some(cache.loader(journal, &plan, &origins, metrics)?);
+                }
+            }
+            let cut = restore_files(
+                journal,
+                &data,
+                base.clone(),
+                &origins,
+                delta,
+                standby.as_ref(),
+                plan,
+            )
+            .await?;
+            for (piece, origin) in base.pieces.into_iter().zip(origins) {
+                verified.insert(piece.sha256, (piece.bytes, origin));
             }
             Some((base.cluster, cut))
         } else {
             None
         };
-        let (work, start, files, reader) = asyncrt::blocking(move || -> Result<_> {
-            let mut db = match restore {
-                Some((cluster, cut)) => Session::recover(&binary, root.path(), &cluster, cut)?,
-                None => Session::init(&binary, root.path())?,
-            };
-            let Outcome::BackupStarted { start } = db.call(Command::StartBackup)? else {
-                bail!("missing PostgreSQL backup start")
-            };
-            let files = Inventory::scan(&data)?;
-            let reader = files.reader(&data)?;
-            Ok((
-                Self {
-                    db,
-                    root: std::sync::Arc::new(root),
+        let helper = binary.clone();
+        let work = asyncrt::blocking(move || -> Result<_> {
+            let db = match restore {
+                Some((cluster, cut)) => match pager {
+                    Some(loader) => {
+                        Session::recover_paged(&binary, root.path(), &cluster, cut, limits, loader)?
+                    }
+                    None => {
+                        Session::recover_with_limits(&binary, root.path(), &cluster, cut, limits)?
+                    }
                 },
-                start,
-                files,
-                reader,
-            ))
+                None => Session::init_with_limits(&binary, root.path(), limits)?,
+            };
+            Ok(Self {
+                base_end: db.position().flushed,
+                db,
+                root: std::sync::Arc::new(root),
+                verified,
+                sweep: None,
+                replica: None,
+                limits,
+            })
         })
         .await??;
-        let pieces = store_base(journal, reader, &verified).await?;
+        if work.db.is_paged() {
+            let mut work = work;
+            work.base_end = journal.end().context("missing lazy restore cut")?.flushed;
+            return Ok(work);
+        }
+        let mut work = work.rebase(journal).await?;
+        if let Some(options) = standby {
+            work.replica =
+                Some(super::standby::Replica::start(options, helper, &work, journal).await?);
+        }
+        Ok(work)
+    }
+
+    /// Serialize physical backup with SQL. Never move the slot or replace
+    /// the previous head until the full base and its redo are published.
+    pub async fn rebase(mut self, journal: &mut Journal) -> Result<Self> {
+        let (work, start, files, reader) = asyncrt::blocking(move || -> Result<_> {
+            let Outcome::BackupStarted { start } = self.db.call(Command::StartBackup)? else {
+                bail!("missing PostgreSQL backup start")
+            };
+            let data = self.data();
+            let files = Inventory::scan(&data)?;
+            let reader = files.reader(&data)?;
+            Ok((self, start, files, reader))
+        })
+        .await??;
+        let archive = journal.begin_snapshot()?;
+        let (pieces, origins) = store_base(journal, reader, &work.verified)
+            .await?
+            .into_iter()
+            .unzip();
         let (work, finish) = work.command(Command::FinishBackup).await?;
         let Outcome::BackupFinished {
             label,
@@ -102,15 +201,48 @@ impl Working {
             stop,
             wal,
         };
-        base.validate()?;
-        let reference = journal.put(serde_json::to_vec(&base)?).await?;
+        let snapshot = Snapshot {
+            base,
+            origins,
+            delta: None,
+        };
+        snapshot.validate(archive)?;
+        let reference = journal.put(serde_json::to_vec(&snapshot)?).await?;
         journal.replace(reference, position).await?;
-        let (work, _) = work
+        let (mut work, _) = work
             .command(Command::Advance {
                 through: position.flushed,
             })
             .await?;
+        if archive > 1 {
+            work.sweep = Some(journal.sweep(&snapshot)?);
+        }
+        work.verified = snapshot
+            .base
+            .pieces
+            .into_iter()
+            .zip(snapshot.origins)
+            .map(|(piece, origin)| (piece.sha256, (piece.bytes, origin)))
+            .collect();
+        work.base_end = position.flushed;
         Ok(work)
+    }
+
+    pub async fn probe(
+        mut self,
+        metrics: std::sync::Arc<super::operations::Metrics>,
+    ) -> Result<Self> {
+        asyncrt::blocking(move || {
+            self.db.check_alive()?;
+            if let Some(replica) = self.replica.as_mut() {
+                metrics.replay_lsn.store(
+                    replica.replay_lsn()?.0,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+            anyhow::Ok(self)
+        })
+        .await?
     }
 
     pub async fn command(mut self, command: Command) -> Result<(Self, Outcome)> {
@@ -118,11 +250,11 @@ impl Working {
     }
 }
 
-async fn store_base(
+pub(super) async fn store_base(
     journal: &Journal,
     reader: archive::Files,
-    verified: &std::collections::BTreeMap<String, u32>,
-) -> Result<Vec<Piece>> {
+    verified: &Verified,
+) -> Result<Vec<(Piece, u64)>> {
     stream::try_unfold(reader, |mut reader| async move {
         asyncrt::blocking(move || -> Result<_> {
             let bytes = reader.read()?;
@@ -136,10 +268,15 @@ async fn store_base(
     })
     .map_ok(|(piece, bytes)| async move {
         // Reuse only immutable objects actually verified during this restore.
-        if verified.get(&piece.sha256) != Some(&piece.bytes) {
-            journal.put_checked(&piece, bytes).await?;
+        if let Some(&(length, origin)) = verified.get(&piece.sha256) {
+            ensure!(
+                length == piece.bytes,
+                "inconsistent PostgreSQL chunk length"
+            );
+            return Ok((piece, origin));
         }
-        Ok(piece)
+        journal.put_checked(&piece, bytes).await?;
+        Ok((piece, journal.archive()))
     })
     .try_buffered(TRANSFERS)
     .try_collect()
@@ -176,13 +313,17 @@ async fn capture(
     Ok(Wal { start, end, pieces })
 }
 
-pub(super) async fn prove(journal: &mut Journal, work: &Working) -> Result<()> {
+pub(super) async fn capture_group(journal: &Journal, work: &Working) -> Result<Group> {
     let start = journal.end().context("missing PGlite base")?.flushed;
     let end = work.db.position();
     let timeline = work.db.cluster().timeline;
     let data = work.data();
     ensure!(start < end.flushed, "write has no flushed WAL");
-    let group = if end.flushed.0 - start.0 <= INLINE_LIMIT {
+    ensure!(
+        end.flushed.0 - start.0 <= work.limits.wal_bytes,
+        "oversized WAL group"
+    );
+    let group = if end.flushed.0 - start.0 <= super::fleet::PEER_BYTES {
         let inline =
             asyncrt::blocking(move || archive::read_wal(&data, timeline, start, end.flushed))
                 .await??;
@@ -197,25 +338,110 @@ pub(super) async fn prove(journal: &mut Journal, work: &Working) -> Result<()> {
             inline: Vec::new(),
         }
     };
-    journal.append(group).await
+    Ok(group)
 }
 
-async fn restore_files(journal: &Journal, data: &Path, base: Base) -> Result<Position> {
+async fn unpack(
+    journal: &Journal,
+    data: &Path,
+    inventory: Inventory,
+    pieces: Vec<Piece>,
+    origins: &[u64],
+    label: String,
+    plan: Plan,
+) -> Result<()> {
     let path = data.to_owned();
-    let (base, mut files) =
-        asyncrt::blocking(move || base.files.restore(&path).map(|f| (base, f))).await??;
-    let mut downloads = stream::iter(base.pieces.clone())
-        .map(|piece| async move {
-            let bytes = journal.download(&piece).await?;
-            anyhow::Ok((piece, bytes))
+    let mut files = asyncrt::blocking(move || inventory.restore(&path)).await??;
+    let downloads = pieces
+        .into_iter()
+        .zip(origins.iter().copied())
+        .enumerate()
+        .map(|(index, (piece, origin))| (piece, origin, plan.get(&(index as u32)).cloned()));
+    let mut downloads = stream::iter(downloads)
+        .map(|(piece, origin, range)| async move {
+            let bytes = if range.is_some() {
+                None
+            } else {
+                Some(journal.download_at(&piece, origin).await?)
+            };
+            anyhow::Ok((piece, bytes, range))
         })
         .buffered(TRANSFERS);
-    while let Some((piece, bytes)) = downloads.try_next().await? {
-        files = asyncrt::blocking(move || files.write(&piece, &bytes).map(|()| files)).await??;
+    while let Some((piece, bytes, range)) = downloads.try_next().await? {
+        files = asyncrt::blocking(move || {
+            match range {
+                Some(range) => files.defer(&range)?,
+                None => files.write(&piece, &bytes.context("missing PostgreSQL chunk")?)?,
+            }
+            anyhow::Ok(files)
+        })
+        .await??;
+    }
+    let path = data.to_owned();
+    asyncrt::blocking(move || files.finish(&path, &label)).await?
+}
+
+pub(super) async fn restore_files(
+    journal: &Journal,
+    data: &Path,
+    base: Base,
+    origins: &[u64],
+    delta: Option<Delta>,
+    standby: Option<&StandbyOptions>,
+    plan: Plan,
+) -> Result<Position> {
+    if let Some(delta) = delta {
+        let options = standby
+            .context("PostgreSQL incremental recovery requires a standby toolchain")?
+            .clone();
+        let root = data.parent().context("missing private restore directory")?;
+        let parent = root.join("full");
+        let child = root.join("delta");
+        let target = data.to_owned();
+        let current = vec![journal.archive(); delta.pieces.len()];
+        unpack(
+            journal,
+            &parent,
+            base.files.clone(),
+            base.pieces.clone(),
+            origins,
+            delta.parent_label,
+            Plan::default(),
+        )
+        .await?;
+        unpack(
+            journal,
+            &child,
+            delta.files,
+            delta.pieces,
+            &current,
+            base.label.clone(),
+            Plan::default(),
+        )
+        .await?;
+        let fs = asyncrt::fs();
+        asyncrt::blocking(move || -> Result<()> {
+            options.check_tools()?;
+            options.combine(&parent, &child, &target)?;
+            fs.remove_dir_all(&parent)?;
+            fs.remove_dir_all(&child)?;
+            Ok(())
+        })
+        .await??;
+    } else {
+        unpack(
+            journal,
+            data,
+            base.files.clone(),
+            base.pieces.clone(),
+            origins,
+            base.label.clone(),
+            plan,
+        )
+        .await?;
     }
     let path = data.to_owned();
     let (base, mut redo) = asyncrt::blocking(move || -> Result<_> {
-        files.finish(&path, &base.label)?;
         let redo = Redo::new(&path, &base)?;
         Ok((base, redo))
     })

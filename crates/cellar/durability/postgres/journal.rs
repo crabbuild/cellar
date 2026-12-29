@@ -4,6 +4,10 @@
 //! complete transaction groups. Small WAL records ride in the head to avoid
 //! a second storage round trip. Older windows are content addressed.
 
+use super::{
+    collection::{Snapshot, Sweep},
+    fleet::Record,
+};
 use anyhow::{ensure, Context, Result};
 use bytes::Bytes;
 use cellar_pglite::{
@@ -18,7 +22,7 @@ const WINDOW_LIMIT: usize = 64 * 1024;
 const MAX_HEAD: usize = 1024 * 1024;
 pub(super) const INLINE_LIMIT: u64 = 8192;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Group {
     pub wal: Wal,
@@ -62,6 +66,8 @@ struct Head {
     scope: String,
     epoch: u64,
     generation: u64,
+    revision: u64,
+    archive: u64,
     base: Option<Piece>,
     end: Option<Position>,
     window: Window,
@@ -74,9 +80,105 @@ pub(super) struct Journal {
     version: Option<UpdateVersion>,
     head: Head,
     published_bytes: usize,
+    published: Option<Position>,
+    pub(super) pending: Option<Record>,
 }
 
 impl Journal {
+    pub(super) async fn load(
+        store: Arc<dyn ObjectStore>,
+        prefix: &str,
+        cell: &str,
+    ) -> Result<Self> {
+        let key = crate::cell_runtime::sql_engine::key(prefix, cell);
+        let object = store.get(&key).await?;
+        ensure!(
+            object.meta.size <= MAX_HEAD as u64,
+            "oversized PostgreSQL head"
+        );
+        let version = UpdateVersion {
+            e_tag: object.meta.e_tag.clone(),
+            version: object.meta.version.clone(),
+        };
+        let body = object.bytes().await?;
+        let head: Head = serde_json::from_slice(&body)?;
+        ensure!(
+            head.format == 1
+                && head.scope == cell
+                && head.revision > 0
+                && (head.archive > 0) == head.base.is_some()
+                && head.generation > 0
+                && head.base.is_some()
+                && head.end.is_some(),
+            "invalid PostgreSQL archive for recovery"
+        );
+        Ok(Self {
+            store,
+            root: format!("{prefix}cells/{cell}/postgres/"),
+            key,
+            version: Some(version),
+            published: head.end,
+            published_bytes: body.len(),
+            head,
+            pending: None,
+        })
+    }
+
+    pub(super) fn record(&self, group: &Group) -> Result<Record> {
+        let previous = self.end().context("missing PostgreSQL predecessor")?;
+        group.wal.validate(previous)?;
+        Ok(Record {
+            cell: self.head.scope.clone(),
+            epoch: self.head.epoch,
+            generation: self.head.generation,
+            base: self
+                .base()
+                .context("missing PostgreSQL fleet base")?
+                .clone(),
+            previous,
+            group: group.clone(),
+        })
+    }
+
+    pub(super) async fn fold(&mut self, record: Record) -> Result<bool> {
+        let current = self.end().context("missing PostgreSQL recovery boundary")?;
+        let end = record.group.wal.end;
+        ensure!(
+            self.head.scope == record.cell
+                && self.head.generation >= record.generation
+                && self.head.epoch >= record.epoch,
+            "foreign PostgreSQL fleet record"
+        );
+        if current.ticket >= end.ticket {
+            ensure!(
+                current.flushed >= end.flushed,
+                "incompatible PostgreSQL fleet prefix"
+            );
+            if current.ticket == end.ticket && self.base() == Some(&record.base) {
+                let latest = self
+                    .tail()
+                    .last()
+                    .context("missing PostgreSQL fleet commit")?;
+                ensure!(
+                    current == end
+                        && latest.wal.pieces == record.group.wal.pieces
+                        && latest.wal.start == record.previous.flushed,
+                    "divergent PostgreSQL fleet commit"
+                );
+            }
+            return Ok(false);
+        }
+        ensure!(
+            self.head.generation == record.generation
+                && self.head.epoch == record.epoch
+                && self.base() == Some(&record.base)
+                && current == record.previous,
+            "gap or stale generation in PostgreSQL fleet recovery"
+        );
+        self.append(record.group).await?;
+        Ok(true)
+    }
+
     pub async fn claim(
         store: Arc<dyn ObjectStore>,
         prefix: &str,
@@ -103,6 +205,8 @@ impl Journal {
                         && head.scope == cell
                         && head.epoch <= epoch
                         && head.generation > 0
+                        && head.revision > 0
+                        && (head.archive > 0) == head.base.is_some()
                         && head.base.is_some() == head.end.is_some(),
                     "incompatible or stale PostgreSQL activation"
                 );
@@ -133,6 +237,8 @@ impl Journal {
                         scope: cell.to_owned(),
                         epoch,
                         generation: 0,
+                        revision: 0,
+                        archive: 0,
                         base: None,
                         end: None,
                         window: Window::default(),
@@ -154,12 +260,21 @@ impl Journal {
             version,
             head,
             published_bytes: 0,
+            published: None,
+            pending: None,
         };
         journal.publish().await?;
         Ok(journal)
     }
 
     async fn publish(&mut self) -> Result<()> {
+        // Even a fence with identical data must change an ETag-based store's
+        // version. A timed-out predecessor may still be trying its old CAS.
+        self.head.revision = self
+            .head
+            .revision
+            .checked_add(1)
+            .context("PostgreSQL revision exhausted")?;
         let body = serde_json::to_vec(&self.head)?;
         ensure!(
             body.len() <= MAX_HEAD,
@@ -186,12 +301,138 @@ impl Journal {
             "store did not return a PGlite manifest version"
         );
         self.version = Some(put.into());
+        self.published = self.head.end;
         Ok(())
     }
 
-    fn path(&self, piece: &Piece) -> Result<Path> {
+    /// Reconcile a missing response without campaigning for ownership. A
+    /// new claimant, even in the same epoch, has a different generation.
+    /// Only an exact match may invalidate outstanding conditional writes.
+    pub async fn resume(&mut self) -> Result<()> {
+        let prior = self
+            .published
+            .context("cannot resume without a published base")?;
+        let object = self.store.get(&self.key).await?;
+        ensure!(
+            object.meta.size <= MAX_HEAD as u64,
+            "oversized PostgreSQL head"
+        );
+        let version = UpdateVersion {
+            e_tag: object.meta.e_tag.clone(),
+            version: object.meta.version.clone(),
+        };
+        let head: Head = serde_json::from_slice(&object.bytes().await?)?;
+        ensure!(
+            head.format == 1
+                && head.scope == self.head.scope
+                && head.epoch == self.head.epoch
+                && head.generation == self.head.generation
+                && head.revision > 0
+                && (head.archive > 0) == head.base.is_some()
+                && head.base.is_some()
+                && head
+                    .end
+                    .is_some_and(|end| end.ticket >= prior.ticket && end.flushed >= prior.flushed),
+            "lost PostgreSQL generation or proven history"
+        );
+        self.head = head;
+        self.version = Some(version);
+        self.publish().await?;
+        // A follower may already have acknowledged this group even when
+        // the archive timed out. Never reuse its ticket on another branch.
+        if let Some(record) = self.pending.clone() {
+            self.fold(record).await?;
+            self.pending = None;
+        }
+        Ok(())
+    }
+
+    /// Stage immutable data in the next generation. This writer has no
+    /// CAS version and cannot update the existing head. The active journal
+    /// remains authoritative until the owner drains and verifies the suffix.
+    pub fn staging(&self) -> Result<Self> {
+        let mut staged = Self {
+            store: self.store.clone(),
+            root: self.root.clone(),
+            key: self.key.clone(),
+            head: Head {
+                engine: Engine::Pglite,
+                format: 1,
+                scope: self.head.scope.clone(),
+                epoch: self.head.epoch,
+                generation: self.head.generation,
+                revision: self.head.revision,
+                archive: self.head.archive,
+                base: None,
+                end: None,
+                window: Window::default(),
+            },
+            version: None,
+            published: None,
+            published_bytes: 0,
+            pending: None,
+        };
+        staged.begin_snapshot()?;
+        Ok(staged)
+    }
+
+    pub fn begin_snapshot(&mut self) -> Result<u64> {
+        self.head.archive = self
+            .head
+            .archive
+            .checked_add(1)
+            .context("PostgreSQL archive exhausted")?;
+        Ok(self.head.archive)
+    }
+
+    pub fn archive(&self) -> u64 {
+        self.head.archive
+    }
+
+    pub fn sweep(&self, snapshot: &Snapshot) -> Result<Sweep> {
+        ensure!(
+            self.published == self.head.end
+                && self.version.is_some()
+                && self.head.window.previous.is_none()
+                && self.head.window.groups.is_empty()
+                && self.end() == Some(snapshot.base.wal.end),
+            "unpublished PostgreSQL snapshot"
+        );
+        let reference = Piece::of(&serde_json::to_vec(snapshot)?)?;
+        ensure!(
+            self.base() == Some(&reference),
+            "wrong PostgreSQL collection root"
+        );
+        let mut live = std::collections::BTreeSet::new();
+        for (piece, origin) in snapshot.base.pieces.iter().zip(&snapshot.origins) {
+            live.insert(self.path_at(piece, *origin)?);
+        }
+        Ok(Sweep {
+            store: self.store.clone(),
+            prefix: Path::from(format!("{}data", self.root)),
+            before: self.head.archive,
+            live,
+        })
+    }
+
+    pub fn paging_source(&self) -> (String, Arc<dyn ObjectStore>) {
+        (self.root.clone(), self.store.clone())
+    }
+
+    pub(super) fn path_at(&self, piece: &Piece, archive: u64) -> Result<Path> {
         piece.validate()?;
-        Ok(Path::from(format!("{}data/{}", self.root, piece.sha256)))
+        ensure!(
+            (1..=self.head.archive).contains(&archive),
+            "invalid PostgreSQL archive number"
+        );
+        Ok(Path::from(format!(
+            "{}data/{archive}/{}",
+            self.root, piece.sha256
+        )))
+    }
+
+    fn path(&self, piece: &Piece) -> Result<Path> {
+        self.path_at(piece, self.head.archive)
     }
 
     pub async fn get(&self, piece: &Piece) -> Result<Bytes> {
@@ -203,7 +444,11 @@ impl Journal {
     /// The physical restore writer verifies the digest on a blocking worker
     /// before consuming the bytes. Metadata readers must use get instead.
     pub(super) async fn download(&self, piece: &Piece) -> Result<Bytes> {
-        let obj = self.store.get(&self.path(piece)?).await?;
+        self.download_at(piece, self.head.archive).await
+    }
+
+    pub(super) async fn download_at(&self, piece: &Piece, archive: u64) -> Result<Bytes> {
+        let obj = self.store.get(&self.path_at(piece, archive)?).await?;
         ensure!(
             obj.meta.size == piece.bytes as u64,
             "invalid PostgreSQL archive length"
@@ -253,9 +498,18 @@ impl Journal {
         self.publish().await
     }
 
-    pub async fn append(&mut self, group: Group) -> Result<()> {
+    pub async fn append(&mut self, mut group: Group) -> Result<()> {
         let previous = self.end().context("missing PostgreSQL base")?;
         group.wal.validate(previous)?;
+        if !group.inline.is_empty() {
+            ensure!(group.wal.pieces.len() == 1, "invalid inline WAL group");
+            let piece = &group.wal.pieces[0];
+            piece.check(&group.inline)?;
+            if group.inline.len() as u64 > INLINE_LIMIT {
+                self.put_checked(piece, std::mem::take(&mut group.inline))
+                    .await?;
+            }
+        }
         // Use the prior publication length to avoid serializing the entire
         // active window twice for every transaction.
         if self.published_bytes >= WINDOW_LIMIT && !self.head.window.groups.is_empty() {

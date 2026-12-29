@@ -835,3 +835,86 @@ async fn cold_recovery_reuses_partial_windows_and_rejects_corrupt_hints() -> any
     })
     .await
 }
+
+/// The lane uses the production framing and follower disk journal. Lose the
+/// owner before the first bucket publication, then reopen the peer from disk.
+#[cfg(all(feature = "pglite", unix))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_peer_proof_survives_an_owner_loss_and_a_follower_restart() -> anyhow::Result<()> {
+    with_throttled_log(async |manager, _| {
+        let cell = "Sql:peer-test";
+        let peer = "follower";
+        let root = tempfile::tempdir()?;
+        let (node, lineage, generation) = session_parts(&manager.session)?;
+        let mut lease = tombstone(node, lineage);
+        lease.generation = generation.into();
+        let open = crate::ownership_store::NodeLogWire {
+            state: "open".into(),
+            ensemble: vec![peer.into()],
+            may_have_fleet_acks: true,
+            ..sealed_log()
+        };
+        install_shipper(manager, log_from_wire(&open)?);
+        lease.log = Some(open);
+        manager
+            .bucket
+            .put(&lease_key(node), serde_json::to_vec(&lease)?)
+            .await?;
+        let (sender, mut lane) = tokio::sync::mpsc::unbounded_channel();
+        {
+            let mut inner = manager.inner.lock().unwrap();
+            let shipper = Arc::get_mut(inner.as_mut().unwrap()).unwrap();
+            shipper.members.push(Member {
+                node: peer.into(),
+                addr: String::new(),
+            });
+            shipper.lanes.push(sender);
+            shipper.activated.store(true, Ordering::Release);
+        }
+        let durable = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let entry = crate::postgres::unarchived_transaction(&manager.ltx, cell, 7).await?;
+        let round = manager
+            .ship_postgres(entry, durable.clone())
+            .context("inactive PostgreSQL lane")?;
+        let job = lane.try_recv()?;
+        assert_eq!(job.req.truncate_to, 0);
+        let follower = || FollowerStore::new(root.path(), Some(manager.bucket.clone()), peer);
+        let ack = follower()
+            .append(decode_append(&encode_append(&job.req))?)
+            .await;
+        anyhow::ensure!(append_confirms(round.epoch, 1, &ack));
+        job.resp.send(Some((peer.into(), ack.end))).unwrap();
+        assert_eq!(round.confirmation.await.last_seq(), Some(1));
+        assert!(manager.postgres_eligible(round.epoch, round.grant));
+        assert!(!manager.postgres_covered(Some(cell)));
+        assert!(!manager.postgres_tiered());
+
+        let disk = follower();
+        let leader = manager.session.clone();
+        let sealed = disk
+            .seal(&SealReq {
+                leader: leader.clone(),
+                epoch: round.epoch,
+            })
+            .await?;
+        assert_eq!(sealed.end, 1);
+        let tail = disk.tail(&TailReq { leader }).await?;
+        assert!(tail.range.complete);
+        assert_eq!(tail.entries.len(), 1);
+        let mut gathered = manager.recovery_rows();
+        for entry in tail.entries {
+            gathered.insert(
+                (entry.cell, entry.cell_epoch, entry.txid),
+                entry.bytes,
+                recovery_rows::Priority::Preferred,
+                recovery_rows::Duplicates::First,
+            )?;
+        }
+        assert_eq!(manager.upload_spilled(gathered, None).await?, 1);
+        crate::postgres::verify_takeover(&manager.ltx, cell, 8).await?;
+        durable.store(1, Ordering::Release);
+        assert!(manager.postgres_tiered());
+        Ok(())
+    })
+    .await
+}

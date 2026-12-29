@@ -16,6 +16,10 @@ use std::{
     rc::Rc,
 };
 
+unsafe extern "C" {
+    fn cellar_flush_buffers(limit: c_int, budget_us: c_int, remaining: *mut c_int) -> c_int;
+}
+
 type Main = unsafe extern "C" fn(c_int, *mut *mut c_char) -> c_int;
 
 #[link(name = "pglite", kind = "static", modifiers = "+whole-archive")]
@@ -127,6 +131,9 @@ impl Backend {
             "synchronous_commit=on",
             "full_page_writes=on",
             "shared_buffers=16MB",
+            "timezone=UTC",
+            "datestyle=ISO, YMD",
+            "intervalstyle=postgres",
             "statement_timeout=5000",
             "lock_timeout=2000",
             "work_mem=4MB",
@@ -210,6 +217,21 @@ impl Backend {
         let io = IO.with(|io| io.take());
         ensure!(!io.overflow, "PostgreSQL result exceeds byte limit");
         Ok(io.output)
+    }
+
+    pub fn flush_buffers(&mut self, pages: u16, budget_us: u16) -> Result<(u16, u16)> {
+        ensure!(
+            (1..=32).contains(&pages) && (1..=2000).contains(&budget_us),
+            "invalid PostgreSQL flushing slice"
+        );
+        let mut remaining = 0;
+        // SAFETY: Backend is thread-bound and exclusively borrowed between
+        // commands. The C shim validates the pinned PG 17.5 buffer layout,
+        // catches backend errors locally and retains no Rust pointer.
+        let flushed =
+            unsafe { cellar_flush_buffers(pages.into(), budget_us.into(), &mut remaining) };
+        ensure!(flushed >= 0, "unsafe PostgreSQL buffer state");
+        Ok((flushed.try_into()?, remaining.try_into()?))
     }
 
     pub fn close(mut self) -> Result<()> {

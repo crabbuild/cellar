@@ -707,6 +707,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bytes",
+ "cc",
  "fallible-iterator 0.2.0",
  "pglite-rs-lib-aarch64-apple-darwin",
  "pglite-rs-lib-aarch64-unknown-linux-gnu",

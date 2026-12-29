@@ -5,14 +5,25 @@
 //! activation even if its caller has disappeared.
 
 mod admission;
+mod cache;
+mod capacity;
+mod collection;
 mod dispatch;
+mod fleet;
+mod flushing;
+pub(crate) use fleet::{fold, PeerProof};
+#[cfg(test)]
+pub(crate) use fleet::{unarchived_transaction, verify_takeover};
 mod journal;
 mod maintenance;
+mod operations;
 mod physical;
+mod standby;
+mod supervision;
 
 use crate::{asyncrt, cell_runtime::CellRuntime};
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use cellar_pglite::{Command, Outcome};
+use cellar_pglite::{limits::StorageLimits, Command, Outcome};
 use journal::Journal;
 use physical::Working;
 use std::{
@@ -39,6 +50,8 @@ type Table = HashMap<Key, Resident>;
 pub(crate) struct Registry {
     entries: Arc<Mutex<Table>>,
     capacity: Arc<Semaphore>,
+    cache: cache::Cache,
+    disk: capacity::Pool,
 }
 
 impl Default for Registry {
@@ -46,6 +59,8 @@ impl Default for Registry {
         Self {
             entries: Arc::default(),
             capacity: Arc::new(Semaphore::new(MAX_HELPERS)),
+            cache: Default::default(),
+            disk: Default::default(),
         }
     }
 }
@@ -63,17 +78,24 @@ pub(crate) struct Client {
 }
 
 struct Proof {
+    metrics: Arc<operations::Metrics>,
+    limits: StorageLimits,
     admission: Arc<Admission>,
-    ticket: AtomicU64,
+    ticket: Arc<AtomicU64>,
+    peer: Mutex<Option<fleet::Credit>>,
+    changed: tokio::sync::Notify,
+    replication: Option<Arc<crate::ltx_repl::LtxRepl>>,
     stopped: AtomicBool,
 }
 
 enum Work {
+    Control(operations::Control),
     Execute(Job),
     Drain(oneshot::Sender<()>),
 }
 
 struct Job {
+    issued: bool,
     permit: Permit,
     command: Command,
     deadline: u64,
@@ -113,6 +135,18 @@ impl Client {
     }
 
     async fn submit(&self, command: Command, deadline: Option<u64>) -> Result<Answer> {
+        self.proof.metrics.requests.fetch_add(1, Ordering::Relaxed);
+        let result = self.enqueue(command, deadline).await;
+        if result
+            .as_ref()
+            .is_err_and(|e| e.is::<crate::engine_api::CellOverloaded>())
+        {
+            self.proof.metrics.rejected.fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+
+    async fn enqueue(&self, command: Command, deadline: Option<u64>) -> Result<Answer> {
         self.covered(0)?;
         let (reply, mut receive) = oneshot::channel();
         let now = asyncrt::mono_ms();
@@ -125,6 +159,7 @@ impl Client {
         let deadline = deadline.map_or(until, |d| d.min(until));
         let waiting = Arc::new(AtomicBool::new(true));
         let job = Job {
+            issued: false,
             permit,
             command,
             deadline,
@@ -167,6 +202,9 @@ impl Registry {
         cell: &str,
         spec: &cellar_logic::RestoreSpec,
         binary: PathBuf,
+        limits: StorageLimits,
+        standby: Option<cellar_pglite::standby::StandbyOptions>,
+        lazy: bool,
     ) -> Result<bool> {
         let key = (cell.to_owned(), spec.epoch);
         let permit = self
@@ -175,6 +213,21 @@ impl Registry {
             .try_acquire_owned()
             .context("PGlite helper capacity exhausted")?;
         let dir = runtime.data_dir.join(cell);
+        // Combining an incremental briefly needs the parent, delta and
+        // output. Standalone archives live on the source volume too.
+        let copies =
+            if standby.is_some() { 3 } else { 1 } + u64::from(runtime.replication.is_none());
+        let disk = self.disk.reserve(key.clone(), &dir, limits, copies).await?;
+        let secondary = if let Some(options) = &standby {
+            let key = (format!("{cell}@standby"), spec.epoch);
+            Some(
+                self.disk
+                    .reserve(key, &options.directory, limits, 3)
+                    .await?,
+            )
+        } else {
+            None
+        };
         let (store, prefix, timeout, fresh) = match &runtime.replication {
             Some(replication) => {
                 let (store, prefix) = replication.ltx().retirement_storage();
@@ -210,12 +263,37 @@ impl Registry {
                 (store, String::new(), Duration::from_secs(10), fresh)
             }
         };
+        let replication = runtime.replication.as_ref().map(|r| r.ltx());
+        if let Some(manager) = replication.as_ref().and_then(|r| r.postgres_manager()) {
+            ensure!(
+                manager.postgres_covered(Some(cell)),
+                "PostgreSQL fleet tail has not been archived"
+            );
+        }
         let mut journal = Journal::claim(store, &prefix, cell, spec.epoch, fresh).await?;
         let restored = journal.base().is_some();
-        let work = Working::open(binary, dir, &mut journal).await?;
+        let metrics = Arc::new(operations::Metrics::default());
+        let work = Working::open(
+            binary.clone(),
+            dir.clone(),
+            &mut journal,
+            limits,
+            standby.clone(),
+            lazy.then(|| (self.cache.clone(), metrics.clone())),
+        )
+        .await?;
+        metrics.last_lsn.store(work.base_end.0, Ordering::Relaxed);
+        if work.replica.is_some() {
+            metrics.replay_lsn.store(work.base_end.0, Ordering::Relaxed);
+        }
         let proof = Arc::new(Proof {
+            metrics,
+            limits,
             admission: Arc::default(),
-            ticket: AtomicU64::new(work.db.position().ticket),
+            ticket: Arc::new(AtomicU64::new(work.db.position().ticket)),
+            replication,
+            peer: Mutex::default(),
+            changed: Default::default(),
             stopped: AtomicBool::new(false),
         });
         let (queue, rx) = mpsc::channel(CAPACITY);
@@ -224,17 +302,20 @@ impl Registry {
             queue,
             proof: proof.clone(),
         };
+        let owner = supervision::Owner {
+            standby,
+            binary,
+            dir,
+            limits,
+            journal,
+            queue: rx,
+            stop: exit,
+            proof,
+            timeout,
+        };
         let join = asyncrt::try_spawn(async move {
-            let _capacity = permit;
-            let (kick, requests) = mpsc::channel(1);
-            let sync = asyncrt::try_spawn(maintenance::run(
-                work.root.clone(),
-                proof.admission.clone(),
-                requests,
-            ))?;
-            let result = serve(work, journal, rx, exit, &proof, timeout, kick).await;
-            proof.stopped.store(true, Ordering::Release);
-            sync.await??;
+            let _reserved = (permit, disk, secondary);
+            let result = owner.run(work).await;
             if let Err(cause) = &result {
                 tracing::error!(error=%cause,"PGlite owner stopped");
             }
@@ -263,29 +344,86 @@ impl Registry {
 
 async fn serve(
     mut work: Working,
-    mut journal: Journal,
-    mut queue: mpsc::Receiver<Work>,
-    mut stop: oneshot::Receiver<()>,
+    journal: &mut Journal,
+    queue: &mut mpsc::Receiver<Work>,
+    stop: &mut oneshot::Receiver<()>,
     proof: &Proof,
     timeout: Duration,
-    sync: mpsc::Sender<()>,
+    sync: mpsc::Sender<maintenance::Request>,
+    pending: &mut Option<standby::Pending>,
 ) -> Result<()> {
+    let mut last_probe = asyncrt::mono_ms();
     let mut retained = work.db.position().flushed;
     let mut checkpoint = retained;
+    let mut flushing = flushing::Flushing::default();
     loop {
+        if let Some(task) = pending.take() {
+            (work, *pending) = task.finish(work, journal, &proof.metrics, false).await?;
+            if pending.is_none() {
+                checkpoint = work.base_end;
+                retained = work.base_end;
+            }
+        }
+        let durable = journal
+            .end()
+            .context("missing PostgreSQL boundary")?
+            .flushed;
+        if let Some((pages, budget_us)) =
+            flushing.offer(durable.0, &proof.admission, asyncrt::mono_ms())
+        {
+            let (next, result) = work
+                .command(Command::FlushBuffers { pages, budget_us })
+                .await?;
+            let Outcome::Flushed { pages, remaining } = result else {
+                bail!("missing PostgreSQL maintenance state")
+            };
+            proof
+                .metrics
+                .flushed
+                .fetch_add(u64::from(pages), Ordering::Relaxed);
+            proof
+                .metrics
+                .dirty
+                .store(u64::from(remaining), Ordering::Relaxed);
+            flushing.completed(pages, remaining);
+            work = next;
+        }
+        if let Some(sweep) = work.sweep.take() {
+            match sync.try_send(maintenance::Request::Collect(sweep)) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(maintenance::Request::Collect(sweep))) => {
+                    work.sweep = Some(sweep)
+                }
+                Err(_) => bail!("PostgreSQL maintenance stopped"),
+            }
+        }
         let first = asyncrt::select_biased! {
             "stop PGlite admission before starting another queued transaction";
-            _=&mut stop=>break,
-            first=queue.recv()=>match first {Some(job)=>job,None=>break},
+            _=&mut *stop=>break,
+            first=queue.recv()=>match first {Some(job)=>Some(job),None=>break},
+            _=asyncrt::sleep(if pending.is_some(){Duration::from_millis(10)}else{flushing.idle_delay()})=>None,
+        };
+        let Some(first) = first else {
+            let now = asyncrt::mono_ms();
+            if now.saturating_sub(last_probe) >= 1000 {
+                work = work.probe(proof.metrics.clone()).await?;
+                last_probe = now;
+            }
+            continue;
         };
         // Group only the requests already waiting. A single writer never
         // sleeps to fill a batch. Each query still has its own transaction.
         let mut jobs = Vec::with_capacity(CAPACITY);
         let mut barrier = None;
+        let mut control = None;
         let mut item = Some(first);
         while let Some(job) = item {
             match job {
                 Work::Execute(job) => jobs.push(job),
+                Work::Control(request) => {
+                    control = Some(request);
+                    break;
+                }
                 Work::Drain(reply) => {
                     barrier = Some(reply);
                     break;
@@ -296,9 +434,44 @@ async fn serve(
             }
             item = queue.try_recv().ok();
         }
-        let (next, replies) = asyncrt::blocking(move || -> Result<_> {
+        // A paged activation is read-only until a private complete base
+        // exists. Do not let query queue timers expire inside hydration.
+        if work.db.is_paged()
+            && (control.is_some()
+                || jobs.iter().any(|job| {
+                    matches!(&job.command, Command::Script { .. })
+                        || matches!(&job.command,Command::Query(q) if !q.read_only)
+                }))
+        {
+            let mut live = Vec::new();
+            for mut job in jobs {
+                if job.reply.is_closed() || !job.waiting.swap(false, Ordering::AcqRel) {
+                    continue;
+                }
+                if asyncrt::mono_ms() >= job.deadline {
+                    let _ = job
+                        .reply
+                        .send(Err(crate::engine_api::CellOverloaded.into()));
+                } else {
+                    job.issued = true;
+                    live.push(job);
+                }
+            }
+            if !live.is_empty() || control.is_some() {
+                (work, _) = work.command(Command::Materialize).await?;
+                work = work.rebase(journal).await?;
+                checkpoint = work.base_end;
+                retained = work.base_end;
+                proof.metrics.last_lsn.store(retained.0, Ordering::Relaxed);
+            }
+            jobs = live;
+        }
+        let (next, mut replies, rebuild) = asyncrt::blocking(move || -> Result<_> {
             let mut replies = Vec::with_capacity(jobs.len());
+            let mut rebuild = false;
+            let mut writable = None;
             for Job {
+                issued,
                 permit,
                 command,
                 deadline,
@@ -306,15 +479,29 @@ async fn serve(
                 reply,
             } in jobs
             {
-                if reply.is_closed() || !waiting.swap(false, Ordering::AcqRel) {
+                if !issued && (reply.is_closed() || !waiting.swap(false, Ordering::AcqRel)) {
                     continue;
                 }
-                if asyncrt::mono_ms() >= deadline {
+                if rebuild || (!issued && asyncrt::mono_ms() >= deadline) {
                     let _ = reply.send(Err(crate::engine_api::CellOverloaded.into()));
                     continue;
                 }
                 let before = work.db.position().ticket;
-                let result = work.db.call(command)?;
+                let mutating = matches!(&command, Command::Script { .. })
+                    || matches!(&command, Command::Query(q) if !q.read_only);
+                if mutating && writable.is_none() {
+                    writable = Some(capacity::admit_write(work.root.path(), work.limits)?);
+                }
+                let result = if mutating && writable == Some(false) {
+                    Outcome::Refused {
+                        code: "53100".into(),
+                        message: "PostgreSQL free space floor reached".into(),
+                        rebuild: false,
+                    }
+                } else {
+                    work.db.call(command)?
+                };
+                rebuild = matches!(&result, Outcome::Refused { rebuild: true, .. });
                 let after = work.db.position().ticket;
                 let write = (before < after).then_some(after);
                 let observed = (write.is_none() && after > 0).then_some(after);
@@ -328,36 +515,116 @@ async fn serve(
                     },
                 ));
             }
-            Ok((work, replies))
+            Ok((work, replies, rebuild))
         })
         .await??;
         work = next;
         let position = work.db.position();
+        let mut release = || {
+            for (permit, reply, answer) in replies.drain(..) {
+                drop(permit);
+                let _ = reply.send(Ok(answer));
+            }
+        };
         if position.ticket > proof.ticket.load(Ordering::Acquire) {
-            asyncrt::timeout(timeout, physical::prove(&mut journal, &work))
-                .await
-                .map_err(|_| anyhow!("PGlite proof timeout, outcome unknown"))??;
-            proof.ticket.store(position.ticket, Ordering::Release);
+            let deadline = asyncrt::mono_ms()
+                .saturating_add(timeout.as_millis().try_into().unwrap_or(u64::MAX));
+            asyncrt::timeout_at(deadline, async {
+                let group = physical::capture_group(journal, &work).await?;
+                proof.prove(journal, group, deadline, &mut release).await
+            })
+            .await
+            .map_err(|_| anyhow!("PGlite proof timeout, outcome unknown"))??;
         }
-        for (permit, reply, answer) in replies {
-            drop(permit);
-            let _ = reply.send(Ok(answer));
+        release();
+        if work.replica.is_some() {
+            work = work.deliver(journal).await?;
+        }
+        if rebuild {
+            bail!("discarding PostgreSQL working files after quota rollback");
         }
         if let Some(barrier) = barrier {
             let _ = barrier.send(());
         }
         let durable = journal.end().context("missing PGlite boundary")?.flushed;
-        if durable.0 - retained.0 >= ADVANCE_BYTES {
+        let action = control.as_ref().map(|c| c.action);
+        if work.db.is_paged() {
+            continue;
+        }
+        let mut durable = durable;
+        if let Some(task) = pending.as_mut() {
+            task.include(journal)?;
+        }
+        if let Some(task) = pending.take() {
+            // While the standby is frozen for an exact cut, keep the slot
+            // fixed. Bound both the lag and the metadata needed to catch up.
+            let wait = control.is_some()
+                || durable.0 - retained.0 >= ADVANCE_BYTES.min(work.limits.wal_bytes / 4)
+                || durable.0 - work.base_end.0 >= work.limits.recovery_wal_bytes;
+            (work, *pending) = task.finish(work, journal, &proof.metrics, wait).await?;
+            if pending.is_some() {
+                continue;
+            }
+            durable = work.base_end;
+            retained = durable;
+            checkpoint = durable;
+        }
+        let threshold = if work.replica.is_some() {
+            work.limits.recovery_wal_bytes - work.limits.wal_bytes
+        } else {
+            work.limits.recovery_wal_bytes
+        };
+        if durable.0 - work.base_end.0 >= threshold
+            || matches!(action, Some(operations::Action::Snapshot))
+        {
+            if work.replica.is_some() {
+                let (source, task) = work.start_backup(journal, control).await?;
+                work = source;
+                *pending = Some(task);
+                continue;
+            }
+            let started = asyncrt::mono_us();
+            work = work.rebase(journal).await?;
+            proof
+                .metrics
+                .last_lsn
+                .store(work.base_end.0, Ordering::Relaxed);
+            proof.metrics.snapshots.fetch_add(1, Ordering::Relaxed);
+            proof.metrics.max_snapshot_us.fetch_max(
+                asyncrt::mono_us().saturating_sub(started),
+                Ordering::Relaxed,
+            );
+            if let Some(request) = control {
+                let _ = request.reply.send(());
+            }
+            retained = work.base_end;
+            checkpoint = retained;
+            continue;
+        }
+        if durable.0 - retained.0 >= ADVANCE_BYTES.min(work.limits.wal_bytes / 4) {
             (work, _) = work.command(Command::Advance { through: durable }).await?;
             retained = durable;
-            if let Err(mpsc::error::TrySendError::Closed(_)) = sync.try_send(()) {
+            if let Err(mpsc::error::TrySendError::Closed(_)) =
+                sync.try_send(maintenance::Request::Flush)
+            {
                 bail!("PostgreSQL file pre-sync failed")
             }
         }
         let bytes = durable.0 - checkpoint.0;
-        if bytes >= CHECKPOINT_BYTES && (queue.is_empty() || bytes >= 2 * CHECKPOINT_BYTES) {
+        if control.is_some()
+            || (bytes >= CHECKPOINT_BYTES && (queue.is_empty() || bytes >= 2 * CHECKPOINT_BYTES))
+        {
+            let started = asyncrt::mono_us();
             (work, _) = work.command(Command::Checkpoint).await?;
             checkpoint = durable;
+            proof.metrics.checkpoints.fetch_add(1, Ordering::Relaxed);
+            proof.metrics.max_checkpoint_us.fetch_max(
+                asyncrt::mono_us().saturating_sub(started),
+                Ordering::Relaxed,
+            );
+            if let Some(request) = control {
+                let _ = request.reply.send(());
+            }
         }
     }
     queue.close();
@@ -368,6 +635,7 @@ async fn serve(
             .send(Err(anyhow!("PGlite activation closing before admission")));
     }
     asyncrt::blocking(move || {
+        drop(work.replica.take());
         let answer = work.db.call(Command::Shutdown);
         drop(work);
         answer
@@ -389,7 +657,12 @@ mod tests {
                 let client = Client {
                     queue,
                     proof: Arc::new(Proof {
-                        ticket: AtomicU64::new(0),
+                        metrics: Arc::default(),
+                        limits: Default::default(),
+                        ticket: Arc::default(),
+                        replication: None,
+                        peer: Mutex::default(),
+                        changed: Default::default(),
                         admission: Arc::default(),
                         stopped: AtomicBool::new(false),
                     }),

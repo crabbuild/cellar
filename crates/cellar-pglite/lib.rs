@@ -3,6 +3,8 @@
 //! Owned protocol shared by the Cellar host and the private PostgreSQL helper.
 
 mod frame;
+#[cfg(unix)]
+pub mod limits;
 mod value;
 pub mod wal;
 
@@ -58,6 +60,11 @@ pub enum Command {
     Advance {
         through: Lsn,
     },
+    FlushBuffers {
+        pages: u16,
+        budget_us: u16,
+    },
+    Materialize,
     Checkpoint,
     Shutdown,
 }
@@ -106,17 +113,34 @@ pub enum Outcome {
     Advanced {
         through: Lsn,
     },
+    Flushed {
+        pages: u16,
+        remaining: u16,
+    },
+    Page {
+        index: u32,
+    },
+    Materialized,
     Checkpointed,
     Closed,
     /// Nothing was dispatched or rollback was positively established.
     Refused {
         code: String,
         message: String,
+        /// The transaction rolled back but its physical WAL or relation
+        /// growth requires rebuilding from the last published prefix.
+        rebuild: bool,
     },
 }
 
 #[cfg(unix)]
 pub mod process;
+
+#[cfg(unix)]
+pub mod paging;
+
+#[cfg(unix)]
+pub mod standby;
 
 #[cfg(unix)]
 pub mod archive;

@@ -3,7 +3,7 @@
 //! The native role enforces object privileges. A separate syntax allowlist
 //! limits session state and utility commands before PostgreSQL parses SQL.
 
-use super::{native::Backend, protocol::Failure};
+use super::{budget::Budget, native::Backend, protocol::Failure};
 use anyhow::{bail, ensure, Result};
 use cellar_pglite::{
     Outcome, Query, ResultSet, Statement, Value, MAX_FRAME, MAX_ROWS, MAX_SQL_BYTES, MAX_STATEMENTS,
@@ -24,7 +24,13 @@ fn validate(sql: &str, read_only: bool) -> Result<()> {
     let allowed = match statement {
         Ast::Query(_) => true,
         _ if read_only => false,
-        Ast::Insert(_) | Ast::Update(_) | Ast::Delete(_) | Ast::CreateIndex(_) => true,
+        Ast::Insert(_)
+        | Ast::Update(_)
+        | Ast::Delete(_)
+        | Ast::CreateIndex(_)
+        | Ast::Merge(_)
+        | Ast::Truncate(_) => true,
+        Ast::CreateView(view) => !view.temporary && !view.materialized,
         Ast::CreateTable(table) => {
             !table.temporary
                 && !table.external
@@ -44,7 +50,7 @@ fn validate(sql: &str, read_only: bool) -> Result<()> {
             )
         }),
         Ast::Drop {
-            object_type: ObjectType::Table | ObjectType::Index,
+            object_type: ObjectType::Table | ObjectType::Index | ObjectType::View,
             temporary: false,
             ..
         } => true,
@@ -165,22 +171,34 @@ fn run(db: &mut Backend, q: &Query, migration: Option<String>) -> Result<Vec<Res
 
 /// Once COMMIT has been submitted, errors propagate out of the process.
 /// Only a confirmed rollback is safe to report as a refusal.
-pub fn transaction(db: &mut Backend, q: Query, migration: Option<String>) -> Result<Outcome> {
+pub fn transaction(
+    db: &mut Backend,
+    budget: &Budget,
+    q: Query,
+    migration: Option<String>,
+) -> Result<Outcome> {
     db.control(if q.read_only {
         "BEGIN READ ONLY"
     } else {
         "BEGIN"
     })?;
-    match run(db, &q, migration) {
+    let result = run(db, &q, migration).and_then(|results| {
+        if !q.read_only {
+            budget.check_write(db)?;
+        }
+        Ok(results)
+    });
+    match result {
         Ok(results) => {
             ensure!(
                 db.control("COMMIT")?.command == "COMMIT",
                 "unexpected commit response"
             );
-            Ok(Outcome::Applied {
-                position: super::position(db)?,
-                results,
-            })
+            let position = super::position(db)?;
+            if !q.read_only {
+                budget.check_flush(position.flushed)?;
+            }
+            Ok(Outcome::Applied { position, results })
         }
         Err(e) => {
             ensure!(
@@ -191,7 +209,12 @@ pub fn transaction(db: &mut Backend, q: Query, migration: Option<String>) -> Res
                 .downcast_ref::<Failure>()
                 .map_or("SQL_ERROR", |f| &f.code)
                 .to_owned();
+            // PostgreSQL can retain uncommitted WAL, or empty relation
+            // pages, even after a confirmed rollback. Fence that working
+            // copy so another transaction cannot carry it into the archive.
+            let rebuild = !q.read_only && budget.check_write(db).is_err();
             Ok(Outcome::Refused {
+                rebuild,
                 code,
                 message: e.to_string(),
             })
@@ -248,11 +271,17 @@ fn split_script(source: &str) -> Result<Vec<Statement>> {
     Ok(statements)
 }
 
-pub fn script(db: &mut Backend, migration: Option<String>, source: &str) -> Result<Outcome> {
+pub fn script(
+    db: &mut Backend,
+    budget: &Budget,
+    migration: Option<String>,
+    source: &str,
+) -> Result<Outcome> {
     let statements = match split_script(source) {
         Ok(statements) => statements,
         Err(e) => {
             return Ok(Outcome::Refused {
+                rebuild: false,
                 code: "SQL_ERROR".into(),
                 message: e.to_string(),
             })
@@ -260,6 +289,7 @@ pub fn script(db: &mut Backend, migration: Option<String>, source: &str) -> Resu
     };
     transaction(
         db,
+        budget,
         Query {
             statements,
             read_only: false,

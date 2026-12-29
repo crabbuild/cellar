@@ -21,7 +21,7 @@ test = false
 
 [features]
 default = []
-native = ["dep:bytes", "dep:postgres-protocol", "dep:fallible-iterator",
+native = ["dep:cc", "dep:bytes", "dep:postgres-protocol", "dep:fallible-iterator",
     "dep:sqlparser", "dep:tar", "dep:ruzstd",
     "dep:pglite-rs-lib-aarch64-apple-darwin", "dep:pglite-rs-lib-x86_64-apple-darwin",
     "dep:pglite-rs-lib-aarch64-unknown-linux-gnu", "dep:pglite-rs-lib-x86_64-unknown-linux-gnu"]
@@ -39,6 +39,7 @@ sqlparser = { workspace = true, optional = true }
 tar = { workspace = true, optional = true }
 
 [build-dependencies]
+cc = { workspace = true, optional = true }
 ruzstd = { workspace = true, optional = true }
 serde_json.workspace = true
 

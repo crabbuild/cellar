@@ -36,6 +36,16 @@ impl Admission {
         })
     }
 
+    pub fn oldest_ms(&self, now: u64) -> Option<u64> {
+        self.0
+            .lock()
+            .expect("PGlite admission poisoned")
+            .iter()
+            .flatten()
+            .min()
+            .map(|at| now.saturating_sub(*at))
+    }
+
     pub fn may_sync(&self, now: u64) -> bool {
         self.0
             .lock()

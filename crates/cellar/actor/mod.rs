@@ -4325,18 +4325,9 @@ impl Actor {
                         // core acks only if the position covers this write,
                         // and decides per source whether ownership
                         // verification must run first (Effect::VerifyOwnership).
-                        let reached = match protected {
-                            Some(manager) => {
-                                manager
-                                    .replication()
-                                    .protected_output(manager.clone(), &cell, epoch, position)
-                                    .await
-                            }
-                            None => runtime
-                                .await_durable(&cell, epoch, position)
-                                .await
-                                .map(|(value, source)| (value, source, None)),
-                        };
+                        let reached = runtime
+                            .output_proof(protected, &cell, epoch, position)
+                            .await;
                         let (result, source) = match reached {
                             Ok((durable, source, Some(proof))) => {
                                 let mut completed = CompletedEffect::plain(Event::DurableReached {
