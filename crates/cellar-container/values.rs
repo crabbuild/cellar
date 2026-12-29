@@ -153,7 +153,7 @@ mod tests {
         for pos in [
             0, 4092, 4093, 4094, 4095, 4096, 8190, 8191, 8192, 8197, 8198, 8199,
         ] {
-            for byte in [b'=', b'!', b' ', b'/', b'Z', b'\n'] {
+            for byte in *b"=! /Z\n" {
                 bytes[pos] = byte;
                 let text = std::str::from_utf8(&bytes).unwrap();
                 for len in [4096, 4097, 4100, 8192, 8196, 8200] {

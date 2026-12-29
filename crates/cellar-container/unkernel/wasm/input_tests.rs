@@ -582,7 +582,9 @@ fn maximum_read_fits_exactly_and_excess_replies_leave_the_queue_intact() -> Resu
     assert_eq!(replies.len(), 1 << 20);
     assert!(server.feed(&read, &mut replies).is_err());
     assert_eq!(replies.len(), 1 << 20);
-    for reply in replies.chunks_exact(LIMIT) {
+    let (frames, tail) = replies.as_chunks::<LIMIT>();
+    assert!(tail.is_empty());
+    for reply in frames {
         assert_eq!(&reply[..4], &(LIMIT as u32).to_le_bytes());
         assert_eq!(&reply[4..7], &[117, 9, 0]);
         assert_eq!(&reply[7..11], &((LIMIT - 11) as u32).to_le_bytes());
