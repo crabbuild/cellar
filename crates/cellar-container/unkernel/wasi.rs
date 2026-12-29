@@ -33,7 +33,7 @@ impl WasiRuntime {
             Validation
         );
         let mut load = false;
-        for header in binary[phoff..].chunks_exact(56).take(count) {
+        for header in &binary[phoff..].as_chunks::<56>().0[..count] {
             let kind = u32::from_le_bytes(header[..4].try_into()?);
             ensure!(kind != 3, "iwasm requires a dynamic loader");
             load |= kind == 1;

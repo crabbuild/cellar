@@ -84,7 +84,7 @@ impl Tunnel {
                 let read = reader.read_frame(&mut no_reply);
                 tokio::pin!(read);
                 let frame = loop {
-                    tokio::select! {
+                    cellar::asyncrt::select! {
                         frame = &mut read => break frame?,
                         data = send.recv(), if datagram || available > 0 => {
                             let Some(data) = data else {
