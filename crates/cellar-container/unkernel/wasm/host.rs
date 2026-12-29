@@ -72,10 +72,33 @@ pub(super) fn read_into(m: &SharedMemory, p: usize, bytes: &mut [u8]) -> Result<
 }
 
 pub(super) fn put(m: &SharedMemory, p: usize, data: &[u8]) -> Result<()> {
-    for (dst, b) in region(m, p, data.len())?.iter().zip(data) {
+    store(region(m, p, data.len())?, data);
+    Ok(())
+}
+
+fn store(dest: &[AtomicU8], data: &[u8]) {
+    debug_assert_eq!(dest.len(), data.len());
+    for (dst, b) in dest.iter().zip(data) {
         dst.store(*b, Ordering::Relaxed);
     }
-    Ok(())
+}
+
+fn put_packet(
+    m: &SharedMemory,
+    dirty: Option<&SharedMemory>,
+    at: usize,
+    limit: usize,
+    packet: &super::vsock::Packet,
+) -> Result<()> {
+    let n = limit.min(packet.len());
+    // Validate the entire destination before writing even the header.
+    // The ABI permits a truncated prefix and returns the full packet length.
+    let dest = region(m, at, n)?;
+    // Two contiguous loops keep a segment check out of each byte store.
+    let (header, payload) = dest.split_at(n.min(packet.header.len()));
+    store(header, &packet.header[..header.len()]);
+    store(payload, &packet.payload[..payload.len()]);
+    super::dirty::mark(dirty, at, n)
 }
 
 impl Host {
@@ -321,7 +344,7 @@ impl Host {
                 if let Some(pkt) = self.bus.pop() {
                     self.vsock_pending = self.bus.len() != 0;
                     if p(0) != 0 {
-                        put(m, p(0), &pkt[..a(1).min(pkt.len())])?;
+                        put_packet(m, flags.as_ref(), p(0), a(1), &pkt)?;
                     }
                     return Ok(pkt.len() as i32);
                 }
@@ -498,6 +521,37 @@ impl Host {
 mod tests {
     use super::*;
     use wasmtime::{Config, Engine, MemoryType};
+
+    #[test]
+    fn packet_prefix_is_checked_before_writing_and_marks_only_touched_pages() -> Result<()> {
+        let engine = Engine::new(Config::new().wasm_threads(true).shared_memory(true))?;
+        let memory = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
+        let dirty = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
+        let packet = super::super::vsock::Packet {
+            header: [9; 44],
+            payload: bytes::Bytes::from_static(b"tail"),
+        };
+        let start = 4096 - 45;
+        for limit in [0, 7, 44, 45, 46, usize::MAX] {
+            put(&memory, start, &[0; 49])?;
+            put(&dirty, 0, &[0; 3])?;
+            put_packet(&memory, Some(&dirty), start, limit, &packet)?;
+            let n = limit.min(48);
+            let mut expected = [0; 49];
+            expected[..n.min(44)].fill(9);
+            if n > 44 {
+                expected[44..n].copy_from_slice(&b"tail"[..n - 44]);
+            }
+            assert_eq!(get::<49>(&memory, start)?, expected);
+            assert_eq!(get::<3>(&dirty, 0)?, [u8::from(n > 0), u8::from(n > 45), 0]);
+        }
+        // A valid header and invalid tail must leave no partial header.
+        let last = memory.data_size() - 44;
+        assert!(put_packet(&memory, Some(&dirty), last, 48, &packet).is_err());
+        assert_eq!(get::<44>(&memory, last)?, [0; 44]);
+        assert_eq!(get::<1>(&dirty, 15)?, [0]);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn polling_stdin_reports_pending_bytes_and_clock_until_read_or_detach() -> Result<()> {
