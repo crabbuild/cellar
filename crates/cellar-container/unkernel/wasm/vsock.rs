@@ -8,7 +8,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         atomic::{AtomicU32, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Mutex, OnceLock,
     },
     time::Duration,
 };
@@ -44,14 +44,45 @@ enum Request {
     Close { graceful: bool },
 }
 
+// CPU 0 can block in guest wait32 or the host's poll_oneoff. Use its
+// interrupt word for both waits so device requests and Linux IPIs reach
+// either one. Only Host::service injects device interrupts.
+#[derive(Clone)]
+struct Interrupt {
+    memory: wasmtime::SharedMemory,
+    word: u64,
+}
+
+type Wake = Arc<OnceLock<Mutex<Option<Interrupt>>>>;
+
+#[derive(Clone)]
+struct Requests {
+    queue: mpsc::Sender<(u32, Request)>,
+    wake: Wake,
+}
+
+impl Requests {
+    fn send(&self, item: (u32, Request)) -> Result<(), mpsc::SendError<(u32, Request)>> {
+        self.queue.send(item)?;
+        if let Some(target) = self.wake.get() {
+            if let Some(irq) = target.lock().unwrap().as_ref() {
+                // No guest memory is changed. A missed notification only
+                // delays the next poll and cannot lose the queued request.
+                let _ = irq.memory.atomic_notify(irq.word, 1);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Client {
-    tx: mpsc::Sender<(u32, Request)>,
+    tx: Requests,
     next: Arc<AtomicU32>,
 }
 
 pub(in crate::unkernel) struct Stream {
-    tx: mpsc::Sender<(u32, Request)>,
+    tx: Requests,
     port: u32,
     rx: channel::UnboundedReceiver<Bytes>,
     data: Bytes,
@@ -139,7 +170,7 @@ impl Drop for Stream {
 }
 
 pub(super) struct Writer {
-    tx: mpsc::Sender<(u32, Request)>,
+    tx: Requests,
     port: u32,
 }
 
@@ -227,6 +258,7 @@ struct Export {
 }
 
 pub(super) struct Bus {
+    wake: Wake,
     export: Option<Export>,
     capture: Option<Capture>,
     cid: u32,
@@ -236,15 +268,38 @@ pub(super) struct Bus {
     packets: VecDeque<Vec<u8>>,
 }
 
+impl Drop for Bus {
+    fn drop(&mut self) {
+        // A retained stream must never pin guest RAM past CPU retirement.
+        if let Some(target) = self.wake.get() {
+            target.lock().unwrap().take();
+        }
+    }
+}
+
 impl Bus {
+    pub(super) fn bind_primary(&self, memory: &wasmtime::SharedMemory, word: usize) {
+        self.wake.get_or_init(|| {
+            Mutex::new(Some(Interrupt {
+                memory: memory.clone(),
+                word: word as u64,
+            }))
+        });
+    }
+
     pub fn new() -> (Client, Self) {
-        let (tx, rx) = mpsc::channel();
+        let (queue, rx) = mpsc::channel();
+        let wake = Wake::default();
         (
             Client {
-                tx,
+                tx: Requests {
+                    queue,
+                    wake: wake.clone(),
+                },
                 next: Arc::new(AtomicU32::new(65536)),
             },
             Self {
+                wake,
                 export: None,
                 capture: None,
                 cid: 0,
@@ -465,6 +520,29 @@ impl Bus {
         self.flush(port)
     }
 
+    fn request(&self, wait: Duration) -> Result<Option<(u32, Request)>> {
+        if wait.is_zero() {
+            return Ok(self.rx.try_recv().ok());
+        }
+        let Some(target) = self.wake.get() else {
+            return Ok(self.rx.recv_timeout(wait).ok());
+        };
+        // Never hold the notification lock across a wait. A pending IPI
+        // already made this word nonzero, so wait32 returns immediately.
+        // A host request can race the transition into wait32. The bounded
+        // timeout ensures forward progress even if its notify came early.
+        let irq = target.lock().unwrap().clone().context("retired CPU")?;
+        match self.rx.try_recv() {
+            Ok(item) => return Ok(Some(item)),
+            Err(mpsc::TryRecvError::Disconnected) => return Ok(None),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        let bound = Duration::from_nanos(super::cpu::MAX_WAIT_NS as u64);
+        irq.memory
+            .atomic_wait32(irq.word, 0, Some(wait.min(bound)))?;
+        Ok(self.rx.try_recv().ok())
+    }
+
     pub fn pump(&mut self, wait: Duration) -> Result<bool> {
         if !self.active() {
             return Ok(false);
@@ -475,11 +553,7 @@ impl Bus {
             Duration::ZERO
         };
         for _ in 0..128 {
-            let req = if wait.is_zero() {
-                self.rx.try_recv().ok()
-            } else {
-                self.rx.recv_timeout(wait).ok()
-            };
+            let req = self.request(wait)?;
             let Some((port, req)) = req else {
                 break;
             };
