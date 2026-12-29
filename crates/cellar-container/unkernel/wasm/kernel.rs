@@ -732,6 +732,39 @@ impl Image {
             ) {
                 continue;
             }
+            // Linux consults the WASI clock on the scheduling path. Typed
+            // imports avoid dynamic Val conversion, string dispatch and a
+            // dirty-memory handle clone on each poll.
+            if name == "clock_time_get" {
+                let ram = memory.clone();
+                linker.func_wrap(
+                    imp.module(),
+                    name,
+                    move |c: Caller<'_, Shared>, clock: i32, _precision: i64, out: i32| {
+                        c.data()
+                            .lock()
+                            .unwrap()
+                            .host
+                            .clock_time_get(&ram, clock as u32, out as u32)
+                            .map_err(|e| wasmtime::format_err!("clock_time_get: {e:#}"))?;
+                        Ok::<_, wasmtime::Error>(0i32)
+                    },
+                )?;
+                continue;
+            }
+            if name == "sched_yield" {
+                let ram = memory.clone();
+                linker.func_wrap(imp.module(), name, move |c: Caller<'_, Shared>| {
+                    c.data()
+                        .lock()
+                        .unwrap()
+                        .host
+                        .service(&ram, std::time::Duration::ZERO)
+                        .map_err(|e| wasmtime::format_err!("sched_yield: {e:#}"))?;
+                    Ok::<_, wasmtime::Error>(0i32)
+                })?;
+                continue;
+            }
             let ty = imp.ty().unwrap_func().clone();
             let wide = matches!(ty.results().next(), Some(ValType::I64));
             #[cfg(feature = "unkernel-kvm")]
