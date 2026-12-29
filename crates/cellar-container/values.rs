@@ -13,6 +13,7 @@ pub(crate) fn binary_len(encoded: &str, limit: usize, message: &'static str) -> 
         encoded.len() <= limit.div_ceil(3).saturating_mul(4),
         message
     );
+
     // End each block on a quartet boundary. Only the final block may be
     // padded, even if a padded prefix would decode successfully by itself.
     const BLOCK: usize = 4096;

@@ -434,6 +434,7 @@ impl Host {
             }
             "poll_oneoff" => {
                 ensure!(a(2) <= 1024, "too many poll subscriptions");
+
                 // hvc_wasm probes fd 0 alongside a zero-duration clock
                 // before reading. The interrupt alone cannot deliver input.
                 enum Watch {
