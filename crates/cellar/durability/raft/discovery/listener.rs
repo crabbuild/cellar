@@ -1,0 +1,388 @@
+// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+//! A foreground, discovery-only owner. All network and polling work is
+//! scoped to run(). A stopped boot stays reserved until explicitly withdrawn.
+use super::{
+    observation::Renewal,
+    supervisor::{renewal_spread_ms, MAX_RENEWALS, WINDOW_MS},
+    *,
+};
+use crate::{
+    asyncrt,
+    raft::fleet_catalog::{FleetCatalog, FleetCatalogError, FleetTrustSnapshot},
+};
+use anyhow::ensure;
+use parking_lot::Mutex;
+use rand::Rng;
+use std::collections::VecDeque;
+use std::time::Duration;
+use tokio::{net::TcpListener, sync::watch};
+
+const READ: Duration = Duration::from_secs(4);
+
+/// A single-use listener for the exact published service boot. This has no
+/// Raft peer, group, capacity, recovery or engine registration authority.
+pub struct FleetDiscoveryListener {
+    catalog: FleetCatalog,
+    local: NodeId,
+    boot: ProposalId,
+    process: ProcessGeneration,
+    options: Mutex<Option<RaftFocaOptions>>,
+    monitor: Monitor,
+    hints: Queue,
+}
+
+impl FleetDiscoveryListener {
+    pub fn new(
+        catalog: &FleetCatalog,
+        node: NodeId,
+        boot: ProposalId,
+        process: ProcessGeneration,
+        options: RaftFocaOptions,
+    ) -> anyhow::Result<Self> {
+        ensure!(
+            options.rotations.is_none(),
+            "replace a service boot through the catalog"
+        );
+        Ok(Self {
+            catalog: catalog.owned_client(catalog.service_domain()),
+            local: node,
+            boot,
+            process,
+            options: Mutex::new(Some(options)),
+            monitor: Monitor::default(),
+            hints: Queue::default(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn monitor(&self) -> Monitor {
+        self.monitor.clone()
+    }
+
+    /// Local observations only. The verification clock belongs to this owner.
+    pub fn page(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Option<RaftDiscoveryPage>> {
+        self.monitor.page(cursor, limit)
+    }
+
+    /// An advisory refresh candidate. Always resolve current authority by ID.
+    pub fn next_refresh(&self) -> Option<NodeId> {
+        self.hints.lock().pop_first()
+    }
+
+    async fn read(
+        &self,
+        previous: Option<&FleetTrustSnapshot>,
+    ) -> Result<Trust, FleetCatalogError> {
+        let checked = asyncrt::mono_ms();
+        let mut cut = self.catalog.base_trust(previous, READ).await?;
+        if let Some(old) = previous {
+            cut.check_successor(old)?;
+        }
+        self.catalog
+            .project_services(self.local, &mut cut, previous, READ)
+            .await?;
+        Ok((checked, cut))
+    }
+
+    fn check<'a>(
+        &self,
+        cut: &'a FleetTrustSnapshot,
+        options: &RaftFocaOptions,
+    ) -> anyhow::Result<&'a str> {
+        let record = cut
+            .services
+            .entries
+            .get(&self.local)
+            .ok_or_else(|| anyhow::anyhow!("missing discovery service publication"))?;
+        ensure!(
+            record.boot == self.boot.bytes()
+                && record.process == self.process.bytes()
+                && record.ad == options.advertise
+                && !cut.revoked(record.ad.certificate)
+                && cut.node(self.local).is_none(),
+            "superseded or revoked discovery service"
+        );
+        Ok(&record.server_name)
+    }
+
+    /// Runs on the catalog execution domain. Signal true or close the channel
+    /// to stop. An invalid binding stops the owner. Publish a new
+    /// boot with a fresh leaf before restarting a retired instance.
+    pub async fn run(&self, stop: watch::Receiver<bool>) -> anyhow::Result<()> {
+        self.start(None, stop).await
+    }
+
+    /// Keep a port bound across publication and startup. The listener must
+    /// match the configured local bind address, including the port.
+    pub async fn run_bound(
+        &self,
+        listener: TcpListener,
+        stop: watch::Receiver<bool>,
+    ) -> anyhow::Result<()> {
+        self.start(Some(listener), stop).await
+    }
+
+    async fn start(
+        &self,
+        bound: Option<TcpListener>,
+        stop: watch::Receiver<bool>,
+    ) -> anyhow::Result<()> {
+        let options = self
+            .options
+            .lock()
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("listener already used"))?;
+        let result = self
+            .catalog
+            .service_domain()
+            .run(self.listen(options, bound, stop))
+            .await?;
+        self.monitor.phase("stopped");
+        self.hints.lock().clear();
+        result
+    }
+
+    async fn listen(
+        &self,
+        options: RaftFocaOptions,
+        bound: Option<TcpListener>,
+        mut stop: watch::Receiver<bool>,
+    ) -> anyhow::Result<()> {
+        if *stop.borrow() || stop.has_changed().is_err() {
+            return Ok(());
+        }
+        let (mut at, mut first) = self.read(None).await?;
+        let name = self.check(&first, &options)?.to_owned();
+        asyncrt::timeout(READ, options.preflight(name))
+            .await
+            .map_err(|_| anyhow::anyhow!("discovery TLS preflight timed out"))??;
+        let listener = match bound {
+            Some(socket) => {
+                ensure!(
+                    socket.local_addr()? == options.bind,
+                    "service discovery bind mismatch"
+                );
+                socket
+            }
+            None => TcpListener::bind(options.bind).await?,
+        };
+        // Binding the port and TLS preflight can consume the entire trust
+        // window under load. Re-read authority before starting any traffic.
+        // The old cut remains the rollback fence, never a source of freshness.
+        if asyncrt::mono_ms().saturating_sub(at) >= 5000 {
+            let refresh = self.read(Some(&first));
+            let (checked, successor) = asyncrt::select! {
+                _ = stop.changed() => return Ok(()),
+                result = refresh => result?,
+            };
+            self.check(&successor, &options)?;
+            ensure!(
+                first.services.entries.get(&self.local)
+                    == successor.services.entries.get(&self.local),
+                "service publication changed during startup"
+            );
+            ensure!(
+                asyncrt::mono_ms().saturating_sub(checked) < 5000,
+                "stale service boot"
+            );
+            at = checked;
+            first = successor;
+        }
+        let (tx, rx) = watch::channel((at, first.clone()));
+        self.monitor
+            .attach(self.local, self.catalog.service_domain(), rx.clone());
+        if options.observe_only {
+            self.monitor.policy(RaftDiscoveryMode::ObserveOnly);
+        }
+        let owner = Service {
+            local: self.local,
+            listener: Some(listener),
+            options,
+            monitor: self.monitor.clone(),
+            hints: self.hints.clone(),
+            revision: first.revision(),
+        };
+        let mut current = first;
+        let mut renewals = VecDeque::<u64>::new();
+        loop {
+            if *stop.borrow() || stop.has_changed().is_err() {
+                return Ok(());
+            }
+            let result = self
+                .serve(&owner, &mut current, &tx, rx.clone(), stop.clone())
+                .await;
+            let cause = match result {
+                Ok(()) => return Ok(()),
+                Err(error) => match error.downcast_ref::<Renewal>() {
+                    Some(cause) => *cause,
+                    None => return Err(error),
+                },
+            };
+            self.monitor.phase("renewing");
+            self.hints.lock().clear();
+            let now = asyncrt::mono_ms();
+            while renewals
+                .front()
+                .is_some_and(|at| now.saturating_sub(*at) >= WINDOW_MS)
+            {
+                renewals.pop_front();
+            }
+            let not_before = if renewals.len() >= MAX_RENEWALS {
+                renewals[0].saturating_add(WINDOW_MS)
+            } else {
+                0
+            };
+            let Some((checked, cut)) = self
+                .rejoin(&owner.options, &current, cause, not_before, &mut stop)
+                .await?
+            else {
+                return Ok(());
+            };
+            current = cut.clone();
+            tx.send_replace((checked, cut));
+            renewals.push_back(asyncrt::mono_ms());
+            self.monitor.renewed(cause);
+        }
+    }
+
+    async fn serve(
+        &self,
+        owner: &Service,
+        current: &mut FleetTrustSnapshot,
+        tx: &watch::Sender<Trust>,
+        rx: watch::Receiver<Trust>,
+        mut stop: watch::Receiver<bool>,
+    ) -> anyhow::Result<()> {
+        let run = owner.run(rx, stop.clone());
+        let poll = async {
+            loop {
+                if *stop.borrow() {
+                    return Ok(());
+                }
+                asyncrt::select! {
+                    _ = stop.changed() => return Ok(()),
+                    _ = asyncrt::sleep(Duration::from_millis(500)) => (),
+                }
+                let (checked, cut) = match self.read(Some(current)).await {
+                    Ok(next) => next,
+                    Err(
+                        FleetCatalogError::Overloaded
+                        | FleetCatalogError::Unconfirmed
+                        | FleetCatalogError::Storage(_),
+                    ) => continue,
+                    Err(e) => return Err(anyhow::Error::from(e)),
+                };
+                self.check(&cut, &owner.options)?;
+                *current = cut.clone();
+                tx.send_replace((checked, cut));
+            }
+        };
+        asyncrt::select! {
+            result = run => result,
+            result = poll => result,
+        }
+    }
+
+    // The retired Foca instance and all its in-flight requests are gone.
+    // Keep the bound port and resume only after reading our own committed
+    // successor. A newer head alone never resolves a lost response.
+    async fn rejoin(
+        &self,
+        options: &RaftFocaOptions,
+        previous: &FleetTrustSnapshot,
+        cause: Renewal,
+        not_before: u64,
+        stop: &mut watch::Receiver<bool>,
+    ) -> anyhow::Result<Option<Trust>> {
+        let generation = previous
+            .services
+            .entries
+            .get(&self.local)
+            .ok_or_else(|| anyhow::anyhow!("missing original service binding"))?
+            .generation;
+        let successor = generation
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("service generation exhausted"))?;
+        let mut rng = asyncrt::rng("service-discovery-rejoin");
+        let spread = renewal_spread_ms(
+            cause,
+            previous.service_count as usize + previous.nodes().len(),
+        );
+        let mut delay = rng.gen_range(1000..=spread);
+        let mut pending: Option<FleetTrustSnapshot> = None;
+        let mut confirmed = None;
+        loop {
+            if *stop.borrow() || stop.has_changed().is_err() {
+                return Ok(None);
+            }
+            delay = delay.max(not_before.saturating_sub(asyncrt::mono_ms()));
+            asyncrt::select! {
+                _ = stop.changed()=>return Ok(None),
+                _ = asyncrt::sleep(Duration::from_millis(delay))=>(),
+            }
+            delay = rng.gen_range(1000..=spread);
+            let (checked, cut) = match self.read(Some(previous)).await {
+                Ok(next) => next,
+                Err(
+                    FleetCatalogError::Overloaded
+                    | FleetCatalogError::Unconfirmed
+                    | FleetCatalogError::Storage(_),
+                ) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            self.check(&cut, options)?;
+            if asyncrt::mono_ms().saturating_sub(checked) >= 5000 {
+                continue;
+            }
+            let observed = cut.services.entries[&self.local].generation;
+            if let Some(revision) = confirmed {
+                ensure!(
+                    cut.revision() >= revision && observed == successor,
+                    "unconfirmed service successor"
+                );
+                return Ok(Some((checked, cut)));
+            }
+            if observed == generation {
+                if cut.disruption_held {
+                    continue;
+                }
+                // An intervening commit still carrying the old generation
+                // proves an earlier CAS could no longer win at that revision.
+                pending = Some(cut);
+            } else {
+                ensure!(observed == successor, "unexpected service generation");
+            }
+            let request = pending
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("foreign service successor"))?;
+            match self
+                .catalog
+                .renew_service(
+                    request,
+                    self.local,
+                    options,
+                    || *stop.borrow() || stop.has_changed().is_err(),
+                    READ,
+                )
+                .await
+            {
+                Ok(at) => {
+                    confirmed = Some(at);
+                    delay = 0;
+                }
+                Err(FleetCatalogError::Conflict) if observed == generation => (),
+                Err(
+                    FleetCatalogError::Overloaded
+                    | FleetCatalogError::Unconfirmed
+                    | FleetCatalogError::Storage(_),
+                ) => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}

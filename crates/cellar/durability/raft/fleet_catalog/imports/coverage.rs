@@ -195,13 +195,9 @@ impl FleetCatalog {
                             {
                                 return Err(FleetCatalogError::Corrupt("import witness voters"));
                             }
-                            let record = self
-                                .node_records(snapshot)
-                                .await?
-                                .into_iter()
-                                .find(|n| n.node == voter.node)
-                                .ok_or(FleetCatalogError::Conflict)?;
-                            let host = self.host_record(snapshot, record)?;
+                            let id = cellar_logic::consensus::NodeId::new(voter.node)
+                                .map_err(|_| FleetCatalogError::Corrupt("import witness node"))?;
+                            let host = self.host_from_record(snapshot, id).await?;
                             if host.disk().bytes() != voter.disk
                                 || host.storage_instance().map(|id| id.bytes())
                                     != Some(voter.instance)

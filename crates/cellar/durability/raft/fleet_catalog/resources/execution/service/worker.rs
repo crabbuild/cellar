@@ -258,7 +258,10 @@ impl MovementServiceWork {
                         .unwrap_or(self.options.interval)
                         .as_millis() as u64
                 }
-                Err(FleetCatalogError::Closed) => return,
+                // A closed dependency (including an evidence callback) does
+                // not establish that our node stopped. Publish the typed
+                // failure and back off. The stop receivers, domain clock
+                // and observer checks remain authoritative for shutdown.
                 Err(error) => {
                     // ObservationTurn owns failed/cancelled health rounds.
                     // Preserve completed samples across unrelated work errors;
@@ -347,6 +350,27 @@ impl MovementServiceWork {
         if self.member_cleanup_only {
             return self.reclamation_round(&cut, &deadline).await.map(|_| ());
         }
+        if cut.disruption_held() || !self.schedule.entries.is_empty() {
+            if let Some(recovery) = &mut self.recovery {
+                let budget = deadline.remaining()? / 4;
+                if budget >= Duration::from_millis(1) {
+                    let probe = Deadline::new(&self.catalog, budget)?;
+                    let result = crate::asyncrt::timeout(
+                        budget,
+                        Box::pin(recovery.check_overlap(
+                            &self.catalog,
+                            &self.observer,
+                            &cut,
+                            &probe,
+                        )),
+                    )
+                    .await;
+                    if !matches!(result, Ok(Ok(()))) {
+                        recovery.detection.invalidate();
+                    }
+                }
+            }
+        }
         let pending = self
             .catalog
             .pending_movements(&cut, deadline.remaining()?)
@@ -367,12 +391,14 @@ impl MovementServiceWork {
             .mono_ms()
             .map_err(|_| FleetCatalogError::Closed)?;
         if let (Some(recovery), Some(topology)) = (&self.recovery, &mut self.topology) {
-            let unavailable = recovery
-                .detection
-                .view(now)
-                .nodes
-                .iter()
-                .any(|node| node.health == FleetNodeHealth::Unavailable);
+            let unavailable = cut.automation_hold().is_some()
+                || recovery.detection.held(now)
+                || recovery
+                    .detection
+                    .view(now)
+                    .nodes
+                    .iter()
+                    .any(|node| node.active && node.health == FleetNodeHealth::Unavailable);
             if topology
                 .yield_for_recovery(
                     &cut,
@@ -426,7 +452,8 @@ impl MovementServiceWork {
                     entry.status.needs_operator = false;
                     entry.next_at = now.saturating_add(self.options.interval.as_millis() as u64);
                 }
-                Err(FleetCatalogError::Closed) => return Err(FleetCatalogError::Closed),
+                // Even a closed evidence source must leave this reservation
+                // visible. Re-read the head and obtain new evidence on retry.
                 Err(error) => {
                     entry.status.consecutive_failures =
                         entry.status.consecutive_failures.saturating_add(1);
@@ -489,10 +516,15 @@ impl MovementServiceWork {
                     .round(&self.catalog, &self.observer, &cut, &deadline)
                     .await?;
             }
+            let held = cut.automation_hold().is_some()
+                || self
+                    .recovery
+                    .as_ref()
+                    .is_some_and(|r| r.detection.held(now));
             if let Some(topology) = self
                 .topology
                 .as_mut()
-                .filter(|_| self.schedule.entries.is_empty())
+                .filter(|_| self.schedule.entries.is_empty() && !held)
             {
                 topology
                     .round(

@@ -59,6 +59,181 @@ pub(super) fn backend<'a>(
         .ok_or_else(RaftFleetFailure::unsupported)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DiscoveryQuery {
+    cursor: Option<String>,
+    limit: Option<usize>,
+}
+
+pub(crate) async fn discovery(
+    State(console): State<Arc<Console>>,
+    Extension(principal): Extension<Principal>,
+    Path(fleet): Path<String>,
+    Query(query): Query<DiscoveryQuery>,
+) -> Result<Response, ApiError> {
+    principal.require(&fleet, Permission::MetadataRead)?;
+    Ok(
+        match backend(&console, &fleet).and_then(|control| {
+            control.discovery(query.cursor.as_deref(), query.limit.unwrap_or(64))
+        }) {
+            Ok(page) => Json(page).into_response(),
+            Err(error) => failure(error),
+        },
+    )
+}
+
+/// Scrape one observer directly. Use scrape-target labels for fleet and zone.
+/// No identities, boot generations or error strings become series labels.
+pub(crate) async fn discovery_metrics(
+    State(console): State<Arc<Console>>,
+    Extension(principal): Extension<Principal>,
+    Path(fleet): Path<String>,
+) -> Result<Response, ApiError> {
+    use std::fmt::Write as _;
+    principal.require(&fleet, Permission::MetadataRead)?;
+    let page = match backend(&console, &fleet).and_then(|control| control.discovery(None, 1)) {
+        Ok(page) => page,
+        Err(error) => return Ok(failure(error)),
+    };
+    let mut text = String::new();
+    let mut metric = |key: &str, kind: &str, value: u64| {
+        let _ = writeln!(
+            text,
+            "# TYPE cellar_raft_discovery_{key} {kind}\ncellar_raft_discovery_{key} {value}"
+        );
+    };
+    use cellar::raft::hosting::RaftDiscoveryMode;
+    metric(
+        "targeted_only",
+        "gauge",
+        u64::from(page.mode == RaftDiscoveryMode::TargetedOnly),
+    );
+    metric(
+        "observe_only",
+        "gauge",
+        u64::from(page.mode == RaftDiscoveryMode::ObserveOnly),
+    );
+    metric(
+        "proposed_refreshes_total",
+        "counter",
+        page.proposed_refreshes,
+    );
+    metric(
+        "suppressed_refreshes_total",
+        "counter",
+        page.suppressed_refreshes,
+    );
+    metric("trust_fresh", "gauge", u64::from(page.fresh));
+    metric("trust_age_milliseconds", "gauge", page.trust_age_ms);
+    metric(
+        "active",
+        "gauge",
+        u64::from(page.fresh && page.phase == "active"),
+    );
+    metric("partition", "gauge", u64::from(page.partition));
+    metric("partitions", "gauge", u64::from(page.partitions));
+    metric(
+        "remote_participants",
+        "gauge",
+        page.remote_participants as u64,
+    );
+    metric("eligible_peers", "gauge", page.eligible_peers as u64);
+    metric(
+        "revoked",
+        "gauge",
+        u64::from(page.fresh && page.phase == "revoked"),
+    );
+    metric("revoked_peers", "gauge", page.revoked_peers as u64);
+    metric("observed_peers", "gauge", page.observed_peers as u64);
+    metric(
+        "recent_exchange",
+        "gauge",
+        u64::from(page.exchange_age_ms.is_some_and(|age| age <= 30_000)),
+    );
+    if let Some(rollout) = page.rollout {
+        metric("rollout_participants", "gauge", rollout.participants as u64);
+        metric(
+            "rollout_overlap_ready",
+            "gauge",
+            rollout.overlap_ready as u64,
+        );
+        metric("rollout_leaves_ready", "gauge", rollout.leaves_ready as u64);
+        metric("rollout_retired", "gauge", rollout.retired as u64);
+    }
+    metric("rollout_steps_total", "counter", page.rollout_steps);
+    metric("renewals_total", "counter", page.renewals);
+    metric(
+        "automatic_renewals_total",
+        "counter",
+        page.automatic_renewals,
+    );
+    metric(
+        "failed_connections_total",
+        "counter",
+        page.failed_connections,
+    );
+    let failures = page.connection_failures;
+    metric("inbound_errors_total", "counter", failures.inbound_errors);
+    metric(
+        "inbound_timeouts_total",
+        "counter",
+        failures.inbound_timeouts,
+    );
+    metric("outbound_errors_total", "counter", failures.outbound_errors);
+    metric(
+        "outbound_timeouts_total",
+        "counter",
+        failures.outbound_timeouts,
+    );
+    metric("rejected_frames_total", "counter", page.rejected_frames);
+    metric("dropped_frames_total", "counter", page.dropped_frames);
+    Ok((
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        text,
+    )
+        .into_response())
+}
+
+/// Scrape the catalog independently of any local discovery observer. A failed
+/// read must fail the scrape so an outage cannot look like a cleared hold.
+pub(crate) async fn status_metrics(
+    State(console): State<Arc<Console>>,
+    Extension(principal): Extension<Principal>,
+    Path(fleet): Path<String>,
+) -> Result<Response, ApiError> {
+    principal.require(&fleet, Permission::MetadataRead)?;
+    let control = match backend(&console, &fleet) {
+        Ok(control) => control,
+        Err(error) => return Ok(failure(error)),
+    };
+    let status = match control.status(TIMEOUT).await {
+        Ok(status) => status,
+        Err(error) => return Ok(failure(error)),
+    };
+    let held = u8::from(status.automation_hold.is_some());
+    let pending = u8::from(
+        status
+            .automation_hold
+            .is_some_and(|h| h.reviewed_revision.is_none()),
+    );
+    let text = format!(
+        "# TYPE cellar_raft_automation_held gauge\ncellar_raft_automation_held {held}\n\
+         # TYPE cellar_raft_automation_review_pending gauge\ncellar_raft_automation_review_pending {pending}\n"
+    );
+    Ok((
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        text,
+    )
+        .into_response())
+}
+
 pub(crate) async fn status(
     State(console): State<Arc<Console>>,
     Extension(principal): Extension<Principal>,
@@ -897,4 +1072,46 @@ pub(super) fn finish_with_status<T: serde::Serialize>(
         Ok(value) => (StatusCode::ACCEPTED, Json(value)).into_response(),
         Err(error) => failure(error),
     })
+}
+
+pub(crate) async fn review_hold(
+    State(console): State<Arc<Console>>,
+    Extension(principal): Extension<Principal>,
+    Path(fleet): Path<String>,
+    body: Result<Json<cellar::fleet::management::RaftFleetAutomationReview>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    principal.require(&fleet, Permission::FleetTopology)?;
+    let Ok(Json(request)) = body else {
+        return Ok(failure(RaftFleetFailure::invalid(
+            "invalid automation review",
+        )));
+    };
+    if let Err(error) = request.validate() {
+        return Ok(failure(error));
+    }
+    let Ok(bytes) = serde_json::to_vec(&request) else {
+        return Ok(failure(RaftFleetFailure::invalid(
+            "invalid automation review",
+        )));
+    };
+    let mut audit = match console.audit.begin(
+        &format!("raft-{}-{}", request.catalog_id, request.request_id),
+        &fleet,
+        &principal.id,
+        &format!("raft/automation-hold/{}", request.hold_id),
+        "raft_automation_review",
+        &hex_digest(&bytes),
+    ) {
+        Ok(value) => value,
+        Err(error) => return Ok(audit_failure(error)),
+    };
+    let result = match backend(&console, &fleet) {
+        Ok(control) => {
+            control
+                .review_automation_hold(&principal.id, request, TIMEOUT)
+                .await
+        }
+        Err(error) => Err(error),
+    };
+    finish(&console, &mut audit, result)
 }

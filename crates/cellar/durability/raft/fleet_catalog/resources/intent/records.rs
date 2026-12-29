@@ -12,7 +12,7 @@ pub(super) struct Definition {
 
 impl Definition {
     pub fn new(keep: &BTreeSet<NodeId>, policy: &FleetTopologyPolicy) -> Result<Self> {
-        if !(4..=64).contains(&keep.len())
+        if !(4..=cellar_logic::raft_fleet::MAX_FLEET_NODES).contains(&keep.len())
             || policy.revision == 0
             || !(1..=50_000_000).contains(&policy.max_work)
         {
@@ -53,7 +53,7 @@ pub(super) struct Policy {
 
 impl Policy {
     pub fn bytes(&self) -> Result<Vec<u8>> {
-        encode(POLICY_KIND, self, 4096)
+        encode(POLICY_KIND, self, PAGE_LIMIT)
     }
 
     pub fn validate(&self, catalog: &FleetCatalog) -> Result<()> {
@@ -152,7 +152,7 @@ impl FleetCatalog {
             .read::<Policy>(
                 &format!("topology-policies/{}", hex::encode(digest)),
                 POLICY_KIND,
-                4096,
+                PAGE_LIMIT,
             )
             .await?
             .ok_or(FleetCatalogError::Corrupt("missing topology policy"))?;
@@ -174,12 +174,10 @@ impl FleetCatalog {
         else {
             return Ok(None);
         };
-        let policy: Policy = decode(POLICY_KIND, &bytes, 4096)?;
-        policy.validate(self)?;
-        if self.read_intent_policy(hash(&bytes)).await? != policy {
-            return Err(FleetCatalogError::Corrupt("topology policy projection"));
-        }
-        Ok(Some(policy))
+        let digest = bytes
+            .try_into()
+            .map_err(|_| FleetCatalogError::Corrupt("topology policy projection"))?;
+        Ok(Some(self.read_intent_policy(digest).await?))
     }
 
     pub(super) async fn intent_record(
@@ -202,7 +200,7 @@ impl FleetCatalog {
             .read::<Canonical>(
                 &format!("topology-requests/{}", hex::encode(operation)),
                 REQUEST_KIND,
-                4096,
+                PAGE_LIMIT,
             )
             .await?
             .ok_or(FleetCatalogError::Corrupt("missing topology request"))?
@@ -238,7 +236,7 @@ impl FleetCatalog {
                 FleetChange {
                     table: FleetTable::Policy,
                     key: POLICY_KEY.into(),
-                    value: Some(canonical.desired.bytes()?),
+                    value: Some(record.desired.to_vec()),
                 },
                 active_change(Some(operation)),
             ],
@@ -324,4 +322,32 @@ impl FleetCatalog {
             last_superseded_admission: record.last_superseded_admission,
         })
     }
+}
+
+#[test]
+fn thousand_node_policy_round_trips_outside_the_projection() {
+    let keep = (1..=1000u128)
+        .map(|n| NodeId::new(n.to_be_bytes()).unwrap())
+        .collect();
+    let definition = Definition::new(
+        &keep,
+        &FleetTopologyPolicy {
+            revision: 1,
+            distinct_regions: false,
+            distinct_zones: true,
+            max_work: 50_000_000,
+        },
+    )
+    .unwrap();
+    let policy = Policy {
+        format: 1,
+        catalog: [1; 32],
+        operation: [2; 16],
+        definition,
+    };
+    let encoded = policy.bytes().unwrap();
+    assert!(encoded.len() > 4096 && encoded.len() < PAGE_LIMIT);
+    let decoded: Policy = decode(POLICY_KIND, &encoded, PAGE_LIMIT).unwrap();
+    assert_eq!(decoded.definition.nodes().unwrap(), keep);
+    assert_eq!(hash(&decoded.bytes().unwrap()), hash(&encoded));
 }

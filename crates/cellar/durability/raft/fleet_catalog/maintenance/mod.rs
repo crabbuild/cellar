@@ -189,7 +189,10 @@ impl FleetCatalog {
                 .run(Box::pin(self.check_inventory_inner(snapshot, namespaces)))
                 .await
                 .map_err(|_| FleetCatalogError::Closed)??;
-            let mut node = self.host_from_record(snapshot, request.node).await?.record;
+            let mut node = self
+                .host_from_record(snapshot, request.node)
+                .await?
+                .into_record();
             if node.boot.as_ref().map(|b| b.process) != Some(request.expected_process.bytes()) {
                 return Err(FleetCatalogError::Conflict);
             }

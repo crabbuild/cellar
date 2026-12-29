@@ -4,7 +4,6 @@
 use super::super::histories::validate_request;
 use super::super::nodes::{NodeRecord, NODE_KIND};
 use super::*;
-use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::inspection::InspectionError;
 use serde::Deserialize;
 
@@ -297,6 +296,36 @@ impl FleetEvacuationVerification {
 }
 
 impl FleetCatalog {
+    // Only an owned release can retire a roster slot. A generic write of
+    // Removed, a stop, or the temporary isolation of a voter never qualifies.
+    pub(in crate::raft::fleet_catalog) fn terminal_roster_release(
+        &self,
+        mutation: &FleetMutation,
+        release: Option<[u8; 32]>,
+    ) -> Result<Option<NodeRecord>> {
+        let Some(slot) = release else { return Ok(None) };
+        let Some(receipt) = mutation
+            .changes
+            .iter()
+            .find(|c| c.table == FleetTable::Operations && c.key == key(mutation.operation))
+        else {
+            return Ok(None);
+        };
+        let record: Record = decode(
+            KIND,
+            receipt
+                .value
+                .as_deref()
+                .ok_or(FleetCatalogError::Conflict)?,
+            LIMIT,
+        )?;
+        record.validate(self)?;
+        if record.disruption != slot || record.mutation()? != *mutation {
+            return Err(FleetCatalogError::Conflict);
+        }
+        Ok(Some(record.node))
+    }
+
     /// Read a journal-confirmed joined removal, without re-running or granting
     /// current physical proof. No tombstone permits deletion or identity reuse.
     pub async fn removal_receipt(
@@ -532,66 +561,23 @@ impl FleetCatalog {
         let candidate = verification
             .publish_candidate(deadline.remaining()?)
             .await?;
-        verification.oldest_sample = match survivors::refresh_terminal(
-            verification,
-            &candidate.candidate,
-            &deadline,
-        )
-        .await
-        {
-            Ok(sampled) => sampled,
-            Err(error) => return FleetRemovalAttempt::preflight_failure(error),
-        };
-        // Archive work can outlast a health sample. Reprobe every survivor
-        // process immediately before the terminal turn, including a controller
-        // that also owns one of the surviving replicas.
-        if let Some(observer) = &verification.observer {
-            let local = RaftCellsOperator::new(observer)
-                .observe_node(deadline.remaining()?)
-                .await
-                .map_err(|_| FleetCatalogError::Unconfirmed)?;
-            for node in &verification.survivor_nodes {
-                let target = self
-                    .run(deadline.remaining()?, self.host_from(snapshot, *node))
-                    .await?;
-                let view = if *node == local.node.identity.node {
-                    local.clone()
-                } else {
-                    match RaftCellsOperator::new(observer)
-                        .inspect_peer_node(*node, snapshot.revision(), deadline.remaining()?)
-                        .await
-                    {
-                        Ok(observation) => observation.view,
-                        Err(error) => {
-                            return FleetRemovalAttempt::preflight_failure(
-                                FleetCatalogError::Observation(error),
-                            );
-                        }
-                    }
-                };
-                let current = view
-                    .current_enrollment
-                    .as_ref()
-                    .ok_or(FleetCatalogError::Unconfirmed)?;
-                if target.state() != FleetNodeState::Active
-                    || view.fleet_boot.as_ref()
-                        != Some(&target.record.boot_binding(self.birth_owner()?.catalog)?)
-                    || view.node.identity.node != target.node()
-                    || view.node.identity.disk != target.disk()
-                    || Some(view.node.storage_instance) != target.storage_instance()
-                    || current.fleet != target.fleet()
-                    || current.epoch != target.epoch()
-                    || current.state != FleetNodeState::Active
-                    || current.physical_host != target.physical_host()
-                    || current.capability_digest != target.capability_digest()
-                    || current.revision < snapshot.revision()
-                    || view
-                        .fleet_trust_revision
-                        .is_none_or(|cut| cut < snapshot.revision())
-                {
-                    return Err(FleetCatalogError::Unconfirmed);
-                }
-            }
+        // Complete the two-way scan before starting the proof clock. The
+        // same overall deadline covers preparation, all probes and commit.
+        // Recheck the fleet token and directory heads after physical work.
+        verification.book.basis.check(self, snapshot)?;
+        let inventory = self
+            .check_inventory(snapshot, namespaces, deadline.remaining()?)
+            .await?;
+        if inventory.directory_digest != verification.book.basis.directory_digest {
+            return Err(FleetCatalogError::Conflict);
+        }
+        verification.oldest_sample =
+            match refresh::refresh_terminal(verification, &candidate, &deadline).await {
+                Ok(sampled) => sampled,
+                Err(error) => return FleetRemovalAttempt::preflight_failure(error),
+            };
+        if let Err(error) = refresh::reprobe_survivors(verification, snapshot, &deadline).await {
+            return FleetRemovalAttempt::preflight_failure(error);
         }
         self.run(deadline.remaining()?, async {
             let current = self.inner.current().await?;
@@ -606,11 +592,6 @@ impl FleetCatalog {
                 .mono_ms()
                 .map_err(|_| FleetCatalogError::Closed)?;
             verification.check_terminal_freshness(now)?;
-            self.inner
-                .domain
-                .run(Box::pin(self.check_inventory_inner(snapshot, namespaces)))
-                .await
-                .map_err(|_| FleetCatalogError::Closed)??;
             let fence = self.stop_record(snapshot, request.operation).await?;
             if verification.book.basis.finalization != Some(fence.request.id) {
                 return Err(FleetCatalogError::Conflict);
@@ -635,6 +616,8 @@ impl FleetCatalog {
                         .digest
                 }
             };
+            self.check_directory_heads(namespaces, inventory.directory_digest)
+                .await?;
             let mut node = fence.node;
             node.complete_removal(request.operation)?;
             let record = Record {

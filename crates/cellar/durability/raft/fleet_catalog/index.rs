@@ -42,6 +42,14 @@ impl Inner {
         Index::new(self).lookup(root, key).await
     }
 
+    pub(super) async fn lookup_many(
+        &self,
+        root: Option<[u8; 32]>,
+        keys: &[&str],
+    ) -> Result<Vec<Option<Vec<u8>>>> {
+        Index::new(self).lookup_many(root, keys).await
+    }
+
     pub(super) fn update<'a>(
         &'a self,
         root: Option<[u8; 32]>,

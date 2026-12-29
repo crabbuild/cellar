@@ -564,9 +564,69 @@
       "category": "Design"
     },
     {
+      "path": "design/multi-raft/discovery-operations.md",
+      "title": "Operating Foca discovery",
+      "summary": "Keep discovery responsive during restarts, overload and credential changes without transferring authority from the catalog or Raft.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design"
+    },
+    {
+      "path": "design/multi-raft/discovery-scale.md",
+      "title": "Discovery at tens of thousands of nodes",
+      "summary": "Locate verified services across a growing fleet without making every observer maintain a live session or gossip record for every registration.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design"
+    },
+    {
+      "path": "design/multi-raft/fleet-control.md",
+      "title": "Fleet control and recovery at scale",
+      "summary": "Repair replicas and finish removals while keeping every fence and unresolved operation intact during a second failure.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design"
+    },
+    {
       "path": "design/multi-raft/fleet-operations.md",
       "title": "Raft fleet operations",
       "summary": "Add, maintain and remove the nodes of a Raft fleet while every group keeps its quorum.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design"
+    },
+    {
+      "path": "design/multi-raft/fleet-scale.md",
+      "title": "Scaling a Multi-Raft fleet",
+      "summary": "Spread independent three-voter groups across storage hosts using Foca for discovery, a paged catalog for placement and Raft for quorum durability.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design"
+    },
+    {
+      "path": "design/multi-raft/gossip-discovery.md",
+      "title": "Foca discovery for managed Raft fleets",
+      "summary": "Use Foca to find changed endpoints while keeping boot authorization in the catalog and voting authority in each Raft group.",
       "roles": [
         "builder",
         "platform",
@@ -600,9 +660,33 @@
       "category": "Design"
     },
     {
+      "path": "design/multi-raft/quorum-operations.md",
+      "title": "Operating a Multi-Raft quorum fleet",
+      "summary": "Let operators distinguish discovery faults from lost quorum, roll compatible releases and resume a large recovery after interruption.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design"
+    },
+    {
       "path": "design/multi-raft/recovery.md",
       "title": "Recovery of cell groups",
       "summary": "Know which losses a cell group repairs by itself, and how to restore it when the majority is gone for good.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design"
+    },
+    {
+      "path": "design/multi-raft/service-listeners.md",
+      "title": "Service-only Foca listeners",
+      "summary": "Let provisioned applications discover one another without becoming storage hosts.",
       "roles": [
         "builder",
         "platform",

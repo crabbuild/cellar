@@ -93,6 +93,10 @@ enum Command {
     StableAdmit {
         request: RaftFleetStableRecoveryRequest,
     },
+    StableEscalate {
+        evacuation_operation: String,
+        request: RaftFleetStableRecoveryRequest,
+    },
     StableBasis {
         operation: String,
     },
@@ -419,6 +423,20 @@ async fn execute(
         Command::StableAdmit { request } => Ok(serde_json::to_value(
             control
                 .admit_stable_recovery(&config.principal, namespace, request, turn.remaining()?)
+                .await?,
+        )?),
+        Command::StableEscalate {
+            evacuation_operation,
+            request,
+        } => Ok(serde_json::to_value(
+            control
+                .escalate_stable_recovery(
+                    &config.principal,
+                    namespace,
+                    evacuation_operation,
+                    request,
+                    turn.remaining()?,
+                )
                 .await?,
         )?),
         Command::StableBasis { operation } => Ok(serde_json::to_value(
@@ -794,7 +812,8 @@ async fn execute(
                 .await?;
             Ok(
                 json!({"retired_histories":progress.retired_histories, "total_histories":progress.total_histories,
-                "applied_revision":progress.applied_revision, "fleet_slot_released":progress.fleet_slot_released}),
+                "applied_revision":progress.applied_revision, "fleet_slot_released":progress.fleet_slot_released,
+                "resumed_evacuation":progress.resumed_evacuation.map(hex::encode)}),
             )
         }
     }

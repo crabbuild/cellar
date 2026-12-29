@@ -84,6 +84,9 @@ pub struct RaftFleetStableRecoverySources {
 #[serde(deny_unknown_fields)]
 pub struct RaftFleetStableRecoveryAdmission {
     pub request: RaftFleetStableRecoveryRequest,
+    /// Present only when this operation temporarily owns an evacuation slot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evacuation_operation: Option<String>,
     /// Rooted admission record digest, bound into every later stage.
     pub admission_digest: String,
     /// Revision that applied this request, including on exact replay.
@@ -96,6 +99,9 @@ pub struct RaftFleetStableRecoveryAdmission {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RaftFleetStableRecoveryBasis {
+    /// The parent operation remains responsible for terminal removal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evacuation_operation: Option<String>,
     pub catalog_id: String,
     pub namespace_id: String,
     pub operation_id: String,
@@ -121,6 +127,7 @@ impl RaftFleetStableRecoveryBasis {
             return Err(FleetCatalogError::Corrupt("stable recovery owner").into());
         };
         Ok(Self {
+            evacuation_operation: observation.evacuation_operation.map(hex::encode),
             catalog_id: catalog.into(),
             namespace_id: namespace.into(),
             operation_id: hex::encode(operation),
@@ -204,6 +211,41 @@ impl RaftFleetControl {
         request: &RaftFleetStableRecoveryRequest,
         timeout: Duration,
     ) -> Result<RaftFleetStableRecoveryAdmission> {
+        self.admit_stable_selection(principal, namespace, request, None, timeout)
+            .await
+    }
+
+    /// Explicitly authorize disaster recovery of stable groups affected by
+    /// an isolated evacuation. Persist both operation IDs before submission.
+    /// The catalog requires confirmed isolation, a matching predecessor and
+    /// no unsettled movement. Retirement hands the slot back to that owner.
+    /// Archive selection, approval and permanent fencing remain separate.
+    pub async fn escalate_stable_recovery(
+        &self,
+        principal: &str,
+        namespace: &str,
+        evacuation_operation: &str,
+        request: &RaftFleetStableRecoveryRequest,
+        timeout: Duration,
+    ) -> Result<RaftFleetStableRecoveryAdmission> {
+        self.admit_stable_selection(
+            principal,
+            namespace,
+            request,
+            Some(records::id(evacuation_operation)?),
+            timeout,
+        )
+        .await
+    }
+
+    async fn admit_stable_selection(
+        &self,
+        principal: &str,
+        namespace: &str,
+        request: &RaftFleetStableRecoveryRequest,
+        predecessor: Option<[u8; 16]>,
+        timeout: Duration,
+    ) -> Result<RaftFleetStableRecoveryAdmission> {
         request.validate(namespace)?;
         self.check_catalog(&request.catalog_id)?;
         let directory = self.managed_namespace(namespace)?;
@@ -227,12 +269,13 @@ impl RaftFleetControl {
                 &identity,
                 directory,
                 &histories,
-                digest(&request.directory_digest)?,
+                (digest(&request.directory_digest)?, predecessor),
                 turn.remaining()?,
             )
             .await?;
         Ok(RaftFleetStableRecoveryAdmission {
             request: request.clone(),
+            evacuation_operation: predecessor.map(hex::encode),
             admission_digest: hex::encode(admitted.admission_digest),
             applied_revision: admitted.applied_revision,
         })

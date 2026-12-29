@@ -17,7 +17,7 @@ pub struct FleetIsolatedRepairContext {
     pub group: GroupHistory,
 }
 
-/// Conservative deployment inputs for one history and at most 64 candidate or
+/// Conservative deployment inputs for one history and at most 1023 candidate or
 /// surviving nodes. Missing nodes are ineligible; omitted surviving voters block
 /// repair. Callbacks cannot choose a source, target, member ID or repair plan.
 pub struct FleetIsolatedRepairInputs {
@@ -69,10 +69,7 @@ impl FleetCatalog {
                 canonical,
                 observer,
                 namespaces,
-                super::admission::AdmissionOptions {
-                    topology: false,
-                    reserve: selected.reserve,
-                },
+                super::admission::AdmissionOptions::IsolatedRepair(selected.reserve),
                 timeout,
             )
             .await?;

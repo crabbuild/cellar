@@ -13,10 +13,15 @@ pub(super) struct Boot {
     pub(super) process: [u8; 16],
     pub(super) epoch: u64,
     pub(super) join_key: [u8; 32],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) discovery: Option<crate::raft::discovery::Advertisement>,
 }
 
 impl Boot {
     pub(super) fn validate(&self, epoch: u64) -> Result<()> {
+        if self.discovery.as_ref().is_some_and(|entry| !entry.valid()) {
+            return Err(FleetCatalogError::Corrupt("discovery advertisement"));
+        }
         ProposalId::new(self.id).map_err(|_| FleetCatalogError::Corrupt("boot request"))?;
         ProcessGeneration::new(self.process)
             .map_err(|_| FleetCatalogError::Corrupt("boot process"))?;
@@ -33,6 +38,26 @@ impl Boot {
 }
 
 impl FleetHostAuthorization {
+    // Roster entries already passed NodeRecord::validate, including boot
+    // key validation. Project only the fields carried on the discovery wire.
+    pub(crate) fn discovery_identity(&self) -> Result<(ProposalId, ProcessGeneration, u64)> {
+        let boot = self
+            .record
+            .boot
+            .as_ref()
+            .ok_or(FleetCatalogError::Conflict)?;
+        Ok((
+            ProposalId::new(boot.id).map_err(|_| FleetCatalogError::Corrupt("boot request"))?,
+            ProcessGeneration::new(boot.process)
+                .map_err(|_| FleetCatalogError::Corrupt("boot process"))?,
+            boot.epoch,
+        ))
+    }
+
+    pub(crate) fn discovery(&self) -> Option<crate::raft::discovery::Advertisement> {
+        self.record.boot.as_ref()?.discovery
+    }
+
     /// The exclusive engine owner claims one boot before publishing endpoints
     /// or starting groups. Its nonce is fixed across unknown replies, including
     /// an already pinned engine. This CAS orders against Finalizing: an earlier
@@ -43,6 +68,7 @@ impl FleetHostAuthorization {
         process: ProcessGeneration,
         id: ProposalId,
         join_key: [u8; 32],
+        discovery: Option<crate::raft::discovery::Advertisement>,
         timeout: Duration,
     ) -> Result<Self> {
         self.catalog
@@ -56,10 +82,14 @@ impl FleetHostAuthorization {
                 {
                     return Err(FleetCatalogError::Conflict);
                 }
+                if current.storage_instance().is_none() {
+                    Box::pin(self.catalog.require_unclaimed_engine(&snapshot, instance)).await?;
+                }
                 if let Some(boot) = &current.record.boot {
                     if boot.id == id.bytes() {
                         if boot.process != process.bytes()
                             || boot.join_key != join_key
+                            || boot.discovery != discovery
                             || current.storage_instance() != Some(instance)
                         {
                             return Err(FleetCatalogError::PayloadConflict);
@@ -98,34 +128,39 @@ impl FleetHostAuthorization {
                         .preserve_movement_source_boot(&snapshot, &current.boot_binding()?)
                         .await?;
                 }
-                current.record.storage_instance = Some(instance.bytes());
-                current.record.epoch = current
-                    .record
+                snapshot.require_discovery_boot(discovery).await?;
+                let record = Arc::make_mut(&mut current.record);
+                record.storage_instance = Some(instance.bytes());
+                record.epoch = record
                     .epoch
                     .checked_add(1)
                     .ok_or(FleetCatalogError::Limit)?;
-                current.record.boot = Some(Boot {
+                record.boot = Some(Boot {
                     id: id.bytes(),
                     process: process.bytes(),
-                    epoch: current.record.epoch,
+                    epoch: record.epoch,
                     join_key,
+                    discovery,
                 });
-                current.record.validate(&self.catalog.inner)?;
+                record.validate(&self.catalog.inner)?;
                 let mutation = FleetMutation {
                     id: id.bytes(),
-                    operation: current.record.registration_operation,
+                    operation: record.registration_operation,
                     principal: "fleet-host-boot".into(),
                     expected_revision: snapshot.revision(),
                     changes: vec![FleetChange {
                         table: FleetTable::Nodes,
-                        key: hex::encode(current.record.node),
-                        value: Some(encode(NODE_KIND, &current.record, 4096)?),
+                        key: hex::encode(record.node),
+                        value: Some(encode(NODE_KIND, record, 4096)?),
                     }],
                 };
                 mutation.validate()?;
                 // The boot caller retains startup state while this commit
                 // traverses Fleet index pages and polls the object-store client.
                 let committed = Box::pin(self.catalog.commit_inner(&snapshot, &mutation)).await?;
+                if let Some(claims) = self.catalog.inner.node_claims.lock().as_mut() {
+                    claims.follow_boot(&snapshot, &committed, instance);
+                }
                 let observed = self
                     .catalog
                     .host_from(&committed.snapshot, self.node())

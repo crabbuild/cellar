@@ -63,11 +63,15 @@ pub use crate::raft::completion::{
     LeadershipTransfer, MemberProgress, ReplicationStatus, RuntimeError,
 };
 pub use crate::raft::disaster::S3DisasterRecovery;
+pub use crate::raft::discovery::{
+    FleetDiscoveryListener, RaftDiscoveryConnectionFailures, RaftDiscoveryMember,
+    RaftDiscoveryMode, RaftDiscoveryPage, RaftDiscoveryRollout,
+};
 pub use crate::raft::fleet_catalog::{
     fleet_capacity_profile_digest, FleetAbortedMovementCompletion, FleetAutomaticRecoveryOptions,
     FleetAutomaticTopologyOptions, FleetAutomaticTopologyStatus, FleetAutomaticTopologyWait,
     FleetCapacityAction, FleetCapacityAdmission, FleetCapacityAttestation,
-    FleetCapacityAuthorization, FleetCapacityRequest, FleetCatalog, FleetCatalogError,
+    FleetCapacityAuthorization, FleetCapacityRequest, FleetCatalog, FleetCatalogError, FleetCursor,
     FleetDockerIsolation, FleetDockerResourcePolicy, FleetDockerResources,
     FleetFailureDetectionOptions, FleetFailureDetectionStatus, FleetFailureRecoveryContext,
     FleetFailureRecoveryOptions, FleetFailureRecoveryPhase, FleetFailureRecoveryPlatform,
@@ -80,21 +84,23 @@ pub use crate::raft::fleet_catalog::{
     FleetMovementProgress, FleetMovementRequest, FleetMovementService, FleetMovementServiceEntry,
     FleetMovementServiceFailure, FleetMovementServiceOptions, FleetMovementServiceStatus,
     FleetNodeEligibility, FleetNodeFailureStatus, FleetNodeHealth, FleetNodeIsolation,
-    FleetNodeIsolationRequest, FleetNodeSpec, FleetNodeState, FleetPendingMovement,
-    FleetPendingReservation, FleetPermitAuthorization, FleetRecoveryAttachRequest,
-    FleetRecoveryRangeReservation, FleetRecoveryRetirement, FleetRecoverySeedQuorums,
-    FleetRecoverySettlement, FleetRecoveryVoterLineage, FleetReplicaSeparation,
-    FleetRequestIdentity, FleetResourceAdmission, FleetResourceAttestation, FleetResourceBounds,
-    FleetResourceRequest, FleetStableRecoveryAdmission, FleetTopologyCollectionOptions,
-    FleetTopologyEvidence, FleetTopologyHistoryResources, FleetTopologyIntentRequest,
-    FleetTopologyMovementEntry, FleetTopologyMovementPage, FleetTopologyNodeResources,
-    FleetTopologyOperation, FleetTopologyPhase, FleetTopologyPlan, FleetTopologyPolicy,
-    FleetTopologyPreview, FleetTopologyRequest, FleetTopologyServiceInputs,
-    FleetTopologyServiceStatus, FleetTopologyVerification, FleetTransitionRecoveryBarrier,
-    FleetTransitionRecoveryFenceRequest, FleetTransitionRecoveryIntent,
-    FleetTransitionRecoveryReplacement, RaftManagedArchiveProvisioning, RaftManagedFirstGroup,
-    RaftManagedFirstGroupRequest, ReopenedManagedCellGroupTransition,
+    FleetNodeIsolationRequest, FleetNodeReservation, FleetNodeReservationPage, FleetNodeSpec,
+    FleetNodeState, FleetPendingMovement, FleetPendingReservation, FleetPermitAuthorization,
+    FleetRecoveryAttachRequest, FleetRecoveryRangeReservation, FleetRecoveryRetirement,
+    FleetRecoverySeedQuorums, FleetRecoverySettlement, FleetRecoveryVoterLineage,
+    FleetReplicaSeparation, FleetRequestIdentity, FleetResourceAdmission, FleetResourceAttestation,
+    FleetResourceBounds, FleetResourceRequest, FleetServiceEndpoint, FleetServiceRegistration,
+    FleetStableRecoveryAdmission, FleetTopologyCollectionOptions, FleetTopologyEvidence,
+    FleetTopologyHistoryResources, FleetTopologyIntentRequest, FleetTopologyMovementEntry,
+    FleetTopologyMovementPage, FleetTopologyNodeResources, FleetTopologyOperation,
+    FleetTopologyPhase, FleetTopologyPlan, FleetTopologyPolicy, FleetTopologyPreview,
+    FleetTopologyRequest, FleetTopologyServiceInputs, FleetTopologyServiceStatus,
+    FleetTopologyVerification, FleetTransitionRecoveryBarrier, FleetTransitionRecoveryFenceRequest,
+    FleetTransitionRecoveryIntent, FleetTransitionRecoveryReplacement,
+    RaftManagedArchiveProvisioning, RaftManagedFirstGroup, RaftManagedFirstGroupRequest,
+    ReopenedManagedCellGroupTransition,
 };
+pub use crate::raft::fleet_quorum_batch::FleetQuorumCheck;
 pub use crate::raft::fleet_stop::{
     FleetBootBinding, FleetStopAcceptance, FleetStopAction, FleetStopRequest, VerifiedFleetClosure,
 };
@@ -107,10 +113,10 @@ pub use crate::raft::host::{
     FleetImageState, FleetMembershipConfiguration, FleetMembershipObservation, FleetPublishedCut,
     FleetPublishedImage, RaftArchiveOptions, RaftCellsServices, RaftControllerOptions,
     RaftControllerStatus, RaftExtentCacheLimits, RaftExtentLimits, RaftExtentOptions,
-    RaftHostEnrollmentObservation, RaftHostObservation, RaftHostOptions, RaftHostStartupBounds,
-    RaftInspectionScanOptions, RaftManagedHostOptions, RaftNamespaceRegistration,
-    RaftNodeDirectoryOptions, RaftPeerFleetMembershipObservation, RaftPeerNode,
-    RaftPeerNodeObservation,
+    RaftFocaOptions, RaftFocaRotation, RaftFocaTrustChange, RaftHostEnrollmentObservation,
+    RaftHostObservation, RaftHostOptions, RaftHostStartupBounds, RaftInspectionScanOptions,
+    RaftManagedHostOptions, RaftNamespaceRegistration, RaftNodeDirectoryOptions,
+    RaftPeerFleetMembershipObservation, RaftPeerNode, RaftPeerNodeObservation,
 };
 pub use crate::raft::inspection::{
     CellInspection, GroupInspection, InspectionError, LeaderLoad, MemberInspection, NodeInspection,

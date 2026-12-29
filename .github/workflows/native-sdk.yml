@@ -1112,10 +1112,11 @@ jobs:
         run: |
           npm ci --ignore-scripts --prefix tools/perf/cloudflare
           npm test --prefix tools/perf/cloudflare
-      - name: Check online scale-in quorum, capacity and failure models
+      - name: Check online scale-in and overlapping failure models
         run: |
           python3 tools/multi-raft/models/scale_in_model.py
           python3 tools/multi-raft/models/scale_in_failures.py
+          python3 tools/multi-raft/models/incident.py
       - name: Fetch reviewed plan source
         if: inputs.mode == 'qualification'
         run: |

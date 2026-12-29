@@ -285,3 +285,205 @@ async fn managed_owner_mismatch_refuses_before_boot_claim() -> Result<()> {
     }
     Ok(())
 }
+
+type DiscoveryIssuer = rcgen::CertifiedIssuer<'static, rcgen::KeyPair>;
+
+fn discovery_issuer() -> Result<DiscoveryIssuer> {
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    Ok(DiscoveryIssuer::self_signed(
+        params,
+        rcgen::KeyPair::generate()?,
+    )?)
+}
+
+async fn enable_foca(
+    host: &mut cellar::raft::hosting::RaftHostOptions,
+    issuer: &DiscoveryIssuer,
+) -> Result<std::net::SocketAddr> {
+    let key = rcgen::KeyPair::generate()?;
+    let cert = rcgen::CertificateParams::new(vec!["localhost".into()])?.signed_by(&key, issuer)?;
+    let listen = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await?
+        .local_addr()?;
+    host.targeted_directory = true;
+    host.max_control_bytes = 32 * 1024 * 1024;
+    host.foca = Some(cellar::raft::hosting::RaftFocaOptions::new(
+        listen,
+        listen,
+        vec![issuer.der().clone()],
+        vec![cert.der().clone()],
+        rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+    )?);
+    Ok(listen)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn targeted_standby_does_not_sweep_unassigned_hosts() -> Result<()> {
+    use cellar::raft::verification::{FleetChange, FleetMutation, FleetTable};
+
+    let f = Fixture::new(false).await?;
+    for n in 40u8..56 {
+        let mut peer = f.spec.clone();
+        peer.node = NodeId::new([n; 16])?;
+        peer.disk = DiskLineage::new([n; 16])?;
+        peer.physical_host = IncarnationId::new([n; 16])?;
+        peer.storage_instance = Some(EngineInstanceId::new([n; 16])?);
+        peer.label = format!("standby-{n}");
+        let cut = f.catalog.read(TIMEOUT).await?;
+        f.catalog
+            .register_node(&cut, &request(n, cut.revision()), &peer, TIMEOUT)
+            .await?;
+    }
+    let root = tempfile::tempdir()?;
+    let node = start_node(root.path(), f.application.clone(), &f.spec.label).await?;
+    let (mut config, services) = f.config(&node, LogOpenMode::Create, 24).await?;
+    config.infrastructure.transport.max_peers = 4;
+    let issuer = discovery_issuer()?;
+    let listen = enable_foca(&mut config.host, &issuer).await?;
+    let (options, rotator) = config.host.foca.take().unwrap().with_rotation();
+    config.host.foca = Some(options);
+    config.host.node_directory.as_mut().unwrap().poll_ms = 60_000;
+    *f.store.observed_views.lock().unwrap() = Some(Default::default());
+    let host = NodeRaft::new(&node)
+        .start_raft_cells(config, services)
+        .await?;
+    let view = RaftCellsOperator::new(&host).observe_node(TIMEOUT).await?;
+    ensure!(view.node.groups == 0 && view.fleet_boot.is_some());
+    let before = f.catalog.read(TIMEOUT).await?.revision();
+    for name in ["wrong.invalid", "localhost"] {
+        let key = rcgen::KeyPair::generate()?;
+        let cert = rcgen::CertificateParams::new(vec![name.into()])?.signed_by(&key, &issuer)?;
+        let rotated = tokio::time::timeout(
+            TIMEOUT,
+            rotator.rotate(
+                vec![issuer.der().clone()],
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            ),
+        )
+        .await?;
+        if name != "localhost" {
+            ensure!(rotated.is_err());
+            ensure!(f.catalog.read(TIMEOUT).await?.revision() == before);
+            continue;
+        }
+        ensure!(rotated? == 2);
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(issuer.der().clone())?;
+        let mut client = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            vec![cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        )?;
+        client.alpn_protocols = vec![b"cellar-foca-1".to_vec()];
+        let tcp = tokio::net::TcpStream::connect(listen).await?;
+        let stream = tokio::time::timeout(
+            TIMEOUT,
+            tokio_rustls::TlsConnector::from(std::sync::Arc::new(client))
+                .connect(rustls::pki_types::ServerName::try_from("localhost")?, tcp),
+        )
+        .await??;
+        ensure!(stream.get_ref().1.peer_certificates().unwrap()[0] == *cert.der());
+    }
+    let after = RaftCellsOperator::new(&host).observe_node(TIMEOUT).await?;
+    ensure!(view.fleet_boot == after.fleet_boot && after.node.groups == 0);
+    ensure!(f.catalog.read(TIMEOUT).await?.revision() == before + 1);
+    let socket = tokio::net::TcpStream::connect(listen).await?;
+    // A pending handshake and a long directory interval must not prevent
+    // trust from advancing on an otherwise idle standby.
+    let mut peer = f.spec.clone();
+    peer.node = NodeId::new([56; 16])?;
+    peer.disk = DiskLineage::new([56; 16])?;
+    peer.physical_host = IncarnationId::new([56; 16])?;
+    peer.label = "standby-56".into();
+    let cut = f.catalog.read(TIMEOUT).await?;
+    let registered = f
+        .catalog
+        .register_node(&cut, &request(56, cut.revision()), &peer, TIMEOUT)
+        .await?;
+    tokio::time::timeout(TIMEOUT, async {
+        while RaftCellsOperator::new(&host)
+            .observe_node(TIMEOUT)
+            .await?
+            .fleet_trust_revision
+            .is_none_or(|revision| revision < registered.snapshot.revision())
+        {
+            tokio::task::yield_now().await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    // A head-only advance reuses the roster but must still be visible to
+    // peers using the new revision as their inspection floor.
+    let change = FleetMutation {
+        id: [57; 16],
+        operation: [100; 16],
+        principal: "managed-test".into(),
+        expected_revision: registered.snapshot.revision(),
+        changes: vec![FleetChange {
+            table: FleetTable::Operations,
+            key: "standby-test".into(),
+            value: Some(vec![1]),
+        }],
+    };
+    let next = f
+        .catalog
+        .commit(&registered.snapshot, &change, TIMEOUT)
+        .await?;
+    managed_fixture::inspect_current(&host, f.spec.node, next.snapshot.revision()).await?;
+    stopped(node, &host).await?;
+    f.domain.shutdown().await;
+    drop(socket);
+    drop(tokio::net::TcpListener::bind(listen).await?);
+    let views = f.store.observed_views.lock().unwrap().take().unwrap();
+    ensure!(views.len() == 1, "unexpected process views: {views:?}");
+    let own = format!("/nodes/{}/view", hex::encode(f.spec.node.bytes()));
+    ensure!(views.iter().all(|key| key.ends_with(&own)));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn targeted_standby_inspects_more_hosts_than_its_pool_limit() -> Result<()> {
+    let first = Fixture::new(false).await?;
+    let peers = [
+        managed_fixture::peer_fixture(&first, 5).await?,
+        managed_fixture::peer_fixture(&first, 6).await?,
+    ];
+    let mut owners = Vec::new();
+    for (index, fixture) in std::iter::once(&first).chain(&peers).enumerate() {
+        let root = tempfile::tempdir()?;
+        let node = start_node(
+            root.path(),
+            fixture.application.clone(),
+            &fixture.spec.label,
+        )
+        .await?;
+        let (mut config, services) = fixture
+            .config(&node, LogOpenMode::Create, 24 + index as u8)
+            .await?;
+        config.host.targeted_directory = true;
+        config.infrastructure.transport.max_peers = 1;
+        let cells = NodeRaft::new(&node)
+            .start_raft_cells(config, services)
+            .await?;
+        owners.push((node, cells, root));
+    }
+    let cut = first.catalog.read(TIMEOUT).await?;
+    let result = async {
+        for peer in peers.iter().chain(peers.iter().rev()) {
+            managed_fixture::inspect_current(&owners[0].1, peer.spec.node, cut.revision()).await?;
+        }
+        Ok(())
+    }
+    .await;
+    for (node, cells, _root) in owners {
+        stopped(node, &cells).await?;
+    }
+    first.domain.shutdown().await;
+    result
+}

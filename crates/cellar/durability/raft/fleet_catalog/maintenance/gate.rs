@@ -231,7 +231,10 @@ impl FleetCatalog {
             {
                 return Err(FleetCatalogError::PayloadConflict);
             }
-            let mut node = self.host_from_record(snapshot, request.node).await?.record;
+            let mut node = self
+                .host_from_record(snapshot, request.node)
+                .await?
+                .into_record();
             if node != preparation.node {
                 return Err(FleetCatalogError::Conflict);
             }
@@ -374,7 +377,8 @@ impl FleetCatalog {
                 )
                 .await?
                 .record
-                != record.node
+                .as_ref()
+                != &record.node
         {
             return Err(FleetCatalogError::Conflict);
         }

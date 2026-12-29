@@ -27,6 +27,7 @@ struct Facts {
     recovery: [u8; 16],
     /// The lock owner: the superseded transition, or the stable recovery.
     owner: [u8; 16],
+    parent: Option<managed_recovery_admission::Parent>,
     intent: [u8; 32],
     completion: [u8; 32],
     total: usize,
@@ -47,6 +48,9 @@ pub struct FleetRecoveryRetirement {
     pub total_histories: usize,
     pub applied_revision: u64,
     pub fleet_slot_released: bool,
+    /// The isolated evacuation that regained the still-occupied disruption
+    /// slot. Its own terminal removal proof remains mandatory.
+    pub resumed_evacuation: Option<[u8; 16]>,
 }
 
 struct Sources {
@@ -145,7 +149,12 @@ impl Record {
             retired_histories: self.retired,
             total_histories: self.facts.total,
             applied_revision,
-            fleet_slot_released: self.complete(),
+            fleet_slot_released: self.complete() && self.facts.parent.is_none(),
+            resumed_evacuation: self
+                .facts
+                .parent
+                .filter(|_| self.complete())
+                .map(|p| p.operation),
         }
     }
 }
@@ -207,6 +216,7 @@ impl FleetCatalog {
                 let facts = Facts {
                     recovery: request.operation.bytes(),
                     owner: owner.operation(),
+                    parent: self.stable_recovery_parent(&snapshot, owner).await?,
                     intent: intent.digest(),
                     completion,
                     total: sources.routes.len(),
@@ -341,7 +351,10 @@ impl FleetCatalog {
             changes.push(FleetChange {
                 table: FleetTable::Policy,
                 key: SLOT_KEY.into(),
-                value: None,
+                value: match record.facts.parent {
+                    Some(parent) => Some(self.recovery_parent_bytes(snapshot, parent).await?),
+                    None => None,
+                },
             });
         }
         let mutation = history_mutation(&record.request, changes);

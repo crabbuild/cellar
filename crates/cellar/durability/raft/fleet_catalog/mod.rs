@@ -2,10 +2,18 @@
 //! A retained mutation journal resolves ambiguous writes after later revisions.
 
 mod archive_replay;
+mod automation_hold;
+mod revocation;
+mod trust_rollout;
+pub(crate) use trust_rollout::Stage as TrustStage;
 mod boots;
 pub use archive_replay::{FleetGroupArchiveReplayOptions, FleetGroupArchiveVerifier};
 mod capacity;
 mod deadline;
+mod discovery_index;
+mod discovery_services;
+pub(crate) use discovery_services::{Binding as ServiceBinding, ServicePartition};
+pub use discovery_services::{FleetServiceEndpoint, FleetServiceRegistration};
 mod disruption;
 mod docker_isolation;
 mod evacuation;
@@ -74,7 +82,10 @@ pub(crate) use partition_placement::PartitionPlacementRequest;
 mod permits;
 mod placement;
 mod records;
+mod reservations;
+pub use reservations::{FleetNodeReservation, FleetNodeReservationPage};
 mod resources;
+mod retired_nodes;
 mod scale_in;
 mod topology_view;
 pub use topology_view::{
@@ -172,7 +183,7 @@ use crate::asyncrt::{DomainToken, ExecutionDomain};
 use crate::bucket::Bucket;
 use cellar_logic::consensus::{ClusterId, IncarnationId};
 use serde::{de::DeserializeOwned, Serialize};
-use std::{fmt, future::Future, sync::Arc, time::Duration};
+use std::{fmt, future::Future, num::NonZeroU16, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 
 const ROOT_LIMIT: usize = 1024 * 1024;
@@ -182,7 +193,34 @@ const HEAD_KIND: u8 = 40;
 const REQUEST_KIND: u8 = 42;
 const PIN_KIND: u8 = 43;
 const COMMIT_KIND: u8 = 44;
-const HISTORY_LIMIT: u64 = 10_000;
+const HISTORY_LIMIT: u64 = 65_536;
+const ORDINARY_HISTORY_LIMIT: u64 = HISTORY_LIMIT - 16_384;
+
+// Only the proof-checked recovery path may consume the reserve. Updates to
+// existing records remain possible while the fleet is above the ordinary cap.
+fn allocate_history(count: u64, authority: resources::Authority) -> Result<u64> {
+    let limit = if authority == resources::Authority::ManagedRecoveryReservation {
+        HISTORY_LIMIT
+    } else {
+        ORDINARY_HISTORY_LIMIT
+    };
+    count
+        .checked_add(1)
+        .filter(|n| *n <= limit)
+        .ok_or(FleetCatalogError::Limit)
+}
+
+#[test]
+fn only_recovery_can_consume_reserved_histories() {
+    use resources::Authority::{ManagedRecoveryReservation, None};
+    assert_eq!(allocate_history(49_151, None).unwrap(), 49_152);
+    assert!(allocate_history(49_152, None).is_err());
+    assert_eq!(
+        allocate_history(65_535, ManagedRecoveryReservation).unwrap(),
+        65_536
+    );
+    assert!(allocate_history(65_536, ManagedRecoveryReservation).is_err());
+}
 
 #[derive(Debug)]
 pub enum FleetCatalogError {
@@ -259,6 +297,7 @@ struct Inner {
     // index path and one journal path while preparing its immutable pages.
     // Contending callers receive backpressure rather than an unbounded queue.
     turn: Mutex<()>,
+    node_claims: parking_lot::Mutex<Option<nodes::NodeClaims>>,
 }
 
 #[derive(Clone)]
@@ -269,12 +308,36 @@ pub struct FleetSnapshot {
 }
 
 impl FleetSnapshot {
+    /// A probe may span discovery-only commits. The control revision also
+    /// catches a change followed by restoration of the original table roots.
+    /// Mutations still require the exact current snapshot and its token.
+    fn check_probe_successor(&self, current: &Self) -> Result<()> {
+        if Arc::ptr_eq(&self.owner, &current.owner)
+            && ((current.token == self.token && current.head == self.head)
+                || (current.token != self.token && current.head.discovery_successor_of(&self.head)))
+        {
+            return Ok(());
+        }
+        Err(FleetCatalogError::Conflict)
+    }
+
     pub fn revision(&self) -> u64 {
         self.head.revision
     }
 
     pub fn replica_separation(&self) -> FleetReplicaSeparation {
         self.head.replica_separation
+    }
+
+    /// Fleet-wide immutable count of independent Foca membership sets.
+    pub fn discovery_partitions(&self) -> NonZeroU16 {
+        self.head.discovery_partitions
+    }
+
+    /// Zero-based routing assignment. This also works before registration
+    /// so a provisioner can check distribution. It confers no admission.
+    pub fn discovery_partition(&self, node: cellar_logic::consensus::NodeId) -> u16 {
+        discovery_index::partition(self.discovery_partitions(), node)
     }
 
     /// True while a planned offline operation holds the rooted disruption
@@ -306,6 +369,7 @@ impl FleetCatalog {
                 cluster: self.inner.cluster,
                 incarnation: self.inner.incarnation,
                 turn: Mutex::new(()),
+                node_claims: Default::default(),
             }),
         }
     }
@@ -339,6 +403,7 @@ impl FleetCatalog {
                 cluster: cluster.bytes(),
                 incarnation: incarnation.bytes(),
                 turn: Mutex::new(()),
+                node_claims: Default::default(),
             }),
         })
     }
@@ -356,6 +421,19 @@ impl FleetCatalog {
         separation: FleetReplicaSeparation,
         timeout: Duration,
     ) -> Result<FleetSnapshot> {
+        self.initialize_with_discovery_partitions(separation, NonZeroU16::MIN, timeout)
+            .await
+    }
+
+    /// Pin the Foca partition count at fleet creation. Existing fleets must
+    /// match. Partition boundaries do not restrict Raft placement, verified
+    /// targeted lookups, credential revocation or recovery authority.
+    pub async fn initialize_with_discovery_partitions(
+        &self,
+        separation: FleetReplicaSeparation,
+        partitions: NonZeroU16,
+        timeout: Duration,
+    ) -> Result<FleetSnapshot> {
         self.run(timeout, async {
             let pin = self.inner.read::<Pin>("pin", PIN_KIND, PAGE_LIMIT).await?;
             let found = self.inner.read_head().await?;
@@ -364,11 +442,20 @@ impl FleetCatalog {
             }
             if let Some((pin, _)) = pin {
                 self.inner.validate_pin(&pin)?;
+                if pin.discovery_partitions != partitions {
+                    return Err(FleetCatalogError::Conflict);
+                }
             }
-            let genesis = Head::new(self.inner.cluster, self.inner.incarnation, separation);
+            let genesis = Head::new(
+                self.inner.cluster,
+                self.inner.incarnation,
+                separation,
+                partitions,
+            );
             let head = if let Some((head, token)) = found {
                 self.inner.validate_head(&head)?;
-                if head.replica_separation != separation {
+                if head.replica_separation != separation || head.discovery_partitions != partitions
+                {
                     return Err(FleetCatalogError::Conflict);
                 }
                 (head, token)
@@ -390,8 +477,16 @@ impl FleetCatalog {
                 if head.0 != genesis {
                     return Err(FleetCatalogError::Corrupt("missing non-genesis pin"));
                 }
-                let bytes = encode(PIN_KIND, &self.inner.pin(separation)?, PAGE_LIMIT)?;
+                let bytes = encode(
+                    PIN_KIND,
+                    &self.inner.pin(separation, partitions)?,
+                    PAGE_LIMIT,
+                )?;
                 self.inner.create_exact("pin", &bytes, PAGE_LIMIT).await?;
+            }
+            if head.0.discovery_partitions != partitions || head.0.replica_separation != separation
+            {
+                return Err(FleetCatalogError::Conflict);
             }
             self.inner.snapshot(head.0, head.1)
         })
@@ -549,13 +644,27 @@ impl FleetCatalog {
         if current.token != snapshot.token || mutation.expected_revision != snapshot.revision() {
             return Err(FleetCatalogError::Conflict);
         }
+        let hold = snapshot.check_automation_event(mutation, movement)?;
         Box::pin(self.check_managed_transition_mutation(snapshot, mutation, movement)).await?;
         self.check_park_mutation(snapshot, mutation, movement)
             .await?;
         self.check_stable_recovery_mutation(snapshot, mutation, movement)
             .await?;
-        self.check_failure_recovery_mutation(snapshot, mutation, movement)
+        let restore =
+            if movement == resources::Authority::ManagedRecoveryRetirement && release.is_some() {
+                match Box::pin(self.active_disruption(snapshot)).await? {
+                    Some(disruption::Disruption::Recovery(r)) => r.parent.map(|p| p.slot),
+                    Some(disruption::Disruption::Transition(_)) => None,
+                    _ => return Err(FleetCatalogError::Conflict),
+                }
+            } else {
+                None
+            };
+        self.check_failure_recovery_mutation(snapshot, mutation, movement, restore)
             .await?;
+        if snapshot.head.retirements.is_some() {
+            Box::pin(self.check_retired_claims(snapshot, mutation)).await?;
+        }
         self.check_isolation_mutation(snapshot, mutation, movement)
             .await?;
         self.check_restart_settlement_mutation(mutation, movement)?;
@@ -568,10 +677,43 @@ impl FleetCatalog {
             .await?;
         self.check_topology_mutation(snapshot, mutation, movement)
             .await?;
+        let mut next = snapshot.head.clone();
+        next.automation_hold = hold;
+        Box::pin(self.apply_service_change(snapshot, &mut next, mutation, movement)).await?;
+        Box::pin(self.apply_reservations(snapshot, &mut next, mutation, movement)).await?;
+        next.discovery_denials =
+            Box::pin(self.check_revocation(snapshot, mutation, movement)).await?;
+        next.trust_rollout = Box::pin(self.check_rollout(snapshot, mutation, movement)).await?;
+        Box::pin(self.reserve_discovery_leaves(&mut next, mutation, movement)).await?;
+        // Denied disruption requests must not reserve immutable IDs. The
+        // journal replay check above still resolves already entered work.
+        for change in &mutation.changes {
+            if change.table == FleetTable::Policy && change.key == evacuation::SLOT_KEY {
+                next.disruption = if let Some(expected) = release {
+                    if next.disruption != Some(expected) {
+                        return Err(FleetCatalogError::Conflict);
+                    }
+                    // A child retiring its last history must restore its
+                    // original owner in the same head CAS. Never publish an
+                    // empty slot between the two disruption owners.
+                    if change.value.as_deref().map(hash) != restore {
+                        return Err(FleetCatalogError::Conflict);
+                    }
+                    restore
+                } else {
+                    Some(self.next_disruption(
+                        snapshot,
+                        mutation,
+                        next.disruption,
+                        change.value.as_deref(),
+                        movement,
+                    )?)
+                };
+            }
+        }
         self.inner
             .create_exact(&format!("requests/{key}"), &bytes, REQUEST_LIMIT)
             .await?;
-        let mut next = snapshot.head.clone();
         next.revision = next
             .revision
             .checked_add(1)
@@ -589,11 +731,11 @@ impl FleetCatalog {
         // The journal describes the request and new revision. Its immutable
         // path does not depend on the table pages. Both paths must complete
         // before the current authority check and the one publishing CAS.
-        let tables =
-            Box::pin(self.apply_table_changes(snapshot, &mut next, mutation, release, movement));
+        let tables = Box::pin(self.apply_table_changes(&mut next, mutation, movement, release));
         let (tables, journal) = futures_util::future::join(tables, journal).await;
         tables?;
         next.journal = journal?;
+        next.stamp_control(&snapshot.head, movement);
         let bytes = encode(HEAD_KIND, &next, ROOT_LIMIT)?;
         check()?;
         let result = self
@@ -619,30 +761,34 @@ impl FleetCatalog {
 
     async fn apply_table_changes(
         &self,
-        snapshot: &FleetSnapshot,
         next: &mut Head,
         mutation: &FleetMutation,
-        release: Option<[u8; 32]>,
         movement: resources::Authority,
+        release: Option<[u8; 32]>,
     ) -> Result<()> {
+        let retiring = self.terminal_roster_release(mutation, release)?;
         for change in &mutation.changes {
-            let slot = change.table.slot();
-            if change.table == FleetTable::Policy && change.key == evacuation::SLOT_KEY {
-                next.disruption = if let Some(expected) = release {
-                    if change.value.is_some() || next.disruption != Some(expected) {
-                        return Err(FleetCatalogError::Conflict);
-                    }
-                    None
-                } else {
-                    Some(self.next_disruption(
-                        snapshot,
-                        mutation,
-                        next.disruption,
-                        change.value.as_deref(),
-                        movement,
-                    )?)
-                };
+            if reservations::reserved(change) || discovery_services::reserved(change) {
+                // Published exclusively through the rooted partition index.
+                continue;
             }
+            if change.table == FleetTable::Nodes {
+                Box::pin(self.update_roster(next, change, retiring.as_ref())).await?;
+            }
+            if change.table == FleetTable::Operations
+                && change.key.starts_with(discovery_index::PREFIX)
+            {
+                if movement != resources::Authority::Discovery {
+                    return Err(FleetCatalogError::Invalid("reserved discovery key"));
+                }
+                discovery_index::apply_floor(next, change)?;
+                next.discovery = self
+                    .inner
+                    .update(next.discovery, &change.key, change.value.clone(), 0)
+                    .await?;
+                continue;
+            }
+            let slot = change.table.slot();
             if change.table == FleetTable::Policy && change.key == namespaces::KEY {
                 next.namespace_count = namespaces::next_namespace_count(
                     next.namespace_count,
@@ -656,10 +802,7 @@ impl FleetCatalog {
                     .await?
                     .is_some();
                 next.history_count = match (existed, change.value.is_some()) {
-                    (false, true) => next
-                        .history_count
-                        .checked_add(1)
-                        .ok_or(FleetCatalogError::Limit)?,
+                    (false, true) => allocate_history(next.history_count, movement)?,
                     (true, false) => next
                         .history_count
                         .checked_sub(1)
@@ -684,31 +827,62 @@ impl Inner {
         format!("{}{tail}", self.prefix)
     }
 
-    fn pin(&self, separation: FleetReplicaSeparation) -> Result<Pin> {
+    fn pin(&self, separation: FleetReplicaSeparation, partitions: NonZeroU16) -> Result<Pin> {
         Ok(Pin {
             cluster: self.cluster,
             incarnation: self.incarnation,
             initial_replica_separation: separation,
+            discovery_partitions: partitions,
             genesis: hash(&encode(
                 HEAD_KIND,
-                &Head::new(self.cluster, self.incarnation, separation),
+                &Head::new(self.cluster, self.incarnation, separation, partitions),
                 ROOT_LIMIT,
             )?),
         })
     }
 
     fn validate_pin(&self, pin: &Pin) -> Result<()> {
-        if pin != &self.pin(pin.initial_replica_separation)? {
+        if pin != &self.pin(pin.initial_replica_separation, pin.discovery_partitions)? {
             return Err(FleetCatalogError::Corrupt("fleet pin"));
         }
         Ok(())
     }
 
     fn validate_head(&self, head: &Head) -> Result<()> {
+        if let Some(policy) = &head.trust_rollout {
+            policy.validate()?;
+        }
+        if let Some(hold) = &head.automation_hold {
+            hold.validate(head.revision)?;
+        }
         if head.cluster != self.cluster
             || head.incarnation != self.incarnation
             || head.protocol_digest != crate::application::consensus::protocol::protocol_identity()
             || head.revision == 0
+            || head.control_revision == 0
+            || head.control_revision > head.revision
+            || head.services == Some([0; 32])
+            || head.services.is_some() != (head.service_count != 0)
+            || u64::from(head.service_count) > head.reservation_count
+            || head.services.is_some()
+                && (head.discovery_pins.is_none()
+                    || head
+                        .trust_rollout
+                        .as_ref()
+                        .is_some_and(|r| r.floor != TrustStage::Final))
+            || head.reservations == Some([0; 32])
+            || head.reservations.is_some() != (head.reservation_count > 0)
+            || head.reservation_count >= head.revision
+            || head.discovery_pins == Some([0; 32])
+            || head.discovery.is_some() && head.discovery_pins.is_none()
+            || (head.control_revision < head.revision
+                && ((head.discovery.is_none() && head.services.is_none())
+                    || head.journal.is_none()))
+            || head.retirements.as_ref().is_some_and(|r| {
+                r.claims == [0; 32]
+                    || head.tables[FleetTable::Nodes.slot()].is_none()
+                    || r.roster == head.tables[FleetTable::Nodes.slot()]
+            })
             || head.format != 1
             || head.history_count > HISTORY_LIMIT
             || head.namespace_count > 64
@@ -760,6 +934,9 @@ impl Inner {
             .read_head()
             .await?
             .ok_or(FleetCatalogError::MissingRoot)?;
+        if head.discovery_partitions != pin.discovery_partitions {
+            return Err(FleetCatalogError::Corrupt("discovery partition policy"));
+        }
         self.snapshot(head, token)
     }
 

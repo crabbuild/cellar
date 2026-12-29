@@ -55,6 +55,13 @@ flowchart LR
 
 | Design | It proposes | Status |
 | --- | --- | --- |
+| [Foca discovery](multi-raft/gossip-discovery.md) | Using SWIM to prioritize endpoint checks without granting votes | Experimental |
+| [Discovery at tens of thousands of nodes](multi-raft/discovery-scale.md) | Partitioning registration, gossip and cross-partition lookups | Experimental |
+| [Service-only Foca listeners](multi-raft/service-listeners.md) | Publishing, resolving and withdrawing application services without storage admission | Experimental |
+| [Foca operations](multi-raft/discovery-operations.md) | Rejoining safely, rotating credentials and bounding discovery work | Proposed |
+| [Fleet control and recovery](multi-raft/fleet-control.md) | Coordinating repairs, terminal proofs and overlapping failures | Proposed |
+| [Quorum operations](multi-raft/quorum-operations.md) | Diagnosing incidents, upgrading and restoring a large fleet | Proposed |
+| [Scaling a Multi-Raft fleet](multi-raft/fleet-scale.md) | Scaling the catalog, placement and recovery alongside Foca | Proposed |
 | [Mounted filesystem](mounted-filesystem.md) | Opening a cell's files through an operating system mount | Proposed |
 | [Cloud deployment](cloud-deployment.md) | Provisioning and autoscaling nodes on any cloud | Proposed |
 

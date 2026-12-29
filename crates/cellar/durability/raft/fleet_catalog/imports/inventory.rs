@@ -142,7 +142,7 @@ impl FleetCatalog {
             }
             return Ok(Vec::new());
         }
-        if snapshot.head.history_count >= HISTORY_LIMIT {
+        if snapshot.head.history_count >= ORDINARY_HISTORY_LIMIT {
             return Err(FleetCatalogError::Limit);
         }
         for name in &names {
