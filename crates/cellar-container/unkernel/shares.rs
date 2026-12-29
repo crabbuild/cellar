@@ -119,4 +119,15 @@ impl Job {
         self.input = Some(Input::live(root, names, writable)?);
         Ok(self)
     }
+
+    /// Grant every existing regular file, including hidden files, below an
+    /// open trusted directory. Pin the tree during synchronous host setup.
+    /// Up to 128 entries and 8 MiB are allowed. Links, special files and
+    /// filesystem crossings are rejected. Contents stay live, names are
+    /// fixed. Writable grants survive cancellation and failed commands.
+    pub fn host_directory(mut self, root: &std::fs::File, writable: bool) -> Result<Self> {
+        ensure!(self.input.is_none(), Validation);
+        self.input = Some(Input::directory(root, writable)?);
+        Ok(self)
+    }
 }

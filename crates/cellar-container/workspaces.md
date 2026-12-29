@@ -156,6 +156,9 @@ listed files and their parent directories appear under `/mnt/input`.
 Parents count toward the 128 entries. The host pins each file before launch
 and refuses links and paths that cross onto another filesystem.
 
+Use `Job::host_directory(&root, false)` to include all files, even hidden ones,
+and empty directories. The 128-entry and 8 MiB limits apply to the whole tree.
+Names are fixed at setup. The guest cannot create, remove or rename host entries.
 Writable host grants are live. Changes can survive cancellation and failure.
 Keep host grants out of receipts, templates, workers and portable workspaces.
 

@@ -470,6 +470,14 @@ impl Cell for Root {
                         ensure!(std::fs::read(moved.join("count"))? == b"42");
                         ensure!(std::fs::read(moved.join("other"))? == b"private");
                         ensure!(std::fs::read(nested.join("count"))? == b"replacement");
+                        std::fs::create_dir(nested.join("empty"))?;
+                        let tree = Job::new(["sh","-ec","cd /mnt/input; test -d reports/daily/empty; test ! -e late; test $(cat saved/count) = 42; printf tree >reports/daily/count"]).host_directory(&root,true)?;
+                        std::fs::write(dir.path().join("late"), b"later")?;
+                        let result = self.0.run(&context, tree).await?;
+                        ensure!(
+                            result.exit_code == 0
+                                && std::fs::read(nested.join("count"))? == b"tree"
+                        );
                     }
                     for (cmd, status) in [
                         ("cd /mnt/input; mkdir -p src/nested; printf saved >src/nested/file; mv src dst", 0),
