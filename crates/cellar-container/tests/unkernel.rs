@@ -19,6 +19,10 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 mod gateway_resume;
 
 #[cfg(feature = "unkernel-wasmtime")]
+#[path = "support/wisp_guest.rs"]
+mod wisp_guest;
+
+#[cfg(feature = "unkernel-wasmtime")]
 #[path = "support/governor.rs"]
 mod governor;
 
@@ -1620,7 +1624,7 @@ async fn gateway_dhcp_dns_tcp_udp_and_cell_policy() -> Result<()> {
         .allow_udp("first.test", format!("127.0.0.1:{port}").parse()?)?
         .allow_udp("second.test", format!("127.0.0.1:{port}").parse()?)?
         .limits(1, 8, 16)?;
-    let config = Config::wasmtime("Counter", image, Ownership::LocalChecksAndExpiry)?
+    let config = Config::wasmtime("Counter", image.clone(), Ownership::LocalChecksAndExpiry)?
         .allow_network("private", Default::default())?
         .allow_gateway(&ns.id_from_name("limited").scope(), limited)?
         .allow_gateway(&scope, policy)?;
@@ -1676,6 +1680,7 @@ async fn gateway_dhcp_dns_tcp_udp_and_cell_policy() -> Result<()> {
             .await
             .is_err()
     );
+    wisp_guest::check(image, &scope, &step, tcp, udp).await?;
     Ok(())
 }
 

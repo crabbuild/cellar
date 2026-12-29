@@ -2,12 +2,9 @@
 
 use super::*;
 use crate::unkernel::Gateway;
-use base64::Engine as _;
-use fastwebsockets::{Role, WebSocket};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-};
+use tokio::net::TcpListener;
+#[path = "../../tests/support/wisp_handshake.rs"]
+mod handshake;
 
 #[test]
 fn policies_reject_plaintext_remote_relays_and_userinfo() -> Result<()> {
@@ -28,29 +25,7 @@ fn policies_reject_plaintext_remote_relays_and_userinfo() -> Result<()> {
 }
 
 async fn echo(listener: TcpListener, target: SocketAddr, protocol: Protocol) -> Result<()> {
-    let (mut stream, _) = listener.accept().await?;
-    let mut raw = Vec::new();
-    while !raw.ends_with(b"\r\n\r\n") {
-        ensure!(raw.len() < 16384);
-        raw.push(stream.read_u8().await?);
-    }
-    let key = std::str::from_utf8(&raw)?
-        .lines()
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("sec-websocket-key")
-                .then(|| value.trim())
-        })
-        .ok_or_else(|| anyhow::anyhow!("missing WebSocket key"))?;
-    let digest = ring::digest::digest(
-        &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
-        format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
-    );
-    let proof = base64::engine::general_purpose::STANDARD.encode(digest);
-    stream.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {proof}\r\n\r\n").as_bytes()).await?;
-    let mut ws = WebSocket::after_handshake(stream, Role::Server);
-    ws.write_frame(Frame::binary(vec![3, 0, 0, 0, 0, 1, 0, 0, 0].into()))
-        .await?;
+    let mut ws = handshake::accept(&listener).await?;
     ensure!(&*ws.read_frame().await?.payload == connect(protocol, target));
     for payload in [b"one", b"two"] {
         let data = packet(2, payload);
