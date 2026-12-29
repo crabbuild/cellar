@@ -259,7 +259,7 @@ jobs:
       - name: Build the pinned reference separately and alternate workloads
         run: |
           set -euo pipefail
-          python3 tools/qualification/unkernel/compare.py --scratch "$(mktemp -d)" --rounds 20 \
+          python3 tools/qualification/unkernel/compare.py --scratch "$RUNNER_TEMP/paired-reference" --rounds 20 \
             > "$RUNNER_TEMP/paired.json"
           jq -e '(.runs | keys) == ["cellar","compute","optimized","wasmkernel"] and
             (.relative_to_wasmkernel | keys) == ["cellar","compute","optimized"] and
@@ -283,6 +283,27 @@ jobs:
         with:
           name: unkernel-codegen-release
           path: ${{ runner.temp }}/codegen.json
+          if-no-files-found: error
+      - uses: actions/checkout@v6
+        with:
+          ref: 5e4089c20a3224b7b8a586f3e44298830895a6ed
+          path: baseline
+          persist-credentials: false
+      - name: Compare merged profiles with the exact main build on this runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C baseline rev-parse HEAD)" = 5e4089c20a3224b7b8a586f3e44298830895a6ed
+          (cd baseline && cargo build --release --locked -j2 -p cellar-container --features unkernel-wasmtime --example unkernel-compare)
+          python3 tools/qualification/unkernel/compare.py --scratch "$RUNNER_TEMP/paired-reference" \
+            --rounds 20 --cellar baseline/target/release/examples/unkernel-compare > "$RUNNER_TEMP/before.json"
+          python3 tools/qualification/unkernel/paired_delta.py | tee "$RUNNER_TEMP/delta.json"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: unkernel-main-comparison
+          path: |
+            ${{ runner.temp }}/before.json
+            ${{ runner.temp }}/delta.json
           if-no-files-found: error
       - name: Require CPU improvement with bounded lifecycle and RSS regression
         run: jq -e '.optimized_over_baseline.qualified' "$RUNNER_TEMP/paired.json"
