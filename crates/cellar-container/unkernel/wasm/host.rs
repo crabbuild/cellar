@@ -434,31 +434,55 @@ impl Host {
             }
             "poll_oneoff" => {
                 ensure!(a(2) <= 1024, "too many poll subscriptions");
-                let mut clocks = Vec::new();
+                // hvc_wasm probes fd 0 alongside a zero-duration clock
+                // before reading. The interrupt alone cannot deliver input.
+                enum Watch {
+                    Clock(u32, u64),
+                    Stdin,
+                }
+                let mut subscriptions = Vec::new();
                 let mut wait = Duration::from_millis(30);
+                let mut stdin = false;
                 for i in 0..a(2) {
                     let b = a(0) + 48 * i;
-                    if get::<1>(m, b + 8)? != [0] {
-                        continue;
-                    }
-                    let clock = u32::from_le_bytes(get(m, b + 16)?);
-                    let mut deadline = u64::from_le_bytes(get(m, b + 24)?);
-                    let now = self.now(clock);
-                    if get::<1>(m, b + 40)?[0] & 1 == 0 {
-                        deadline = deadline.saturating_add(now);
-                    }
-                    wait = wait.min(Duration::from_nanos(deadline.saturating_sub(now)));
-                    clocks.push((get::<8>(m, b)?, clock, deadline));
+                    let watch = match get::<1>(m, b + 8)?[0] {
+                        0 => {
+                            let clock = u32::from_le_bytes(get(m, b + 16)?);
+                            let mut deadline = u64::from_le_bytes(get(m, b + 24)?);
+                            let now = self.now(clock);
+                            if get::<1>(m, b + 40)?[0] & 1 == 0 {
+                                deadline = deadline.saturating_add(now);
+                            }
+                            wait = wait.min(Duration::from_nanos(deadline.saturating_sub(now)));
+                            Watch::Clock(clock, deadline)
+                        }
+                        1 if get::<4>(m, b + 16)? == [0; 4] => {
+                            stdin = true;
+                            Watch::Stdin
+                        }
+                        _ => continue,
+                    };
+                    subscriptions.push((get::<8>(m, b)?, watch));
+                }
+                if stdin && !wait.is_zero() && self.bus.console.queued() != 0 {
+                    wait = Duration::ZERO;
                 }
                 self.service(m, wait)?;
+                let available = if stdin { self.bus.console.queued() } else { 0 };
                 let mut count = 0u32;
-                for (id, clock, deadline) in clocks {
-                    if self.now(clock) >= deadline {
-                        let b = a(1) + 32 * count as usize;
-                        put(m, b, &[0; 32])?;
-                        put(m, b, &id)?;
-                        count += 1;
+                for (id, watch) in subscriptions {
+                    let mut event = [0; 32];
+                    match watch {
+                        Watch::Clock(clock, deadline) if self.now(clock) >= deadline => {}
+                        Watch::Stdin if available != 0 => {
+                            event[10] = 1; // WASI EVENTTYPE_FD_READ
+                            event[16..24].copy_from_slice(&(available as u64).to_le_bytes());
+                        }
+                        _ => continue,
                     }
+                    event[..8].copy_from_slice(&id);
+                    put(m, a(1) + 32 * count as usize, &event)?;
+                    count += 1;
                 }
                 put(m, a(3), &count.to_le_bytes())?;
             }
@@ -466,5 +490,58 @@ impl Host {
             _ => anyhow::bail!("unsupported kernel import {op}"),
         }
         Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasmtime::{Config, Engine, MemoryType};
+
+    #[test]
+    fn polling_stdin_reports_pending_bytes_and_clock_until_read_or_detach() -> Result<()> {
+        let engine = Engine::new(Config::new().wasm_threads(true).shared_memory(true))?;
+        let m = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
+        let (_client, bus) = Bus::new();
+        let tap = bus.console.subscribe()?;
+        let mut host = Host::new(bus, CancellationToken::new(), Arc::from([]));
+        // Stdin, expired clock, and an unrelated fd in the same call.
+        put(&m, 0, &7u64.to_le_bytes())?;
+        put(&m, 8, &[1])?;
+        put(&m, 48, &8u64.to_le_bytes())?;
+        put(&m, 64, &1u32.to_le_bytes())?;
+        put(&m, 96, &9u64.to_le_bytes())?;
+        put(&m, 104, &[1])?;
+        put(&m, 112, &4u32.to_le_bytes())?;
+        let poll = |host: &mut Host, bytes: u64| -> Result<()> {
+            let args = [0, 256, 3, 400].map(Val::I32);
+            assert_eq!(host.call("poll_oneoff", &m, &args)?, 0);
+            let ready = bytes != 0;
+            assert_eq!(u32::from_le_bytes(get(&m, 400)?), 1 + u32::from(ready));
+            if ready {
+                assert_eq!(u64::from_le_bytes(get(&m, 256)?), 7);
+                assert_eq!(get::<3>(&m, 264)?, [0, 0, 1]);
+                assert_eq!(u64::from_le_bytes(get(&m, 272)?), bytes);
+            }
+            let clock = if ready { 288 } else { 256 };
+            assert_eq!(u64::from_le_bytes(get(&m, clock)?), 8);
+            assert_eq!(get::<24>(&m, clock + 8)?, [0; 24]);
+            Ok(())
+        };
+        poll(&mut host, 0)?;
+        tap.enqueue(b"abc")?;
+        poll(&mut host, 3)?;
+        poll(&mut host, 3)?;
+        put(&m, 416, &512u32.to_le_bytes())?;
+        put(&m, 420, &2u32.to_le_bytes())?;
+        let read = [0, 416, 1, 424].map(Val::I32);
+        assert_eq!(host.call("fd_read", &m, &read)?, 0);
+        assert_eq!(get::<2>(&m, 512)?, *b"ab");
+        poll(&mut host, 1)?;
+        drop(tap);
+        let _other = host.bus.console.subscribe()?;
+        poll(&mut host, 0)?;
+        assert_eq!(host.call("fd_read", &m, &read)?, 6);
+        Ok(())
     }
 }

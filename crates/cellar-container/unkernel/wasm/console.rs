@@ -65,6 +65,17 @@ impl Console {
             .unwrap_or(DEFAULT_SIZE)
     }
 
+    // Polling must not consume input. Detaching drops the pending bytes
+    // with the old attachment, just as it does for a subsequent fd_read.
+    pub(super) fn queued(&self) -> usize {
+        self.0
+            .slot
+            .lock()
+            .unwrap()
+            .upgrade()
+            .map_or(0, |active| active.lock().unwrap().input.len())
+    }
+
     pub(super) fn input(&self, max: usize) -> Vec<u8> {
         let Some(active) = self.0.slot.lock().unwrap().upgrade() else {
             return Vec::new();
