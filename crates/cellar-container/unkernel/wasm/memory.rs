@@ -178,14 +178,14 @@ impl Tracker {
             saved.reused_bytes = reused;
             return Ok(saved);
         }
+        // Building a private mapping does not require write tracking. The
+        // compute profile still scans every live page on its next capture.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if let Some(flags) = flags {
-            if let Some(saved) = Memory::capture_backed(memory, &free, bits, &account)? {
-                if let Some(image) = &saved.image {
-                    self.arm(image, flags, &free, bits)?;
-                }
-                return Ok(saved);
+        if let Some(saved) = Memory::capture_backed(memory, &free, bits, &account)? {
+            if let (Some(image), Some(flags)) = (&saved.image, flags) {
+                self.arm(image, flags, &free, bits)?;
             }
+            return Ok(saved);
         }
         // A host may forbid sealed files. The guest remains parked so a
         // failed backing can be dropped before the portable fallback scan.
@@ -503,17 +503,19 @@ impl Memory {
         tracker: &mut Tracker,
     ) -> Result<()> {
         ensure!(memory.data_size() == self.size, "snapshot size mismatch");
-        if let (Some(image), Some(flags)) = (&self.image, flags) {
+        if let Some(image) = &self.image {
             // SAFETY: the caller holds the initial barrier. The pinned
             // Wasmtime engine allocates fixed, mmap-backed shared memory.
             unsafe {
                 image.install(memory)?;
             }
-            let mut temporary = Pages::new(self.account.clone());
-            temporary.grow(self.size.div_ceil(PAGE))?;
-            tracker.arm(image, flags, &[], 0)?;
+            if let Some(flags) = flags {
+                let mut temporary = Pages::new(self.account.clone());
+                temporary.grow(self.size.div_ceil(PAGE))?;
+                tracker.arm(image, flags, &[], 0)?;
+            }
             for (at, bytes) in &self.overlay {
-                super::dirty::write(memory, Some(flags), *at, bytes)?;
+                super::dirty::write(memory, flags, *at, bytes)?;
             }
             return Ok(());
         }
