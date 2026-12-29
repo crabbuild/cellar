@@ -38,6 +38,9 @@ const references: Record<string, Reference> = {
     "fn charge_subrequest(",
   ],
   "contribute/delivery": [".github/workflows/native-sdk.yml"],
+  "design/multi-raft/gossip-discovery": [
+    "crates/cellule/durability/raft/discovery/service.rs",
+  ],
   architecture: ["crates/cellule-logic/lib.rs", "fn begin_cold_route("],
   "architecture/overview": actor,
   "architecture/multi-raft": [

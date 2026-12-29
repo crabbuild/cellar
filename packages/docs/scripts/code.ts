@@ -233,6 +233,7 @@ const guides: Record<string, Excerpts> = {
     Route: "fleetPath",
     Operation: "consoleOperation",
   },
+  "design/multi-raft/fleet-control": { Snapshot: "snapshot" },
   "design/multi-raft/fleet-operations": {
     Snapshot: "snapshot",
     Inventory: "inventory",
