@@ -26,7 +26,7 @@ const routes = [
   "OtherCounter / beta",
 ];
 
-export function IdentityDemo({ inGuide = false }: { inGuide?: boolean }) {
+export function BindingDemo() {
   const ready = useInteractive();
   const [binding, select] = useState(0);
   const [name, pick] = useState(0);
@@ -41,19 +41,8 @@ export function IdentityDemo({ inGuide = false }: { inGuide?: boolean }) {
       aria-label="Cell identity simulator"
     >
       <div>
-        <span className="eyebrow">
-          {inGuide ? "Core concepts" : "Cell identity"}
-        </span>
-        <h2>
-          {inGuide ? "Which cell gets the write?" : "What identifies a cell?"}
-        </h2>
-        {!inGuide && (
-          <p>
-            A cell is a named instance of a class. A binding selects the class,
-            then the name selects the database. Here, alpha and beta are
-            separate counters.
-          </p>
-        )}
+        <span className="eyebrow">Core concepts</span>
+        <h2>Which cell gets the write?</h2>
         <p>
           Increment alpha. Switch to COUNTER_ALIAS to read the same count, then
           try beta.
@@ -103,10 +92,9 @@ export function IdentityDemo({ inGuide = false }: { inGuide?: boolean }) {
         <Link
           prefetch={false}
           className="text-link"
-          href={inGuide ? "/docs/examples/bindings/" : "/docs/concepts/cells/"}
+          href="/docs/examples/bindings/"
         >
-          {inGuide ? "Open the bindings example" : "Explore cell identity"}{" "}
-          <ArrowRight size={16} />
+          Open the bindings example <ArrowRight size={16} />
         </Link>
       </div>
       <figure className="routing-demo" data-visual="identity">
@@ -176,9 +164,9 @@ export function ReplicationDemo() {
           <span className="eyebrow">Durability · Experimental Multi-Raft</span>
           <h2>When can the leader reply?</h2>
           <p>
-            Follow entry 42 in one group. Quorum needs a majority, a published
-            image and a verified receipt. S3 also needs verified archive
-            coverage.
+            Follow a cart write at log position 42. Quorum needs a majority, a
+            published image and a verified receipt. S3 also needs verified
+            archive coverage.
           </p>
           <p>
             Drag the slider to change the vote count. Switch to S3 and bring the

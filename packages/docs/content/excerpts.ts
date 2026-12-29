@@ -113,7 +113,7 @@ export const excerpts = {
     "examples/bindings/main.rs",
     "fn main() -> Result<()> {",
     "        .run()\n}",
-    "Register two classes with the same factory. Their class identities keep the two sets of counters separate.",
+    "The two counter classes share a factory. The Cart class has its own handler.",
   ],
   route: [
     "examples/native-counter/main.rs",
@@ -132,6 +132,54 @@ export const excerpts = {
     "impl Cell for Counter {",
     "    }\n}",
     "The complete Cell implementation handles GET and POST and returns a JSON response through the invocation context.",
+  ],
+  cartRust: [
+    "examples/bindings/main.rs",
+    "            let saved = storage.transaction_sync(|tx| {",
+    "            })?;",
+    "The transaction reads this cart, adds one item and saves both quantities together.",
+  ],
+  cartPython: [
+    "examples/bindings/app.py",
+    "        updated = {**items, item: items[item] + 1}",
+    "        return Response.json(updated)",
+    "The snapshot protects the whole cart. A concurrent change returns a conflict so the shopper can refresh.",
+  ],
+  routeCartRust: [
+    "examples/bindings/main.rs",
+    "    let namespace = context.namespace(binding)?;",
+    "    Ok(Output::Http(cell.fetch(&context, request).await?))",
+    "For /carts/42/book, the router supplies CARTS as the binding and 42 as the name. Cellar locates the owner.",
+  ],
+  routeCartPython: [
+    "examples/bindings/app.py",
+    '    cart = re.fullmatch(r"/carts/([A-Za-z0-9_-]{1,64})(?:/(book|mug))?", request.path)',
+    "        return await cell.fetch(request)",
+    "The CARTS binding selects the Cart class. Both devices use the same name to reach the same cart.",
+  ],
+  cartTypeScript: [
+    "examples/bindings/app.ts",
+    "    const updated = { ...items, [item]: quantity + 1 };",
+    "    return jsonResponse(updated);",
+    "Apply the change only if the cart still matches the snapshot. Wait for storage sync before replying.",
+  ],
+  routeCartTypeScript: [
+    "examples/bindings/app.ts",
+    "  const cart = /^\\/carts\\/([A-Za-z0-9_-]{1,64})(?:\\/(book|mug))?$/.exec(path);",
+    "  }",
+    "The CARTS binding selects the Cart class. Both devices use the same name to reach the same cart.",
+  ],
+  cartJavaScript: [
+    "examples/bindings/app.js",
+    "    const updated = { ...items, [item]: quantity + 1 };",
+    "    return jsonResponse(updated);",
+    "Apply the change only if the cart still matches the snapshot. Wait for storage sync before replying.",
+  ],
+  routeCartJavaScript: [
+    "examples/bindings/app.js",
+    "  const cart = /^\\/carts\\/([A-Za-z0-9_-]{1,64})(?:\\/(book|mug))?$/.exec(path);",
+    "  }",
+    "The CARTS binding selects the Cart class. Both devices use the same name to reach the same cart.",
   ],
   aliases: [
     "examples/bindings/main.rs",

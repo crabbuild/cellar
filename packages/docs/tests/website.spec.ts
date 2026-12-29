@@ -45,6 +45,13 @@ test("the quickstart keeps the theme selected on the homepage", async ({
   await page.getByLabel("Toggle theme").click();
   await expect(page.locator("html")).toHaveClass(/dark/);
   await page.getByRole("link", { name: "Get started", exact: true }).click();
+  await expect(page).toHaveURL(/#quickstart$/);
+  await expect(page.locator("#quickstart h2")).toBeInViewport();
+  await page.getByRole("link", { name: "Open the cart guide" }).click();
+  await expect(page).toHaveURL(/\/docs\/examples\/bindings\/#shopping-cart$/);
+  await expect(page.locator("#shopping-cart")).toBeInViewport();
+  await expect(page.locator("html")).toHaveClass(/dark/);
+  await page.goto("/docs/start/quickstart/");
   await expect(page).toHaveURL(/\/docs\/start\/quickstart\/$/);
   await expect(page.locator("h1")).toHaveText("Run your first cell");
   await expect(page.locator("html")).toHaveClass(/dark/);
@@ -94,7 +101,7 @@ test("homepage links the Cellar runtime to its guides and routing demo", async (
   await hub.click();
   await expect(page).toHaveURL(/\/#cells$/);
   await expect(
-    page.locator("#cells").getByRole("button", { name: "Increment alpha" }),
+    page.locator("#cells").getByRole("button", { name: "Add book" }),
   ).toBeInViewport();
   await page.goBack();
   await expect(page.locator("#use-cases")).toBeVisible();
@@ -181,7 +188,7 @@ test("homepage chapters stay in the document during keyboard navigation and scro
   await expect(page).toHaveURL(/#handlers$/);
   await expect(handlers).toHaveAttribute("aria-current", "location");
   await expect(
-    page.getByRole("heading", { name: "Write a cell handler." }),
+    page.getByRole("heading", { name: "Write a cart handler." }),
   ).toBeInViewport();
   await page
     .locator("#handlers")
@@ -232,6 +239,13 @@ test("the walkthrough links to each chapter in reading order", async ({
       .locator("a")
       .evaluateAll((links) => links.map((a) => a.getAttribute("href"))),
   ).resolves.toEqual(chapters.slice(1, -2));
+  await page.evaluate(() => document.fonts.ready);
+  const linkTops = await map
+    .getByRole("link")
+    .evaluateAll((links) =>
+      links.map((link) => link.getBoundingClientRect().top),
+    );
+  expect(Math.max(...linkTops) - Math.min(...linkTops)).toBeLessThan(1);
   await map.getByRole("link", { name: "Alarms" }).click();
   await expect(page.locator("#alarms h2")).toBeInViewport();
   const alarm = page.locator("#alarms");
@@ -287,7 +301,7 @@ test("directory and failover show the same cell and current leader", async ({
   await page.goto("/#placement");
   const directory = page.locator("#placement");
   const map = page.locator("#fleet");
-  await directory.getByRole("button", { name: /Cart beta/ }).click();
+  await directory.getByRole("button", { name: /Cart 43/ }).click();
   await directory.getByRole("link", { name: "Trace this write" }).click();
   await expect(page).toHaveURL(/#fleet$/);
   await expect(map.locator(".cell-image").last()).toContainText(
@@ -295,7 +309,7 @@ test("directory and failover show the same cell and current leader", async ({
   );
   await map.getByRole("button", { name: "Server A" }).click();
   await expect(directory.getByRole("status")).toContainText(
-    "Cart · beta → G1 → Server B",
+    "Cart · 43 → G1 → Server B",
   );
   await map.getByRole("button", { name: "Server B" }).click();
   await expect(directory.getByRole("status")).toContainText("No majority");
@@ -328,7 +342,7 @@ test("shared log publication changes only the selected image", async ({
   const tree = page.locator(".publication-tree");
   const images = tree.locator(".cell-image");
   await expect(images.first()).toContainText("Image v7 → v8");
-  await map.getByRole("button", { name: /Write to Cart · beta/ }).click();
+  await map.getByRole("button", { name: /Write to Cart · 43/ }).click();
   await expect(images.first()).not.toContainText("v8");
   await expect(images.last()).toContainText("Image v3 → v4");
   await map.getByRole("button", { name: "Server B" }).click();
@@ -343,7 +357,7 @@ test("shared log publication changes only the selected image", async ({
   await expect(images).toContainText("Image v12 → v13");
 
   await page.goto("/docs/architecture/multi-raft/");
-  await page.getByRole("button", { name: "Cart · beta" }).click();
+  await page.getByRole("button", { name: "Cart · 43" }).click();
   await expect(images.last()).toContainText("Image v3 → v4");
   await page.getByRole("switch", { name: "Publish durable image" }).click();
   await expect(tree).toContainText("Committed");
@@ -899,7 +913,17 @@ test("read and share language examples, expand the project and reach the exercis
   await page.goto("/docs/primitives/cells/");
   await page.locator(".outline-topics a[href='#example-code']").click();
   const code = page.locator("#example-code");
-  await expect(code.locator(".source-example:visible")).toHaveCount(5);
+  await expect(code.locator(".source-example:visible")).toHaveCount(9);
+  for (const [index, language] of [
+    "Rust",
+    "Python",
+    "TypeScript",
+    "JavaScript",
+  ].entries()) {
+    const route = code.locator("#example-code-" + (index + 5));
+    await expect(route.locator("h2")).toContainText("Cart · " + language);
+    await expect(route.locator("pre")).toContainText(/namespace|CARTS/);
+  }
   await expect(code.locator("#example-code-4 .codebar a")).toHaveAttribute(
     "href",
     /bindings\/app\.js#L\d+-L\d+$/,
@@ -932,10 +956,43 @@ test("read and share language examples, expand the project and reach the exercis
   await expect(page.locator("#try-it-locally")).toBeInViewport();
 });
 
-test("route aliases to the same cell and keep the other class independent", async ({
+test("a cart follows its name across devices and host restarts", async ({
   page,
 }) => {
   await page.goto("/#cells");
+  const demo = page.locator("#cells");
+  const maya = demo.getByRole("group", { name: "Cart/42" });
+  const leo = demo.getByRole("group", { name: "Cart/43" });
+  const addBook = demo.getByRole("button", { name: "Add book" });
+  const status = demo.getByRole("status");
+  await addBook.click();
+  await demo.getByRole("radio", { name: "Maya’s laptop" }).click();
+  await expect(status).toContainText("Cart/42 with 1 book");
+  await addBook.click();
+  await expect(maya).toContainText("Book × 2");
+  await expect(leo).toContainText("Empty cart");
+
+  await demo.getByRole("radio", { name: "Leo’s phone" }).click();
+  await demo.getByRole("button", { name: "Add mug" }).click();
+  await demo.getByRole("button", { name: "Stop host" }).click();
+  await expect(addBook).toBeDisabled();
+  await expect(status).toContainText("offline");
+  await demo.getByRole("button", { name: "Start host" }).click();
+  await expect(status).toContainText("Cart/43 reopened with 1 mug");
+  await expect(leo).toContainText("SQLite · 1 item");
+  await demo.getByRole("radio", { name: "Maya’s phone" }).click();
+  await expect(status).toContainText("Cart/42 with 2 books");
+  await demo.getByRole("button", { name: "Reset" }).click();
+  await expect(maya).toContainText("Empty cart");
+  await expect(leo).toContainText("Empty cart");
+  await demo.getByRole("link", { name: "Explore cell identity" }).click();
+  await expect(page).toHaveURL(/\/docs\/concepts\/cells\/$/);
+});
+
+test("route aliases to the same cell and keep the other class independent", async ({
+  page,
+}) => {
+  await page.goto("/docs/concepts/cells/#cells");
   const model = page.locator("#cells");
   await model.getByRole("button", { name: "Increment alpha" }).click();
   await choose(page, "Binding", "COUNTER_ALIAS");
@@ -1705,7 +1762,7 @@ test("architecture keeps the selected control-plane check across screen sizes", 
   await expect(map.locator("[aria-current]")).toContainText("ownership record");
 });
 
-test("the language choice follows the counter, primitives and restart commands", async ({
+test("the language choice follows the cart, primitives and restart commands", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
@@ -1735,9 +1792,19 @@ test("the language choice follows the counter, primitives and restart commands",
     await expect(start.locator("li").first()).toContainText(
       "project-" + project + ".json",
     );
-    await expect(start.locator("li").last()).toContainText(
-      "COUNTER_ALIAS/alpha",
+    await expect(handler.locator("pre")).toContainText("items");
+    await expect(handler.locator("pre")).not.toContainText(/counter/i);
+    await expect(start.locator("code").nth(1)).toContainText("/carts/42/book");
+    await expect(start.locator("code").nth(1)).toContainText("/carts/43");
+    await expect(start.locator("code").last()).toHaveText(
+      "curl -fsS http://127.0.0.1:9876/carts/42",
     );
+    await expect(tasks.getByRole("button", { name: /^Cells/ })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await expect(tasks.locator("pre")).toContainText(/namespace|CARTS/);
+    await expect(tasks.locator("pre")).not.toContainText(/counter/i);
     await expect(page.locator("#connections pre").first()).toContainText(
       "examples/streaming/project-" + project + ".json",
     );

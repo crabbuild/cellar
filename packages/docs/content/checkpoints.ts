@@ -22,7 +22,7 @@ export const checkpoints: Checkpoint[] = [
     answer:
       "Two aliases can reach the same class and name. Change the class or name to reach a different database.",
     experiment: "Compare the three bindings",
-    href: "/#cells",
+    href: "/docs/concepts/cells/#cells",
   },
   {
     pages: [

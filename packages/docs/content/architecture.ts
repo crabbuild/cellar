@@ -81,8 +81,8 @@ export const architecture: Record<string, Drawing> = {
   "cell-group-architecture": {
     columns: ["Range directory", "Leader", "Other voters"],
     paths: [
-      ["Cart · alpha → G1", "G1 on A", "B and C"],
-      ["Cart · beta → G1", "G1 on A", "B and C"],
+      ["Cart · 42 → G1", "G1 on A", "B and C"],
+      ["Cart · 43 → G1", "G1 on A", "B and C"],
       ["Room · 7 → G2", "G2 on B", "A and C"],
     ],
   },

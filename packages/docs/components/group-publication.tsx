@@ -6,8 +6,8 @@ import { InteractiveButton } from "./interactive";
 // position and an individual cell's SQLite version are different counters.
 export const sampleCells = [
   [
-    { name: "Cart · alpha", version: 7 },
-    { name: "Cart · beta", version: 3 },
+    { name: "Cart · 42", version: 7 },
+    { name: "Cart · 43", version: 3 },
   ],
   [{ name: "Room · 7", version: 12 }],
   [

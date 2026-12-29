@@ -52,6 +52,8 @@ def main():
                 host = Host(args.cellar.resolve(), project, root, environment)
                 try:
                     origin = host.ready()
+                    if not args.curl_demo:
+                        http_client.check_cart(origin, restarted=boot > 0)
                     if expected is None:
                         for binding in ("COUNTERS", "COUNTER_ALIAS", "OTHER_COUNTERS"):
                             assert client.read(origin, binding, "demo")["count"] == 0

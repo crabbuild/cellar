@@ -42,9 +42,12 @@ const guides: Record<string, Diagram> = {
  Cell-->>Runtime: Output`,
   ],
   "primitives/cells": [
-    "Two aliases, one counter",
-    "COUNTERS and COUNTER_ALIAS share the Counter named demo. OTHER_COUNTERS resolves demo in a separate class with its own SQLite count.",
+    "How a binding reaches a named cell",
+    "CARTS selects Cart. Each cart name gets its own SQLite database. COUNTERS and COUNTER_ALIAS share Counter, while OTHER_COUNTERS selects a separate class.",
     [
+      ["CARTS", "Cart"],
+      ["Cart", "Cart · 42", "get_by_name"],
+      ["Cart", "Cart · 43", "get_by_name"],
       ["COUNTERS", "Counter"],
       ["COUNTER_ALIAS", "Counter"],
       ["OTHER_COUNTERS", "OtherCounter"],
