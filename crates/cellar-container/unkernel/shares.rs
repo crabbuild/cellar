@@ -25,7 +25,8 @@ impl Unkernel {
     /// Mount a cell-owned directory tree at /mnt/input. A fresh share
     /// starts empty. After a zero exit and clean unmount, atomically commit
     /// up to 128 entries and 8 MiB. Symbolic links resolve inside Linux and
-    /// count toward both limits. Failed calls discard their copies.
+    /// count toward both limits. Hard links share one payload and each
+    /// consume a directory entry. Failed calls discard their copies.
     pub async fn run_shared(&self, ctx: &Context, name: &str, mut job: Job) -> Result<ExecOutput> {
         super::volume::validate(name)?;
         ensure!(job.input.is_none() && job.volume.is_none(), Validation);
