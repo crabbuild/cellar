@@ -85,7 +85,7 @@ pub(crate) async fn dispatch(
     let owner = console.clone();
     let actor = principal.id.clone();
     let begin = console.domain.blocking(move || {
-        owner.audit.begin(
+        owner.audit.begin_attempt(
             &audit_id,
             &fleet,
             &actor,

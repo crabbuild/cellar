@@ -12,10 +12,13 @@ impl FleetClient {
         command: WorkflowAction,
         expected_generation: Option<&str>,
     ) -> Result<Value> {
-        ensure!(binding.kind == "workflow", "binding is not a workflow");
+        ensure!(
+            binding.kind == "workflow",
+            unsent(anyhow!("binding is not a workflow"))
+        );
         ensure!(
             !instance.is_empty() && instance.len() <= 256,
-            "invalid workflow instance ID"
+            unsent(anyhow!("invalid workflow instance ID"))
         );
         let history = matches!(
             command,

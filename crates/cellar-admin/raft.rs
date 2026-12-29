@@ -191,7 +191,7 @@ pub(crate) async fn admit_transition(
             )))
         }
     };
-    let mut audit = match console.audit.begin(
+    let mut audit = match console.audit.begin_attempt(
         &format!("raft-{}-{}", request.catalog_id, request.request_id),
         &fleet,
         &principal.id,
@@ -236,7 +236,7 @@ pub(crate) async fn prepare_transition(
             )))
         }
     };
-    let mut audit = match console.audit.begin(
+    let mut audit = match console.audit.begin_attempt(
         &format!("raft-{}-{}", request.catalog_id, request.request_id),
         &fleet,
         &principal.id,
@@ -308,7 +308,7 @@ async fn verify_archive(
     } else {
         ("verify-archive", "raft_transition_verify_archive")
     };
-    let mut audit = match console.audit.begin(
+    let mut audit = match console.audit.begin_attempt(
         &format!("raft-{}-{}", request.catalog_id, request.request_id),
         &fleet,
         &principal.id,
@@ -364,7 +364,7 @@ pub(crate) async fn authorize_transition_seal(
             )))
         }
     };
-    let mut audit = match console.audit.begin(
+    let mut audit = match console.audit.begin_attempt(
         &format!("raft-{}-{}", request.catalog_id, request.request_id),
         &fleet,
         &principal.id,
@@ -409,7 +409,7 @@ pub(crate) async fn seal_transition_source(
             )))
         }
     };
-    let mut audit = match console.audit.begin(
+    let mut audit = match console.audit.begin_attempt(
         &format!("raft-{}-{}", request.catalog_id, request.request_id),
         &fleet,
         &principal.id,
@@ -454,7 +454,7 @@ pub(crate) async fn retire_transition_source(
             )))
         }
     };
-    let mut audit = match console.audit.begin(
+    let mut audit = match console.audit.begin_attempt(
         &format!("raft-{}-{}", request.catalog_id, request.request_id),
         &fleet,
         &principal.id,
@@ -499,7 +499,7 @@ pub(crate) async fn capture_transition_source(
             )))
         }
     };
-    let mut audit = match console.audit.begin(
+    let mut audit = match console.audit.begin_attempt(
         &format!("raft-{}-{}", request.catalog_id, request.request_id),
         &fleet,
         &principal.id,
@@ -544,7 +544,7 @@ pub(crate) async fn setup_transition_child(
             )))
         }
     };
-    let mut audit = match console.audit.begin(
+    let mut audit = match console.audit.begin_attempt(
         &format!("raft-{}-{}", request.catalog_id, request.request_id),
         &fleet,
         &principal.id,
@@ -589,7 +589,7 @@ pub(crate) async fn publish_transition(
             )))
         }
     };
-    let mut audit = match console.audit.begin(
+    let mut audit = match console.audit.begin_attempt(
         &format!("raft-{}-{}", request.catalog_id, request.request_id),
         &fleet,
         &principal.id,
@@ -634,7 +634,7 @@ pub(crate) async fn activate_transition_child(
             )))
         }
     };
-    let mut audit = match console.audit.begin(
+    let mut audit = match console.audit.begin_attempt(
         &format!("raft-{}-{}", request.catalog_id, request.request_id),
         &fleet,
         &principal.id,
@@ -684,7 +684,7 @@ pub(crate) async fn resume_transition(
             )))
         }
     };
-    let mut audit = match console.audit.begin(
+    let mut audit = match console.audit.begin_attempt(
         &format!("raft-{}-{}", request.catalog_id, request.request_id),
         &fleet,
         &principal.id,
@@ -780,7 +780,7 @@ pub(crate) async fn begin(
             )))
         }
     };
-    let mut audit = match console.audit.begin(
+    let mut audit = match console.audit.begin_attempt(
         &format!("raft-{}-{}", request.catalog_id, request.operation_id),
         &fleet,
         &principal.id,
@@ -833,7 +833,7 @@ pub(crate) async fn cancel(
             )))
         }
     };
-    let mut audit = match console.audit.begin(
+    let mut audit = match console.audit.begin_attempt(
         &format!("raft-{}-{}", request.catalog_id, request.request_id),
         &fleet,
         &principal.id,

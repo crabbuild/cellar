@@ -4,7 +4,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use crate::{
-    audit::{Begin, OperationQuery},
+    audit::{self, Begin, OperationQuery},
     Console, Fleet, Permission, Principal,
 };
 use axum::{
@@ -14,7 +14,9 @@ use axum::{
     Extension, Json,
 };
 use base64::Engine;
-use cellar::fleet::management::{FilesystemRequest, PageRequest, QueueAction, WorkflowAction};
+use cellar::fleet::management::{
+    FailedChange, FilesystemRequest, PageRequest, QueueAction, WorkflowAction,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -606,7 +608,8 @@ pub(crate) async fn resource_action(
                     .kv_put(&binding.identity, &key, bytes, metadata, expiration_ttl)
                     .await
             }
-            Err(_) => Err(anyhow::anyhow!("Value must use valid base64 encoding")),
+            Err(_) => Err(FailedChange::NotSubmitted
+                .with(anyhow::anyhow!("Value must use valid base64 encoding"))),
         },
         ResourceAction::KvDelete { key } => fleet.client.kv_delete(&binding.identity, &key).await,
         ResourceAction::KvEdit { key, edit } => {
@@ -649,14 +652,10 @@ pub(crate) async fn resource_action(
     };
     let result = match &mut operation {
         Some(operation) => {
-            // Transport errors can follow committed writes. Until the protocol
-            // supplies a definite rejection, preserve ambiguity rather than retry.
-            let status = if result.as_ref().is_ok_and(|value| value["conflict"] == true) {
-                "rejected"
-            } else if result.is_ok() {
-                "succeeded"
-            } else {
-                "outcome_unknown"
+            let status = match &result {
+                Ok(value) if value["conflict"] == true => "rejected",
+                Ok(_) => "succeeded",
+                Err(error) => audit::failed(error),
             };
             console.audit.record(operation, status, result)
         }

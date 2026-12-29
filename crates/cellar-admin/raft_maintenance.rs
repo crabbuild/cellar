@@ -194,7 +194,7 @@ async fn begin(
         .blocking(move || {
             owner
                 .audit
-                .begin(&id, &fleet, &principal, &target, &action, &fingerprint)
+                .begin_attempt(&id, &fleet, &principal, &target, &action, &fingerprint)
         })
         .map_err(anyhow::Error::from)?;
     task.await.map_err(anyhow::Error::from)?

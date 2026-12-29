@@ -150,7 +150,22 @@ pub(crate) fn body(args: &crate::engine_api::RpcData) -> Result<Value> {
     Ok(values[0].clone())
 }
 
-pub(crate) fn reply(result: Result<Value>) -> Result<Output> {
+/// Follow the commits of an operator's change. An application accepts exactly one
+/// field in a reply (`unwrap_reply`), so it never learns more than the error.
+pub(super) fn operator_commits(context: &Context) -> Result<crate::storage::CommitWatch> {
+    let operator = context
+        .event_authority
+        .as_ref()
+        .is_some_and(|caller| caller.operator.is_some());
+    Ok(if operator {
+        context.storage()?.watch_commits()
+    } else {
+        crate::storage::CommitWatch::blind()
+    })
+}
+
+/// `refused` is the proof that a change which failed was not made.
+pub(crate) fn reply(result: Result<Value>, refused: bool) -> Result<Output> {
     let value = match result {
         Ok(value) => json!({"ok":value}),
         Err(failure) => {
@@ -160,7 +175,7 @@ pub(crate) fn reply(result: Result<Value>) -> Result<Output> {
                 .unwrap_or_else(|| {
                     super::DeliveryError::new(ErrorCode::InvalidRequest, failure.to_string())
                 });
-            json!({"error":failure})
+            crate::refusal::body(json!(failure), refused)
         }
     };
     Ok(Output::Rpc(crate::application::encode_rpc(
@@ -177,6 +192,7 @@ impl Cell for Broker {
                     "stream accepts only authorized event RPC",
                 ));
             };
+            let mut commits = crate::storage::CommitWatch::blind();
             let result = async {
                 let body = body(&args)?;
                 match method.as_str() {
@@ -247,7 +263,8 @@ impl Cell for Broker {
                     "__streamSubscriptions" => super::inventory::list(&context, &body),
                     "__streamSources" => super::source_inventory::list(&context, &body),
                     "__streamSubscriptionChange" => {
-                        let result = super::lifecycle_store::change(&context, &body);
+                        commits = operator_commits(&context)?;
+                        let result = super::lifecycle_store::change(&context, &body, &mut commits);
                         if result.is_ok() {
                             self.notify();
                         }
@@ -278,7 +295,7 @@ impl Cell for Broker {
                     .metrics
                     .increment(crate::event_metrics::Counter::CursorExpired, 1);
             }
-            reply(result)
+            reply(result, commits.unchanged())
         })
     }
 }

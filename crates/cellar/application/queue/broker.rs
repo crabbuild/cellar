@@ -1131,23 +1131,24 @@ impl Broker {
                     http(409, b"stale Queue settlement".to_vec(), false)
                 });
             }
-            let result = self.control(context, &body).await?;
-            Ok(http(
-                200,
-                serde_json::to_vec(&json!({"result":result}))?,
-                true,
-            ))
+            let commits = self.storage.watch_commits();
+            Ok(match self.control(context, &body).await {
+                Ok(result) => http(200, serde_json::to_vec(&json!({"result":result}))?, true),
+                // A redrive also sends messages to other queues. This cell's
+                // database shows that only after their answer.
+                Err(error) => failure(&error, body["op"] != "redrive" && commits.unchanged()),
+            })
         }
         .await;
-        match result {
-            Ok(reply) => reply,
-            Err(error) => http(
-                400,
-                serde_json::to_vec(&json!({"error":error.to_string()})).expect("Queue error JSON"),
-                true,
-            ),
-        }
+        result.unwrap_or_else(|error| failure(&error, false))
     }
+}
+
+/// `refused` is the proof that the request changed nothing.
+fn failure(error: &anyhow::Error, refused: bool) -> HttpResponse {
+    let body = crate::refusal::body(error.to_string(), refused);
+    let body = serde_json::to_vec(&body).expect("Queue error JSON");
+    http(400, body, true)
 }
 
 fn http(status: u16, body: Vec<u8>, json: bool) -> HttpResponse {

@@ -183,6 +183,7 @@ export function EventOutcome({
   // Only a change that never went out ends in an error. A lost reply has an ID.
   const refused = !reply || Boolean(reply.refused)
   const unknown = !refused && !verified && unproven(reply)
+  const failure = verified ? undefined : (error?.message ?? reply?.failure)
   return (
     <div className="space-y-3" aria-live="polite">
       <Alert
@@ -201,15 +202,14 @@ export function EventOutcome({
                 : "Change confirmed"}
         </AlertTitle>
         <AlertDescription>
-          {accepted
-            ? "The owning cell accepted the request. Check the receipt until cleanup reaches its terminal state."
-            : verified
-              ? "The owning cell confirmed the durable receipt."
-              : (error?.message ??
-                reply?.failure ??
-                (reply?.replayed
+          {failure ??
+            (accepted
+              ? "The owning cell accepted the request. Check the receipt until cleanup reaches its terminal state."
+              : verified
+                ? "The owning cell confirmed the durable receipt."
+                : reply?.replayed
                   ? "This operation was already recorded. It was not dispatched again."
-                  : "The owning cell returned a durable receipt."))}
+                  : "The owning cell returned a durable receipt.")}
           {id && !refused && (
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <code className="break-all">{id}</code>

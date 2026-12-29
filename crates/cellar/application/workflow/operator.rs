@@ -174,7 +174,7 @@ impl InstanceCell {
     }
 
     pub(super) async fn operator(&self, context: &Context, body: RequestBody) -> HttpResponse {
-        let result = async {
+        let bytes = async {
             let mut stream = context.take_body(body)?;
             let mut bytes = Vec::new();
             while let Some(chunk) = stream.try_next().await.map_err(anyhow::Error::msg)? {
@@ -184,12 +184,20 @@ impl InstanceCell {
                 );
                 bytes.extend(chunk);
             }
-            self.operator_value(context, &bytes)
+            Ok::<_, anyhow::Error>(bytes)
         }
         .await;
+        let result = match bytes {
+            Ok(bytes) => {
+                let commits = self.storage.watch_commits();
+                self.operator_value(context, &bytes)
+                    .map_err(|error| commits.refusal(&error))
+            }
+            Err(error) => Err(crate::refusal::body(error.to_string(), true)),
+        };
         let (status, body) = match result {
             Ok(value) => (200, json!({"result":value})),
-            Err(error) => (400, json!({"error":error.to_string()})),
+            Err(refusal) => (400, refusal),
         };
         HttpResponse {
             status,

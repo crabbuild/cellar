@@ -7,9 +7,12 @@
 //! Persist intent before dispatch; interrupted calls remain outcome_unknown.
 
 use anyhow::{ensure, Context, Result};
-use cellar::fleet::management::Page;
-use rusqlite::{params, params_from_iter, types::Value, Connection, OpenFlags, OptionalExtension};
+use cellar::fleet::management::{FailedChange, Page};
+use rusqlite::{
+    params, params_from_iter, types::Value, Connection, OpenFlags, OptionalExtension, Transaction,
+};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -36,6 +39,16 @@ pub struct Operation {
 pub enum Begin {
     Started(Operation),
     Existing(Operation),
+}
+
+/// The status of a change whose call failed. It is definite only when the error
+/// proves that nothing changed.
+pub(crate) fn failed(error: &anyhow::Error) -> &'static str {
+    match FailedChange::of(error) {
+        FailedChange::NotSubmitted => "not_submitted",
+        FailedChange::Refused => "rejected",
+        FailedChange::Unknown => "outcome_unknown",
+    }
 }
 
 /// Which records of a fleet to read, newest first.
@@ -102,50 +115,89 @@ impl AuditStore {
         action: &str,
         fingerprint: &str,
     ) -> Result<Begin> {
-        ensure!(crate::valid_id(id), "invalid operation ID");
         let mut connection = self
             .connection
             .lock()
             .map_err(|_| anyhow::anyhow!("audit store unavailable"))?;
         let tx = connection.transaction()?;
-        let existing = tx
-            .query_row(
-                "SELECT fingerprint,target,action FROM operations WHERE fleet=? AND actor=? AND id=?",
-                params![fleet, actor, id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
-            )
-            .optional()?;
-        if let Some(existing) = existing {
-            if existing
-                != (
-                    fingerprint.to_string(),
-                    target.to_string(),
-                    action.to_string(),
-                )
-            {
-                return Err(AuditPayloadConflict.into());
-            }
-            let record = tx.query_row("SELECT id,fleet,actor,target,action,status,started_at,finished_at FROM operations WHERE fleet=? AND actor=? AND id=?", params![fleet, actor, id], decode)?;
-            return Ok(Begin::Existing(record));
-        }
-        let started_at = now();
-        tx.execute(
-            "INSERT INTO operations VALUES (?,?,?,?,?,?, 'outcome_unknown', ?,NULL)",
-            params![id, fleet, actor, target, action, fingerprint, started_at],
-        )?;
+        let begin = begin_in(&tx, id, fleet, actor, target, action, fingerprint)?;
         tx.commit()?;
-        Ok(Begin::Started(Operation {
-            id: id.into(),
-            fleet: fleet.into(),
-            actor: actor.into(),
-            target: target.into(),
-            action: action.into(),
-            status: "outcome_unknown".into(),
-            started_at,
-            finished_at: None,
-        }))
+        Ok(begin)
     }
 
+    /// Like `begin`, for an event change. It also keeps the whole request, because a
+    /// continuation and a receipt are compared with it later. One transaction writes
+    /// both, so a record never goes with the request of another change.
+    pub(crate) fn begin_event(
+        &self,
+        id: &str,
+        fleet: &str,
+        actor: &str,
+        target: &str,
+        action: &str,
+        request: &impl Serialize,
+    ) -> Result<Begin> {
+        let body = serde_json::to_string(request)?;
+        ensure!(body.len() <= 16 << 10, "event intent exceeds bounds");
+        let fingerprint = fingerprint(request)?;
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("audit store unavailable"))?;
+        let tx = connection.transaction()?;
+        let begin = begin_in(&tx, id, fleet, actor, target, action, &fingerprint)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO event_intents(fleet,actor,id,body) VALUES(?,?,?,?)",
+            params![fleet, actor, id, body],
+        )?;
+        let kept: String = tx.query_row(
+            "SELECT body FROM event_intents WHERE fleet=? AND actor=? AND id=?",
+            params![fleet, actor, id],
+            |row| row.get(0),
+        )?;
+        if kept != body {
+            return Err(AuditPayloadConflict.into());
+        }
+        tx.commit()?;
+        Ok(begin)
+    }
+
+    /// Like `begin`, for a change that goes out again when it is repeated, because its
+    /// receiver knows it by its ID.
+    pub(crate) fn begin_attempt(
+        &self,
+        id: &str,
+        fleet: &str,
+        actor: &str,
+        target: &str,
+        action: &str,
+        fingerprint: &str,
+    ) -> Result<Begin> {
+        let begin = self.begin(id, fleet, actor, target, action, fingerprint)?;
+        if let Begin::Existing(operation) = &begin {
+            self.begin_again(operation)?;
+        }
+        Ok(begin)
+    }
+
+    /// Another attempt of a recorded change begins.
+    ///
+    /// After a refusal the record opens again, because this attempt decides alone what
+    /// becomes of the change. Otherwise an earlier attempt can have gone through, or can
+    /// still be under way, and then no refusal may close the record.
+    pub(crate) fn begin_again(&self, operation: &Operation) -> Result<()> {
+        self.connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("audit store unavailable"))?
+            .execute(
+                "UPDATE operations SET status='outcome_unknown',finished_at=CASE WHEN finished_at IS NULL THEN ? END WHERE fleet=? AND actor=? AND id=? AND (finished_at IS NULL OR status IN ('rejected','not_submitted'))",
+                params![now(), operation.fleet, operation.actor, operation.id],
+            )?;
+        Ok(())
+    }
+
+    /// Records what became of one attempt. A refusal says nothing about the other
+    /// attempts, so it never replaces what one of them left.
     pub fn finish(&self, operation: &mut Operation, status: &str) -> Result<()> {
         let finished = now();
         let connection = self
@@ -153,7 +205,7 @@ impl AuditStore {
             .lock()
             .map_err(|_| anyhow::anyhow!("audit store unavailable"))?;
         connection.execute(
-                "UPDATE operations SET status=?,finished_at=? WHERE fleet=? AND actor=? AND id=? AND (action NOT IN ('stop','outbox_retry','subscription_change','outbox_destroy','outbox_recreate','stream_retire') OR status NOT IN ('succeeded','incomplete','failed')) AND NOT (action IN ('raft_topology','raft_topology_cancel','raft_node_register','raft_node_qualify','raft_node_activate','raft_node_evacuate','raft_node_prepare_removal','raft_node_stop','raft_node_remove','raft_node_cancel') AND status='accepted')",
+                "UPDATE operations SET status=?1,finished_at=?2 WHERE fleet=?3 AND actor=?4 AND id=?5 AND (finished_at IS NULL OR ?1 NOT IN ('rejected','not_submitted')) AND (action NOT IN ('stop','outbox_retry','subscription_change','outbox_destroy','outbox_recreate','stream_retire') OR status NOT IN ('succeeded','incomplete','failed')) AND NOT (action IN ('raft_topology','raft_topology_cancel','raft_node_register','raft_node_qualify','raft_node_activate','raft_node_evacuate','raft_node_prepare_removal','raft_node_stop','raft_node_remove','raft_node_cancel') AND status='accepted')",
                 params![
                     status,
                     finished,
@@ -266,25 +318,6 @@ impl AuditStore {
         Ok(changed == 1)
     }
 
-    pub(crate) fn remember_event(
-        &self,
-        fleet: &str,
-        actor: &str,
-        id: &str,
-        body: &impl Serialize,
-    ) -> Result<()> {
-        let body = serde_json::to_string(body)?;
-        ensure!(body.len() <= 16 << 10, "event intent exceeds bounds");
-        self.connection
-            .lock()
-            .map_err(|_| anyhow::anyhow!("audit store unavailable"))?
-            .execute(
-                "INSERT OR IGNORE INTO event_intents(fleet,actor,id,body) VALUES(?,?,?,?)",
-                params![fleet, actor, id, body],
-            )?;
-        Ok(())
-    }
-
     pub(crate) fn event_intent(
         &self,
         fleet: &str,
@@ -388,6 +421,68 @@ impl AuditStore {
             counts,
         })
     }
+}
+
+/// Tells two requests under one ID apart.
+pub(crate) fn fingerprint(request: &impl Serialize) -> Result<String> {
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(request)?)
+    ))
+}
+
+/// Finds the record of a change, or writes a new one.
+fn begin_in(
+    tx: &Transaction<'_>,
+    id: &str,
+    fleet: &str,
+    actor: &str,
+    target: &str,
+    action: &str,
+    fingerprint: &str,
+) -> Result<Begin> {
+    ensure!(crate::valid_id(id), "invalid operation ID");
+    let existing = tx
+        .query_row(
+            "SELECT fingerprint,target,action FROM operations WHERE fleet=? AND actor=? AND id=?",
+            params![fleet, actor, id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some(existing) = existing {
+        if existing
+            != (
+                fingerprint.to_string(),
+                target.to_string(),
+                action.to_string(),
+            )
+        {
+            return Err(AuditPayloadConflict.into());
+        }
+        let record = tx.query_row("SELECT id,fleet,actor,target,action,status,started_at,finished_at FROM operations WHERE fleet=? AND actor=? AND id=?", params![fleet, actor, id], decode)?;
+        return Ok(Begin::Existing(record));
+    }
+    let started_at = now();
+    tx.execute(
+        "INSERT INTO operations VALUES (?,?,?,?,?,?, 'outcome_unknown', ?,NULL)",
+        params![id, fleet, actor, target, action, fingerprint, started_at],
+    )?;
+    Ok(Begin::Started(Operation {
+        id: id.into(),
+        fleet: fleet.into(),
+        actor: actor.into(),
+        target: target.into(),
+        action: action.into(),
+        status: "outcome_unknown".into(),
+        started_at,
+        finished_at: None,
+    }))
 }
 
 /// Names the last record of a page, so that newer records never shift the next one.
@@ -683,18 +778,18 @@ mod lifecycle_tests {
         let dir = tempfile::tempdir()?;
         let store = AuditStore::open(&dir.path().join("audit.sqlite"))?;
         let body = serde_json::json!({"operation_id":"a".repeat(32),"action":{"kind":"destroy","reason":"retire source"}});
-        let Begin::Started(mut operation) = store.begin(
+        let digest = fingerprint(&body)?;
+        let Begin::Started(mut operation) = store.begin_event(
             "operation",
             "fleet",
             "alice",
             "outbox/Order:one",
             "outbox_destroy",
-            "digest",
+            &body,
         )?
         else {
             panic!("new operation")
         };
-        store.remember_event("fleet", "alice", "operation", &body)?;
         assert_eq!(
             store.event_intent("fleet", "alice", "operation")?,
             Some(body)
@@ -713,7 +808,7 @@ mod lifecycle_tests {
             "alice",
             "operation",
             "outbox/Order:one",
-            ("outbox_destroy", "digest"),
+            ("outbox_destroy", &digest),
             "succeeded"
         )?);
         store.finish(&mut operation, "accepted")?;
@@ -723,9 +818,103 @@ mod lifecycle_tests {
             "alice",
             "operation",
             "outbox/Order:one",
-            ("outbox_destroy", "digest"),
+            ("outbox_destroy", &digest),
             "accepted"
         )?);
+        Ok(())
+    }
+
+    #[test]
+    fn an_event_request_and_its_record_are_kept_together_or_not_at_all() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("audit.sqlite");
+        let store = AuditStore::open(&path)?;
+        let database = Connection::open(&path)?;
+        let request = |reason: &str| serde_json::json!({ "reason": reason });
+        let begin = |reason: &str| {
+            let (target, action) = ("outbox/Order:one", "outbox_destroy");
+            store.begin_event("one", "fleet", "alice", target, action, &request(reason))
+        };
+        let kept = || store.event_intent("fleet", "alice", "one");
+        let refused = |reason: &str| match begin(reason) {
+            Ok(_) => false,
+            Err(error) => error.downcast_ref::<AuditPayloadConflict>().is_some(),
+        };
+
+        // Without a record there is no request either, so the ID is still free.
+        database.execute_batch(
+            "CREATE TRIGGER full BEFORE INSERT ON operations
+            BEGIN SELECT RAISE(ABORT,'the disk is full'); END",
+        )?;
+        assert!(begin("first").is_err());
+        assert_eq!(kept()?, None);
+        database.execute_batch("DROP TRIGGER full")?;
+        assert!(matches!(begin("second")?, Begin::Started(_)));
+        assert_eq!(kept()?, Some(request("second")));
+
+        // Another request under the same ID replaces neither.
+        assert!(refused("third"));
+        assert_eq!(kept()?, Some(request("second")));
+
+        // A console that stopped between the two writes left a record without its request.
+        database.execute("DELETE FROM event_intents", [])?;
+        assert!(matches!(begin("second")?, Begin::Existing(_)));
+        assert_eq!(kept()?, Some(request("second")));
+
+        // A request that lost its record does not go with the record of another one.
+        database.execute("DELETE FROM operations", [])?;
+        assert!(refused("third"));
+        assert_eq!(store.list("fleet")?.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_refusal_speaks_for_one_attempt_and_not_for_the_change() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = AuditStore::open(&dir.path().join("audit.sqlite"))?;
+        let (target, action) = ("outbox/Order:one", "outbox_destroy");
+        let begin = |id: &str| store.begin_attempt(id, "fleet", "alice", target, action, "digest");
+        let first = |id: &str| match begin(id)? {
+            Begin::Started(operation) => Ok(operation),
+            Begin::Existing(_) => anyhow::bail!("new change expected"),
+        };
+        let again = |id: &str| match begin(id)? {
+            Begin::Existing(operation) => Ok(operation),
+            Begin::Started(_) => anyhow::bail!("recorded change expected"),
+        };
+        for (left, result, status) in [
+            ("outcome_unknown", "rejected", "outcome_unknown"),
+            ("accepted", "not_submitted", "accepted"),
+            ("rejected", "rejected", "rejected"),
+            ("not_submitted", "accepted", "accepted"),
+            ("rejected", "outcome_unknown", "outcome_unknown"),
+        ] {
+            let id = format!("{left}-{result}");
+            store.finish(&mut first(&id)?, left)?;
+            let mut operation = again(&id)?;
+            store.finish(&mut operation, result)?;
+            assert_eq!(operation.status, status, "{id}");
+        }
+        // The first attempt ends after the second one began.
+        for (result, status) in [
+            ("accepted", "accepted"),
+            ("outcome_unknown", "outcome_unknown"),
+            ("rejected", "outcome_unknown"),
+        ] {
+            let mut late = first(result)?;
+            store.finish(&mut again(result)?, result)?;
+            store.finish(&mut late, "rejected")?;
+            assert_eq!(late.status, status, "{result}");
+        }
+        // The console stops in the middle of the second attempt.
+        store.finish(&mut first("stopped")?, "rejected")?;
+        again("stopped")?;
+        let Begin::Existing(operation) =
+            store.begin("stopped", "fleet", "alice", target, action, "digest")?
+        else {
+            anyhow::bail!("recorded change expected")
+        };
+        assert_eq!(operation.status, "outcome_unknown");
         Ok(())
     }
 

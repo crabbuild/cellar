@@ -208,7 +208,11 @@ fn state_text(state: policy::State) -> &'static str {
     }
 }
 
-pub(crate) fn change(context: &Context, body: &Value) -> Result<Value> {
+pub(crate) fn change(
+    context: &Context,
+    body: &Value,
+    commits: &mut crate::storage::CommitWatch,
+) -> Result<Value> {
     let (db, definition, caller, name) = authorize(context, body, true)?;
     let change: Change = serde_json::from_value(body["change"].clone())?;
     change.validate()?;
@@ -220,6 +224,8 @@ pub(crate) fn change(context: &Context, body: &Value) -> Result<Value> {
     }
     let digest = hex::encode(Sha256::digest(serde_json::to_vec(&change)?));
     let now = store::clock(&db)?;
+    // The clock moves with time, whatever becomes of this change.
+    commits.restart();
     db.tx(|tx| {
         let prior=tx.system_sql("SELECT * FROM __sys_stream_operations WHERE operation=?",&[change.operation.clone().into()])?;
         if let Some(prior)=prior.first() {

@@ -34,7 +34,7 @@ where
         return Ok(peer_response(malformed_scope()));
     }
     if request.method() != hyper::Method::POST || request.uri().query().is_some() {
-        return Ok(peer_response(response(
+        return Ok(peer_response(refused(
             StatusCode::BAD_REQUEST,
             "invalid stream operator request",
         )));
@@ -49,25 +49,25 @@ where
     .await
     {
         Ok(body) => body,
-        Err(error) => return Ok(peer_response(body_read_error("stream operator", error))),
+        Err(error) => return Ok(peer_response(refused_body("stream operator", error))),
     };
     if let Err(error) =
         app.peer_auth
             .verify(&method, &path, &headers, &body, app.peer_auth.source())
     {
-        return Ok(peer_response(response(error.status(), error.message())));
+        return Ok(peer_response(refused_signature(error)));
     }
     let command: crate::runtime::stream_control::Request = match serde_json::from_slice(&body) {
         Ok(command) => command,
         Err(_) => {
-            return Ok(peer_response(response(
+            return Ok(peer_response(refused(
                 StatusCode::BAD_REQUEST,
                 "invalid stream operator command",
             )))
         }
     };
     if !command.scope().is_ok_and(|target| target == scope) {
-        return Ok(peer_response(response(
+        return Ok(peer_response(refused(
             StatusCode::BAD_REQUEST,
             "command names another stream",
         )));
@@ -76,7 +76,7 @@ where
     let (authority, method, args) = match command.prepare(operator) {
         Ok(prepared) => prepared,
         Err(error) => {
-            return Ok(peer_response(response(
+            return Ok(peer_response(refused(
                 StatusCode::BAD_REQUEST,
                 error.to_string(),
             )))

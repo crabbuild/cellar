@@ -310,6 +310,16 @@ impl Storage {
         matches!(self.0, Owner::RaftCommand(_) | Owner::RaftQuery(_))
     }
 
+    /// Follow the commits of this cell from here on, to prove that a request which
+    /// fails changed nothing. A shared group decides a commit with other nodes, so
+    /// there the watch proves nothing.
+    pub(crate) fn watch_commits(&self) -> crate::storage::CommitWatch {
+        match self.scope() {
+            Ok(scope) if !self.is_raft() => crate::storage::CommitWatch::begin(scope),
+            _ => crate::storage::CommitWatch::blind(),
+        }
+    }
+
     pub(super) fn is_raft_facet(&self) -> bool {
         matches!(&self.0, Owner::RaftCommand(authority) if authority.facet)
     }

@@ -34,6 +34,34 @@ The console records the intent before it sends the request. If the reply gets lo
 or the console crashes, the record still says `outcome_unknown`. An operator then
 inspects the cell and decides. Neither the browser nor the console retries.
 
+## What a failed change says
+
+An error alone does not say whether a change happened. The node adds
+`"outcome": "not_committed"` when it can prove that nothing changed:
+
+```json
+{"error": "no such table: archive", "outcome": "not_committed"}
+```
+
+| What happened | Recorded as |
+| --- | --- |
+| It was never sent, because it was invalid or out of date, or no node could be reached | `not_submitted` |
+| The node, the cell or the bucket refused it, with proof | `rejected` |
+| Anything else, such as a lost reply or a commit that failed | `outcome_unknown` |
+
+A request that the console itself turns away, for example without the permission, gets
+an HTTP error and no record. A refusal speaks for one attempt: when a change is sent
+again, the record keeps what an earlier attempt may have done.
+
+The cell does not judge by its error either. SQLite announces every commit before it
+begins, so the cell knows whether there was one while the request ran. Some refusals
+carry no proof although nothing changed, for example:
+
+- Another write of the same cell committed in the meantime.
+- The cell belongs to a shared Raft group that had already taken the request.
+- The change takes several steps, as `redrive` does.
+- The node runs a version that does not send the proof.
+
 ## Use it
 
 Ask an application's database a question through the API. The same call serves the SQL
@@ -109,6 +137,7 @@ because it can return rows.
 | Wrong target | Node controls name the process they were shown for. A restarted node refuses them. |
 | Acceptance | `accepted` means that a node took the request. Only a final receipt means that the work is done. |
 | Change under way | The page says so until the result arrives. A change that fails after the operator left the page is reported on the page they are on. |
+| Refused change | The page says that the change was not made, but only [with proof](#what-a-failed-change-says). |
 | Lost reply | The page says that the outcome is not known, links to the operation log, and never calls the change a failure. A Raft request stays on its page, ready to retry unchanged. |
 | Failed read | The page says that it could not load, and names the records that it could not read. It never shows a gap as an empty fleet. |
 | Auto-refresh | Off until you choose it. It repeats only fleet records, so an open page never starts a cold cell. |
@@ -168,5 +197,6 @@ slip. The permission check on the server is the security boundary.
 | Tokens, origins and permissions | [auth.rs](../../crates/cellar-admin/auth.rs) |
 | Intent and outcome records | [audit.rs](../../crates/cellar-admin/audit.rs) |
 | Calls to nodes and cells | [fleet/management](../../crates/cellar/fleet/management/mod.rs) |
+| Proof that nothing changed | [commits.rs](../../crates/cellar/storage/sqlite/commits.rs), [refusal.rs](../../crates/cellar/fleet/refusal.rs) |
 | Read-only SQL | [console.rs](../../crates/cellar/storage/sqlite/console.rs) |
 | Browser application | [packages/console](../../packages/console/README.md) |

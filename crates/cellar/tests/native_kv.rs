@@ -512,6 +512,22 @@ async fn run() -> Result<()> {
         "min-ttl-ms=1000,blob-sweep-ms=1000,fail-after-blob",
     );
     assert_eq!(worker(&runtime, "orphan").await?.body, b"orphan checked");
+    // A large value is uploaded after a first commit, so an operator whose write
+    // fails later learns no more than the error.
+    let orphan = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        vec![99; cellar_logic::kv::MAX_INLINE_VALUE_BYTES + 1],
+    );
+    let half = operator(
+        &runtime,
+        json!({"op":"put-base64","key":"never-committed","value":orphan}),
+    )
+    .await?;
+    assert_eq!(half.status, 400);
+    let half: Value = serde_json::from_slice(&half.body)?;
+    let text = half["error"].as_str().unwrap();
+    assert!(text.contains("FAIL_AFTER_BLOB_WRITE"), "{text}");
+    assert_eq!(half.get("outcome"), None, "{half}");
     assert_eq!(bucket.list(&prefix).await?.len(), 2);
     assert!(runtime.alarm(&scope()).is_some());
     std::env::set_var("CELLAR_TEST_KV", "min-ttl-ms=1000,blob-sweep-ms=1000");
@@ -607,11 +623,14 @@ async fn run() -> Result<()> {
         .await?;
     assert_eq!(invalid.status, 400);
     assert_eq!(
-        serde_json::from_slice::<Value>(&invalid.body)?["error"],
-        "KV_ERROR: invalid request body"
+        serde_json::from_slice::<Value>(&invalid.body)?,
+        json!({"error":"KV_ERROR: invalid request body","outcome":"not_committed"})
     );
     for body in [json!({"op":"put","key":"","value":[]}), json!({"op":"wat"})] {
-        assert_eq!(operator(&runtime, body).await?.status, 400);
+        let reply = operator(&runtime, body.clone()).await?;
+        assert_eq!(reply.status, 400);
+        let reply: Value = serde_json::from_slice(&reply.body)?;
+        assert_eq!(reply["outcome"], "not_committed", "{body}: {reply}");
     }
     let saved = operator(
         &runtime,

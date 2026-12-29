@@ -131,9 +131,9 @@ request cannot stop a node that has restarted since you looked.
 | Reply | Meaning |
 | --- | --- |
 | 200 with `result` | Done, or accepted. `operation.status` says which |
-| 200 with `error` | The node call failed. The change **may have happened**, so look before you retry |
+| 200 with `error`, or with `failure` for events | The change failed. It **may have happened** unless `operation.status` is `rejected` or `not_submitted` |
 | 200 with `"replayed": true` | This ID was used before. Nothing was sent again |
-| 400 | Invalid request, or a reused ID with a different body |
+| 400 | A read failed, the request is invalid, or its ID was used with a different body. No change was sent |
 | 401, 403 | Unknown token. Missing permission, unlisted origin, or unknown fleet |
 | 409 | The key or binding changed after you read it |
 
@@ -159,10 +159,11 @@ curl -sG http://127.0.0.1:4174/api/v1/fleets/production/operations \
 
 | `status` | Meaning |
 | --- | --- |
-| `outcome_unknown` | Sent, with no certain answer. Inspect the target, then decide |
+| `outcome_unknown` | Sent, with no answer that settles it. Inspect the target, then decide |
 | `accepted` | A node took the request and is still working |
 | `succeeded`, `incomplete`, `failed` | The final receipt, or a direct reply |
-| `rejected` | Refused, and nothing changed |
+| `rejected` | Refused, with proof that nothing changed |
+| `not_submitted` | Never sent, because it was invalid or out of date, or no node could be reached. Nothing changed |
 
 The log records who, what and when, such as `workflow_terminate` on
 `shop/CHECKOUT/order-42`. It never holds SQL text, KV or object keys, values or tokens.

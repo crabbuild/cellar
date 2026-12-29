@@ -234,7 +234,7 @@ fn begin(
     action: &str,
     body: &impl serde::Serialize,
 ) -> anyhow::Result<Begin> {
-    console.audit.begin(
+    console.audit.begin_attempt(
         &format!("raft-{}-{}", request.catalog_id, request.request_id),
         fleet,
         principal,

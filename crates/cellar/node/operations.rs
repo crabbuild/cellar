@@ -86,6 +86,15 @@ impl NodeOperations {
         Ok(receipt)
     }
 
+    /// Whether this node may be carrying out the stop with this ID.
+    pub(crate) fn reserved_for(&self, operation_id: &str) -> bool {
+        self.state.lock().map_or(true, |state| {
+            state
+                .as_ref()
+                .is_some_and(|receipt| receipt.operation_id == operation_id)
+        })
+    }
+
     /// Driver phases publish asynchronously and never hold a lock across I/O.
     pub(crate) fn phase(&self, phase: &str) {
         if let Ok(mut state) = self.state.lock() {
@@ -220,5 +229,44 @@ fn outcome_error(outcome: &Result<NodeOutcome>) -> String {
             "node replication failed; inspect host logs".into()
         }
         _ => "node supervisor failed; inspect host logs".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_another_stop_is_certainly_not_carried_out() -> Result<()> {
+        let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+        domain
+            .run(async {
+                let directory = tempfile::tempdir()?;
+                let bucket = Bucket::open_dev(&directory.path().join("fleet.sqlite"))?;
+                let node = || NodeOperations {
+                    bucket: bucket.clone(),
+                    node: "node-1".into(),
+                    generation: "generation-1".into(),
+                    state: Mutex::new(None),
+                    progress: watch::channel(None).0,
+                };
+                let first = node();
+                assert!(!first.reserved_for("stop-1"));
+                assert!(first.begin("not a name", StopMode::Handoff).await.is_err());
+                assert!(!first.reserved_for("not a name"));
+                first.begin("stop-1", StopMode::Handoff).await?;
+                for operation in ["stop-1", "stop-2"] {
+                    assert!(first.begin(operation, StopMode::Handoff).await.is_err());
+                }
+                assert!(first.reserved_for("stop-1") && !first.reserved_for("stop-2"));
+                // Whether the receipt was written is open here, so the stop is too.
+                let second = node();
+                assert!(second.begin("stop-1", StopMode::Handoff).await.is_err());
+                assert!(second.reserved_for("stop-1"));
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+        domain.shutdown().await;
+        Ok(())
     }
 }

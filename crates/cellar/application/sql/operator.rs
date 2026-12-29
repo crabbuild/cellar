@@ -65,10 +65,11 @@ impl DatabaseCell {
     }
 }
 
-pub(crate) fn response(result: anyhow::Result<Value>) -> HttpResponse {
+/// A failure is the whole body of its reply, as `crate::refusal` writes it.
+pub(crate) fn response(result: std::result::Result<Value, Value>) -> HttpResponse {
     let (status, body) = match result {
         Ok(value) => (200, json!({ "result": value })),
-        Err(error) => (400, json!({ "error": error.to_string() })),
+        Err(refusal) => (400, refusal),
     };
     HttpResponse {
         status,

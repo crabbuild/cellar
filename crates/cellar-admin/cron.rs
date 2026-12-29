@@ -123,10 +123,9 @@ pub(crate) async fn update(
             request.expressions,
         )
         .await;
-    let status = if result.is_ok() {
-        "accepted"
-    } else {
-        "outcome_unknown"
+    let status = match &result {
+        Ok(_) => "accepted",
+        Err(error) => crate::audit::failed(error),
     };
     match console.audit.record(&mut operation, status, result) {
         Ok(configuration) => Ok(Json(

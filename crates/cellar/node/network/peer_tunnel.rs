@@ -216,10 +216,7 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle, idle: std:
         let app = app.clone();
         async move {
             let Some(_maintenance_admission) = app.admit_peer_application() else {
-                return Ok::<_, Infallible>(peer_response(response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "{\"ok\":false,\"maintenance\":true}",
-                )));
+                return Ok::<_, Infallible>(peer_response(refused_in_maintenance()));
             };
             let Some(scope) = inner
                 .headers()

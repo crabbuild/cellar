@@ -25,6 +25,7 @@ use anyhow::{anyhow, bail, Context};
 use serde_json::Value;
 
 use crate::bucket::Bucket;
+use crate::refusal::{unsent, FailedChange};
 
 /// What a command is reaching, for the operator reading the error.
 pub(crate) struct Subject {
@@ -193,12 +194,7 @@ impl Reachable {
             crate::peer_auth::load_existing(bucket).await?,
             subject.source,
         )?;
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            // A migration on a large table is not a diagnostic ping, so this
-            // budget is the handler budget's order rather than the probe's.
-            .timeout(subject.timeout)
-            .redirect(reqwest::redirect::Policy::none())
+        let http = http(subject.timeout)
             .build()
             .with_context(|| format!("build the {} client", subject.noun))?;
         let mut path = format!("/{route}/{scope}");
@@ -284,10 +280,14 @@ impl Reachable {
     /// Nothing else is retried: a timeout is not evidence that the work was
     /// refused, and re-sending a migration that in fact ran would apply it
     /// twice.
+    ///
+    /// [`FailedChange::of`] tells what the error of a failed call proves.
     pub(crate) async fn call(&self, body: Value) -> anyhow::Result<Value> {
         // Signed per entrance, because the signature binds the node it is
         // addressed to: a signature for one node is not replayable at another.
-        let payload = serde_json::to_vec(&body).context("encode the request")?;
+        let payload = serde_json::to_vec(&body)
+            .context("encode the request")
+            .map_err(unsent)?;
         let mut refused = Vec::new();
         for (index, entrance) in self.entrances.iter().enumerate() {
             let last = index + 1 == self.entrances.len();
@@ -301,56 +301,101 @@ impl Reachable {
                     &payload,
                     &entrance.node,
                 )
-                .with_context(|| format!("sign the request to {}", entrance.node))?;
+                .with_context(|| format!("sign the request to {}", entrance.node))
+                .map_err(unsent)?;
             let response = match request.send().await {
                 Ok(response) => response,
                 Err(error) if error.is_connect() && !last => {
-                    refused.push(format!("{url}: {error}"));
+                    refused.push(format!("{url}: {}", reason(&error)));
                     continue;
                 }
                 Err(error) => {
-                    return Err(anyhow::Error::new(error)).with_context(|| {
-                        format!(
-                            "reach the {} at {url}{}",
-                            self.subject.noun,
-                            report(&refused)
-                        )
-                    });
+                    let subject = format!("reach the {} at {url}", self.subject.noun);
+                    return Err(transport(error, &subject, &refused));
                 }
             };
             let status = response.status();
             let text = match self.max_response_bytes {
                 Some(limit) => bounded_reply(response, limit).await?,
-                None => response.text().await.context("read the reply")?,
+                None => response
+                    .text()
+                    .await
+                    .map_err(|error| transport(error, "read the reply", &[]))?,
             };
             // The dispatcher refusing at the door is the doc comment's
             // criterion exactly: the request provably did not run, so the
             // next entrance is safe to try where a timeout would not be.
             let value: Value = serde_json::from_str(&text)
                 .with_context(|| format!("decode the reply ({status}): {text}"))?;
-            if !last && unsubmitted_refusal(status, &value) {
+            let at_the_door = unsubmitted_refusal(status, &value);
+            if at_the_door && !last {
                 refused.push(format!("{url}: the node refused before dispatch"));
                 continue;
             }
-            if let Some(error) = value.get("error") {
-                if let Some(error) = error.as_str() {
-                    bail!("{error}{}", report(&refused));
-                }
-                bail!("{error}{}", report(&refused));
-            }
-            if !status.is_success() {
-                bail!(
-                    "the {} refused the request ({status}): {text}{}",
-                    self.subject.noun,
-                    report(&refused)
-                );
-            }
-            return value
-                .get("result")
-                .cloned()
-                .ok_or_else(|| anyhow!("the reply carried no result: {text}{}", report(&refused)));
+            let failure = if let Some(error) = value.get("error") {
+                error.as_str().map_or_else(|| error.to_string(), Into::into)
+            } else if !status.is_success() {
+                format!(
+                    "the {} refused the request ({status}): {text}",
+                    self.subject.noun
+                )
+            } else if let Some(result) = value.get("result") {
+                return Ok(result.clone());
+            } else {
+                format!("the reply carried no result: {text}")
+            };
+            let failure = anyhow!("{failure}{}", report(&refused));
+            return Err(if at_the_door {
+                unsent(failure)
+            } else if crate::refusal::proven(&value) {
+                FailedChange::Refused.with(failure)
+            } else {
+                failure
+            });
         }
-        bail!("no node in the fleet answered{}", report(&refused))
+        Err(unsent(anyhow!(
+            "no node in the fleet answered{}",
+            report(&refused)
+        )))
+    }
+}
+
+/// The client of operator calls. It follows no redirect: a node that answers with
+/// one has taken the change already, and nobody else may get it.
+fn http(timeout: Duration) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        // A migration on a large table is not a diagnostic ping, so this
+        // budget is the handler budget's order rather than the probe's.
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+}
+
+/// Why an exchange with a node failed, in words. The error itself can name
+/// addresses and repeats them in its causes, so it stays the cause.
+fn reason(error: &reqwest::Error) -> &'static str {
+    if error.is_builder() {
+        "the request could not be built"
+    // Connecting has a limit of its own, so such an error can be both.
+    } else if error.is_connect() {
+        "could not connect to the node"
+    } else if error.is_timeout() {
+        "the node did not answer in time"
+    } else {
+        "the connection broke before the whole answer arrived"
+    }
+}
+
+/// The error of an exchange that failed while the caller was `doing` something.
+/// Only a request that never had a connection was certainly not sent.
+pub(crate) fn transport(error: reqwest::Error, doing: &str, refused: &[String]) -> anyhow::Error {
+    let sent = !(error.is_connect() || error.is_builder());
+    let text = format!("{doing}: {}{}", reason(&error), report(refused));
+    let error = anyhow::Error::new(error).context(text);
+    if sent {
+        error
+    } else {
+        unsent(error)
     }
 }
 
@@ -369,7 +414,11 @@ pub(crate) async fn bounded_reply(
     limit: usize,
 ) -> anyhow::Result<String> {
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.context("read the operator reply")? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| transport(error, "read the operator reply", &[]))?
+    {
         anyhow::ensure!(
             bytes.len().saturating_add(chunk.len()) <= limit,
             "operator reply exceeds the dashboard byte limit; write outcome may be unknown"
@@ -436,3 +485,7 @@ pub(crate) fn report(refused: &[String]) -> String {
         format!("\n  {}", refused.join("\n  "))
     }
 }
+
+#[cfg(test)]
+#[path = "operator_tests.rs"]
+mod tests;
