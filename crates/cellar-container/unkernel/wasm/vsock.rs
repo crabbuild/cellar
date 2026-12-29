@@ -1,6 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Host-initiated kwtty streams and an optional, guest-initiated input export.
+//! Host-initiated kwtty streams and opt-in guest input and WASI services.
 use anyhow::{ensure, Context as _, Result};
 use bytes::Bytes;
 use cellar::asyncrt;
@@ -18,6 +18,7 @@ pub(super) const WINDOW: u32 = 128 * 1024;
 const PORT: u32 = 1022;
 
 const INPUT_PORT: u32 = 564;
+const WASI_PORT: u32 = 1021;
 
 // virtio_vsock_hdr operations.
 const REQUEST: u16 = 1;
@@ -38,6 +39,7 @@ enum Request {
     Stop,
     Checkpoint(Capture),
     Open(channel::UnboundedSender<Bytes>, Ack),
+    Wasi(channel::UnboundedSender<Bytes>, Ack),
     Send(Bytes, Ack),
     Consumed(u32),
     EndWrite(Ack),
@@ -60,6 +62,28 @@ pub(in crate::unkernel) struct Stream {
 }
 
 impl Client {
+    // One guest-initiated connection, reserved before launching kwwasi.
+    // Normal outbound kwtty host ports start at 65536.
+    pub(super) fn listen_wasi(&self) -> Result<impl std::future::Future<Output = Result<Stream>>> {
+        let (tx, rx) = channel::unbounded_channel();
+        let (ack, ready) = oneshot::channel();
+        self.tx
+            .send((WASI_PORT, Request::Wasi(tx, ack)))
+            .map_err(|_| anyhow::anyhow!("kernel stopped"))?;
+        let sender = self.tx.clone();
+        Ok(async move {
+            ready.await.context("guest WASI listener closed")?;
+            Ok(Stream {
+                tx: sender,
+                port: WASI_PORT,
+                rx,
+                data: Bytes::new(),
+                pending: None,
+                graceful: true,
+            })
+        })
+    }
+
     /// Wake a kernel blocked in recv_timeout. A disconnected worker has
     /// already stopped and needs no notification.
     pub(super) fn stop(&self) {
@@ -206,6 +230,7 @@ impl Stream {
 }
 
 struct Socket {
+    peer: u32,
     // The receive window bounds unread bytes. Return credits only when
     // the Stream drains a packet, never merely because it was queued.
     tx: Option<channel::UnboundedSender<Bytes>>,
@@ -297,7 +322,8 @@ impl Bus {
 
     fn packet(&mut self, port: u32, op: u16, data: &[u8]) -> Result<()> {
         let forwarded = self.sockets.get(&port).map_or(0, |s| s.consumed);
-        self.enqueue(port, PORT, op, data, forwarded, 0)
+        let peer = self.sockets.get(&port).map_or(PORT, |s| s.peer);
+        self.enqueue(port, peer, op, data, forwarded, 0)
     }
 
     fn enqueue(
@@ -416,10 +442,37 @@ impl Bus {
             }
             return Ok(());
         }
-        if field(16) != PORT || !self.sockets.contains_key(&port) {
-            return Ok(());
+        if port == WASI_PORT {
+            let peer = field(16);
+            ensure!(
+                self.max > 0
+                    && field(28) as u16 == 1
+                    && field(24) as usize == data.len()
+                    && peer != 0
+                    && field(0) == self.cid
+                    && field(4) == 0
+                    && field(8) == 2
+                    && field(12) == 0,
+                "invalid WASI vsock packet"
+            );
+            if op == REQUEST {
+                let Some(socket) = self.sockets.get_mut(&port).filter(|s| s.peer == 0) else {
+                    return self.enqueue(port, peer, RESET, &[], 0, 0);
+                };
+                socket.peer = peer;
+                socket.available = field(36);
+                if let Some(ready) = socket.opening.take() {
+                    let _ = ready.send(());
+                }
+                return self.packet(port, RESPONSE, &[]);
+            }
+            if op == RESPONSE {
+                return Ok(());
+            }
         }
-        let socket = self.sockets.get_mut(&port).unwrap();
+        let Some(socket) = self.sockets.get_mut(&port).filter(|s| s.peer == field(16)) else {
+            return Ok(());
+        };
         socket.available = field(36).saturating_sub(socket.sent.wrapping_sub(field(40)));
         match op {
             RESPONSE => {
@@ -490,11 +543,13 @@ impl Bus {
                     ensure!(self.capture.is_none(), "duplicate checkpoint");
                     self.capture = Some(reply);
                 }
-                Request::Open(tx, ack) => {
+                Request::Open(tx, ack) | Request::Wasi(tx, ack) => {
                     ensure!(self.sockets.len() < 128, "guest connection limit");
+                    ensure!(!self.sockets.contains_key(&port), "duplicate vsock port");
                     self.sockets.insert(
                         port,
                         Socket {
+                            peer: if port == WASI_PORT { 0 } else { PORT },
                             tx: Some(tx),
                             peer_receives: true,
                             opening: Some(ack),
@@ -505,7 +560,9 @@ impl Bus {
                             available: 0,
                         },
                     );
-                    self.packet(port, REQUEST, &[])?;
+                    if port != WASI_PORT {
+                        self.packet(port, REQUEST, &[])?;
+                    }
                 }
                 Request::Send(bytes, ack) => {
                     if let Some(socket) = self.sockets.get_mut(&port).filter(|s| s.peer_receives) {
@@ -521,7 +578,14 @@ impl Bus {
                 }
                 Request::EndWrite(ack) => {
                     if let Some(socket) = self.sockets.get(&port) {
-                        self.enqueue(port, PORT, SHUTDOWN, &[], socket.consumed, SHUTDOWN_SEND)?;
+                        self.enqueue(
+                            port,
+                            socket.peer,
+                            SHUTDOWN,
+                            &[],
+                            socket.consumed,
+                            SHUTDOWN_SEND,
+                        )?;
                         let _ = ack.send(());
                     }
                 }
@@ -530,14 +594,14 @@ impl Bus {
                         if graceful && socket.pending.is_empty() {
                             self.enqueue(
                                 port,
-                                PORT,
+                                socket.peer,
                                 SHUTDOWN,
                                 &[],
                                 socket.consumed,
                                 SHUTDOWN_SEND | SHUTDOWN_RCV,
                             )?;
                         } else {
-                            self.packet(port, RESET, &[])?;
+                            self.enqueue(port, socket.peer, RESET, &[], socket.consumed, 0)?;
                         }
                     }
                 }

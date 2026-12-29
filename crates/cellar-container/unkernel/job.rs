@@ -292,6 +292,8 @@ impl Snapshot {
 pub(super) enum Mode {
     Fresh,
     #[cfg(feature = "unkernel-wasmtime")]
+    Wasi(super::WasiProgram),
+    #[cfg(feature = "unkernel-wasmtime")]
     Capture,
     #[cfg(feature = "unkernel-wasmtime")]
     Prepare,
@@ -509,7 +511,7 @@ impl Unkernel {
         #[cfg(feature = "unkernel-wasmtime")]
         let prepared = matches!(mode, Mode::Prepared(_));
         #[cfg(feature = "unkernel-wasmtime")]
-        if !matches!(mode, Mode::Fresh) {
+        if !matches!(mode, Mode::Fresh | Mode::Wasi(_)) {
             ensure!(
                 self.host
                     .config
@@ -529,7 +531,7 @@ impl Unkernel {
             Mode::Prepared(snapshot) => Some(snapshot.as_ref()),
             Mode::Restore(snapshot) => Some(snapshot),
             Mode::Worker { restore, .. } => restore.as_ref(),
-            Mode::Fresh | Mode::Capture | Mode::Prepare => None,
+            Mode::Fresh | Mode::Wasi(_) | Mode::Capture | Mode::Prepare => None,
         };
         #[cfg(feature = "unkernel-wasmtime")]
         let restore = if let Some(snapshot) = restored {
@@ -606,6 +608,7 @@ impl Unkernel {
             workspace: None,
             #[cfg(feature = "unkernel-wasmtime")]
             boot: super::wasm::Boot {
+                wasi: matches!(mode, Mode::Wasi(_)),
                 input: job.input.clone(),
                 disk,
                 restore,
@@ -689,7 +692,15 @@ impl Unkernel {
             #[cfg(not(feature = "unkernel-wasmtime"))]
             let execute = call(Operation::ExecOutput, command);
             #[cfg(feature = "unkernel-wasmtime")]
-            let out = if routes.is_empty() {
+            let out = if let Mode::Wasi(program) = &mode {
+                guest
+                    .run
+                    .get()
+                    .context("missing WASI guest")?
+                    .wasm()?
+                    .with_wasi(program, execute)
+                    .await?
+            } else if routes.is_empty() {
                 execute.await?
             } else {
                 guest

@@ -27,6 +27,45 @@ async fn connection() -> Result<(Bus, Stream)> {
 }
 
 #[tokio::test]
+async fn wasi_port_requires_a_listener_and_one_guest_peer() -> Result<()> {
+    let (client, mut bus) = Bus::new();
+    bus.init(3, 8192);
+    let frame = |peer: u32, op: u16, n: u32| {
+        let mut h = packet(WASI_PORT, op, 0);
+        h[..4].copy_from_slice(&3u32.to_le_bytes());
+        h[8..12].copy_from_slice(&2u32.to_le_bytes());
+        h[16..20].copy_from_slice(&peer.to_le_bytes());
+        h[24..28].copy_from_slice(&n.to_le_bytes());
+        h[28..30].copy_from_slice(&1u16.to_le_bytes());
+        h
+    };
+    bus.send(frame(8243, REQUEST, 0), Vec::new())?;
+    assert_eq!(bus.pop().unwrap()[30], RESET as u8);
+    let accept = client.listen_wasi()?;
+    bus.pump(Duration::ZERO)?;
+    assert!(bus.pop().is_none());
+    bus.send(frame(8243, REQUEST, 0), Vec::new())?;
+    let mut stream = accept.await?;
+    let reply = bus.pop().unwrap();
+    assert_eq!(reply[30], RESPONSE as u8);
+    assert_eq!(&reply[20..24], &8243u32.to_le_bytes());
+    bus.send(frame(8299, REQUEST, 0), Vec::new())?;
+    assert_eq!(bus.pop().unwrap()[30], RESET as u8);
+    bus.send(frame(8299, DATA, 1), vec![9])?;
+    bus.send(frame(8243, DATA, 1), vec![7])?;
+    assert_eq!(stream.read(1).await?[0], 7);
+    bus.pump(Duration::ZERO)?;
+    let update = bus.pop().unwrap();
+    assert_eq!(&update[20..24], &8243u32.to_le_bytes());
+    assert_eq!(&update[40..44], &1u32.to_le_bytes());
+    drop(stream);
+    bus.pump(Duration::ZERO)?;
+    assert_eq!(bus.pop().unwrap()[30], SHUTDOWN as u8);
+    assert!(bus.sockets.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn peer_fin_delivers_buffered_data_and_keeps_reverse_path_writable() -> Result<()> {
     let (mut bus, mut stream) = connection().await?;
     let port = stream.port;
