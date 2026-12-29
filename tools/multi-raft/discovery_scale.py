@@ -151,8 +151,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reservations", action="store_true",
                         help="also verify 10,000 reservations and 10,000 service publications without listeners")
+    parser.add_argument("--quorum-loopback", action="store_true",
+                        help="verify 8,192 histories, 1,000 managed owners and 1,040 mixed owners on an isolated host")
     parser.add_argument("--loopback", action="store_true",
-                        help="also verify 8,192 histories and run up to 2,049 TLS listeners on an isolated host")
+                        help="include quorum loopback, catalog stress and the 2,049-listener trial")
     parser.add_argument("--extended-loopback", action="store_true",
                         help="include catalog trials and 10,001 TLS listeners on a dedicated host")
     args = parser.parse_args()
@@ -168,7 +170,7 @@ def main():
         run(library, RESERVATIONS, ignored=True)
         run(library, SERVICE_BINDINGS, ignored=True)
     # Run last. Short-lived TLS connections can exhaust ephemeral ports.
-    if args.loopback:
+    if args.quorum_loopback or args.loopback:
         run(library, INVENTORY, ignored=True)
         run(library, LOOPBACK, ignored=True)
         # Repeat in a fresh process after the discovery-only trial. A single
@@ -178,6 +180,7 @@ def main():
         run(library, PARTITION_LOOPBACK, ignored=True)
         run(library, PARTITION_FALLBACK, ignored=True)
         run(library, SERVICE_QUORUM, ignored=True)
+    if args.loopback:
         run(library, SERVICE_LOOPBACK, ignored=True)
     if args.extended_loopback:
         run(library, SERVICE_EXTENDED, ignored=True)

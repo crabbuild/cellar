@@ -206,7 +206,7 @@ before starting. Measure the entire probe path, including cold TLS handshakes.
 
 | Control | Starting value per host |
 | --- | --- |
-| Membership | The catalog allows 1,024 simultaneous registrations. Above 2,048 live and retained identities, switch to targeted lookup and request a signed renewal with cause `membership_capacity` |
+| Membership | Allow 1,024 managed slots per fleet and 512 service-only slots per partition. Above 2,048 live and retained identities, switch to targeted lookup and request a signed renewal with cause `membership_capacity` |
 | Probes | Above 64 participants start with 3 s probes, 750 ms RTT and 30 s suspicion. Smaller fleets start with 1 s, 200 ms and 5 s. Both use three indirect helpers |
 | Dissemination | Up to 10 transmissions. Above 64 participants gossip to one peer per second, otherwise three every 500 ms. Reserve two outgoing slots for other traffic |
 | Rejoin | Notify down members and remember down identities for one hour. Stagger announcements every 20–40 s at full coverage |

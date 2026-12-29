@@ -6,8 +6,9 @@ Purpose: Locate verified services across a growing fleet without making every ob
 
 Status: **Experimental** · [Foca](gossip-discovery.md) · [Service listeners](service-listeners.md) · [Placement](fleet-scale.md)
 
-Use 1,000, 10,000 and 50,000 identities as test populations. Size the
-deployment by measured memory, network, catalog and recovery budgets.
+Target 1,000 live owners for quorum qualification. Larger populations
+remain optional stress tests. Size deployments by measured memory,
+network, catalog and recovery budgets.
 Replica count, group density and voting rights are separate decisions.
 
 ## Current boundary
@@ -237,6 +238,8 @@ and revocations.
 | Raft durability | Measure repair, archive replay, fencing and fresh voter proofs on storage hosts across independent zones. Keep each group’s durability contract intact |
 
 The [scale runner](../../../tools/multi-raft/discovery_scale.py) distinguishes
-index tests from live loopback trials. Production qualification needs
+index tests from live loopback trials. Use `--quorum-loopback` for the
+1,000-owner cases and a mixed fleet of 16 managed owners and 1,024
+services across seven partitions. Production qualification needs
 independent machines and a real isolation provider. Retain the existing
 all-peer checks for the single-partition case.

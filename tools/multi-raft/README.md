@@ -154,18 +154,18 @@ losing the reservation. Separately publish 10,000 service boots with TLS
 preflight, read all 40 partitions independently and verify a targeted lookup
 in each. These trials open no listeners.
 
-Run `python3 tools/multi-raft/discovery_scale.py --loopback` on an isolated
+Run `python3 tools/multi-raft/discovery_scale.py --quorum-loopback` on an isolated
 host or use the [manual workflow](../../.github/workflows/discovery-scale.yml).
-This includes both catalog trials and a cold inventory walk over 8,192
+This runs the default checks and a cold inventory walk over 8,192
 histories on 1,000 nodes. Removing a physical birth must invalidate inventory.
-Run live trials last to avoid exhausting ports.
+Live trials run last to avoid exhausting ports.
 
 ### Mixed fleets on loopback
 
-The final trials combine 1,024 services with 16 managed registrations, force
-a service rejoin and repair two groups. Check every local generation against
-the catalog and each service's confirmed renewals. A separate trial runs
-2,048 service listeners and one managed discovery owner without storage groups.
+The final trial combines 1,024 services with 16 managed registrations,
+forces a service rejoin and repairs two groups. Check every local generation
+against the catalog and confirmed renewals. Use `--loopback` to also run
+both catalog stress trials and 2,049 listeners without storage groups.
 
 Use `--extended-loopback` on a dedicated host for 10,000 service listeners
 and one managed owner across 80 partitions. It includes the catalog trials.

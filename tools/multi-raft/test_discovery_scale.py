@@ -53,7 +53,8 @@ class DiscoveryScaleTests(unittest.TestCase):
             names = [arg for arg in argv[argv.index("--") + 1:] if not arg.startswith("--")]
             return subprocess.CompletedProcess(argv, 0, results(names))
 
-        for flags in ([], ["--reservations"], ["--loopback"], ["--loopback", "--reservations"],
+        for flags in ([], ["--reservations"], ["--quorum-loopback"], ["--quorum-loopback", "--reservations"],
+                      ["--quorum-loopback", "--loopback"], ["--loopback"], ["--loopback", "--reservations"],
                       ["--extended-loopback"], ["--loopback", "--extended-loopback"]):
             args = ["discovery_scale.py", *flags]
             with patch("sys.argv", args), patch("subprocess.run", side_effect=cargo) as run, \
@@ -61,12 +62,13 @@ class DiscoveryScaleTests(unittest.TestCase):
                 scale.main()
             groups = [scale.PLACEMENT, scale.PARTITION_POLICY, scale.LIBRARY, scale.SCALE, scale.MANAGED,
                       scale.TRANSITIONS, scale.DISASTER]
-            if flags:
+            if set(flags) & {"--reservations", "--loopback", "--extended-loopback"}:
                 groups.extend((scale.RESERVATIONS, scale.SERVICE_BINDINGS))
-            if "--loopback" in flags:
+            if set(flags) & {"--quorum-loopback", "--loopback"}:
                 groups.extend((scale.INVENTORY, scale.LOOPBACK, scale.MANAGED_LOOPBACK, scale.FALLBACK_LOOPBACK,
-                               scale.PARTITION_LOOPBACK, scale.PARTITION_FALLBACK,
-                               scale.SERVICE_QUORUM, scale.SERVICE_LOOPBACK))
+                               scale.PARTITION_LOOPBACK, scale.PARTITION_FALLBACK, scale.SERVICE_QUORUM))
+            if "--loopback" in flags:
+                groups.append(scale.SERVICE_LOOPBACK)
             if "--extended-loopback" in flags:
                 groups.append(scale.SERVICE_EXTENDED)
             self.assertEqual(len(run.call_args_list), len(groups))
@@ -87,7 +89,7 @@ class DiscoveryScaleTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, int(tuple(names) == scale.MANAGED_LOOPBACK),
                                                results(names))
 
-        with patch("sys.argv", ["discovery_scale.py", "--loopback"]), \
+        with patch("sys.argv", ["discovery_scale.py", "--quorum-loopback"]), \
                 patch("subprocess.run", side_effect=cargo), contextlib.redirect_stdout(io.StringIO()), \
                 self.assertRaises(subprocess.CalledProcessError):
             scale.main()

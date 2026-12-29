@@ -30,7 +30,7 @@ jobs:
           python3 tools/multi-raft/models/incident.py
       - name: Install the SDK Rust toolchain
         run: rustup toolchain install 1.98.1 --profile minimal
-      - name: Run placement, repair, rotation and mixed-role loopback trials
+      - name: Run placement, repair, rotation and fallback with 1,000 managed owners
         run: |
           ulimit -Sn 65536
-          python3 tools/multi-raft/discovery_scale.py --loopback
+          python3 tools/multi-raft/discovery_scale.py --quorum-loopback
