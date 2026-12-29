@@ -20,6 +20,10 @@ pub use gateway::{Gateway, NetworkStats};
 mod governor;
 #[cfg(feature = "unkernel-wasmtime")]
 pub use governor::{ResourceLimit, ResourceUsage, RuntimeLimits};
+#[cfg(feature = "unkernel-wasmtime")]
+mod wasi;
+#[cfg(feature = "unkernel-wasmtime")]
+pub use wasi::WasiRuntime;
 mod job;
 #[cfg(feature = "unkernel-wasmtime")]
 mod kwsnap;
