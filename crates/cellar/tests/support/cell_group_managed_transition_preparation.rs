@@ -1058,28 +1058,40 @@ pub(super) async fn wait_transfer_applied(
     voters: &[RaftCells],
     positions: &[(GroupHistory, LogIndex)],
 ) -> Result<()> {
+    let mut lagging = None;
     tokio::time::timeout(TIMEOUT, async {
         loop {
-            let mut applied = true;
+            lagging = None;
             for (history, index) in positions {
-                for voter in voters {
-                    applied &= RaftCellsOperator::new(voter)
-                        .group(*history)?
-                        .status()
-                        .await?
-                        .applied
-                        .index
-                        >= *index;
+                for (i, voter) in voters.iter().enumerate() {
+                    let group = RaftCellsOperator::new(voter).group(*history)?;
+                    let status = group.status().await?;
+                    // A follower may not yet know the quorum receipt's commit.
+                    if status.applied.index >= *index && status.applied.index >= status.committed {
+                        if status.durable == Some(status.applied) {
+                            continue;
+                        }
+                        // A bounded manifest read asks the owner to flush a
+                        // deferred root. Its idle timer alone can take 5 s.
+                        // Recheck the persisted position on the next pass.
+                        match group.list_cells(0, 1, TIMEOUT).await {
+                            Ok(_) | Err(RuntimeError::NotReady) => (),
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                    lagging = Some((*history, *index, i, status));
                 }
             }
-            if applied {
+            if lagging.is_none() {
                 return Ok::<_, anyhow::Error>(());
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .context("transfer voter apply did not reach the committed position")?
+    .with_context(|| {
+        format!("transfer voter did not persist the committed position: {lagging:?}")
+    })?
 }
 
 pub(super) async fn wait_managed_activation(
@@ -1572,6 +1584,7 @@ async fn verify_live_transfer_children(
     let view = domain.run(directory.observe()).await??;
     let voters = &cluster.hosts[DESTINATION..];
     let retry = retry_deadline()?;
+    let mut positions = Vec::with_capacity(cells.len());
     for (index, cell) in cells.into_iter().enumerate() {
         let route = domain.run(directory.lookup(&view, &cell.cell)).await??;
         let reopened = &voters[0];
@@ -1604,8 +1617,9 @@ async fn verify_live_transfer_children(
         .await?;
         ensure!(receipt.result == [12i64, 13][index].to_be_bytes());
         ensure!(receipt.witness.group == route.history);
+        positions.push((route.history, receipt.witness.position.index));
     }
-    Ok(())
+    wait_transfer_applied(voters, &positions).await
 }
 
 pub(super) async fn verify_released_source_holds(

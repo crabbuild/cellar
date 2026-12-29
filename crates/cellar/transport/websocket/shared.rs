@@ -192,10 +192,18 @@ pub(crate) struct Route {
     pub configuration: [u8; 32],
 }
 
+/// A receipt can reach ingress before the leader's release reaches this
+/// owner. Dropping a superseded or aborted batch cancels its waiters.
+struct Pending {
+    id: u64,
+    batch: Batch,
+    open_waiters: Vec<tokio::sync::oneshot::Sender<()>>,
+}
+
 /// One cell's delivery stream at this owner.
 struct Stream {
     term: Term,
-    pending: Option<(u64, Batch)>,
+    pending: Option<Pending>,
     released: Option<u64>,
     contact_ms: u64,
     auto_response: Option<(String, String)>,
@@ -305,8 +313,30 @@ impl Reservation {
         token_hash(&self.token)
     }
 
+    /// Wait only for an already prepared open matching this receipt. The
+    /// ingress operation owns the deadline and cancellation of the reservation.
+    pub(crate) async fn claim_after_release(self, key: SessionKey) -> Option<Claimed> {
+        let release = {
+            let mut inner = self.sessions.inner.lock().unwrap();
+            inner
+                .streams
+                .get_mut(&key.cell)
+                .and_then(|stream| stream.pending.as_mut())
+                .filter(|pending| pending.batch.opens.contains(&(key.id, self.nonce)))
+                .map(|pending| {
+                    let (send, receive) = tokio::sync::oneshot::channel();
+                    pending.open_waiters.push(send);
+                    receive
+                })
+        };
+        if let Some(release) = release {
+            release.await.ok()?;
+        }
+        self.claim(key)
+    }
+
     /// Take the transport a released open installed for this reservation.
-    pub(crate) fn claim(self, key: SessionKey) -> Option<Claimed> {
+    fn claim(self, key: SessionKey) -> Option<Claimed> {
         let mut inner = self.sessions.inner.lock().unwrap();
         let session = inner
             .sessions
@@ -376,8 +406,8 @@ impl Inner {
                 None
             }
         };
-        if let Some((_, batch)) = abandoned {
-            self.abandon(cell, &batch, 1012, "service restart");
+        if let Some(pending) = abandoned {
+            self.abandon(cell, &pending.batch, 1012, "service restart");
         }
         Ok(())
     }
@@ -571,13 +601,12 @@ impl SharedSessions {
         if inner.stream(&cell).released == Some(batch_id) {
             return Outcome::Released;
         }
-        match inner.stream(&cell).pending.take() {
-            Some((pending, batch)) if pending == batch_id => {
-                inner.stream(&cell).pending = Some((pending, batch));
+        if let Some(pending) = inner.stream(&cell).pending.take() {
+            if pending.id == batch_id {
+                inner.stream(&cell).pending = Some(pending);
                 return Outcome::Prepared;
             }
-            Some((_, abandoned)) => inner.abandon(cell, &abandoned, 1012, "service restart"),
-            None => (),
+            inner.abandon(cell, &pending.batch, 1012, "service restart");
         }
         if batch
             .opens
@@ -586,13 +615,17 @@ impl SharedSessions {
         {
             return Outcome::Refused;
         }
-        inner.stream(&cell).pending = Some((batch_id, batch));
+        inner.stream(&cell).pending = Some(Pending {
+            id: batch_id,
+            batch,
+            open_waiters: Vec::new(),
+        });
         Outcome::Prepared
     }
 
     /// Deliver the pending batch after its leader proved it.
     pub(crate) fn release(self: &Arc<Self>, cell: [u8; 32], term: Term, batch_id: u64) -> Outcome {
-        let started = {
+        let (started, waiters) = {
             let mut inner = self.inner.lock().unwrap();
             let now = crate::asyncrt::mono_ms();
             if let Err(outcome) = inner.admit(cell, term, now) {
@@ -603,12 +636,15 @@ impl SharedSessions {
                 return Outcome::Released;
             }
             match stream.pending.take() {
-                Some((pending, batch)) if pending == batch_id => {
+                Some(pending) if pending.id == batch_id => {
                     stream.released = Some(batch_id);
-                    if let Some(pair) = &batch.auto_response {
+                    if let Some(pair) = &pending.batch.auto_response {
                         stream.auto_response = pair.clone();
                     }
-                    inner.deliver(self, cell, batch, now)
+                    (
+                        inner.deliver(self, cell, pending.batch, now),
+                        pending.open_waiters,
+                    )
                 }
                 other => {
                     stream.pending = other;
@@ -616,6 +652,9 @@ impl SharedSessions {
                 }
             }
         };
+        for waiter in waiters {
+            let _ = waiter.send(());
+        }
         for (dial, transport) in started {
             dial.start(transport);
         }
@@ -637,14 +676,14 @@ impl SharedSessions {
         }
         let stream = inner.stream(&cell);
         match stream.pending.take() {
-            Some((pending, batch)) if pending == batch_id => {
+            Some(pending) if pending.id == batch_id => {
                 if let Some(code) = close {
                     let reason = if code == 1011 {
                         "durability unproven"
                     } else {
                         "service restart"
                     };
-                    inner.abandon(cell, &batch, code, reason);
+                    inner.abandon(cell, &pending.batch, code, reason);
                 }
             }
             other => stream.pending = other,
@@ -669,8 +708,8 @@ impl SharedSessions {
         let stream = inner.stream(&cell);
         stream.auto_response = auto_response;
         // The leader probes between commands, so its pending batch is resolved.
-        if let Some((_, abandoned)) = stream.pending.take() {
-            inner.abandon(cell, &abandoned, 1012, "service restart");
+        if let Some(pending) = stream.pending.take() {
+            inner.abandon(cell, &pending.batch, 1012, "service restart");
         }
         let listed: HashSet<u64> = ids.iter().copied().collect();
         let unlisted: Vec<SessionKey> = inner

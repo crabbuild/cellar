@@ -341,7 +341,17 @@ async fn upgrade(cluster: &ManagedCluster, node: usize) -> Result<reqwest::Respo
         .await?)
 }
 
-async fn connect(cluster: &ManagedCluster, node: usize) -> Result<Client> {
+async fn connect(cluster: &ManagedCluster, node: usize, leader: usize) -> Result<Client> {
+    // A frame can arrive after proof but before the preceding callback
+    // releases its SQL writer. This single-worker fixture tests transport
+    // ownership, so settle that work before issuing the one-shot upgrade.
+    let owner = RaftCellsOperator::new(&cluster.hosts[leader]);
+    eventually("the opening leader's SQL writer to settle", || {
+        owner.resource_usage().sql.is_some_and(|sql| {
+            sql.active_cells == 0 && sql.retained_operations == 0 && sql.queued_or_running == 0
+        })
+    })
+    .await?;
     let response = upgrade(cluster, node).await?;
     let status = response.status().as_u16();
     if status != 101 {
@@ -375,6 +385,34 @@ async fn send(socket: &mut Client, value: &str) -> Result<()> {
 /// longer names its member.
 async fn leader(cluster: &ManagedCluster, members: &[u64]) -> Result<usize> {
     managed_fixture::movement::current_leader(&cluster.hosts, members, cluster.history).await
+}
+
+/// The leader can be ready with the other voter alone. Before opening a
+/// transport through the chosen follower, require it to have applied the
+/// leader's term too. An ambiguous upgrade must never be retried.
+async fn opening_route(cluster: &ManagedCluster, members: &[u64]) -> Result<(usize, usize)> {
+    cellar::asyncrt::timeout(managed_fixture::LEADER_TIMEOUT, async {
+        loop {
+            let leader = leader(cluster, members).await?;
+            let follower = (leader + 1) % members.len();
+            let source = RaftCellsOperator::new(&cluster.hosts[leader]).group(cluster.history)?;
+            let ingress =
+                RaftCellsOperator::new(&cluster.hosts[follower]).group(cluster.history)?;
+            let current = source.status().await?;
+            let seen = ingress.status().await?;
+            if current.ready
+                && current.leader == Some(members[leader])
+                && seen.leader == current.leader
+                && seen.term == current.term
+                && seen.applied.term == current.term
+            {
+                return Ok::<_, anyhow::Error>((leader, follower));
+            }
+            cellar::asyncrt::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("ingress follower did not apply the opening leader's term")?
 }
 
 async fn state(cluster: &ManagedCluster, members: &[u64]) -> Result<serde_json::Value> {
@@ -630,13 +668,12 @@ async fn renewed(cluster: &ManagedCluster, via: usize, before: &Stamps) -> Resul
 
 async fn sessions(cluster: &mut ManagedCluster, track: &Track) -> Result<()> {
     let mut members: Vec<u64> = (1..=cluster.hosts.len() as u64).collect();
-    let leader = self::leader(cluster, &members).await?;
-    let follower = (leader + 1) % 3;
+    let (leader, follower) = opening_route(cluster, &members).await?;
     let other = (leader + 2) % 3;
 
     // A follower's ingress owns the transport; the leader runs the handler
     // and delivers the open and its welcome frame to the follower's process.
-    let mut a = connect(cluster, follower)
+    let mut a = connect(cluster, follower, leader)
         .await
         .context("follower-owned upgrade")?;
     ensure!(text(&mut a).await? == "welcome");
@@ -645,7 +682,7 @@ async fn sessions(cluster: &mut ManagedCluster, track: &Track) -> Result<()> {
     send(&mut a, "seen").await?;
     ensure!(text(&mut a).await? == "seen:1", "accepted attachment");
 
-    let mut b = connect(cluster, leader)
+    let mut b = connect(cluster, leader, leader)
         .await
         .context("leader-owned upgrade")?;
     ensure!(text(&mut b).await? == "welcome");
@@ -740,11 +777,13 @@ async fn sessions(cluster: &mut ManagedCluster, track: &Track) -> Result<()> {
     .context("the lost owner's close callback")?;
     ensure!(track.closes.load(Ordering::Acquire) == 2);
 
-    // A reconnect through a surviving node lists only live sessions.
+    // A linearizable read can see the close before its S3 proof. Order a
+    // durable command behind it before issuing the single reconnect.
     let leader = self::leader(cluster, &members).await?;
+    ensure!(get(cluster, leader, "/sync").await? == json!({"synced": true}));
     let group = RaftCellsOperator::new(&cluster.hosts[leader]).group(cluster.history)?;
     let before = group.status().await?;
-    let mut c = match connect(cluster, leader).await {
+    let mut c = match connect(cluster, leader, leader).await {
         Ok(client) => client,
         // The server refuses an upgrade on purpose if its leader changes.
         Err(error) => {
@@ -786,8 +825,7 @@ pub(super) enum Ingress {
 
 async fn event_stream(cluster: &ManagedCluster) -> Result<()> {
     let members = [1, 2, 3];
-    let leader = self::leader(cluster, &members).await?;
-    let ingress = (leader + 1) % members.len();
+    let (leader, ingress) = opening_route(cluster, &members).await?;
     let next = (leader + 2) % members.len();
     let client = reqwest::Client::builder()
         .no_proxy()

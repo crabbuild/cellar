@@ -74,7 +74,7 @@ SCOPED_SCENARIOS = {
         {"alarms-cron", "auxiliary", "blob", "cell-event-log", "cell-kv-sql", "cell-queue", "cell-storage",
          "cell-workflow", "codecs", "container", "event-catalog", "event-stream", "filesystem", "http-rpc",
          "kv-binding", "kv-operator-revisions", "kv-stateless-identity", "named-cell-bindings",
-         "outbox-inbox", "public-ingress", "queue", "raft-sql-effects", "sql-binding", "websocket",
+         "outbox-inbox", "public-ingress", "queue", "raft-sql-effects", "sql-binding", "unkernel", "websocket",
          "workflow"},
     ),
     "callback": (
@@ -83,7 +83,7 @@ SCOPED_SCENARIOS = {
          "commit-reply-lost", "leader-killed", "same-id-reconciled"),
         {"alarms-cron", "blob", "cell-event-log", "cell-kv-sql", "cell-queue", "cell-storage", "cell-workflow",
          "container", "event-stream", "filesystem", "kv-binding", "kv-stateless-identity",
-         "named-cell-bindings", "outbox-inbox", "queue", "raft-sql-effects", "sql-binding", "workflow"},
+         "named-cell-bindings", "outbox-inbox", "queue", "raft-sql-effects", "sql-binding", "unkernel", "workflow"},
     ),
     "closure": (
         "primitives_blob_filesystem_recovery_closure",
@@ -103,13 +103,14 @@ SCOPED_SCENARIOS = {
         "primitives_external_execution_fence_and_reconciliation",
         ("intent-committed", "callback-held", "leader-killed", "split", "merge", "stale-result-refused",
          "generation-fenced", "provider-unavailable-refused", "commit-reply-lost", "same-id-reconciled"),
-        {"container", "http-rpc", "workflow"},
+        {"container", "http-rpc", "unkernel", "workflow"},
     ),
     "due-work": (
         "primitives_due_work_recovery_without_requests",
         ("work-due", "leader-killed", "parked", "woken", "work-resumed", "generation-isolated",
          "undeployed"),
-        {"alarms-cron", "cell-queue", "container", "event-stream", "filesystem", "outbox-inbox", "queue", "workflow"},
+        {"alarms-cron", "cell-queue", "container", "event-stream", "filesystem", "outbox-inbox", "queue",
+         "unkernel", "workflow"},
     ),
     "horizon": (
         "primitives_receipt_retention_pruning_and_recreation",
@@ -124,7 +125,7 @@ SCOPED_SCENARIOS = {
          "stale-executor-refused", "undeployed", "redeployed", "obligations-resumed"),
         {"alarms-cron", "blob", "cell-event-log", "cell-kv-sql", "cell-queue", "cell-storage", "cell-workflow",
          "container", "event-stream", "filesystem", "named-cell-bindings", "outbox-inbox", "queue",
-         "raft-sql-effects", "sql-binding", "workflow"},
+         "raft-sql-effects", "sql-binding", "unkernel", "workflow"},
     ),
 }
 
@@ -247,6 +248,7 @@ RUSTDOC_FLAGS = ("-Zunstable-options", "--output-format", "json", "--document-hi
 # Feature selections for one `cargo doc` of every audited crate, so features
 # unify as in an application build of those packages.
 EXPORT_MODES = {"native": (), "native-no-default": ("--no-default-features",), "mixed": ("--all-features",)}
+UNKERNEL_ROOT = "cellar_container::unkernel"
 # Audited roots and the workspace crates whose items they re-export.
 EXPORT_CRATES = {"cellar": "cellar-main", "cellar_container": "cellar-container", "cellar_native": "cellar-native",
                  "cellar_logic": "cellar-logic", "cellar_ltx": "cellar-ltx", "cellar_egress": "cellar-egress"}
@@ -518,6 +520,12 @@ def load_contracts(contract_bytes, cases):
         require(not any(symbol.startswith("cellar_container::") for symbol in symbols)
                 or (entry["family"] == "container" and "crates/cellar-container/lib.rs" in entry["owners"]),
                 "Container adapter API lacks its owning family/module")
+        require(all((symbol == UNKERNEL_ROOT or symbol.startswith(UNKERNEL_ROOT + "::")) == (ident == "unkernel")
+                    for symbol in symbols), "Misclassified unkernel export")
+        if ident == "unkernel":
+            require(UNKERNEL_ROOT in symbols and entry["state"] == "replicated"
+                    and "crates/cellar-container/unkernel/mod.rs" in entry["owners"],
+                    "Missing replicated unkernel adapter or owner")
         seen_symbols.update(symbols)
         require(isinstance(entry["refusals"], dict) and set(entry["refusals"]) <= symbols
                 and all(text(code) for code in entry["refusals"].values()), "Invalid documented refusal inventory")
@@ -554,7 +562,7 @@ def load_contracts(contract_bytes, cases):
             "Missing documented SDK refusal")
     require(STATEFUL_FAMILIES <= {entry["family"] for entry in native_entries.values() if entry["state"] == "replicated"},
             "Missing stateful primitive family coverage")
-    require(any(entry["family"] == "container" and entry["provider"] == "container" for entry in entries)
+    require(all(entry["provider"] == "container" for entry in entries if entry["family"] == "container")
             and any(entry["family"] == "payload" and entry["provider"] == "rustfs" for entry in entries),
             "Missing required real provider")
 
@@ -588,8 +596,11 @@ def cells(inventory):
     """Expand the reviewed axes. A report cannot declare its own applicability."""
     for entry in inventory["entries"]:
         state = entry["state"]
-        feature = entry.get("language", "native")
-        if feature == "native":
+        # The optional Linux adapter is compiled only by the all-features
+        # build. Exercise its full lifecycle with that binary.
+        mixed_only = entry["id"] == "unkernel"
+        feature = "mixed" if mixed_only else entry.get("language", "native")
+        if "language" not in entry:
             scenarios = tuple(SCENARIOS) if state == "replicated" else (
                 EPHEMERAL_SCENARIOS if state == "ephemeral" else ("retry",))
         else:
@@ -610,17 +621,19 @@ def cells(inventory):
                 faults = set()
             yield cell_id(entry, scenario, config), (entry, scenario, case or entry["case"], config, faults)
 
-        if feature != "native":
+        if "language" in entry:
             continue
         # Preserve ordinary durability and feature configurations independently
         # of the RF3 matrix; a Fleet result cannot satisfy a Raft cell.
-        for backend, feature in itertools.product(("fleet", "bucket"), FEATURES):
+        features = ("mixed",) if mixed_only else FEATURES
+        for backend, feature in itertools.product(("fleet", "bucket"), features):
             config = {"backend": backend, "feature": feature, "image": "ordinary", "namespace": "ordinary",
                       "minimum": backend, "occupancy": 1, "path": "sdk", "provider": entry["provider"]}
             case = ("primitives_fleet_bucket_regression_and_no_fallback" if feature == "native"
                     else "primitives_feature_modes_and_cutover")
             yield cell_id(entry, "compatibility", config), (entry, "compatibility", case, config, set())
-        for feature in ("native-no-default", "mixed"):
+        raft_features = ("mixed",) if mixed_only else ("native-no-default", "mixed")
+        for feature in raft_features:
             config = {"backend": "cell-group-raft", "feature": feature, "image": "materialized",
                       "namespace": "managed", "minimum": "quorum", "occupancy": 1,
                       "path": entry["paths"][0], "provider": entry["provider"]}
@@ -2541,12 +2554,17 @@ def audit_exports(inventory, load):
         exports[mode] = ExportGraph(docs).exports()
         modes[mode] = {"target": targets.pop(), "compiled_symbols": len(exports[mode])}
         del docs  # One mode's JSON is held at a time.
+    # Require the exact reviewed delta, including optional fields and variants.
+    # A namespace wildcard would silently accept new public APIs.
+    optional = {name for entry in inventory["entries"] if entry["id"] == "unkernel" for name in entry["symbols"]}
     reference = exports["native"]
+    require(not optional.intersection(reference), "Mixed-only exports present in native")
     for mode, symbols in exports.items():
-        changed = {symbol for symbol in set(symbols) | set(reference) if symbols.get(symbol) != reference.get(symbol)}
-        require(not changed, f"Compiled exports differ in {mode}; format-1 inventory entries have no feature "
-                f"conditions ({len(changed)}):\n  " + "\n  ".join(sorted(changed)))
-    return {"modes": modes, **audit_symbols(inventory, reference)}
+        expected = reference.keys() | (optional if mode == "mixed" else set())
+        changed = expected ^ symbols.keys()
+        changed.update(name for name in reference.keys() & symbols.keys() if symbols[name] != reference[name])
+        require(not changed, f"Compiled exports differ in {mode} ({len(changed)}):\n  " + "\n  ".join(sorted(changed)))
+    return {"modes": modes, **audit_symbols(inventory, exports["mixed"])}
 
 
 def rustdoc_command(flags):
