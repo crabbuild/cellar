@@ -4,6 +4,7 @@
 #![recursion_limit = "256"]
 
 mod host;
+mod prepare;
 mod worker_probe;
 
 #[cfg(all(
@@ -382,6 +383,17 @@ fn main() -> Result<()> {
         .as_deref()
         .and_then(|value| value.to_str())
         .context("missing mode")?;
+    if mode == "--prepare" {
+        let cpus = args
+            .next()
+            .context("missing vCPU count")?
+            .to_string_lossy()
+            .parse::<u32>()?;
+        ensure!(args.next().is_none() && (1..=16).contains(&cpus));
+        #[cfg(unix)]
+        restrict(seconds)?;
+        return prepare::kernel(&kernel, &cache, cpus);
+    }
     if matches!(
         mode,
         "--self-test" | "--profile-test" | "--confined-test" | "--transfer-test"

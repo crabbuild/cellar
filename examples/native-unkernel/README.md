@@ -312,7 +312,7 @@ export CELLAR_UNKERNEL_CACHE="$(mktemp -d)"
 An eviction, compiler change or incompatible CPU can require recompilation.
 Linux RAM and writable files remain private to each boot.
 
-Use the [worker](worker.rs) for [streaming and recovery](../../crates/cellar-container/workspaces.md#supervised-process-workers) with trusted jobs.
+[Prepare the worker](../../crates/cellar-container/managed-sandboxes.md#try-the-cli) for [streaming and recovery](../../crates/cellar-container/workspaces.md#supervised-process-workers) with trusted jobs.
 Run `unkernel-worker /absolute/path/to/unkernel.wasm /absolute/private/cache 180 --self-test`.
 Try `--profile-test 4` or `--confined-test 2` with the [Linux launcher](../../crates/cellar-container/managed-sandboxes.md#confine-a-linux-worker).
 For a 256 MiB round trip with 1 GiB of guest RAM, use `600 --transfer-test 2`.

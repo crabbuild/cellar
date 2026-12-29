@@ -99,11 +99,15 @@ export CELLAR_SANDBOX_KEY="$(openssl rand -hex 32)"
 target/debug/examples/unkernel-sandbox ./sandbox-data
 ```
 
-For supervised execution, set these before starting the loopback server.
+Before starting a supervised server on each possible owner, prepare the
+kernel with the actual worker binary. The host can have a different Wasmtime
+cache key. The last two numbers specify the preparation CPU budget in seconds
+and the guest vCPU count. Normal command limits still apply after preparation.
 
 ```sh
 export CELLAR_UNKERNEL_CACHE="$(mktemp -d)"
 export CELLAR_SANDBOX_WORKER="$PWD/target/debug/examples/unkernel-worker"
+"$CELLAR_SANDBOX_WORKER" "$PWD/tools/qualification/unkernel/unkernel.wasm" "$CELLAR_UNKERNEL_CACHE" 600 --prepare 1
 ```
 
 Use the printed URL as `URL`. The CLI accepts numeric loopback HTTP or HTTPS
@@ -130,7 +134,11 @@ sandbox destroy copy
 
 The [CLI test](../../examples/native-unkernel/sandbox_smoke.py) checks a clean restart
 and kills its own host after a commit acknowledgement. The [fleet test](tests/support/managed.rs) isolates the owner and
-checks recovery through another live node. The [load test](tests/support/managed_load.rs)
+checks recovery through another live node. The `linux-recovery` workflow
+also discards a successful worker reply before publication and verifies the
+previous generation, file bytes and resource reclamation.
+
+The [load test](tests/support/managed_load.rs)
 uses identical workspace names in different cells and checks rollback after
 failed commands, stale requests and repeated hibernation.
 

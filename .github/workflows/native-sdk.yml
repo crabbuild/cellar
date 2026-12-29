@@ -24,6 +24,7 @@ on:
           - linux-coverage
           - linux-contracts
           - linux-sandbox
+          - linux-recovery
           - linux-managed-load
           - linux-soak
           - linux-release
@@ -350,7 +351,7 @@ jobs:
           path: ${{ runner.temp }}/managed-load.json
           if-no-files-found: error
   unkernel_sandbox:
-    if: inputs.mode == 'linux-sandbox' || inputs.mode == 'qualification' || inputs.mode == 'linux-release' || inputs.mode == 'linux-coverage'
+    if: inputs.mode == 'linux-recovery' || inputs.mode == 'linux-sandbox' || inputs.mode == 'qualification' || inputs.mode == 'linux-release' || inputs.mode == 'linux-coverage'
     name: Fleet-managed Linux sandboxes and CLI
     env:
       CELLAR_COMPONENT_PROBE: target/debug/examples/unkernel-component
@@ -368,12 +369,16 @@ jobs:
             --bin cellar --bin cellar-sandboxd --example unkernel-sandbox --example unkernel-worker
           cargo build --locked -p cellar-admin --bin cellar-dashboard
       - name: Verify per-cell tokens, live rotation and restart with supervised guests
+        if: inputs.mode != 'linux-recovery'
         run: env -u CELLAR_COMPONENT_PROBE python3 examples/native-unkernel/sandbox_smoke.py --host target/debug/cellar-sandboxd --worker target/debug/examples/unkernel-worker
       - name: Verify sandbox CLI recovery after graceful restart and forced host exit
+        if: inputs.mode != 'linux-recovery'
         run: python3 examples/native-unkernel/sandbox_smoke.py
       - name: Restart the CLI host with metered children and verify failure without fallback
+        if: inputs.mode != 'linux-recovery'
         run: python3 examples/native-unkernel/sandbox_smoke.py --worker target/debug/examples/unkernel-worker
       - name: Check sparse 32 GiB volume persistence, rollback and template mismatch
+        if: inputs.mode != 'linux-recovery'
         shell: bash
         run: |
           set -euo pipefail
@@ -391,15 +396,23 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -m 700 "$CELLAR_LINUX_TEST_CACHE"
-          # The CLI worker includes the component model. The fleet test only
-          # enables unkernel-wasmtime and may warm a different Wasmtime key.
-          # Exercise the exact companion before starting the 60s recovery budget.
+          # Let the worker prepare from an empty cache, then exercise the same
+          # binary with a lost mutation reply on a separate pair of nodes.
+          recover() {
+            cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+              --ignored --nocapture --exact "workspaces::managed::$1" 2>&1 | tee "$RUNNER_TEMP/$2.log"
+            grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/$2.log"
+            grep -F "linux-worker-prepared already_cached=$3" "$RUNNER_TEMP/$2.log"
+          }
+          recover managed_sandbox_recovers_after_fencing_and_reclaims_idle_capacity managed-sandbox false
+          unset CELLAR_LINUX_LEASE_STORE
+          recover managed_sandbox_lost_worker_reply_after_fencing managed-loss true
+          sed -n 's/.*linux-console-sample //p' "$RUNNER_TEMP/managed-loss.log" > "$RUNNER_TEMP/loss-counters.jsonl"
+          jq -se 'length == 2 and (.[1] | .sandbox_errors == 1 and .sandbox_fenced == 4 and
+            .sandbox_nonzero == 1 and .commits == 2 and .guests == 0 and .memory_bytes == 0 and
+            .checkpoint_bytes == 0 and .vcpus == 0)' "$RUNNER_TEMP/loss-counters.jsonl"
           "$CELLAR_LINUX_TEST_WORKER" "$PWD/tools/qualification/unkernel/unkernel.wasm" \
             "$CELLAR_LINUX_TEST_CACHE" 180 --self-test
-          cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
-            --ignored --nocapture --exact workspaces::managed::managed_sandbox_recovers_after_fencing_and_reclaims_idle_capacity 2>&1 \
-            | tee "$RUNNER_TEMP/managed-sandbox.log"
-          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/managed-sandbox.log"
       - uses: actions/setup-node@v6
         with:
           node-version: '24.13.1'
@@ -427,7 +440,9 @@ jobs:
       - uses: actions/upload-artifact@v6
         with:
           name: linux-lease-counters
-          path: ${{ runner.temp }}/lease-counters.jsonl
+          path: |
+            ${{ runner.temp }}/lease-counters.jsonl
+            ${{ runner.temp }}/loss-counters.jsonl
           if-no-files-found: error
   unkernel_warm_release:
     if: inputs.mode == 'linux-sandbox' || inputs.mode == 'qualification' || inputs.mode == 'linux-release'
