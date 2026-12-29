@@ -56,39 +56,41 @@ pub(super) struct Template(Pages, pub(super) Profile);
 
 impl Template {
     pub(super) fn parse(gzip: &[u8]) -> Result<Self> {
-        let mut bytes = Vec::new();
         let limit = 24 + MAX_TEMPLATE * (8 + PAGE);
         ensure!(gzip.len() <= limit, "oversize data disk template");
-        GzDecoder::new(gzip)
-            .take(limit as u64 + 1)
-            .read_to_end(&mut bytes)?;
+        let mut source = GzDecoder::new(gzip);
+        let mut header = [0; 24];
+        source.read_exact(&mut header)?;
         ensure!(
-            bytes.len() >= 24
-                && &bytes[..8] == b"KWSPARS1"
-                && u32::from_le_bytes(bytes[16..20].try_into()?) == PAGE as u32,
+            &header[..8] == b"KWSPARS1"
+                && u32::from_le_bytes(header[16..20].try_into()?) == PAGE as u32,
             "invalid kwdata geometry"
         );
         let profile = Profile::new(
-            u64::from_le_bytes(bytes[8..16].try_into()?),
+            u64::from_le_bytes(header[8..16].try_into()?),
             Sha256::digest(gzip).into(),
         )?;
-        let count = u32::from_le_bytes(bytes[20..24].try_into()?) as usize;
-        ensure!(
-            count <= MAX_TEMPLATE && bytes.len() == 24 + count * (8 + PAGE),
-            "invalid kwdata length"
-        );
-        let (indices, data) = bytes[24..].split_at(count * 8);
+        let count = u32::from_le_bytes(header[20..24].try_into()?) as usize;
+        ensure!(count <= MAX_TEMPLATE, "invalid kwdata length");
+        // Only the index (at most 64 KiB) needs staging. Inflate directly
+        // into the final page allocations instead of retaining a second
+        // decompressed template while building the map.
+        let mut indices = vec![0; count * 8];
+        source.read_exact(&mut indices)?;
         let mut pages = Pages::new();
-        let (indices, _) = indices.as_chunks::<8>();
-        let (data, _) = data.as_chunks::<PAGE>();
-        for (index, page) in indices.iter().zip(data) {
+        for index in indices.as_chunks::<8>().0 {
             let n = u64::from_le_bytes(*index);
+            ensure!(n < profile.bytes / PAGE as u64, "invalid kwdata page");
+            let mut page = Box::new([0; PAGE]);
+            source.read_exact(page.as_mut())?;
             ensure!(
-                n < profile.bytes / PAGE as u64
-                    && pages.insert(n as u32, Box::new(*page)).is_none(),
+                pages.insert(n as u32, page).is_none(),
                 "invalid kwdata page"
             );
         }
+        // Drive the decoder through its checksum and reject even one
+        // undeclared byte without decompressing an unbounded suffix.
+        ensure!(source.read(&mut [0])? == 0, "invalid kwdata length");
         Ok(Self(pages, profile))
     }
 }
@@ -634,6 +636,54 @@ mod tests {
             Ok(())
         })?;
         assert_eq!(bytes, 3 * PAGE);
+        Ok(())
+    }
+
+    #[test]
+    fn template_stream_checks_geometry_pages_and_gzip_trailer() -> Result<()> {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+
+        let encode = |bytes: &[u8]| -> Result<Vec<u8>> {
+            let mut writer = GzEncoder::new(Vec::new(), Compression::fast());
+            writer.write_all(bytes)?;
+            Ok(writer.finish()?)
+        };
+        let mut bytes = b"KWSPARS1".to_vec();
+        bytes.extend_from_slice(&SIZE.to_le_bytes());
+        bytes.extend_from_slice(&(PAGE as u32).to_le_bytes());
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&9u64.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&[7; PAGE]);
+        bytes.extend_from_slice(&[3; PAGE]);
+        let gzip = encode(&bytes)?;
+        let template = Template::parse(&gzip)?;
+        assert_eq!(template.0.len(), 2);
+        assert_eq!(template.0[&9].as_ref(), &[7; PAGE]);
+        assert_eq!(template.0[&0].as_ref(), &[3; PAGE]);
+        assert_eq!(
+            template.1,
+            Profile::new(SIZE, Sha256::digest(&gzip).into())?
+        );
+        let mut corrupt = gzip.clone();
+        corrupt[gzip.len() - 8] ^= 1;
+        assert!(Template::parse(&corrupt).is_err());
+        assert!(Template::parse(&gzip[..gzip.len() - 1]).is_err());
+        assert!(Template::parse(&encode(&bytes[..bytes.len() - 1])?).is_err());
+        let mut extra = bytes.clone();
+        extra.push(0);
+        assert!(Template::parse(&encode(&extra)?).is_err());
+        for n in [0, SIZE / PAGE as u64] {
+            bytes[24..32].copy_from_slice(&n.to_le_bytes());
+            assert!(Template::parse(&encode(&bytes)?).is_err());
+        }
+        bytes[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Template::parse(&encode(&bytes[..24])?).is_err());
+        bytes[20..24].copy_from_slice(&0u32.to_le_bytes());
+        assert!(Template::parse(&encode(&bytes[..24])?)?.0.is_empty());
+        bytes[16..20].fill(0);
+        assert!(Template::parse(&encode(&bytes[..24])?).is_err());
         Ok(())
     }
 
