@@ -2,7 +2,7 @@
 
 //! Streaming LTX v0.5.2 encoder and backward-compatible decoder.
 
-use crate::bounded_ltx::{decode_frame, read_frame};
+use crate::bounded_ltx::decode_frame;
 use crate::error::{Error, Result};
 use crate::ltx::{
     checksum_page, lock_pgno, Crc64, Header, PageHeader, Trailer, CHECKSUM_SIZE, HEADER_SIZE,
@@ -20,7 +20,7 @@ enum DecoderState {
     Closed,
 }
 
-/// The largest block that an LZ4 frame can announce. Decoding takes no memory for it.
+/// The largest block that an LZ4 frame can announce. No page needs that much memory.
 const LARGEST_FRAME_BLOCK: usize = 4 * 1024 * 1024;
 
 /// How a file stores its pages. Each form keeps its working memory across
@@ -37,7 +37,7 @@ pub(crate) struct Decoder<R> {
     pub(crate) trailer: Trailer,
     hash: Crc64,
     rolling_checksum: u64,
-    /// The compressed form of the last page.
+    /// The compressed bytes that were read last.
     stored: Vec<u8>,
 }
 
@@ -88,13 +88,12 @@ impl<R: Read> Decoder<R> {
         }
         page.validate()?;
 
-        let max_size = crate::lz4_block::compress_bound(data.len());
         if page.flags & PAGE_HEADER_FLAG_SIZE != 0 {
             let mut size_bytes = [0; 4];
             self.reader.read_exact(&mut size_bytes)?;
             self.hash.update(&size_bytes);
             let compressed_size = u32::from_be_bytes(size_bytes) as usize;
-            if compressed_size > max_size {
+            if compressed_size > crate::lz4_block::compress_bound(data.len()) {
                 return Err(Error::LTXCorrupted);
             }
             self.stored.resize(compressed_size, 0);
@@ -105,10 +104,13 @@ impl<R: Read> Decoder<R> {
                 return Err(Error::LTXCorrupted);
             }
         } else {
-            read_frame(&mut self.reader, &mut self.stored, max_size)
-                .map_err(|_| Error::LTXCorrupted)?;
-            decode_frame(&self.stored, data, LARGEST_FRAME_BLOCK)
-                .map_err(|_| Error::LTXCorrupted)?;
+            decode_frame(
+                &mut self.reader,
+                &mut self.stored,
+                data,
+                LARGEST_FRAME_BLOCK,
+            )
+            .map_err(|_| Error::LTXCorrupted)?;
         }
 
         self.hash.update(data);
