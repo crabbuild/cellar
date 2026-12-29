@@ -170,6 +170,49 @@ fn direct_capture_spans_windows_and_private_backing_has_bounds() -> Result<()> {
 }
 
 #[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn compute_shares_the_base_but_scans_every_fork_independently() -> Result<()> {
+    use crate::unkernel::{governor::test_account, RuntimeLimits};
+    let engine = Engine::new(Config::new().shared_memory(true).wasm_threads(true))?;
+    let memory = || SharedMemory::new(&engine, MemoryType::shared(16, 16)?);
+    let source = memory()?;
+    let account = test_account(RuntimeLimits::default().checkpoint_memory_mib(1))?;
+    host::put(&source, 0, &vec![11; 768 << 10])?;
+    let mut base = Tracker::default().capture(&source, None, 0, 0, Some(account.clone()))?;
+    // A separate copy during template preparation would exceed this budget.
+    let image = base.image.clone().expect("direct compute capture");
+    base.freeze()?;
+    assert!(Arc::ptr_eq(&image, base.image.as_ref().unwrap()));
+    let (left, right) = (memory()?, memory()?);
+    let mut tracker = Tracker::default();
+    // SAFETY: the source and both fresh destinations have no running CPUs.
+    unsafe {
+        base.restore(&left, 0, None, &mut tracker)?;
+        base.restore(&right, 0, None, &mut Tracker::default())?;
+    }
+    assert!(tracker.image.upgrade().is_none());
+    host::put(&left, PAGE, &[0; PAGE])?;
+    host::put(&left, (800 << 10) - 1, &[8, 9])?;
+    let updated = tracker.capture(&left, None, 0, 0, None)?;
+    assert_eq!(updated.read_bytes, left.data_size());
+    assert_eq!(updated.reused_bytes, 0);
+    assert_eq!(updated, Memory::full(&left, &[], 0, None)?);
+    assert_eq!(base, Memory::full(&right, &[], 0, None)?);
+    let patch = base.difference(&updated)?;
+    let merged = base.apply(&patch)?;
+    assert!(!merged.overlay.is_empty());
+    let recovered = memory()?;
+    // SAFETY: the destination is fresh and exclusively owned.
+    unsafe {
+        merged.restore(&recovered, 0, None, &mut Tracker::default())?;
+    }
+    assert_eq!(updated, Memory::full(&recovered, &[], 0, None)?);
+    drop((merged, patch, image, base));
+    Pages::new(Some(account)).grow(1 << 20)?;
+    Ok(())
+}
+
+#[test]
 fn dirty_and_full_captures_agree_across_cow_siblings_and_reuse() -> Result<()> {
     let engine = Engine::new(
         Config::new()
@@ -306,48 +349,5 @@ fn compute_restores_atomic_stores_and_holes_without_a_dirty_memory() -> Result<(
     assert_eq!(host::read(&ram, 0, 65536)?, host::read(&child, 0, 65536)?);
     host::put(&child, 10 * PAGE, &[0; 8])?;
     assert_eq!(host::read(&ram, 10 * PAGE, 8)?, 42u64.to_le_bytes());
-    Ok(())
-}
-
-#[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn compute_shares_the_base_but_scans_every_fork_independently() -> Result<()> {
-    use crate::unkernel::{governor::test_account, RuntimeLimits};
-    let engine = Engine::new(Config::new().shared_memory(true).wasm_threads(true))?;
-    let memory = || SharedMemory::new(&engine, MemoryType::shared(16, 16)?);
-    let source = memory()?;
-    let account = test_account(RuntimeLimits::default().checkpoint_memory_mib(1))?;
-    host::put(&source, 0, &vec![11; 768 << 10])?;
-    let mut base = Tracker::default().capture(&source, None, 0, 0, Some(account.clone()))?;
-    // A separate copy during template preparation would exceed this budget.
-    let image = base.image.clone().expect("direct compute capture");
-    base.freeze()?;
-    assert!(Arc::ptr_eq(&image, base.image.as_ref().unwrap()));
-    let (left, right) = (memory()?, memory()?);
-    let mut tracker = Tracker::default();
-    // SAFETY: the source and both fresh destinations have no running CPUs.
-    unsafe {
-        base.restore(&left, 0, None, &mut tracker)?;
-        base.restore(&right, 0, None, &mut Tracker::default())?;
-    }
-    assert!(tracker.image.upgrade().is_none());
-    host::put(&left, PAGE, &[0; PAGE])?;
-    host::put(&left, (800 << 10) - 1, &[8, 9])?;
-    let updated = tracker.capture(&left, None, 0, 0, None)?;
-    assert_eq!(updated.read_bytes, left.data_size());
-    assert_eq!(updated.reused_bytes, 0);
-    assert_eq!(updated, Memory::full(&left, &[], 0, None)?);
-    assert_eq!(base, Memory::full(&right, &[], 0, None)?);
-    let patch = base.difference(&updated)?;
-    let merged = base.apply(&patch)?;
-    assert!(!merged.overlay.is_empty());
-    let recovered = memory()?;
-    // SAFETY: the destination is fresh and exclusively owned.
-    unsafe {
-        merged.restore(&recovered, 0, None, &mut Tracker::default())?;
-    }
-    assert_eq!(updated, Memory::full(&recovered, &[], 0, None)?);
-    drop((merged, patch, image, base));
-    Pages::new(Some(account)).grow(1 << 20)?;
     Ok(())
 }
