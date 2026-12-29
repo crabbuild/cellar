@@ -89,14 +89,28 @@ export const introductions: Record<string, string> = {
     "Trace a write through majority commit and local publication, then compare the extra proof required in S3 mode.",
   "design/multi-raft/cell-groups":
     "Several cells can share a leader and a log while keeping separate databases. Follow one entry to its target cell.",
+  "design/multi-raft/discovery-operations":
+    "Recover peer discovery after a restart, handle overload and rotate credentials while Raft continues serving traffic.",
+  "design/multi-raft/discovery-scale":
+    "Choose discovery partitions and find verified services without keeping a connection to every node.",
+  "design/multi-raft/fleet-control":
+    "Follow a repair or removal through a second failure and see which operations can safely resume.",
   "design/multi-raft/fleet-operations":
     "Change fleet membership while preserving a voting majority in every affected group.",
+  "design/multi-raft/fleet-scale":
+    "Trace how the fleet places three-voter groups across hosts and finds their members as the fleet grows.",
+  "design/multi-raft/gossip-discovery":
+    "See how Foca locates peers, the catalog authorizes each boot and Raft determines who can vote.",
   "design/multi-raft/idle-state":
     "Compare the cost of an idle cell with an idle group and see how a parked group wakes up.",
   "design/multi-raft/primitives":
     "Check what a new leader needs to resume alarms, queues, streams, workflows and connections.",
+  "design/multi-raft/quorum-operations":
+    "Tell a discovery failure from a loss of quorum, roll out compatible changes and resume an interrupted recovery.",
   "design/multi-raft/recovery":
     "Distinguish a repair the remaining voters can complete from a restore after permanent loss of a majority.",
+  "design/multi-raft/service-listeners":
+    "Discover other applications through Foca without joining the fleet as a storage host.",
   "design/typed-rpc":
     "Define a method in Protobuf and follow a call from a generated client to a named cell.",
   examples:
