@@ -13,7 +13,7 @@ pub(super) async fn handle(
     let (parts, body) = request.into_parts();
     let body = match collect_limited_body(body, MAX_PEER_CONTROL_BODY_BYTES).await {
         Ok(body) => body,
-        Err(error) => return peer_response(body_read_error("management", error)),
+        Err(error) => return peer_response(refused_body("management", error)),
     };
     let path = parts
         .uri
@@ -26,36 +26,28 @@ pub(super) async fn handle(
         &body,
         app.peer_auth.source(),
     ) {
-        return peer_response(response(error.status(), error.message()));
+        return peer_response(refused_signature(error));
     }
     if parts.method != hyper::Method::POST {
-        return reply(
-            StatusCode::METHOD_NOT_ALLOWED,
-            serde_json::json!({"error":"POST required"}),
-        );
+        return refuse(StatusCode::METHOD_NOT_ALLOWED, "POST required");
     }
     let request: NodeRequest = match serde_json::from_slice(&body) {
         Ok(request) => request,
-        Err(_) => {
-            return reply(
-                StatusCode::BAD_REQUEST,
-                serde_json::json!({"error":"invalid management request"}),
-            )
-        }
+        Err(_) => return refuse(StatusCode::BAD_REQUEST, "invalid management request"),
     };
     let services = crate::asyncrt::services();
     if services.actor_process_generation() != Some(request.generation.as_str()) {
-        return reply(
+        return refuse(
             StatusCode::CONFLICT,
-            serde_json::json!({"error":"node generation changed; refresh before continuing"}),
+            "node generation changed; refresh before continuing",
         );
     }
     let managed = match services.raft_lifecycle().managed() {
         Ok(managed) => managed,
         Err(_) => {
-            return reply(
+            return refuse(
                 StatusCode::SERVICE_UNAVAILABLE,
-                serde_json::json!({"error":"node lifecycle unavailable"}),
+                "node lifecycle unavailable",
             )
         }
     };
@@ -63,12 +55,7 @@ pub(super) async fn handle(
         NodeAction::FleetStop { request } => {
             let reporter = match services.raft_lifecycle().stop_reporter() {
                 Ok(Some(reporter)) => reporter,
-                _ => {
-                    return reply(
-                        StatusCode::CONFLICT,
-                        serde_json::json!({"error":"no managed fleet stop service"}),
-                    )
-                }
+                _ => return refuse(StatusCode::CONFLICT, "no managed fleet stop service"),
             };
             match reporter
                 .submit(*request, std::time::Duration::from_secs(30))
@@ -86,29 +73,35 @@ pub(super) async fn handle(
         }
         NodeAction::Stop { operation_id, mode } => {
             if managed {
-                return reply(
+                return refuse(
                     StatusCode::CONFLICT,
-                    serde_json::json!({"error":"managed Raft hosts require an exact fleet stop/fence request"}),
-                );
-            }
-            if app.is_draining() || !app.healthy().await {
-                return reply(
-                    StatusCode::CONFLICT,
-                    serde_json::json!({"error":"node is not serving; inspect the stop receipt"}),
+                    "managed Raft hosts require an exact fleet stop/fence request",
                 );
             }
             let Some(operations) = services.node_operations() else {
-                return reply(
+                return refuse(
                     StatusCode::CONFLICT,
-                    serde_json::json!({"error":"this host has no durable stop reporter"}),
+                    "this host has no durable stop reporter",
                 );
             };
+            // The node keeps the one stop that it may carry out. Whatever fails
+            // here refuses this request unless it is that stop.
+            let failed = |status, error: &str| {
+                let refused = !operations.reserved_for(&operation_id);
+                reply(status, crate::refusal::body(error, refused))
+            };
+            if app.is_draining() || !app.healthy().await {
+                return failed(
+                    StatusCode::CONFLICT,
+                    "node is not serving; inspect the stop receipt",
+                );
+            }
             match operations.begin(&operation_id, mode).await {
                 Ok(receipt) => {
                     if shutdown.send(mode.into()).is_err() {
-                        return reply(
+                        return failed(
                             StatusCode::SERVICE_UNAVAILABLE,
-                            serde_json::json!({"error":"node driver unavailable; inspect the stop receipt"}),
+                            "node driver unavailable; inspect the stop receipt",
                         );
                     }
                     reply(
@@ -116,10 +109,7 @@ pub(super) async fn handle(
                         serde_json::json!({"result":{"receipt":receipt,"propagation":"drain_requested"}}),
                     )
                 }
-                Err(error) => reply(
-                    StatusCode::CONFLICT,
-                    serde_json::json!({"error":error.to_string()}),
-                ),
+                Err(error) => failed(StatusCode::CONFLICT, &error.to_string()),
             }
         }
         NodeAction::Cells { after, limit } => {
@@ -163,17 +153,11 @@ pub(super) async fn handle(
         }
         NodeAction::PauseBalancing | NodeAction::ResumeBalancing => {
             if app.is_draining() || !app.healthy().await {
-                return reply(
-                    StatusCode::CONFLICT,
-                    serde_json::json!({"error":"node is not serving"}),
-                );
+                return refuse(StatusCode::CONFLICT, "node is not serving");
             }
             let paused = matches!(request.action, NodeAction::PauseBalancing);
             if !crate::ownership_store::set_rebalance_paused(paused) {
-                return reply(
-                    StatusCode::CONFLICT,
-                    serde_json::json!({"error":"node publishes no fleet lease"}),
-                );
+                return refuse(StatusCode::CONFLICT, "node publishes no fleet lease");
             }
             reply(
                 StatusCode::OK,
@@ -182,28 +166,19 @@ pub(super) async fn handle(
         }
         NodeAction::Evict { scope, epoch } => {
             if !cellar_logic::cell::valid_cell_scope(&scope) {
-                return reply(
-                    StatusCode::BAD_REQUEST,
-                    serde_json::json!({"error":"invalid cell scope"}),
-                );
+                return refuse(StatusCode::BAD_REQUEST, "invalid cell scope");
             }
             match app.evict_at_epoch(scope.clone(), epoch).await {
                 Ok(result) => reply(
                     StatusCode::OK,
                     serde_json::json!({"result":{"node":app.peer_auth.source(),"generation":request.generation,"scope":scope,"epoch":epoch,"completed":true,"outcome":match result {cellar_logic::EvictSuccess::Evicted=>"evicted",cellar_logic::EvictSuccess::AlreadyAbsent=>"already_absent"}}}),
                 ),
-                Err(error) => reply(
-                    StatusCode::CONFLICT,
-                    serde_json::json!({"error":error.reason(),"kind":error.kind()}),
-                ),
+                Err(error) => reply(StatusCode::CONFLICT, eviction_failed(error)),
             }
         }
         NodeAction::Reload => {
             if app.is_draining() || !app.healthy().await {
-                return reply(
-                    StatusCode::CONFLICT,
-                    serde_json::json!({"error":"node is not serving"}),
-                );
+                return refuse(StatusCode::CONFLICT, "node is not serving");
             }
             let (send, receive) = tokio::sync::oneshot::channel();
             if app
@@ -214,10 +189,7 @@ pub(super) async fn handle(
                 })
                 .is_err()
             {
-                return reply(
-                    StatusCode::CONFLICT,
-                    serde_json::json!({"error":"this host has no deployment watcher"}),
-                );
+                return refuse(StatusCode::CONFLICT, "this host has no deployment watcher");
             }
             match crate::asyncrt::timeout(std::time::Duration::from_secs(30), receive).await {
                 Ok(Ok(ReloadOutcome::Adopted {
@@ -235,9 +207,9 @@ pub(super) async fn handle(
                     StatusCode::OK,
                     serde_json::json!({"result":{"outcome":"unchanged","generation":generation,"version":version}}),
                 ),
-                Ok(Ok(ReloadOutcome::Failed { error, .. })) => {
-                    reply(StatusCode::CONFLICT, serde_json::json!({"error":error}))
-                }
+                Ok(Ok(ReloadOutcome::Failed {
+                    error, untouched, ..
+                })) => reply(StatusCode::CONFLICT, crate::refusal::body(error, untouched)),
                 _ => reply(
                     StatusCode::GATEWAY_TIMEOUT,
                     serde_json::json!({"error":"reload outcome unknown; inspect deployment before retrying"}),
@@ -247,8 +219,22 @@ pub(super) async fn handle(
     }
 }
 
+/// Only a refused eviction left the cell alone. A cancelled one can have
+/// restarted it.
+fn eviction_failed(error: cellar_logic::EvictError) -> serde_json::Value {
+    let refused = matches!(error, cellar_logic::EvictError::Refused(_));
+    let mut body = crate::refusal::body(error.reason(), refused);
+    body["kind"] = error.kind().into();
+    body
+}
+
 fn reply(status: StatusCode, value: serde_json::Value) -> HttpReply {
     peer_response(response(status, value.to_string()))
+}
+
+/// Refuses an action that did not begin.
+fn refuse(status: StatusCode, reason: &str) -> HttpReply {
+    peer_response(refused(status, reason))
 }
 
 /// Called only after the runtime route authenticates the complete path/body.
@@ -307,5 +293,32 @@ pub(super) async fn cron_history(app: AppHandle, scope: String, body: Vec<u8>) -
             StatusCode::BAD_REQUEST,
             serde_json::json!({"error":error.to_string()}).to_string(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cellar_logic::{EvictCancellation, EvictError, EvictFailure, EvictRefusal};
+
+    #[test]
+    fn only_a_refused_eviction_left_the_cell_alone() {
+        for (error, kind, refused) in [
+            (
+                EvictError::Refused(EvictRefusal::CellActive),
+                "refused",
+                true,
+            ),
+            (
+                EvictError::Cancelled(EvictCancellation::Activity),
+                "cancelled",
+                false,
+            ),
+            (EvictError::Failed(EvictFailure::ReplyLost), "failed", false),
+        ] {
+            let body = eviction_failed(error);
+            assert_eq!(body["kind"], kind);
+            assert_eq!(crate::refusal::proven(&body), refused, "{body}");
+        }
     }
 }

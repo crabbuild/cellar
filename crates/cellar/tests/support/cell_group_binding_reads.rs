@@ -44,11 +44,20 @@ struct Control {
     query: Gate,
 }
 
+/// Lets the parent continue once. A second signal would stay stored and let
+/// the next parent pass before the observer has read its source.
+struct Proceed(Arc<Control>);
+
+impl Drop for Proceed {
+    fn drop(&mut self) {
+        self.0.proceed.notify_one();
+    }
+}
+
 struct Release(Arc<Control>);
 
 impl Drop for Release {
     fn drop(&mut self) {
-        self.0.proceed.notify_one();
         self.0.query.release();
     }
 }
@@ -200,12 +209,13 @@ async fn run(rooted: bool, store: Arc<catalog_fault::Store>) -> Result<()> {
                 source.command(&source.contract("Run")?, serde_json::to_vec(&dirty)?, options),
                 async {
                     let _release = Release(control.clone());
+                    let proceed = Proceed(control.clone());
                     cellar::asyncrt::timeout(TIMEOUT, control.child.notified()).await
                         .context("child receipt did not return")?;
                     let before = observer.query(ProposalId::new([191;16])?, &observer.contract("Peek")?,
                         vec![], QueryOptions::default()).await?;
                     let version = before.version.clone(); drop(before);
-                    control.proceed.notify_one();
+                    drop(proceed);
                     cellar::asyncrt::timeout(TIMEOUT, control.query.entered.notified()).await
                         .context("following target query did not enter")?;
                     let during = observer.query(ProposalId::new([192;16])?, &observer.contract("Peek")?,

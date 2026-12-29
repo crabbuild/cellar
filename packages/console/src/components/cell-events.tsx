@@ -41,22 +41,24 @@ import {
   EventReview,
   EventOutcome,
   EventAudit,
+  EventTime,
 } from "@/components/event-ui"
 import { useApi, fleetPath, type Node } from "@/lib/api"
+import { newId } from "@/lib/ids"
 import { useSession } from "@/lib/session"
 import {
   cellEventsPath,
   useEvent,
   eventRequest,
-  newOperation,
   exact,
   age,
-  eventTime,
   receiptResult,
+  useMissedReply,
   type Outbox,
   type Lane,
   type EventReply,
 } from "@/lib/events"
+import { counted } from "@/lib/status"
 
 export function CellOutbox({ fleet, scope }: { fleet: string; scope: string }) {
   const { token, session } = useSession()
@@ -75,6 +77,7 @@ export function CellOutbox({ fleet, scope }: { fleet: string; scope: string }) {
     undefined,
     view === "lanes"
   )
+  const missed = useMissedReply(fleet, `Outbox of ${scope}`)
   const write = useMutation({
     mutationFn: ({ lane, reason }: { lane: Lane; reason: string }) =>
       eventRequest(
@@ -82,9 +85,10 @@ export function CellOutbox({ fleet, scope }: { fleet: string; scope: string }) {
         path,
         { kind: "retry", expected: lane.revision, reason },
         undefined,
-        newOperation()
+        newId()
       ),
     onSuccess: (reply) => {
+      missed(reply)
       setOutcome(reply)
       setRetry(null)
       void page.refetch()
@@ -125,7 +129,7 @@ export function CellOutbox({ fleet, scope }: { fleet: string; scope: string }) {
           <TabsTrigger value="lifecycle">Source lifecycle</TabsTrigger>
         </TabsList>
         <TabsContent value="lanes">
-          <Feedback loading={page.isPending} error={page.error}>
+          <Feedback query={page}>
             {data && (
               <div className="space-y-5">
                 <EventMetrics
@@ -156,8 +160,9 @@ export function CellOutbox({ fleet, scope }: { fleet: string; scope: string }) {
                   <CardHeader>
                     <CardTitle>Delivery lanes</CardTitle>
                     <CardDescription>
-                      Observed {eventTime(data.observation.observed_ms)} ·{" "}
-                      {data.lanes.length} lanes on this page
+                      Observed{" "}
+                      <EventTime value={data.observation.observed_ms} /> ·{" "}
+                      {counted(data.lanes.length, "lane")} on this page
                     </CardDescription>
                   </CardHeader>
                   <CardContent>
@@ -306,9 +311,11 @@ export function CellOutbox({ fleet, scope }: { fleet: string; scope: string }) {
               <dl className="detail-grid">
                 <dt>Retry eligible</dt>
                 <dd>
-                  {selected.retry_at_ms === "0"
-                    ? "Now"
-                    : eventTime(selected.retry_at_ms)}
+                  {selected.retry_at_ms === "0" ? (
+                    "Now"
+                  ) : (
+                    <EventTime value={selected.retry_at_ms} />
+                  )}
                 </dd>
                 <dt>Seal</dt>
                 <dd>{selected.seal_state ?? "Not requested"}</dd>
@@ -333,6 +340,10 @@ export function CellOutbox({ fleet, scope }: { fleet: string; scope: string }) {
       {retry && (
         <EventReview
           title={`Retry ${retry.resource.name}?`}
+          facts={[
+            ["Source cell", scope],
+            ["Destination", retry.resource.name],
+          ]}
           description="Rearm this lane using the inspected source incarnation and revision. A concurrent delivery or reset can reject the change; refresh before trying again."
           pending={write.isPending}
           onCancel={() => setRetry(null)}
@@ -428,7 +439,7 @@ export function CellEventState({
         bucket storage. These gauges are a point-in-time observation of this
         cell; they are not fleet totals.
       </EventNotice>
-      <Feedback loading={data.isPending} error={data.error}>
+      <Feedback query={data}>
         {data.data && (
           <>
             {groups.map((group) => (
@@ -448,8 +459,8 @@ export function CellEventState({
               <CardHeader>
                 <CardTitle>Complete observation</CardTitle>
                 <CardDescription>
-                  Sampled {eventTime(data.data.sampled_ms)} · all gauges retain
-                  exact decimal values.
+                  Sampled <EventTime value={data.data.sampled_ms} /> · all
+                  gauges retain exact decimal values.
                 </CardDescription>
               </CardHeader>
               <CardContent>
@@ -484,7 +495,7 @@ export function NodeEvents({ fleet, node }: { fleet: string; node: Node }) {
       fleet,
       `/nodes/${encodeURIComponent(node.id)}/event-metrics?generation=${encodeURIComponent(node.generation)}`
     ),
-    node.lease_current
+    { enabled: node.lease_current, live: true }
   )
   const metrics = data.data?.metrics
   const label = (name: string) =>
@@ -515,7 +526,7 @@ export function NodeEvents({ fleet, node }: { fleet: string; node: Node }) {
           description="Refresh node ownership before sampling its current process."
         />
       ) : (
-        <Feedback loading={data.isPending} error={data.error}>
+        <Feedback query={data}>
           {metrics && (
             <>
               <EventMetrics

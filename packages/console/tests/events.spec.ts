@@ -1,6 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-import { test, expect, type Page } from "@playwright/test"
+import type { Page } from "@playwright/test"
+import { expect, test } from "./fixtures"
 
 const resource = {
   tenant: "team",
@@ -666,6 +667,86 @@ test("an expired outbox cursor has a first-page recovery action", async ({
   ).toHaveLength(1)
 })
 
+test("a later page that fails keeps the way back to the first one", async ({
+  page,
+}) => {
+  await setup(page)
+  await page.route("**/streams/orders/EVENTS/action", async (route) => {
+    const { action } = route.request().postDataJSON()
+    if (!["subscriptions", "sources", "read"].includes(action.kind))
+      await route.fallback()
+    else if (action.cursor)
+      await route.fulfill({ status: 400, json: { error: "Expired cursor" } })
+    else
+      await route.fulfill({
+        json: { result: { records: [], cursor: "later", next: "2", end: "9" } },
+      })
+  })
+  const failed = page.getByRole("alert").filter({ hasText: "Expired cursor" })
+  for (const [view, next, first] of [
+    ["subscriptions", "Next subscriptions", "First page"],
+    ["sources", "Next producers", "First page"],
+    ["events", "Next events", "Earliest page"],
+  ]) {
+    await open(page, `/fleets/main/streams/orders/EVENTS?view=${view}`)
+    await page.getByRole("button", { name: next }).click()
+    await expect(failed).toBeVisible()
+    await page.getByRole("button", { name: first }).click()
+    await expect(failed).toHaveCount(0)
+    await expect(page.getByRole("button", { name: next })).toBeEnabled()
+  }
+})
+
+test("a refused event change is not called unknown, and one that fails unseen is reported", async ({
+  page,
+}) => {
+  await setup(page)
+  let answer = () => {}
+  let tries = 0
+  await page.route("**/cells/Order%3Aone/outbox", async (route) => {
+    const body = route.request().postDataJSON()
+    if (body.action.kind !== "retry") return route.fallback()
+    if (++tries === 1)
+      return route.fulfill({ status: 403, json: { error: "Not permitted." } })
+    if (tries === 3) await new Promise<void>((resolve) => (answer = resolve))
+    // The cell proved that nothing changed, so the console recorded a refusal.
+    await route.fulfill({
+      json: {
+        failure: "The lane has moved on.",
+        operation: { id: body.operation_id, status: "rejected" },
+      },
+    })
+  })
+  await open(page, "/fleets/main/outboxes")
+  await page.getByRole("link", { name: "Order:one", exact: true }).click()
+  const retry = async () => {
+    await page.getByRole("button", { name: "Retry lane" }).click()
+    await page.getByLabel("Reason", { exact: true }).fill("Grant restored")
+    await page.getByRole("button", { name: "Apply change" }).click()
+  }
+  for (const reason of ["Not permitted.", "The lane has moved on."]) {
+    await retry()
+    await expect(
+      page.getByRole("alert").filter({ hasText: reason })
+    ).toContainText("The change was not made")
+    // Nothing changed, so there is no receipt to look for.
+    await expect(
+      page.getByRole("button", { name: "Check receipt" })
+    ).toHaveCount(0)
+  }
+
+  await retry()
+  await expect.poll(() => tries).toBe(3)
+  await page.goBack()
+  await expect(page.getByRole("alert")).toHaveCount(0)
+  answer()
+  await expect(
+    page.getByText(
+      "Outbox of Order:one in fleet main: your change was not made"
+    )
+  ).toBeVisible()
+})
+
 test("stream backing cells expose event state without an unsupported source outbox", async ({
   page,
 }) => {
@@ -884,18 +965,21 @@ test("cleanup continuation is reviewed and reuses the exact saved operation", as
     data_loss_acknowledgment: "original loss acknowledgment",
     state: "checking",
   }
+  const accepted = { id: operation, status: "accepted" }
+  const replies = [
+    { json: { result: receipt, operation: accepted } },
+    // The console sends nothing, because a grant is gone.
+    { status: 403, json: { error: "Not permitted." } },
+    // The cell refuses, and the record keeps what became of the first attempt.
+    { json: { failure: "The source is closing.", operation: accepted } },
+  ]
   await page.route("**/cells/Order%3Aone/outbox", async (route) => {
     const body = route.request().postDataJSON()
     if (body.action.kind === "status") {
       await route.fulfill({ json: { result: receipt } })
     } else if (body.action.kind === "destroy") {
       calls.push({ path: "outbox", body })
-      await route.fulfill({
-        json: {
-          result: receipt,
-          operation: { id: operation, status: "accepted" },
-        },
-      })
+      await route.fulfill(replies.shift())
     } else await route.fallback()
   })
   await open(
@@ -922,6 +1006,19 @@ test("cleanup continuation is reviewed and reuses the exact saved operation", as
     data_loss_acknowledgment: receipt.data_loss_acknowledgment,
   })
   expect((write.body as unknown as { resume: boolean }).resume).toBe(true)
+
+  // The destruction was accepted, whatever becomes of a later attempt.
+  for (const reason of ["Not permitted.", "The source is closing."]) {
+    await page.getByRole("button", { name: "Resume source cleanup…" }).click()
+    await page
+      .getByRole("button", { name: "Resume cleanup", exact: true })
+      .click()
+    const outcome = page.getByRole("alert").filter({ hasText: reason })
+    await expect(outcome).toContainText("Outcome needs verification")
+    await expect(
+      outcome.getByRole("button", { name: "Check receipt" })
+    ).toBeVisible()
+  }
 })
 
 test("lifecycle permissions keep changes explicit", async ({ page }) => {

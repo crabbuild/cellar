@@ -110,8 +110,18 @@ pub(super) fn submit(
         return Ok(-5);
     }
     let mut remaining = length;
-    let mut segments = Vec::with_capacity(n);
-    for i in 0..n {
+    // Snapshot the complete descriptor list before mutating RAM or disk.
+    // Normal filesystem requests fit inline. Keep the bounded heap path for
+    // larger scatter/gather lists, including lists overlapping the output.
+    let mut inline = [(0usize, 0usize); 16];
+    let mut overflow;
+    let segments = if n <= inline.len() {
+        &mut inline[..n]
+    } else {
+        overflow = vec![(0usize, 0usize); n];
+        &mut overflow[..]
+    };
+    for (i, slot) in segments.iter_mut().enumerate() {
         let seg = get::<16>(memory, addr + 32 + i * 16)?;
         let target = usize::try_from(u64::from_le_bytes(seg[..8].try_into()?))?;
         let len = u64::from_le_bytes(seg[8..].try_into()?);
@@ -122,28 +132,28 @@ pub(super) fn submit(
             return Ok(-5);
         }
         remaining -= len;
-        segments.push((target, len as usize));
+        *slot = (target, len as usize);
     }
     if remaining != 0 {
         return Ok(-5);
     }
     let mut offset = usize::try_from(sector * 512)?;
-    for (target, len) in segments {
+    let mut scratch = [0; super::disk::PAGE];
+    for &(target, len) in segments.iter() {
         match disk {
             Device::Root(bytes) => {
                 write_tracked(memory, flags, target, &bytes[offset..offset + len])?
             }
             Device::Data(data) => {
-                for start in (0..len).step_by(4096) {
-                    let size = (len - start).min(4096);
-                    let mut bytes = if write {
-                        super::host::read(memory, target + start, size)?
-                    } else {
-                        vec![0; size]
-                    };
-                    data.transfer(offset + start, &mut bytes, write)?;
+                for start in (0..len).step_by(super::disk::PAGE) {
+                    let size = (len - start).min(super::disk::PAGE);
+                    let bytes = &mut scratch[..size];
+                    if write {
+                        super::host::read_into(memory, target + start, bytes)?;
+                    }
+                    data.transfer(offset + start, bytes, write)?;
                     if !write {
-                        write_tracked(memory, flags, target + start, &bytes)?;
+                        write_tracked(memory, flags, target + start, bytes)?;
                     }
                 }
             }
@@ -178,6 +188,38 @@ mod tests {
     fn only_pinned_distro_bytes_are_admitted() {
         assert!(Distro::Alpine.verify(&vec![0; 4046848]).is_err());
         assert!(Distro::Debian.verify(&[]).is_err());
+    }
+
+    #[test]
+    fn scatter_validates_every_descriptor_before_overlapping_output() -> Result<()> {
+        let engine = Engine::new(Config::new().wasm_threads(true).shared_memory(true))?;
+        let ram = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
+        let disk = [0x5a; 512];
+        for count in [16usize, 17] {
+            put(&ram, 0, &[0; 32])?;
+            put(&ram, 16, &(count as u64).to_le_bytes())?;
+            put(&ram, 24, &(count as u32).to_le_bytes())?;
+            for i in 0..count {
+                // The first byte overwrites the last descriptor's address.
+                let target = if i == 0 {
+                    32 + 16 * (count - 1)
+                } else {
+                    512 + i
+                };
+                put(&ram, 32 + i * 16, &(target as u64).to_le_bytes())?;
+                put(&ram, 40 + i * 16, &1u64.to_le_bytes())?;
+            }
+            let last = 32 + 16 * (count - 1);
+            let address = get::<8>(&ram, last)?;
+            put(&ram, last + 8, &2u64.to_le_bytes())?;
+            assert_eq!(submit(&ram, 0, Device::Root(&disk), None)?, -5);
+            assert_eq!(get::<8>(&ram, last)?, address);
+            put(&ram, last + 8, &1u64.to_le_bytes())?;
+            assert_eq!(submit(&ram, 0, Device::Root(&disk), None)?, 0);
+            assert_eq!(get::<1>(&ram, last)?, [0x5a]);
+            assert_eq!(get::<1>(&ram, 511 + count)?, [0x5a]);
+        }
+        Ok(())
     }
 
     #[test]

@@ -429,21 +429,23 @@ async fn membership_delivery_fence_case(rooted: bool, physical: bool) -> Result<
     } else {
         (Vec::new(), None, None)
     };
-    for _ in 0..2 {
-        fixture.runtimes[0].tick().await?;
-    }
     let prior = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let event = fixture.events[0].recv().await.context("leader event")?;
-            match event.effect().map_err(|e| anyhow::anyhow!(e.to_string()))? {
-                CellGroupEffect::Message(message) if message.to == 3 => {
-                    return Ok::<_, anyhow::Error>(event)
+            // A heartbeat takes two ticks, and a group merges the ticks that
+            // reach it before it has run the last one.
+            fixture.runtimes[0].tick().await?;
+            while let Ok(event) = fixture.events[0].try_recv() {
+                match event.effect().map_err(|e| anyhow::anyhow!(e.to_string()))? {
+                    CellGroupEffect::Message(message) if message.to == 3 => {
+                        return Ok::<_, anyhow::Error>(event)
+                    }
+                    CellGroupEffect::Message(message) => {
+                        fixture.network.push_back((route.history, message.clone()))
+                    }
+                    _ => anyhow::bail!("expected settled protocol message"),
                 }
-                CellGroupEffect::Message(message) => {
-                    fixture.network.push_back((route.history, message.clone()))
-                }
-                _ => anyhow::bail!("expected settled protocol message"),
             }
+            tokio::task::yield_now().await;
         }
     })
     .await??;

@@ -41,7 +41,7 @@ impl FleetCatalog {
                 let current = self.inner.current().await?;
                 if let Some((prior, _)) = self
                     .inner
-                    .read::<Canonical>(&canonical.key(), REQUEST_KIND, 4096)
+                    .read::<Canonical>(&canonical.key(), REQUEST_KIND, PAGE_LIMIT)
                     .await?
                 {
                     if prior != canonical {
@@ -77,6 +77,7 @@ impl FleetCatalog {
                     }
                 }
                 self.require_intent_current(snapshot).await?;
+                snapshot.permit_elective()?;
                 if request.identity.expected_revision != snapshot.revision() {
                     return Err(FleetCatalogError::Conflict);
                 }
@@ -136,14 +137,14 @@ impl FleetCatalog {
                     .create_exact(
                         &format!("topology-policies/{}", hex::encode(desired)),
                         &policy_bytes,
-                        4096,
+                        PAGE_LIMIT,
                     )
                     .await?;
                 self.inner
                     .create_exact(
                         &canonical.key(),
-                        &encode(REQUEST_KIND, &canonical, 4096)?,
-                        4096,
+                        &encode(REQUEST_KIND, &canonical, PAGE_LIMIT)?,
+                        PAGE_LIMIT,
                     )
                     .await?;
                 let change = mutation(
@@ -153,7 +154,7 @@ impl FleetCatalog {
                         FleetChange {
                             table: FleetTable::Policy,
                             key: POLICY_KEY.into(),
-                            value: Some(policy_bytes),
+                            value: Some(desired.to_vec()),
                         },
                         active_change(Some(request.identity.operation)),
                     ],

@@ -20,6 +20,7 @@ cellar image inspect NAME_OR_DIRECTORY [--json]
 
 Build a linux/arm64 unkernel root with Docker and Python 3.10+.
   --pull               Pull a digest-pinned source using Docker registry settings
+  --bootstrap-kernel FILE  Install the pinned kernel BusyBox as /bin/sh for shell-less roots
   --verify-key FILE    Require a Cosign signature before pulling (requires --pull)
   --output DIRECTORY   New bundle directory (default .cellar/images/NAME)
   --size-mib N         ext4 disk size, 32 to 2048 (default 256)
@@ -237,6 +238,7 @@ fn build(args: Vec<String>) -> Result<(PathBuf, Manifest)> {
     let mut from = None;
     let mut pull = false;
     let mut verification_key = None;
+    let mut bootstrap_kernel = None;
     let mut source = None;
     let mut size = None;
     let mut builder = None;
@@ -247,6 +249,7 @@ fn build(args: Vec<String>) -> Result<(PathBuf, Manifest)> {
             "--output" => &mut output,
             "--from" => &mut from,
             "--verify-key" => &mut verification_key,
+            "--bootstrap-kernel" => &mut bootstrap_kernel,
             "--pull" => {
                 ensure!(!pull, "duplicate --pull");
                 pull = true;
@@ -313,14 +316,18 @@ fn build(args: Vec<String>) -> Result<(PathBuf, Manifest)> {
         Some(path) => build_dockerfile(Path::new(&path), stage.path())?,
         None => from.context("missing local image")?,
     };
-    let result = Command::new("python3")
-        .args(["-I", "-c", include_str!("pack_oci.py")])
+    let mut pack = Command::new("python3");
+    pack.args(["-I", "-c", include_str!("pack_oci.py")])
         .arg(image)
         .arg(stage.path().join(ROOT))
         .arg("--size-mib")
         .arg(size.to_string())
         .arg("--builder")
-        .arg(builder.as_deref().unwrap_or("debian:bookworm-slim"))
+        .arg(builder.as_deref().unwrap_or("debian:bookworm-slim"));
+    if let Some(kernel) = bootstrap_kernel {
+        pack.arg("--bootstrap-kernel").arg(kernel);
+    }
+    let result = pack
         .stderr(Stdio::inherit())
         .output()
         .context("start Python 3 for OCI packaging")?;
@@ -427,6 +434,7 @@ mod tests {
     fn rejects_invalid_build_arguments_before_starting_docker() {
         for args in [
             "build . --name ../bad",
+            "build . --bootstrap-kernel x --bootstrap-kernel y --name bad",
             "build . --pull --name bad",
             "build --from example.org/repo:latest --pull --name bad",
             "build --from repo --verify-key key --name bad",

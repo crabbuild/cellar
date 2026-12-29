@@ -2,7 +2,7 @@
 
 //! Peer-authenticated Workflow uses the same admitted group owner as SDK ingress.
 
-use super::{response, AppHandle, HttpReply, StatusCode};
+use super::{refused, response, AppHandle, HttpReply, StatusCode};
 use crate::application::{decode_rpc_result, encode_rpc, workflow};
 
 /// This is called after the private entrance verifies the exact method, path
@@ -59,12 +59,7 @@ pub(super) async fn dispatch_authenticated(
     })();
     let args = match input {
         Ok(args) => args,
-        Err(error) => {
-            return Some(response(
-                StatusCode::BAD_REQUEST,
-                serde_json::json!({"error":error.to_string()}).to_string(),
-            ))
-        }
+        Err(error) => return Some(refused(StatusCode::BAD_REQUEST, error.to_string())),
     };
     let prepared = (|| -> anyhow::Result<_> {
         let services = crate::asyncrt::services();

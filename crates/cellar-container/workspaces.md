@@ -97,15 +97,79 @@ Already delivered bytes can outlive a failed command. Wait for
 the final result before assuming a commit. Use buffered output with `run_once`.
 Command deadlines include pipe backpressure and exclude setup and persistence.
 
+[Interactive sessions](unkernel/workspace/session.rs) support `session.terminal_with(ctx, argv, terminal)`.
+
+| Handle | Behavior |
+| --- | --- |
+| `Terminal::new(WindowSize::new(100, 30)?)` | Requests a Linux PTY with merged binary output. Use `resize_window` after opening. |
+| `session.console(ctx)` | Use `read` to poll or `next_output` to wait for the latest 64 KiB and loss count. `write_input` queues up to 4 KiB for the system console. `resize` sets rows and columns. |
+
+Managed processes accept Linux signal numbers 1–15 and 17–31 through `signal`.
+Input and resizing require `Config::allow_interactive_console()`. The base
+image runs a privileged guest shell on this device. Input may echo. Use a PTY
+for ordinary process interaction.
+
+Treat output as sensitive and untrusted. Provide fresh cell authority for
+every operation. Drain the PTY, wait for exit and drop the console handle
+before forking or committing. Dropping a running process discards the session.
+
+## Disposable WASI commands
+
+The [guest WASI service](unkernel/wasm/wasi/mod.rs) runs a trusted wasm32
+command through Linux kwwasi on a fresh base guest.
+
+```rust
+use cellar::sdk::{containers::ExecOutput, Context};
+use cellar_container::unkernel::{Unkernel, WasiProgram};
+
+async fn run(compute: &Unkernel, ctx: &Context, program: &WasiProgram) -> anyhow::Result<ExecOutput> {
+    compute.run_wasi(ctx, program, ["binary"], vec![0, 255, 10]).await
+}
+```
+
+Call `WasiProgram::compile` once during trusted host setup. Only Preview 1
+arguments, environment, standard I/O and exit are linked. No host descriptors,
+guest file imports, sockets or threads are available. Programs are limited to
+512 KiB of code, 16 MiB of memory, 50 million fuel units and 64 KiB of output.
+Linux CPU time governors are incompatible with this mode.
+
+For compute commands, `WasiProgram::compile_threaded` links `wasi.thread-spawn`
+and Preview 1 `proc_exit`. Up to three children share at most 4 MiB of fresh
+`env.memory` with the main instance. The caller schedules the four fibers
+cooperatively with 12.5 million fuel units each. A trap or process exit
+ends the group.
+
+This profile excludes blocking atomic waits, active data,
+start sections, argument imports and descriptors. The
+[example command](tests/support/wasi_command.rs) returns its sum as an exit code.
+
 ## Shared guest files
 
 `Job::read_only_inputs` supplies immutable files at `/mnt/input`.
-For a writable flat directory use `Unkernel::run_shared(context, name, job)`.
-The cell publishes at most 128 files and 8 MiB after a successful command
-and unmount. A concurrent generation change refuses publication.
+Use relative paths for nested files. For a writable tree use `Unkernel::run_shared(context, name, job)`.
+The cell publishes at most 128 entries and 8 MiB after a successful command
+and unmount.
 
-On Unix, `Job::host_files` accepts an open directory and explicit existing
-regular file names. The host pins each descriptor before launch.
+Paths allow 32 components. Empty directories persist. Removed entries count
+until unmount. Concurrent generation changes prevent publication.
+
+- Private symbolic links cost up to 4095 UTF-8 bytes per target. Linux can
+  resolve them outside the share inside the guest. Cellar never follows them.
+- The guest can change ordinary permission bits on private files and
+  directories. Modes follow the inode through renames, hard links and
+  successful commits. The mount root and host grants keep fixed permissions.
+- Hard links to private files or symlinks share one payload. Each name counts
+  toward the entry limit. Host grants exclude links and special files.
+
+On Unix, `Job::host_files` accepts an open directory and explicit relative
+paths to existing regular files, such as `reports/summary.csv`. Only the
+listed files and their parent directories appear under `/mnt/input`.
+Parents count toward the 128 entries. The host pins each file before launch
+and refuses links and paths that cross onto another filesystem.
+
+Use `Job::host_directory(&root, false)` to include all files, even hidden ones,
+and empty directories. The 128-entry and 8 MiB limits apply to the whole tree.
+Names are fixed at setup. The guest cannot create, remove or rename host entries.
 Writable host grants are live. Changes can survive cancellation and failure.
 Keep host grants out of receipts, templates, workers and portable workspaces.
 
@@ -157,6 +221,20 @@ Remote effects can survive failure.
 Do not keep guest network clients, cached DNS results or credentials in
 templates. See the [restart and revocation test](tests/support/gateway_resume.rs).
 
+### Wisp relay routes
+
+`Gateway::allow_wisp_tcp` and `allow_wisp_udp` bind one guest DNS name and
+port to a fixed IP endpoint via a trusted Wisp v1 relay. Use a private WSS
+URL without credentials or query parameters. Plain WebSocket transport is
+limited to IPv4 loopback. The relay sees plaintext application traffic
+unless the guest uses its own end-to-end encryption.
+
+Each flow owns a WebSocket. TCP uses Wisp credit and a full close, with no
+half-close guarantee. UDP preserves datagrams. The existing per-cell flow
+and payload limits apply to guest data in both directions. WebSocket and
+Wisp framing bytes are excluded. Fragmented WebSocket messages and Wisp v2
+negotiation are unsupported. There is no direct connection fallback.
+
 ## Hibernation and retention
 
 Idle guests retire after 30 seconds by default, on slot pressure or at the
@@ -198,6 +276,33 @@ excludes encoding and storage sync. See the [load test](tests/support/incrementa
 Each explicit template load counts toward the provider’s [template RAM limits](unkernel.md#prepared-linux-templates).
 A refused load leaves the durable template intact.
 Cloning duplicates process state and secrets. Use trusted workloads.
+
+### Offline KWSNAP1 exchange
+
+For offline exchange, opt in for one trusted scope. Pick either
+[one-use checkpoints](unkernel/kwsnap/mod.rs) or
+[reusable templates](unkernel/kwsnap/templates.rs) per provider.
+
+| Operation | Boundary |
+| --- | --- |
+| `Config::kwsnap1` | The native checkpoint example uses `checkpoint kwsnap-save DATA_DIR FILE` and `checkpoint kwsnap-resume DATA_DIR FILE TRUSTED_DIGEST_FILE`. Provision the digest as 32 raw bytes. SQLite claims each digest before execution. |
+| `Config::trusted_template_exchange` | Enables reusable offline setups only. Workspace and gateway templates cannot be exported. |
+| `export_kwsnap1` | Returns replayable plaintext guest RAM. Keep it private. |
+| `import_kwsnap1` | Binds a template to the current cell. Pin its SHA-256 digest independently through a trusted publisher. Never accept the digest and file together from a tenant. |
+
+Use KWSNAP1 from the pinned one-CPU Wasmtime kernel with the base
+initramfs, matching RAM and Linux banner, default console and idle vsock. Disks, mounts,
+networking, open TTYs, queued input and other devices are refused.
+
+One-use checkpoints require raw bytes. Reusable templates also accept a single
+Zstandard frame with up to an 8 MiB window. Use `export_kwsnap1_zstd` for
+compressed export and pin the exact compressed bytes before import.
+The file carries no Cellar ownership records.
+Use authenticated Cellar checkpoints for durable recovery.
+
+The paired release check uses the same kernel on both sides. WasmKernel
+resumes a tagged Linux process and creates a successor. Cellar then resumes
+the successor from WasmKernel's snapshot. Both raw files stay on the runner.
 
 ## Supervised process workers
 
@@ -250,3 +355,26 @@ uses fresh databases. Concurrent cloud clients require separate qualification.
 
 See the [runnable example](../../examples/native-unkernel/README.md#fork-and-recover-a-linux-workspace)
 and [runtime options](unkernel.md#virtual-cpus).
+
+### Private sandbox service
+
+Build `cargo build --locked -p cellar-container --features unkernel-wasmtime --bin cellar-sandboxd --example unkernel-worker`.
+Run `cellar-sandboxd DATA_DIRECTORY` with these host settings for trusted workloads.
+
+| Setting | Purpose |
+| --- | --- |
+| `CELLAR_SANDBOX_KERNEL`, `CELLAR_UNKERNEL_CACHE` | Pinned Wasm file and private absolute compiler cache |
+| `CELLAR_SANDBOX_WORKER` | Absolute companion path, required for execution and file transfers |
+| `CELLAR_SANDBOX_KEY_FILE` | Durable checkpoint key as 64 hex digits |
+| `CELLAR_SANDBOX_GRANTS_FILE` | Absolute path to a private JSON array, reloaded for each request |
+| `CELLAR_SANDBOX_TLS_BIND` | Optional private IP and port for TLS 1.3, with PEM chain and key in `CELLAR_SANDBOX_TLS_CERT_FILE` and `CELLAR_SANDBOX_TLS_KEY_FILE` |
+
+Each grant has a `subject`, a `cell`, a `token_sha256` hex digest of a random bearer token and a `permissions` array.
+Choose from `create`, `inspect`, `execute`, `upload`, `download`, `fork`, `hibernate` and `destroy`.
+Execution can access every guest file. Grant it only to trusted users of the entire cell.
+Rotate by atomically replacing the file. Previously admitted operations may finish.
+
+Use the existing Rust client or `cellar sandbox --endpoint` with the printed URL, replacing `project` with the authorized cell.
+The service accepts POST at `/v1/{cell}` and reports liveness at `/healthz`.
+HTTP stays on numeric loopback. TLS proxies into that same authenticated local listener.
+The [smoke test](../../examples/native-unkernel/sandbox_smoke.py) exercises live rotation and process recovery.

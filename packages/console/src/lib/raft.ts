@@ -1,7 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 import { useQuery } from "@tanstack/react-query"
-import { ApiError, fleetPath } from "@/lib/api"
+import { ApiError, fleetPath, send, useLive, type ReadOptions } from "@/lib/api"
 import { useSession } from "@/lib/session"
 
 export type RaftNodeState =
@@ -37,6 +37,13 @@ export type RaftOperation = {
   last_superseded_admission: string | null
 }
 export type RaftStatus = {
+  automation_hold: {
+    hold_id: string
+    raised_revision: number
+    reviewed_revision: number | null
+    observer: string
+    failures: { node: string; boot: string; process: string; epoch: number }[]
+  } | null
   catalog_id: string
   observed_revision: number
   active: RaftOperation | null
@@ -138,7 +145,9 @@ export class RaftError extends ApiError {
   readonly code: string
   readonly outcome: string
   constructor(failure: Failure, status: number) {
-    super(failure.message, status)
+    super(failure.message, status, {
+      outcomeUnknown: failure.outcome === "unknown",
+    })
     this.code = failure.code
     this.outcome = failure.outcome
   }
@@ -150,20 +159,11 @@ export async function raftRequest<T>(
   path: string,
   options: RequestInit = {}
 ): Promise<T> {
-  const response = await fetch(`/api/v1${fleetPath(fleet, `/raft${path}`)}`, {
-    ...options,
-    headers: {
-      "Content-Type": "application/json",
-      ...options.headers,
-      Authorization: `Bearer ${token}`,
-    },
-  })
-  const data = await response.json().catch(() => {
-    throw new ApiError(
-      "The console returned an unreadable response.",
-      response.status
-    )
-  })
+  const { response, data } = await send(
+    token,
+    fleetPath(fleet, `/raft${path}`),
+    options
+  )
   if (!response.ok || data?.error) {
     const error = data?.error
     if (error && typeof error === "object" && "message" in error)
@@ -171,20 +171,26 @@ export async function raftRequest<T>(
     throw new ApiError(
       typeof error === "string"
         ? error
-        : `Request failed (${response.status}).`,
+        : `Request failed (HTTP ${response.status}).`,
       response.status
     )
   }
   return data as T
 }
 
-export function useRaft<T>(fleet: string, path: string, enabled = true) {
+export function useRaft<T>(
+  fleet: string,
+  path: string,
+  { enabled = true, live = false }: ReadOptions = {}
+) {
   const { token } = useSession()
-  return useQuery({
+  return useQuery<T>({
     queryKey: ["raft", fleet, path],
-    queryFn: ({ signal }) => raftRequest<T>(token, fleet, path, { signal }),
+    queryFn: ({ signal }) => raftRequest(token, fleet, path, { signal }),
     enabled,
     staleTime: 10_000,
+    refetchInterval: useLive(live),
+    refetchOnWindowFocus: live,
     retry: false,
   })
 }
@@ -192,20 +198,19 @@ export function useRaft<T>(fleet: string, path: string, enabled = true) {
 /** Fleet status doubles as the capability probe: fleets without a Raft
  * management backend answer 501 and keep the Raft pages hidden. */
 export function useRaftAvailable(fleet: string) {
-  const status = useRaft<RaftStatus>(fleet, "/status", Boolean(fleet))
+  const status = useRaft<RaftStatus>(fleet, "/status", {
+    enabled: Boolean(fleet),
+  })
+  const { data, error } = status
+  const absent = error instanceof ApiError && [404, 501].includes(error.status)
   return {
-    available: status.isSuccess,
+    // A failed refresh does not turn a Raft fleet into another kind of fleet.
+    available: data !== undefined,
     pending: status.isPending,
+    /** Neither answer: the probe itself failed. */
+    unknown: data === undefined && Boolean(error) && !absent,
     status,
   }
-}
-
-/** Fresh nonzero 128-bit operator ID in the canonical lowercase form. */
-export function newId() {
-  const bytes = new Uint8Array(16)
-  do crypto.getRandomValues(bytes)
-  while (bytes.every((b) => b === 0))
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")
 }
 
 /** The node hosting a group's leader, known only where the console node's
@@ -213,6 +218,17 @@ export function newId() {
 export function leaderOf(group: RaftGroup) {
   const leader = group.local?.leader
   return group.replicas.find((r) => r.member === leader)?.node ?? null
+}
+
+/** Names the catalog in a dialog that asks about a change to it. */
+export function catalogFact({
+  catalog_id,
+  observed_revision,
+}: Pick<RaftStatus, "catalog_id" | "observed_revision">): [string, string] {
+  return [
+    "Catalog",
+    `${short(catalog_id)} at revision ${observed_revision.toLocaleString()}`,
+  ]
 }
 
 export function short(id: string | null | undefined) {
@@ -232,4 +248,58 @@ export function nodeTone(state: RaftNodeState) {
     default:
       return "warning" as const
   }
+}
+
+export type RaftDiscovery = {
+  catalog_id: string
+  fleet_id: string
+  observer: string
+  partition: number
+  partitions: number
+  remote_participants: number
+  observed_revision: number
+  trust_age_ms: number
+  fresh: boolean
+  generation: number
+  phase: string
+  mode: "active" | "observe_only" | "targeted_only"
+  proposed_refreshes: number
+  suppressed_refreshes: number
+  trust_bundle: string
+  certificate_sha256: string
+  revoked_peers: number
+  rollout_steps: number
+  rollout: {
+    operation_id: string
+    participants: number
+    overlap_ready: number
+    leaves_ready: number
+    retired: number
+    paused_for_disruption: boolean
+  } | null
+  eligible_peers: number
+  observed_peers: number
+  exchange_age_ms: number | null
+  rejected_frames: number
+  failed_connections: number
+  connection_failures: {
+    inbound_errors: number
+    inbound_timeouts: number
+    outbound_errors: number
+    outbound_timeouts: number
+  }
+  dropped_frames: number
+  renewals: number
+  automatic_renewals: number
+  last_renewal: string | null
+  members: {
+    node: string
+    service_only: boolean
+    epoch: number
+    generation: number
+    observed: boolean
+    revoked: boolean
+    trust_stage: string | null
+  }[]
+  next_cursor: string | null
 }

@@ -1,0 +1,4 @@
+/quickstart /docs/start/quickstart/ 301
+/docs/quickstart/ /docs/start/quickstart/ 301
+/docs/multi-raft/ /docs/architecture/multi-raft/ 301
+/examples/ /docs/examples/ 301

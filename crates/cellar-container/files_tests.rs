@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::Validation;
+use serde_json::json;
 
 #[test]
 fn file_inputs_refuse_invalid_paths_bytes_modes_and_budgets_before_effects() {
@@ -102,5 +103,40 @@ fn provider_listings_cannot_truncate_or_duplicate_direct_children() {
         let mut entry = metadata();
         entry["name"] = json!(name);
         assert!(validate_listing(&json!([entry]), 1024, 1).is_err());
+    }
+}
+
+#[test]
+fn file_validation_checks_each_base64_block_and_the_exact_decoded_limit() {
+    for len in [0, 1, 2, 3070, 3071, 3072, 3073, 6144, 65553] {
+        let encoded = STANDARD.encode(vec![0xff; len]);
+        let write = json!({"path":"/file", "mode":384, "data":encoded});
+        let limits = Limits {
+            max_body_bytes: len,
+        };
+        validate(Operation::WriteFile, &write, &limits).unwrap();
+        crate::results::validate(Operation::ReadFile, &write["data"], len).unwrap();
+        if len != 0 {
+            let short = Limits {
+                max_body_bytes: len - 1,
+            };
+            assert!(validate(Operation::WriteFile, &write, &short).is_err());
+            assert!(
+                crate::results::validate(Operation::ReadFile, &write["data"], len - 1).is_err()
+            );
+        }
+    }
+    let prefix = "AAAA".repeat(1023);
+    for malformed in [
+        "AA==AAAA", "AAA=AAAA", "AAAAAA", "AAAAAB==", "AAAAAAB=", "AAAA!!!!", "AAAéAAA",
+    ] {
+        let data = format!("{prefix}{malformed}");
+        assert!(STANDARD.decode(&data).is_err());
+        let write = json!({"path":"/file", "mode":384, "data":data});
+        let limits = Limits {
+            max_body_bytes: 4096,
+        };
+        assert!(validate(Operation::WriteFile, &write, &limits).is_err());
+        assert!(crate::results::validate(Operation::ReadFile, &write["data"], 4096).is_err());
     }
 }

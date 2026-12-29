@@ -36,11 +36,21 @@ impl Drop for Release {
     }
 }
 
+/// Lets the resumed callback write its final value.
+struct Finish(Arc<Notify>);
+
+impl Drop for Finish {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
 struct SyncCell {
     storage: Storage,
     first_poll: Arc<Gate>,
     calls: Arc<AtomicUsize>,
     resumed: Arc<AtomicUsize>,
+    finish: Arc<Notify>,
     holder_ready: Arc<Notify>,
     holder_start: Arc<Notify>,
     holder_gate: Arc<Gate>,
@@ -68,6 +78,9 @@ impl Cell for SyncCell {
             self.storage.put_json("value", &json!(1))?;
             self.storage.sync().await?;
             self.resumed.fetch_add(1, Ordering::AcqRel);
+            // A Quorum callback can continue before the holder takes the
+            // worker. The peers must still show the checkpoint's own value.
+            self.finish.notified().await;
             self.storage.put_json("value", &json!(2))?;
             Ok(Output::Rpc(RpcData::Json("2".into())))
         });
@@ -139,6 +152,7 @@ async fn run_with_store(
     let query_gate = Arc::new(Gate::default());
     let calls = Arc::new(AtomicUsize::new(0));
     let resumed = Arc::new(AtomicUsize::new(0));
+    let finish = Arc::new(Notify::new());
     let holder_ready = Arc::new(Notify::new());
     let holder_start = Arc::new(Notify::new());
     let holder_calls = Arc::new(AtomicUsize::new(0));
@@ -154,6 +168,7 @@ async fn run_with_store(
     let poll_gate = first_poll.clone();
     let invoked = calls.clone();
     let continuations = resumed.clone();
+    let finishing = finish.clone();
     let holding_ready = holder_ready.clone();
     let holding_start = holder_start.clone();
     let holding_gate = query_gate.clone();
@@ -167,6 +182,7 @@ async fn run_with_store(
                     first_poll: poll_gate.clone(),
                     calls: invoked.clone(),
                     resumed: continuations.clone(),
+                    finish: finishing.clone(),
                     holder_ready: holding_ready.clone(),
                     holder_start: holding_start.clone(),
                     holder_gate: holding_gate.clone(),
@@ -255,6 +271,7 @@ async fn run_with_store(
                         result
                     },
                     async {
+                        let _finish = Finish(finish.clone());
                         let _release_poll = Release(first_poll.clone());
                         let _release_holder = Release(query_gate.clone());
                         cellar::asyncrt::timeout(TIMEOUT, first_poll.entered.notified()).await.context("first source poll")?;

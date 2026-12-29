@@ -31,6 +31,24 @@ class StoreRequestTests(unittest.TestCase):
         self.assertIsNone(parse(CAPTURE, 'tcpdump: listening on any')[1])
         self.assertEqual(parse('', '3 packets dropped by kernel\n')[1], 3)
 
+    def test_managed_discovery_reads_are_separate_from_leases(self):
+        for key, expected in [
+            ('raft/c/nodes/n/pin', 'storage-pin'),
+            ('raft/c/nodes/n/view', 'process-view'),
+            ('raft/c/fleet/head', 'fleet-head'),
+            ('raft/c/fleet/pin', 'fleet-pin'),
+            ('raft/c/fleet/objects/hash', 'fleet-index'),
+            ('namespaces/ns/cell-groups/head', 'group-ranges'),
+            ('raft/c/ns/cell-group-archives/domain/history', 'archive'),
+            ('nodes/n.json', 'leases'),
+        ]:
+            with self.subTest(key=key):
+                path = '/b/tenant/' + key + '?versionId=unreported'
+                capture = CAPTURE.replace('/pc-1-sql/cell-group-archives/g/entries/7', path)
+                samples, _ = parse(capture, capture)
+                self.assertEqual(samples[0], (1798072574956, 'GET', expected))
+        self.assertEqual(family('/b?list-type=2&prefix=raft/c/nodes/n/view'), 'list')
+
     def test_window_counts_include_both_boundaries_and_scale_per_operation(self):
         samples, _ = parse(CAPTURE, CAPTURE)
         counts = window_counts(samples, 1798072574956, 1798072575128, 500)

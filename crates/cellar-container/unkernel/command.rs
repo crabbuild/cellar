@@ -39,6 +39,10 @@ impl std::error::Error for CommandTimeout {}
 
 const MAX_TRANSFER: usize = 256 << 20;
 
+// One provider write fills one kwtty batch and waits for admission before
+// offering the next bytes. Small interactive writes still go immediately.
+pub(super) const STDIN_BATCH: usize = 32 << 10;
+
 #[derive(Clone)]
 struct Upload {
     expected: usize,
@@ -244,7 +248,7 @@ impl CommandIo {
         // produces output before consuming the rest of its input.
         let send = async {
             let write = async |data: &[u8]| -> Result<()> {
-                for bytes in data.chunks(16384) {
+                for bytes in data.chunks(STDIN_BATCH) {
                     call(
                         Operation::WriteStdin,
                         json!({"id":id,"data":STANDARD.encode(bytes)}),

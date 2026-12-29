@@ -2,7 +2,7 @@
 
 //! One original group-inspection request owns trust discovery and cancellation.
 use super::*;
-use cellar::raft::hosting::{FleetCatalog, InspectionError, RaftCellsOperator};
+use cellar::raft::hosting::{FleetCatalog, FleetQuorumCheck, InspectionError, RaftCellsOperator};
 use cellar::raft::verification::cell_groups::GroupHistory;
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use managed_fixture::{ArchiveSetup, FirstGroupSetup, ManagedCluster};
@@ -128,6 +128,7 @@ async fn qualify(rooted: bool) -> Result<()> {
         })
         .await
         .context("hold group observer's periodic trust refresh")?;
+        let mut remote_cut = None;
         for step in 0..3_u8 {
             let id = 9 + step;
             let mut spare = cluster.fixtures[0].spec.clone();
@@ -194,6 +195,7 @@ async fn qualify(rooted: bool) -> Result<()> {
                 let observed = pending
                     .await
                     .context("one remote group inspection must catch up")?;
+                remote_cut = Some(observed.published_cut().clone());
                 ensure!(
                     observed.progress().history == cluster.history
                         && observed
@@ -202,6 +204,10 @@ async fn qualify(rooted: bool) -> Result<()> {
                             .is_some_and(|r| r >= revision)
                 );
             } else {
+                let check = FleetQuorumCheck::new(
+                    authorization.clone(),
+                    remote_cut.as_ref().context("remote publication")?,
+                )?;
                 let before = RaftCellsOperator::new(source).resource_usage().control;
                 store.hold_next_fleet_read.store(true, Ordering::Release);
                 let cancelled = RaftCellsOperator::new(source).observe_peer_fleet_membership(
@@ -236,6 +242,42 @@ async fn qualify(rooted: bool) -> Result<()> {
                 })
                 .await
                 .context("cancelled group inspection retained discovery or quota")?;
+                // The new batch path retains one admission across every frame.
+                // Cancelling a pending route lookup must release that too.
+                let operator = RaftCellsOperator::new(source);
+                store.hold_next_fleet_read.store(true, Ordering::Release);
+                let batch = tokio::spawn(operator.recheck_fleet_memberships(
+                    cluster.fixtures[1].spec.node,
+                    ProposalId::new([54; 16])?,
+                    [55; 32],
+                    vec![check],
+                    revision,
+                    Duration::from_secs(30),
+                ));
+                tokio::time::timeout(TIMEOUT, async {
+                    while store.active_fleet_reads.load(Ordering::Acquire) != 2 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .context("hold batch discovery")?;
+                ensure!(operator.resource_usage().control.bytes > before.bytes);
+                batch.abort();
+                ensure!(batch.await.is_err_and(|error| error.is_cancelled()));
+                tokio::time::timeout(TIMEOUT, async {
+                    loop {
+                        let usage = operator.resource_usage().control;
+                        if store.active_fleet_reads.load(Ordering::Acquire) == 1
+                            && usage.items == before.items
+                            && usage.bytes == before.bytes
+                        {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .context("cancelled batch retained discovery or quota")?;
                 ensure!(RaftCellsOperator::new(source)
                     .observe_node(TIMEOUT)
                     .await?

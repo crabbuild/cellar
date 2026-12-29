@@ -19,8 +19,16 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 mod gateway_resume;
 
 #[cfg(feature = "unkernel-wasmtime")]
+#[path = "support/wisp_guest.rs"]
+mod wisp_guest;
+
+#[cfg(feature = "unkernel-wasmtime")]
 #[path = "support/governor.rs"]
 mod governor;
+
+#[cfg(feature = "unkernel-wasmtime")]
+#[path = "support/wasi_command.rs"]
+mod wasi_command;
 
 #[path = "../../cellar-javascript/tests/support/native.rs"]
 mod native;
@@ -108,6 +116,16 @@ impl Cell for Root {
                     Box::pin(gateway_resume::invoke(&self, &context, phase)).await?;
                 }
                 #[cfg(feature = "unkernel-wasmtime")]
+                "gateway-restored-usage" => {
+                    ensure!(self.0.network_stats(&context)? == Default::default());
+                    let usage = self.0.flush_network_stats(&context).await?;
+                    ensure!(
+                        usage.tcp_connections == 1 && usage.udp_flows == 1 && usage.denied >= 2
+                    );
+                    ensure!(usage.bytes_received > 70006 && usage.active_flows == 0);
+                    ensure!(self.0.flush_network_stats(&context).await? == usage);
+                }
+                #[cfg(feature = "unkernel-wasmtime")]
                 "gateway-other" => {
                     let denied = self.0.run(&context, Job::new(["true"]).gateway()).await;
                     ensure!(denied.unwrap_err().is::<Validation>());
@@ -179,6 +197,7 @@ impl Cell for Root {
                     // boot check. No user job may run on the resulting clone.
                     let setup = Job::new(["sh", "-ec", ": > /run/kw-base"]);
                     let template = self.0.prepare(&context, setup).await?;
+                    ensure!(self.0.export_kwsnap1(&context, &template).await.is_err());
                     let error = self
                         .0
                         .run_prepared(&context, &template, Job::new(["true"]))
@@ -230,6 +249,40 @@ impl Cell for Root {
                         (1..96 * 1024 * 1024).contains(&template.retained_bytes()),
                         "template did not skip free pages"
                     );
+                    use sha2::{Digest, Sha256};
+                    let bytes = self.0.export_kwsnap1(&context, &template).await?;
+                    ensure!(bytes.starts_with(b"KWSNAP1\n"));
+                    ensure!(self
+                        .0
+                        .import_kwsnap1(&context, bytes.clone(), [0; 32])
+                        .await
+                        .is_err());
+                    // This test is both the trusted publisher and the consumer.
+                    let digest = Sha256::digest(&bytes).into();
+                    let exchanged = self.0.import_kwsnap1(&context, bytes, digest).await?;
+                    ensure!(exchanged.retained_bytes() == template.retained_bytes());
+                    let result = self
+                        .0
+                        .run_prepared(
+                            &context,
+                            &exchanged,
+                            Job::new(["sh", "-ec", "test \"$(cat /tmp/marker)\" = pristine"]),
+                        )
+                        .await?;
+                    ensure!(result.exit_code == 0);
+                    exchanged.invalidate();
+                    drop(exchanged);
+                    let frame = self.0.export_kwsnap1_zstd(&context, &template).await?;
+                    ensure!(frame.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]));
+                    let (frame, expected) = exchange_prepared_frame(frame).await?;
+                    let digest = Sha256::digest(&frame).into();
+                    let restored = self.0.import_kwsnap1(&context, frame, digest).await?;
+                    let result = self
+                        .0
+                        .run_prepared(&context, &restored, Job::new(["cat", "/tmp/marker"]))
+                        .await?;
+                    ensure!(result.exit_code == 0 && result.stdout == expected);
+                    restored.invalidate();
                     *self.1.lock().unwrap() = Some(template);
                 }
                 #[cfg(feature = "unkernel-wasmtime")]
@@ -239,6 +292,12 @@ impl Cell for Root {
                     ensure!(self.0.retained_template_bytes() == retained);
                     let run = |job| self.0.run_prepared(&context, &template, job);
                     if phase == "template-other" {
+                        ensure!(self
+                            .0
+                            .export_kwsnap1(&context, &template)
+                            .await
+                            .unwrap_err()
+                            .is::<Validation>());
                         ensure!(run(Job::new(["true"]))
                             .await
                             .unwrap_err()
@@ -388,10 +447,27 @@ impl Cell for Root {
                         let file = dir.path().join("granted");
                         std::fs::write(&file, b"old-data")?;
                         std::fs::write(dir.path().join("other"), b"unlisted")?;
+                        let nested = dir.path().join("reports/daily");
+                        std::fs::create_dir_all(&nested)?;
+                        std::fs::write(nested.join("count"), b"41")?;
+                        std::fs::write(nested.join("other"), b"private")?;
                         let root = std::fs::File::open(dir.path())?;
-                        let job=Job::new(["sh","-ec",
-                            "test ! -e /mnt/input/other; test $(cat /mnt/input/granted) = old-data; printf new >/mnt/input/granted"])
-                            .host_files(&root,&["granted".into()],true)?;
+                        let job = Job::new([
+                            "sh",
+                            "-ec",
+                            "cd /mnt/input; test ! -e other; test $(cat granted) = old-data; \
+                             printf new >granted; cd reports/daily; test ! -e other; \
+                             test $(cat count) = 41; printf 42 >count",
+                        ])
+                        .host_files(
+                            &root,
+                            &["granted".into(), "reports/daily/count".into()],
+                            true,
+                        )?;
+                        let moved = dir.path().join("saved");
+                        std::fs::rename(&nested, &moved)?;
+                        std::fs::create_dir(&nested)?;
+                        std::fs::write(nested.join("count"), b"replacement")?;
                         ensure!(self
                             .0
                             .run_once(&context, "live", job.clone())
@@ -403,11 +479,37 @@ impl Cell for Root {
                             "{out:?}"
                         );
                         ensure!(std::fs::read(dir.path().join("other"))? == b"unlisted");
+                        ensure!(std::fs::read(moved.join("count"))? == b"42");
+                        ensure!(std::fs::read(moved.join("other"))? == b"private");
+                        ensure!(std::fs::read(nested.join("count"))? == b"replacement");
+                        std::fs::create_dir(nested.join("empty"))?;
+                        let tree = Job::new(["sh","-ec","cd /mnt/input; test -d reports/daily/empty; test ! -e late; test $(cat saved/count) = 42; printf tree >reports/daily/count"]).host_directory(&root,true)?;
+                        std::fs::write(dir.path().join("late"), b"later")?;
+                        let result = self.0.run(&context, tree).await?;
+                        ensure!(
+                            result.exit_code == 0
+                                && std::fs::read(nested.join("count"))? == b"tree"
+                        );
                     }
                     for (cmd, status) in [
+                        ("cd /mnt/input; mkdir -p src/nested; printf saved >src/nested/file; mv src dst", 0),
+                        ("cd /mnt/input; rm dst/nested/file; exit 7", 7),
+                        ("cd /mnt/input; test $(cat dst/nested/file) = saved; rm dst/nested/file; rmdir dst/nested", 0),
+                        ("cd /mnt/input; test -d dst; test ! -e dst/nested; rmdir dst", 0),
                         ("printf retained >/mnt/input/report", 0),
                         ("printf lost >/mnt/input/report; exit 7", 7),
                         ("test $(cat /mnt/input/report) = retained", 0),
+                        ("cd /mnt/input; mkdir links; ln -s ../report links/latest; mv links renamed", 0),
+                        ("cd /mnt/input; rm renamed/latest; exit 7", 7),
+                        ("cd /mnt/input; test -L renamed/latest; test $(readlink renamed/latest) = ../report; test $(cat renamed/latest) = retained; rm renamed/latest; rmdir renamed", 0),
+                        ("cd /mnt/input; mkdir refs; ln report refs/a; printf shared >refs/a; test $(cat report) = shared; ln refs/a refs/b; chmod 751 refs/b; chmod 750 refs", 0),
+                        ("cd /mnt/input; test $(stat -c %h report) = 3; test $(stat -c %a report) = 751; test $(stat -c %i refs/a) = $(stat -c %i report); rm report; mv refs moved", 0),
+                        ("cd /mnt/input; printf failed >moved/a; chmod 600 moved/a; chmod 700 moved; rm moved/b; exit 7", 7),
+                        ("cd /mnt/input; test $(cat moved/b) = shared; test $(stat -c %a moved) = 750; test $(stat -c %a moved/a) = 751; test $(stat -c %h moved/a) = 2; rm moved/a; printf final >moved/b", 0),
+                        ("cd /mnt/input; test ! -e report; test $(cat moved/b) = final; test $(stat -c %a moved/b) = 751; test $(stat -c %h moved/b) = 1", 0),
+                        ("cd /mnt/input; head -c 65553 /dev/zero >moved/b; printf tail >>moved/b; ln moved/b moved/c", 0),
+                        ("cd /mnt/input; test $(wc -c <moved/c) = 65557; test $(tail -c 4 moved/c) = tail; printf short >moved/c; test $(cat moved/b) = short", 0),
+                        ("cd /mnt/input; test $(wc -c <moved/b) = 5; test $(cat moved/c) = short; test $(stat -c %h moved/b) = 2", 0),
                     ] {
                         let out = self
                             .0
@@ -739,6 +841,55 @@ impl Cell for Root {
                     let denied = self.0.run(&context, Job::new(["true"])).await;
                     ensure!(denied.unwrap_err().is::<Validation>());
                     ensure!(session.running_snapshot(&context)?);
+                }
+                #[cfg(feature = "unkernel-wasmtime")]
+                "wasi-stdio" => {
+                    use cellar_container::unkernel::WasiProgram;
+                    let program = cellar::asyncrt::try_blocking(|| {
+                        WasiProgram::compile(&wasi_command::echo())
+                    })?
+                    .await??;
+                    for bytes in [vec![0, 255, 10], vec![7, 8, 9, 0]] {
+                        let out = self
+                            .0
+                            .run_wasi(&context, &program, ["binary"], bytes.clone())
+                            .await?;
+                        ensure!(out.exit_code == 7 && out.stdout == bytes && out.stderr == bytes);
+                        ensure!(self.0.active_guests() == 0);
+                    }
+                    let threaded = cellar::asyncrt::try_blocking(|| {
+                        WasiProgram::compile_threaded(&wasi_command::threads(false, false))
+                    })?
+                    .await??;
+                    let output = self
+                        .0
+                        .run_wasi(&context, &threaded, Vec::<String>::new(), vec![])
+                        .await?;
+                    ensure!(output.exit_code == 18);
+                    ensure!(self.0.active_guests() == 0);
+                }
+                "task-switch" => {
+                    // Exercise fresh stores, parked tasks and register restoration
+                    // with distinct shell variables and repeated pipe hand-offs.
+                    let script = r#"worker() {
+                        i=0
+                        while [ "$i" -lt 16 ]; do
+                            value=$(printf '%s' "$1:$i" | cat)
+                            [ "$value" = "$1:$i" ] || exit 7
+                            i=$((i + 1))
+                        done
+                        echo "$value" > "/tmp/$1"
+                    }
+                    worker left & child=$!
+                    worker right
+                    wait "$child"
+                    cat /tmp/left /tmp/right"#;
+                    let out = self
+                        .0
+                        .run(&context, Job::new(["sh", "-ec", script]))
+                        .await?;
+                    ensure!(out.exit_code == 0 && out.stderr.is_empty());
+                    ensure!(out.stdout == b"left:15\nright:15\n");
                 }
                 "parallel" => {
                     let job = |data: u8| Job::new(["cat", "/tmp/data"]).file("/tmp/data", [data]);
@@ -1134,6 +1285,8 @@ async fn embedded_wasmtime_without_node() -> Result<()> {
         2,
         120,
         &[
+            ("wasi-stdio", 0),
+            ("task-switch", 0),
             ("parallel", 0),
             ("start", 1),
             ("job", 1),
@@ -1237,6 +1390,33 @@ async fn exercise_http(
     Ok(())
 }
 
+// The release comparison supplies a separately built WasmKernel executable.
+// Ordinary guest tests exercise Cellar's own compressed round trip.
+#[cfg(feature = "unkernel-wasmtime")]
+async fn exchange_prepared_frame(frame: bytes::Bytes) -> Result<(bytes::Bytes, &'static [u8])> {
+    let Some(peer) = std::env::var_os("CELLAR_KWSNAP_PEER") else {
+        return Ok((frame, b"pristine\n"));
+    };
+    let temp = tempfile::tempdir()?;
+    let before = temp.path().join("cellar.zst");
+    let after = temp.path().join("peer.zst");
+    let kernel = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/qualification/unkernel/unkernel.wasm");
+    tokio::fs::write(&before, frame).await?;
+    let status = tokio::process::Command::new(peer)
+        .arg(kernel)
+        .arg(before)
+        .arg(&after)
+        .arg("--prepared-zstd")
+        .kill_on_drop(true)
+        .status()
+        .await?;
+    ensure!(status.success(), "prepared snapshot peer failed {status}");
+    let returned = tokio::fs::read(after).await?;
+    ensure!(returned.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]));
+    Ok((returned.into(), b"wasmkernel\n"))
+}
+
 #[cfg(feature = "unkernel-wasmtime")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the pinned unkernel kernel"]
@@ -1251,7 +1431,17 @@ async fn prepared_guests_are_disposable_and_cell_bound() -> Result<()> {
             matches!(config.template_memory_limits(total, per_cell), Err(e) if e.is::<Validation>())
         );
     }
+    let ns = cellar::native::cell_id::Namespace::new(
+        "Counter",
+        format!(
+            "cells:v1:{}:{}:Counter",
+            native::SCRIPT.len(),
+            native::SCRIPT
+        ),
+    );
+    let scope = ns.id_from_name("alice").scope();
     let config = Config::wasmtime("Counter", image.clone(), Ownership::LocalChecksAndExpiry)?
+        .trusted_template_exchange(scope)?
         .template_memory_limits(128 << 20, 96 << 20)?;
     exercise(
         &tempfile::tempdir()?,
@@ -1535,6 +1725,8 @@ async fn gateway_job(provider: &Unkernel, context: &Context, phase: &str) -> Res
         JobState::Completed(_)
     ));
     ensure!(provider.network_stats(context)? == stats);
+    ensure!(provider.flush_network_stats(context).await? == stats);
+    ensure!(provider.flush_network_stats(context).await? == stats);
     ensure!(provider
         .run_once(context, "gateway-run", Job::new(["sh", "-c", &script]))
         .await
@@ -1574,11 +1766,13 @@ async fn gateway_dhcp_dns_tcp_udp_and_cell_policy() -> Result<()> {
         .allow_udp_dns("echo.test", "localhost", udp, &["127.0.0.1".parse()?])?;
     let sink = UdpSocket::bind("127.0.0.1:0").await?;
     let port = sink.local_addr()?.port();
+    let recovery = Config::wasmtime("Counter", image.clone(), Ownership::LocalChecksAndExpiry)?
+        .allow_gateway(&scope, policy.clone())?;
     let limited = Gateway::default()
         .allow_udp("first.test", format!("127.0.0.1:{port}").parse()?)?
         .allow_udp("second.test", format!("127.0.0.1:{port}").parse()?)?
         .limits(1, 8, 16)?;
-    let config = Config::wasmtime("Counter", image, Ownership::LocalChecksAndExpiry)?
+    let config = Config::wasmtime("Counter", image.clone(), Ownership::LocalChecksAndExpiry)?
         .allow_network("private", Default::default())?
         .allow_gateway(&ns.id_from_name("limited").scope(), limited)?
         .allow_gateway(&scope, policy)?;
@@ -1613,6 +1807,14 @@ async fn gateway_dhcp_dns_tcp_udp_and_cell_policy() -> Result<()> {
         tokio::try_join!(serve, exercise(&directory, config, 1, 60, &steps))
     })
     .await??;
+    exercise(
+        &directory,
+        recovery,
+        1,
+        60,
+        &[("gateway-restored-usage", 0)],
+    )
+    .await?;
     let mut data = [0; 32];
     let n = tokio::time::timeout(Duration::from_secs(1), sink.recv(&mut data)).await??;
     ensure!(&data[..n] == b"ok");
@@ -1626,6 +1828,7 @@ async fn gateway_dhcp_dns_tcp_udp_and_cell_policy() -> Result<()> {
             .await
             .is_err()
     );
+    wisp_guest::check(image, &scope, &step, tcp, udp).await?;
     Ok(())
 }
 

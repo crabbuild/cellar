@@ -90,6 +90,13 @@ async fn reject_partial_and_out_of_range() -> Result<()> {
             .unwrap_err();
         // A malformed reply after dispatch never proves the guest did not run.
         ensure!(!error.is::<Validation>());
+        if response.is_empty() {
+            ensure!(error.to_string().contains("worker disconnected"));
+            ensure!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind()
+                    == std::io::ErrorKind::UnexpectedEof
+            );
+        }
     }
     for size in [0, 2, 4] {
         let (tx, rx) = mpsc::channel(1);

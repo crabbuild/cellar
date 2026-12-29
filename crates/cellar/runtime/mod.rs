@@ -4042,6 +4042,8 @@ async fn drive_cell_inner(
     // outlives every suspension, so the pool cannot free the worker under
     // a parked event (denoland/celld#147).
     let slot = affiliation.slot().clone();
+    // Keep resumptions on the admission lane. Sharing one lane across all
+    // cells would grant their pending work just one turn per rotation.
     let scope = job.scope().to_string();
     let _queue_producer = if job.is_queue_producer() {
         match slot.queue_producer(&scope) {
@@ -4220,7 +4222,7 @@ async fn drive_cell_inner(
         // so the host hears of it in the turn and not when the request ends.
         let started = match wake_with_cross_entry_gate(&mut ops, &mut entry, budget).await {
             Wake::Op(op, result) => {
-                slot.turn(|worker| {
+                slot.turn_cell(&scope, |worker| {
                     let started = worker.turn_deliver(&mut entry, op, result);
                     report_alarm_moves(&report, worker);
                     started
@@ -4241,7 +4243,7 @@ async fn drive_cell_inner(
             }
             Wake::Cancelled { shutdown } => {
                 let cancelled = slot
-                    .turn(|worker| {
+                    .turn_cell(&scope, |worker| {
                         let started = if shutdown {
                             worker.turn_cancel_for_shutdown(&mut entry)
                         } else {
@@ -4258,7 +4260,7 @@ async fn drive_cell_inner(
             }
             Wake::Expired => {
                 entry.time_out(budget);
-                slot.turn(|worker| worker.turn_retire_input_gates(&entry))
+                slot.turn_cell(&scope, |worker| worker.turn_retire_input_gates(&entry))
                     .await;
                 #[cfg(cellar_internal_tests)]
                 notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
@@ -4266,14 +4268,14 @@ async fn drive_cell_inner(
             }
             Wake::Idle => {
                 entry.stuck();
-                slot.turn(|worker| worker.turn_retire_input_gates(&entry))
+                slot.turn_cell(&scope, |worker| worker.turn_retire_input_gates(&entry))
                     .await;
                 #[cfg(cellar_internal_tests)]
                 notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
                 Vec::new()
             }
             Wake::PendingEventIdle => {
-                slot.turn(|worker| {
+                slot.turn_cell(&scope, |worker| {
                     let started = worker.turn_cancel_pending_events(&mut entry);
                     report_alarm_moves(&report, worker);
                     started
@@ -4281,7 +4283,7 @@ async fn drive_cell_inner(
                 .await
             }
             Wake::Poll => {
-                slot.turn(|worker| {
+                slot.turn_cell(&scope, |worker| {
                     let started = worker.turn_poll(&mut entry);
                     report_alarm_moves(&report, worker);
                     started
@@ -4311,7 +4313,7 @@ async fn drive_cell_inner(
     let mut alarm_write = Ok(None);
     if entry.owes_alarm() {
         alarm_write = slot
-            .turn(|worker| {
+            .turn_cell(&scope, |worker| {
                 let write = worker.turn_finish_alarm(&mut entry);
                 report_alarm_moves(&report, worker);
                 write

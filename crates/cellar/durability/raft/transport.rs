@@ -82,6 +82,9 @@ mod directory;
 mod fleet;
 #[path = "fleet_action_transport.rs"]
 pub(crate) mod fleet_actions;
+
+pub(crate) const FLEET_INSPECTION_SLOTS: usize = inspections::SLOTS;
+
 #[path = "fleet_inspection_transport.rs"]
 pub(crate) mod fleet_inspections;
 #[path = "fleet_stop_transport.rs"]
@@ -384,6 +387,8 @@ struct Registry {
     inspection_peers: BTreeMap<NodeId, Arc<Budget>>,
     pools: BTreeMap<NodeId, Arc<Pool>>,
     node_views: BTreeMap<NodeId, crate::raft::catalog::NodeView>,
+    // Only enrolled IDs may be queued. A miss cannot introduce an address.
+    requested_views: BTreeSet<NodeId>,
     fleet_trust: Option<Arc<crate::raft::fleet_catalog::FleetTrustSnapshot>>,
     seed_peers: BTreeMap<NodeId, directory::SeedPeer>,
     router_refresh: Option<super::group_host::RouterRefreshClient>,
@@ -575,6 +580,7 @@ impl RaftTransport {
                 inspection_peers: BTreeMap::new(),
                 pools: BTreeMap::new(),
                 node_views: BTreeMap::new(),
+                requested_views: BTreeSet::new(),
                 fleet_trust: None,
                 seed_peers: BTreeMap::new(),
                 router_refresh: None,

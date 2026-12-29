@@ -14,13 +14,96 @@ use wasmtime::SharedMemory;
 pub(super) const PAGES: u32 = 16;
 const SHIFT: i32 = 12;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Marks {
+    FullScan,
+    Exact,
+    Paired,
+}
+
+// The serial kernel emits runs of field stores with one local base. A paired
+// flag store covers the base page and its successor. Reuse it only when the
+// next address is proved to be the same local plus the same whole-page offset.
+// A call can park the task across a checkpoint and clear the flags, even if
+// it preserves the local. All control flow and unknown instructions end a run.
+#[derive(Default)]
+struct FieldStores {
+    previous: Option<(u32, u64)>,
+    // Track the last two independent, single-value pushes. A constant has
+    // no reusable local identity. Only a plain scalar store consumes them.
+    base: Option<u32>,
+    top: Option<u32>,
+}
+
+impl FieldStores {
+    fn covered(&mut self, op: &Operator<'_>) -> bool {
+        use Operator::*;
+        match op {
+            // The pinned kernel uses i64 pointers, truncated to the low
+            // 32 bits for every memory access. This preserves that identity.
+            I32WrapI64 => {}
+            LocalTee { local_index } => {
+                self.previous = None;
+                self.base = None;
+                self.top = Some(*local_index);
+            }
+            LocalGet { local_index } => {
+                self.base = self.top;
+                self.top = Some(*local_index);
+            }
+            I32Const { .. } | I64Const { .. } | F32Const { .. } | F64Const { .. } => {
+                self.base = self.top.take();
+            }
+            I32Store { memarg }
+            | I32Store8 { memarg }
+            | I64Store8 { memarg }
+            | I32Store16 { memarg }
+            | I64Store { memarg }
+            | I64Store16 { memarg }
+            | I64Store32 { memarg }
+            | F32Store { memarg }
+            | F64Store { memarg } => {
+                let base = self.base.take();
+                self.top = None;
+                let key = base
+                    .filter(|_| {
+                        matches!(memarg.target, wasmparser::MemArgTarget::Memory(0))
+                            && (memarg.offset & ((1 << SHIFT) - 1)) + (1 << memarg.max_align)
+                                <= 1 << SHIFT
+                    })
+                    .map(|local| (local, memarg.offset >> SHIFT));
+                let redundant = key.is_some() && key == self.previous;
+                // A byte store can consume an earlier pair, but its own
+                // one-byte flag cannot establish coverage of two pages.
+                if !redundant {
+                    self.previous = key.filter(|_| memarg.max_align != 0);
+                }
+                return redundant;
+            }
+            _ => *self = Self::default(),
+        }
+        false
+    }
+}
+
 pub(super) fn instrument(
     body: wasmparser::FunctionBody<'_>,
     params: u32,
-    paired: bool,
-    code: &mut wasm_encoder::CodeSection,
+    marks: Marks,
+    code: &mut impl super::rewrite::Bodies,
 ) -> Result<()> {
     let original = body.as_bytes();
+    // Full scans only need the wait32 timeout rewrite. An atomic opcode
+    // starts with 0xfe and its subopcode is unsigned LEB128. Include padded
+    // encodings. A match in an immediate simply takes the ordinary parser.
+    if marks == Marks::FullScan
+        && !original
+            .windows(2)
+            .any(|b| b[0] == 0xfe && b[1] & 0x7f == 1)
+    {
+        code.raw(original);
+        return Ok(());
+    }
     let mut reader = body.get_operators_reader()?;
     // Preserve parameter and local indices. Use locals rather than
     // Store globals so the compiler can keep operands in registers.
@@ -48,10 +131,16 @@ pub(super) fn instrument(
         ty.encode(&mut out);
     }
     let header = out.len();
+    let mut fields = FieldStores::default();
     while !reader.eof() {
         let at = (reader.original_position() - body.range().start) as usize;
         let mut replacement = None;
-        let (arg, slot) = match reader.read()? {
+        let op = reader.read()?;
+        if marks == Marks::Paired && fields.covered(&op) {
+            // Keep the original store, including its alignment and bounds trap.
+            continue;
+        }
+        let (arg, slot) = match op {
             // Epoch interruption cannot wake atomic waits. The pinned SMP
             // kernel drops the result and rechecks the condition on wakeup.
             Operator::MemoryAtomicWait32 { .. } => {
@@ -75,6 +164,9 @@ pub(super) fn instrument(
                 }
                 continue;
             }
+            // Even a full-scan profile must retain the bounded-wait
+            // transformation above so cancellation can interrupt the CPU.
+            _ if marks == Marks::FullScan => continue,
             Operator::I32AtomicRmwCmpxchg { memarg }
             | Operator::I32AtomicRmw8CmpxchgU { memarg }
             | Operator::I32AtomicRmw16CmpxchgU { memarg } => {
@@ -196,11 +288,19 @@ pub(super) fn instrument(
             LocalSet(tmp).encode(&mut out);
         }
         LocalSet(slot).encode(&mut out);
-        let last = (1 << arg.max_align) - 1;
+        // The threads prefix identifies the atomic writes matched above.
+        // Unlike plain stores, even with an alignment hint, they trap on
+        // misalignment. Every successful atomic write fits in one page.
+        // Keep the original instruction (including its trap and ordering).
+        let last = if original[at] == 0xfe {
+            0
+        } else {
+            (1 << arg.max_align) - 1
+        };
         // Unaligned stores can span a page even with a natural alignment hint.
         // The second byte is always one, never clearing a previous mark.
         // At most two 4 KiB pages can be touched by a scalar store.
-        let pair = paired && last != 0;
+        let pair = marks == Marks::Paired && last != 0;
         for extra in [0, last]
             .into_iter()
             .take(if pair || last == 0 { 1 } else { 2 })
@@ -210,14 +310,23 @@ pub(super) fn instrument(
             } else {
                 LocalGet(addr).encode(&mut out);
             }
-            let offset = (arg.offset as i32).wrapping_add(extra);
-            if offset != 0 {
-                I32Const(offset).encode(&mut out);
+            // For a paired mark, split the static displacement into pages and
+            // a remainder. If the remainder plus the last byte fits in one page,
+            // even an unaligned base can reach only those two flags. Fold the
+            // pages into the flag store itself, leaving the original store intact.
+            // A larger remainder could reach a third page. Keep the exact add then.
+            let offset = arg.offset + extra as u64;
+            let remainder = offset & ((1 << SHIFT) - 1);
+            // Exact marks also admit a folded displacement when the
+            // byte offset is a whole number of pages.
+            let fold = remainder == 0 || (pair && remainder + (last as u64) < (1 << SHIFT));
+            if !fold {
+                I32Const(offset as i32).encode(&mut out);
                 I32Add.encode(&mut out);
             }
             let flag = MemArg {
                 align: 0,
-                offset: 0,
+                offset: if fold { offset >> SHIFT } else { 0 },
                 target: MemArgTarget::Memory(1),
                 ordering: None,
             };
@@ -272,4 +381,82 @@ pub(super) fn write(
 ) -> Result<()> {
     super::host::put(memory, at, bytes)?;
     mark(flags, at, bytes.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_byte_store_can_use_a_pair_but_cannot_seed_one() -> Result<()> {
+        use wasm_encoder::{Function, ValType};
+        let mut function = Function::new([(1, ValType::I32)]);
+        let mut mem = MemArg {
+            align: 0,
+            offset: 1,
+            target: MemArgTarget::Memory(0),
+            ordering: None,
+        };
+        for offset in [1, 2, 3, 4096, 4097] {
+            mem.offset = offset;
+            function.instruction(&LocalGet(0)).instruction(&I32Const(7));
+            if offset == 2 || offset == 4097 {
+                function.instruction(&I32Store(mem));
+            } else {
+                function.instruction(&I32Store8(mem));
+            }
+        }
+        function.instruction(&End);
+        let raw = function.into_raw_body();
+        let body = wasmparser::FunctionBody::new(wasmparser::BinaryReader::new(&raw, 0));
+        let mut fields = FieldStores::default();
+        let mut omitted = Vec::new();
+        for op in body.get_operators_reader()? {
+            let op = op?;
+            if fields.covered(&op) {
+                let Operator::I32Store8 { memarg } = op else {
+                    panic!("lost pair")
+                };
+                omitted.push(memarg.offset);
+            }
+        }
+        assert_eq!(omitted, [3]);
+        Ok(())
+    }
+
+    #[test]
+    fn full_scan_bounds_canonical_and_padded_atomic_waits() -> Result<()> {
+        for opcode in [&[1u8][..], &[0x81, 0][..]] {
+            // No locals, address 0, expected 0, timeout -1, wait32, drop.
+            let mut raw = vec![0, 0x41, 0, 0x41, 0, 0x42, 0x7f, 0xfe];
+            raw.extend_from_slice(opcode);
+            raw.extend_from_slice(&[2, 0, 0x1a, 0x0b]);
+            let body = wasmparser::FunctionBody::new(wasmparser::BinaryReader::new(&raw, 0));
+            let mut code = wasm_encoder::CodeSection::new();
+            instrument(body, 0, Marks::FullScan, &mut code)?;
+            let mut module = wasm_encoder::Module::new();
+            let mut types = wasm_encoder::TypeSection::new();
+            types.ty().function([], []);
+            module.section(&types);
+            module.section(wasm_encoder::FunctionSection::new().function(0));
+            module.section(&code);
+            let mut limits = 0;
+            let mut waits = 0;
+            for item in wasmparser::Parser::new(0).parse_all(&module.finish()) {
+                if let wasmparser::Payload::CodeSectionEntry(body) = item? {
+                    for op in body.get_operators_reader()? {
+                        match op? {
+                            Operator::I64Const {
+                                value: super::super::cpu::MAX_WAIT_NS,
+                            } => limits += 1,
+                            Operator::MemoryAtomicWait32 { .. } => waits += 1,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            assert_eq!((limits, waits), (2, 1));
+        }
+        Ok(())
+    }
 }

@@ -3,6 +3,8 @@
 mod block;
 mod bundle;
 mod cache;
+mod console;
+pub(super) use console::Subscription;
 mod cow;
 mod cpu;
 mod dirty;
@@ -17,12 +19,18 @@ mod idle;
 mod input;
 pub(super) use input::Input;
 mod kernel;
+#[cfg(feature = "unkernel-kvm")]
+mod kvm;
 mod memory;
 pub(super) use memory::Memory;
 mod port;
+mod rewrite;
 mod share;
+mod tree;
 mod tty;
 mod vsock;
+mod wasi;
+pub use wasi::WasiProgram;
 
 use super::{
     governor::{Account, Cpu, Worker},
@@ -35,7 +43,6 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 pub use block::Distro;
 use cellar::asyncrt;
 pub use kernel::Image;
-pub(super) use kernel::HASH as KERNEL_HASH;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -43,10 +50,13 @@ use std::{
 };
 use tokio::sync::{oneshot, watch, Semaphore};
 use tokio_util::sync::CancellationToken;
-use tty::{Env, Process};
+use tty::Env;
+pub(super) use tty::Process;
+pub(super) use vsock::Stream as TcpStream;
 
 #[derive(Clone, Default)]
 pub(super) struct Boot {
+    pub wasi: bool,
     pub disk: Option<Disk>,
     pub input: Option<Input>,
     pub network: Option<super::Network>,
@@ -91,6 +101,7 @@ impl Drop for Handle {
 }
 
 pub(super) struct Guest {
+    console: console::Console,
     cpu: Option<Arc<Cpu>>,
     idle: Arc<idle::Idle>,
     base: std::sync::Weak<Mutex<Option<Arc<Base>>>>,
@@ -121,6 +132,7 @@ impl Guest {
         exit: watch::Sender<Option<i64>>,
     ) -> Result<Self> {
         let (client, mut bus) = vsock::Bus::new();
+        let console = bus.console.clone();
         if let Some(input) = boot.input.clone() {
             bus.mount(input);
         }
@@ -129,11 +141,14 @@ impl Guest {
         let mib = config.memory_mib;
         let cpus = image.virtual_cpus();
         anyhow::ensure!(
-            !image.hardware() || (boot.restore.is_none() && !boot.prepared && boot.disk.is_none()),
-            "hardware guests require disposable storage and a fresh boot"
+            (!image.hardware() || boot.disk.is_none())
+                && (image.checkpoints() || (boot.restore.is_none() && !boot.prepared)),
+            "unsupported hardware disk or checkpoint mode"
         );
         #[cfg(feature = "unkernel-hvf")]
-        let slot = image.hardware().then(hvf::reserve).transpose()?;
+        let slot = (image.hardware() && !image.is_kvm())
+            .then(hvf::reserve)
+            .transpose()?;
         #[cfg(feature = "unkernel-hvf")]
         let reserved_mib = if slot.is_some() {
             mib.checked_add(hvf::SHADOW_MIB).context(Validation)?
@@ -142,6 +157,13 @@ impl Guest {
         };
         #[cfg(not(feature = "unkernel-hvf"))]
         let reserved_mib = mib;
+        #[cfg(feature = "unkernel-kvm")]
+        let reserved_mib = reserved_mib
+            .checked_add(u32::from(image.is_kvm()))
+            .context(Validation)?;
+        let reserved_mib = reserved_mib
+            .checked_add(if boot.wasi { wasi::RESERVED_MIB } else { 0 })
+            .context(Validation)?;
         let lease = account.map(|a| a.admit(reserved_mib, cpus)).transpose()?;
         // Own the interrupt before scheduling either task. Dropping an unpolled
         // supervisor during domain shutdown must also stop a busy kernel.
@@ -215,6 +237,7 @@ impl Guest {
         })?
         .detach();
         Ok(Self {
+            console,
             cpu,
             base,
             idle,
@@ -229,6 +252,20 @@ impl Guest {
             capacity: Arc::new(Semaphore::new(32)),
             pending: Semaphore::new(64),
         })
+    }
+
+    pub(super) fn observe_console(&self) -> Result<Subscription> {
+        self.console.subscribe()
+    }
+
+    pub(super) async fn open_process(&self, options: &Value) -> Result<Process> {
+        Process::spawn(
+            &self.client,
+            self.env.get().context("guest not started")?,
+            options,
+            false,
+        )
+        .await
     }
 
     pub(super) fn check_cpu(&self) -> Result<()> {
@@ -285,7 +322,7 @@ impl Guest {
     }
 
     pub(super) async fn checkpoint(&self) -> Result<Checkpoint> {
-        let result = self.client.checkpoint().await;
+        let result = self.client.checkpoint(self.cpus).await;
         self.check_cpu()?;
         result
     }
@@ -377,9 +414,7 @@ impl Guest {
                 let (out, err, code) =
                     tty::output(&self.client, env, opts, &[], number("max_bytes")? as usize)
                         .await?;
-                return Ok(
-                    json!({"stdout":STANDARD.encode(out),"stderr":STANDARD.encode(err),"exit_code":code}),
-                );
+                return Ok(crate::values::exec_output(code, out, err));
             }
             ReadFile | WriteFile | ListFiles | StatFile => {
                 return files::execute(&self.client, op, &input, limit).await
@@ -421,7 +456,7 @@ impl Guest {
                     ExecInfo => return Ok(json!({"pid":process.pid,"is_pty":process.tty})),
                     ReadStdout | ReadStderr => {
                         return Ok(Value::String(
-                            STANDARD.encode(process.read(op == ReadStderr, limit).await?),
+                            STANDARD.encode(process.read_pipe(op == ReadStderr, limit).await?),
                         ))
                     }
                     WriteStdin => {

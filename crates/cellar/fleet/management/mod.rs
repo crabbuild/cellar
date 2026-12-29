@@ -35,23 +35,24 @@ pub(crate) use operations::receipt_key;
 pub use operations::{StopMode, StopProof, StopReceipt};
 pub use raft::{
     FleetRestartService, FleetRestartServiceOptions, FleetRestartServiceStatus,
-    RaftFleetAcceptance, RaftFleetAutomaticPartitionOptions, RaftFleetBegin,
+    RaftFleetAcceptance, RaftFleetAutomaticPartitionOptions, RaftFleetAutomationHold,
+    RaftFleetAutomationReceipt, RaftFleetAutomationReview, RaftFleetBegin,
     RaftFleetBirthResolution, RaftFleetCancel, RaftFleetCapacityAttestation, RaftFleetCellPage,
     RaftFleetCellRow, RaftFleetClassCells, RaftFleetConnection, RaftFleetControl,
     RaftFleetEvacuationAcceptance, RaftFleetEvacuationDebt, RaftFleetEvacuationPhase,
     RaftFleetEvacuationProgress, RaftFleetEvacuationStatus, RaftFleetFailure, RaftFleetFailureCode,
     RaftFleetFirstGroupAcceptance, RaftFleetFirstGroupMutation, RaftFleetFirstGroupPlan,
     RaftFleetFirstGroupPublish, RaftFleetFirstGroupStage, RaftFleetFirstGroupStandby,
-    RaftFleetFirstGroupVoter, RaftFleetGroupRow, RaftFleetGroupSample, RaftFleetInventory,
-    RaftFleetMaintenanceAcceptance, RaftFleetMaintenanceAction, RaftFleetMaintenanceCancel,
-    RaftFleetMaintenancePhase, RaftFleetMaintenancePrepare, RaftFleetMaintenanceReturnContext,
-    RaftFleetMaintenanceStatus, RaftFleetMovement, RaftFleetMovements, RaftFleetNamespace,
-    RaftFleetNamespaceRow, RaftFleetNamespaceScope, RaftFleetNodeAcceptance, RaftFleetNodeAction,
-    RaftFleetNodeAdmission, RaftFleetNodeCancel, RaftFleetNodeCapacity, RaftFleetNodeDescriptor,
-    RaftFleetNodeOperation, RaftFleetNodeRemove, RaftFleetNodeRow, RaftFleetNodeState,
-    RaftFleetNodeStatus, RaftFleetNodeStop, RaftFleetOperation, RaftFleetOutcome,
-    RaftFleetParkPhase, RaftFleetParkRequest, RaftFleetParkStatus,
-    RaftFleetPartitionExecutionPolicy, RaftFleetPartitionPlacementPolicy,
+    RaftFleetFirstGroupVoter, RaftFleetGroupRow, RaftFleetGroupSample, RaftFleetHoldSubject,
+    RaftFleetInventory, RaftFleetMaintenanceAcceptance, RaftFleetMaintenanceAction,
+    RaftFleetMaintenanceCancel, RaftFleetMaintenancePhase, RaftFleetMaintenancePrepare,
+    RaftFleetMaintenanceReturnContext, RaftFleetMaintenanceStatus, RaftFleetMovement,
+    RaftFleetMovements, RaftFleetNamespace, RaftFleetNamespaceRow, RaftFleetNamespaceScope,
+    RaftFleetNodeAcceptance, RaftFleetNodeAction, RaftFleetNodeAdmission, RaftFleetNodeCancel,
+    RaftFleetNodeCapacity, RaftFleetNodeDescriptor, RaftFleetNodeOperation, RaftFleetNodeRemove,
+    RaftFleetNodeRow, RaftFleetNodeState, RaftFleetNodeStatus, RaftFleetNodeStop,
+    RaftFleetOperation, RaftFleetOutcome, RaftFleetParkPhase, RaftFleetParkRequest,
+    RaftFleetParkStatus, RaftFleetPartitionExecutionPolicy, RaftFleetPartitionPlacementPolicy,
     RaftFleetPartitionPlanContext, RaftFleetPartitionPlanner, RaftFleetPartitionPoll,
     RaftFleetPartitionPressure, RaftFleetPartitionRecommendation, RaftFleetPartitionScheduler,
     RaftFleetPartitionService, RaftFleetPartitionServiceOptions, RaftFleetPartitionServiceStatus,
@@ -89,14 +90,20 @@ pub use inventory::{
     ApplicationView, BindingView, CellView, EventBindingView, NodeView, Page, PageRequest,
 };
 
+pub use crate::refusal::FailedChange;
+
 use crate::bucket::Bucket;
 use crate::operator_cell::{Reachable, Subject};
-use anyhow::{ensure, Result};
+use crate::refusal::unsent;
+use anyhow::{anyhow, ensure, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
 
 /// Explicit transport policy. Library construction never reads CLI options.
+///
+/// A failed change may still have been made. [`FailedChange::of`] says what its
+/// error proves.
 #[derive(Clone)]
 pub struct FleetClient {
     bucket: Bucket,
@@ -165,21 +172,26 @@ impl FleetClient {
     }
 
     async fn call(&self, scope: String, name: Option<&str>, body: Value) -> Result<Value> {
-        Reachable::from_entrances(
-            &self.bucket,
-            Subject {
-                noun: "resource",
-                source: "dashboard",
-                timeout: Duration::from_secs(30),
-            },
-            scope.clone(),
-            name,
-            self.routing_entrances(&scope).await?,
+        self.route(scope, name)
+            .await
+            .map_err(unsent)?
+            .call(body)
+            .await
+    }
+
+    /// Finds the nodes that can carry a request to a cell, and sends nothing yet.
+    async fn route(&self, scope: String, name: Option<&str>) -> Result<Reachable> {
+        let entrances = self.routing_entrances(&scope).await?;
+        let subject = Subject {
+            noun: "resource",
+            source: "dashboard",
+            timeout: Duration::from_secs(30),
+        };
+        Ok(
+            Reachable::from_entrances(&self.bucket, subject, scope, name, entrances)
+                .await?
+                .with_response_limit(8 * 1024 * 1024),
         )
-        .await?
-        .with_response_limit(8 * 1024 * 1024)
-        .call(body)
-        .await
     }
 
     /// SQL is authorized by the host before calling this method. Database
@@ -187,7 +199,7 @@ impl FleetClient {
     pub async fn sql(&self, database: &str, sql: &str, readonly: bool) -> Result<Value> {
         ensure!(
             !sql.trim().is_empty() && sql.len() <= 64 * 1024,
-            "SQL must contain 1–65536 bytes"
+            unsent(anyhow!("SQL must contain 1–65536 bytes"))
         );
         let result = self
             .call(
@@ -253,13 +265,10 @@ impl FleetClient {
         expiration_ttl: Option<u64>,
     ) -> Result<Value> {
         use base64::Engine;
-        ensure!(
-            !key.is_empty() && key.len() <= 512,
-            "key must contain 1–512 bytes"
-        );
+        kv::check_key(key)?;
         ensure!(
             bytes.len() <= 1024 * 1024,
-            "dashboard values are limited to 1 MiB"
+            unsent(anyhow!("dashboard values are limited to 1 MiB"))
         );
         let large = bytes.len() > cellar_logic::kv::MAX_INLINE_VALUE_BYTES;
         self.call(
@@ -291,7 +300,7 @@ impl FleetClient {
     pub async fn queue(&self, queue: &str, action: QueueAction, limit: u32) -> Result<Value> {
         ensure!(
             (1..=100).contains(&limit),
-            "limit must be between 1 and 100"
+            unsent(anyhow!("limit must be between 1 and 100"))
         );
         self.call(
             crate::engine_api::queue_cell_scope(queue),

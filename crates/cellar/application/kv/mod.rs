@@ -1609,12 +1609,20 @@ impl NamespaceCell {
         .await;
         let mut retained = Vec::new();
         let result = match body {
-            Ok(body) => self.operator(context, body, &mut retained).await,
-            Err(_) => Err(error("invalid request body")),
+            Ok(body) => {
+                let commits = self.storage.watch_commits();
+                self.operator(context, body, &mut retained)
+                    .await
+                    .map_err(|error| commits.refusal(&error))
+            }
+            Err(_) => {
+                let error = error("invalid request body");
+                Err(crate::refusal::body(error.to_string(), true))
+            }
         };
         let (status, body) = match result {
             Ok(result) => (200, json!({"result":result})),
-            Err(error) => (400, json!({"error":error.to_string()})),
+            Err(refusal) => (400, refusal),
         };
         HttpResponse {
             status,

@@ -38,9 +38,72 @@ def reference(root):
 
 
 def summarize(samples, rounds):
-    if len(samples) != rounds or not all(type(n) is int and n > 0 for n in samples):
+    if (not isinstance(samples, list) or len(samples) != rounds or
+            not all(type(n) is int and n > 0 for n in samples)):
         raise ValueError("unexpected native timings")
     return {f"p{p}": sorted(samples)[math.ceil(p * rounds / 100) - 1] for p in (50, 95)}
+
+
+def validate(report, rounds, expected_hit):
+    """Validate every process, including the unmeasured cache primer."""
+    durable = report["durable_syscall_exits"]
+    if type(durable) is not int or durable <= 0:
+        raise ValueError("expected native execution across workspace forks")
+    exits = report["syscall_exits"]
+    if (report["engine"] != "hvf" or not isinstance(exits, list) or len(exits) != rounds or
+            not all(type(n) is int and n > 0 for n in exits)):
+        raise ValueError("missing hardware exits")
+    live = report["live_reserved_bytes"]
+    checkpoint = report["peak_checkpoint_bytes"]
+    peak = report["peak_reserved_bytes"]
+    if (report["cache_hit"] is not expected_hit or
+            any(type(n) is not int for n in (live, checkpoint, peak)) or
+            live != 288 << 20 or not 0 < checkpoint <= 128 << 20 or not live < peak <= 416 << 20):
+        raise ValueError("unexpected compiled cache or reservation")
+    summarize(report["boot_run_retire_us"], rounds)
+    return report
+
+
+def peer_samples(output, log, rounds):
+    # This pin emits one selection event per machine. Require the prime
+    # as well as every measured launch to use the native one-CPU backend.
+    marker = b"[host] native lane: on (Hypervisor.framework, 1 CPU)"
+    if log.splitlines().count(marker) != rounds + 1:
+        raise ValueError("missing WasmKernel hardware execution evidence")
+    return json.loads(output)
+
+
+def campaign(cellar, peer, rounds):
+    cold = validate(cellar(2), 2, False)
+    # Both processes launch a new VM for every measured sample. The
+    # reference adapter primes its own cache before starting the timer.
+    first = validate(cellar(rounds), rounds, True)
+    report = dict(first, uncached_probe_us=cold["boot_run_retire_us"], kernel_sha256=SHA256,
+                  cpus=1, memory_mib=256, rounds_per_process=rounds)
+    if peer is None:
+        report["cellar_us"] = summarize(first["boot_run_retire_us"], rounds)
+        return report
+
+    samples = []
+    for _ in range(2):
+        batch = peer(rounds)
+        summarize(batch, rounds)
+        samples.extend(batch)
+    last = validate(cellar(rounds), rounds, True)
+    for key in ("boot_run_retire_us", "syscall_exits"):
+        report[key] = first[key] + last[key]
+    for key in ("peak_checkpoint_bytes", "peak_reserved_bytes"):
+        report[key] = max(first[key], last[key])
+    report["durable_syscall_exits"] += last["durable_syscall_exits"]
+    report["reference"] = REVISION
+    report["order"] = ["cellar", "wasmkernel", "wasmkernel", "cellar"]
+    report["wasmkernel_samples_us"] = samples
+    report["cellar_us"] = summarize(report["boot_run_retire_us"], rounds * 2)
+    report["wasmkernel_us"] = summarize(samples, rounds * 2)
+    report["relative_to_wasmkernel"] = {
+        key: value / report["wasmkernel_us"][key] for key, value in report["cellar_us"].items()
+    }
+    return report
 
 
 def main():
@@ -69,32 +132,25 @@ def main():
         plist.write_bytes(plistlib.dumps({"com.apple.security.hypervisor": True}))
         subprocess.run(["codesign", "--force", "--entitlements", plist, "-s", "-", binary], check=True)
 
-        def run(rounds, expected_hit):
-            out = subprocess.check_output(
-                [binary, kernel, str(rounds), root / "cellar-cache"], timeout=240)
-            report = json.loads(out)
-            exits = report["syscall_exits"]
-            if (report["engine"] != "hvf" or len(exits) != rounds or
-                    not all(type(n) is int and n > 0 for n in exits)):
-                raise ValueError("missing hardware exits")
-            if report["cache_hit"] is not expected_hit or report["peak_reserved_bytes"] != 288 << 20:
-                raise ValueError("unexpected compiled cache or reservation")
-            return report
+        def run(rounds):
+            return json.loads(subprocess.check_output(
+                [binary, kernel, str(rounds), root / "cellar-cache"], timeout=240))
 
-        # A fresh process must exercise the same hardware path on a cache hit.
-        cold = run(2, False)
-        report = run(args.rounds, True)
-        report["uncached_probe_us"] = cold["boot_run_retire_us"]
-        report["cellar_us"] = summarize(report["boot_run_retire_us"], args.rounds)
+        peer = None
         if args.reference:
             other = root / "reference"
             shutil.copy(reference(args.reference.resolve()), other)
             subprocess.run(["codesign", "--force", "--entitlements", plist, "-s", "-", other], check=True)
-            samples = json.loads(subprocess.check_output(
-                [other, kernel, root / "cache", str(args.rounds)], timeout=240))
-            report["reference"] = REVISION
-            report["wasmkernel_samples_us"] = samples
-            report["wasmkernel_us"] = summarize(samples, args.rounds)
+
+            def peer(rounds):
+                result = subprocess.run([other, kernel, root / "cache", str(rounds)],
+                                        capture_output=True, check=True, timeout=240)
+                return peer_samples(result.stdout, result.stderr, rounds)
+
+        report = campaign(run, peer, args.rounds)
+        report["cellar_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
+        if args.reference:
+            report["wasmkernel_sha256"] = hashlib.sha256(other.read_bytes()).hexdigest()
         print(json.dumps(report))
 
 

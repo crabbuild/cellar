@@ -21,32 +21,28 @@ import {
   ResizablePanelGroup,
 } from "@/components/ui/resizable"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog"
 import { CodeEditor, type CodeEditorHandle } from "@/components/code-editor"
+import { ChangeFailure } from "@/components/change-outcome"
+import { ConfirmDialog } from "@/components/confirm-dialog"
 import { SqlBrowser, type SchemaObject } from "@/components/sql-browser"
 import { isSqlResult, SqlResults } from "@/components/sql-results"
+import { newId } from "@/lib/ids"
 import {
   resourceRequest,
   useResourceAction,
   type ResourceTarget,
 } from "@/lib/resource"
+import { outcomeUnknown } from "@/lib/api"
 import { useSession } from "@/lib/session"
+import { useKept } from "@/lib/workspaces"
 
 type QueryTab = {
   id: string
   name: string
   sql: string
   result?: unknown
-  error?: string
+  /** Why the last statement of this tab failed. */
+  failure?: { error: Error; readonly: boolean }
   runId?: string
 }
 type Run = {
@@ -56,10 +52,18 @@ type Run = {
   readonly: boolean
   at: number
   duration?: number
-  status: "succeeded" | "failed" | "unknown"
+  status: "running" | "succeeded" | "failed" | "unknown"
 }
 const initialSql =
   "SELECT name, type FROM sqlite_schema\nWHERE name NOT GLOB '__sys_*' AND name NOT GLOB 'sqlite_*'\nORDER BY name LIMIT 100;"
+const initialTabs: QueryTab[] = [
+  { id: "query-1", name: "Query 1", sql: initialSql },
+]
+const noRuns: Run[] = []
+const unsentSql = (tabs: QueryTab[]) =>
+  tabs.some(({ sql }) => sql.trim() && sql !== initialSql)
+    ? "The SQL workbench has statements in its tabs."
+    : null
 const schemaSql =
   "SELECT name, type, sql FROM sqlite_schema WHERE name NOT GLOB '__sys_*' AND name NOT GLOB 'sqlite_*' ORDER BY name LIMIT 100;\nSELECT m.name, p.name, p.type, p.pk FROM (SELECT name FROM sqlite_schema WHERE type IN ('table','view') AND name NOT GLOB '__sys_*' AND name NOT GLOB 'sqlite_*' ORDER BY name LIMIT 100) AS m JOIN pragma_table_info(m.name) AS p ORDER BY m.name, p.cid LIMIT 1000;"
 
@@ -74,20 +78,20 @@ export default function SqlWorkbench({
 }) {
   const [target] = useState(currentTarget)
   const targetChanged = currentTarget.identity !== target.identity
-  const { token } = useSession()
-  const [tabs, setTabs] = useState<QueryTab[]>([
-    { id: "query-1", name: "Query 1", sql: initialSql },
-  ])
-  const [active, setActive] = useState("query-1")
+  const { token, workspaces } = useSession()
+  const kept = JSON.stringify(["sql", target])
+  const [tabs, setTabs] = useKept(`${kept} tabs`, initialTabs, unsentSql)
+  const [active, setActive] = useKept(`${kept} active`, initialTabs[0].id)
+  const [opened, setOpened] = useKept(`${kept} opened`, 1)
+  const [history, setHistory] = useKept(`${kept} history`, noRuns)
+  // Coming back always starts without write access.
   const [mode, setMode] = useState("read")
-  const [history, setHistory] = useState<Run[]>([])
   const [historyOpen, setHistoryOpen] = useState(false)
   const [confirmation, setConfirmation] = useState<{
     tab: string
     sql: string
   } | null>(null)
   const editor = useRef<CodeEditorHandle>(null)
-  const sequence = useRef(1)
   const running = useRef(false)
   const action = useResourceAction(target)
   const current = tabs.find((tab) => tab.id === active) ?? tabs[0]
@@ -141,21 +145,38 @@ export default function SqlWorkbench({
       ),
     [schemaQuery.data]
   )
+  const busy = history.some(({ status }) => status === "running")
+  /** The keyboard and the browser beside the editor can ask while a statement runs. */
+  const occupied = () => {
+    if (!running.current && !busy) return false
+    toast.info("Another statement is still running. Run this one when it ends.")
+    return true
+  }
   const run = async (tab: string, sql: string, readonly: boolean) => {
     if (
-      running.current ||
       targetChanged ||
       !sql.trim() ||
-      !(readonly ? canRead : canRead && canWrite)
+      !(readonly ? canRead : canRead && canWrite) ||
+      occupied()
     )
       return
     running.current = true
-    const id = crypto.randomUUID()
+    const id = newId()
     const at = Date.now()
+    const settle = (outcome: Partial<Run>) =>
+      setHistory((items) =>
+        items.map((item) => (item.id === id ? { ...item, ...outcome } : item))
+      )
     setTabs((tabs) =>
       tabs.map((item) =>
-        item.id === tab ? { ...item, error: undefined } : item
+        item.id === tab ? { ...item, failure: undefined } : item
       )
+    )
+    setHistory((items) =>
+      [
+        { id, tab, sql, readonly, at, status: "running" } satisfies Run,
+        ...items,
+      ].slice(0, 40)
     )
     try {
       const reply = await action.mutateAsync({ action: "sql", sql, readonly })
@@ -168,56 +189,34 @@ export default function SqlWorkbench({
           item.id === tab ? { ...item, result: reply.result, runId: id } : item
         )
       )
-      setHistory((items) =>
-        [
-          {
-            id,
-            tab,
-            sql,
-            readonly,
-            at,
-            status: "succeeded",
-            duration: isSqlResult(reply.result)
-              ? reply.result.duration
-              : undefined,
-          } satisfies Run,
-          ...items,
-        ].slice(0, 40)
-      )
-      if (!readonly) {
-        toast.success("SQL changes applied")
+      settle({
+        status: "succeeded",
+        duration: isSqlResult(reply.result) ? reply.result.duration : undefined,
+      })
+      // The operator can be on another database's page by now.
+      if (!readonly && workspaces.open) {
+        toast.success(
+          `SQL changes applied to ${target.application} / ${target.binding} in fleet ${target.fleet}`
+        )
         void schemaQuery.refetch()
       }
-    } catch (error) {
-      const message =
-        error instanceof Error
-          ? error.message
-          : "Query did not return a result."
+    } catch (thrown) {
+      const error = thrown as Error
       setTabs((tabs) =>
         tabs.map((item) =>
-          item.id === tab ? { ...item, error: message } : item
+          item.id === tab ? { ...item, failure: { error, readonly } } : item
         )
       )
-      setHistory((items) =>
-        [
-          {
-            id,
-            tab,
-            sql,
-            readonly,
-            at,
-            status: readonly ? "failed" : "unknown",
-          } satisfies Run,
-          ...items,
-        ].slice(0, 40)
-      )
+      settle({
+        status: !readonly && outcomeUnknown(error) ? "unknown" : "failed",
+      })
     } finally {
       running.current = false
     }
   }
   const requestRun = (query: string) => {
     if (mode === "read") void run(current.id, query, true)
-    else setConfirmation({ tab: current.id, sql: query })
+    else if (!occupied()) setConfirmation({ tab: current.id, sql: query })
   }
   const createTab = (name?: string, sql = "", execute = false) => {
     if (tabs.length >= 10) {
@@ -226,7 +225,8 @@ export default function SqlWorkbench({
       )
       return
     }
-    const number = ++sequence.current
+    const number = opened + 1
+    setOpened(number)
     const id = `query-${number}`
     setTabs((tabs) => [...tabs, { id, name: name ?? `Query ${number}`, sql }])
     setActive(id)
@@ -284,7 +284,7 @@ export default function SqlWorkbench({
             variant="ghost"
             size="icon-sm"
             aria-label={`Close ${current.name}`}
-            disabled={tabs.length === 1 || action.isPending}
+            disabled={tabs.length === 1 || busy}
             onClick={() => {
               const remaining = tabs.filter((tab) => tab.id !== active)
               setTabs(remaining)
@@ -313,7 +313,7 @@ export default function SqlWorkbench({
           <Button
             size="sm"
             disabled={
-              action.isPending ||
+              busy ||
               targetChanged ||
               !current.sql.trim() ||
               !(mode === "read" ? canRead : canRead && canWrite)
@@ -321,17 +321,12 @@ export default function SqlWorkbench({
             onClick={() => requestRun(editor.current?.query() ?? current.sql)}
           >
             <Play data-icon="inline-start" />
-            {action.isPending ? "Running…" : "Run statement"}
+            {busy ? "Running…" : "Run statement"}
           </Button>
           <Button
             size="sm"
             variant="outline"
-            disabled={
-              !canRead ||
-              targetChanged ||
-              action.isPending ||
-              !current.sql.trim()
-            }
+            disabled={!canRead || targetChanged || busy || !current.sql.trim()}
             onClick={() => {
               const query = editor.current?.query() ?? current.sql
               void run(current.id, `EXPLAIN QUERY PLAN ${query}`, true)
@@ -383,17 +378,16 @@ export default function SqlWorkbench({
             />
             <ResizablePanel minSize={160}>
               <div className="query-results-pane" aria-label="Query results">
-                {current.error ? (
+                {!current.failure ? null : current.failure.readonly ? (
                   <Alert variant="destructive">
-                    <AlertTitle>Query did not return success</AlertTitle>
+                    <AlertTitle>The query failed</AlertTitle>
                     <AlertDescription>
-                      {current.error}
-                      {mode === "write"
-                        ? " Inspect Operations before retrying a write; its outcome may be unknown."
-                        : ""}
+                      {current.failure.error.message}
                     </AlertDescription>
                   </Alert>
-                ) : null}
+                ) : (
+                  <ChangeFailure error={current.failure.error} />
+                )}
                 {current.result ? (
                   <SqlResults key={current.runId} value={current.result} />
                 ) : (
@@ -424,15 +418,19 @@ export default function SqlWorkbench({
               <Button
                 size="sm"
                 variant="ghost"
-                onClick={() => setHistory([])}
+                onClick={() =>
+                  setHistory((runs) =>
+                    runs.filter(({ status }) => status === "running")
+                  )
+                }
                 disabled={!history.length}
               >
                 Clear history
               </Button>
             </div>
             <p className="workspace-caption">
-              Last 40 runs in this workspace. Cleared when the page reloads or
-              you disconnect.
+              Last 40 runs in this workspace. Your tabs and this history stay
+              while you move between pages. A reload or signing out clears them.
             </p>
             {history.length ? (
               <ol>
@@ -466,35 +464,29 @@ export default function SqlWorkbench({
           </section>
         ) : null}
       </div>
-      <AlertDialog
+      <ConfirmDialog
         open={confirmation !== null}
-        onOpenChange={(open) => {
-          if (!open) setConfirmation(null)
+        onClose={() => setConfirmation(null)}
+        title="Execute SQL"
+        description="The database applies this at once, and a change to its data cannot be undone from here."
+        facts={[
+          ["Database", `${target.application} / ${target.binding}`],
+          ["Identity", target.identity],
+        ]}
+        confirm="Confirm operation"
+        onConfirm={() => {
+          if (confirmation) void run(confirmation.tab, confirmation.sql, false)
+          setConfirmation(null)
         }}
       >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Execute SQL</AlertDialogTitle>
-            <AlertDialogDescription>
-              Fleet: {target.fleet} · {target.application} / {target.binding}.
-              Review the selected SQL before applying changes.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <pre className="query-confirmation">{confirmation?.sql}</pre>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              onClick={() => {
-                if (confirmation)
-                  void run(confirmation.tab, confirmation.sql, false)
-                setConfirmation(null)
-              }}
-            >
-              Confirm operation
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+        <pre
+          className="query-confirmation"
+          tabIndex={0}
+          aria-label="SQL to run"
+        >
+          {confirmation?.sql}
+        </pre>
+      </ConfirmDialog>
     </section>
   )
 }

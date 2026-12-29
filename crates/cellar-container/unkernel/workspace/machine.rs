@@ -4,10 +4,14 @@ use super::{
     checkpoint::{self, Commit},
     Base, Batch, Completed, Workspace,
 };
-use crate::unkernel::{gateway, job::LIMITS, wasm::Boot, JobGuest, Run, Session, Unkernel};
+use crate::unkernel::{
+    gateway,
+    job::{file_input, LIMITS},
+    wasm::Boot,
+    JobGuest, Run, Session, Unkernel,
+};
 use crate::{Adapter, Operation};
 use anyhow::{Context as _, Result};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellar::{
     asyncrt,
     sdk::{CellIdentity, Context, Storage},
@@ -184,7 +188,7 @@ impl Workspace {
                 .execute(
                     context,
                     Operation::WriteFile,
-                    json!({"path":path,"data":STANDARD.encode(data),"mode":0o600}),
+                    file_input(path, data),
                     &LIMITS,
                 )
                 .await?;
@@ -221,6 +225,16 @@ impl Workspace {
         }
         authority.before_effect(context).await?;
         self.head.check(db)?;
+        Ok((output, Some(self.capture(context, &guest, base).await?)))
+    }
+
+    pub(super) async fn capture(
+        &self,
+        context: &Context,
+        guest: &JobGuest,
+        base: Option<Arc<Base>>,
+    ) -> Result<Commit> {
+        let authority = context.container_provider_authority()?;
         let start = asyncrt::instant();
         let snapshot = guest
             .run
@@ -235,8 +249,6 @@ impl Workspace {
             read_bytes: snapshot.memory.read_bytes,
             reused_bytes: snapshot.memory.reused_bytes,
         };
-        let commit =
-            checkpoint::seal(&self.provider.host.config, context, snapshot, stats, base).await?;
-        Ok((output, Some(commit)))
+        checkpoint::seal(&self.provider.host.config, context, snapshot, stats, base).await
     }
 }

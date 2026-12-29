@@ -18,7 +18,8 @@ pub struct CellGroupCheckpointPolicy {
     /// Entries since the persisted checkpoint (birth index before the first).
     /// Select before a successor apply, after a root write or when archive
     /// verification catches up. A final suffix shorter than this interval is
-    /// retained, unless the log fills half of its retention bank first.
+    /// retained, unless the log first fills half of its retention bank or of
+    /// its reserve for elections.
     pub interval_entries: u64,
     /// Node-wide captures, admissions and pending syncs combined.
     pub max_parallel: usize,
@@ -52,7 +53,8 @@ impl Config {
     }
 }
 
-/// Part of a log bank that makes a checkpoint due before its interval.
+/// Part of a log bank, or of the reserve for elections, that makes a checkpoint
+/// due before its interval.
 const LOG_SHARE: usize = 2;
 
 struct Entry {
@@ -79,7 +81,8 @@ pub(super) enum Start {
 
 /// Whether a cut at `index` is worth a checkpoint. An interval longer than the
 /// retained log may grow would otherwise never come due: admission refuses the
-/// very entries that should reach it.
+/// very entries that should reach it. A quiet group would not reach it either,
+/// while each leader change uses up more of its reserve for elections.
 fn due(
     group: &GroupLog<GroupHistory>,
     policy: CellGroupCheckpointPolicy,
@@ -87,11 +90,13 @@ fn due(
     previous: u64,
 ) -> Result<bool, RuntimeError> {
     let released = index.saturating_sub(previous);
-    Ok(released >= policy.interval_entries
-        || (released != 0
-            && group
-                .log_retention()
-                .map_or(Ok(false), |retention| retention.filled(LOG_SHARE))?))
+    if released == 0 || released >= policy.interval_entries {
+        return Ok(released != 0);
+    }
+    let Some(log) = group.log_retention() else {
+        return Ok(false);
+    };
+    Ok(log.filled(LOG_SHARE)? || log.elections_filled(LOG_SHARE)?)
 }
 
 type Captured = (GroupHistory, Result<Capture, CellGroupControllerError>);

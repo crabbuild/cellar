@@ -230,6 +230,49 @@ async fn execute(options: &options::Options) -> Result<Value> {
         Action::NodeCapacity(node, request, activate) => {
             nodes::capacity(&client, node, request, *activate).await
         }
+        Action::Discovery(verb, cursor, limit) => {
+            let mut page = client
+                .get::<crate::raft::hosting::RaftDiscoveryPage>(
+                    "discovery",
+                    cursor.as_deref(),
+                    Some(*limit),
+                    timeout,
+                )
+                .await?;
+            check_catalog(options.catalog_id.as_deref(), &page.catalog_id)?;
+            if page.observed_revision == 0
+                || page.generation == 0
+                || page.partition >= page.partitions
+                || (page.partitions == 1 && page.remote_participants != 0)
+                || page.members.len() > *limit
+                || page.observed_peers > page.eligible_peers
+            {
+                return Err(unavailable());
+            }
+            if verb != "members" {
+                page.members.clear();
+                page.next_cursor = None;
+            }
+            let mut value = serde_json::to_value(&page).map_err(|_| unavailable())?;
+            if verb == "diagnose" {
+                value["recommendation"] = serde_json::Value::from(page.recommendation());
+            }
+            Ok(value)
+        }
+        Action::ReviewHold(request) => {
+            let receipt = client
+                .post::<crate::fleet::management::RaftFleetAutomationReceipt>(
+                    "automation-hold/review",
+                    request,
+                )
+                .await?;
+            if receipt.request != *request
+                || receipt.applied_revision != request.expected_revision + 1
+            {
+                return Err(unavailable());
+            }
+            serde_json::to_value(receipt).map_err(|_| unavailable())
+        }
         Action::Status => {
             let view = client
                 .get::<RaftFleetStatus>("status", None, None, timeout)

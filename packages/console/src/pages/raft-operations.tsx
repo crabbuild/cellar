@@ -29,15 +29,22 @@ import {
   Refresh,
   Status,
 } from "@/components/console-ui"
-import { RaftAction } from "@/components/raft-action"
 import {
-  newId,
+  RaftAction,
+  RaftRead,
+  RaftRequests,
+  RaftUnsettled,
+} from "@/components/raft-action"
+import { newId } from "@/lib/ids"
+import {
+  catalogFact,
   short,
   useRaft,
   type RaftInventory,
   type RaftOperation,
   type RaftStatus,
 } from "@/lib/raft"
+import { useKept } from "@/lib/workspaces"
 import { range } from "@/pages/raft-topology"
 
 const lookups = {
@@ -68,6 +75,14 @@ const transitionSteps = [
 
 export default function RaftOperations() {
   const { fleet = "" } = useParams()
+  return (
+    <RaftRequests fleet={fleet}>
+      <FleetWork fleet={fleet} />
+    </RaftRequests>
+  )
+}
+
+function FleetWork({ fleet }: { fleet: string }) {
   const status = useRaft<RaftStatus>(fleet, "/status")
   const inventory = useRaft<RaftInventory>(fleet, "/inventory?limit=1024")
   const data = inventory.data
@@ -85,9 +100,10 @@ export default function RaftOperations() {
           busy={status.isFetching || inventory.isFetching}
         />
       </PageHeading>
-      <Feedback loading={status.isPending} error={status.error}>
+      <RaftUnsettled />
+      <Feedback query={status}>
         {status.data ? (
-          <TopologyStatus fleet={fleet} status={status.data} inventory={data} />
+          <TopologyStatus status={status.data} inventory={data} />
         ) : null}
       </Feedback>
       <LookupCard fleet={fleet} />
@@ -125,14 +141,13 @@ function OperationSummary({ value }: { value: RaftOperation }) {
 }
 
 function TopologyStatus({
-  fleet,
   status,
   inventory,
 }: {
-  fleet: string
   status: RaftStatus
   inventory?: RaftInventory
 }) {
+  const hold = status.automation_hold
   const active = inventory?.nodes.filter((n) => n.state === "Active") ?? []
   return (
     <Card>
@@ -145,18 +160,61 @@ function TopologyStatus({
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-5">
+        {hold ? (
+          <section className="space-y-2">
+            <Status label="Automation paused" tone="warning" />
+            <p className="text-sm">
+              Hold <code className="break-all">{hold.hold_id}</code> raised at
+              revision {hold.raised_revision} by {short(hold.observer)}. New
+              automatic isolation and elective placement are paused. Existing
+              repairs retain their authority.
+            </p>
+            <ul className="space-y-1 font-mono text-xs break-all">
+              {hold.failures.map((peer) => (
+                <li key={peer.node}>
+                  Node {peer.node} · boot {peer.boot} · epoch {peer.epoch} ·
+                  process {peer.process}
+                </li>
+              ))}
+            </ul>
+            {hold.reviewed_revision === null ? (
+              <RaftAction
+                label="Review hold"
+                title="Confirm investigation of both failures"
+                description="Check platform isolation and quorum status first. Review starts a five-minute health check. It cannot restore a majority or release the hold by itself."
+                permission="fleet_topology"
+                path="/automation-hold/review"
+                facts={[["Hold", hold.hold_id], catalogFact(status)]}
+                template={() => ({
+                  catalog_id: status.catalog_id,
+                  request_id: newId(),
+                  hold_id: hold.hold_id,
+                  expected_revision: status.observed_revision,
+                })}
+              />
+            ) : (
+              <p className="text-sm">
+                Reviewed at revision {hold.reviewed_revision}. Waiting for five
+                minutes of verified health across all active peers.
+              </p>
+            )}
+          </section>
+        ) : null}
         {status.active ? (
           <section className="space-y-2">
             <h3 className="text-sm font-medium">Active operation</h3>
             <OperationSummary value={status.active} />
             <RaftAction
-              fleet={fleet}
               label="Cancel operation"
               icon={<Ban data-icon="inline-start" />}
               title="Cancel topology operation"
               description="Stop admitting new movements. Movements already admitted settle before the operation reports cancelled."
               permission="fleet_cancel"
               path={`/operations/${status.active.operation_id}/cancel`}
+              facts={[
+                ["Operation", status.active.operation_id],
+                catalogFact(status),
+              ]}
               destructive
               template={() => ({
                 catalog_id: status.catalog_id,
@@ -168,7 +226,11 @@ function TopologyStatus({
         ) : (
           <Nothing
             title="No active topology operation"
-            description="Placement is idle. Begin an operation to rebalance across a keep set of at least four active nodes."
+            description={
+              hold
+                ? "Wait for the catalog to release the hold before starting a rebalance."
+                : "Begin an operation to rebalance across a keep set of at least four active nodes."
+            }
           />
         )}
         {status.placement && !status.active ? (
@@ -178,15 +240,15 @@ function TopologyStatus({
           </section>
         ) : null}
         <RaftAction
-          fleet={fleet}
           label="Begin topology operation"
           icon={<Play data-icon="inline-start" />}
           variant="default"
           title="Begin topology operation"
-          description="Rebalance replicas onto the keep set. The keep set needs 4–64 distinct active nodes; policy revision must increase."
+          description="Rebalance replicas onto the keep set. The keep set needs 4–1,024 distinct active nodes and a higher policy revision."
           permission="fleet_topology"
           path="/operations"
-          disabled={Boolean(status.active)}
+          facts={[catalogFact(status)]}
+          disabled={Boolean(status.active || hold)}
           template={() => ({
             catalog_id: status.catalog_id,
             operation_id: newId(),
@@ -209,7 +271,10 @@ function LookupCard({ fleet }: { fleet: string }) {
   const [kind, setKind] = useState<Lookup>("operation")
   const [id, setId] = useState("")
   const [path, setPath] = useState<string | null>(null)
-  const result = useRaft<unknown>(fleet, path ?? "", Boolean(path))
+  const result = useRaft<unknown>(fleet, path ?? "", {
+    enabled: Boolean(path),
+    live: true,
+  })
   return (
     <Card>
       <CardHeader>
@@ -260,7 +325,7 @@ function LookupCard({ fleet }: { fleet: string }) {
           </FieldGroup>
         </form>
         {path ? (
-          <Feedback loading={result.isPending} error={result.error}>
+          <Feedback query={result}>
             {result.data !== undefined ? (
               <JsonView value={result.data} />
             ) : null}
@@ -270,6 +335,11 @@ function LookupCard({ fleet }: { fleet: string }) {
     </Card>
   )
 }
+
+/** Plans that later steps have to repeat word for word, by the operation that they
+ * belong to. */
+type Plans = Record<string, unknown>
+const noPlans: Plans = {}
 
 function NamespaceWork({
   fleet,
@@ -283,12 +353,25 @@ function NamespaceWork({
   )
   const [group, setGroup] = useState("")
   const [operation, setOperation] = useState("")
+  const [plans, setPlans] = useKept(`raft plans ${fleet}`, noPlans)
   const groups = inventory.groups.filter(
     (g) => g.namespace_id === namespace && g.state === "live"
   )
   const target = groups.find((g) => g.group === group)
   const active = inventory.nodes.filter((n) => n.state === "Active")
   const base = `/namespaces/${namespace}`
+  const cls = inventory.namespaces.find(
+    (n) => n.namespace_id === namespace
+  )?.class
+  const place: [string, string] = ["Namespace", `${cls} (${namespace})`]
+  const facts: [string, string][] = [
+    place,
+    ["Operation", operation],
+    catalogFact(inventory),
+  ]
+  const park = `park ${namespace} ${group} ${operation}`
+  const remember = (operation: string, plan: unknown) =>
+    setPlans((plans) => ({ ...plans, [operation]: plan }))
   const identity = () => ({
     catalog_id: inventory.catalog_id,
     namespace_id: namespace,
@@ -362,30 +445,34 @@ function NamespaceWork({
         <section className="space-y-2">
           <h3 className="text-sm font-medium">First group</h3>
           <div className="flex flex-wrap gap-2">
-            <RaftAction
+            <RaftRead
               fleet={fleet}
               label="Standby"
               icon={<Search data-icon="inline-start" />}
               title="First-group standby"
               description="The standby digest a first-group plan must name."
-              permission="metadata_read"
-              method="GET"
               path={`${base}/first-group/standby`}
+              facts={[place]}
             />
             {(["reserve", "publish", "archive"] as const).map((step) => (
               <RaftAction
                 key={step}
-                fleet={fleet}
                 label={step[0].toUpperCase() + step.slice(1)}
                 icon={<Sprout data-icon="inline-start" />}
                 title={`First group: ${step}`}
                 description={
                   step === "reserve"
-                    ? "Reserve the namespace's first group on three active voters. Keep the complete plan: publish and archive repeat it."
+                    ? "Reserve the namespace's first group on three active voters. Publish and archive repeat this plan. The console remembers it until you reload or sign out, so keep a copy."
                     : "Repeat the reserved plan with a new request ID and the current revision."
                 }
                 permission="fleet_topology"
                 path={`${base}/first-group/${step}`}
+                facts={[place, catalogFact(inventory)]}
+                onAccepted={
+                  step === "reserve"
+                    ? (plan) => remember(`first group ${namespace}`, plan)
+                    : undefined
+                }
                 template={() => {
                   const plan = {
                     catalog_id: inventory.catalog_id,
@@ -406,7 +493,7 @@ function NamespaceWork({
                   return step === "reserve"
                     ? plan
                     : {
-                        plan,
+                        plan: plans[`first group ${namespace}`] ?? plan,
                         request_id: newId(),
                         expected_revision: inventory.observed_revision,
                       }
@@ -428,23 +515,30 @@ function NamespaceWork({
               ).map(([action, Icon, permission]) => (
                 <RaftAction
                   key={action}
-                  fleet={fleet}
                   label={action[0].toUpperCase() + action.slice(1)}
                   icon={<Icon data-icon="inline-start" />}
                   title={`Group ${short(target.group)}: ${action}`}
-                  description="Parking archives an idle group and releases its replicas; waking restores it from the archive."
+                  description="Parking archives an idle group and releases its replicas; waking restores it from the archive. Status and wake need the exact plan of the park, from the same user. The console remembers it until you reload or sign out, so keep a copy."
                   permission={permission}
                   path={`${base}/parks/${operation}/${action}`}
+                  facts={[
+                    ["Group", `${target.group} ${range(target)}`],
+                    ...facts,
+                  ]}
+                  reads={action === "status"}
+                  onAccepted={(plan) => remember(park, plan)}
                   disabled={!operation}
-                  template={() => ({
-                    ...identity(),
-                    group: {
-                      group_id: target.group,
-                      incarnation_id: target.incarnation,
-                    },
-                    settlement_request_id: newId(),
-                    expected_revision: inventory.observed_revision,
-                  })}
+                  template={() =>
+                    (action !== "park" && plans[park]) || {
+                      ...identity(),
+                      group: {
+                        group_id: target.group,
+                        incarnation_id: target.incarnation,
+                      },
+                      settlement_request_id: newId(),
+                      expected_revision: inventory.observed_revision,
+                    }
+                  }
                 />
               ))}
             </div>
@@ -462,37 +556,35 @@ function NamespaceWork({
             transition status.
           </p>
           <div className="flex flex-wrap gap-2">
-            <RaftAction
+            <RaftRead
               fleet={fleet}
               label="Transition basis"
               icon={<Search data-icon="inline-start" />}
               title="Transition basis"
               description="The directory digest and groups a new transition must name."
-              permission="metadata_read"
-              method="GET"
               path={`${base}/transition-basis`}
+              facts={[place]}
             />
-            <RaftAction
+            <RaftRead
               fleet={fleet}
               label="Transition status"
               icon={<Search data-icon="inline-start" />}
               title="Transition status"
               description="Progress of the named transition."
-              permission="metadata_read"
-              method="GET"
               path={`${base}/transitions/${operation}`}
+              facts={[place, ["Operation", operation]]}
               disabled={!operation}
             />
             {transitionSteps.map((step) => (
               <RaftAction
                 key={step}
-                fleet={fleet}
                 label={step}
                 icon={<Workflow data-icon="inline-start" />}
                 title={`Transition step: ${step}`}
                 description="Complete the step-specific fields before submitting."
                 permission="fleet_topology"
                 path={`${base}/transitions/${operation}/${step}`}
+                facts={facts}
                 disabled={!operation}
                 template={() => ({
                   ...identity(),

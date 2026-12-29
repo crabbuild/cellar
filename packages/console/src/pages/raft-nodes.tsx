@@ -1,7 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-import { useState } from "react"
-import { useParams } from "react-router-dom"
+import { useEffect, useRef } from "react"
+import { useParams, useSearchParams } from "react-router-dom"
 import {
   Ban,
   CheckCheck,
@@ -14,6 +14,7 @@ import {
   Trash2,
   Wrench,
 } from "lucide-react"
+import { Button } from "@/components/ui/button"
 import {
   Card,
   CardAction,
@@ -38,9 +39,15 @@ import {
   Refresh,
   Status,
 } from "@/components/console-ui"
-import { RaftAction } from "@/components/raft-action"
 import {
-  newId,
+  RaftAction,
+  RaftRead,
+  RaftRequests,
+  RaftUnsettled,
+} from "@/components/raft-action"
+import { newId } from "@/lib/ids"
+import {
+  catalogFact,
   nodeTone,
   short,
   useRaft,
@@ -50,8 +57,17 @@ import {
 
 export default function RaftNodes() {
   const { fleet = "" } = useParams()
+  return (
+    <RaftRequests fleet={fleet}>
+      <EnrolledNodes fleet={fleet} />
+    </RaftRequests>
+  )
+}
+
+function EnrolledNodes({ fleet }: { fleet: string }) {
   const inventory = useRaft<RaftInventory>(fleet, "/inventory?limit=1024")
-  const [selected, setSelected] = useState<string | null>(null)
+  const [search, setSearch] = useSearchParams()
+  const selected = search.get("node")
   const data = inventory.data
   const node = data?.nodes.find((n) => n.node === selected)
   return (
@@ -62,13 +78,14 @@ export default function RaftNodes() {
       >
         {data ? (
           <RaftAction
-            fleet={fleet}
             label="Register node"
             icon={<Plus data-icon="inline-start" />}
             title="Register a node"
             description="Enrol a trusted host identity. The node must then boot, be qualified with a capacity attestation and be activated before it can hold replicas."
             permission="fleet_register"
+            size="default"
             path="/nodes"
+            facts={[catalogFact(data)]}
             template={() => ({
               catalog_id: data.catalog_id,
               request_id: newId(),
@@ -90,14 +107,15 @@ export default function RaftNodes() {
           busy={inventory.isFetching}
         />
       </PageHeading>
-      <Feedback loading={inventory.isPending} error={inventory.error}>
+      <RaftUnsettled />
+      <Feedback query={inventory}>
         {data ? (
           <Card>
             <CardHeader>
               <CardTitle>Enrolled nodes</CardTitle>
               <CardDescription>
-                Catalog revision {data.observed_revision}. Select a node to
-                inspect it and run lifecycle operations.
+                Catalog revision {data.observed_revision.toLocaleString()}.
+                Select a node to inspect it and run lifecycle operations.
               </CardDescription>
             </CardHeader>
             <CardContent>
@@ -119,23 +137,31 @@ export default function RaftNodes() {
                     {data.nodes.map((n) => (
                       <TableRow
                         key={n.node}
-                        className="cursor-pointer"
                         data-state={
                           selected === n.node ? "selected" : undefined
                         }
-                        onClick={() =>
-                          setSelected(selected === n.node ? null : n.node)
-                        }
                       >
-                        <TableCell className="font-medium">{n.label}</TableCell>
+                        <TableCell>
+                          <Button
+                            variant="link"
+                            className="h-auto p-0"
+                            onClick={() =>
+                              setSearch({ node: n.node }, { replace: true })
+                            }
+                          >
+                            {n.label}
+                          </Button>
+                        </TableCell>
                         <TableCell className="font-mono text-xs">
                           {short(n.node)}
                         </TableCell>
                         <TableCell>
-                          <Status label={n.state} tone={nodeTone(n.state)} />
-                          {n.isolated ? (
-                            <Status label="Isolated" tone="error" />
-                          ) : null}
+                          <div className="flex flex-wrap gap-1">
+                            <Status label={n.state} tone={nodeTone(n.state)} />
+                            {n.isolated ? (
+                              <Status label="Isolated" tone="error" />
+                            ) : null}
+                          </div>
                         </TableCell>
                         <TableCell>{n.epoch}</TableCell>
                         <TableCell>{n.voters}</TableCell>
@@ -158,10 +184,10 @@ export default function RaftNodes() {
         ) : null}
         {data && node ? (
           <NodeControls
+            key={node.node}
             fleet={fleet}
             node={node}
-            catalog={data.catalog_id}
-            revision={data.observed_revision}
+            inventory={data}
           />
         ) : null}
       </Feedback>
@@ -172,29 +198,45 @@ export default function RaftNodes() {
 function NodeControls({
   fleet,
   node,
-  catalog,
-  revision,
+  inventory,
 }: {
   fleet: string
   node: RaftNode
-  catalog: string
-  revision: number
+  inventory: RaftInventory
 }) {
+  const card = useRef<HTMLDivElement>(null)
+  // It opens below a list that can be long.
+  useEffect(() => {
+    card.current?.scrollIntoView({ block: "nearest" })
+    card.current?.focus({ preventScroll: true })
+  }, [])
   const path = (suffix: string) => `/nodes/${node.node}${suffix}`
+  const facts: [string, string][] = [
+    ["Node", `${node.label} (${node.node})`],
+    ["Process", node.process ?? "No boot"],
+    ["State", node.state],
+    catalogFact(inventory),
+  ]
   const operation = (operation_id = node.operation ?? newId()) => ({
-    catalog_id: catalog,
+    catalog_id: inventory.catalog_id,
     operation_id,
     request_id: newId(),
-    expected_revision: revision,
+    expected_revision: inventory.observed_revision,
   })
   const capacity = () => ({
-    catalog_id: catalog,
+    catalog_id: inventory.catalog_id,
     request_id: newId(),
-    expected_revision: revision,
+    expected_revision: inventory.observed_revision,
     attestation: "Paste the capacity attestation JSON for this exact boot",
   })
   return (
-    <Card>
+    <Card
+      ref={card}
+      role="region"
+      aria-label={node.label}
+      tabIndex={-1}
+      className="arrival"
+    >
       <CardHeader>
         <CardTitle>{node.label}</CardTitle>
         <CardDescription>
@@ -203,15 +245,14 @@ function NodeControls({
           different topology.
         </CardDescription>
         <CardAction>
-          <RaftAction
+          <RaftRead
             fleet={fleet}
             label="Inspect"
             icon={<Search data-icon="inline-start" />}
             title={`Node ${node.label}`}
             description="Rooted descriptor, state and the capacity attested for its current boot."
-            permission="metadata_read"
-            method="GET"
             path={path("")}
+            facts={facts}
           />
         </CardAction>
       </CardHeader>
@@ -235,24 +276,24 @@ function NodeControls({
           <h3 className="text-sm font-medium">Capacity</h3>
           <div className="flex flex-wrap gap-2">
             <RaftAction
-              fleet={fleet}
               label="Qualify"
               icon={<ShieldCheck data-icon="inline-start" />}
               title="Qualify node capacity"
               description="Record a capacity attestation for the node's current boot. A ready node is qualified but receives no replicas."
               permission="fleet_capacity"
               path={path("/qualify")}
+              facts={facts}
               template={capacity}
               disabled={!node.process}
             />
             <RaftAction
-              fleet={fleet}
               label="Activate"
               icon={<CheckCheck data-icon="inline-start" />}
               title="Activate node"
               description="Admit the node to receive replicas and leadership. Supply the same attestation used to qualify this boot."
               permission="fleet_capacity"
               path={path("/activate")}
+              facts={facts}
               template={capacity}
               disabled={!node.process}
             />
@@ -262,13 +303,13 @@ function NodeControls({
           <h3 className="text-sm font-medium">Maintenance</h3>
           <div className="flex flex-wrap gap-2">
             <RaftAction
-              fleet={fleet}
               label="Prepare maintenance"
               icon={<Wrench data-icon="inline-start" />}
               title="Prepare planned maintenance"
               description="Move leadership away and fence this exact process for a planned restart. Pending births finish or cancel as chosen."
               permission="fleet_maintenance"
               path={path("/prepare-maintenance")}
+              facts={facts}
               template={() => ({
                 operation: operation(newId()),
                 expected_process: node.process,
@@ -278,7 +319,6 @@ function NodeControls({
               disabled={!node.process}
             />
             <RaftAction
-              fleet={fleet}
               label="Maintenance step"
               icon={<CirclePower data-icon="inline-start" />}
               title="Advance maintenance"
@@ -291,6 +331,7 @@ function NodeControls({
               }
               permission="fleet_maintenance"
               path={path("/maintenance-actions")}
+              facts={facts}
               template={() => ({
                 action: "stop",
                 operation: operation(),
@@ -300,13 +341,13 @@ function NodeControls({
               disabled={!node.operation}
             />
             <RaftAction
-              fleet={fleet}
               label="Cancel maintenance"
               icon={<Ban data-icon="inline-start" />}
               title="Cancel maintenance"
               description="Cancel the planned maintenance fence. Use the fence ID from the maintenance status."
               permission="fleet_cancel"
               path={path("/cancel-maintenance")}
+              facts={facts}
               template={() => ({ operation: operation(), fence_id: "" })}
               disabled={!node.operation}
             />
@@ -316,25 +357,25 @@ function NodeControls({
           <h3 className="text-sm font-medium">Evacuation and removal</h3>
           <div className="flex flex-wrap gap-2">
             <RaftAction
-              fleet={fleet}
               label="Evacuate"
               icon={<LogOut data-icon="inline-start" />}
               title="Evacuate node"
               description="Exclude this node from placement and move every replica it holds to the remaining active nodes."
               permission="fleet_evacuate"
               path={path("/evacuate")}
+              facts={facts}
               template={() => operation(newId())}
               destructive
               disabled={node.state !== "Active"}
             />
             <RaftAction
-              fleet={fleet}
               label="Cancel evacuation"
               icon={<Ban data-icon="inline-start" />}
               title="Cancel evacuation"
               description="Before finalization neither selector is needed. After it, supply the exact process and child fence ID from the evacuation status."
               permission="fleet_cancel"
               path={path("/cancel-evacuation")}
+              facts={facts}
               template={() => ({
                 operation: operation(),
                 expected_process: null,
@@ -343,24 +384,24 @@ function NodeControls({
               disabled={!node.operation}
             />
             <RaftAction
-              fleet={fleet}
               label="Prepare removal"
               icon={<ShieldCheck data-icon="inline-start" />}
               title="Prepare removal"
               description="Verify that the evacuated node holds no needed replica and finalize it for a guarded stop."
               permission="fleet_remove"
               path={path("/prepare-removal")}
+              facts={facts}
               template={() => operation()}
               disabled={!node.operation}
             />
             <RaftAction
-              fleet={fleet}
               label="Stop"
               icon={<Power data-icon="inline-start" />}
               title="Stop the finalized node"
               description="Stop the exact process shown by the finalization receipt."
               permission="fleet_stop"
               path={path("/stop")}
+              facts={facts}
               template={() => ({
                 operation: operation(),
                 expected_process: node.process,
@@ -369,13 +410,13 @@ function NodeControls({
               disabled={!node.operation}
             />
             <RaftAction
-              fleet={fleet}
               label="Remove"
               icon={<Trash2 data-icon="inline-start" />}
               title="Remove node"
               description="Permanently retire the stopped node's identity. Supply the stop ID from the stop receipt."
               permission="fleet_remove"
               path={path("/remove")}
+              facts={facts}
               template={() => ({ operation: operation(), stop_id: "" })}
               destructive
               disabled={!node.operation}

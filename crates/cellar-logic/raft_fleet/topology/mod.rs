@@ -4,6 +4,7 @@
 //! A preview supplies witnesses, not membership authority or a health lease.
 
 mod balance;
+mod large;
 mod recovery;
 mod schedule;
 mod sparse;
@@ -94,6 +95,7 @@ pub struct NodeRecovery {
     pub failed: CapacityScope,
     /// RF3 restoration using fresh bindings, keeping both healthy voters.
     pub moves: Vec<ReplicaMove>,
+    /// Large-fleet recovery lists only changed targets. Unlisted nodes use the plan peaks.
     pub peaks: Vec<TopologyPeak>,
 }
 
@@ -198,16 +200,20 @@ fn verify(model: &Model<'_>, work: &mut Work) -> Result<TopologyPreview, Topolog
         bindings.extend(voters);
     }
     let mut recovery = Vec::new();
-    for failed in model.nodes.values().copied() {
-        let node = &view.nodes[failed];
-        if node.keep {
-            recovery.push(recovery::find(
-                model,
-                failed,
-                &occupied,
-                &scheduled.retained,
-                work,
-            )?);
+    if view.nodes.len() > 64 {
+        recovery = large::recover(model, &occupied, &scheduled.retained, work)?;
+    } else {
+        for failed in model.nodes.values().copied() {
+            let node = &view.nodes[failed];
+            if node.keep {
+                recovery.push(recovery::find(
+                    model,
+                    failed,
+                    &occupied,
+                    &scheduled.retained,
+                    work,
+                )?);
+            }
         }
     }
     recovery.sort_by_key(|scenario| scenario.failed.node.node);
@@ -237,7 +243,14 @@ impl<'a> Model<'a> {
         targets: Option<&[TopologyTarget]>,
         now_ms: u64,
     ) -> Result<Self, TopologyError> {
-        Self::bounded(view, policy, targets, now_ms, 64, 10_000)
+        Self::bounded(
+            view,
+            policy,
+            targets,
+            now_ms,
+            super::MAX_FLEET_NODES,
+            65_536,
+        )
     }
 
     fn bounded(

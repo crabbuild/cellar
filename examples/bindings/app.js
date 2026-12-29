@@ -1,5 +1,11 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 import { jsonResponse, request, response } from "@cellar/sdk";
+// A lost response may follow a committed write. Only a definite conflict
+// allows a handler to say the change was not applied.
+function isConflict(error) {
+  const failure = error;
+  return failure?.code === "Conflict" && failure.outcome === "not_committed";
+}
 /** Each selected cell gets its own durable count, regardless of binding alias. */
 export class Counter {
   async fetch(req, ctx) {
@@ -27,11 +33,7 @@ export class Counter {
           puts: { count: count + 1 },
         });
       } catch (error) {
-        const failure = error;
-        if (
-          failure.code === "Conflict" &&
-          failure.outcome === "not_committed"
-        ) {
+        if (isConflict(error)) {
           return jsonResponse(
             { error: "concurrent update; increment not applied" },
             { status: 409 },
@@ -56,19 +58,60 @@ export class Counter {
 }
 // The implementation is shared; the configured class gives it separate state.
 export class OtherCounter extends Counter {}
-export const cells = { Counter, OtherCounter };
+function pathOf(req) {
+  return req.url.split("?")[0].replace(/^https?:\/\/[^/]+/, "");
+}
+export class Cart {
+  async fetch(req, ctx) {
+    const snapshot = await ctx.storage.read("items");
+    const items = snapshot.present ? snapshot.value : { book: 0, mug: 0 };
+    if (
+      !items ||
+      typeof items !== "object" ||
+      Array.isArray(items) ||
+      ![items.book, items.mug].every(
+        (n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0,
+      )
+    ) {
+      throw new Error("invalid cart quantities");
+    }
+    if (req.method === "GET") return jsonResponse(items);
+    const item = pathOf(req).split("/").pop();
+    if (item !== "book" && item !== "mug") {
+      return jsonResponse({ error: "unknown item" }, { status: 404 });
+    }
+    const quantity = items[item];
+    if (typeof quantity !== "number" || quantity === Number.MAX_SAFE_INTEGER) {
+      return jsonResponse({ error: "cart limit" }, { status: 409 });
+    }
+    const updated = { ...items, [item]: quantity + 1 };
+    try {
+      await ctx.storage.apply({
+        checks: { items: snapshot },
+        puts: { items: updated },
+      });
+    } catch (error) {
+      if (!isConflict(error)) throw error;
+      return jsonResponse({ error: "cart changed" }, { status: 409 });
+    }
+    await ctx.storage.sync();
+    return jsonResponse(updated);
+  }
+}
+export const cells = { Counter, OtherCounter, Cart };
 /** Resolve an application-approved binding name and forward to its named cell. */
 export async function fetch(req, ctx) {
   if (req.method !== "GET" && req.method !== "POST") {
     return jsonResponse({ error: "use GET or POST" }, { status: 405 });
   }
-  const path = req.url.split("?")[0].replace(/^https?:\/\/[^/]+/, "");
+  const path = pathOf(req);
+  const cart = /^\/carts\/([A-Za-z0-9_-]{1,64})(?:\/(book|mug))?$/.exec(path);
+  if (cart && (req.method === "POST") === Boolean(cart[2])) {
+    return forward(req, ctx, "CARTS", cart[1]);
+  }
   const route = /^\/bindings\/([^/]+)\/([^/]*)$/.exec(path);
   if (!route) {
-    return jsonResponse(
-      { error: "use /bindings/COUNTERS/demo" },
-      { status: 404 },
-    );
+    return jsonResponse({ error: "unknown route" }, { status: 404 });
   }
   const [, binding, name] = route;
   if (!["COUNTERS", "COUNTER_ALIAS", "OTHER_COUNTERS"].includes(binding)) {
@@ -77,6 +120,9 @@ export async function fetch(req, ctx) {
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) {
     return jsonResponse({ error: "invalid cell name" }, { status: 400 });
   }
+  return forward(req, ctx, binding, name);
+}
+async function forward(req, ctx, binding, name) {
   const cell = ctx.cell(binding, name);
   const result = await cell.fetch(
     request(req.url, {

@@ -1,6 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 use super::super::{Config, Runtime, Unkernel};
+use super::domain::{self, Aliases, Domains};
 use crate::Validation;
 use anyhow::{ensure, Context as _, Result};
 use cellar::{asyncrt, sdk::Context};
@@ -23,6 +24,19 @@ pub(super) enum Protocol {
 #[serde(untagged)]
 pub(super) enum Destination {
     Fixed(SocketAddr),
+    Wisp {
+        relay: String,
+        target: SocketAddr,
+    },
+    Inspected {
+        address: SocketAddr,
+        name: String,
+        tls: bool,
+    },
+    Public {
+        fqdn: String,
+        port: u16,
+    },
     Resolved {
         hostname: String,
         port: u16,
@@ -35,7 +49,18 @@ impl Destination {
     // connect, and never treat a failed lookup as a grant for a pinned IP.
     pub(super) async fn endpoint(self) -> io::Result<SocketAddr> {
         let (hostname, port, allowed) = match self {
+            Self::Wisp { .. } => return Err(io::ErrorKind::PermissionDenied.into()),
             Self::Fixed(socket) => return Ok(socket),
+            Self::Inspected { .. } => return Err(io::ErrorKind::PermissionDenied.into()),
+            Self::Public { fqdn, port } => {
+                let lookup = tokio::net::lookup_host((fqdn.as_str(), port));
+                let mut answers = asyncrt::timeout(Duration::from_secs(2), lookup)
+                    .await
+                    .map_err(|_| io::ErrorKind::TimedOut)??;
+                return answers
+                    .find(|s| *s == SocketAddr::new(s.ip(), port) && domain::public(*s))
+                    .ok_or_else(|| io::ErrorKind::PermissionDenied.into());
+            }
             Self::Resolved {
                 hostname,
                 port,
@@ -58,6 +83,7 @@ impl Destination {
 /// guest link. Only explicit transport/port pairs have routes to host sockets.
 #[derive(Clone)]
 pub struct Gateway {
+    domains: Domains,
     hosts: BTreeMap<String, BTreeMap<(Protocol, u16), Destination>>,
     max_flows: usize,
     job_bytes: usize,
@@ -68,6 +94,7 @@ impl Default for Gateway {
     fn default() -> Self {
         Self {
             hosts: BTreeMap::new(),
+            domains: Domains::default(),
             max_flows: 16,
             job_bytes: 16 * 1024 * 1024,
             bytes_per_second: 4 * 1024 * 1024,
@@ -76,6 +103,48 @@ impl Default for Gateway {
 }
 
 impl Gateway {
+    /// Pin a TCP destination and require its exact TLS ClientHello server name.
+    /// The guest remains responsible for authenticating the server. The policy
+    /// cannot inspect encrypted HTTP headers or inner ECH names.
+    pub fn allow_tls_sni(self, name: &str, address: SocketAddr) -> Result<Self> {
+        self.inspected(name, address, true)
+    }
+
+    /// Allow one GET or HEAD with this exact HTTP Host on each connection.
+    /// No body, protocol upgrade, tunnelling or persistent requests.
+    pub fn allow_http_host(self, name: &str, address: SocketAddr) -> Result<Self> {
+        self.inspected(name, address, false)
+    }
+
+    fn inspected(self, name: &str, address: SocketAddr, tls: bool) -> Result<Self> {
+        Self::validate(address)?;
+        let canonical = cellar_egress::Host::parse(name)?;
+        self.insert(
+            name,
+            address.port(),
+            Protocol::Tcp,
+            Destination::Inspected {
+                name: canonical.as_str().into(),
+                address,
+                tls,
+            },
+        )
+    }
+
+    /// Enable a rotating public DNS destination on one TCP port. A leading
+    /// *. grants subdomains only. The host resolver is trusted. For private
+    /// networks, use explicit pins. This cannot enforce HTTP Host or TLS SNI.
+    pub fn allow_public_tcp(mut self, pattern: &str, port: u16) -> Result<Self> {
+        self.domains.insert(pattern, port, Protocol::Tcp)?;
+        Ok(self)
+    }
+
+    /// Like allow_public_tcp, for connected UDP mappings.
+    pub fn allow_public_udp(mut self, pattern: &str, port: u16) -> Result<Self> {
+        self.domains.insert(pattern, port, Protocol::Udp)?;
+        Ok(self)
+    }
+
     /// Permit TCP to this exact IPv4 endpoint via the supplied guest DNS name.
     pub fn allow_tcp(self, name: &str, address: SocketAddrV4) -> Result<Self> {
         self.allow(name, address.into(), Protocol::Tcp)
@@ -147,6 +216,48 @@ impl Gateway {
     fn allow(self, name: &str, address: SocketAddr, protocol: Protocol) -> Result<Self> {
         Self::validate(address)?;
         self.insert(name, address.port(), protocol, Destination::Fixed(address))
+    }
+
+    /// Send only this pinned TCP endpoint via a trusted Wisp v1 relay.
+    pub fn allow_wisp_tcp(self, name: &str, target: SocketAddr, relay: &str) -> Result<Self> {
+        self.via_wisp(name, target, relay, Protocol::Tcp)
+    }
+
+    /// Send only this pinned UDP endpoint via a trusted Wisp v1 relay.
+    pub fn allow_wisp_udp(self, name: &str, target: SocketAddr, relay: &str) -> Result<Self> {
+        self.via_wisp(name, target, relay, Protocol::Udp)
+    }
+
+    fn via_wisp(
+        self,
+        name: &str,
+        target: SocketAddr,
+        relay: &str,
+        protocol: Protocol,
+    ) -> Result<Self> {
+        Self::validate(target)?;
+        let url = url::Url::parse(relay).context(Validation)?;
+        ensure!(
+            relay.len() <= 2048
+                && url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && (url.scheme() == "wss"
+                    || (url.scheme() == "ws"
+                        && matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback()))),
+            Validation
+        );
+        self.insert(
+            name,
+            target.port(),
+            protocol,
+            Destination::Wisp {
+                relay: url.to_string(),
+                target,
+            },
+        )
     }
 
     fn validate(address: SocketAddr) -> Result<()> {
@@ -225,6 +336,7 @@ impl Gateway {
             .collect();
         Ok(serde_json::to_vec(&(
             entries,
+            &self.domains,
             self.max_flows,
             self.job_bytes,
             self.bytes_per_second,
@@ -249,6 +361,7 @@ pub struct NetworkStats {
 
 #[derive(Default)]
 struct Meter {
+    aliases: Aliases,
     stats: NetworkStats,
     window: Option<Instant>,
     bytes: usize,
@@ -257,6 +370,7 @@ struct Meter {
 pub(in crate::unkernel) struct Grant {
     pub(in crate::unkernel) policy: Gateway,
     meter: Mutex<Meter>,
+    pub(super) flushed: tokio::sync::Mutex<NetworkStats>,
     pub(super) revoked: tokio_util::sync::CancellationToken,
 }
 
@@ -269,14 +383,10 @@ impl Config {
                 && scope
                     .split_once(':')
                     .is_some_and(|(class, id)| class == self.class && !id.is_empty())
-                && !policy.hosts.is_empty(),
+                && (!policy.hosts.is_empty() || !policy.domains.is_empty()),
             Validation
         );
-        let grant = Grant {
-            policy,
-            meter: Mutex::default(),
-            revoked: Default::default(),
-        };
+        let grant = Grant::new(policy);
         ensure!(
             self.gateways.insert(scope.into(), grant).is_none(),
             Validation
@@ -321,6 +431,53 @@ impl Drop for Slot<'_> {
 }
 
 impl Grant {
+    pub(super) fn new(policy: Gateway) -> Self {
+        Self {
+            policy,
+            meter: Mutex::default(),
+            flushed: Default::default(),
+            revoked: Default::default(),
+        }
+    }
+
+    pub(super) fn stats(&self) -> NetworkStats {
+        self.meter.lock().unwrap().stats
+    }
+
+    pub(super) fn resolve(&self, name: &str) -> Option<(Ipv4Addr, u32)> {
+        if self.revoked.is_cancelled() {
+            return None;
+        }
+        // Explicit aliases shadow wildcard grants for every port.
+        if let Some(ip) = self.policy.resolve(name) {
+            return Some((ip, 0));
+        }
+        self.meter
+            .lock()
+            .unwrap()
+            .aliases
+            .resolve(&self.policy.domains, name, asyncrt::instant())
+            .map(|ip| (ip, domain::TTL))
+    }
+
+    pub(super) fn target(
+        &self,
+        protocol: Protocol,
+        endpoint: SocketAddrV4,
+        now: Instant,
+    ) -> Option<Destination> {
+        if self.revoked.is_cancelled() {
+            return None;
+        }
+        self.policy.target(protocol, endpoint).or_else(|| {
+            self.meter
+                .lock()
+                .unwrap()
+                .aliases
+                .target(&self.policy.domains, protocol, endpoint, now)
+        })
+    }
+
     pub(super) fn count(&self, update: impl FnOnce(&mut NetworkStats)) {
         update(&mut self.meter.lock().unwrap().stats);
     }

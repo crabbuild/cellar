@@ -16,6 +16,12 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+pub(super) fn file_input(path: &str, bytes: impl AsRef<[u8]>) -> Value {
+    let mut input = json!({"path":path, "mode":0o600});
+    input["data"] = Value::String(STANDARD.encode(bytes));
+    input
+}
+
 /// A command and its input files for one fresh Linux guest.
 #[derive(Clone)]
 #[must_use]
@@ -61,8 +67,8 @@ impl Job {
         }
     }
 
-    /// Mount up to 128 immutable files (64 MiB total) at /mnt/input
-    /// for a fresh native guest. Supply simple file names and owned bytes.
+    /// Mount an immutable tree of up to 128 files and directories (64 MiB total) at /mnt/input
+    /// for a fresh native guest. Supply relative paths and owned bytes.
     /// The guest never sees a host filesystem path.
     ///
     /// ```
@@ -274,6 +280,18 @@ pub struct Snapshot {
 
 #[cfg(feature = "unkernel-wasmtime")]
 impl Snapshot {
+    pub(super) fn check_owner(&self, provider: &Unkernel, context: &Context) -> Result<()> {
+        let current = Arc::downgrade(&cellar::asyncrt::services());
+        let domain: std::sync::Weak<dyn Send + Sync> = current;
+        ensure!(
+            self.host.ptr_eq(&Arc::downgrade(&provider.host))
+                && self.domain.ptr_eq(&domain)
+                && context.identity() == Some(&self.identity),
+            Validation
+        );
+        Ok(())
+    }
+
     pub(super) fn bind(
         provider: &Unkernel,
         context: &Context,
@@ -292,6 +310,8 @@ impl Snapshot {
 pub(super) enum Mode {
     Fresh,
     #[cfg(feature = "unkernel-wasmtime")]
+    Wasi(super::WasiProgram),
+    #[cfg(feature = "unkernel-wasmtime")]
     Capture,
     #[cfg(feature = "unkernel-wasmtime")]
     Prepare,
@@ -301,6 +321,7 @@ pub(super) enum Mode {
     Prepared(Arc<Snapshot>),
     #[cfg(feature = "unkernel-wasmtime")]
     Worker {
+        disk: Option<super::wasm::Disk>,
         restore: Option<Snapshot>,
         link: Option<super::Network>,
         durable: bool,
@@ -398,6 +419,13 @@ impl Unkernel {
             #[cfg(feature = "unkernel-wasmtime")]
             super::Runtime::Wasmtime(image) => {
                 if image.hardware() {
+                    #[cfg(feature = "unkernel-kvm")]
+                    if image.is_kvm() {
+                        hash.update(b"\xffkvm-loops");
+                    } else {
+                        hash.update(b"\xffhvf");
+                    }
+                    #[cfg(not(feature = "unkernel-kvm"))]
                     hash.update(b"\xffhvf");
                 }
                 if image.virtual_cpus() > 1 {
@@ -501,13 +529,13 @@ impl Unkernel {
         #[cfg(feature = "unkernel-wasmtime")]
         let prepared = matches!(mode, Mode::Prepared(_));
         #[cfg(feature = "unkernel-wasmtime")]
-        if !matches!(mode, Mode::Fresh) {
+        if !matches!(mode, Mode::Fresh | Mode::Wasi(_)) {
             ensure!(
                 self.host
                     .config
                     .runtime
                     .image()
-                    .is_some_and(|image| !image.hardware())
+                    .is_some_and(|image| image.checkpoints())
                     && job.volume.is_none()
                     && job.input.is_none()
                     && job.grants.is_empty()
@@ -521,18 +549,11 @@ impl Unkernel {
             Mode::Prepared(snapshot) => Some(snapshot.as_ref()),
             Mode::Restore(snapshot) => Some(snapshot),
             Mode::Worker { restore, .. } => restore.as_ref(),
-            Mode::Fresh | Mode::Capture | Mode::Prepare => None,
+            Mode::Fresh | Mode::Wasi(_) | Mode::Capture | Mode::Prepare => None,
         };
         #[cfg(feature = "unkernel-wasmtime")]
         let restore = if let Some(snapshot) = restored {
-            let current = Arc::downgrade(&cellar::asyncrt::services());
-            let domain: std::sync::Weak<dyn Send + Sync> = current;
-            ensure!(
-                snapshot.host.ptr_eq(&Arc::downgrade(&self.host))
-                    && snapshot.domain.ptr_eq(&domain)
-                    && context.identity() == Some(&snapshot.identity),
-                Validation
-            );
+            snapshot.check_owner(self, context)?;
             Some(snapshot.saved.clone())
         } else {
             None
@@ -578,6 +599,13 @@ impl Unkernel {
             })
             .transpose()?;
         #[cfg(feature = "unkernel-wasmtime")]
+        let disk = match &mode {
+            Mode::Worker { disk, .. } => disk.clone(),
+            _ => volume.as_ref().map(|v| v.disk.clone()),
+        };
+        #[cfg(feature = "unkernel-wasmtime")]
+        let mounted_disk = disk.is_some();
+        #[cfg(feature = "unkernel-wasmtime")]
         let (gateway_network, gateway) = match &mode {
             Mode::Worker { link, .. } => (link.clone(), None),
             _ => self.private_link(context, job.gateway, setup)?,
@@ -591,8 +619,9 @@ impl Unkernel {
             workspace: None,
             #[cfg(feature = "unkernel-wasmtime")]
             boot: super::wasm::Boot {
+                wasi: matches!(mode, Mode::Wasi(_)),
                 input: job.input.clone(),
-                disk: volume.as_ref().map(|v| v.disk.clone()),
+                disk,
                 restore,
                 // A template is already supervised by its setup job. Keep
                 // the default long-lived entrypoint out of the snapshot.
@@ -650,7 +679,7 @@ impl Unkernel {
                 ensure!(mount["exit_code"] == 0, "9P mount failed: {mount}");
             }
             #[cfg(feature = "unkernel-wasmtime")]
-            if volume.is_some() {
+            if mounted_disk {
                 let check = "grep -q ' /data ext4 ' /proc/mounts";
                 let mounted = call(
                     Operation::ExecOutput,
@@ -660,21 +689,24 @@ impl Unkernel {
                 ensure!(mounted["exit_code"] == 0, "kwdata is not mounted at /data");
             }
             for (path, data) in job.files {
-                call(
-                    Operation::WriteFile,
-                    json!({
-                        "path":path, "data":STANDARD.encode(data), "mode":0o600
-                    }),
-                )
-                .await
-                .context("write job input")?;
+                call(Operation::WriteFile, file_input(&path, data))
+                    .await
+                    .context("write job input")?;
             }
             #[cfg(feature = "unkernel-wasmtime")]
             let execute = job.io.execute(&session, context, command);
             #[cfg(not(feature = "unkernel-wasmtime"))]
             let execute = call(Operation::ExecOutput, command);
             #[cfg(feature = "unkernel-wasmtime")]
-            let out = if routes.is_empty() {
+            let out = if let Mode::Wasi(program) = &mode {
+                guest
+                    .run
+                    .get()
+                    .context("missing WASI guest")?
+                    .wasm()?
+                    .with_wasi(program, execute)
+                    .await?
+            } else if routes.is_empty() {
                 execute.await?
             } else {
                 guest
@@ -688,7 +720,7 @@ impl Unkernel {
             #[cfg(not(feature = "unkernel-wasmtime"))]
             let out = execute.await?;
             #[cfg(feature = "unkernel-wasmtime")]
-            if volume.is_some() && out["exit_code"] == 0 {
+            if mounted_disk && out["exit_code"] == 0 {
                 let flushed = call(
                     Operation::ExecOutput,
                     json!({"options":{"cmd":["sh","-ec","sync; umount /data"]},"max_bytes":4096}),

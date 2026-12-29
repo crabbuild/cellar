@@ -128,7 +128,10 @@ impl FleetCatalog {
                 }
                 self.require_intent_settled(snapshot).await?;
                 let previous = match record.previous {
-                    Some(digest) => Some(self.read_intent_policy(digest).await?.bytes()?),
+                    Some(digest) => {
+                        self.read_intent_policy(digest).await?;
+                        Some(digest.to_vec())
+                    }
                     None => None,
                 };
                 record.phase = FleetTopologyPhase::Cancelled;

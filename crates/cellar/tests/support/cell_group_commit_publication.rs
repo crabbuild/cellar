@@ -251,7 +251,20 @@ pub(crate) async fn follower(rooted: bool) -> Result<()> {
 }
 
 async fn publication(rooted: bool, checkpoint_before_apply: bool) -> Result<()> {
-    let (mut fixture, route, cell, _) = enrolled_sql_cells(rooted).await?;
+    // Two followers can commit an ordinary entry before the leader's own log
+    // sync ends, and that early apply defers no commit metadata. Written
+    // applies always wait for the sync.
+    let fixture = RuntimeCluster::from_cluster_with(
+        Cluster::new().await?,
+        RaftRuntimeOptions {
+            tick_interval_ms: None,
+            election_seed: Some([71; 32]),
+            ..registered::written_applies()
+        },
+    )
+    .await?;
+    let (mut fixture, route, cell, _) =
+        enroll_sql_cells(fixture, rooted, Arc::new(DirectFileSystem)).await?;
     let work = tokio::time::timeout(Duration::from_secs(20), async {
         let group = fixture.cluster.voters[0].log.cell_group(&route.history)?;
         let before = group.group_manifest()?.context("selected root")?;

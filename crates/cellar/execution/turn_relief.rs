@@ -33,6 +33,10 @@ use std::time::{Duration, Instant};
 
 /// How often the watcher looks for long turns.
 const TICK: Duration = Duration::from_millis(2);
+/// The stack of a thread. Tasks of the host can run here, and a host whose tasks
+/// need more than the default gave its own threads more. A thread takes memory
+/// only for the part that it uses.
+const STACK_BYTES: usize = 8 * 1024 * 1024;
 /// How long a thread keeps a worker that no thread of its executor could take.
 const KEEP: Duration = Duration::from_millis(50);
 /// The watcher sleeps after so many ticks without a new turn.
@@ -135,6 +139,7 @@ impl Relief {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .max_blocking_threads(threads)
             .thread_name("cellar-relief")
+            .thread_stack_size(STACK_BYTES)
             .on_thread_start(|| STANDS_IN.set(true))
             .build()?;
         let relief: &'static Self = Box::leak(Box::new(Self {

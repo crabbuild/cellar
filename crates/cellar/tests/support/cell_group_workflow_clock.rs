@@ -225,7 +225,7 @@ pub(super) async fn exercise_event_wait(
             dispatch_fault(error.as_ref()),
             Some(DispatchFault::Transport(TransportError::Authentication))
         ),
-        "over-limit issuer clock lead returned another error: {error:#}"
+        "over-limit issuer clock lead returned another error: {error:?}"
     );
     let recovered = call_at(cluster, follower, "status", EVENT_INSTANCE)
         .await

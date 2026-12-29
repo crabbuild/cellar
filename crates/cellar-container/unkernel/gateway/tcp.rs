@@ -3,6 +3,7 @@
 //! Terminate guest TCP with smoltcp. A pending host connect owns a slot but
 //! cannot acknowledge a guest SYN until the matching host socket is connected.
 use super::{
+    inspect::{self, Decision},
     link::{Link, Route},
     policy::{Budget, Destination, Grant, Payload, Protocol, Slot},
     ROUTER,
@@ -22,9 +23,46 @@ use tokio::{io::AsyncWriteExt, net::TcpStream};
 
 const BUFFER: usize = 16384;
 
+enum Transport {
+    Direct(TcpStream),
+    Relay(super::wisp::Tunnel),
+}
+
+impl Transport {
+    fn try_write(&mut self, data: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Direct(s) => s.try_write(data),
+            Self::Relay(s) => s.write(data),
+        }
+    }
+
+    fn try_read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Direct(s) => s.try_read(data),
+            Self::Relay(s) => s.read(data),
+        }
+    }
+
+    async fn shutdown(&mut self) -> io::Result<()> {
+        match self {
+            Self::Direct(s) => s.shutdown().await,
+            Self::Relay(s) => {
+                s.finish();
+                Ok(())
+            }
+        }
+    }
+}
+
 enum Upstream {
-    Connecting(BoxFuture<'static, io::Result<TcpStream>>),
-    Open(TcpStream),
+    Inspect {
+        address: std::net::SocketAddr,
+        name: String,
+        tls: bool,
+        seen: usize,
+    },
+    Connecting(BoxFuture<'static, io::Result<Transport>>),
+    Open(Transport),
 }
 
 struct Flow<'a> {
@@ -32,6 +70,7 @@ struct Flow<'a> {
     route: Route,
     handle: SocketHandle,
     upstream: Upstream,
+    remaining: Option<usize>,
     sent_fin: bool,
     eof: bool,
 }
@@ -78,7 +117,7 @@ impl<'a> Tcp<'a> {
         if self.flows.iter().any(|flow| flow.route == route) {
             return Ok(());
         }
-        let Some(target) = grant.policy.target(Protocol::Tcp, route.remote) else {
+        let Some(target) = grant.target(Protocol::Tcp, route.remote, asyncrt::instant()) else {
             grant.count(|s| s.denied += 1);
             return Ok(());
         };
@@ -96,7 +135,20 @@ impl<'a> Tcp<'a> {
             addr: Some((*route.remote.ip()).into()),
             port: route.remote.port(),
         })?;
-        socket.pause_synack(true);
+        // Name-checked flows must complete the guest handshake to obtain
+        // the first flight. No upstream socket is created until it passes.
+        let upstream = match target {
+            Destination::Inspected { address, name, tls } => Upstream::Inspect {
+                address,
+                name,
+                tls,
+                seen: 0,
+            },
+            _ => {
+                socket.pause_synack(true);
+                Upstream::Connecting(connect(target).boxed())
+            }
+        };
         context
             .container_provider_authority()?
             .before_effect(context)
@@ -105,7 +157,8 @@ impl<'a> Tcp<'a> {
             _slot: slot,
             route,
             handle: self.sockets.add(socket),
-            upstream: Upstream::Connecting(connect(target).boxed()),
+            upstream,
+            remaining: None,
             sent_fin: false,
             eof: false,
         });
@@ -124,6 +177,50 @@ impl<'a> Tcp<'a> {
                 }
                 State::Closed | State::TimeWait => continue,
                 _ => {}
+            }
+            if let Upstream::Inspect {
+                address,
+                name,
+                tls,
+                seen,
+            } = &mut flow.upstream
+            {
+                if sock.state() == State::SynReceived {
+                    continue;
+                }
+                let size = sock.recv_queue();
+                if *seen == size && sock.state() == State::Established {
+                    continue;
+                }
+                *seen = size;
+                let mut first = vec![0; size];
+                let n = sock.peek_slice(&mut first)?;
+                let decision = if *tls {
+                    inspect::tls(name, &first[..n])
+                } else {
+                    inspect::http(name, address.port(), &first[..n])
+                };
+                match decision {
+                    Decision::Pending if n < BUFFER && sock.state() == State::Established => {
+                        continue
+                    }
+                    Decision::Allow => {
+                        context
+                            .container_provider_authority()?
+                            .before_effect(context)
+                            .await?;
+                        if !*tls {
+                            flow.remaining = Some(n);
+                        }
+                        flow.upstream =
+                            Upstream::Connecting(connect(Destination::Fixed(*address)).boxed());
+                    }
+                    _ => {
+                        budget.grant.count(|s| s.denied += 1);
+                        sock.abort();
+                        continue;
+                    }
+                }
             }
             if let Upstream::Connecting(pending) = &mut flow.upstream {
                 context.container_provider_authority()?.check(context)?;
@@ -149,6 +246,14 @@ impl<'a> Tcp<'a> {
             if sock.state() == State::SynReceived {
                 continue;
             }
+            if flow
+                .remaining
+                .is_some_and(|allowed| sock.recv_queue() > allowed)
+            {
+                budget.grant.count(|s| s.denied += 1);
+                sock.abort();
+                continue;
+            }
             if sock.can_recv() {
                 context
                     .container_provider_authority()?
@@ -170,10 +275,14 @@ impl<'a> Tcp<'a> {
                         sock.abort();
                         continue;
                     }
-                    Ok(_) => {}
+                    Ok(n) => {
+                        if let Some(remaining) = &mut flow.remaining {
+                            *remaining -= n;
+                        }
+                    }
                 }
             }
-            if !sock.may_recv() && !flow.sent_fin {
+            if (!sock.may_recv() || flow.remaining == Some(0)) && !flow.sent_fin {
                 if stream.shutdown().await.is_err() {
                     sock.abort();
                     continue;
@@ -218,7 +327,12 @@ impl<'a> Tcp<'a> {
     }
 }
 
-async fn connect(target: Destination) -> io::Result<TcpStream> {
+async fn connect(target: Destination) -> io::Result<Transport> {
+    if let Destination::Wisp { relay, target } = target {
+        return super::wisp::Tunnel::open(relay, target, Protocol::Tcp)
+            .await
+            .map(Transport::Relay);
+    }
     let target = target.endpoint().await?;
     asyncrt::timeout(
         std::time::Duration::from_secs(5),
@@ -226,4 +340,5 @@ async fn connect(target: Destination) -> io::Result<TcpStream> {
     )
     .await
     .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+    .map(Transport::Direct)
 }

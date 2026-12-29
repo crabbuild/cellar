@@ -37,8 +37,9 @@ def command(*args, **kwargs):
     return sp.check_output(args, text=True, **kwargs).strip()
 
 
-def prepare(home, args):
-    for name in ("baseline", "candidate"):
+def prepare(home, args, workload=ROOT):
+    builds = ["candidate"] if args.baseline is None else ["baseline", "candidate"]
+    for name in builds:
         shutil.copyfile(getattr(args, name), home / name)
     for name, (url, sha, member) in ARCHIVES.items():
         path = (args.archives or home) / (
@@ -56,10 +57,10 @@ def prepare(home, args):
         "-trimpath",
         "-o",
         home / "load",
-        ROOT / "load.go",
+        workload / "load.go",
         env=dict(os.environ, GOOS="linux", GOARCH="arm64", CGO_ENABLED="0"),
     )
-    binaries = ["baseline", "candidate", "load", *ARCHIVES]
+    binaries = [*builds, "load", *ARCHIVES]
     for name in binaries:
         (home / name).chmod(0o700)
     return {name: checksum(home / name) for name in binaries}
@@ -95,7 +96,7 @@ class Lab:
             **kwargs,
         )
 
-    def provision(self, hashes):
+    def provision(self, hashes, workload=ROOT):
         specs = {}
         for node in GUESTS:
             ip, gateway, cpu, mem, disk, kernel = self.guest(
@@ -133,7 +134,7 @@ class Lab:
                 keys.chmod(0o600)
                 files = [
                     keys,
-                    ROOT / "app",
+                    workload / "app",
                     ROOT / "node.sh",
                     *(self.home / b for b in hashes if b != "load"),
                 ]
@@ -185,16 +186,18 @@ class Lab:
 
 
 @contextmanager
-def laboratory(args, meta):
+def laboratory(args, meta, workload=ROOT):
     with tempfile.TemporaryDirectory(prefix=".cf-", dir=Path.home()) as path:
         home = Path(path)
         device = command("df", "-P", home).splitlines()[-1].split()[0]
         disk = plistlib.loads(sp.check_output(["diskutil", "info", "-plist", device]))
         if not disk["Internal"] or not disk["SolidState"]:
             raise ValueError("Lima home must be on an internal SSD")
-        meta["binaries"] = prepare(home, args)
+        meta["binaries"] = prepare(home, args, workload)
         meta["builds"] = {}
         for name in ("baseline", "candidate"):
+            if name not in meta["binaries"]:
+                continue
             info = Path(str(getattr(args, name)) + ".build")
             if info.exists():
                 revision, binary_sha, cargo, rustc, linker = (
@@ -251,7 +254,7 @@ export CELLO_OPERATOR_TOKEN={secrets.token_hex(32)}
                 if len(guests) != 4 or server.poll() is not None:
                     raise RuntimeError("Cannot identify benchmark VMs and store")
                 lab.pids = guests | {server.pid}
-                meta["guests"] = lab.provision(meta["binaries"])
+                meta["guests"] = lab.provision(meta["binaries"], workload)
                 yield lab
             finally:
                 server.terminate()

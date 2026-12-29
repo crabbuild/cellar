@@ -68,6 +68,8 @@ pub enum ReloadOutcome {
         version: String,
         prefix: String,
         error: String,
+        /// Whether it failed before it set up anything of its own.
+        untouched: bool,
     },
 }
 

@@ -260,13 +260,13 @@ async fn exercise(cluster: &nodes::Cluster, callbacks: &AtomicUsize, gate: &Gate
     // A second held S3 write keeps the group settling while the writes below
     // are checked; its own deadline outlasts all three checks.
     pause.hold();
+    let entered = callbacks.load(Ordering::Acquire) + 1;
     let mut settling = tokio::task::JoinSet::new();
     settling.spawn(destination.cell(held.clone())?.command(
         &increment,
         one(),
         options(214, Durability::S3, 4 * TIMEOUT),
     ));
-    let entered = callbacks.load(Ordering::Acquire) + 1;
     tokio::time::timeout(TIMEOUT, async {
         while callbacks.load(Ordering::Acquire) != entered {
             tokio::time::sleep(Duration::from_millis(1)).await;

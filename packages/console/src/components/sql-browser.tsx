@@ -24,6 +24,7 @@ import {
 } from "@/components/ui/table"
 import { resourceRequest, type ResourceTarget } from "@/lib/resource"
 import { useSession } from "@/lib/session"
+import { counted } from "@/lib/status"
 
 export type SchemaObject = {
   name: string
@@ -101,7 +102,13 @@ export function SqlBrowser({
         />
       </Field>
       <div className="schema-tree">
-        <Feedback loading={pending && objects.length === 0} error={error}>
+        <Feedback
+          query={{
+            data: objects.length ? objects : undefined,
+            error,
+            isPending: pending,
+          }}
+        >
           {filtered.map((object) => (
             <details key={object.name} className="schema-object">
               <summary>
@@ -214,13 +221,13 @@ export function SqlBrowser({
           >
             Load migration history
           </Button>
-          <Feedback error={action.error}>
+          <Feedback query={action}>
             {history ? (
               <>
                 <p className="workspace-caption">
                   {history.table} ·{" "}
                   {history.exists
-                    ? `${history.items.length} migrations on this page`
+                    ? `${counted(history.items.length, "migration")} on this page`
                     : "No history table exists"}
                 </p>
                 <Table>

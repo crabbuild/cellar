@@ -3,7 +3,7 @@
 # Disposable Linux jobs in a Rust cell
 
 Run Linux commands in Wasmtime and save the output in the cell's SQLite database.
-The example embeds Cellar in one Rust executable. It needs neither Node.js nor Docker.
+Run [WASI commands](wasi.md) or Linux tools in one Rust host without Node.js or Docker.
 
 ## Run it
 
@@ -190,7 +190,7 @@ The [end-to-end check](pdf/smoke.py) builds in a temporary directory, checks
 corruption detection and retries the job with an empty host `PATH`.
 Run `python3 examples/native-unkernel/pdf/smoke.py` after building both binaries.
 
-For hardware user code on Apple Silicon, see the [HVF example](hvf.md).
+See the [Apple HVF](hvf.md) and [experimental ARM64 KVM loop](kvm.rs) examples.
 
 ## Run a packaged OCI image
 
@@ -211,24 +211,23 @@ digest=$(./target/debug/cellar image inspect "$work/debian" --json | python3 -c 
 ```
 
 Pin the resulting SHA-256 with your deployment. The Rust host verifies it with
-`Image::with_rootfs`. The [launcher](../../crates/cellar/cli/native_deploy/pack_oci.py)
-uses the image's working directory, environment and entrypoint. Extra arguments
-replace its default command. Treat the disk as sensitive if the image contains
-private configuration.
+`Image::with_rootfs`. The [launcher](../../crates/cellar/cli/native_deploy/pack_oci.py) preserves
+the working directory, environment and entrypoint. Arguments replace CMD.
+Protect private image settings.
 
 ### Choose the command user
 
-The image needs `/bin/sh` and standard Linux tools. For a non-root `USER`,
-include `/usr/bin/setpriv`, `id` and `chown`. The [PDF worker](pdf/Dockerfile)
+For shell-less ARM64 roots use `--bootstrap-kernel unkernel.wasm` to install
+BusyBox as `/bin/sh`. Preserve its license and source when redistributing.
+
+For non-root `USER`, include `/usr/bin/setpriv`, `id` and `chown`. The [PDF worker](pdf/Dockerfile)
 uses `USER nobody:nogroup`. Numeric IDs such as `12345:23456` also work.
-If the group is omitted, the launcher uses the primary group or the numeric
-UID for an unknown numeric user.
+The default group is the user’s primary group or the UID for unknown users.
 
 The launcher clears supplementary groups and sets no-new-privileges for
 non-root commands. Use accessible working and input directories. Bootstrap
 runs as guest root. Use trusted images. Docker ports, mounts, resource limits
-and health checks do not transfer. Docker and Python are only needed when
-packaging or testing.
+and health checks do not transfer. Docker and Python are build-time tools.
 
 The [SDK qualification](../../.github/workflows/native-sdk.yml) runs both image
 checks on ARM64 Linux. To check the local Debian image, build the CLI and
@@ -312,7 +311,7 @@ export CELLAR_UNKERNEL_CACHE="$(mktemp -d)"
 An eviction, compiler change or incompatible CPU can require recompilation.
 Linux RAM and writable files remain private to each boot.
 
-Use the [worker](worker.rs) for [streaming and recovery](../../crates/cellar-container/workspaces.md#supervised-process-workers) with trusted jobs.
+[Prepare the worker](../../crates/cellar-container/managed-sandboxes.md#try-the-cli) for [streaming and recovery](../../crates/cellar-container/workspaces.md#supervised-process-workers) with trusted jobs.
 Run `unkernel-worker /absolute/path/to/unkernel.wasm /absolute/private/cache 180 --self-test`.
 Try `--profile-test 4` or `--confined-test 2` with the [Linux launcher](../../crates/cellar-container/managed-sandboxes.md#confine-a-linux-worker).
 For a 256 MiB round trip with 1 GiB of guest RAM, use `600 --transfer-test 2`.
@@ -422,26 +421,27 @@ inside the verified root. It does not invoke the image entrypoint.
 | `batch_us` | Time for all cells in one batch to respond |
 | `rss_bytes` | Whole-process resident memory around each round, including shared runtime overhead |
 
-The startup measurement excludes the application command and teardown. Every
-timed run must still return the expected Linux output. RSS samples include
-runtime overhead. Invalidating a template releases its saved bytes, but the
-allocator can retain memory in the process.
+Startup excludes the command and teardown. Every timed run checks Linux output.
+RSS includes runtime overhead and allocator retention after template invalidation.
+Samples depend on host pressure and do not establish a peak or guest RAM limit.
 
-Latencies use nearest-rank percentiles in microseconds. Throughput counts completed
-commands over timed batches. Compare the first batch with subsequent requests to
-decide where to compile the image. Resident memory samples can change with OS
-pressure and allocator reuse. They do not measure peak memory or a guest RAM limit.
+Latencies use nearest-rank percentiles in microseconds. Throughput counts
+completed commands over timed batches. Compare the first batch with later
+requests to decide where to compile the image.
 
-The [paired harness](../../tools/qualification/unkernel/compare.py) builds
-WasmKernel separately. Each host runs twice in alternating order with
-portable CPU emulation. Both batch warm commands first and verify 1,000
-shell iterations. The `linux-comparison` workflow archives samples,
-percentiles and resource use. Supply a fresh private scratch directory.
+The [paired harness](../../tools/qualification/unkernel/compare.py) reverses host order on the second pass and uses fresh caches.
+Cellar profiles include portable (`cellar`), serial (`optimized`) and single-vCPU full-scan (`compute`).
+Ratios below one in `relative_to_wasmkernel` favor Cellar. The `optimized_over_baseline` gate compares serial with portable.
 
 ```sh
 cargo build --release --locked -j1 -p cellar-container --features unkernel-wasmtime --example unkernel-compare
 python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellar-comparison" --rounds 10
 ```
+
+Each warm session writes and reads a different 65,553-byte binary file per
+round. `upload_us` and `download_us` include host API encoding and decoding.
+Both hosts verify every byte. `file_us` measures a separate 64 KiB write
+and length check entirely inside Linux.
 
 Both use one CPU by default, 256 MiB, offline commands and fresh state.
 The kernel builds and persistence guarantees differ. Compare time through

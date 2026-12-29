@@ -388,11 +388,14 @@ fn image() -> Result<Arc<Image>> {
 }
 
 fn provider(image: Arc<Image>, idle: Duration) -> Result<Unkernel> {
-    let config = Config::wasmtime("Counter", image, Ownership::LocalChecksAndExpiry)?
+    Ok(Unkernel::new(provider_config(image, idle)?))
+}
+
+fn provider_config(image: Arc<Image>, idle: Duration) -> Result<Config> {
+    Config::wasmtime("Counter", image, Ownership::LocalChecksAndExpiry)?
         .checkpoint_key([42; 32])
         .limits(1, 96, Duration::from_secs(120))?
-        .workspace_idle_timeout(idle)?;
-    Ok(Unkernel::new(config))
+        .workspace_idle_timeout(idle)
 }
 
 async fn step(address: &str, path: &str) -> Result<()> {
@@ -642,7 +645,20 @@ async fn workspace_smp() -> Result<()> {
 }
 
 async fn run_smp(data: &[u8], count: u32) -> Result<()> {
-    let image = Arc::new(Image::compile_with_cpus(data, count)?);
+    let image = if count == 2 {
+        let cache = tempfile::tempdir()?;
+        let cold = Image::compile_cached_with_cpus(data, cache.path(), count)?;
+        ensure!(!cold.rewrite_cache_hit() && !cold.cache_hit());
+        drop(cold);
+        // Boot, fork and recover from the cache without deriving the SMP
+        // kernel a second time. Device assets still use the pinned input.
+        let warm = Image::compile_cached_with_cpus(data, cache.path(), count)?;
+        ensure!(warm.rewrite_cache_hit() && warm.cache_hit());
+        warm
+    } else {
+        Image::compile_with_cpus(data, count)?
+    };
+    let image = Arc::new(image);
     let limits = cellar_container::unkernel::RuntimeLimits::default()
         .max_vcpus(count as usize)
         .total_memory_mib(512);

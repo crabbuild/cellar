@@ -252,6 +252,8 @@ pub mod queue_cli;
 pub mod queue_policy;
 #[path = "cli/raft_cli/mod.rs"]
 pub mod raft_cli;
+#[path = "fleet/refusal.rs"]
+pub(crate) mod refusal;
 #[path = "durability/replication/storage.rs"]
 pub mod replica_storage;
 #[path = "durability/replication/contracts.rs"]
@@ -260,6 +262,8 @@ pub mod replication;
 pub(crate) mod replication_coverage;
 #[path = "durability/replication/dirty_cells.rs"]
 mod replication_dirty_cells;
+#[path = "durability/replication/history.rs"]
+mod replication_history;
 #[path = "durability/replication/options.rs"]
 pub mod replication_options;
 #[path = "durability/replication/work.rs"]

@@ -1,0 +1,518 @@
+/* Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. */
+.diagram {
+  position: relative;
+  display: block;
+  background: var(--paper);
+  border-radius: inherit;
+  container-type: inline-size;
+  color: var(--ink);
+  font:
+    500 16px/1.4 Source,
+    sans-serif;
+}
+.article-content .diagram {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  margin-block: 16px 8px;
+}
+.diagram-surface {
+  display: block;
+  position: relative;
+  min-height: 44px;
+  padding-top: 44px;
+}
+.diagram[data-mode] .diagram-surface img {
+  cursor: zoom-in;
+}
+.diagram [data-zoom],
+.diagram [data-switch] {
+  position: absolute;
+  top: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding-inline: 16px;
+  height: 44px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--blue);
+}
+.diagram [data-zoom] {
+  right: 0;
+}
+.diagram [data-switch][hidden],
+.diagram[data-mode="text"] [data-switch] svg:first-of-type,
+.diagram:not([data-mode="text"]) [data-switch] svg:last-of-type {
+  display: none;
+}
+.diagram [data-switch] {
+  left: 0;
+}
+.diagram [data-switch]:hover,
+.diagram [data-zoom]:hover {
+  color: var(--accent);
+  background: var(--soft);
+  border-radius: 9px;
+}
+.diagram-scroll {
+  display: grid;
+  grid-template-columns: minmax(var(--figure-min-width), 1fr);
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-color: var(--muted) var(--shade);
+  scrollbar-width: thin;
+  box-shadow: 0 -1px var(--line);
+}
+.diagram-scroll img {
+  grid-area: 1 / 1;
+  display: block;
+  background: var(--shade);
+  width: 100%;
+  height: auto;
+  max-height: var(--figure-height);
+  object-fit: contain;
+  margin: 0;
+  border-radius: 0;
+}
+.diagram-lines {
+  display: block;
+  overflow-wrap: anywhere;
+  padding: 10px var(--panel-space) 14px;
+  border-top: 1px solid var(--line);
+  background: var(--panel);
+  border-radius: inherit;
+  counter-reset: message;
+}
+.diagram-lines [role="listitem"] {
+  display: block;
+  position: relative;
+  counter-increment: message;
+}
+.diagram [data-pick] {
+  display: flex;
+  font-weight: 600;
+  text-align: left;
+  width: 100%;
+  min-height: 48px;
+  color: inherit;
+  gap: 10px;
+  align-items: center;
+  padding: 8px 10px;
+  line-height: 1.3;
+  border-radius: 9px;
+}
+.diagram [data-pick]:disabled {
+  opacity: 1;
+  cursor: text;
+}
+.diagram [data-pick]:enabled:hover {
+  background: var(--soft);
+  box-shadow: inset 0 0 0 1px var(--dot);
+}
+.diagram [data-pick]:focus-visible {
+  outline-offset: -2px;
+}
+/* Only messages have a reading order. Independent connections stay separate. */
+.diagram[data-kind="sequence"] [role="listitem"]:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  width: 2px;
+  background: var(--dot);
+  top: calc(50% + 16px);
+  bottom: calc(-50% + 16px);
+  left: 25px;
+}
+.diagram-detail {
+  display: block;
+  color: var(--muted);
+  font-weight: 450;
+}
+@media screen and (scripting: enabled) {
+  .diagram-lines {
+    max-height: min(50dvh, 410px);
+    overflow: auto;
+  }
+  .diagram:not([data-mode="text"]) .diagram-lines,
+  .diagram[data-mode="text"] .diagram-scroll {
+    display: none;
+  }
+}
+#zoom {
+  margin: auto;
+  width: min(96vw, 1500px);
+  max-width: none;
+  height: 92dvh;
+  max-height: none;
+  padding: 0;
+}
+#zoom[open] {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+}
+.zoom-tools {
+  display: flex;
+  align-items: center;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--line);
+}
+.zoom-title {
+  margin-inline: 6px auto;
+  font: 630 17px/1.25 var(--display);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.zoom-caption {
+  container-type: inline-size;
+  max-height: 36dvh;
+  overflow: auto;
+}
+.zoom-tools button {
+  min-width: 44px;
+  min-height: 44px;
+  display: grid;
+  place-items: center;
+  color: var(--blue);
+  border-radius: 9px;
+  font-size: 16px;
+}
+.zoom-tools button:last-child {
+  margin-left: 12px;
+}
+.zoom-tools button:disabled {
+  color: var(--muted);
+  opacity: 0.55;
+}
+@media (max-width: 620px) {
+  .zoom-title {
+    display: none;
+  }
+  .zoom-tools {
+    padding: 3px 6px;
+  }
+  .zoom-tools button:last-child {
+    margin-left: auto;
+  }
+  #zoom {
+    height: 96dvh;
+  }
+}
+.zoom-tools button:hover {
+  background: var(--soft);
+}
+.zoom-tools output {
+  font: 500 14px var(--mono);
+  text-align: center;
+  min-width: 5ch;
+}
+.zoom-area {
+  min-width: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--shade);
+  display: flex;
+}
+.zoom-area:focus-visible,
+.diagram-scroll:focus-visible,
+.diagram-lines:focus-visible,
+.diagram [data-zoom]:focus-visible {
+  outline-offset: -3px;
+}
+.zoom-area img {
+  cursor: grab;
+  user-select: none;
+  flex: none;
+  margin: auto;
+  width: calc(var(--scale) * var(--size));
+  max-width: none;
+  height: auto;
+}
+.zoom-area img:active {
+  cursor: grabbing;
+}
+@media print {
+  .diagram [data-zoom],
+  .diagram .trace-bar:not([hidden]),
+  .diagram [data-switch] {
+    display: none;
+  }
+  .diagram-surface {
+    padding: 0;
+  }
+  .diagram-scroll {
+    display: block;
+    overflow: visible;
+  }
+}
+
+/* Keep the complete exchange together on phones, including the final reply. */
+@media screen and (scripting: enabled) {
+  .guide-figure
+    .diagram[data-kind="sequence"]
+    .diagram-lines:not(:has([role="listitem"]:nth-child(10))) {
+    max-height: none;
+  }
+}
+.trace-bar:not([hidden]) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px 15px;
+  position: relative;
+  padding: 14px 18px;
+  background: var(--paper);
+  border-top: 1px solid var(--line);
+  font: 500 16px/1.35 var(--body);
+}
+.trace-bar::before {
+  content: "";
+  position: absolute;
+  inset: -1px auto auto 0;
+  width: var(--progress);
+  height: 2px;
+  background: var(--blue);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .trace-bar::before {
+    transition: width 0.2s ease-out;
+  }
+  .trace-actions button {
+    transition:
+      color 0.16s,
+      background 0.16s,
+      transform 0.16s;
+  }
+  .trace-actions button:active {
+    transform: scale(0.94);
+  }
+}
+/* Reserve the controls before hydration to keep deep links steady. */
+.trace-bar[inert] {
+  visibility: hidden;
+}
+@media (scripting: none) {
+  .trace-bar[inert] {
+    display: none;
+  }
+}
+.trace-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: 1px solid var(--line);
+  padding: 3px;
+  border-radius: 14px;
+  background: var(--panel);
+}
+.trace-actions button {
+  width: 40px;
+  height: 38px;
+  display: grid;
+  place-items: center;
+  border-radius: 10px;
+  color: var(--blue);
+}
+.trace-actions button:hover {
+  background: var(--soft);
+}
+.trace-actions [data-play] {
+  background: var(--blue);
+  color: var(--paper);
+  box-shadow: 0 2px 5px #1639811f;
+}
+.trace-actions [data-play]:hover {
+  background: var(--accent);
+}
+.trace-actions [data-play] svg {
+  fill: currentColor;
+}
+[data-play]:not([data-playing]) svg:last-child,
+[data-playing] svg:first-child {
+  display: none;
+}
+.trace-caption {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  align-content: center;
+  gap: 6px 12px;
+}
+.trace-caption:has(.connection-explanation) {
+  min-height: 77px;
+}
+.connection-index {
+  color: var(--accent);
+  background: var(--soft);
+  padding: 5px 9px;
+  border-radius: 7px;
+  font: 500 13px/1.2 var(--mono);
+  white-space: nowrap;
+}
+.connection-copy {
+  font-weight: 650;
+  color: var(--ink);
+  text-wrap: pretty;
+}
+.connection-explanation {
+  width: 100%;
+  color: var(--muted);
+  line-height: 1.4;
+  font-size: 16px;
+  text-wrap: pretty;
+}
+.diagram[data-mode="text"] .connection-explanation {
+  display: none;
+}
+.diagram[data-mode="text"] .trace-caption {
+  min-height: 0;
+}
+@media (pointer: coarse), (max-width: 740px) {
+  .trace-actions button {
+    width: 44px;
+    height: 44px;
+  }
+}
+@container (max-width:540px) {
+  .diagram-lines {
+    padding: 8px;
+  }
+  .trace-bar:not([hidden]) {
+    padding: 10px 12px 14px;
+    gap: 6px 10px;
+  }
+  .trace-caption {
+    display: contents;
+  }
+  .connection-index {
+    grid-area: 1/1;
+    justify-self: start;
+    font-size: 14px;
+  }
+  .trace-actions {
+    grid-area: 1/2;
+  }
+  .connection-copy,
+  .connection-explanation {
+    grid-column: 1/-1;
+  }
+  .connection-explanation {
+    min-height: 4.2em;
+    font-size: 15px;
+  }
+  .diagram[data-mode="text"] .connection-copy {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+}
+.connection-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: var(--soft);
+  color: var(--blue);
+}
+.diagram-lines [aria-current="true"] {
+  background: var(--soft);
+  color: var(--ink);
+}
+.diagram-lines [aria-current="true"] .connection-icon {
+  color: var(--paper);
+  background: var(--blue);
+}
+.diagram[data-kind="sequence"] .connection-icon {
+  position: relative;
+  z-index: 1;
+}
+.diagram[data-kind="sequence"] .connection-icon::after {
+  content: counter(message);
+  position: absolute;
+  top: -5px;
+  right: -6px;
+  font: 600 12px var(--body);
+  background: var(--paper);
+  color: var(--muted);
+  border-radius: 9px;
+  min-width: 16px;
+  text-align: center;
+}
+.drawing-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 15px;
+  gap: 0 14px;
+  background: var(--paper);
+  border-radius: 0 0 12px 12px;
+  border-top: 1px solid var(--line);
+}
+.diagram .drawing-links a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  color: var(--blue);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.diagram .drawing-links a:hover {
+  text-decoration: underline;
+}
+.diagram-targets,
+.pan-hint,
+.trace-hint {
+  display: none;
+}
+@media screen and (scripting: enabled) {
+  .diagram[data-mode="image"]:has(.diagram-scroll[tabindex]) .pan-hint {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 5px 0 8px;
+    background: var(--shade);
+    color: var(--muted);
+    font-size: 14px;
+  }
+  .diagram[data-mode="image"]:not([data-narrow]) [data-layout="wide"],
+  .diagram[data-mode="image"][data-narrow] [data-layout="narrow"] {
+    grid-area: 1 / 1;
+    position: relative;
+    display: block;
+    width: 100%;
+    margin-inline: auto;
+    pointer-events: none;
+  }
+  .diagram-targets button {
+    position: absolute;
+    pointer-events: auto;
+    border-radius: 12px;
+    background: transparent;
+    transition: box-shadow 0.16s ease;
+  }
+  .diagram-targets button:is(:focus-visible, :hover) {
+    box-shadow:
+      0 0 0 3px color-mix(in srgb, var(--blue) 24%, transparent),
+      0 5px 16px #12398324;
+  }
+  @container (min-width:598px) {
+    .diagram[data-mode="image"] .trace-hint {
+      display: block;
+      position: absolute;
+      inset: 0 135px auto;
+      color: var(--muted);
+      text-align: center;
+      font-size: 14px;
+      line-height: 44px;
+      pointer-events: none;
+    }
+  }
+}
+.diagram-lines [aria-current="true"] {
+  border-radius: 9px;
+}

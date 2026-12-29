@@ -1,0 +1,290 @@
+/* Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. */
+
+/* Keep the reading column and outline stable across different kinds of docs. */
+.implementation-links,
+.project-path,
+.primitive-api,
+.design-record {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0 18px;
+  color: var(--muted);
+  font-size: 15px;
+}
+:is(.implementation-links, .project-path, .primitive-api, .design-record) a,
+.design-record strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  max-width: 100%;
+}
+:is(.implementation-links, .project-path, .primitive-api, .design-record) svg {
+  flex: none;
+}
+:is(.implementation-links, .project-path, .primitive-api, .design-record)
+  a:hover {
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+
+.implementation-links {
+  justify-content: flex-start;
+  gap: 22px;
+  color: var(--blue);
+  font-weight: 600;
+}
+.docs-shell .mode-links a {
+  min-height: 44px;
+}
+/* Runnable projects use a terminal for shell commands only. */
+.project-path {
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+}
+.project-path a {
+  font: 500 14px var(--mono);
+  color: var(--green);
+}
+.topic-opening .code[data-syntax="bash"] {
+  background: #10233f;
+  border-color: #273d60;
+  color: #f8fbff;
+}
+.topic-opening [data-syntax="bash"] .codebar {
+  background: #182e4d;
+  color: #b9cbee;
+  border-color: #314869;
+}
+.topic-opening [data-syntax="bash"] .codebar span::before {
+  content: "$";
+  font: 600 16px var(--mono);
+  margin-right: 10px;
+  color: #80e6d1;
+}
+.topic-opening [data-syntax="bash"] .codebar button {
+  color: white;
+}
+.topic-opening [data-syntax="bash"] :is(.shiki, .shiki span) {
+  background: transparent !important;
+  color: var(--shiki-dark, #eef5ff) !important;
+}
+.topic-opening [data-visual="comparison"] .table-wrap {
+  margin-top: 0;
+}
+.topic-opening [data-visual="comparison"] td code {
+  white-space: nowrap;
+}
+.comparison-hint {
+  display: none;
+  color: var(--muted);
+  font-size: 14px;
+}
+.comparison-hint:has(+ .topic-opening .table-wrap[tabindex="0"]) {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 10px;
+}
+.primitive-api {
+  background: var(--shade);
+  padding: 4px 16px;
+  border-left: 3px solid var(--blue);
+}
+.primitive-api a {
+  font-weight: 600;
+  color: var(--blue);
+}
+.primitive-api code {
+  font: 500 15px var(--mono);
+  color: var(--ink);
+}
+.design-record {
+  justify-content: flex-start;
+  border-block: 1px solid var(--line);
+  margin-top: 22px;
+  padding-block: 5px;
+}
+.design-record strong {
+  color: var(--warning);
+}
+.design-record[data-status="Decision"] strong {
+  color: var(--ink);
+}
+.design-record[data-status="Implemented"] strong {
+  color: var(--green);
+}
+.design-record a:last-child {
+  margin-left: auto;
+  color: var(--blue);
+}
+
+.docs-shell
+  .doc-chapter:first-of-type:not(#guide):has(
+    .topic-opening,
+    .review-list,
+    .reference-index,
+    [data-visual="directory"],
+    .source-example
+  )
+  .chapter-label,
+.docs-shell .design-record ~ .doc-chapter:first-of-type .chapter-label {
+  font: 600 22px/1.3 var(--display);
+  text-transform: none;
+  letter-spacing: -0.025em;
+  color: var(--ink);
+  &::after {
+    content: none;
+  }
+}
+:is(#review-sections, [data-section="examples"]) .chapter-label svg {
+  color: var(--green);
+}
+
+/* The reference index filters the page, without hiding any of the article. */
+.reference-index label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-inline: 14px;
+  background: var(--shade);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--muted);
+  font-size: 14px;
+}
+.reference-index label:focus-within {
+  border-color: var(--blue);
+  box-shadow: 0 0 0 3px var(--soft);
+}
+.reference-index input {
+  min-width: 0;
+  flex: 1;
+  min-height: 48px;
+  font: 400 16px var(--body);
+  color: var(--ink);
+  background: transparent;
+  outline: none;
+}
+.reference-index input::placeholder {
+  color: var(--muted);
+}
+.reference-index > p {
+  margin-block: 18px;
+}
+.reference-index > p button {
+  color: var(--blue);
+  text-decoration: underline;
+}
+.reference-index nav,
+.review-list ul {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 275px), 1fr));
+  gap: 0 28px;
+  margin: 12px 0 0;
+  list-style: none;
+  padding: 0;
+}
+.reference-index nav a,
+.review-list li {
+  display: flex;
+  border-bottom: 1px solid var(--line);
+}
+.reference-index nav a,
+.review-list li a {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 4px;
+  min-height: 48px;
+  font-size: 16px;
+  line-height: 1.35;
+  color: var(--ink);
+}
+:is(.reference-index nav, .review-list li) a svg {
+  flex: none;
+  color: var(--muted);
+}
+:is(.reference-index nav, .review-list li) a:is(:hover, :focus-visible) {
+  color: var(--blue);
+  background: var(--shade);
+}
+.review-count {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0 16px;
+  color: var(--muted);
+  font-size: 15px;
+}
+.review-count progress {
+  flex: 1;
+  min-width: 44px;
+  height: 7px;
+  background: var(--line);
+  accent-color: var(--green);
+  border: none;
+  border-radius: 6px;
+  overflow: hidden;
+}
+.review-count progress::-webkit-progress-bar {
+  background: var(--line);
+}
+.review-count progress::-webkit-progress-value {
+  background: var(--green);
+}
+.review-count progress::-moz-progress-bar {
+  background: var(--green);
+}
+.review-count button,
+.review-list li button {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  justify-content: center;
+  color: var(--green);
+  min-height: 44px;
+  min-width: 44px;
+}
+.review-count button:disabled {
+  color: var(--muted);
+}
+.review-list li a {
+  flex: 1;
+}
+.review-list li button span {
+  display: grid;
+  place-items: center;
+  width: 19px;
+  height: 19px;
+  border: 1.5px solid var(--muted);
+  border-radius: 5px;
+}
+.review-list li button[aria-checked="true"] span {
+  background: var(--green);
+  color: var(--paper);
+  border-color: var(--green);
+}
+@media (max-width: 540px) {
+  .project-path {
+    border-bottom: 0;
+    padding-bottom: 0;
+  }
+  .reference-index label {
+    padding-inline: 10px;
+    gap: 7px;
+  }
+  .design-record a:last-child {
+    margin-left: 0;
+  }
+  .review-count progress {
+    flex: 1 0 100%;
+    order: 1;
+  }
+  .review-count button {
+    margin-left: auto;
+  }
+}

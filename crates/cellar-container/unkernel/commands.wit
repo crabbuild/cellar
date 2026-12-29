@@ -4,4 +4,11 @@ package cellar:linux@1.0.0;
 world linux-commands {
     /// Run an argv in the authorized workspace. Return status, stdout, stderr.
     import execute: func(argv: list<string>) -> result<tuple<s64, list<u8>, list<u8>>, string>;
+    import inspect: func() -> result<tuple<s64, bool>, string>;
+    import upload: func(path: string, contents: list<u8>) -> result<s64, string>;
+    import download: func(path: string) -> result<list<u8>, string>;
+    import hibernate: func() -> result<s64, string>;
+    /// One host-selected destination. The component cannot choose a new cell.
+    import fork: func() -> result<s64, string>;
+    import destroy: func() -> result<_, string>;
 }

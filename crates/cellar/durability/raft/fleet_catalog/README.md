@@ -20,6 +20,22 @@ raft/<cluster>/fleet/
 
 **Only the new root admits a change.** Pages from a failed commit mean nothing.
 
+The genesis pin fixes the [gossip partition count](../../../../../docs/design/multi-raft/discovery-scale.md#choose-the-gossip-partitions).
+The catalog checks every head against this count. Discovery partitions
+do not constrain replica placement or grant membership.
+
+[Pending reservations](reservations.rs) live outside Nodes. Rooted claims
+protect them across all partitions until cancellation or admission. The
+Nodes table retains every admitted identity. A storage engine belongs to one
+node, whether pinned at registration or on first boot. The
+[discovery index](discovery_index.rs) permanently binds each published leaf
+fingerprint to its first node. A signed renewal checks this claim by key.
+
+Topology and trust use the current roster. Only a terminal removal publishes
+a smaller roster, the final node record and permanent node, disk and engine
+claims together. Inventory and recovery can still request a retired owner by ID. See
+[retired nodes](retired_nodes.rs) and [replacement](../../../../../docs/design/multi-raft/discovery-scale.md#replace-a-retired-host).
+
 ## Commit a change
 
 Every change carries an identity, so an unknown result can be settled later:

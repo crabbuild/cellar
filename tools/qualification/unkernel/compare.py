@@ -25,7 +25,7 @@ DIGESTS = {
 }
 METRICS = ("warm_us", "prepared_uname_close_us", "fork_handle_us",
            "fork_write_save_us", "reopen_read_save_us", "shell_loop_us",
-           "file_us", "sha256_us", "gzip_roundtrip_us")
+           "file_us", "sha256_us", "gzip_roundtrip_us", "upload_us", "download_us")
 
 
 def digest(path):
@@ -64,31 +64,69 @@ def reference(root):
     return root / "target/release/examples/cellar_reference", fixture
 
 
-def measure(binary, kernel, directory, rounds, cpus, *extra):
+def measure(binary, kernel, directory, rounds, cpus, profile=None, *, cache=None, hit=False):
     directory.mkdir()
+    args = [binary, kernel, directory, str(rounds), str(cpus)]
+    if profile:
+        args += [profile, cache or directory / "cache"]
     start = time.monotonic()
     with tempfile.TemporaryFile(dir=directory) as output:
-        with subprocess.Popen([binary, kernel, directory, str(rounds), str(cpus), *extra],
-                              stdout=output) as process:
+        with subprocess.Popen(args, stdout=output) as process:
             _, status, stats = os.wait4(process.pid, 0)
             process.returncode = os.waitstatus_to_exitcode(status)
             if process.returncode:
-                raise subprocess.CalledProcessError(process.returncode, process.args)
+                raise subprocess.CalledProcessError(process.returncode, args)
         elapsed = time.monotonic() - start
         output.seek(0)
-        rows = json.load(output)
-        if extra:
-            if rows["profile"] != "serial":
-                raise ValueError("wrong kernel profile")
-            rows = rows["samples"]
+        data = json.load(output)
+    report = validate(data, rounds, profile, hit)
+    report.update(seconds=elapsed, cpu_seconds=stats.ru_utime + stats.ru_stime,
+                  peak_rss_bytes=stats.ru_maxrss * (1 if sys.platform == "darwin" else 1024))
+    return report
+
+
+def validate(data, rounds, profile, hit):
+    if profile is None:
+        data = dict(samples=data)
+    elif (not isinstance(data, dict) or data.get("profile") != profile
+          or data.get("cache_hit") is not hit or data.get("rewrite_hit") is not hit
+          or type(data.get("compile_us")) is not int or data["compile_us"] <= 0):
+        raise ValueError("unexpected profile, compilation time or cache reuse")
+    rows = data.get("samples")
     if (not isinstance(rows, list) or len(rows) != rounds or
-            any(not isinstance(row, list) or len(row) != len(METRICS) or
-                any(type(v) is not int or v < 0 for v in row) or row[2] > row[3]
+            any(not isinstance(row, list) or len(row) != len(METRICS)
+                or any(type(v) is not int or v < 0 for v in row) or row[2] > row[3]
+                or min(row[-2:]) <= 0
                 for row in rows)):
         raise ValueError("invalid benchmark samples")
-    return dict(seconds=elapsed, cpu_seconds=stats.ru_utime + stats.ru_stime,
-                peak_rss_bytes=stats.ru_maxrss * (1 if sys.platform == "darwin" else 1024),
-                samples=rows)
+    return data
+
+
+def profiles(cpus):
+    # Full-scan capture requires a single CPU. Preserve the same tracked
+    # profiles and workload order for the entire SMP matrix.
+    order = {"cellar": "portable", "wasmkernel": None, "optimized": "serial"}
+    if cpus == 1:
+        order["compute"] = "compute"
+    return order
+
+
+def paired(cellar, kernel, reference_host, scratch, rounds, cpus, partial=None):
+    order = profiles(cpus)
+    runs = {name: [] for name in order}
+    for i, name in enumerate([*order, *reversed(order)]):
+        binary, image = reference_host if name == "wasmkernel" else (cellar, kernel)
+        try:
+            runs[name].append(measure(binary, image, scratch / str(i), rounds, cpus, order[name]))
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            # A partial run has no ratios. Preserve successful processes for
+            # diagnosis without passing them to the comparison or its gates.
+            if partial is not None:
+                with partial.open("x") as output:
+                    json.dump(dict(cpus=cpus, rounds=rounds, reference=REVISION,
+                                   failed_profile=name, process=i + 1, runs=runs), output)
+            raise RuntimeError(f"{cpus} vCPUs, {name}, process {i + 1} failed") from exc
+    return runs
 
 
 def summarize(runs):
@@ -96,6 +134,7 @@ def summarize(runs):
     latencies = {name: {f"p{p}": sorted(values)[math.ceil(len(rows) * p / 100) - 1]
                    for p in (50, 95, 99)} for name, values in zip(METRICS, zip(*rows))}
     return dict(latencies, observations=len(rows),
+                mean_wall_seconds=statistics.mean(run["seconds"] for run in runs),
                 mean_peak_mib=statistics.mean(run["peak_rss_bytes"] for run in runs) / 2**20,
                 mean_cpu_seconds=statistics.mean(run["cpu_seconds"] for run in runs))
 
@@ -111,31 +150,60 @@ def compare_profiles(baseline, optimized):
     return ratios
 
 
+def relative_to_reference(summary):
+    """Ratios below one favor Cellar. Keep unlike operations separate."""
+    reference = summary["wasmkernel"]
+    report = {}
+    for name, candidate in summary.items():
+        if name == "wasmkernel":
+            continue
+        if candidate["observations"] != reference["observations"]:
+            raise ValueError("unequal paired observations")
+        ratios = {}
+        for metric in METRICS:
+            ratios[metric] = {}
+            for percentile in ("p50", "p95", "p99"):
+                value = candidate[metric][percentile]
+                denominator = reference[metric][percentile]
+                if min(value, denominator) <= 0:
+                    raise ValueError(f"invalid timing for {metric}")
+                ratios[metric][percentile] = value / denominator
+        for metric in ("mean_peak_mib", "mean_cpu_seconds", "mean_wall_seconds"):
+            if not all(math.isfinite(n) and n > 0 for n in (candidate[metric], reference[metric])):
+                raise ValueError(f"invalid resource usage for {metric}")
+            ratios[metric] = candidate[metric] / reference[metric]
+        report[name] = ratios
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scratch", type=Path, required=True, help="private benchmark directory")
     parser.add_argument("--cellar", type=Path, default=Path("target/release/examples/unkernel-compare"))
+    parser.add_argument("--partial", type=Path,
+                        help="write completed runs separately on a process failure")
     parser.add_argument("--cpus", type=int, choices=range(1, 17), default=1)
     parser.add_argument("--rounds", type=int, choices=range(1, 101), default=10)
     args = parser.parse_args()
     root = args.scratch.resolve()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     kernel = HERE / "unkernel.wasm"
-    binaries = {"cellar": (args.cellar.resolve(strict=True), kernel),
-                "wasmkernel": reference(root / "wk"), "optimized": (args.cellar.resolve(), kernel)}
-    runs = {name: [] for name in binaries}
+    cellar = args.cellar.resolve(strict=True)
+    host = reference(root / "wk")
     with tempfile.TemporaryDirectory(dir=root) as tmp:
-        for i, name in enumerate(["cellar", "wasmkernel", "optimized", "optimized", "wasmkernel", "cellar"]):
-            directory = Path(tmp) / str(i)
-            extra = ["serial", directory / "cache"] if name == "optimized" else []
-            runs[name].append(measure(*binaries[name], directory, args.rounds, args.cpus, *extra))
+        runs = paired(cellar, kernel, host, Path(tmp), args.rounds, args.cpus, args.partial)
+    cellar_digest = digest(cellar)
+    binaries = {name: cellar_digest for name in runs}
+    binaries["wasmkernel"] = digest(host[0])
     summary = {name: summarize(data) for name, data in runs.items()}
     ratios = compare_profiles(summary["cellar"], summary["optimized"])
     print(json.dumps(dict(host=platform.platform(), cpus=args.cpus, memory_mib=256,
                           reference=REVISION, reference_set=SET, kernel_sha256=digest(kernel),
-                          binaries={k: digest(v[0]) for k, v in binaries.items()},
+                          transfer_bytes=65553,
+                          binaries=binaries,
                           metrics=METRICS, runs=runs,
-                          summary=summary, optimized_over_baseline=ratios),
+                          summary=summary, optimized_over_baseline=ratios,
+                          relative_to_wasmkernel=relative_to_reference(summary)),
                      indent=2))
 
 

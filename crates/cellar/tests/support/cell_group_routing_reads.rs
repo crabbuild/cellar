@@ -5,6 +5,7 @@ use super::read_gate as gate;
 use super::*;
 use crate::storage_fault;
 use cellar::raft::hosting::RaftCellsOperator;
+use cellar::raft::verification::cell_groups::CellGroupStatus;
 use futures_util::{future::BoxFuture, FutureExt};
 use std::sync::atomic::AtomicU64;
 
@@ -94,16 +95,55 @@ impl Drill<'_> {
     }
 
     async fn wait(&self, label: &str, mut ready: impl FnMut() -> Result<bool>) -> Result<()> {
+        // The reads were admitted earlier, so they give up before this wait
+        // does. Look at the node while they still wait.
+        let halfway = tokio::time::Instant::now() + TIMEOUT / 2;
+        let mut seen = None;
         tokio::time::timeout(TIMEOUT, async {
             while !ready()? {
                 self.callbacks.clean()?;
+                if seen.is_none() && tokio::time::Instant::now() >= halfway {
+                    seen = Some(self.state().await?);
+                }
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
             Ok::<_, anyhow::Error>(())
         })
         .await
-        .with_context(|| label.to_owned())??;
+        .with_context(|| {
+            let seen = seen.as_deref().unwrap_or("no answer");
+            format!("{label}; halfway: {seen}")
+        })??;
         self.callbacks.clean()
+    }
+
+    /// The local group, its reads, and each operation that has not ended yet.
+    async fn state(&self) -> Result<String> {
+        let host = RaftCellsOperator::new(self.host());
+        let group = host
+            .group(self.cluster.managed.history)?
+            .observe(TIMEOUT)
+            .await?;
+        let usage = host.resource_usage();
+        let unfinished: Vec<_> = host
+            .performance()
+            .operations
+            .into_iter()
+            .map(|o| {
+                let ended = o.succeeded + o.failed + o.abandoned;
+                (o.name, o.started.saturating_sub(ended))
+            })
+            .filter(|(_, count)| *count != 0)
+            .collect();
+        Ok(format!(
+            "{:?}, {:?}, queued reads {}, pins {}, admitted {}, in callback {:?}, unfinished {unfinished:?}",
+            group.role,
+            group.status,
+            group.queued_linearizable_reads,
+            usage.runtime.read_pins.items,
+            usage.host.controller.ordinary.items,
+            self.callbacks.entered(),
+        ))
     }
 
     fn sample(&self) -> Result<[u64; 2]> {
@@ -294,6 +334,26 @@ impl Drill<'_> {
         Ok(receipt)
     }
 
+    /// Ask the leader to hand over. It refuses for a moment after each quorum
+    /// check, until its followers answer again, so this call retries.
+    async fn handoff(&self, from: usize, to: usize) -> Result<()> {
+        let group = RaftCellsOperator::new(&self.cluster.managed.hosts[from])
+            .group(self.cluster.managed.history)
+            .with_context(|| format!("public cohort source group {from}"))?;
+        let progress = group.replication_status(TIMEOUT).await?;
+        group
+            .transfer_leadership(
+                LeadershipTransfer {
+                    target: MemberId::new(to as u64 + 1)?,
+                    expected_term: progress.term,
+                    expected_revision: progress.membership_revision,
+                },
+                TIMEOUT,
+            )
+            .await
+            .with_context(|| format!("public cohort handoff {from} -> {to}"))
+    }
+
     async fn leader(&self, target: usize) -> Result<()> {
         let old = self
             .cluster
@@ -301,21 +361,7 @@ impl Drill<'_> {
             .await
             .context("public cohort find current leader")?;
         if old != target {
-            let group = RaftCellsOperator::new(&self.cluster.managed.hosts[old])
-                .group(self.cluster.managed.history)
-                .with_context(|| format!("public cohort source group {old}"))?;
-            let progress = group.replication_status(TIMEOUT).await?;
-            group
-                .transfer_leadership(
-                    LeadershipTransfer {
-                        target: MemberId::new(target as u64 + 1)?,
-                        expected_term: progress.term,
-                        expected_revision: progress.membership_revision,
-                    },
-                    TIMEOUT,
-                )
-                .await
-                .with_context(|| format!("public cohort handoff {old} -> {target}"))?;
+            self.handoff(old, target).await?;
         }
         tokio::time::timeout(TIMEOUT, async {
             loop {
@@ -357,6 +403,39 @@ impl Drill<'_> {
         Ok(())
     }
 
+    /// Run `work` and hold the first log sync of the gated voter that starts
+    /// while its group's status is `selected`. Archive and other engine metadata
+    /// also sync that log, so its next sync need not belong to `work`.
+    async fn hold_sync(
+        &self,
+        work: impl std::future::Future<Output = Result<()>>,
+        selected: impl Fn(&CellGroupStatus) -> bool,
+    ) -> Result<storage_fault::Release> {
+        let group = RaftCellsOperator::new(&self.cluster.managed.hosts[0])
+            .group(self.cluster.managed.history)?;
+        let (candidates, mut syncing) = tokio::sync::mpsc::unbounded_channel();
+        *self.filesystem.sync_when.lock().unwrap() = Some(Arc::new(move || {
+            let (reply, answer) = std::sync::mpsc::sync_channel(1);
+            if candidates.send(reply).is_err() {
+                return false;
+            }
+            answer.recv().unwrap_or(false)
+        }));
+        let sync = self.filesystem.arm(storage_fault::HOLD_SYNC);
+        let held = async {
+            loop {
+                cellar::asyncrt::select! {
+                    _ = self.filesystem.entered.notified() => return Ok::<_, anyhow::Error>(()),
+                    Some(reply) = syncing.recv() => {
+                        let _ = reply.send(selected(&group.status().await?));
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(TIMEOUT, async { tokio::try_join!(work, held) }).await??;
+        Ok(sync)
+    }
+
     async fn prequeued(
         &self,
         ingress: Ingress,
@@ -379,12 +458,10 @@ impl Drill<'_> {
             .controller
             .ordinary;
         ensure!(ordinary.items == 0 && ordinary.max_items == 2);
-        let sync = self.filesystem.arm(storage_fault::HOLD_SYNC);
-        RaftCellsOperator::new(&self.cluster.managed.hosts[1])
-            .group(self.cluster.managed.history)?
-            .transfer_leader(MemberId::new(1)?)
-            .await?;
-        tokio::time::timeout(TIMEOUT, self.filesystem.entered.notified()).await?;
+        let sync = self
+            .hold_sync(self.handoff(1, 0), |status| status.term > old_term)
+            .await
+            .context("hold a log sync of the handoff")?;
         let held_status = RaftCellsOperator::new(self.host())
             .group(self.cluster.managed.history)?
             .status()

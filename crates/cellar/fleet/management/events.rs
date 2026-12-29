@@ -359,8 +359,23 @@ impl FleetClient {
         operator: &str,
         body: Value,
     ) -> Result<Value> {
+        self.event_route(scope, route, operator, &body)
+            .await
+            .map_err(unsent)?
+            .call(body)
+            .await
+    }
+
+    /// Finds the nodes that can carry an event request, and sends nothing yet.
+    async fn event_route(
+        &self,
+        scope: &str,
+        route: &str,
+        operator: &str,
+        body: &Value,
+    ) -> Result<Reachable> {
         ensure!(
-            serde_json::to_vec(&body)?.len() <= 16 << 10,
+            serde_json::to_vec(body)?.len() <= 16 << 10,
             "event operator request exceeds bounds"
         );
         Reachable::from_entrances_route(
@@ -377,8 +392,6 @@ impl FleetClient {
         )
         .await?
         .with_operator(&self.bucket, operator)
-        .await?
-        .call(body)
         .await
     }
 
@@ -389,7 +402,7 @@ impl FleetClient {
         operator: &str,
         operation: &str,
     ) -> Result<Value> {
-        action.validate(scope, operation)?;
+        action.validate(scope, operation).map_err(unsent)?;
         let reply = self
             .event_control(
                 scope,
@@ -533,6 +546,46 @@ impl FleetClient {
         selected.context("event stream binding not found")
     }
 
+    /// The declared stream that the operator opened, checked against its owner.
+    async fn stream_binding(
+        &self,
+        application: &str,
+        environment: &str,
+        resource_id: &str,
+    ) -> Result<events::Binding> {
+        let declaration = self.event_binding(application, environment).await?;
+        if declaration.resource.id.is_some() {
+            let binding = declaration.explicit()?;
+            ensure!(
+                binding.resource.id == resource_id,
+                "stream binding changed; reopen the workspace"
+            );
+            Ok(binding)
+        } else {
+            let candidate = events::Resource {
+                tenant: declaration.resource.tenant.clone(),
+                application: declaration.resource.application.clone(),
+                id: resource_id.into(),
+                name: declaration.resource.name.clone(),
+                family: declaration.resource.family.clone(),
+            };
+            let Descriptor::Stream {
+                resource: Some(resource),
+                ..
+            } = (match self
+                .event_inventory(&events::cell_scope(&candidate)?, InventoryRequest::Describe)
+                .await?
+            {
+                InventoryReply::Descriptor(descriptor) => descriptor,
+                _ => anyhow::bail!("stream identity unavailable"),
+            })
+            else {
+                anyhow::bail!("stream identity unavailable")
+            };
+            declaration.resolve(resource)
+        }
+    }
+
     /// Platform metadata only. The returned catalog cannot mint resource grants.
     pub async fn event_resources(
         &self,
@@ -582,38 +635,11 @@ impl FleetClient {
         operator: &str,
         operation: &str,
     ) -> Result<Value> {
-        action.validate(resource_id, operation)?;
-        let declaration = self.event_binding(application, environment).await?;
-        let binding = if declaration.resource.id.is_some() {
-            let binding = declaration.explicit()?;
-            ensure!(
-                binding.resource.id == resource_id,
-                "stream binding changed; reopen the workspace"
-            );
-            binding
-        } else {
-            let candidate = events::Resource {
-                tenant: declaration.resource.tenant.clone(),
-                application: declaration.resource.application.clone(),
-                id: resource_id.into(),
-                name: declaration.resource.name.clone(),
-                family: declaration.resource.family.clone(),
-            };
-            let Descriptor::Stream {
-                resource: Some(resource),
-                ..
-            } = (match self
-                .event_inventory(&events::cell_scope(&candidate)?, InventoryRequest::Describe)
-                .await?
-            {
-                InventoryReply::Descriptor(descriptor) => descriptor,
-                _ => anyhow::bail!("stream identity unavailable"),
-            })
-            else {
-                anyhow::bail!("stream identity unavailable")
-            };
-            declaration.resolve(resource)?
-        };
+        action.validate(resource_id, operation).map_err(unsent)?;
+        let binding = self
+            .stream_binding(application, environment, resource_id)
+            .await
+            .map_err(unsent)?;
         if matches!(action, EventStreamAction::RetirementProof) {
             return self
                 .event_retirement_proof(binding.resource, operator)
@@ -622,12 +648,12 @@ impl FleetClient {
         let bound_resource = binding.resource.clone();
         let request = stream_control::Request {
             binding,
-            command: action.command(operation)?,
+            command: action.command(operation).map_err(unsent)?,
         };
-        request.prepare(operator.into())?;
+        request.prepare(operator.into()).map_err(unsent)?;
         let reply = self
             .event_control(
-                &request.scope()?,
+                &request.scope().map_err(unsent)?,
                 "streams",
                 operator,
                 serde_json::to_value(&request)?,

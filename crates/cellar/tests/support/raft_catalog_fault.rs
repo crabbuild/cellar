@@ -483,6 +483,7 @@ pub struct Store {
     pub group_head_reads_resume: tokio::sync::Notify,
     pub hold_view_reads: AtomicBool,
     pub view_reads: AtomicUsize,
+    pub observed_views: std::sync::Mutex<Option<std::collections::BTreeSet<String>>>,
     pub active_view_reads: AtomicUsize,
     pub view_reads_resume: tokio::sync::Notify,
 }
@@ -1197,6 +1198,9 @@ impl ObjectStore for Store {
         }
         if path.filename() == Some("view") {
             self.view_reads.fetch_add(1, Ordering::AcqRel);
+            if let Some(views) = self.observed_views.lock().unwrap().as_mut() {
+                views.insert(path.to_string());
+            }
 
             struct Reading<'a>(&'a AtomicUsize);
 

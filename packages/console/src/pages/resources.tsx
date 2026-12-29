@@ -29,13 +29,12 @@ import { Field, FieldLabel } from "@/components/ui/field"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
-  Coverage,
   Feedback,
-  NextPage,
   Nothing,
   PageHeading,
   Refresh,
 } from "@/components/console-ui"
+import { Pager } from "@/components/pager"
 import { fleetPath, useApi, type Application, type Page } from "@/lib/api"
 
 const definitions = {
@@ -105,7 +104,7 @@ export default function Resources({
 function ResourceList({ kind }: { kind: keyof typeof definitions }) {
   const [search, setSearch] = useState("")
   const { fleet = "" } = useParams()
-  const [params, setParams] = useSearchParams()
+  const [params] = useSearchParams()
   const data = useApi<Page<Application>>(
     fleetPath(fleet, `/applications?${params}`)
   )
@@ -158,7 +157,7 @@ function ResourceList({ kind }: { kind: keyof typeof definitions }) {
           <FleetEventInventory fleet={fleet} />
         </TabsContent>
         <TabsContent value="bindings">
-          <Feedback loading={data.isPending} error={data.error}>
+          <Feedback query={data}>
             {resources.length ? (
               <div className="table-toolbar">
                 <Field>
@@ -244,15 +243,12 @@ function ResourceList({ kind }: { kind: keyof typeof definitions }) {
                         ? "Try another name or clear the filter to see all resources on this page."
                         : "Declare a resource binding in your application configuration, then publish the application to this fleet."
                     }
+                    unread={resources.length ? [] : data.data?.warnings}
                   />
                 </CardContent>
               </Card>
             )}
-            <Coverage page={data.data} />
-            <NextPage
-              cursor={data.data?.next_cursor}
-              onNext={(cursor) => setParams({ cursor })}
-            />
+            <Pager page={data.data} noun="application" />
           </Feedback>
         </TabsContent>
       </Tabs>

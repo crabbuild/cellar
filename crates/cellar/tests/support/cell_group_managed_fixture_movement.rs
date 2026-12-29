@@ -434,7 +434,8 @@ pub async fn current_leader(
     members: &[u64],
     history: GroupHistory,
 ) -> Result<usize> {
-    tokio::time::timeout(TIMEOUT, async {
+    let mut latest = vec![None; hosts.len()];
+    let observed = tokio::time::timeout(LEADER_TIMEOUT, async {
         loop {
             for (i, (host, member)) in hosts.iter().zip(members).enumerate() {
                 let status = RaftCellsOperator::new(host)
@@ -450,11 +451,15 @@ pub async fn current_leader(
                 if status.ready && status.leader == Some(*member) {
                     return Ok::<_, anyhow::Error>(i);
                 }
+                latest[i] = Some(status);
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
-    .await?
+    .await;
+    observed.with_context(|| {
+        format!("current leader deadline history={history:?} members={members:?} latest={latest:?}")
+    })?
 }
 
 pub async fn verify_cells(host: &RaftCells, seed: &SeededCells, sequence: u64) -> Result<()> {

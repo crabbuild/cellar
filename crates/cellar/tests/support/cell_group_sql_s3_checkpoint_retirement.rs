@@ -81,10 +81,12 @@ pub(super) async fn progress(store: Arc<object_store::memory::InMemory>, stop: b
     let (mut fixture, route, source, other) =
         enroll_sql_cells_with_admission(initial, true, filesystem, true).await?;
     for node in 0..3 {
+        // Both cells run on one SQL worker and the group's applies return
+        // through the other, so holding the cells' worker leaves apply running.
         let pool = CellGroupSqlPool::start(
             &fixture.cluster.voters[node].log,
             CellSqlLimits {
-                workers: 1,
+                workers: 2,
                 queue_per_worker: 1,
                 max_pending_cells: 2,
                 group_pending_cells: 2,
@@ -106,6 +108,8 @@ pub(super) async fn progress(store: Arc<object_store::memory::InMemory>, stop: b
         .reconciliation_authority(route.history, source.clone())
         .await?;
     let selected = reads::selected(&mut fixture, 0, &other, CellReadConsistency::Stale).await?;
+    let held_selected =
+        reads::selected(&mut fixture, 0, &other, CellReadConsistency::Stale).await?;
     let (archive, _) = archive_controller::registration(&fixture, &route, true).await?;
     let controllers = controller::start_with_limits(&mut fixture, controller::limits()).await?;
     controllers[0].archive(archive.clone())?.response().await?;
@@ -158,32 +162,31 @@ pub(super) async fn progress(store: Arc<object_store::memory::InMemory>, stop: b
                 None,
             )
             .await?;
-        let before_proof = pending::calls(
-            &fixture.cluster.voters[0].log.performance_snapshot(),
-            "cell_checkpoint_proof",
-        )?;
-        // Hold the actual applied-root sync after SQL apply preparation has
-        // joined. Its proof can then finish while unrelated SQL is held.
-        let append_gate = fixture.cluster.voters[0].gate.clone();
-        let called = calls.clone();
-        let applying = fixture.cluster.voters[0].log.clone();
-        let before_apply = pending::calls(&applying.performance_snapshot(), "sql_prepare")?;
-        *append_gate.sync_when.lock().unwrap() = Some(Arc::new(move || {
-            called.load(Ordering::Acquire) != 0
-                && pending::calls(&applying.performance_snapshot(), "sql_prepare")
-                    .is_ok_and(|count| count > before_apply)
+        let leader = fixture.cluster.voters[0].log.clone();
+        let ended = |name| pending::calls(&leader.performance_snapshot(), name);
+        let before_proof = ended("cell_checkpoint_proof")?;
+        let before_handoff = ended("cell_checkpoint_handoff")?;
+        // Hold the leader's own apply while it checks the checkpoint's image.
+        // No proof exists before that apply ends, so unrelated SQL can always
+        // take the cells' worker first.
+        let images = fixture.cluster._root.path().join("rooted-0");
+        let applying = leader.clone();
+        *gate.read_when.lock().unwrap() = Some(Arc::new(move |path| {
+            path.starts_with(&images)
+                && pending::running(&applying.performance_snapshot(), "sql_prepare")
+                    .is_ok_and(|running| running)
         }));
-        let append_release = append_gate.arm(files::HOLD_SYNC);
+        let release_apply = gate.arm(files::HOLD_EXTENT_READ);
         let mut call = Box::pin(controllers[0].command(invocation, options.clone())?.response());
         cellar::asyncrt::select! {
-            entered = tokio::time::timeout(Duration::from_secs(5), append_gate.entered.notified()) => {
-                entered.with_context(|| format!("applied-root sync did not enter: callbacks={}", calls.load(Ordering::Acquire)))?;
+            entered = tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()) => {
+                entered.with_context(|| format!("checkpoint apply did not enter: callbacks={}", calls.load(Ordering::Acquire)))?;
             }
-            outcome = &mut call => anyhow::bail!("command returned before applied-root sync: {}", outcome.err().map_or_else(|| "unexpected success".into(), |e| format!("{e:?}"))),
+            outcome = &mut call => anyhow::bail!("command returned before its checkpoint applied: {}", outcome.err().map_or_else(|| "unexpected success".into(), |e| format!("{e:?}"))),
         }
         let (entered, waiting) = tokio::sync::oneshot::channel();
         let (release_sql, wait_sql) = std::sync::mpsc::sync_channel::<()>(0);
-        let mut holding = Box::pin(pool.query(other_options.clone(), selected, move |db, _| {
+        let mut holding = Box::pin(pool.query(other_options.clone(), held_selected, move |db, _| {
             let _ = entered.send(());
             let _ = wait_sql.recv();
             Ok(db
@@ -195,13 +198,13 @@ pub(super) async fn progress(store: Arc<object_store::memory::InMemory>, stop: b
         tokio::time::timeout(Duration::from_secs(5), waiting)
             .await
             .context("holding query did not enter")??;
-        drop(append_release);
+        anyhow::ensure!(
+            pending::running(&leader.performance_snapshot(), "sql_prepare")?,
+            "checkpoint applied before unrelated SQL took its worker"
+        );
+        drop(release_apply);
         tokio::time::timeout(Duration::from_secs(5), async {
-            while pending::calls(
-                &fixture.cluster.voters[0].log.performance_snapshot(),
-                "cell_checkpoint_proof",
-            )? == before_proof
-            {
+            while ended("cell_checkpoint_proof")? == before_proof {
                 tokio::task::yield_now().await;
             }
             Ok::<_, anyhow::Error>(())
@@ -238,9 +241,33 @@ pub(super) async fn progress(store: Arc<object_store::memory::InMemory>, stop: b
         tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
             .await
             .context("physical staging did not enter")?;
+        anyhow::ensure!(
+            ended("cell_checkpoint_handoff")? == before_handoff,
+            "private retirement could start before staging held it"
+        );
         drop(release_sql);
         let read = holding.await?;
         drop(read);
+        // The SQL owner now takes the proof and starts the held retirement.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ended("cell_checkpoint_handoff")? == before_handoff {
+                tokio::task::yield_now().await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("SQL owner did not take the checkpoint")??;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            pool.query(other_options, selected, |db, _| {
+                Ok(db
+                    .query_row("SELECT n FROM value", [], |r| r.get::<_, i64>(0))?
+                    .to_le_bytes()
+                    .to_vec())
+            }),
+        )
+        .await
+        .context("unrelated SQL waited for private retirement")??;
         // The command's foreground guard prevents a background cut from
         // satisfying this oracle. This must be the actual S3 input-proof lane.
         let progressed = matches!(
@@ -250,7 +277,14 @@ pub(super) async fn progress(store: Arc<object_store::memory::InMemory>, stop: b
             .await,
             Ok(Ok(()))
         );
-        let withheld = resumed.load(Ordering::Acquire) == 0;
+        // Both proofs are complete, so only the retirement can hold it back.
+        let withheld = tokio::time::timeout(Duration::from_millis(200), async {
+            while resumed.load(Ordering::Acquire) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_err();
         let admission = pool.usage()?;
         let charge = inventory.usage()?;
         let mut closing = stop.then(|| Box::pin(controllers[0].close()));

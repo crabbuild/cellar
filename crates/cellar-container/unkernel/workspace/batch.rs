@@ -55,17 +55,27 @@ impl Batch {
         ctx: &Context,
         guest: &JobGuest,
     ) -> Result<Completed> {
-        let commands = try_join_all(std::iter::once(self.first).chain(self.rest).map(
-            |job| async move {
-                let command = job.prepare()?;
-                let value = job.io.execute(session, ctx, command).await?;
-                Ok::<_, anyhow::Error>(ExecOutput {
-                    exit_code: value["exit_code"].as_i64().context("missing exit code")?,
-                    stdout: STANDARD.decode(field(&value, "stdout")?)?,
-                    stderr: STANDARD.decode(field(&value, "stderr")?)?,
-                })
-            },
-        ));
+        // ExecOutput holds a session's control lock until exit. Siblings
+        // may wait for one another, so give each an independent adapter
+        // session. The provider still pins every command to the same JobGuest
+        // and each session validates the original event's authority.
+        let commands = try_join_all(
+            std::iter::once(self.first)
+                .chain(self.rest)
+                .enumerate()
+                .map(|(index, job)| async move {
+                    let sibling = (index != 0)
+                        .then(|| crate::Adapter::new(session.provider.clone()).session());
+                    let session = sibling.as_ref().unwrap_or(session);
+                    let command = job.prepare()?;
+                    let value = job.io.execute(session, ctx, command).await?;
+                    Ok::<_, anyhow::Error>(ExecOutput {
+                        exit_code: value["exit_code"].as_i64().context("missing exit code")?,
+                        stdout: STANDARD.decode(field(&value, "stdout")?)?,
+                        stderr: STANDARD.decode(field(&value, "stderr")?)?,
+                    })
+                }),
+        );
         let exchange = async {
             let Some(op) = self.exchange else {
                 return Ok(Vec::new());

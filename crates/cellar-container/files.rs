@@ -10,7 +10,7 @@ use cellar::sdk::{
     Context,
 };
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,9 +21,9 @@ struct Read {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Write {
+struct Write<D = String> {
     path: String,
-    data: String,
+    data: D,
     mode: u32,
 }
 
@@ -52,19 +52,16 @@ pub(crate) fn validate(operation: Operation, input: &Value, limits: &Limits) -> 
             value.path
         }
         Operation::WriteFile => {
-            let value: Write = serde_json::from_value(input.clone())?;
+            let value = Write::<&str>::deserialize(input)?;
             ensure!(
                 value.path != "/" && value.mode <= 0o777,
                 "invalid file destination or mode"
             );
-            ensure!(
-                value.data.len() <= limits.max_body_bytes.div_ceil(3).saturating_mul(4),
-                "file data exceeds host limit"
-            );
-            ensure!(
-                STANDARD.decode(value.data)?.len() <= limits.max_body_bytes,
-                "file data exceeds host limit"
-            );
+            crate::values::binary_len(
+                value.data,
+                limits.max_body_bytes,
+                "file data exceeds host limit",
+            )?;
             value.path
         }
         Operation::StatFile => serde_json::from_value::<Stat>(input.clone())?.path,
@@ -92,11 +89,13 @@ pub(crate) async fn execute(
     match operation {
         Operation::ReadFile => {
             let value: Read = serde_json::from_value(input)?;
-            Ok(json!(STANDARD.encode(
-                container
-                    .read_file(context, FilePath::new(value.path)?, value.max_bytes)
-                    .await?
-            )))
+            Ok(Value::String(
+                STANDARD.encode(
+                    container
+                        .read_file(context, FilePath::new(value.path)?, value.max_bytes)
+                        .await?,
+                ),
+            ))
         }
         Operation::WriteFile => {
             let value: Write = serde_json::from_value(input)?;

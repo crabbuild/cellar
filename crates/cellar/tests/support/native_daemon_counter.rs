@@ -5,6 +5,7 @@
 // Process orchestration runs outside the cell execution boundary and uses
 // host wall-clock deadlines while child nodes own their execution domains.
 use anyhow::{bail, Context as _, Result};
+use cellar::fleet::management::{FailedChange, FleetClient, NodeAction, PageRequest};
 use cellar::{bucket::Bucket, sdk::ExecutionDomain};
 use reqwest::{Client, Method};
 use serde_json::{json, Value};
@@ -545,6 +546,52 @@ async fn exercise(mode: DurabilityMode) -> Result<()> {
             counter(&client, node, "tenant-acme", false).await?,
             (2, "v2".into())
         );
+    }
+    let fleet = FleetClient::new(bucket.clone(), false);
+    let nodes = fleet.nodes(PageRequest::default()).await?.items;
+    assert_eq!(nodes.len(), 2);
+    for node in nodes {
+        let error = fleet
+            .node_action(&node.id, &node.generation, NodeAction::Reload)
+            .await
+            .unwrap_err();
+        let text = error.to_string();
+        assert!(
+            text.contains("no compiled application registered"),
+            "{text}"
+        );
+        assert_eq!(FailedChange::of(&error), FailedChange::Refused);
+    }
+    // These nodes can run this deployment, but it reads a stream that does not exist.
+    // A node notices that while it prepares the streams, and may have made some by then.
+    let mut unprepared = config;
+    unprepared.stream_bindings = serde_json::from_value(json!([{
+        "environment": "ORDERS", "principal": "native-counter", "grant": "orders", "read": true,
+        "resource": {
+            "tenant": "tenant", "application": "shop", "name": "orders", "family": "orders",
+            "id": "00000000000000000000000000000001",
+        },
+    }]))?;
+    let artifact = cellar::native_deploy::executable_identity(
+        &executable,
+        cellar::native_deploy::current_target(),
+    )?;
+    cellar::native_deploy::Package {
+        primary: unprepared.manifest(vec![artifact.clone()])?,
+        cohosted: Vec::new(),
+    }
+    .publish(
+        &bucket,
+        &std::collections::BTreeMap::from([(artifact.sha256, executable.clone())]),
+    )
+    .await?;
+    for node in fleet.nodes(PageRequest::default()).await?.items {
+        let error = fleet
+            .node_action(&node.id, &node.generation, NodeAction::Reload)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("NotInitialized"), "{error}");
+        assert_eq!(FailedChange::of(&error), FailedChange::Unknown);
     }
     // Move ownership through the real graceful drain. The surviving process
     // restores the committed SQLite state from the retained replication path.

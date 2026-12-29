@@ -2023,6 +2023,8 @@ async fn management_authentication_generation_and_host_capabilities_are_enforced
         unsigned.status() == 401 || unsigned.status() == 403,
         "unsigned management request accepted"
     );
+    let unsigned: serde_json::Value = unsigned.json().await?;
+    ensure!(unsigned["outcome"] == "not_committed", "{unsigned}");
     let auth = PeerAuth::new([11; 32], "console-test")?;
     for (generation, action, status) in [
         ("stale-generation", "state", 409),
@@ -2046,8 +2048,12 @@ async fn management_authentication_generation_and_host_capabilities_are_enforced
             "unexpected management status {}",
             response.status()
         );
+        let body: serde_json::Value = response.json().await?;
+        ensure!(
+            (body["outcome"] == "not_committed") == (status == 409),
+            "only a refusal says that nothing changed: {body}"
+        );
         if status == 200 {
-            let body: serde_json::Value = response.json().await?;
             ensure!(
                 body["result"]["generation"] == node.info().lease_generation,
                 "generation crossed hosts"
@@ -2062,6 +2068,27 @@ async fn management_authentication_generation_and_host_capabilities_are_enforced
             );
         }
     }
+    // A request that arrives twice may have run the first time, so the second
+    // reply must not say that nothing changed.
+    let payload = serde_json::to_vec(
+        &serde_json::json!({"generation":node.info().lease_generation,"action":"state"}),
+    )?;
+    let request = auth.sign(
+        http.post(&url).body(payload.clone()),
+        "POST",
+        "/peer/management",
+        &payload,
+        &node.info().node,
+    )?;
+    let again = request.try_clone().context("copy the signed request")?;
+    ensure!(request.send().await?.status() == 200, "state was refused");
+    let again = again.send().await?;
+    ensure!(again.status() == 409, "a replayed request was admitted");
+    let again: serde_json::Value = again.json().await?;
+    ensure!(
+        again["error"] == "peer request replay rejected" && again.get("outcome").is_none(),
+        "{again}"
+    );
     let payload = serde_json::to_vec(
         &serde_json::json!({"generation":node.info().lease_generation,"action":{"evict":{"scope":"Account:missing","epoch":999}}}),
     )?;
@@ -2078,7 +2105,7 @@ async fn management_authentication_generation_and_host_capabilities_are_enforced
     ensure!(response.status() == 409, "absent epoch was admitted");
     let body: serde_json::Value = response.json().await?;
     ensure!(
-        body["error"] == "epoch_changed",
+        body["error"] == "epoch_changed" && body["outcome"] == "not_committed",
         "wrong eviction refusal: {body}"
     );
     let response = http
@@ -2138,7 +2165,7 @@ async fn management_resource_writes_survive_forced_owner_closure() -> Result<()>
 async fn resource_writes_after_owner_stop(abrupt: bool) -> Result<()> {
     use base64::Engine;
     use cellar::fleet::management::{
-        EditExpiration, FleetClient, KvEdit, QueueAction, RevisionCondition,
+        EditExpiration, FailedChange, FleetClient, KvEdit, QueueAction, RevisionCondition,
     };
     use serde_json::json;
     let directory = tempfile::tempdir()?;
@@ -2224,6 +2251,46 @@ async fn resource_writes_after_owner_stop(abrupt: bool) -> Result<()> {
             ).await?;
             let paused = client.queue("dashboard-queue", QueueAction::Pause, 10).await?;
             ensure!(paused["paused"] == true, "queue pause was not acknowledged");
+            // The proof of a refusal reaches the caller.
+            for (sql, outcome, reason) in [
+                ("DELETE FROM missing", FailedChange::Refused, "no such table: missing"),
+                (
+                    "INSERT INTO receipts VALUES ('ack-before-handoff')",
+                    FailedChange::Refused,
+                    "UNIQUE constraint failed",
+                ),
+                ("", FailedChange::NotSubmitted, "SQL must contain"),
+            ] {
+                let error = client.sql("dashboard-db", sql, false).await.unwrap_err();
+                ensure!(
+                    FailedChange::of(&error) == outcome && error.to_string().contains(reason),
+                    "{:?} for {sql:?}: {error:#}",
+                    FailedChange::of(&error)
+                );
+            }
+            // It also comes back through the node that does not own the cell.
+            let scope = cellar::engine_api::sql_cell_scope("dashboard-db");
+            let owner = client.cell(&scope).await?.owner.context("SQL owner absent")?;
+            let other = if owner == a.info().node { &b } else { &a };
+            let path = format!("/runtime/{scope}");
+            let body = serde_json::to_vec(
+                &json!({"console":{"sql":"DELETE FROM missing","readonly":false}}),
+            )?;
+            let http = reqwest::Client::builder().no_proxy().build()?;
+            let forwarded = PeerAuth::new([11; 32], "dashboard")?
+                .sign(
+                    http.post(format!("http://{}{path}", other.info().internal_address))
+                        .body(body.clone()),
+                    "POST",
+                    &path,
+                    &body,
+                    &other.info().node,
+                )?
+                .send()
+                .await?;
+            ensure!(forwarded.status() == 400, "{}", forwarded.status());
+            let forwarded: serde_json::Value = forwarded.json().await?;
+            ensure!(forwarded["outcome"] == "not_committed", "{forwarded}");
             let revision = client.kv_inspect("dashboard-kv", "receipt").await?["revision"]
                 .as_str().context("KV revision absent")?.to_string();
             let scope = cellar::engine_api::kv_cell_scope(
@@ -2483,7 +2550,7 @@ async fn management_crons_report_pending_until_embedded_host_adopts() -> Result<
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn management_stop_receipts_distinguish_draining_joined_and_incomplete_work() -> Result<()> {
-    use cellar::fleet::management::{FleetClient, NodeAction, StopMode};
+    use cellar::fleet::management::{FailedChange, FleetClient, NodeAction, StopMode};
     use serde_json::json;
     let directory = tempfile::tempdir()?;
     let management = ExecutionDomain::new(tokio::runtime::Handle::current());
@@ -2565,7 +2632,27 @@ async fn management_stop_receipts_distinguish_draining_joined_and_incomplete_wor
                     result["receipt"]["domain_joined"] == false,
                     "acceptance claimed joined work"
                 );
+                // Work that this test still holds keeps the node up here.
                 if scenario == "handoff" {
+                    // The node tells the stop that it carries out from any other one.
+                    let stop = |operation_id: &str| NodeAction::Stop {
+                        operation_id: operation_id.into(),
+                        mode,
+                    };
+                    for (generation, action, outcome) in [
+                        (generation.as_str(), stop("stop-1"), FailedChange::Unknown),
+                        (generation.as_str(), stop("stop-2"), FailedChange::Refused),
+                        ("earlier", stop("stop-2"), FailedChange::NotSubmitted),
+                    ] {
+                        let error = client
+                            .node_action(scenario, generation, action)
+                            .await
+                            .unwrap_err();
+                        ensure!(
+                            FailedChange::of(&error) == outcome,
+                            "{outcome:?}: {error:#}"
+                        );
+                    }
                     let receipt = client
                         .stop_receipt(scenario, &generation, "stop-1")
                         .await?

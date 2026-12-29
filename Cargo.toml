@@ -87,6 +87,7 @@ encoding_rs = "0.8"
 # version is exact to keep the upgrade a decision rather than a surprise.
 fastwebsockets = { version = "=0.8.1", default-features = false, features = ["upgrade", "unstable-split"] }
 flate2 = "1"
+foca = { version = "=2.0.0", default-features = false }
 futures-util = "0.3"
 getrandom = "0.3"
 glob = "0.3"
@@ -110,6 +111,7 @@ utoipa-swagger-ui = { version = "10.0.1", default-features = false, features = [
 # lockfile-only update does not preserve that security boundary when resolved.
 h2 = "0.4.18"
 hyper = { version = "1", features = ["client", "server", "http1"] }
+httparse = "1"
 httpdate = "1"
 lol_html = "3.0"
 hyper-util = { version = "0.1", features = ["tokio"] }
@@ -168,6 +170,7 @@ pyo3-build-config = { version = "=0.30.1" }
 proc-macro2 = "1"
 syn = "2"
 rand = "0.8"
+rand_10 = { package = "rand", version = "0.10", default-features = false }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring", "pem"] }
 # Direct paths keep the host adapters active for external SDK workspaces too;
 # workspace-only Cargo patches would be ignored by those consumers.
@@ -224,7 +227,10 @@ twox-hash = { version = "2", default-features = false, features = ["xxhash32"] }
 url = "2"
 urlpattern = "=0.4.2"
 wasm-encoder = { version = "0.264", default-features = false, features = ["wasmparser"] }
+kvm-bindings = "=0.14.2"
+kvm-ioctls = "=0.25.1"
 wasmkernel-lane = "=0.1.1"
 wasmparser = { version = "0.264", default-features = false }
 wasmtime = { version = "52.0.1", default-features = false, features = ["anyhow", "async", "cranelift", "parallel-compilation", "runtime", "std", "threads"] }
 webpki-roots = "1"
+zstd = { version = "0.14", default-features = false }

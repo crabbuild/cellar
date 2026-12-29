@@ -100,6 +100,92 @@ async fn only_a_released_open_installs_the_reserving_transport() -> Result<()> {
 }
 
 #[tokio::test]
+async fn receipt_before_release_joins_only_its_prepared_open() -> Result<()> {
+    in_domain(async {
+        let sessions = Arc::new(SharedSessions::default());
+        let reservation = sessions.reserve([1; 16], later())?;
+        let batch = Batch {
+            opens: vec![(KEY.id, reservation.nonce())],
+            frames: vec![text(KEY.id, "welcome")],
+            auto_response: None,
+        };
+        assert_eq!(sessions.prepare(CELL, term(1), 7, batch), Outcome::Prepared);
+        let unrelated = sessions.reserve([2; 16], later())?;
+        assert!(matches!(
+            futures_util::poll!(Box::pin(unrelated.claim_after_release(KEY))),
+            std::task::Poll::Ready(None)
+        ));
+        let mut claim = Box::pin(reservation.claim_after_release(KEY));
+        assert!(futures_util::poll!(&mut claim).is_pending());
+        assert_eq!(
+            sessions.prepare(CELL, term(1), 7, Batch::default()),
+            Outcome::Prepared
+        );
+        assert_eq!(sessions.release(CELL, term(1), 8), Outcome::Refused);
+        assert!(futures_util::poll!(&mut claim).is_pending());
+        assert!(!sessions.owns(&KEY));
+        assert_eq!(sessions.release(CELL, term(1), 7), Outcome::Released);
+        let mut claimed = claim.await.expect("released session");
+        assert!(matches!(claimed.frames.try_recv(), Ok(WsOut::Text(s)) if s == "welcome"));
+        assert!(claimed.frames.try_recv().is_err());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn abandoned_or_cancelled_open_cannot_install_a_transport() -> Result<()> {
+    in_domain(async {
+        enum Interruption {
+            Abort,
+            HigherTerm,
+            Cancel,
+        }
+        use Interruption::*;
+        for interruption in [Abort, HigherTerm, Cancel] {
+            let sessions = Arc::new(SharedSessions::default());
+            let reservation = sessions.reserve([1; 16], later())?;
+            let batch = Batch {
+                opens: vec![(KEY.id, reservation.nonce())],
+                ..Batch::default()
+            };
+            assert_eq!(sessions.prepare(CELL, term(1), 7, batch), Outcome::Prepared);
+            let mut claim = Box::pin(reservation.claim_after_release(KEY));
+            assert!(futures_util::poll!(&mut claim).is_pending());
+            match interruption {
+                Abort => {
+                    assert_eq!(sessions.abort(CELL, term(1), 7, None), Outcome::Aborted);
+                    assert!(matches!(
+                        futures_util::poll!(&mut claim),
+                        std::task::Poll::Ready(None)
+                    ));
+                    assert_eq!(sessions.release(CELL, term(1), 7), Outcome::Refused);
+                }
+                HigherTerm => {
+                    assert_eq!(
+                        sessions.prepare(CELL, term(2), 8, Batch::default()),
+                        Outcome::Prepared
+                    );
+                    assert!(matches!(
+                        futures_util::poll!(&mut claim),
+                        std::task::Poll::Ready(None)
+                    ));
+                    assert_eq!(sessions.release(CELL, term(1), 7), Outcome::Stale);
+                }
+                Cancel => {
+                    drop(claim);
+                    assert_eq!(sessions.release(CELL, term(1), 7), Outcome::Released);
+                }
+            }
+            assert!(!sessions.owns(&KEY));
+            assert!(sessions.inner.lock().unwrap().reservations.is_empty());
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn opens_without_a_live_reservation_are_refused() -> Result<()> {
     in_domain(async {
         let sessions = Arc::new(SharedSessions::default());

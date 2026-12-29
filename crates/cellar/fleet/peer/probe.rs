@@ -60,6 +60,12 @@ impl PeerProbeSigner {
         self.key.sign(&payload).to_bytes()
     }
 
+    pub(crate) fn discovery_signature(&self, digest: [u8; 32]) -> [u8; 64] {
+        let mut payload = b"cellar-foca-renewal-1\0".to_vec();
+        payload.extend_from_slice(&digest);
+        self.key.sign(&payload).to_bytes()
+    }
+
     pub fn respond(
         &self,
         node: &str,
@@ -146,7 +152,10 @@ pub(crate) async fn probe(
         .header("x-cells-probe-challenge", &challenge)
         .send()
         .await
-        .with_context(|| format!("connect directly to node {} at {}", node.node, node.addr))?;
+        .map_err(|error| {
+            let doing = format!("connect directly to node {} at {}", node.node, node.addr);
+            crate::operator_cell::transport(error, &doing, &[])
+        })?;
     let status = response.status();
     if !status.is_success() {
         return Err(if status.as_u16() == 401 || status.as_u16() == 403 {

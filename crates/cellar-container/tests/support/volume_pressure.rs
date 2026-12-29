@@ -11,9 +11,9 @@ dd if=/dev/zero bs=65536 count=1536 2>/dev/null | tr '\000' y |
     dd of=payload bs=65536 conv=notrunc 2>/dev/null
 test "$(stat -c %s payload)" = 335544320"#;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires the 32 GiB data disk and pinned kernel"]
-async fn retained_regions_under_pressure() -> Result<()> {
+// Recovery hashes the full payload in Linux three times. Use the same
+// optimized kernel as extended_volume, keeping large_io on the default profile.
+fn pressure_image(cache: &Path) -> Result<Arc<Image>> {
     let path = std::env::var_os("CELLAR_UNKERNEL_TEST_DISK").context("missing data disk")?;
     let template = std::fs::read(path)?;
     let hash = format!("{:x}", Sha256::digest(&template));
@@ -21,9 +21,17 @@ async fn retained_regions_under_pressure() -> Result<()> {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tools/qualification/unkernel/unkernel.wasm"),
     )?;
-    let image = Image::compile(&kernel)?.with_data_disk(&template, &hash)?;
+    let image =
+        Image::compile_cached_serial(&kernel, cache, 1)?.with_data_disk(&template, &hash)?;
     ensure!(image.data_disk_bytes() == 32u64 << 30);
-    let image = Arc::new(image);
+    Ok(Arc::new(image))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the 32 GiB data disk and pinned kernel"]
+async fn retained_regions_under_pressure() -> Result<()> {
+    let cache = tempfile::tempdir()?;
+    let image = pressure_image(cache.path())?;
     restart_pair(image.clone(), 256, "pressure").await?;
     restart_pair(image, 256, "rotation").await
 }
@@ -141,7 +149,12 @@ dd if=/dev/zero bs=65536 count=64 2>/dev/null | tr '\000' z |
 // Rotate snapshots of distinct generations for at least a minute. The oldest
 // pin changes each round. A restore after restart has to select exactly that
 // generation even after its original name has been reused.
-pub(super) async fn rotation(ctx: &Context, provider: &Unkernel, write: bool) -> Result<()> {
+pub(super) async fn rotation(
+    ctx: &Context,
+    provider: &Unkernel,
+    write: bool,
+    duration: Duration,
+) -> Result<()> {
     const DISK: &str = "rotation";
     const SLOTS: i64 = 8;
     let usage = || Unkernel::volume_usage(ctx, DISK)?.context("missing rotation disk");
@@ -149,7 +162,7 @@ pub(super) async fn rotation(ctx: &Context, provider: &Unkernel, write: bool) ->
     if write {
         let start = std::time::Instant::now();
         let mut version = 0;
-        while version < SLOTS * 2 || start.elapsed() < Duration::from_secs(60) {
+        while version < SLOTS * 2 || start.elapsed() < duration {
             version += 1;
             let cmd = format!(
                 r#"cd /data
@@ -202,6 +215,65 @@ echo {version} | dd of=data bs=4096 seek=256 conv=notrunc 2>/dev/null"#,
         ensure!(
             rows[0][0].as_u64() == Some(usage()?.retained_bytes),
             "unreferenced region after rotation"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a pinned 32 GiB template, large writable data and extended reclamation"]
+async fn persistent_io_endurance() -> Result<()> {
+    let cache = tempfile::tempdir()?;
+    let image = pressure_image(cache.path())?;
+    restart_pair(image.clone(), 256, "gib").await?;
+    restart_pair(image, 256, "endurance").await
+}
+
+pub(super) async fn large_dataset(ctx: &Context, provider: &Unkernel, write: bool) -> Result<()> {
+    const DISK: &str = "gib";
+    let run = |cmd: &str| provider.run(ctx, shell(cmd).volume(DISK));
+    let usage = || Unkernel::volume_usage(ctx, DISK)?.context("missing large volume");
+    if write {
+        // Commit in pieces. Force recovery to read through earlier regions.
+        for marker in ['a', 'b', 'c', 'd'] {
+            let cmd = format!(
+                r"cd /data
+dd if=/dev/zero bs=65536 count=4096 2>/dev/null | tr '\000' {marker} >{marker}
+test $(wc -c <{marker}) = 268435456
+sha256sum {marker} >>checksums"
+            );
+            let result = run(&cmd).await?;
+            ensure!(result.exit_code == 0, "{result:?}");
+        }
+        let initial = usage()?;
+        ensure!(
+            initial.generation == 4 && initial.retained_bytes >= 1 << 30,
+            "{initial:?}"
+        );
+        Unkernel::snapshot_volume(ctx, DISK, "initial").await?;
+        ensure!(usage()?.retained_bytes == initial.retained_bytes);
+    } else {
+        let before = usage()?;
+        ensure!(before.snapshots == 1 && before.generation == 4);
+        let out = run(r"cd /data
+sha256sum -c checksums
+dd if=/dev/zero bs=65536 count=1024 2>/dev/null | tr '\000' z |
+    dd of=c bs=65536 seek=1024 conv=notrunc 2>/dev/null
+test $(wc -c <c) = 268435456")
+        .await?;
+        ensure!(out.exit_code == 0, "{out:?}");
+        let changed = usage()?;
+        ensure!(changed.retained_bytes >= before.retained_bytes + (64 << 20));
+        Unkernel::restore_volume(ctx, DISK, "initial").await?;
+        Unkernel::delete_snapshot(ctx, DISK, "initial").await?;
+        let restored = usage()?;
+        ensure!(restored.retained_bytes == before.retained_bytes && restored.snapshots == 0);
+        let result = run("cd /data; sha256sum -c checksums").await?;
+        ensure!(result.exit_code == 0, "{result:?}");
+        cellar::note!(
+            "large_volume {}",
+            json!({"initial":before.retained_bytes,
+            "changed":changed.retained_bytes,"restored":restored.retained_bytes})
         );
     }
     Ok(())

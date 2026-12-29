@@ -29,9 +29,8 @@ def swapouts():
     return int(command("vm_stat").split("Swapouts:")[1].split()[0].rstrip("."))
 
 
-def monitor(lab, bucket, job):
+def monitor(lab, bucket, job, samples):
     start, before = processes()
-    samples = []
     initial_swap = swapouts()
     while not job.done() or not samples:
         members = lab.members(bucket)
@@ -59,10 +58,30 @@ def monitor(lab, bucket, job):
             }
         )
         start, before = now, current
-    return samples
 
 
-def audit(lab, node, bucket, pipeline, transport):
+def health_signals(lab, node, bucket):
+    # Retain categories for failed trials without collecting raw node logs.
+    return json.loads(lab.guest(
+        node, f"python3 - {bucket}.log", stderr=sp.PIPE,
+        input="""import collections, json, sys
+tags = ("gray follower", "correlated member stall", "member append failed",
+        "activation transition not applied", "panic", "fenced", "shortfall",
+        "degraded", " error ")
+counts = collections.Counter()
+with open(sys.argv[1], errors="replace") as log:
+    for line in log:
+        text = line.lower()
+        for tag in tags:
+            if tag in text:
+                counts[tag.strip()] += 1
+                break
+print(json.dumps(counts))
+""",
+    ))
+
+
+def audit(lab, node, bucket, pipeline, transport, paired_depth=None):
     state = json.loads(lab.guest(node, f"bash node.sh inspect {bucket}"))
     data = lab.guest(node, f"du -sk {bucket}/peerlog/*")
     replicas = {
@@ -73,7 +92,12 @@ def audit(lab, node, bucket, pipeline, transport):
         node,
         f"grep -Eic ' ERROR |panic|fenced|shortfall|degraded' {bucket}.log || test $? = 1",
     )
-    timing = (state.get("durability") or {}).get("replication_latency")
+    durability = state.get("durability") or {}
+    launch = None
+    if paired_depth is not None:
+        launch = lab.guest(node, f"cat {bucket}.pipeline")
+        if launch != f"stream {paired_depth}":
+            raise ValueError("incorrect paired stream launch")
     depth = selected = None
     if pipeline is not None or transport is not None:
         # Verify what the guest actually selected, including old binaries
@@ -98,31 +122,66 @@ for line in open(sys.argv[1]):
             raise ValueError("requested transport was not applied")
         if transport == "http" and pipeline is None and depth not in (None, 4):
             raise ValueError("matched HTTP requires default pipeline depth four")
-        if transport == "stream" and depth not in (None, 4):
+        if paired_depth is not None and depth != paired_depth:
+            raise ValueError("native stream depth differs from launch")
+        if transport == "stream" and paired_depth is None and depth not in (None, 4):
             raise ValueError("matched streams require pipeline depth four")
     return {
+        "paired_launch": launch,
         "pipeline": pipeline,
         "observed_pipeline": depth,
         "transport": selected,
-        "replication_latency": timing,
+        "replication_latency": durability.get("replication_latency"),
+        "decisions": durability.get("decisions"),
         "owned": state["owned_cells"],
         "pressured": state["node_load"]["pressured"],
         "replica_kib": replicas,
         "errors": int(errors),
+        "health_signals": health_signals(lab, node, bucket) if int(errors) else {},
     }
 
 
-def trial(lab, spec, args):
-    bucket = "fleet-" + spec["id"]
+def load_trial(lab, bucket, cmd, args):
+    if args.suite != "services":
+        return lab.guest("n4", cmd), {}
+    if args.primitive not in ("sql", "kv", "fs"):
+        return lab.guest("n4", cmd, stderr=sp.PIPE), {}
+    cmd += f" {args.cells}"
+    # Stop generating traffic before sampling each owner. Both engines pay
+    # the same untimed pause and warm up fresh connections for the read phase.
+    writes = lab.guest("n4", cmd + " write", stderr=sp.PIPE).splitlines()
+    versions = json.loads(writes.pop())
+    decisions = {}
+    for node in SERVERS:
+        state = json.loads(lab.guest(node, f"bash node.sh inspect {bucket}"))
+        decisions[node] = (state.get("durability") or {}).get("decisions")
+    reads = lab.guest("n4", cmd + " read", input=json.dumps(versions), stderr=sp.PIPE)
+    return "\n".join([*writes, reads]), {"write_versions": versions, "write_decisions": decisions}
+
+
+def trial(lab, spec, args, *, samples=None):
+    if samples is None:
+        samples = []
+    bucket = f"fleet-{args.primitive}-{spec['id']}"
     engine = spec["engine"]
     pipeline = args.candidate_pipeline if engine == "candidate" else None
-    transport = args.transport if engine != "cello" else None
+    paired_depth = getattr(args, "paired_depth", None)
+    if paired_depth is not None and (
+        args.suite != "services" or args.transport != "stream" or spec["mode"] != "stream"
+        or args.candidate_pipeline is not None or paired_depth not in (1, 2, 4, 8)
+    ):
+        raise ValueError("paired depth requires a shared service stream configuration")
+    transport = args.transport if engine != "cello" and args.transport != "default" else None
     lab.s3(bucket, "PUT")
     if engine == "cello":
         lab.guest("n1", f"bash node.sh deploy {bucket}")
 
     def start(node):
         script = f"bash node.sh {engine} {bucket} {node} {lab.ips[node]} {spec['mode']}"
+        if paired_depth is not None:
+            script += f" {paired_depth}"
+        if args.suite == "services":
+            script = f"env CELLAR_PERF_SERVICES=true {script}"
         if pipeline is not None:
             script = f"env CELLAR_PERF_LOG_PIPELINE={pipeline} {script}"
         lab.guest(node, f"nohup {script} >{bucket}.log 2>&1 </dev/null &")
@@ -141,12 +200,15 @@ def trial(lab, spec, args):
         else:
             raise TimeoutError(f"Fleet did not open for {bucket}")
         ips = " ".join(lab.ips[n] for n in SERVERS)
-        cmd = f"./load {args.seconds} {spec['rotation']} {args.suite} {ips}"
-        job = pool.submit(lab.guest, "n4", cmd)
-        samples = monitor(lab, bucket, job)
-        rows = [json.loads(line) for line in job.result().splitlines()]
+        cmd = f"./load {args.seconds} {spec['rotation']} {args.suite} {args.primitive} {ips}"
+        if args.suite == "services":
+            cmd += f" {args.clients} {args.width} {args.jobs}"
+        job = pool.submit(load_trial, lab, bucket, cmd, args)
+        monitor(lab, bucket, job, samples)
+        output, evidence = job.result()
+        rows = [json.loads(line) for line in output.splitlines()]
         end = lab.members(bucket)
-        nodes = {n: audit(lab, n, bucket, pipeline, transport) for n in SERVERS}
+        nodes = {n: audit(lab, n, bucket, pipeline, transport, paired_depth) for n in SERVERS}
         for node in SERVERS:
             lab.guest(node, f"bash node.sh stop {bucket}")
         return {
@@ -156,22 +218,29 @@ def trial(lab, spec, args):
             "end": end,
             "nodes": nodes,
             "rows": rows,
+            **evidence,
         }
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("baseline", "candidate", "out"):
+    parser.add_argument("--baseline", type=Path)
+    for name in ("candidate", "out"):
         parser.add_argument("--" + name, required=True, type=Path)
     parser.add_argument("--archives", type=Path)
     parser.add_argument("--seconds", type=int, default=6)
     parser.add_argument("--candidate-pipeline", type=int, choices=(2, 4, 8))
     parser.add_argument("--cycles", type=int, default=1)
     parser.add_argument("--suite", choices=["full", "serial"], default="full")
+    parser.add_argument("--primitive", choices=["kv", "sql"], default="kv")
     parser.add_argument(
-        "--transport", choices=["http", "stream"], help="only run this peer transport"
+        "--transport", choices=["default", "http", "stream"], help="only run this peer transport"
     )
     args = parser.parse_args()
+    if args.transport != "default" and args.baseline is None:
+        parser.error("supply --baseline for three-way comparisons")
+    if args.transport == "default" and args.candidate_pipeline is not None:
+        parser.error("default transport comparison requires the default pipeline")
     if args.transport == "stream" and args.candidate_pipeline not in (None, 4):
         parser.error("matched streams require pipeline depth four")
     if not 1 <= args.seconds <= 300 or args.cycles < 1:
@@ -182,6 +251,7 @@ def main():
         "cycles": args.cycles,
         "candidate_pipeline": args.candidate_pipeline,
         "suite": args.suite,
+        "primitive": args.primitive,
         "transport": args.transport,
         "plan": schedule(args.cycles, args.suite, args.transport),
         "host": platform.platform(),

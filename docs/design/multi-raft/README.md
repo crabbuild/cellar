@@ -112,7 +112,7 @@ Each query chooses how fresh its answer must be:
 | `QueryConsistency` | You get | It costs |
 | --- | --- | --- |
 | `Linearizable`, the default | Every write that was acknowledged before the read began | One check with a majority |
-| `AtLeast(token)` | This version or a later one, so you can read your own write | Nothing, if the replica has applied it |
+| `AtLeast(token)` | This version or a later one, so you can read your own write | Nothing, if the replica has applied it. If not, a wait |
 | `LinearizableAfter(token)` | A newer version than this one, for example to wait for a change | A majority check, and a wait |
 | `Stale` | A committed version, which may be old | Nothing |
 

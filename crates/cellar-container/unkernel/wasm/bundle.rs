@@ -120,7 +120,7 @@ pub(super) fn derive(bundle: &[u8]) -> Result<Vec<u8>> {
                 continue;
             }
             if name.starts_with("unkernel.") {
-                assets.extend_from_slice(raw);
+                assets.push(raw);
                 continue;
             }
         }
@@ -154,14 +154,20 @@ pub(super) fn derive(bundle: &[u8]) -> Result<Vec<u8>> {
     let mut source = base[..start].to_vec();
     code.encode(&mut source);
     source.extend_from_slice(&base[end..]);
-    let mut output = apply(&source, r, length)?;
+    drop((code, base));
+    let output = apply(&source, r, length)?;
     ensure!(
         target == &Sha256::digest(&output)[..],
         "SMP kernel digest mismatch"
     );
-    output.extend_from_slice(&assets);
+    // Check the complete bundle in upstream order without copying its
+    // initramfs and disk into the temporary module used for rewriting.
+    let mut digest = Sha256::new().chain_update(&output);
+    for section in assets {
+        digest.update(section);
+    }
     ensure!(
-        hex::encode(Sha256::digest(&output)) == SMP_HASH,
+        hex::encode(digest.finalize()) == SMP_HASH,
         "unexpected SMP bundle"
     );
     Ok(output)

@@ -39,6 +39,10 @@ curl -s http://127.0.0.1:4174/api/v1/session \
 The process runs outside your nodes. It needs the bucket, a route to the nodes'
 internal addresses, and a writable directory for its audit file.
 
+`GET /.well-known/cellar/health` answers without a token, for a load balancer or a
+supervisor. It says that the console runs, not that a fleet is healthy. On SIGTERM, the
+process finishes the requests that it has, then exits.
+
 ## Configure it
 
 ```json
@@ -106,7 +110,7 @@ Every route below starts with `/api/v1/fleets/{fleet}`.
 | `POST /resources/action` | SQL, KV, Blob, Queue and Workflow | `data_read`, `data_write`, or both |
 | `GET`, `POST /applications/{application}/cron` | Read or change schedules | `metadata_read`, `configure` |
 | `POST /cells/{scope}/outbox`, `/streams/{application}/{binding}/action` | Retry, pause or retire event delivery | `data_read`, with `operate` or `data_write` |
-| `GET /operations` | The latest recorded changes | `metadata_read` |
+| `GET /operations` | [Search the recorded changes](#read-the-operation-log) | `metadata_read` |
 | `/raft/...` | Raft fleet operations | `metadata_read`, or one `fleet_*` permission |
 
 [lib.rs](https://github.com/crabbuild/cellar/blob/v0.4.1/crates/cellar-admin/lib.rs) lists every route.
@@ -127,23 +131,43 @@ request cannot stop a node that has restarted since you looked.
 | Reply | Meaning |
 | --- | --- |
 | 200 with `result` | Done, or accepted. `operation.status` says which |
-| 200 with `error` | The node call failed. The change **may have happened**, so look before you retry |
+| 200 with `error`, or with `failure` for events | The change failed. It **may have happened** unless `operation.status` is `rejected` or `not_submitted` |
 | 200 with `"replayed": true` | This ID was used before. Nothing was sent again |
-| 400 | Invalid request, or a reused ID with a different body |
+| 400 | A read failed, the request is invalid, or its ID was used with a different body. No change was sent |
 | 401, 403 | Unknown token. Missing permission, unlisted origin, or unknown fleet |
 | 409 | The key or binding changed after you read it |
 
 ## Read the operation log
 
+The newest change comes first. Find what failed at the checkout in the last day, for
+example:
+
+```sh
+curl -sG http://127.0.0.1:4174/api/v1/fleets/production/operations \
+  -H "authorization: Bearer $CELLAR_DASHBOARD_TOKEN" \
+  -d status=failed,outcome_unknown -d within_ms=86400000 -d search=checkout
+```
+
+| Parameter | Keeps |
+| --- | --- |
+| `status` | Records with one of these statuses, separated by commas |
+| `search` | Records with this text in the target, action, user or operation ID |
+| `within_ms` | Records that started at most this many milliseconds ago |
+| `limit`, `cursor` | One page of up to 100 records, after the `next_cursor` of the last page |
+
+`counts` in the reply covers the whole log of the fleet, whatever the parameters keep.
+
 | `status` | Meaning |
 | --- | --- |
-| `outcome_unknown` | Sent, with no certain answer. Inspect the target, then decide |
+| `outcome_unknown` | Sent, with no answer that settles it. Inspect the target, then decide |
 | `accepted` | A node took the request and is still working |
 | `succeeded`, `incomplete`, `failed` | The final receipt, or a direct reply |
-| `rejected` | Refused, and nothing changed |
+| `rejected` | Refused, with proof that nothing changed |
+| `not_submitted` | Never sent, because it was invalid or out of date, or no node could be reached. Nothing changed |
 
-The log records who, what and when. It never holds SQL text, values or tokens. Copy
-the audit file if you must keep more than the API returns.
+The log records who, what and when, such as `workflow_terminate` on
+`shop/CHECKOUT/order-42`. It never holds SQL text, KV or object keys, values or tokens.
+The console never deletes a record, so back up the audit file and watch its size.
 
 ## Manage a Raft fleet
 

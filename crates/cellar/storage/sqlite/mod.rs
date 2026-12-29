@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 mod cached;
 mod command;
+mod commits;
 mod eager_sql;
 #[cfg(test)]
 pub(crate) use cached::watch_compilations;
@@ -39,6 +40,7 @@ pub(crate) use command::schedule_unreferenced as schedule_raft_unreferenced;
 pub(crate) use command::schedule_work as schedule_raft_work;
 pub(crate) use command::{ActiveCommand, CommandDatabase};
 pub use command::{CommandInputs, CommandTransaction};
+pub(crate) use commits::CommitWatch;
 pub(crate) mod raft_facets;
 pub use raft_facets::FacetDatabase;
 pub(crate) mod cell_queue;
@@ -161,11 +163,18 @@ struct OpenCell {
     replicated_wake: bool,
     replicated: bool,
     backing: StorageBacking,
+    /// How many commits began since an operator first watched this connection.
+    commits: std::cell::OnceCell<Arc<AtomicU64>>,
     /// The committed-write position the first event of this activation
     /// started at. cellar's own activation writes sit at or below it, so a
     /// read-only answer reports what it observed only above it, and a reader
     /// on a cell no handler has written asks for no proof.
     published_position: Option<u64>,
+    /// The stored name of the actor, which never changes. Every named call
+    /// checks it.
+    actor_name: Option<String>,
+    /// A committed schema cookie, and whether that schema has sandbox objects.
+    sandbox_schema: std::cell::Cell<Option<(u64, bool)>>,
 }
 
 enum StorageBacking {
@@ -1105,7 +1114,10 @@ fn finish_open(
                 replicated_wake,
                 replicated,
                 backing,
+                commits: std::cell::OnceCell::new(),
                 published_position: None,
+                actor_name: None,
+                sandbox_schema: Default::default(),
             },
         )
     });
@@ -2637,13 +2649,13 @@ fn sql_exec_error(message: impl Into<String>) -> SqlFailure {
     SqlFailure::new("SQL_EXEC_ERROR", message)
 }
 
-/// The refusal for SQL whose tail SQLite could not parse into a statement.
+/// The refusal for SQL that stops inside a quote, a comment or a trigger.
 /// It is loud on purpose: the statements before the tail have already run,
 /// so silence here is how a truncated migration once recorded itself as
 /// applied.
 const SQL_INCOMPLETE: &str =
-    "the SQL ends in an incomplete statement, which did not run: terminate \
-     the last statement with a semicolon, or close an open quote";
+    "the SQL ends in an incomplete statement, which did not run: close an \
+     open quote or comment, or finish the trigger with END and a semicolon";
 
 /// Encode one bind value, refusing what it cannot represent. The JS client
 /// validates at the public boundary (`bind()` throws `SQL_TYPE_ERROR` as
@@ -2958,6 +2970,15 @@ unsafe fn sql_tail_has_statement(
     prepare != rusqlite::ffi::SQLITE_OK
 }
 
+/// Whether the text stops inside a quote, a comment or a trigger. A statement
+/// that only lacks its last semicolon is whole.
+unsafe fn sql_is_cut(source: *const std::ffi::c_char) -> bool {
+    let mut ended = CStr::from_ptr(source).to_bytes().to_vec();
+    // The line break ends a comment that starts with two dashes.
+    ended.extend_from_slice(b"\n;\0");
+    rusqlite::ffi::sqlite3_complete(ended.as_ptr().cast()) == 0
+}
+
 /// The count and rows of an exec-style run over `source`. On success the
 /// whole source ran; the caller owns any surrounding transaction.
 unsafe fn sql_run_statements(
@@ -2984,12 +3005,12 @@ unsafe fn sql_run_statements(
             if !statement.is_null() {
                 rusqlite::ffi::sqlite3_finalize(statement);
             }
-            // An unterminated construct -- an open quote, a statement cut
-            // mid-token -- is refused as incomplete rather than reported as
-            // whatever syntax error the cut happened to produce, because the
-            // statements before it have already run and the operator needs
-            // to know work was dropped, not to parse SQLite's guess.
-            if rusqlite::ffi::sqlite3_complete(source_ptr) == 0 {
+            // Text that stops inside a quote, a comment or a trigger is refused
+            // as incomplete rather than reported as whatever error the cut
+            // happened to produce, because the statements before it have
+            // already run and the operator needs to know work was dropped, not
+            // to parse SQLite's guess. Any other mistake keeps SQLite's words.
+            if sql_is_cut(source_ptr) {
                 return Err(failure(SQL_INCOMPLETE.to_string()));
             }
             return Err(failure(sql_sqlite_failure(
@@ -3215,6 +3236,9 @@ fn sql_transaction_control(
     };
 
     result.map_err(|(result_code, error)| {
+        if operation == SqlTransactionOperation::Commit {
+            commits::failed(scope);
+        }
         let message = match error {
             Some(error) if operation == SqlTransactionOperation::Begin => error.to_string(),
             Some(error) if !matches!(error, rusqlite::Error::SqliteFailure(_, _)) => {
@@ -3669,6 +3693,9 @@ pub fn transaction_control(
         })
     })
     .unwrap_or_else(|| Err(format!("no db for {scope}")));
+    if result.is_err() && action == "commit" {
+        commits::failed(scope);
+    }
     let result = result.map(|()| None);
     if result.is_ok() && !nested && matches!(action, "commit" | "rollback" | "rollback_explicit") {
         let published = publish_alarm_if_transaction_dirty(scope);
@@ -4169,7 +4196,7 @@ pub fn list_stored_with_options(
     read_cell_kv(scope, |c| {
         let (query, parameters) =
             list_query(scope, begin, end, start_after, prefix, limit, reverse);
-        let mut statement = c.prepare(&query)?;
+        let mut statement = c.prepare_cached(&query)?;
         let rows = statement.query_map(rusqlite::params_from_iter(parameters), |row| {
             Ok((row.get(0)?, stored_value(row.get_ref(1)?)))
         })?;
@@ -4211,7 +4238,7 @@ fn list_query(
             parameters.push(Value::Text(upper_bound));
         }
     }
-    query.push_str(&format!(" ORDER BY k {order} LIMIT ?"));
+    query.push_str(&format!(" ORDER BY k {order} LIMIT +?"));
     parameters.push(Value::Integer(
         limit.unwrap_or(usize::MAX).min(i64::MAX as usize) as i64,
     ));
@@ -4556,6 +4583,13 @@ pub fn transaction<T>(
 /// actor. This is runtime identity metadata, not user storage, so deleteAll()
 /// must not remove it.
 pub fn set_actor_name(scope: &str, name: &str) -> anyhow::Result<()> {
+    if dbs(|d| {
+        let dbs = d.borrow();
+        let known = dbs.get(scope).and_then(|cell| cell.actor_name.as_deref());
+        known == Some(name)
+    }) {
+        return Ok(());
+    }
     with(scope, |connection| -> anyhow::Result<()> {
         // Named fetch/RPC supplies this on every call. Once persisted, checking
         // identity must not compete with WAL capture for SQLite's writer lock.
@@ -4576,7 +4610,16 @@ pub fn set_actor_name(scope: &str, name: &str) -> anyhow::Result<()> {
         }
         Ok(())
     })
-    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
+    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))?;
+    dbs(|d| {
+        if let Some(cell) = d.borrow_mut().get_mut(scope) {
+            // An open transaction can still undo the insert.
+            if cell.connection.is_autocommit() {
+                cell.actor_name = Some(name.to_owned());
+            }
+        }
+    });
+    Ok(())
 }
 
 pub fn get_actor_name(scope: &str) -> anyhow::Result<Option<String>> {

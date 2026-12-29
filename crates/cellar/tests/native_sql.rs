@@ -454,6 +454,22 @@ async fn operator(runtime: &RuntimeManager, bytes: Vec<u8>) -> Result<HttpRespon
         .await
 }
 
+/// The body of a refused command. Its `outcome` says whether anything changed.
+async fn refused(runtime: &RuntimeManager, body: Value) -> Result<Value> {
+    let reply = operator(runtime, serde_json::to_vec(&body)?).await?;
+    let text = String::from_utf8_lossy(&reply.body);
+    anyhow::ensure!(reply.status == 400, "accepted {body}: {text}");
+    Ok(serde_json::from_str(&text)?)
+}
+
+/// The first column of the first row.
+async fn first(runtime: &RuntimeManager, sql: &str) -> Result<Value> {
+    let query = json!({"console":{"sql":sql,"readonly":true}});
+    let reply = operator(runtime, serde_json::to_vec(&query)?).await?;
+    let reply: Value = serde_json::from_slice(&reply.body)?;
+    Ok(reply["result"]["results"][0]["rows"][0][0].clone())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn raft_sql_service_refuses_fleet_activation() -> Result<()> {
     let domain = cellar::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
@@ -711,8 +727,8 @@ async fn run_native_sql_test() -> Result<()> {
     let invalid = operator(&runtime, b"not JSON".to_vec()).await?;
     assert_eq!(invalid.status, 400);
     assert_eq!(
-        serde_json::from_slice::<Value>(&invalid.body)?["error"],
-        json!("SQL_ERROR: invalid request body")
+        serde_json::from_slice::<Value>(&invalid.body)?,
+        json!({"error":"SQL_ERROR: invalid request body","outcome":"not_committed"})
     );
     let result=operator(&runtime,serde_json::to_vec(&json!({"exec":{"sql":"SELECT 42 AS n; SELECT value FROM data WHERE id=1", "rows":true}}))?).await?;
     assert_eq!(result.status, 200);
@@ -772,12 +788,66 @@ async fn run_native_sql_test() -> Result<()> {
         response.status, 200,
         "a bounded read must release its progress handler"
     );
-    let response = operator(&runtime, serde_json::to_vec(&json!({"console":{"sql":"CREATE TABLE console_rollback(x); SELECT * FROM missing_table","readonly":false}}))?).await?;
-    assert_eq!(response.status, 400);
-    let response = operator(&runtime, serde_json::to_vec(&json!({"console":{"sql":"SELECT count(*) FROM sqlite_schema WHERE name = 'console_rollback'","readonly":true}}))?).await?;
+    // A console script that fails rolls back whole, and its reply says so.
+    let write = |sql: &str| json!({"console":{"sql":sql,"readonly":false}});
+    let missing = refused(
+        &runtime,
+        write("CREATE TABLE console_rollback(x); SELECT * FROM missing_table"),
+    )
+    .await?;
+    assert_eq!(missing["outcome"], "not_committed");
+    let text = missing["error"].as_str().unwrap();
+    assert!(text.contains("no such table: missing_table"), "{text}");
     assert_eq!(
-        serde_json::from_slice::<Value>(&response.body)?["result"]["results"][0]["rows"],
-        json!([[0]])
+        first(
+            &runtime,
+            "SELECT count(*) FROM sqlite_schema WHERE name = 'console_rollback'"
+        )
+        .await?,
+        0
+    );
+    let cut = refused(&runtime, write("SELECT 1; SELECT 'open")).await?;
+    let text = cut["error"].as_str().unwrap();
+    assert!(text.contains("incomplete statement"), "{text}");
+    assert_eq!(cut["outcome"], "not_committed");
+    // A COMMIT that fails proves nothing, so its reply leaves the outcome open.
+    let tables = write(
+        "CREATE TABLE console_parent(id INTEGER PRIMARY KEY); CREATE TABLE console_child(parent \
+         REFERENCES console_parent(id) DEFERRABLE INITIALLY DEFERRED)",
+    );
+    assert_eq!(
+        operator(&runtime, serde_json::to_vec(&tables)?)
+            .await?
+            .status,
+        200
+    );
+    let orphan = refused(&runtime, write("INSERT INTO console_child VALUES (99)")).await?;
+    let text = orphan["error"].as_str().unwrap();
+    assert!(text.contains("FOREIGN KEY constraint failed"), "{text}");
+    assert_eq!(orphan.get("outcome"), None, "{orphan}");
+    assert_eq!(
+        first(&runtime, "SELECT count(*) FROM console_child").await?,
+        0
+    );
+    // This write commits, and then its result is too large for a reply.
+    let large = refused(
+        &runtime,
+        json!({"statements":[{
+            "sql":"INSERT INTO data(id,value) VALUES (4,zeroblob(1048576)) RETURNING value"
+        }]}),
+    )
+    .await?;
+    let text = large["error"].as_str().unwrap();
+    assert!(text.contains("query result exceeds"), "{text}");
+    assert_eq!(large.get("outcome"), None, "{large}");
+    let kept = first(&runtime, "SELECT count(*) FROM data WHERE id=4").await?;
+    assert_eq!(kept, 1);
+    let removed = write("DELETE FROM data WHERE id=4");
+    assert_eq!(
+        operator(&runtime, serde_json::to_vec(&removed)?)
+            .await?
+            .status,
+        200
     );
 
     let migrated = operator(

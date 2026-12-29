@@ -80,9 +80,9 @@ current-thread runtime it would also hold up timers. The core runtime needs one 
 only. More of them add wake-ups to each request.
 
 When such work lasts longer than a few milliseconds, one of Cellar's own `cellar-relief`
-threads takes the worker over. For a moment it can run your tasks too, but it has a
-default stack and skips the thread hooks of your runtime. If your tasks depend on
-either, give the node a runtime of its own.
+threads takes the worker over. For a moment it can run your tasks too, with a stack of
+8 MiB and without the thread hooks of your runtime. If your tasks need a larger stack or
+the hooks, give the node a runtime of its own.
 
 ## Join a fleet
 

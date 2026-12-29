@@ -6,12 +6,8 @@ Purpose: Acknowledge a write once follower disks hold it, and finish the object-
 
 Status: **Implemented** · [Usage](../13-fleet-topology.md) · [Recovery guide](../18-recovery-backup.md) · [Code](../../crates/cellar/durability/log/mod.rs)
 
-An object-store upload is the slowest step of a durable write. With two or more
-nodes, the owner also streams each commit to follower nodes, and the reply leaves
-when every follower has synced it to disk. The upload still runs for every write.
-
-The [protected profile](#protected-profile) adds placement and exposure limits. That
-part is experimental.
+The owner streams commits to followers and uploads every write to the bucket.
+The experimental [protected profile](#protected-profile) adds placement and exposure limits.
 
 ## How a write is acknowledged
 
@@ -36,8 +32,11 @@ sequenceDiagram
     O-->>C: Response
 ```
 
-The output gate holds everything that could reveal the write: response heads and
-body chunks, RPC replies, WebSocket messages and outbound calls.
+The gate holds HTTP headers and bodies, RPC replies, WebSocket messages and outbound calls.
+
+Before the first fleet reply, the owner marks its lease so recovery checks the
+followers. After one upload interval waiting for that marker, direct bucket
+uploads begin. The owner stops serving if its lease expires.
 
 | | Fleet proof | Bucket proof |
 | --- | --- | --- |

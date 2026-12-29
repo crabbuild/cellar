@@ -491,10 +491,17 @@ impl DatabaseCell {
             serde_json::from_slice::<Value>(&bytes).map_err(anyhow::Error::from)
         }
         .await;
-        operator::response(
-            body.map_err(|_| Error::new("SQL_ERROR", "invalid request body").into())
-                .and_then(|body| self.operator(&body)),
-        )
+        operator::response(match body {
+            Ok(body) => {
+                let commits = self.0.watch_commits();
+                self.operator(&body)
+                    .map_err(|error| commits.refusal(&error))
+            }
+            Err(_) => {
+                let error = Error::new("SQL_ERROR", "invalid request body");
+                Err(crate::refusal::body(error.to_string(), true))
+            }
+        })
     }
 }
 

@@ -499,9 +499,18 @@ async fn run() -> Result<()> {
     let mut stop = shutdown.subscribe();
     let tickets = Arc::new(Mutex::new(Vec::new()));
     let sampled = tickets.clone();
+    let (hold, mut holds) = tokio::sync::mpsc::unbounded_channel::<
+        tokio::sync::oneshot::Sender<cellar::host_channels::GateReq>,
+    >();
     let proofs = cellar::asyncrt::spawn(async move {
         while let Some(gate) = cellar::asyncrt::select_biased! {"Queue proof adapter stops";_=stop.changed()=>None,gate=gates.recv()=>gate,}
         {
+            if gate.ticket.channel == cellar_logic::Channel::Queue {
+                if let Ok(pending) = holds.try_recv() {
+                    let _ = pending.send(gate);
+                    continue;
+                }
+            }
             sampled.lock().unwrap().push(gate.ticket);
             let _ = gate.reply.send(Ok(()));
         }
@@ -522,6 +531,24 @@ async fn run() -> Result<()> {
     assert!(bounded["observedAt"].is_number());
     assert_eq!(bounded["messages"][0]["deliveryAttempts"], 0);
     assert_eq!(bounded["messages"][0]["lease"]["active"], false);
+    // A redrive also writes to other queues, so its errors prove nothing.
+    for (body, outcome) in [
+        (json!({"op":"wat"}), json!("not_committed")),
+        (json!({"op":"redrive","limit":0}), Value::Null),
+    ] {
+        let reply = runtime
+            .fetch_cell(
+                scope(Q),
+                None,
+                request("", serde_json::to_vec(&body)?),
+                None,
+            )
+            .await?;
+        assert_eq!(reply.status, 400, "accepted {body}");
+        let reply: Value = serde_json::from_slice(&reply.body)?;
+        assert!(reply["error"].is_string());
+        assert_eq!(reply["outcome"], outcome, "{body}: {reply}");
+    }
     let ids = peek["messages"]
         .as_array()
         .unwrap()
@@ -775,6 +802,49 @@ async fn run() -> Result<()> {
         .queue_service(call.generation, &call.script, moved)
         .await?;
     settle(&runtime, Q, settlement(&call, result)).await?;
+    // At capacity a fresh full batch can use the slot freed by settlement.
+    // Dispatch must still wait for the new lease, without a second alarm turn.
+    for _ in 0..4 {
+        call_worker(&runtime, "two").await?;
+    }
+    fire(&runtime, Q, 10).await?;
+    let first = batches.try_recv()?;
+    let second = batches.try_recv()?;
+    assert!(batches.try_recv().is_err());
+    let recovery = runtime.alarm(&scope(Q)).expect("lease recovery wake");
+    let ack = |call: &QueueDispatchReq| json!({"leaseId":call.lease_id,"leases":call.leases,"outcome":"ok","ackAll":true});
+    let (pending, proof) = tokio::sync::oneshot::channel();
+    hold.send(pending)?;
+    let (response, ()) = tokio::join!(settle(&runtime, Q, ack(&first)), async {
+        let gate = proof.await.expect("refill needs its own proof");
+        assert_eq!(gate.scope, scope(Q));
+        assert_eq!(gate.ticket.epoch, Some(1));
+        assert!(gate.ticket.position.is_some());
+        assert!(batches.try_recv().is_err());
+        gate.reply.send(Ok(())).unwrap();
+    });
+    assert_eq!(response?.status, 204);
+    let third = batches.try_recv()?;
+    assert_eq!(third.batch.messages.len(), 2);
+    assert_eq!(third.batch.metrics.backlog_count, 2.0);
+    assert_ne!(third.lease_id, first.lease_id);
+    assert_ne!(third.lease_id, second.lease_id);
+    assert_eq!(runtime.alarm(&scope(Q)), Some(recovery));
+    assert_eq!(settle(&runtime, Q, ack(&first)).await?.status, 409);
+    assert!(batches.try_recv().is_err());
+    operator(&runtime, Q, json!({"op":"pause"})).await?;
+    assert_eq!(settle(&runtime, Q, ack(&second)).await?.status, 204);
+    assert_eq!(settle(&runtime, Q, ack(&third)).await?.status, 204);
+    assert!(batches.try_recv().is_err());
+    operator(&runtime, Q, json!({"op":"resume"})).await?;
+    fire(&runtime, Q, 11).await?;
+    let fourth = batches.try_recv()?;
+    assert_eq!(fourth.batch.metrics.backlog_count, 0.0);
+    assert_eq!(settle(&runtime, Q, ack(&fourth)).await?.status, 204);
+    assert_eq!(
+        operator(&runtime, Q, json!({"op":"info"})).await?["stored"],
+        0
+    );
     assert_eq!(
         call_worker(&runtime, "preview-budget").await?,
         "large messages queued"

@@ -3,7 +3,6 @@
 import { useState } from "react"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 import { LogOut } from "lucide-react"
-import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import {
   Card,
@@ -12,27 +11,27 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card"
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog"
-import { JsonView } from "@/components/console-ui"
+import { ChangeOutcome } from "@/components/change-outcome"
+import { ConfirmDialog } from "@/components/confirm-dialog"
 import { fleetPath, request, useApi, type Cell, type Node } from "@/lib/api"
-import { useSession } from "@/lib/session"
+import { newId } from "@/lib/ids"
+import { useMissedFailure, type ResourceReply } from "@/lib/resource"
+import { useCan, useSession } from "@/lib/session"
+import { sentence } from "@/lib/status"
+
+/** What the owner did, once it answers. */
+const evicted = (reply?: ResourceReply) =>
+  (reply?.result as { outcome?: string } | null)?.outcome === "already_absent"
+    ? "The cell was not running, so there was nothing to evict."
+    : "The cell was evicted. The next request starts it again."
 
 export function CellControls({ fleet, cell }: { fleet: string; cell: Cell }) {
-  const { token, session } = useSession()
+  const { token } = useSession()
+  const can = useCan(fleet)
   const cache = useQueryClient()
   const owner = useApi<Node>(
     fleetPath(fleet, `/nodes/${encodeURIComponent(cell.owner ?? "")}`),
-    !!cell.owner
+    { enabled: Boolean(cell.owner) }
   )
   const [target, setTarget] = useState<{
     node: string
@@ -42,7 +41,7 @@ export function CellControls({ fleet, cell }: { fleet: string; cell: Cell }) {
   } | null>(null)
   const mutation = useMutation({
     mutationFn: (selected: NonNullable<typeof target>) =>
-      request<{ result: unknown; replayed?: boolean }>(
+      request<ResourceReply>(
         token,
         fleetPath(fleet, `/nodes/${encodeURIComponent(selected.node)}/action`),
         {
@@ -50,16 +49,13 @@ export function CellControls({ fleet, cell }: { fleet: string; cell: Cell }) {
           body: JSON.stringify({
             generation: selected.generation,
             action: { evict: { scope: selected.scope, epoch: selected.epoch } },
-            operation_id: crypto.randomUUID(),
+            operation_id: newId(),
           }),
         }
       ),
-    onSuccess: (reply) => {
-      toast.success(
-        reply.replayed
-          ? "Operation already recorded; inspect Operations for its outcome"
-          : "Eviction completed; later requests may reactivate the cell"
-      )
+    onError: useMissedFailure(fleet, `Eviction of ${cell.scope}`),
+    // A lost reply says nothing, so look at the cell again in any case.
+    onSettled: () => {
       void cache.invalidateQueries({
         queryKey: [
           fleetPath(fleet, `/cells/${encodeURIComponent(cell.scope)}`),
@@ -69,11 +65,9 @@ export function CellControls({ fleet, cell }: { fleet: string; cell: Cell }) {
         queryKey: [fleetPath(fleet, "/operations")],
       })
     },
-    onError: (error: Error) => toast.error(error.message),
   })
-  const canOperate = session.grants[fleet]?.includes("operate") ?? false
   return (
-    <Card className="mt-5">
+    <Card>
       <CardHeader>
         <CardTitle>Cell lifecycle</CardTitle>
         <CardDescription>
@@ -86,7 +80,7 @@ export function CellControls({ fleet, cell }: { fleet: string; cell: Cell }) {
         <Button
           variant="outline"
           disabled={
-            !canOperate ||
+            !can("operate") ||
             mutation.isPending ||
             !owner.data?.lease_current ||
             cell.epoch == null ||
@@ -107,57 +101,29 @@ export function CellControls({ fleet, cell }: { fleet: string; cell: Cell }) {
         </Button>
         {owner.error ? (
           <p className="text-sm text-muted-foreground">
-            Owner unavailable: {owner.error.message}
+            Owner unavailable: {sentence(owner.error.message)}
           </p>
         ) : null}
-        {mutation.error ? (
-          <Alert variant="destructive">
-            <AlertTitle>Eviction was not confirmed</AlertTitle>
-            <AlertDescription>
-              {mutation.error.message}. Refresh ownership before acting again. A
-              lost reply may leave an unknown outcome.
-            </AlertDescription>
-          </Alert>
-        ) : null}
-        {mutation.data ? <JsonView value={mutation.data} /> : null}
-        <AlertDialog
+        <ChangeOutcome change={mutation}>
+          {evicted(mutation.data)}
+        </ChangeOutcome>
+        <ConfirmDialog
           open={target !== null}
-          onOpenChange={(open) => {
-            if (!open) setTarget(null)
+          onClose={() => setTarget(null)}
+          title="Evict this cell?"
+          description="The owner checks the exact epoch and waits for eviction to finish. Active work or pending alarms may prevent eviction. This does not delete data or force a move to another node."
+          facts={[
+            ["Cell", target?.scope],
+            ["Epoch", target?.epoch],
+            ["Owner", target?.node],
+            ["Node generation", target?.generation],
+          ]}
+          confirm="Confirm eviction"
+          onConfirm={() => {
+            if (target) mutation.mutate(target)
+            setTarget(null)
           }}
-        >
-          <AlertDialogContent>
-            <AlertDialogHeader>
-              <AlertDialogTitle>Evict this cell?</AlertDialogTitle>
-              <AlertDialogDescription>
-                The owner checks the exact epoch and waits for eviction to
-                finish. Active work or pending alarms may prevent eviction. This
-                does not delete data or force a move to another node.
-                <br />
-                Fleet: {fleet}
-                <br />
-                Cell: {target?.scope}
-                <br />
-                Epoch: {target?.epoch}
-                <br />
-                Owner: {target?.node}
-                <br />
-                Node generation: {target?.generation}
-              </AlertDialogDescription>
-            </AlertDialogHeader>
-            <AlertDialogFooter>
-              <AlertDialogCancel>Cancel</AlertDialogCancel>
-              <AlertDialogAction
-                onClick={() => {
-                  if (target) mutation.mutate(target)
-                  setTarget(null)
-                }}
-              >
-                Confirm eviction
-              </AlertDialogAction>
-            </AlertDialogFooter>
-          </AlertDialogContent>
-        </AlertDialog>
+        />
       </CardContent>
     </Card>
   )

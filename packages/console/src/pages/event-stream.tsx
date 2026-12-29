@@ -57,6 +57,7 @@ import {
   EventReview,
   EventOutcome,
   EventAudit,
+  EventTime,
 } from "@/components/event-ui"
 import { useApi, fleetPath, type Application, type Binding } from "@/lib/api"
 import { useSession } from "@/lib/session"
@@ -65,9 +66,9 @@ import {
   useEvent,
   eventRequest,
   exact,
-  eventTime,
   age,
   receiptResult,
+  useMissedReply,
   type Resource,
   type Stats,
   type Subscription,
@@ -96,7 +97,7 @@ export default function EventStreamWorkspace() {
         title={binding}
         description={`${application} · ${declaration?.event?.resource.name ?? "Event stream binding"}`}
       />
-      <Feedback loading={app.isPending} error={app.error}>
+      <Feedback query={app}>
         {app.data &&
           (declaration?.event ? (
             <ResolvedStream
@@ -135,7 +136,7 @@ function ResolvedStream({
     cursor: string | null
   }>(
     `${path}/resources?limit=50${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`,
-    !selected
+    { enabled: !selected }
   )
   const candidates =
     catalog.data?.records.filter(
@@ -163,16 +164,16 @@ function ResolvedStream({
           activation state; the deployed binding’s current grant authorizes
           subsequent operations.
         </EventNotice>
-        <Feedback loading={catalog.isPending} error={catalog.error}>
-          <Card>
-            <CardHeader>
-              <CardTitle>Resolve {event.resource.name}</CardTitle>
-              <CardDescription>
-                {event.resource.tenant} / {event.resource.application} · up to
-                50 catalog entries per page
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-4">
+        <Card>
+          <CardHeader>
+            <CardTitle>Resolve {event.resource.name}</CardTitle>
+            <CardDescription>
+              {event.resource.tenant} / {event.resource.application} · up to 50
+              catalog entries per page
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <Feedback query={catalog}>
               {candidates.length ? (
                 candidates.map((entry) => (
                   <div
@@ -205,29 +206,29 @@ function ResolvedStream({
                   description="Continue through the catalog, or check deployment activation and the declared name. A declaration alone does not prove that a stream is active."
                 />
               )}
-              <div className="flex gap-2">
-                <Button
-                  variant="outline"
-                  disabled={!cursor}
-                  onClick={() => setCursor(null)}
-                >
-                  First page
-                </Button>
-                <Button
-                  variant="outline"
-                  disabled={!catalog.data?.cursor}
-                  onClick={() => setCursor(catalog.data!.cursor)}
-                >
-                  Next catalog page
-                </Button>
-                <Refresh
-                  busy={catalog.isFetching}
-                  onClick={() => void catalog.refetch()}
-                />
-              </div>
-            </CardContent>
-          </Card>
-        </Feedback>
+            </Feedback>
+            <div className="flex gap-2">
+              <Button
+                variant="outline"
+                disabled={!cursor}
+                onClick={() => setCursor(null)}
+              >
+                First page
+              </Button>
+              <Button
+                variant="outline"
+                disabled={!catalog.data?.cursor}
+                onClick={() => setCursor(catalog.data!.cursor)}
+              >
+                Next catalog page
+              </Button>
+              <Refresh
+                busy={catalog.isFetching}
+                onClick={() => void catalog.refetch()}
+              />
+            </div>
+          </CardContent>
+        </Card>
       </div>
     )
   return (
@@ -342,7 +343,7 @@ function StreamView({
               description="This binding may read events, but stream statistics and subscription inventory require its administer capability."
             />
           ) : (
-            <Feedback loading={stats.isPending} error={stats.error}>
+            <Feedback query={stats}>
               {stats.data && (
                 <div className="space-y-5">
                   <EventMetrics
@@ -372,7 +373,7 @@ function StreamView({
                       <CardTitle>Retention and delivery</CardTitle>
                       <CardDescription>
                         Owner observation ·{" "}
-                        {eventTime(stats.data.observation.observed_ms)}
+                        <EventTime value={stats.data.observation.observed_ms} />
                       </CardDescription>
                     </CardHeader>
                     <CardContent className="space-y-4">
@@ -559,7 +560,7 @@ function EventReader({ path, resource }: { path: string; resource: string }) {
             Include payloads for this page
           </Button>
         </div>
-        <Feedback loading={data.isPending} error={data.error}>
+        <Feedback query={data}>
           {data.data &&
             (data.data.records.length ? (
               <Table>
@@ -619,33 +620,33 @@ function EventReader({ path, resource }: { path: string; resource: string }) {
                 description="Try the earliest retained page. A cursor before the retention boundary is rejected; no checkpoint is advanced."
               />
             ))}
-          <div className="flex flex-wrap gap-2">
-            <Button
-              variant="outline"
-              disabled={!cursor}
-              onClick={() => {
-                setCursor(null)
-                setInput("")
-                setPayload(false)
-                setSelected(null)
-              }}
-            >
-              Earliest page
-            </Button>
-            <Button
-              variant="outline"
-              disabled={!data.data || data.data.next === data.data.end}
-              onClick={() => {
-                setCursor(data.data!.cursor)
-                setInput(data.data!.cursor)
-                setPayload(false)
-                setSelected(null)
-              }}
-            >
-              Next events
-            </Button>
-          </div>
         </Feedback>
+        <div className="flex flex-wrap gap-2">
+          <Button
+            variant="outline"
+            disabled={!cursor}
+            onClick={() => {
+              setCursor(null)
+              setInput("")
+              setPayload(false)
+              setSelected(null)
+            }}
+          >
+            Earliest page
+          </Button>
+          <Button
+            variant="outline"
+            disabled={!data.data || data.data.next === data.data.end}
+            onClick={() => {
+              setCursor(data.data!.cursor)
+              setInput(data.data!.cursor)
+              setPayload(false)
+              setSelected(null)
+            }}
+          >
+            Next events
+          </Button>
+        </div>
         {selected && (
           <Sheet
             open
@@ -718,6 +719,7 @@ function Subscriptions({
     { kind: "subscriptions", cursor, limit: 25 },
     resource
   )
+  const missed = useMissedReply(fleet, `Stream ${resource}`)
   const write = useMutation({
     mutationFn: ({
       action,
@@ -735,6 +737,7 @@ function Subscriptions({
         resource
       ),
     onSuccess: (reply) => {
+      missed(reply)
       setOutcome(reply)
       setChange(null)
       setSelected(null)
@@ -769,7 +772,7 @@ function Subscriptions({
         </CardHeader>
         <CardContent className="space-y-4">
           <Refresh busy={data.isFetching} onClick={() => void data.refetch()} />
-          <Feedback loading={data.isPending} error={data.error}>
+          <Feedback query={data}>
             {data.data &&
               (data.data.records.length ? (
                 <Table>
@@ -879,23 +882,23 @@ function Subscriptions({
                   description="Subscriptions are declared and created by the application’s stream configuration."
                 />
               ))}
-            <div className="flex gap-2">
-              <Button
-                variant="outline"
-                disabled={!cursor}
-                onClick={() => setCursor(null)}
-              >
-                First page
-              </Button>
-              <Button
-                variant="outline"
-                disabled={!data.data?.cursor}
-                onClick={() => setCursor(data.data!.cursor)}
-              >
-                Next subscriptions
-              </Button>
-            </div>
           </Feedback>
+          <div className="flex gap-2">
+            <Button
+              variant="outline"
+              disabled={!cursor}
+              onClick={() => setCursor(null)}
+            >
+              First page
+            </Button>
+            <Button
+              variant="outline"
+              disabled={!data.data?.cursor}
+              onClick={() => setCursor(data.data!.cursor)}
+            >
+              Next subscriptions
+            </Button>
+          </div>
         </CardContent>
       </Card>
       {selected && (
@@ -909,8 +912,8 @@ function Subscriptions({
             <SheetHeader>
               <SheetTitle>{selected.identity.name}</SheetTitle>
               <SheetDescription>
-                Observed {eventTime(selected.observation.observed_ms)}. Lease
-                summaries do not expose acknowledgment tokens.
+                Observed <EventTime value={selected.observation.observed_ms} />.
+                Lease summaries do not expose acknowledgment tokens.
               </SheetDescription>
             </SheetHeader>
             <SubscriptionDetails
@@ -932,6 +935,10 @@ function Subscriptions({
                 ? "Deletion retains a tombstone and can release required retention protection. An active lease rejects deletion unless force is explicitly selected."
                 : "The inspected subscription UUID and generation guard this change. Refresh after a conflict; do not repeat an operation whose outcome is unknown."
           }
+          facts={[
+            ["Stream", resource],
+            ["Subscription", change.subscription.identity.name],
+          ]}
           pending={write.isPending}
           valid={change.kind !== "reset" || validOffset}
           onCancel={() => setChange(null)}
@@ -1015,7 +1022,7 @@ function Producers({
       </CardHeader>
       <CardContent className="space-y-4">
         <Refresh busy={data.isFetching} onClick={() => void data.refetch()} />
-        <Feedback loading={data.isPending} error={data.error}>
+        <Feedback query={data}>
           {data.data &&
             (data.data.records.length ? (
               <Table>
@@ -1068,23 +1075,23 @@ function Producers({
                 description="A producer appears after this destination accepts its first event."
               />
             ))}
-          <div className="flex gap-2">
-            <Button
-              variant="outline"
-              disabled={!cursor}
-              onClick={() => setCursor(null)}
-            >
-              First page
-            </Button>
-            <Button
-              variant="outline"
-              disabled={!data.data?.cursor}
-              onClick={() => setCursor(data.data!.cursor)}
-            >
-              Next producers
-            </Button>
-          </div>
         </Feedback>
+        <div className="flex gap-2">
+          <Button
+            variant="outline"
+            disabled={!cursor}
+            onClick={() => setCursor(null)}
+          >
+            First page
+          </Button>
+          <Button
+            variant="outline"
+            disabled={!data.data?.cursor}
+            onClick={() => setCursor(data.data!.cursor)}
+          >
+            Next producers
+          </Button>
+        </div>
       </CardContent>
     </Card>
   )

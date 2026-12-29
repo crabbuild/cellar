@@ -1,7 +1,16 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 import { useQuery } from "@tanstack/react-query"
-import { request, fleetPath, type Operation } from "@/lib/api"
+import {
+  ApiError,
+  fleetPath,
+  outcomeUnknown,
+  refused,
+  request,
+  type Operation,
+} from "@/lib/api"
+import { newId } from "@/lib/ids"
+import { useMissedFailure } from "@/lib/resource"
 import { useSession } from "@/lib/session"
 
 export type Resource = {
@@ -149,6 +158,8 @@ export type EventReply<T = unknown> = {
   result?: T
   operation?: Operation | null
   failure?: string
+  /** The change was certainly not made, so it has no receipt. */
+  refused?: boolean
   replayed?: boolean
 }
 export type AuditPage = {
@@ -157,7 +168,6 @@ export type AuditPage = {
   next_after?: string | null
   has_more?: boolean
 }
-export const newOperation = () => crypto.randomUUID().replaceAll("-", "")
 export const cellEventsPath = (fleet: string, scope: string) =>
   fleetPath(fleet, `/cells/${encodeURIComponent(scope)}`)
 export const streamPath = (
@@ -175,7 +185,7 @@ export async function eventRequest<T>(
   path: string,
   action: OutboxAction | StreamAction,
   resource?: string,
-  operation = newOperation(),
+  operation = newId(),
   signal?: AbortSignal,
   resume = false
 ) {
@@ -190,7 +200,11 @@ export async function eventRequest<T>(
       }),
       signal,
     })
-    return { ...reply, operation_id: operation }
+    return {
+      ...reply,
+      operation_id: operation,
+      refused: refused(reply.operation),
+    }
   } catch (error) {
     if (
       !["retry", "change", "destroy", "recreate", "retire"].includes(
@@ -201,8 +215,28 @@ export async function eventRequest<T>(
     // Keep the client-chosen ID after a lost HTTP response. Never automatically resubmit a write.
     return {
       operation_id: operation,
-      failure: error instanceof Error ? error.message : "Write response lost",
+      failure: (error as Error).message,
+      // A continuation that never went out says nothing about the first attempt.
+      refused: !resume && !outcomeUnknown(error as Error),
     } as EventReply<T>
+  }
+}
+/** Whether the reply to a change does not show that the change was made. */
+export const unproven = ({ failure, operation, result }: EventReply) =>
+  Boolean(failure) ||
+  (operation
+    ? !["succeeded", "accepted"].includes(operation.status)
+    : result == null)
+/** Like `useMissedFailure`, but for the reply to a change of an outbox or a stream. */
+export function useMissedReply(fleet: string, target: string) {
+  const missed = useMissedFailure(fleet, target)
+  return (reply: EventReply) => {
+    if (unproven(reply))
+      missed(
+        new ApiError(reply.failure ?? "No durable receipt came back.", 0, {
+          outcomeUnknown: !reply.refused,
+        })
+      )
   }
 }
 
@@ -237,12 +271,6 @@ export function exact(value: string | null | undefined) {
   } catch {
     return value
   }
-}
-export function eventTime(value: string | null | undefined) {
-  if (!value || !/^\d+$/.test(value)) return "Not observed"
-  const ms = BigInt(value)
-  if (ms > 8_640_000_000_000_000n) return exact(value) + " ms"
-  return new Date(Number(ms)).toLocaleString()
 }
 export function age(value: string | null | undefined) {
   if (value == null) return "—"

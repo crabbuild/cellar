@@ -45,7 +45,8 @@ that no commit leaves the WAL before it is captured.
 | Restore, up to a transaction if you like | `restore` | [replica.rs](https://github.com/crabbuild/cellar/blob/v0.4.1/crates/cellar-ltx/src/replica.rs) |
 | Store replicas somewhere new | `ReplicaClient` | [client](https://github.com/crabbuild/cellar/blob/v0.4.1/crates/cellar-ltx/src/client/mod.rs) |
 | Use a directory or an object store | `FileReplicaClient`, `ObjectStoreClient` | [file.rs](https://github.com/crabbuild/cellar/blob/v0.4.1/crates/cellar-ltx/src/client/file.rs), [object_store.rs](https://github.com/crabbuild/cellar/blob/v0.4.1/crates/cellar-ltx/src/client/object_store.rs) |
-| Keep history short | `ReplicaCompactor` | [replica_compactor.rs](https://github.com/crabbuild/cellar/blob/v0.4.1/crates/cellar-ltx/src/replica_compactor.rs) |
+| Merge a level into the next one | `ReplicaCompactor` | [replica_compactor.rs](https://github.com/crabbuild/cellar/blob/v0.4.1/crates/cellar-ltx/src/replica_compactor.rs) |
+| Merge any files that follow each other, up to a whole database | `FileMerge` | [merge.rs](https://github.com/crabbuild/cellar/blob/v0.4.1/crates/cellar-ltx/src/merge.rs) |
 | Open a database before it is fully downloaded | `paged`, `paged_vfs` | [paged.rs](https://github.com/crabbuild/cellar/blob/v0.4.1/crates/cellar-ltx/src/paged.rs), [paged_vfs.rs](https://github.com/crabbuild/cellar/blob/v0.4.1/crates/cellar-ltx/src/paged_vfs.rs) |
 | Pack the files of many cells into one object | `bundle` | [bundle.rs](https://github.com/crabbuild/cellar/blob/v0.4.1/crates/cellar-ltx/src/bundle.rs) |
 | Read or write the file format | `ltx` | [ltx.rs](https://github.com/crabbuild/cellar/blob/v0.4.1/crates/cellar-ltx/src/ltx.rs), [format reference](https://github.com/crabbuild/cellar/blob/v0.4.1/crates/cellar-ltx/reference/ltx-format.md) |

@@ -22,9 +22,11 @@ fn generation(db: &Storage, name: &str) -> Result<i64> {
 }
 
 impl Unkernel {
-    /// Mount a cell-owned flat directory at /mnt/input. A fresh share
+    /// Mount a cell-owned directory tree at /mnt/input. A fresh share
     /// starts empty. After a zero exit and clean unmount, atomically commit
-    /// up to 128 regular files and 8 MiB. Failed calls discard their copies.
+    /// up to 128 entries and 8 MiB. Symbolic links resolve inside Linux and
+    /// count toward both limits. Hard links share one payload and each
+    /// consume a directory entry. Failed calls discard their copies.
     pub async fn run_shared(&self, ctx: &Context, name: &str, mut job: Job) -> Result<ExecOutput> {
         super::volume::validate(name)?;
         ensure!(job.input.is_none() && job.volume.is_none(), Validation);
@@ -44,14 +46,15 @@ impl Unkernel {
             let mut files = Vec::new();
             let mut remaining = 8usize << 20;
             while let Some(row) = cursor.next_raw()? {
-                let [SqlValue::Text(file), SqlValue::Blob(bytes)] = row.as_slice() else {
+                let Ok([SqlValue::Text(file), SqlValue::Blob(bytes)]) = <[_; 2]>::try_from(row)
+                else {
                     anyhow::bail!("invalid share entry");
                 };
                 ensure!(version > 0 && files.len() < 128, Validation);
                 remaining = remaining
                     .checked_sub(bytes.len())
                     .context("oversized share")?;
-                files.push((file.clone(), bytes.clone()));
+                files.push((file, bytes));
             }
             Ok((version, Input::private(files)?))
         })?;
@@ -101,8 +104,10 @@ impl Unkernel {
 #[cfg(unix)]
 impl Job {
     /// Pin a host-selected set of existing regular files beneath an already
-    /// opened trusted directory. Call during host setup. Guest names cannot
-    /// select additional files. Live writes survive guest failure or rollback.
+    /// opened trusted directory. Pass relative paths during host setup.
+    /// Ancestors count toward the 128 entries. Links and paths crossing
+    /// filesystems are refused. Guest names cannot select additional files.
+    /// Live writes survive guest failure or rollback.
     /// Use only with disposable run, never receipts, templates or workspaces.
     pub fn host_files(
         mut self,
@@ -112,6 +117,17 @@ impl Job {
     ) -> Result<Self> {
         ensure!(self.input.is_none(), Validation);
         self.input = Some(Input::live(root, names, writable)?);
+        Ok(self)
+    }
+
+    /// Grant every existing regular file, including hidden files, below an
+    /// open trusted directory. Pin the tree during synchronous host setup.
+    /// Up to 128 entries and 8 MiB are allowed. Links, special files and
+    /// filesystem crossings are rejected. Contents stay live, names are
+    /// fixed. Writable grants survive cancellation and failed commands.
+    pub fn host_directory(mut self, root: &std::fs::File, writable: bool) -> Result<Self> {
+        ensure!(self.input.is_none(), Validation);
+        self.input = Some(Input::directory(root, writable)?);
         Ok(self)
     }
 }

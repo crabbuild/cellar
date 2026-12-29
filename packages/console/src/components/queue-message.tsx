@@ -12,10 +12,12 @@ import {
 } from "@/components/ui/sheet"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Button } from "@/components/ui/button"
-import { CopyValue, Status } from "@/components/console-ui"
-import { bytes, date } from "@/lib/api"
+import { CopyValue, Status, Time } from "@/components/console-ui"
+import { bytes } from "@/lib/api"
 import { kvBytes, kvText } from "@/lib/kv-values"
 import { download } from "@/lib/resource"
+import { words, type Tone } from "@/lib/status"
+import { elapsed } from "@/lib/time"
 
 export type QueueMessage = {
   id: string
@@ -38,14 +40,39 @@ export type QueueMessage = {
     targetQueue: string | null
   }
 }
-export function elapsed(ms: number | null | undefined) {
-  if (ms == null || !Number.isFinite(ms)) return "Not recorded"
-  if (ms < 1000) return `${Math.max(0, ms).toFixed(0)} ms`
-  if (ms < 60000) return `${(ms / 1000).toFixed(2)} s`
-  if (ms < 3600000) return `${(ms / 60000).toFixed(1)} min`
-  if (ms < 86400000) return `${(ms / 3600000).toFixed(1)} h`
-  return `${(ms / 86400000).toFixed(1)} days`
+const states: Record<string, { label: string; tone: Tone; title: string }> = {
+  visible: {
+    label: "Waiting",
+    tone: "neutral",
+    title: "Due, and waiting for a consumer",
+  },
+  delayed: { label: "Delayed", tone: "neutral", title: "Not due yet" },
+  leased: {
+    label: "With a consumer",
+    tone: "active",
+    title: "Being processed",
+  },
+  moving: {
+    label: "Moving",
+    tone: "active",
+    title: "On its way to another queue",
+  },
+  purging: {
+    label: "Being removed",
+    tone: "warning",
+    title: "Purged, and removed when its consumer finishes",
+  },
 }
+export function messageState(state: string) {
+  return (
+    states[state] ?? {
+      label: words(state),
+      tone: "neutral" as const,
+      title: "",
+    }
+  )
+}
+
 export function QueueMessagePanel({
   message,
   observedAt,
@@ -77,8 +104,13 @@ export function QueueMessagePanel({
           <SheetTitle>Message details</SheetTitle>
           <SheetDescription>
             Non-consuming snapshot
-            {observedAt == null ? "" : ` · ${date(observedAt)}`}. Delivery may
-            have changed since this observation.
+            {observedAt == null ? null : (
+              <>
+                {" "}
+                · <Time value={observedAt} />
+              </>
+            )}
+            . Delivery may have changed since this observation.
           </SheetDescription>
         </SheetHeader>
         {message ? (
@@ -87,7 +119,7 @@ export function QueueMessagePanel({
               <code className="break-all">{message.id}</code>
               <CopyValue value={message.id} />
             </div>
-            <Status label={message.state} />
+            <Status {...messageState(message.state)} />
             <dl className="detail-grid">
               <dt>Age in this queue</dt>
               <dd>
@@ -96,7 +128,9 @@ export function QueueMessagePanel({
                 )}
               </dd>
               <dt>Enqueued</dt>
-              <dd>{date(message.enqueuedAt)}</dd>
+              <dd>
+                <Time value={message.enqueuedAt} />
+              </dd>
               <dt>Delivery attempts</dt>
               <dd>
                 {message.deliveryAttempts ?? message.attempts}{" "}
@@ -106,20 +140,22 @@ export function QueueMessagePanel({
               </dd>
               <dt>Visibility</dt>
               <dd>
-                {date(message.visibleAt)} ·{" "}
+                <Time value={message.visibleAt} /> ·{" "}
                 {observedAt == null
-                  ? message.state
+                  ? messageState(message.state).label
                   : message.visibleAt <= observedAt
                     ? "Due at observation"
                     : "Delayed at observation"}
               </dd>
               <dt>Lease expiry</dt>
               <dd>
-                {message.lease?.expiresAt != null
-                  ? date(message.lease.expiresAt)
-                  : message.leasedUntil != null
-                    ? date(message.leasedUntil)
-                    : "No recorded lease"}
+                {message.lease?.expiresAt != null ? (
+                  <Time value={message.lease.expiresAt} />
+                ) : message.leasedUntil != null ? (
+                  <Time value={message.leasedUntil} />
+                ) : (
+                  "No recorded lease"
+                )}
               </dd>
               <dt>Lease state</dt>
               <dd>

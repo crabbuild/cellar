@@ -88,9 +88,23 @@ impl PartialEq for Memory {
 #[derive(Default)]
 pub(super) struct Tracker {
     image: Weak<cow::Image>,
+    compute: bool,
 }
 
 impl Tracker {
+    pub(super) fn compute() -> Self {
+        Self {
+            compute: true,
+            ..Self::default()
+        }
+    }
+
+    // A hardware guest also has no dirty flags, but the hypervisor can
+    // already own a stage-two mapping. Keep untracked RAM pinned by default.
+    fn can_remap(&self, flags: Option<&SharedMemory>) -> bool {
+        self.compute || flags.is_some()
+    }
+
     fn arm(
         &mut self,
         image: &Arc<cow::Image>,
@@ -153,7 +167,7 @@ impl Tracker {
                         let bytes = &mut scratch[..end - at];
                         read += bytes.len();
                         host::read_into(memory, at, bytes)?;
-                        retain_pages(&mut runs, &account, at, bytes)?;
+                        retain_dirty(&mut runs, &account, &image, at, bytes)?;
                         at = end;
                     } else {
                         while index < image.ranges.len() && image.ranges[index].end <= at {
@@ -178,10 +192,12 @@ impl Tracker {
             saved.reused_bytes = reused;
             return Ok(saved);
         }
+        // Building a private mapping does not require write tracking. The
+        // compute profile still scans every live page on its next capture.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if let Some(flags) = flags {
+        if self.can_remap(flags) {
             if let Some(saved) = Memory::capture_backed(memory, &free, bits, &account)? {
-                if let Some(image) = &saved.image {
+                if let (Some(image), Some(flags)) = (&saved.image, flags) {
                     self.arm(image, flags, &free, bits)?;
                 }
                 return Ok(saved);
@@ -208,6 +224,49 @@ fn pages(
             start.get_or_insert(at);
             None
         }
+    })
+}
+
+// Flags record writes, not changes. Several CPUs can touch the same page,
+// restore its original contents, or dirty a neighboring page conservatively.
+// Keep matching pages on the charged, immutable backing. Compare the parked
+// copy only, never live RAM. A zero page remains a hole even over a nonzero
+// base. Group adjacent pages to avoid allocating a payload per page.
+fn retain_dirty(
+    runs: &mut Vec<Run>,
+    account: &Option<Account>,
+    image: &cow::Image,
+    offset: usize,
+    bytes: &[u8],
+) -> Result<()> {
+    nonzero(offset, bytes, &mut |at, data| {
+        let mut start = 0;
+        let mut shared = false;
+        let mut index = image.ranges.partition_point(|r| r.end <= at);
+        let mut append = |from, end, reuse| -> Result<()> {
+            let slice = if reuse {
+                image.data.slice(at + from..at + end)
+            } else {
+                Payload::copy(account, &data[from..end])?
+            };
+            runs.push((at + from, slice));
+            Ok(())
+        };
+        for (i, page) in data.chunks(PAGE).enumerate() {
+            let pos = at + i * PAGE;
+            while index < image.ranges.len() && image.ranges[index].end <= pos {
+                index += 1;
+            }
+            // Avoid faulting untouched holes into the base mapping.
+            let matches = image.ranges.get(index).is_some_and(|r| r.start <= pos)
+                && page == &image.data[pos..pos + page.len()];
+            if i > 0 && matches != shared {
+                append(start, i * PAGE, shared)?;
+                start = i * PAGE;
+            }
+            shared = matches;
+        }
+        append(start, data.len(), shared)
     })
 }
 
@@ -369,7 +428,30 @@ impl Memory {
         self.runs.iter().map(|(_, bytes)| bytes.len()).sum()
     }
 
-    fn chunks(&self) -> impl Iterator<Item = (usize, &[u8])> {
+    pub(in crate::unkernel) fn exchange(
+        size: usize,
+        pages: &[(usize, &[u8])],
+        account: Option<Account>,
+    ) -> Result<Self> {
+        let mut runs = Vec::new();
+        let mut end = 0;
+        for &(start, page) in pages {
+            ensure!(
+                start >= end
+                    && start < size
+                    && start.is_multiple_of(PAGE)
+                    && !page.is_empty()
+                    && page.len().is_multiple_of(PAGE)
+                    && page.len() <= size - start,
+                "invalid sparse block"
+            );
+            end = start + page.len();
+            retain_pages(&mut runs, &account, start, page)?;
+        }
+        Ok(Self::new(size, runs, account))
+    }
+
+    pub(in crate::unkernel) fn chunks(&self) -> impl Iterator<Item = (usize, &[u8])> + Clone {
         self.runs.iter().flat_map(|(start, data)| {
             data.chunks(PAGE)
                 .enumerate()
@@ -424,15 +506,22 @@ impl Memory {
         ensure!(self.size == delta.size, "checkpoint memory size mismatch");
         // Splice changed runs into the immutable view. Untouched intervals
         // share the backing, even when a patch splits a run in the middle.
+        // A COW restore already retains the complete delta, including
+        // explicit zeroes. Slice that same charged allocation for the
+        // nonzero view. Never retain another cell's reservation.
+        let share = self.overlay.is_empty()
+            && self.image.is_some()
+            && match (&self.account, &delta.account) {
+                (Some(base), Some(patch)) => base.same_budget(patch),
+                (None, None) => true,
+                _ => false,
+            };
         let mut runs = Vec::new();
         let mut cursor = 0;
         let mut base = self.runs.iter().peekable();
-        for (start, patch) in delta
-            .runs
-            .iter()
-            .map(|(at, b)| (*at, b.as_ref()))
-            .chain([(self.size, &[][..])])
-        {
+        let end = (self.size, Bytes::new());
+        for (start, patch) in delta.runs.iter().chain([&end]) {
+            let start = *start;
             while let Some((at, bytes)) = base.peek() {
                 if *at >= start {
                     break;
@@ -448,11 +537,18 @@ impl Memory {
                 }
                 base.next();
             }
-            retain_pages(&mut runs, &self.account, start, patch)?;
+            if share {
+                nonzero(start, patch, &mut |at, bytes| {
+                    runs.push((at, patch.slice_ref(bytes)));
+                    Ok(())
+                })?;
+            } else {
+                retain_pages(&mut runs, &self.account, start, patch)?;
+            }
             cursor = start + patch.len();
         }
         let mut merged = Self::new(self.size, runs, self.account.clone());
-        if self.overlay.is_empty() && self.image.is_some() {
+        if share {
             merged.image = self.image.clone();
             merged.overlay = delta.runs.clone();
         }
@@ -489,17 +585,19 @@ impl Memory {
         tracker: &mut Tracker,
     ) -> Result<()> {
         ensure!(memory.data_size() == self.size, "snapshot size mismatch");
-        if let (Some(image), Some(flags)) = (&self.image, flags) {
+        if let Some(image) = self.image.as_ref().filter(|_| tracker.can_remap(flags)) {
             // SAFETY: the caller holds the initial barrier. The pinned
             // Wasmtime engine allocates fixed, mmap-backed shared memory.
             unsafe {
                 image.install(memory)?;
             }
-            let mut temporary = Pages::new(self.account.clone());
-            temporary.grow(self.size.div_ceil(PAGE))?;
-            tracker.arm(image, flags, &[], 0)?;
+            if let Some(flags) = flags {
+                let mut temporary = Pages::new(self.account.clone());
+                temporary.grow(self.size.div_ceil(PAGE))?;
+                tracker.arm(image, flags, &[], 0)?;
+            }
             for (at, bytes) in &self.overlay {
-                super::dirty::write(memory, Some(flags), *at, bytes)?;
+                super::dirty::write(memory, flags, *at, bytes)?;
             }
             return Ok(());
         }

@@ -42,36 +42,21 @@ impl Drill<'_> {
             1i64.to_be_bytes().to_vec(),
             self.options(ordinal),
         );
-        // Archive and other engine metadata also sync the log. Select a sync
-        // while the Raft owner has entered its persistence phase, so reads
-        // cannot finish before this fixture releases the leader.
-        let (candidates, mut syncing) = tokio::sync::mpsc::unbounded_channel();
-        *self.filesystem.sync_when.lock().unwrap() = Some(Arc::new(move || {
-            let (reply, answer) = std::sync::mpsc::sync_channel(1);
-            if candidates.send(reply).is_err() {
-                return false;
-            }
-            answer.recv().unwrap_or(false)
-        }));
-        let sync = self.filesystem.arm(storage_fault::HOLD_SYNC);
+        // Select a sync while the Raft owner has entered its persistence phase,
+        // so reads cannot finish before this fixture releases the leader.
         let mut writing = tokio::task::JoinSet::new();
-        writing.spawn(command);
+        let sync = self
+            .hold_sync(
+                async {
+                    writing.spawn(command);
+                    Ok(())
+                },
+                |status| !status.ready && status.leader == Some(1),
+            )
+            .await
+            .context("hold a sync in the selected leader's Raft persistence phase")?;
         let leader = RaftCellsOperator::new(&self.cluster.managed.hosts[0])
             .group(self.cluster.managed.history)?;
-        tokio::time::timeout(TIMEOUT, async {
-            loop {
-                cellar::asyncrt::select! {
-                    _ = self.filesystem.entered.notified() => return Ok::<_, anyhow::Error>(()),
-                    Some(reply) = syncing.recv() => {
-                        let status = leader.status().await?;
-                        let _ = reply.send(!status.ready && status.leader == Some(1));
-                    }
-                }
-            }
-        })
-        .await
-        .context("hold a sync in the selected leader's Raft persistence phase")??;
-        drop(syncing);
         follower.evidence("pending_late_sync_entered").await?;
         let held = leader.status().await?;
         ensure!(

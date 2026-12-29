@@ -1,0 +1,208 @@
+# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+name: Documentation website
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/docs-website.yml
+      - packages/docs/**
+      - docs/catalog.json
+      - docs/**/*.md
+      - docs/diagrams/**
+      - docs/design/**/diagrams/**
+      - diagram/cells.svg
+      - crates/**/*.md
+      - '!crates/**/*.crates.io.md'
+      - tools/**/README.md
+      - tools/docs/build.py
+      - tools/docs/illustrations.py
+      - tools/multi-raft/release/primitive-inventory.json
+      - examples/catalog.json
+      - examples/README.md
+      - examples/*/README.md
+      - examples/*/project.json
+      - examples/bindings/project-*.json
+      - examples/streaming/project-*.json
+      # Imported sources. Regenerate with npm run update:ci-paths in packages/docs.
+      - crates/cellar-admin/lib.rs
+      - crates/cellar-axum/service.rs
+      - crates/cellar-container/capabilities.rs
+      - crates/cellar-container/controller/docker/mod.rs
+      - crates/cellar-container/lib.rs
+      - crates/cellar-container/tests/providers.rs
+      - crates/cellar-container/unkernel/governor/mod.rs
+      - crates/cellar-container/vercel/supervision.rs
+      - crates/cellar-guest/lib.rs
+      - crates/cellar-logic/cell_group.rs
+      - crates/cellar-logic/consensus.rs
+      - crates/cellar-logic/durability.rs
+      - crates/cellar-logic/lib.rs
+      - crates/cellar-logic/output_gate.rs
+      - crates/cellar-logic/raft_command.rs
+      - crates/cellar-logic/types.rs
+      - crates/cellar-ltx/src/ltx.rs
+      - crates/cellar-ltx/src/wal.rs
+      - crates/cellar-native/cell_id.rs
+      - crates/cellar/actor/mod.rs
+      - crates/cellar/application/blob/mod.rs
+      - crates/cellar/application/cell_queue.rs
+      - crates/cellar/application/cell_storage.rs
+      - crates/cellar/application/cell_workflow.rs
+      - crates/cellar/application/cells.rs
+      - crates/cellar/application/consensus/class.rs
+      - crates/cellar/application/consensus/group_protocol/types.rs
+      - crates/cellar/application/container_bindings.rs
+      - crates/cellar/application/container_controller/mod.rs
+      - crates/cellar/application/container_supervision/mod.rs
+      - crates/cellar/application/containers/mod.rs
+      - crates/cellar/application/cron/types.rs
+      - crates/cellar/application/event_log.rs
+      - crates/cellar/application/event_stream/mod.rs
+      - crates/cellar/application/event_stream/subscription.rs
+      - crates/cellar/application/events.rs
+      - crates/cellar/application/facets.rs
+      - crates/cellar/application/filesystem/mod.rs
+      - crates/cellar/application/html_rewriter/mod.rs
+      - crates/cellar/application/loader/mod.rs
+      - crates/cellar/application/mod.rs
+      - crates/cellar/application/rpc/client.rs
+      - crates/cellar/application/sandbox_catalog/mod.rs
+      - crates/cellar/application/service/mod.rs
+      - crates/cellar/application/sockets/mod.rs
+      - crates/cellar/application/storage/mod.rs
+      - crates/cellar/application/storage/outbox.rs
+      - crates/cellar/application/storage/transaction.rs
+      - crates/cellar/application/streams.rs
+      - crates/cellar/application/websocket.rs
+      - crates/cellar/durability/log/mod.rs
+      - crates/cellar/durability/raft/archive/retention/mod.rs
+      - crates/cellar/durability/raft/catalog_inventory/mod.rs
+      - crates/cellar/durability/raft/cell_groups/directory/mod.rs
+      - crates/cellar/durability/raft/cell_groups/read_authority.rs
+      - crates/cellar/durability/raft/fleet_catalog/imports/mod.rs
+      - crates/cellar/durability/raft/fleet_catalog/mod.rs
+      - crates/cellar/durability/raft/fleet_catalog/namespaces/mod.rs
+      - crates/cellar/runtime/invocation/context/mod.rs
+      - crates/cellar/runtime/policy.rs
+      - crates/cellar/tests/native_cell_storage.rs
+      - crates/cellar/tests/native_event_log.rs
+      - crates/cellar/tests/native_events.rs
+      - examples/alarm/main.rs
+      - examples/async/main.rs
+      - examples/axum-counter/lib.rs
+      - examples/bindings/app.js
+      - examples/bindings/app.py
+      - examples/bindings/app.ts
+      - examples/bindings/main.rs
+      - examples/blob/main.rs
+      - examples/body/main.rs
+      - examples/cloudflare-counter/worker.js
+      - examples/cloudflare-sandbox-gateway/worker.mjs
+      - examples/counter/main.rs
+      - examples/durable-agent/main.rs
+      - examples/durable-streams/application.rs
+      - examples/ec2-counter/host.rs
+      - examples/embedded-node/main.rs
+      - examples/facets/main.rs
+      - examples/filesystem-agent/app.js
+      - examples/filesystem/main.rs
+      - examples/fleetcare/src/application.rs
+      - examples/fleetcare/src/diagnostics.rs
+      - examples/hello/main.rs
+      - examples/javascript/app.ts
+      - examples/kv/main.rs
+      - examples/main.rs
+      - examples/modal-sandbox-gateway/gateway.py
+      - examples/multi-tenant/main.rs
+      - examples/native-container/main.rs
+      - examples/native-counter/main.rs
+      - examples/native-unkernel/host.rs
+      - examples/native-websocket/main.rs
+      - examples/node/app.ts
+      - examples/pi-agent/application.ts
+      - examples/primitive-coverage/cell_queue.rs
+      - examples/primitive-coverage/kv.rs
+      - examples/primitive-guest-storage/app.py
+      - examples/python-agent/app.py
+      - examples/python-fastapi/app.py
+      - examples/python/app.py
+      - examples/queues/main.rs
+      - examples/raft-counter/configuration.rs
+      - examples/raft-counter/counter.rs
+      - examples/raft-counter/main.rs
+      - examples/raft-counter/smoke.py
+      - examples/raft-effects/effects.rs
+      - examples/raft-effects/main.rs
+      - examples/repository/activity.rs
+      - examples/repository/main.rs
+      - examples/sql/main.rs
+      - examples/streaming/app.js
+      - examples/streaming/app.py
+      - examples/streaming/app.ts
+      - examples/streaming/main.rs
+      - examples/team-services/main.rs
+      - examples/transactional-outbox/main.rs
+      - examples/vectordb/main.rs
+      - examples/vercel-agent/application.ts
+      - examples/webapi/main.rs
+      - examples/workflow/main.rs
+      - examples/wsecho/main.rs
+      - packages/cellar-cloudflare/README.md
+      - packages/cellar-cloudflare/activation.js
+      - packages/cellar-cloudflare/previews.md
+      - packages/cellar-cloudflare/r2.md
+      - packages/cellar-sdk/README.md
+      - packages/console/README.md
+      - packages/console/src/lib/api.ts
+permissions:
+  contents: read
+jobs:
+  website:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: packages/docs
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+      WRANGLER_SEND_METRICS: 'false'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.13.1'
+          cache: npm
+          cache-dependency-path: packages/docs/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: npm run check:export
+      - run: npx wrangler deploy --dry-run --env production
+      - run: npx playwright install --with-deps chromium firefox webkit
+      - run: npm run test:ui
+      - name: Check mobile layouts and illustrations on every route
+        run: |
+          node_modules/.bin/wrangler dev --ip 127.0.0.1 --port 8787 > "$RUNNER_TEMP/preview.log" 2>&1 &
+          preview=$!
+          trap 'kill "$preview" || true' EXIT
+          curl --retry 10 --retry-delay 1 --retry-connrefused --fail --silent --show-error http://127.0.0.1:8787/ -o /dev/null
+          npm run check:browser
+      - name: Package verified static assets
+        run: tar -czf "$RUNNER_TEMP/cellar-docs-$GITHUB_SHA.tar.gz" out wrangler.jsonc
+      - uses: actions/upload-artifact@v6
+        with:
+          name: cellar-docs-${{ github.sha }}
+          path: ${{ runner.temp }}/cellar-docs-${{ github.sha }}.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v6
+        if: failure()
+        with:
+          name: docs-browser-results
+          path: packages/docs/dist/test-results
+          retention-days: 7

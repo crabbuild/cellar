@@ -603,7 +603,7 @@ mod reads;
 pub(crate) use reads::{
     authority_during_callback, change_reads, coherent as coherent_reads, cohort_invalidated,
     cohort_reads, follower_linearizable, leader_read_retry, lease_reads,
-    lifecycle as query_lifecycle, recent_source_reads,
+    lifecycle as query_lifecycle, recent_source_reads, unapplied_cell_reads,
 };
 
 #[path = "cell_group_sql_apply.rs"]
@@ -822,7 +822,7 @@ pub(crate) use provision::{
 mod controller_checkpoints;
 pub(crate) use controller_checkpoints::{
     automatic_checkpoints, checkpoint_during_apply, checkpoints_relieve_a_filling_log,
-    controller_checkpoint_shutdown,
+    checkpoints_relieve_the_election_reserve, controller_checkpoint_shutdown,
 };
 
 #[path = "cell_group_completion_pressure.rs"]

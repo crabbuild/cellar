@@ -20,7 +20,13 @@ pub use gateway::{Gateway, NetworkStats};
 mod governor;
 #[cfg(feature = "unkernel-wasmtime")]
 pub use governor::{ResourceLimit, ResourceUsage, RuntimeLimits};
+#[cfg(feature = "unkernel-wasmtime")]
+mod wasi;
+#[cfg(feature = "unkernel-wasmtime")]
+pub use wasi::WasiRuntime;
 mod job;
+#[cfg(feature = "unkernel-wasmtime")]
+mod kwsnap;
 #[cfg(feature = "unkernel-wasmtime")]
 mod network;
 #[cfg(feature = "unkernel-wasmtime")]
@@ -53,7 +59,10 @@ mod workspace;
 #[cfg(feature = "unkernel-wasmtime")]
 pub use worker::IsolatedWorker;
 #[cfg(feature = "unkernel-wasmtime")]
-pub use workspace::{CheckpointStats, Sandbox, SandboxManager, Workspace, WorkspaceFenced};
+pub use workspace::{
+    CheckpointStats, GuestConsole, GuestProcess, GuestTcp, ManagedSession, Sandbox, SandboxManager,
+    Terminal, WindowSize, Workspace, WorkspaceFenced,
+};
 
 use crate::{
     Environment, Fencing, Limits, Operation, Ownership, Provider, ProviderFuture, ProviderSession,
@@ -81,7 +90,7 @@ use std::{
     time::Duration,
 };
 #[cfg(feature = "unkernel-wasmtime")]
-pub use wasm::{Distro, Image};
+pub use wasm::{Distro, Image, WasiProgram};
 
 enum Runtime {
     #[cfg(feature = "unkernel")]
@@ -124,7 +133,13 @@ pub struct Config {
     #[cfg(feature = "unkernel-wasmtime")]
     checkpoint_key: Option<[u8; 32]>,
     #[cfg(feature = "unkernel-wasmtime")]
+    template_exchange: Option<String>,
+    #[cfg(feature = "unkernel-wasmtime")]
+    kwsnap: Option<(String, Option<[u8; 32]>)>,
+    #[cfg(feature = "unkernel-wasmtime")]
     workspace_idle: Duration,
+    #[cfg(feature = "unkernel-wasmtime")]
+    interactive_console: bool,
     #[cfg(feature = "unkernel-wasmtime")]
     template_memory: Arc<template_memory::Budget>,
     #[cfg(feature = "unkernel-wasmtime")]
@@ -194,7 +209,13 @@ impl Config {
             #[cfg(feature = "unkernel-wasmtime")]
             checkpoint_key: None,
             #[cfg(feature = "unkernel-wasmtime")]
+            template_exchange: None,
+            #[cfg(feature = "unkernel-wasmtime")]
+            kwsnap: None,
+            #[cfg(feature = "unkernel-wasmtime")]
             workspace_idle: Duration::from_secs(30),
+            #[cfg(feature = "unkernel-wasmtime")]
+            interactive_console: false,
             #[cfg(feature = "unkernel-wasmtime")]
             template_memory: Arc::new(template_memory::Budget::new(usize::MAX, usize::MAX)),
             #[cfg(feature = "unkernel-wasmtime")]
@@ -290,7 +311,8 @@ impl Config {
     }
 
     /// Maximum materialized 4 KiB blocks per durable data disk, measured
-    /// in MiB (1–512). Defaults to 8. This working set is additional to guest RAM.
+    /// in MiB (1–32768). Defaults to 8. Larger quotas use private sparse
+    /// scratch storage for writes and cache one immutable region at a time.
     #[cfg(feature = "unkernel-wasmtime")]
     pub fn volume_limit_mib(mut self, mib: usize) -> Result<Self> {
         ensure!((1..=wasm::MAX_VOLUME_MIB).contains(&mib), Validation);

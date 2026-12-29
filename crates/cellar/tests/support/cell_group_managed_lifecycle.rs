@@ -394,3 +394,6 @@ async fn verify_cold_joined_voter(
 
 #[path = "cell_group_managed_maintenance.rs"]
 mod maintenance;
+
+#[path = "cell_group_managed_trust_rollout.rs"]
+mod trust_rollout;

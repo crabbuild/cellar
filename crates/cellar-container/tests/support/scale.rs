@@ -16,13 +16,22 @@ const TIMEOUT: Duration = Duration::from_secs(600);
 async fn restart_pair(image: Arc<Image>, mib: u32, phase: &str) -> Result<()> {
     let directory = tempfile::tempdir()?;
     let cores = image.virtual_cpus() as usize;
+    let timeout = match phase {
+        "gib" | "endurance" => Duration::from_secs(1800),
+        _ => TIMEOUT,
+    };
+    let large = matches!(phase, "extended" | "gib");
     for action in ["write", "recover"] {
         let provider = Unkernel::new(
             Config::wasmtime("Counter", image.clone(), Ownership::LocalChecksAndExpiry)?
-                .limits(1, mib, TIMEOUT)?
+                .limits(1, mib, timeout)?
                 .checkpoint_key([91; 32])
-                .volume_limit_mib(512)?
-                .volume_retention_mib(384)?
+                .volume_limit_mib(if large { 32768 } else { 512 })?
+                .volume_retention_mib(match phase {
+                    "gib" => 1536,
+                    "extended" => 1024,
+                    _ => 384,
+                })?
                 .resource_limits(
                     RuntimeLimits::default()
                         .max_vcpus(cores)
@@ -35,13 +44,13 @@ async fn restart_pair(image: Arc<Image>, mib: u32, phase: &str) -> Result<()> {
         };
         let (node, address) =
             native::start_configured(directory.path(), Arc::new(fixture), |config, _, _| {
-                config.runtime.handler_budget = TIMEOUT;
-                config.actor.core.operation_deadline_ms = Some(610_000);
+                config.runtime.handler_budget = timeout;
+                config.actor.core.operation_deadline_ms = Some(timeout.as_millis() as u64 + 10_000);
             })
             .await?;
         let path = format!("scale-{phase}-{action}");
         let start = std::time::Instant::now();
-        let result = step_with_timeout(&address, &path, TIMEOUT).await;
+        let result = step_with_timeout(&address, &path, timeout).await;
         let shutdown = close(node).await;
         result?;
         shutdown?;
@@ -86,8 +95,11 @@ pub(super) async fn invoke(ctx: &Context, provider: &Unkernel, phase: &str) -> R
     match kind {
         "stream" => transfer_file(ctx, provider, write).await,
         "disk" => disk(ctx, provider, write).await,
+        "extended" => extended(ctx, provider, write).await,
         "pressure" => pressure::exercise(ctx, provider, write).await,
-        "rotation" => pressure::rotation(ctx, provider, write).await,
+        "rotation" => pressure::rotation(ctx, provider, write, Duration::from_secs(60)).await,
+        "endurance" => pressure::rotation(ctx, provider, write, Duration::from_secs(900)).await,
+        "gib" => pressure::large_dataset(ctx, provider, write).await,
         _ => parallel(ctx, provider, kind.parse()?, write).await,
     }
 }
@@ -265,6 +277,43 @@ async fn transfer_file(ctx: &Context, provider: &Unkernel, write: bool) -> Resul
     ensure!(sandbox.generation() == 1);
     if !write {
         sandbox.delete().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "release scale, writes beyond 512 MiB and reopens after restart"]
+async fn extended_volume() -> Result<()> {
+    // Hash the full 576 MiB payload twice on recovery using the production
+    // speed profile. Keep large_io on the default compilation profile.
+    let cache = tempfile::tempdir()?;
+    let kernel = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools/qualification/unkernel/unkernel.wasm"),
+    )?;
+    let image = Image::compile_cached_serial(&kernel, cache.path(), 1)?;
+    restart_pair(Arc::new(image), 256, "extended").await
+}
+
+async fn extended(ctx: &Context, provider: &Unkernel, write: bool) -> Result<()> {
+    let run = |cmd: &str| provider.run(ctx, shell(cmd).volume("extended"));
+    if write {
+        let out = run(r#"cd /data
+dd if=/dev/zero bs=65536 count=9216 2>/dev/null | tr '\000' x >payload
+test "$(wc -c <payload)" -eq 603979776
+sha256sum payload >original"#)
+        .await?;
+        ensure!(out.exit_code == 0, "{out:?}");
+        let usage = Unkernel::volume_usage(ctx, "extended")?.context("missing volume")?;
+        ensure!(usage.retained_bytes > 512 << 20);
+        Unkernel::snapshot_volume(ctx, "extended", "saved").await?;
+    } else {
+        let out = run("cd /data; sha256sum -c original; echo changed >>payload").await?;
+        ensure!(out.exit_code == 0, "{out:?}");
+        let usage = Unkernel::volume_usage(ctx, "extended")?.context("missing volume")?;
+        ensure!(usage.retained_bytes < 640 << 20 && usage.snapshots == 1);
+        Unkernel::restore_volume(ctx, "extended", "saved").await?;
+        ensure!(run("cd /data; sha256sum -c original").await?.exit_code == 0);
     }
     Ok(())
 }

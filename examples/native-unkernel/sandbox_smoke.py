@@ -4,14 +4,18 @@
 import argparse
 import base64
 from contextlib import contextmanager
+import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import secrets
 import selectors
 import signal
+import ssl
 import subprocess
 import tempfile
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -28,7 +32,8 @@ def serve(host, directory, env, *, crash=False):
                 if not poller.select(600):
                     raise TimeoutError("sandbox host did not start")
             url = process.stdout.readline().strip()
-            if not url.startswith("http://127.0.0.1:"):
+            scheme = "https" if "CELLAR_SANDBOX_TLS_BIND" in env else "http"
+            if not url.startswith(f"{scheme}://127.0.0.1:"):
                 raise RuntimeError(f"expected loopback endpoint, got {url!r}")
             yield url
             if crash:
@@ -51,6 +56,55 @@ def serve(host, directory, env, *, crash=False):
                 raise RuntimeError(f"sandbox host exited with {process.returncode}")
 
 
+def check_tls(host, directory, node, root, token, rotate, full):
+    cert, key = root / "tls.crt", root / "tls.key"
+    subprocess.run([
+        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
+        "-keyout", key, "-out", cert,
+    ], check=True, capture_output=True, timeout=15)
+    context = ssl.create_default_context(cafile=str(cert))
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    secure = dict(node, CELLAR_SANDBOX_TLS_BIND="127.0.0.1:0",
+                  CELLAR_SANDBOX_TLS_CERT_FILE=str(cert), CELLAR_SANDBOX_TLS_KEY_FILE=str(key))
+    with serve(host, directory, secure) as endpoint:
+        url = urlsplit(endpoint)
+
+        def request(status, credential, op="inspect", path=url.path):
+            connection = http.client.HTTPSConnection(url.hostname, url.port, context=context, timeout=75)
+            try:
+                connection.connect()
+                assert connection.sock.version() == "TLSv1.3"
+                if credential is None:
+                    connection.request("GET", "/healthz")
+                else:
+                    payload = json.dumps({"name": "main", "command": {"op": op}})
+                    connection.request("POST", path, payload, {
+                        "Authorization": f"Bearer {credential}", "Content-Type": "application/json",
+                    })
+                reply = connection.getresponse()
+                body = reply.read()
+                assert reply.status == status, (op, reply.status, status)
+                if status == 200:
+                    assert json.loads(body)["generation"] == 1
+            finally:
+                connection.close()
+
+        request(204, None)
+        request(200, token)
+        request(401, token, path="/v1/other")
+        replacement = secrets.token_hex(32)
+        rotate(["inspect"], replacement)
+        request(401, token)
+        request(403, replacement, "destroy")
+        request(200, replacement)
+        (root / "grants").write_text("[")
+        request(503, replacement)
+        rotate(full)
+        request(401, replacement)
+        request(200, token)
+
+
 def run(cli, host, root, worker):
     cache = root / "cache"
     cache.mkdir(mode=0o700)
@@ -61,6 +115,19 @@ def run(cli, host, root, worker):
     node = dict(env, CELLAR_SANDBOX_KEY=secrets.token_hex(32), CELLAR_UNKERNEL_CACHE=str(cache))
     if worker:
         node["CELLAR_SANDBOX_WORKER"] = str(worker)
+    service = host.name == "cellar-sandboxd"
+    def rotate(permissions, credential=token):
+        grant = {"subject": "alice", "cell": "project",
+                 "token_sha256": hashlib.sha256(credential.encode()).hexdigest(),
+                 "permissions": permissions}
+        stage = root / "next-grants"
+        stage.write_text(json.dumps([grant]))
+        stage.replace(root / "grants")
+    full = ["inspect", "create", "execute", "fork", "hibernate", "upload", "download", "destroy"]
+    if service:
+        assert worker
+        rotate(full)
+        node["CELLAR_SANDBOX_GRANTS_FILE"] = str(root / "grants")
     directory = root / "cells"
     data = bytes(range(256)) * 384
     source = root / "source"
@@ -87,6 +154,16 @@ def run(cli, host, root, worker):
         first = call("create", "main")
         assert first["generation"] == 0
         call("create", "main", refused=True)
+        if service:
+            project = url
+            url = project.removesuffix("project") + "other"
+            call("create", "main", refused=True)
+            url = project
+            rotate(["inspect"])
+            assert call("inspect", "main")["generation"] == 0
+            call("destroy", "main", refused=True)
+            call("exec", "main", "--", "true", refused=True)
+            rotate(full)
         call("--epoch", str(first["epoch"] + 1), "destroy", "main", refused=True)
         uploaded = call("upload", "main", source, "/tmp/item")
         assert uploaded["generation"] == 1
@@ -102,6 +179,8 @@ def run(cli, host, root, worker):
         failed = call("exec", "main", "--", "sh", "-ec", "echo discard >/tmp/item; exit 7")
         assert failed["generation"] == 1 and failed["result"]["exit_code"] == 7
         assert not call("hibernate", "main")["resident"]
+    if service:
+        check_tls(host, directory, node, root, token, rotate, full)
     if worker:
         # A missing executable must not silently route any guest work to
         # the host process. Metadata and the committed generation survive.

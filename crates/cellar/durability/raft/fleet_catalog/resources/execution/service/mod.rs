@@ -10,6 +10,7 @@ mod recovery;
 mod removal;
 mod schedule;
 mod topology;
+mod witness;
 mod worker;
 use super::*;
 pub(crate) use automatic::ConfiguredAutomaticTopology;

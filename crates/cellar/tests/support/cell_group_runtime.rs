@@ -1168,7 +1168,7 @@ pub(super) async fn bounded_queued_submissions(rooted: bool) -> Result<()> {
 
 pub(super) use sql::{
     change_reads, coherent_reads, cohort_invalidated, cohort_reads, follower_linearizable,
-    leader_read_retry, lease_reads, query_lifecycle, recent_source_reads,
+    leader_read_retry, lease_reads, query_lifecycle, recent_source_reads, unapplied_cell_reads,
 };
 
 pub(super) use sql::apply_images;
@@ -1243,7 +1243,7 @@ pub(super) use sql::concurrent_checkpoints;
 pub(super) use sql::repair_budget_under_load;
 pub(super) use sql::{
     automatic_checkpoints, checkpoint_during_apply, checkpoints_relieve_a_filling_log,
-    controller_checkpoint_shutdown,
+    checkpoints_relieve_the_election_reserve, controller_checkpoint_shutdown,
 };
 
 pub(super) use sql::{

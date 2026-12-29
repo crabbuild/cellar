@@ -66,6 +66,8 @@ mod follower_index;
 mod follower_journal;
 mod follower_state;
 mod follower_upkeep;
+#[cfg(test)]
+mod history_deletion_tests;
 mod lane_batch;
 pub(crate) mod latency;
 #[cfg(all(feature = "pglite", unix))]
@@ -899,6 +901,40 @@ struct LiveLogTransitions {
     own_log: Arc<OwnLog>,
     lifecycle: tokio::sync::Mutex<NodeLogLifecycle>,
     publish_timeout: std::time::Duration,
+    activation_started_ms: std::sync::atomic::AtomicU64,
+}
+
+/// The lifecycle guard serializes marker publications. Clear the pacing hint
+/// on cancellation as well as success or failure, before releasing that guard.
+struct ActivationWait<'a>(&'a std::sync::atomic::AtomicU64);
+
+impl<'a> ActivationWait<'a> {
+    fn start(slot: &'a std::sync::atomic::AtomicU64, now_ms: u64) -> Self {
+        slot.store(now_ms, Ordering::Relaxed);
+        Self(slot)
+    }
+
+    fn stalled(slot: &std::sync::atomic::AtomicU64, now_ms: u64, flush_ms: u64) -> bool {
+        now_ms.saturating_sub(slot.load(Ordering::Relaxed)) >= flush_ms
+    }
+}
+
+impl Drop for ActivationWait<'_> {
+    fn drop(&mut self) {
+        self.0.store(u64::MAX, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn only_an_outstanding_marker_can_unpace_bucket_uploads() {
+    let slot = std::sync::atomic::AtomicU64::new(u64::MAX);
+    assert!(!ActivationWait::stalled(&slot, 5000, 2000));
+    let wait = ActivationWait::start(&slot, 5000);
+    assert!(!ActivationWait::stalled(&slot, 4999, 2000));
+    assert!(!ActivationWait::stalled(&slot, 6999, 2000));
+    assert!(ActivationWait::stalled(&slot, 7000, 2000));
+    drop(wait);
+    assert!(!ActivationWait::stalled(&slot, 7001, 2000));
 }
 
 struct LiveLogTransition<'a> {
@@ -911,6 +947,7 @@ impl LiveLogTransitions {
         Self {
             own_log,
             publish_timeout,
+            activation_started_ms: std::sync::atomic::AtomicU64::new(u64::MAX),
             lifecycle: tokio::sync::Mutex::new(NodeLogLifecycle::Running),
         }
     }
@@ -936,6 +973,7 @@ impl LiveLogTransitions {
         }
         let mut activated = log_to_wire(expected, true);
         activated.binding = current.binding;
+        let _waiting = ActivationWait::start(&self.activation_started_ms, mono_ms());
         transition.write(Some(activated)).await?;
         Ok(true)
     }
@@ -4696,6 +4734,10 @@ const EPOCH_GC_SETTLED_RETRY_MS: u64 = 60 * 60 * 1000;
 /// still keeps one tick from listing the bucket thousands of times.
 pub(crate) const EPOCH_GC_CELLS_PER_PASS: usize = 32;
 
+/// How many cells delete replaced history files at once. Each needs about three
+/// requests, so a pass over many busy cells still ends before the next tick.
+const HISTORY_DELETIONS: usize = 8;
+
 /// One node record as a dead-leader sweep last saw it.
 struct SweptRecord {
     /// The entity tag in the listing, which changes with every write. Not every
@@ -7611,7 +7653,8 @@ impl NodeLogManager {
     /// Does the ownership record still name this node at `epoch`? Epoch GC
     /// reads it only after the owner's own opener is listed; see
     /// [`crate::ltx_repl::LtxRepl::gc_superseded_epochs`] for why that order
-    /// is the fence.
+    /// is the fence. The deletion of replaced history files reads it after
+    /// its listing for the same reason, see [`cellar_logic::history`].
     async fn owns_epoch(&self, cell: &str, epoch: u64) -> anyhow::Result<bool> {
         Ok(matches!(
             self.ownership.read_owner(cell).await?,
@@ -7698,6 +7741,19 @@ impl NodeLogManager {
                 .insert((cell, epoch), next);
         }
         Ok(())
+    }
+
+    /// Deletes the history files that a merge replaced, for every stream of
+    /// this node that is due. `CELLAR_LTX_DELETE_REPLACED=0` keeps them.
+    async fn delete_replaced_history(&self, now_ms: u64) {
+        let due = self.ltx.replaced_history_due(now_ms);
+        futures_util::stream::iter(due)
+            .for_each_concurrent(HISTORY_DELETIONS, |history| async move {
+                history
+                    .delete_replaced(now_ms, |root, epoch| self.owns_epoch(root, epoch))
+                    .await;
+            })
+            .await;
     }
 
     // Only periodic discovery backs off. Explicit passes after recovery
@@ -8128,6 +8184,10 @@ impl NodeLogManager {
 /// and starts this loop, and a takeover runs `ensure_recovered` before the
 /// restore. The actor reaches that interlock through the manager in every
 /// posture, so neither step depends on the fleet phases here.
+///
+/// The deletion of replaced history files has a loop of its own in every
+/// posture. A phase above can wait for a slow peer, and busy cells go on
+/// replacing files meanwhile.
 fn spawn_maintenance(
     manager: Arc<NodeLogManager>,
     stop: crate::ltx_repl::StopToken,
@@ -8197,6 +8257,28 @@ fn spawn_maintenance(
                         }
                     }
                 }
+            }
+        }
+    });
+    let history_manager = Arc::downgrade(&manager);
+    let history_stop = stop.clone();
+    roots.spawn_owned("node_log_history", async move {
+        let mut tick =
+            crate::asyncrt::interval(std::time::Duration::from_millis(LOG_MAINTENANCE_TICK_MS));
+        tick.set_missed_tick_behavior(crate::asyncrt::MissedTickBehavior::Delay);
+        loop {
+            crate::asyncrt::select_biased! {
+                "a stop signal that ties the history tick starts no further deletion";
+                _ = history_stop.stopped() => break,
+                _ = tick.tick() => {},
+            }
+            let Some(manager) = history_manager.upgrade() else {
+                break;
+            };
+            crate::asyncrt::select_biased! {
+                "a stop signal leaves replaced files to the next activation";
+                _ = history_stop.stopped() => break,
+                _ = manager.delete_replaced_history(mono_ms()) => {},
             }
         }
     });
@@ -8455,6 +8537,12 @@ impl NodeLogManager {
                 BundleOutcome::Retry
             }
         }
+    }
+
+    /// Scheduling hint only. While the first marker is stuck in the lease
+    /// writer, even confirmed appends cannot release a fleet reply.
+    pub(crate) fn activation_stalled(&self, now_ms: u64, flush_ms: u64) -> bool {
+        ActivationWait::stalled(&self.live_log.activation_started_ms, now_ms, flush_ms)
     }
 
     pub(crate) fn bundle_active(&self) -> bool {

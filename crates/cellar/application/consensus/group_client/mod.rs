@@ -164,6 +164,7 @@ pub use resources::{
 };
 
 struct Core {
+    discovery: crate::raft::discovery::Monitor,
     host: CellGroupHost,
     controller: CellGroupController,
     runtime: CellGroupRuntime,
@@ -278,6 +279,7 @@ impl RaftCells {
         let close = Close::new(admission.clone());
         let startup_bounds = node::startup_bounds(&controller, &runtime, &log, options)?;
         let core = Arc::new(Core {
+            discovery: Default::default(),
             host,
             controller,
             runtime,
@@ -348,6 +350,10 @@ impl RaftCells {
             handle,
             lifetime: None,
         }
+    }
+
+    pub(crate) fn discovery_monitor(&self) -> crate::raft::discovery::Monitor {
+        self.handle.core.discovery.clone()
     }
 
     /// The Raft transport this service routes through.
@@ -467,6 +473,27 @@ impl RaftCellsOperator<'_> {
     #[doc(hidden)]
     pub fn hold_ingress(&self, bytes: usize) -> Option<impl Send + Sync + 'static> {
         self.cells.ingress_budget().acquire(bytes)
+    }
+
+    /// Change this boot's Foca policy without changing membership or Raft roles.
+    /// Targeted-only closes the listener even during renewal. It supersedes a
+    /// pending resume while signed publication continues. Re-enabling waits for
+    /// a new signed generation. Check status after cancellation or supersession.
+    /// This requires a configured Foca owner and does not persist across boots.
+    pub async fn set_discovery_mode(
+        &self,
+        mode: crate::raft::hosting::RaftDiscoveryMode,
+    ) -> anyhow::Result<()> {
+        self.cells.handle.core.discovery.set_mode(mode).await
+    }
+
+    /// Read local, advisory Foca state. No probes, group wakeups or voting rights.
+    pub fn discovery(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Option<crate::raft::hosting::RaftDiscoveryPage>> {
+        self.cells.handle.core.discovery.page(cursor, limit)
     }
 
     pub fn performance(&self) -> super::performance::RaftPerformanceSnapshot {

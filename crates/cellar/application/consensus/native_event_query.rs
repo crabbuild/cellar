@@ -160,7 +160,7 @@ pub(crate) fn invoke(context: &QueryContext<'_>, input: &[u8]) -> anyhow::Result
         }
         result => result,
     };
-    let Output::Rpc(result) = event_stream::broker::reply(result)? else {
+    let Output::Rpc(result) = event_stream::broker::reply(result, false)? else {
         anyhow::bail!("invalid event metadata response");
     };
     native_rpc::encode_response(&result)

@@ -21,6 +21,7 @@ mod controller;
 pub use controller::{RaftControllerOptions, RaftControllerStatus};
 #[path = "host_directory.rs"]
 mod directory;
+pub use super::discovery::{RaftFocaOptions, RaftFocaRotation, RaftFocaTrustChange};
 pub use directory::RaftNodeDirectoryOptions;
 #[path = "host_enrollment.rs"]
 mod enrollment;
@@ -94,6 +95,10 @@ pub struct RaftHostOptions {
     /// Publish and refresh configured physical endpoints, or the complete rooted
     /// node set for managed hosts. Requires a trusted self endpoint and storage.
     pub node_directory: Option<RaftNodeDirectoryOptions>,
+    /// Resolve only managed peer dependencies. Defaults to the original sweep.
+    pub targeted_directory: bool,
+    /// Optional private mutual-TLS discovery service for targeted managed hosts.
+    pub foca: Option<RaftFocaOptions>,
     /// Explicit rooted node enrollment and compiled namespace capabilities.
     /// Capacity readiness/activation and complete inventory are separate proofs.
     pub managed: Option<RaftManagedHostOptions>,
@@ -114,7 +119,8 @@ pub struct RaftHostOptions {
     /// Enable native snapshot recovery and its larger image admission floor.
     pub enable_snapshots: bool,
     /// Applied entries between automatic checkpoints. Shared log-cache pressure
-    /// can trigger an earlier checkpoint; zero disables automatic compaction.
+    /// or many leader changes can trigger an earlier checkpoint; zero disables
+    /// automatic compaction.
     pub checkpoint_entries: u64,
     /// Coalesce checkpoints of fully archived applied cuts, even below the
     /// entry threshold. Zero disables this trigger; `checkpoint_entries = 0`
@@ -162,6 +168,8 @@ impl Default for RaftHostOptions {
             inspection_scan: RaftInspectionScanOptions::default(),
             inspection_origins: Vec::new(),
             node_directory: None,
+            targeted_directory: false,
+            foca: None,
             node_profile: None,
             managed: None,
             member_cleanup: None,
@@ -192,6 +200,16 @@ impl Default for RaftHostOptions {
 }
 
 impl RaftHostOptions {
+    pub(crate) fn directory_reservation(&self) -> usize {
+        let reader = super::fleet_catalog::FleetTrustReader::RESERVATION_BYTES;
+        reader * (1 + usize::from(self.targeted_directory))
+            + if self.foca.is_some() {
+                8 * 1024 * 1024
+            } else {
+                0
+            }
+    }
+
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
         self.close_report.validate()?;
         anyhow::ensure!(
@@ -218,7 +236,8 @@ impl RaftHostOptions {
             );
             anyhow::ensure!(
                 self.max_control_bytes
-                    >= 15 * 1024 * 1024
+                    >= 11 * 1024 * 1024
+                        + self.directory_reservation()
                         + partition.service.max_groups * 32 * 1024
                         + 64 * 1024
                         + segment_bytes
@@ -239,7 +258,7 @@ impl RaftHostOptions {
             cleanup.validate()?;
             anyhow::ensure!(
                 self.max_control_bytes
-                    >= 4 * 1024 * 1024
+                    >= self.directory_reservation()
                         + super::inspection::RESPONSE_RESERVATION
                         + 4096
                         + cleanup.control_reservation_bytes()
@@ -252,7 +271,9 @@ impl RaftHostOptions {
             managed.validate()?;
             anyhow::ensure!(
                 self.max_control_bytes
-                    >= 4 * 1024 * 1024 + super::inspection::RESPONSE_RESERVATION + 4096
+                    >= self.directory_reservation()
+                        + super::inspection::RESPONSE_RESERVATION
+                        + 4096
                     && self.max_control_requests >= 3,
                 "managed discovery requires bounded metadata and control capacity"
             );
@@ -263,6 +284,14 @@ impl RaftHostOptions {
                 "managed enrollment requires a profile/directory; disable the legacy controller"
             );
         }
+        anyhow::ensure!(
+            self.foca.is_none() || self.targeted_directory,
+            "Foca requires targeted discovery"
+        );
+        anyhow::ensure!(
+            !self.targeted_directory || self.managed.is_some(),
+            "targeted discovery requires managed enrollment"
+        );
         if let Some(directory) = &self.node_directory {
             directory.validate()?;
         }
@@ -339,7 +368,12 @@ impl RaftHostOptions {
                 && (1..=16).contains(&self.max_query_pins)
                 && (1..=4096).contains(&self.max_requests)
                 && (1..=256).contains(&self.max_control_requests)
-                && (4096..=64 * 1024 * 1024).contains(&self.max_control_bytes)
+                && (4096..=if self.managed.is_some() {
+                    1024 * 1024 * 1024
+                } else {
+                    64 * 1024 * 1024
+                })
+                    .contains(&self.max_control_bytes)
                 && (4096..=256 * 1024 * 1024).contains(&self.max_pending_bytes)
                 && self.max_input_bytes > 0
                 && self.max_input_bytes <= self.execution.envelope.max_payload_bytes

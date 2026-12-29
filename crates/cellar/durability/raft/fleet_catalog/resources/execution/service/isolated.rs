@@ -38,6 +38,13 @@ pub(super) struct IsolatedRepairService {
 }
 
 impl IsolatedRepairService {
+    /// Exercise the same admission as a repair turn before creating an
+    /// irreversible isolation intent. This is a point-in-time fit check.
+    /// Planning must still acquire its own permit after platform confirmation.
+    pub(super) fn preflight(observer: &RaftCells, nodes: usize) -> Result<()> {
+        memory::Memory::new(observer.control_budget(), nodes).map(drop)
+    }
+
     pub fn new(operation: ProposalId, evidence: Arc<dyn FleetIsolatedRepairEvidence>) -> Self {
         Self {
             operation,
@@ -341,6 +348,7 @@ impl IsolatedRepairService {
                 return Err(FleetCatalogError::Limit);
             }
             let selected = Planning {
+                pass: self.failed_passes,
                 catalog,
                 cut,
                 context: &context,
