@@ -2,8 +2,8 @@
   "format": 1,
   "status": "partial",
   "sdk_roots": {
-    "crates/cellar/sdk.rs": "3105efffc259de778d96cf7f7dc7d08b50b1d7ad89eb8a718f4725b975df5bff",
-    "crates/cellar/application/mod.rs": "f7a0bbfdc156355a4ade327d685e6c1d33d726350687c775b9d575073b82d98c",
+    "crates/cellar/sdk.rs": "7ce7855473a1ad023b58e91a6b5bd5536cbafa278ee6b059806d307a8ff02e52",
+    "crates/cellar/application/mod.rs": "08d346cd4b8728509ddbb0049cd18c2d07c5a4fd20e8c97167321600cde4782f",
     "crates/cellar/application/consensus/mod.rs": "09ca8d7d03488e655e3aed69941a9db3786a585dfc409a77aaaffba3e87798c8",
     "packages/cellar-sdk/index.d.ts": "e7984a5005590e817ed36cad0f3c0bcf84849a2de117375b012dc558aac4b8fb",
     "packages/cellar-sdk/rpc/client.d.ts": "ee387d1f0d223cb3016eca8be5122a7b55086441f5d820f85398acb860bb28fe",
@@ -3334,7 +3334,18 @@
         "cellar::sdk::fleet_command::Command",
         "cellar::sdk::fleet_command::Minimum",
         "cellar::sdk::fleet_command::Receipt",
-        "cellar::sdk::fleet_command::Transition"
+        "cellar::sdk::fleet_command::Transition",
+        "cellar::sdk::linux_sandbox",
+        "cellar::sdk::linux_sandbox::Client",
+        "cellar::sdk::linux_sandbox::Client::execute",
+        "cellar::sdk::linux_sandbox::Client::new",
+        "cellar::sdk::linux_sandbox::Client::validate_endpoint",
+        "cellar::sdk::linux_sandbox::Command",
+        "cellar::sdk::linux_sandbox::MAX_MESSAGE",
+        "cellar::sdk::linux_sandbox::MAX_PAYLOAD",
+        "cellar::sdk::linux_sandbox::Outcome",
+        "cellar::sdk::linux_sandbox::Reply",
+        "cellar::sdk::linux_sandbox::Request"
       ],
       "owners": [
         "crates/cellar/sdk.rs",
@@ -3380,14 +3391,16 @@
         "crates/cellar/fleet/peer/probe.rs",
         "crates/cellar/platform/memory.rs",
         "crates/cellar/runtime/contracts.rs",
-        "crates/cellar/transport/websocket/registry.rs"
+        "crates/cellar/transport/websocket/registry.rs",
+        "crates/cellar/application/linux_sandbox.rs"
       ],
       "schemas": [],
       "bindings": [
         "Native/Axum ingress, daemon, CLI and admin",
         "Embedded node, execution domain and host policies",
         "Compiled application registry, invocation context and deployment configuration",
-        "Fleet command receipts require a protected native root and refuse Raft storage"
+        "Fleet command receipts require a protected native root and refuse Raft storage",
+        "Managed Linux sandbox endpoint: one authorized cell per client, bounded requests and replies"
       ],
       "state": "ephemeral",
       "provider": "none",
@@ -3400,8 +3413,8 @@
       ],
       "permission": "Deployment, namespace, origin and operator grants",
       "proof": "Preserve selected Raft proof",
-      "ordering": "Original identities, deadlines and typed refusals",
-      "recovery": "Reopen current authority and refuse weaker fallback",
+      "ordering": "Original identities, deadlines and typed refusals; a sandbox request is sent once, never redirected or retried, and refuses a reply that names another workspace, or another owner epoch than the request expects",
+      "recovery": "Reopen current authority and refuse weaker fallback; inspect a sandbox after a lost reply, because its command can have committed",
       "case": "primitives_public_sdk_native_axum_cli_admin",
       "refusals": {}
     },
