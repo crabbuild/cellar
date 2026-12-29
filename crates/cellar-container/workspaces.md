@@ -199,6 +199,21 @@ Each explicit template load counts toward the provider’s [template RAM limits]
 A refused load leaves the durable template intact.
 Cloning duplicates process state and secrets. Use trusted workloads.
 
+### Offline KWSNAP1 exchange
+
+Only enable `Config::kwsnap1` for a trusted cell scope. The raw file includes
+guest secrets. Transfer it privately and provision its SHA-256 independently
+from an authenticated source. The native example accepts `checkpoint
+kwsnap-save DATA_DIR FILE` and `checkpoint kwsnap-resume DATA_DIR FILE
+TRUSTED_DIGEST_FILE`. The digest file holds 32 raw bytes. Each imported digest
+is consumed once in the owning cell before execution.
+
+The supported profile uses the same Linux banner, a single virtual CPU, base
+filesystem, matching memory size, no console input or attached disks, and
+only the vsock device. Compressed files and additional device state are
+rejected. The file contains no Cellar ownership or application data. Keep
+encrypted portable checkpoints for regular Cellar recovery.
+
 ## Supervised process workers
 
 The [worker](../../examples/native-unkernel/worker.rs) starts a fresh process
