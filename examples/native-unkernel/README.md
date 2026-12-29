@@ -421,26 +421,27 @@ inside the verified root. It does not invoke the image entrypoint.
 | `batch_us` | Time for all cells in one batch to respond |
 | `rss_bytes` | Whole-process resident memory around each round, including shared runtime overhead |
 
-The startup measurement excludes the application command and teardown. Every
-timed run must still return the expected Linux output. RSS samples include
-runtime overhead. Invalidating a template releases its saved bytes, but the
-allocator can retain memory in the process.
+Startup excludes the command and teardown. Every timed run checks Linux output.
+RSS includes runtime overhead and allocator retention after template invalidation.
+Samples depend on host pressure and do not establish a peak or guest RAM limit.
 
-Latencies use nearest-rank percentiles in microseconds. Throughput counts completed
-commands over timed batches. Compare the first batch with subsequent requests to
-decide where to compile the image. Resident memory samples can change with OS
-pressure and allocator reuse. They do not measure peak memory or a guest RAM limit.
+Latencies use nearest-rank percentiles in microseconds. Throughput counts
+completed commands over timed batches. Compare the first batch with later
+requests to decide where to compile the image.
 
-The [paired harness](../../tools/qualification/unkernel/compare.py) runs
-WasmKernel and Cellar twice in reverse order with fresh caches. Cellar
-uses portable (`cellar`), serial (`optimized`) and, at one vCPU only, full-scan
-(`compute`) compilation. Ratios below one in `relative_to_wasmkernel` favor
-Cellar. The `optimized_over_baseline` gate compares serial with portable.
+The [paired harness](../../tools/qualification/unkernel/compare.py) reverses host order on the second pass and uses fresh caches.
+Cellar profiles include portable (`cellar`), serial (`optimized`) and single-vCPU full-scan (`compute`).
+Ratios below one in `relative_to_wasmkernel` favor Cellar. The `optimized_over_baseline` gate compares serial with portable.
 
 ```sh
 cargo build --release --locked -j1 -p cellar-container --features unkernel-wasmtime --example unkernel-compare
 python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellar-comparison" --rounds 10
 ```
+
+Each warm session writes and reads a different 65,553-byte binary file per
+round. `upload_us` and `download_us` include host API encoding and decoding.
+Both hosts verify every byte. `file_us` measures a separate 64 KiB write
+and length check entirely inside Linux.
 
 Both use one CPU by default, 256 MiB, offline commands and fresh state.
 The kernel builds and persistence guarantees differ. Compare time through

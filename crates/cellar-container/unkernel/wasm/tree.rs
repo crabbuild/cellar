@@ -47,7 +47,16 @@ pub(super) fn inode(files: &Files, id: usize) -> usize {
 
 pub(super) fn links(files: &Files, node: usize) -> u64 {
     if is_dir(files, node) {
-        return 1;
+        let Ok(path) = directory(files, node) else {
+            return 0;
+        };
+        // "." plus the parent entry, and ".." in each direct subdirectory.
+        return 2 + files
+            .iter()
+            .filter(|(name, entry)| {
+                !name.is_empty() && matches!(entry, File::Directory(_)) && parent(name) == path
+            })
+            .count() as u64;
     }
     files
         .iter()
@@ -57,7 +66,7 @@ pub(super) fn links(files: &Files, node: usize) -> u64 {
 }
 
 fn linkable(files: &Files, node: usize) -> bool {
-    node != 0 && matches!(files[node - 1].1, File::Private(_) | File::Symlink(_))
+    node != 0 && matches!(files[node - 1].1, File::Private(_, _) | File::Symlink(_))
 }
 
 pub(super) fn link(files: &mut Files, dir: usize, source: usize, name: &str) -> Reply<()> {
@@ -73,7 +82,7 @@ pub(super) fn link(files: &mut Files, dir: usize, source: usize, name: &str) -> 
 }
 
 pub(super) fn is_dir(files: &Files, id: usize) -> bool {
-    id == 0 || matches!(files[id - 1].1, File::Directory)
+    id == 0 || matches!(files[id - 1].1, File::Directory(_))
 }
 
 fn directory(files: &Files, id: usize) -> Reply<&str> {
@@ -117,10 +126,10 @@ pub(super) fn walk(files: &Files, dir: usize, name: &str) -> Reply<usize> {
     }
 }
 
-// Frozen exports infer parents. SQLite stores every directory explicitly,
+// Frozen and live exports infer parents. SQLite stores directories explicitly,
 // including empty directories, with a trailing slash on its record key.
 pub(super) fn build(mut files: Files, infer: bool) -> Result<Files> {
-    ensure!(files.len() <= 128, Validation);
+    ensure!(files.len() <= share::MAX_ENTRIES, Validation);
     for i in 0..files.len() {
         let path = files[i].0.clone();
         ensure!(
@@ -131,7 +140,9 @@ pub(super) fn build(mut files: Files, infer: bool) -> Result<Files> {
         while !dir.is_empty() {
             match resolve(&files, dir) {
                 Ok(id) => ensure!(is_dir(&files, id), Validation),
-                Err(_) if infer && files.len() < 128 => files.push((dir.into(), File::Directory)),
+                Err(_) if infer && files.len() < share::MAX_ENTRIES => {
+                    files.push((dir.into(), File::Directory(0o555)))
+                }
                 _ => anyhow::bail!(Validation),
             }
             dir = parent(dir);
@@ -149,6 +160,44 @@ pub(super) fn reload(mut files: Files, aliases: Vec<(String, String)>) -> Result
         files.push((name, File::HardLink(node)));
     }
     build(files, false)
+}
+
+// Empty path components are reserved for record metadata. The compact
+// form implies private defaults. A non-default mode uses exactly three
+// octal digits, outside the guest path and its byte budget.
+pub(super) const MODE_PREFIX: &str = "///";
+
+fn record_name(name: String, mode: u32, default: u32) -> String {
+    if mode == default {
+        name
+    } else {
+        format!("{MODE_PREFIX}{mode:03o}/{name}")
+    }
+}
+
+pub(super) fn stored_file(name: &str, bytes: Vec<u8>) -> Result<(String, File)> {
+    let (path, mode) = if let Some(record) = name.strip_prefix(MODE_PREFIX) {
+        let (digits, path) = record.split_once('/').ok_or(Validation)?;
+        ensure!(
+            digits.len() == 3 && digits.bytes().all(|b| matches!(b, b'0'..=b'7')),
+            Validation
+        );
+        let mode = u32::from_str_radix(digits, 8)?;
+        ensure!(
+            mode != if path.ends_with('/') { 0o700 } else { 0o600 },
+            Validation
+        );
+        (path, Some(mode))
+    } else {
+        (name, None)
+    };
+    if let Some(dir) = path.strip_suffix('/') {
+        ensure!(valid(dir) && bytes.is_empty(), Validation);
+        Ok((dir.into(), File::Directory(mode.unwrap_or(0o700))))
+    } else {
+        ensure!(valid(path), Validation);
+        Ok((path.into(), File::Private(bytes, mode.unwrap_or(0o600))))
+    }
 }
 
 pub(super) fn records(files: Files) -> Result<Vec<(String, Vec<u8>)>> {
@@ -171,9 +220,9 @@ pub(super) fn records(files: Files) -> Result<Vec<(String, Vec<u8>)>> {
     for ((_, file), name) in files.into_iter().zip(primary) {
         let Some(name) = name else { continue };
         entries.push(match file {
-            File::Directory => (format!("{name}/"), Vec::new()),
+            File::Directory(mode) => (record_name(format!("{name}/"), mode, 0o700), Vec::new()),
             File::Symlink(target) => (format!("/{name}"), target.into_bytes()),
-            File::Private(data) => (name, data),
+            File::Private(data, mode) => (record_name(name, mode, 0o600), data),
             _ => anyhow::bail!(Validation),
         });
     }
@@ -195,7 +244,7 @@ pub(super) fn create(files: &mut Files, dir: usize, name: &str, entry: File) -> 
     if resolve(files, &path).is_ok() {
         return Err(17);
     }
-    if files.len() >= 128 {
+    if files.len() >= share::MAX_ENTRIES {
         return Err(28);
     }
     if let File::Symlink(target) = &entry {

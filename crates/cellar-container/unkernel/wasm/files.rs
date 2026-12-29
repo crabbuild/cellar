@@ -44,7 +44,7 @@ pub(super) async fn execute(
     let (out, _, code) = tty::output(client, &tty::Env::new(), &options, &data, max).await?;
     ensure!(code == 0, "guest file operation failed");
     match op {
-        ReadFile => Ok(json!(STANDARD.encode(out))),
+        ReadFile => Ok(Value::String(STANDARD.encode(out))),
         WriteFile => Ok(Value::Null),
         _ => metadata(&out, op == ListFiles),
     }

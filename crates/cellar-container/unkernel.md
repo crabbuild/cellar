@@ -225,6 +225,9 @@ The native backend can preserve guest RAM, running Linux processes and the
 disposable root overlay between jobs. Linux parks its tasks at a consistent
 point. Cellar retires the original guest before returning the checkpoint.
 
+If Linux reports a busy multi-CPU guest, Cellar retries parking once within
+the existing deadline. It never replays the command.
+
 ```rust,no_run
 use cellar::sdk::{containers::ExecOutput, Context};
 use cellar_container::unkernel::{Job, Unkernel};

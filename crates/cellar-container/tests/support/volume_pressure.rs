@@ -11,9 +11,9 @@ dd if=/dev/zero bs=65536 count=1536 2>/dev/null | tr '\000' y |
     dd of=payload bs=65536 conv=notrunc 2>/dev/null
 test "$(stat -c %s payload)" = 335544320"#;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires the 32 GiB data disk and pinned kernel"]
-async fn retained_regions_under_pressure() -> Result<()> {
+// Recovery hashes the full payload in Linux three times. Use the same
+// optimized kernel as extended_volume, keeping large_io on the default profile.
+fn pressure_image(cache: &Path) -> Result<Arc<Image>> {
     let path = std::env::var_os("CELLAR_UNKERNEL_TEST_DISK").context("missing data disk")?;
     let template = std::fs::read(path)?;
     let hash = format!("{:x}", Sha256::digest(&template));
@@ -21,9 +21,17 @@ async fn retained_regions_under_pressure() -> Result<()> {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tools/qualification/unkernel/unkernel.wasm"),
     )?;
-    let image = Image::compile(&kernel)?.with_data_disk(&template, &hash)?;
+    let image =
+        Image::compile_cached_serial(&kernel, cache, 1)?.with_data_disk(&template, &hash)?;
     ensure!(image.data_disk_bytes() == 32u64 << 30);
-    let image = Arc::new(image);
+    Ok(Arc::new(image))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the 32 GiB data disk and pinned kernel"]
+async fn retained_regions_under_pressure() -> Result<()> {
+    let cache = tempfile::tempdir()?;
+    let image = pressure_image(cache.path())?;
     restart_pair(image.clone(), 256, "pressure").await?;
     restart_pair(image, 256, "rotation").await
 }
@@ -215,18 +223,8 @@ echo {version} | dd of=data bs=4096 seek=256 conv=notrunc 2>/dev/null"#,
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a pinned 32 GiB template, large writable data and extended reclamation"]
 async fn persistent_io_endurance() -> Result<()> {
-    let disk =
-        std::fs::read(std::env::var_os("CELLAR_UNKERNEL_TEST_DISK").context("missing data disk")?)?;
-    let hash = format!("{:x}", Sha256::digest(&disk));
-    let kernel = std::fs::read(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tools/qualification/unkernel/unkernel.wasm"),
-    )?;
     let cache = tempfile::tempdir()?;
-    let image =
-        Image::compile_cached_serial(&kernel, cache.path(), 1)?.with_data_disk(&disk, &hash)?;
-    ensure!(image.data_disk_bytes() == 32u64 << 30);
-    let image = Arc::new(image);
+    let image = pressure_image(cache.path())?;
     restart_pair(image.clone(), 256, "gib").await?;
     restart_pair(image, 256, "endurance").await
 }

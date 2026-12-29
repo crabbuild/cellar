@@ -33,7 +33,12 @@ const CREDIT_REQUEST: u16 = 7;
 
 type Ack = oneshot::Sender<()>;
 
-pub(super) type Capture = oneshot::Sender<Result<super::Checkpoint>>;
+pub(super) enum Park {
+    Busy,
+    Saved(super::Checkpoint),
+}
+
+pub(super) type Capture = oneshot::Sender<Result<Park>>;
 
 enum Request {
     Stop,
@@ -121,12 +126,25 @@ impl Client {
         let _ = self.tx.send((0, Request::Stop));
     }
 
-    pub(super) async fn checkpoint(&self) -> Result<super::Checkpoint> {
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send((0, Request::Checkpoint(tx)))
-            .map_err(|_| anyhow::anyhow!("kernel stopped"))?;
-        rx.await.context("kernel stopped during checkpoint")?
+    pub(super) async fn checkpoint(&self, cpus: u32) -> Result<super::Checkpoint> {
+        let mut retry = cpus > 1;
+        loop {
+            let (tx, rx) = oneshot::channel();
+            self.tx
+                .send((0, Request::Checkpoint(tx)))
+                .map_err(|_| anyhow::anyhow!("kernel stopped"))?;
+            match rx.await.context("kernel stopped during checkpoint")?? {
+                Park::Saved(saved) => return Ok(saved),
+                Park::Busy if retry => {
+                    // A secondary CPU can miss Linux's park deadline under
+                    // load. Give the resumed tasks a turn, then raise IRQ 8
+                    // once more inside the same cancellable operation.
+                    retry = false;
+                    asyncrt::sleep(Duration::from_millis(10)).await;
+                }
+                Park::Busy => anyhow::bail!("kernel refused checkpoint (-16) on {cpus} vCPUs"),
+            }
+        }
     }
 
     pub async fn connect(&self) -> Result<Stream> {
@@ -282,6 +300,19 @@ struct Export {
     replies: Vec<u8>,
 }
 
+// Keep the wire header inline. Data packets share a bounded write until
+// Linux copies them into RAM. Control packets never need a body allocation.
+pub(super) struct Packet {
+    pub(super) header: [u8; 44],
+    pub(super) payload: Bytes,
+}
+
+impl Packet {
+    pub(super) fn len(&self) -> usize {
+        self.header.len() + self.payload.len()
+    }
+}
+
 pub(super) struct Bus {
     pub(super) console: super::console::Console,
     wake: Wake,
@@ -291,7 +322,7 @@ pub(super) struct Bus {
     max: usize,
     rx: mpsc::Receiver<(u32, Request)>,
     sockets: HashMap<u32, Socket>,
-    packets: VecDeque<Vec<u8>>,
+    packets: VecDeque<Packet>,
 }
 
 impl Drop for Bus {
@@ -370,14 +401,14 @@ impl Bus {
     }
 
     pub fn len(&self) -> usize {
-        self.packets.front().map_or(0, Vec::len)
+        self.packets.front().map_or(0, Packet::len)
     }
 
-    pub fn pop(&mut self) -> Option<Vec<u8>> {
+    pub fn pop(&mut self) -> Option<Packet> {
         self.packets.pop_front()
     }
 
-    fn packet(&mut self, port: u32, op: u16, data: &[u8]) -> Result<()> {
+    fn packet(&mut self, port: u32, op: u16, data: Bytes) -> Result<()> {
         let forwarded = self.sockets.get(&port).map_or(0, |s| s.consumed);
         let peer = self.sockets.get(&port).map_or(PORT, |s| s.peer);
         self.enqueue(port, peer, op, data, forwarded, 0)
@@ -388,13 +419,13 @@ impl Bus {
         from: u32,
         to: u32,
         op: u16,
-        data: &[u8],
+        data: Bytes,
         forwarded: u32,
         flags: u32,
     ) -> Result<()> {
         ensure!(self.packets.len() < 4096, "vsock queue full");
-        let mut pkt = Vec::with_capacity(44 + data.len());
-        for field in [
+        let mut header = [0; 44];
+        let fields = [
             2,
             0,
             self.cid,
@@ -406,11 +437,15 @@ impl Bus {
             flags,
             WINDOW,
             forwarded,
-        ] {
-            pkt.extend_from_slice(&field.to_le_bytes());
+        ];
+        let (words, _) = header.as_chunks_mut::<4>();
+        for (dst, field) in words.iter_mut().zip(fields) {
+            *dst = field.to_le_bytes();
         }
-        pkt.extend_from_slice(data);
-        self.packets.push_back(pkt);
+        self.packets.push_back(Packet {
+            header,
+            payload: data,
+        });
         Ok(())
     }
 
@@ -426,12 +461,16 @@ impl Bus {
             let chunk = data.split_to(n);
             socket.sent = socket.sent.wrapping_add(n as u32);
             socket.available -= n as u32;
-            if data.is_empty() {
-                if let Some((_, ack)) = socket.pending.pop_front() {
-                    let _ = ack.send(());
-                }
+            let finished = if data.is_empty() {
+                socket.pending.pop_front()
+            } else {
+                None
+            };
+            // A full queue must fail the write, even on its final fragment.
+            self.packet(port, DATA, chunk)?;
+            if let Some((_, ack)) = finished {
+                let _ = ack.send(());
             }
-            self.packet(port, DATA, &chunk)?;
         }
         Ok(())
     }
@@ -450,11 +489,11 @@ impl Bus {
             export.received = 0;
             export.sent = 0;
             export.replies.clear();
-            return self.enqueue(INPUT_PORT, peer, RESPONSE, &[], 0, 0);
+            return self.enqueue(INPUT_PORT, peer, RESPONSE, Bytes::new(), 0, 0);
         }
         if export.peer != Some(peer) {
             if op != RESET {
-                self.enqueue(INPUT_PORT, peer, RESET, &[], 0, 0)?;
+                self.enqueue(INPUT_PORT, peer, RESET, Bytes::new(), 0, 0)?;
             }
             return Ok(());
         }
@@ -462,7 +501,7 @@ impl Bus {
             RESET | SHUTDOWN => {
                 export.peer = None;
                 if op != RESET {
-                    self.enqueue(INPUT_PORT, peer, RESET, &[], export.received, 0)?;
+                    self.enqueue(INPUT_PORT, peer, RESET, Bytes::new(), export.received, 0)?;
                 }
                 return Ok(());
             }
@@ -477,10 +516,24 @@ impl Bus {
         let available = field(36).saturating_sub(export.sent.wrapping_sub(field(40))) as usize;
         let n = export.replies.len().min(available);
         if n == 0 && op != CREDIT_UPDATE {
-            self.enqueue(INPUT_PORT, peer, CREDIT_UPDATE, &[], export.received, 0)?;
+            self.enqueue(
+                INPUT_PORT,
+                peer,
+                CREDIT_UPDATE,
+                Bytes::new(),
+                export.received,
+                0,
+            )?;
         }
         for part in export.replies[..n].chunks(self.max) {
-            self.enqueue(INPUT_PORT, peer, DATA, part, export.received, 0)?;
+            self.enqueue(
+                INPUT_PORT,
+                peer,
+                DATA,
+                Bytes::copy_from_slice(part),
+                export.received,
+                0,
+            )?;
         }
         export.sent = export.sent.wrapping_add(n as u32);
         export.replies.drain(..n);
@@ -514,14 +567,14 @@ impl Bus {
             );
             if op == REQUEST {
                 let Some(socket) = self.sockets.get_mut(&port).filter(|s| s.peer == 0) else {
-                    return self.enqueue(port, peer, RESET, &[], 0, 0);
+                    return self.enqueue(port, peer, RESET, Bytes::new(), 0, 0);
                 };
                 socket.peer = peer;
                 socket.available = field(36);
                 if let Some(ready) = socket.opening.take() {
                     let _ = ready.send(());
                 }
-                return self.packet(port, RESPONSE, &[]);
+                return self.packet(port, RESPONSE, Bytes::new());
             }
             if op == RESPONSE {
                 return Ok(());
@@ -551,7 +604,7 @@ impl Bus {
                     socket.pending.clear();
                 }
                 if socket.tx.is_none() && !socket.peer_receives {
-                    self.packet(port, RESET, &[])?;
+                    self.packet(port, RESET, Bytes::new())?;
                     self.sockets.remove(&port);
                 }
             }
@@ -569,7 +622,7 @@ impl Bus {
                     let _ = tx.send(Bytes::from(data));
                 }
             }
-            CREDIT_REQUEST => self.packet(port, CREDIT_UPDATE, &[])?,
+            CREDIT_REQUEST => self.packet(port, CREDIT_UPDATE, Bytes::new())?,
             _ => anyhow::bail!("invalid vsock operation"),
         }
         self.flush(port)
@@ -637,7 +690,7 @@ impl Bus {
                         },
                     );
                     if port != WASI_PORT {
-                        self.packet(port, REQUEST, &[])?;
+                        self.packet(port, REQUEST, Bytes::new())?;
                     }
                 }
                 Request::Send(bytes, ack) => {
@@ -649,7 +702,7 @@ impl Bus {
                 Request::Consumed(n) => {
                     if let Some(socket) = self.sockets.get_mut(&port) {
                         socket.consumed = socket.consumed.wrapping_add(n);
-                        self.packet(port, CREDIT_UPDATE, &[])?;
+                        self.packet(port, CREDIT_UPDATE, Bytes::new())?;
                     }
                 }
                 Request::EndWrite(ack) => {
@@ -658,7 +711,7 @@ impl Bus {
                             port,
                             socket.peer,
                             SHUTDOWN,
-                            &[],
+                            Bytes::new(),
                             socket.consumed,
                             SHUTDOWN_SEND,
                         )?;
@@ -672,12 +725,19 @@ impl Bus {
                                 port,
                                 socket.peer,
                                 SHUTDOWN,
-                                &[],
+                                Bytes::new(),
                                 socket.consumed,
                                 SHUTDOWN_SEND | SHUTDOWN_RCV,
                             )?;
                         } else {
-                            self.enqueue(port, socket.peer, RESET, &[], socket.consumed, 0)?;
+                            self.enqueue(
+                                port,
+                                socket.peer,
+                                RESET,
+                                Bytes::new(),
+                                socket.consumed,
+                                0,
+                            )?;
                         }
                     }
                 }
@@ -728,6 +788,9 @@ impl AsyncWrite for Stream {
             if input.is_empty() {
                 return Poll::Ready(Ok(0));
             }
+            // A small final packet can keep the whole backing allocation
+            // alive while waiting for the guest to return receive credits.
+            let input = &input[..input.len().min(WINDOW as usize / 4)];
             let (ack, sent) = oneshot::channel();
             self.tx
                 .send((self.port, Request::Send(Bytes::copy_from_slice(input), ack)))
