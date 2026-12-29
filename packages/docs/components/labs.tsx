@@ -24,7 +24,7 @@ import {
 } from "lucide-react";
 import { RouteLine } from "./route-line";
 import { GroupPublication, sampleCells } from "./group-publication";
-import { Replica, TileGradients, ReplicationLinks } from "./replica";
+import { ReplicaRow, TileGradients } from "./replica";
 import { ArchiveChart } from "./concept-labs";
 import { majority, raftProof } from "@/lib/proof";
 import { href } from "@/lib/model";
@@ -183,61 +183,7 @@ export function RaftLab({ mode }: { mode: "multi-raft" | "quorum" | "s3" }) {
           >
             <TileGradients />
           </svg>
-          {viewGroups.map((g) => {
-            const active = g === selectedGroup;
-            const primary = lead(g);
-            return (
-              <div className="group-line" key={g} data-selected={active}>
-                <div className="row between">
-                  <strong>
-                    {topology ? (g ? "G2 · Room 7" : "G1 · Carts") : "Group 1"}
-                  </strong>
-                  <small>
-                    {votes}/{total} online · {majority(total)} needed
-                  </small>
-                </div>
-                <div className="replicas">
-                  <ReplicationLinks
-                    columns={total}
-                    group={g}
-                    leader={primary === -1 ? null : primary}
-                    voters={voters}
-                  />
-                  {members.map((id) => (
-                    <div
-                      className="replica"
-                      key={id}
-                      data-state={
-                        offline.includes(id)
-                          ? "down"
-                          : primary === id
-                            ? "leader"
-                            : "voter"
-                      }
-                    >
-                      <svg viewBox="-42 -25 84 65" aria-hidden>
-                        <Replica
-                          group={g}
-                          x={0}
-                          y={0}
-                          leader={primary === id}
-                          online={!offline.includes(id)}
-                        />
-                      </svg>
-                      <span>
-                        {offline.includes(id)
-                          ? "Offline"
-                          : primary === id
-                            ? "Leader"
-                            : "Voter"}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            );
-          })}
-          <div className="replicas switches">
+          <div className="switches" role="group" aria-label="Toggle a node">
             {members.map((id) => (
               <InteractiveButton
                 key={id}
@@ -256,6 +202,30 @@ export function RaftLab({ mode }: { mode: "multi-raft" | "quorum" | "s3" }) {
               </InteractiveButton>
             ))}
           </div>
+          {viewGroups.map((g) => {
+            const active = g === selectedGroup;
+            const primary = lead(g);
+            return (
+              <div className="group-line" key={g} data-selected={active}>
+                <div className="row between">
+                  <strong>
+                    {topology ? (g ? "G2 · Room 7" : "G1 · Carts") : "Group 1"}
+                  </strong>
+                  <small>
+                    {votes}/{total} online · {majority(total)} needed
+                  </small>
+                </div>
+                <ReplicaRow
+                  group={g}
+                  columns={total}
+                  leader={primary === -1 ? null : primary}
+                  members={members}
+                  voters={voters}
+                  showRoles
+                />
+              </div>
+            );
+          })}
         </div>
         {topology ? (
           <>

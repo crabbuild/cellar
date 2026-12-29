@@ -961,9 +961,58 @@
 .fleet-section {
   background: linear-gradient(var(--shade), var(--paper) 55%);
 }
+.landing .fleet-layout {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 28px;
+}
+.fleet-layout .chapter-heading h2 {
+  max-width: none;
+}
 .fleet-layout .fleet-map p {
   max-width: none;
-  margin: 0;
+  margin: 4px 0 8px;
+}
+@media (min-width: 1080px) {
+  /* Keep a server change and the resulting publication in the same view. */
+  .fleet-map {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 54px;
+  }
+  .fleet-map .map-title,
+  .fleet-map figcaption {
+    grid-column: 1/-1;
+  }
+  .fleet-map .map-title {
+    padding-bottom: 12px;
+    margin-bottom: 24px;
+    border-bottom: 1px solid var(--line);
+  }
+  .fleet-map .map-servers {
+    margin-block: 0 12px;
+  }
+  .fleet-map .map-proof {
+    grid-area: 2 / 2 / 5 / 3;
+    display: grid;
+    align-content: center;
+    padding-top: 0;
+    border-top: none;
+    position: relative;
+  }
+  .fleet-map .map-proof::before {
+    content: "";
+    position: absolute;
+    inset: 0 auto 24px -27px;
+    border-inline-start: 1px solid var(--line);
+  }
+  .fleet-map .map-gate {
+    margin-bottom: 24px;
+  }
+}
+@media (min-width: 931px) and (max-width: 1079px) {
+  .landing .fleet-layout {
+    max-width: 760px;
+  }
 }
 @media (min-width: 931px) {
   .handlers .home-examples {
@@ -972,9 +1021,6 @@
   .handlers .home-examples > div:first-child {
     grid-column: 2;
     grid-row: 1;
-  }
-  .landing .fleet-layout {
-    grid-template-columns: 34% minmax(0, 60%);
   }
   .landing #quickstart .start-panel {
     grid-template-columns: minmax(0, 58%) 36%;

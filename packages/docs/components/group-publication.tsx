@@ -49,57 +49,58 @@ export function GroupPublication({
         </div>
         <div className="root-link" aria-hidden />
         <div className="group-root">
-          <strong>Group root</strong>
           <svg
-            viewBox="0 0 60 40"
+            viewBox="0 0 52 42"
+            width="48"
             aria-hidden
-            fill="var(--paper)"
             stroke="currentColor"
-            strokeWidth="1.6"
+            strokeWidth="1.4"
             strokeLinejoin="round"
           >
-            <path d="M30 12V21M9 27V21H51V27M30 21V27" fill="none" />
-            <rect
-              x="20"
-              y="2"
-              width="20"
-              height="11"
-              rx="3"
-              fill="currentColor"
-            />
-            {[2, 23, 44].map((x) => (
-              <rect key={x} x={x} y="27" width="14" height="10" rx="3" />
+            {[8, 0].map((y) => (
+              <g key={y} transform={`translate(0 ${y})`}>
+                <path d="M3 13v6l23 12 23-12v-6" fill="var(--paper)" />
+                <path d="M3 13 26 1 49 13 26 25Z" fill="currentColor" />
+              </g>
             ))}
+            <path
+              d="M26 9v4M18 16v-3h16v3M26 13v4"
+              stroke="var(--paper)"
+              strokeWidth="2.2"
+              strokeLinecap="round"
+              fill="none"
+            />
           </svg>
+          <strong>Group root</strong>
           <span>
             {ready ? "Published" : committed ? "Pending" : "Unchanged"}
           </span>
         </div>
-        <svg
-          viewBox="0 0 50 120"
-          className="image-links"
-          preserveAspectRatio="none"
-          fill="none"
-          strokeWidth="1.6"
-          aria-hidden
-        >
-          <path
-            d="M0 60H13"
-            data-target="true"
-            vectorEffect="non-scaling-stroke"
-          />
+        <svg className="image-links" aria-hidden fill="none" strokeWidth="1.6">
+          <svg viewBox="0 0 200 40" preserveAspectRatio="none">
+            {cells.map(({ name }, i) => (
+              <path
+                key={name}
+                data-target={i === target}
+                vectorEffect="non-scaling-stroke"
+                d={
+                  cells.length === 1
+                    ? "M100 0V36"
+                    : i === 0
+                      ? "M100 0C100 25 50 8 50 36"
+                      : "M100 0C100 25 150 8 150 36"
+                }
+              />
+            ))}
+          </svg>
           {cells.map(({ name }, i) => (
-            <path
+            <circle
               key={name}
               data-target={i === target}
-              vectorEffect="non-scaling-stroke"
-              d={
-                cells.length === 1
-                  ? "M13 60H50"
-                  : i === 0
-                    ? "M13 60Q24 60 24 49V41Q24 30 35 30H50"
-                    : "M13 60Q24 60 24 71V79Q24 90 35 90H50"
-              }
+              cx={cells.length === 1 ? "50%" : i === 0 ? "25%" : "75%"}
+              cy="90%"
+              r="3"
+              fill="var(--paper)"
             />
           ))}
         </svg>
@@ -123,7 +124,6 @@ export function GroupPublication({
                 key={name}
                 className="cell-image"
                 aria-pressed={active}
-
                 onClick={() => select(i)}
               >
                 <span className="sr-only">Write to </span>

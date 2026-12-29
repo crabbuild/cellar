@@ -93,7 +93,8 @@ export function Replica({
 export function TileGradients() {
   return (
     <defs>
-      <path id="replica-arrow" d="M-4 -4L0 0 4 -4" />
+      <polyline id="replica-right" points="-3,-3 1,0 -3,3" />
+      <polyline id="replica-left" points="3,-3 -1,0 3,3" />
       <filter id="tile-soft" x="-60%" y="-100%" width="220%" height="300%">
         <feGaussianBlur stdDeviation="5" />
       </filter>
@@ -108,62 +109,123 @@ export function TileGradients() {
   );
 }
 
-// A shared rail above the tiles reaches every live follower, including one
-// beyond an offline server. The columns are 84 units wide in both drawings.
-export function ReplicationLinks({
+// The wires and tiles share a column grid. Only the curves stretch with the
+// container, so ports and direction indicators stay the same size on phones.
+export function ReplicaRow({
   group,
   leader,
   voters,
+  members,
   columns,
+  showRoles = false,
 }: {
   group: number;
   leader: number | null;
   voters: number[];
+  members: number[];
   columns: number;
+  showRoles?: boolean;
 }) {
-  if (leader === null) return null;
-  const column = (id: number) => id * 84 + 42;
-  const start = column(leader);
+  const center = (id: number) => ((id + 0.5) * 100) / columns + "%";
   const followers = voters.filter((id) => id !== leader);
-  return (
-    <svg
-      height="36"
-      width="100%"
-      aria-hidden
-      fill="none"
-      stroke={colors[group][0]}
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      className="replication-links"
-      style={{ "--link-light": colors[group][1] } as React.CSSProperties}
-    >
-      <svg
-        viewBox={`0 0 ${columns * 84} 36`}
-        preserveAspectRatio="none"
-        width="100%"
-        height="36"
-      >
-        {followers.map((id) => {
-          const end = column(id);
-          const bend = 10 * Math.sign(end - start);
-          return (
-            <path
-              key={id}
-              d={`M${start} 35V23Q${start} 13 ${start + bend} 13H${end - bend}Q${end} 13 ${end} 23V29`}
-            />
+  const routes =
+    leader === null
+      ? []
+      : followers.map((id) => {
+          const distance = Math.abs(id - leader);
+          const x = 84 * leader + 42;
+          const end = 84 * id + 42;
+          const direction = Math.sign(end - x);
+          // Farther voters run on higher tracks and leave the leader more steeply.
+          // A central leader can use the full rise on both sides.
+          const outer = Math.max(
+            leader - Math.min(...members),
+            Math.max(...members) - leader,
           );
-        })}
-      </svg>
-      {/* Keep arrowheads square when the docs stretch the row to full width. */}
-      {followers.map((id) => (
-        <use
-          key={id}
-          href="#replica-arrow"
-          x={((id + 0.5) * 100) / columns + "%"}
-          y="29"
-        />
-      ))}
-    </svg>
+          const y = 6 + (outer - distance) * (members.length === 5 ? 8 : 16);
+          const bend = direction * 32;
+          const exit = direction * (outer === 1 ? 7 : y - 6);
+          return {
+            id,
+            y,
+            midpoint: center((leader + id) / 2),
+            arrow: direction > 0 ? "#replica-right" : "#replica-left",
+            path: `M${x} 45 C${x + exit} ${y} ${x + bend * 0.78} ${y} ${x + bend} ${y} H${end - bend} Q${end} ${y} ${end} 45`,
+          };
+        });
+  return (
+    <span
+      className="replica-row"
+      aria-hidden={!showRoles}
+      data-size={members.length}
+      style={
+        {
+          gridTemplateColumns: `repeat(${columns}, minmax(0,1fr))`,
+          "--wire": colors[group][0],
+          "--wire-light": colors[group][1],
+        } as React.CSSProperties
+      }
+    >
+      {leader === null ? (
+        <span className="no-leader">No leader</span>
+      ) : (
+        <svg
+          className="replication-links"
+          aria-hidden
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.6"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <svg viewBox={`0 0 ${columns * 84} 50`} preserveAspectRatio="none">
+            {routes.map(({ id, path }) => (
+              <path key={id} d={path} vectorEffect="non-scaling-stroke" />
+            ))}
+          </svg>
+          {routes.map(({ id, midpoint, arrow, y }) => (
+            <use key={id} href={arrow} x={midpoint} y={y * 2 + "%"} />
+          ))}
+          {voters.map((id) => (
+            <circle
+              key={id}
+              cx={center(id)}
+              cy="90%"
+              r={id === leader ? 3.5 : 3}
+              fill={id === leader ? "currentColor" : "var(--paper)"}
+            />
+          ))}
+        </svg>
+      )}
+      {Array.from({ length: columns }, (_, id) => {
+        if (!members.includes(id))
+          return <span key={id} className="empty-slot" />;
+        const online = voters.includes(id);
+        const primary = id === leader;
+        return (
+          <span
+            key={id}
+            className="replica"
+            data-state={!online ? "down" : primary ? "leader" : "voter"}
+          >
+            <svg viewBox="-42 -25 84 65" aria-hidden>
+              <Replica
+                group={group}
+                x={0}
+                y={0}
+                leader={primary}
+                online={online}
+              />
+            </svg>
+            {showRoles && (
+              <span>
+                <span className="sr-only">N{id + 1} </span>
+                {!online ? "Offline" : primary ? "Leader" : "Voter"}
+              </span>
+            )}
+          </span>
+        );
+      })}
+    </span>
   );
 }

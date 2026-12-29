@@ -159,32 +159,32 @@ export function CellPlacement() {
           },
         ]}
       />
-      <svg viewBox="0 0 480 134" aria-hidden="true">
-        <path
-          d={"M400 0v25H" + (80 + 160 * group) + "v37"}
-          stroke={blue}
-          fill="none"
-          strokeWidth="2"
-        />
-        {sequence(3).map((i) => (
-          <g key={i} transform={"translate(" + (80 + 160 * i) + " 66)"}>
-            <rect
-              x="-73"
-              width="146"
-              height="68"
-              rx="10"
-              stroke={i === group ? blue : "var(--dot)"}
-              fill={i === group ? soft : "var(--paper)"}
+      <div className="placement-groups" aria-hidden>
+        <svg fill="none" stroke="var(--blue)" strokeWidth="1.6">
+          <svg viewBox="0 0 300 50" preserveAspectRatio="none">
+            <path
+              vectorEffect="non-scaling-stroke"
+              d={
+                group === 2
+                  ? "M250 0V45"
+                  : `M250 0 C250 36 ${50 + 100 * group} 9 ${50 + 100 * group} 45`
+              }
             />
-            <text textAnchor="middle" y="26" fontWeight="600">
-              {i < count ? "Group " + (i + 1) : "Idle"}
-            </text>
-            <text textAnchor="middle" y="51" fill={muted}>
-              Node {"ABC"[i]}
-            </text>
-          </g>
+          </svg>
+          <circle
+            cx={((group + 0.5) * 100) / 3 + "%"}
+            cy="90%"
+            r="3"
+            fill="var(--paper)"
+          />
+        </svg>
+        {sequence(3).map((i) => (
+          <div key={i} data-active={group === i}>
+            <strong>{i < count ? "Group " + (i + 1) : "Idle"}</strong>
+            <span>Node {"ABC"[i]}</span>
+          </div>
         ))}
-      </svg>
+      </div>
     </Lab>
   );
 }
@@ -961,9 +961,8 @@ export function ArchiveChart({
   // This example assumes a matching receipt once the image is published.
   const marks = [commit, published, covered, covered];
   return (
-    <svg
+    <div
       className="archive-chart"
-      viewBox="0 0 470 207"
       role="img"
       aria-label={[
         "Committed",
@@ -974,46 +973,35 @@ export function ArchiveChart({
         .map((name, i) => name + " through " + (marks[i] ? 42 : 41))
         .join(". ")}
     >
+      <div className="archive-labels">
+        <strong>Position</strong>
+        {["Raft log", "Cell image", "S3 coverage", "S3 reply"].map((name) => (
+          <span key={name}>{name}</span>
+        ))}
+      </div>
       {sequence(5).map((i) => (
-        <text key={i} x={186 + 61 * i} y="22" textAnchor="middle">
-          {38 + i}
-        </text>
-      ))}
-      {["Raft log", "Cell image", "S3 coverage", "S3 reply"].map((name, i) => (
-        <g key={name} transform={"translate(0 " + (34 + 44 * i) + ")"}>
-          <text y="21">{name}</text>
-          {sequence(5).map((j) => (
-            <rect
-              key={j}
-              x={160 + j * 61}
-              width="53"
-              height="29"
-              rx="5"
-              fill={j === 4 && !marks[i] ? soft : i >= 2 ? green : blue}
-              opacity={j === 4 ? 1 : 0.62}
-            />
+        <div key={i} className="archive-column" data-current={i === 4}>
+          <strong>{38 + i}</strong>
+          {marks.map((done, j) => (
+            <span key={j} data-covered={i < 4 || done}>
+              {i === 4 && (
+                <svg
+                  width="16"
+                  height="16"
+                  viewBox="0 0 16 16"
+                  stroke="currentColor"
+                  fill="none"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <path d={done ? "M2 8L6 12L14 4" : "M4 8H12"} />
+                </svg>
+              )}
+            </span>
           ))}
-          <text
-            x="430"
-            y="21"
-            textAnchor="middle"
-            fill={marks[i] ? "var(--paper)" : warning}
-          >
-            {marks[i] ? "✓" : "–"}
-          </text>
-        </g>
+        </div>
       ))}
-      <rect
-        x="398"
-        y="1"
-        width="65"
-        height="204"
-        stroke={covered ? green : warning}
-        strokeDasharray="5 4"
-        strokeWidth="2"
-        fill="none"
-        rx="8"
-      />
-    </svg>
+    </div>
   );
 }

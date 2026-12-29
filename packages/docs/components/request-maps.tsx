@@ -179,40 +179,31 @@ export function ProofMap({
             );
           })}
         </div>
-        <div className="proof-bus" aria-hidden>
-          {[
-            {
-              box: "0 0 100 300",
-              paths: [
-                "M0 50H22 Q50 50 50 78V150",
-                "M0 150H50",
-                "M0 250H22 Q50 250 50 222V150",
-                "M50 150H100",
-              ],
-            },
-            {
-              box: "0 0 300 64",
-              paths: [
-                "M50 0V12Q50 23 61 23H150",
-                "M150 0V23",
-                "M250 0V12Q250 23 239 23H150",
-                "M150 23V27Q150 40 137 40H78Q66 40 66 52V64",
-              ],
-            },
-          ].map(({ box, paths }) => (
-            <svg key={box} viewBox={box} preserveAspectRatio="none" fill="none">
-              {paths.map((d, i) => (
-                <path
-                  key={d}
-                  d={d}
-                  data-lit={i === 3 ? published : i < votes}
-                  vectorEffect="non-scaling-stroke"
-                />
-              ))}
-            </svg>
+        <svg className="proof-bus" aria-hidden fill="none">
+          <svg viewBox="0 0 300 64" preserveAspectRatio="none">
+            {[
+              "M50 0C50 41 124 10 136 59",
+              "M150 0V59",
+              "M250 0C250 41 176 10 164 59",
+            ].map((d, i) => (
+              <path
+                key={d}
+                d={d}
+                data-lit={i < votes}
+                vectorEffect="non-scaling-stroke"
+              />
+            ))}
+          </svg>
+          {[136, 150, 164].map((x, i) => (
+            <circle
+              key={x}
+              cx={x / 3 + "%"}
+              cy="92%"
+              r="3"
+              data-lit={i < votes}
+            />
           ))}
-          <i data-lit={published} />
-        </div>
+        </svg>
         <div className="proof-store" data-lit={published}>
           <FileCheck2 />
           <span>Image</span>

@@ -254,6 +254,80 @@ test("shared log publication changes only the selected image", async ({
   }
 });
 
+test("Multi-Raft connections stay centered on live voters and cell images", async ({
+  page,
+}) => {
+  async function checkColumns() {
+    const errors = await page.evaluate(() => {
+      const center = (element: Element) => {
+        const box = element.getBoundingClientRect();
+        return box.x + box.width / 2;
+      };
+      const controls = [
+        ...document.querySelectorAll(".map-servers button, .switches button"),
+      ].map(center);
+      const offsets: number[] = [];
+      for (const row of document.querySelectorAll(".replica-row")) {
+        const columns = row.querySelectorAll(
+          ":scope > span.replica, :scope > .empty-slot",
+        );
+        columns.forEach((column, i) =>
+          offsets.push(center(column) - controls[i]),
+        );
+        const leader = row.querySelector('[data-state="leader"]');
+        const followers = [...row.querySelectorAll('[data-state="voter"]')].map(
+          center,
+        );
+        const wires = row.querySelectorAll<SVGPathElement>(
+          ".replication-links path",
+        );
+        if (wires.length !== (leader ? followers.length : 0))
+          throw Error("Wrong number of replication links");
+        if (!leader) continue;
+        const source = center(leader);
+        for (const wire of wires) {
+          // A bounding box can include the stroke. Measure the actual endpoints.
+          const screen = wire.getScreenCTM()!;
+          const x = (at: number) =>
+            wire.getPointAtLength(at).matrixTransform(screen).x;
+          const start = x(0);
+          const end = x(wire.getTotalLength());
+          offsets.push(start - source);
+          const index = followers.findIndex((x) => Math.abs(end - x) < 1);
+          if (index === -1)
+            throw Error("Link must end at a distinct, live follower");
+          followers.splice(index, 1);
+        }
+      }
+      const ports = document.querySelectorAll(".image-links circle");
+      document
+        .querySelectorAll(".cell-image")
+        .forEach((image, i) => offsets.push(center(image) - center(ports[i])));
+      return offsets.map(Math.abs);
+    });
+    expect(errors.length).toBeGreaterThan(0);
+    expect(Math.max(...errors)).toBeLessThan(1);
+  }
+  for (const path of [
+    "/",
+    "/docs/architecture/multi-raft/",
+    "/docs/durability/quorum/",
+  ]) {
+    await page.goto(path);
+    if (path.endsWith("quorum/"))
+      await page.getByRole("button", { name: "5 voters" }).click();
+    for (const width of [1440, 320]) {
+      await page.setViewportSize({ width, height: 850 });
+      await checkColumns();
+    }
+    const servers = page.locator(".map-servers button, .switches button");
+    await servers.first().click();
+    await checkColumns();
+    await servers.nth(1).click();
+    await checkColumns();
+  }
+});
+
 test("multi-raft election and loss of quorum", async ({ page }) => {
   await page.goto("/docs/architecture/multi-raft/");
   const status = page.getByRole("status");

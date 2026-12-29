@@ -8,7 +8,7 @@ import { RouteLine } from "./route-line";
 import { Crown, Power, RotateCcw, Map, Check, X, Box } from "lucide-react";
 import { InteractiveButton as Button } from "./interactive";
 import { nodes, placements } from "@/lib/placement";
-import { Replica, TileGradients, ReplicationLinks } from "./replica";
+import { Replica, TileGradients, ReplicaRow } from "./replica";
 import { GroupPublication, sampleCells } from "./group-publication";
 
 export function ReplicationSketch() {
@@ -21,23 +21,21 @@ export function ReplicationSketch() {
     >
       <svg viewBox="0 0 244 146" aria-hidden="true">
         <TileGradients />
-        <g fill="none" stroke="var(--dot)" strokeDasharray="3 4">
-          <path d="M4 80 122 19 240 80 122 141Z" />
-          <path d="M6 45 180 136M238 45 64 136" />
-        </g>
-        <path
-          d="M51 95 122 44 193 95"
-          stroke="var(--blue)"
-          strokeWidth="2"
-          fill="none"
-        />
-        <g fill="var(--blue)" stroke="var(--paper)" strokeWidth="2">
-          <circle cx="86" cy="70" r="4.5" />
-          <circle cx="158" cy="70" r="4.5" />
+        <g stroke="var(--blue)" fill="var(--paper)" strokeWidth="1.7">
+          <path
+            d="M51 75C51 53 76 75 90 61M193 75C193 53 168 75 154 61"
+            fill="none"
+          />
+          {[51, 193].map((x) => (
+            <circle key={x} cx={x} cy="75" r="3" />
+          ))}
+          {[90, 154].map((x) => (
+            <circle key={x} cx={x} cy="61" r="3" fill="var(--blue)" />
+          ))}
         </g>
         <Replica group={0} leader online x={122} y={34} />
-        <Replica group={0} leader={false} online x={51} y={93} />
-        <Replica group={0} leader={false} online x={193} y={93} />
+        <Replica group={0} leader={false} online x={51} y={104} />
+        <Replica group={0} leader={false} online x={193} y={104} />
       </svg>
     </Link>
   );
@@ -69,7 +67,7 @@ export function FleetMap({ children }: { children: React.ReactNode }) {
           ? "Fewer than two voters remain for " +
             blocked.join(" and ") +
             ". Other groups keep their own quorum."
-          : "Select a group to trace a write at position 42. In Carts, switch between alpha and beta.";
+          : "Choose a group to trace entry 42. The two carts share a log. Select a cart to see which SQLite image changes.";
   return (
     <figure
       className="fleet-map"
@@ -154,41 +152,13 @@ export function FleetMap({ children }: { children: React.ReactNode }) {
               {name}
               <small>G{i + 1}</small>
             </span>
-            <svg viewBox="0 0 420 92" aria-hidden>
-              {nodes.map((node, n) => (
-                <g key={node} transform={"translate(" + (42 + n * 84) + " 0)"}>
-                  <rect
-                    x="-37"
-                    width="74"
-                    height="92"
-                    rx="11"
-                    fill={offline.includes(n) ? "var(--line)" : "var(--soft)"}
-                    opacity=".63"
-                  />
-                  <circle cy="46" r="3" fill="var(--dot)" />
-                </g>
-              ))}
-              <ReplicationLinks
-                columns={nodes.length}
-                group={i}
-                leader={leader}
-                voters={voters}
-              />
-              {members.map((node) => (
-                <g
-                  key={node}
-                  transform={`translate(${42 + node * 84} 52) scale(.79)`}
-                >
-                  <Replica
-                    group={i}
-                    x={0}
-                    y={0}
-                    leader={node === leader}
-                    online={!offline.includes(node)}
-                  />
-                </g>
-              ))}
-            </svg>
+            <ReplicaRow
+              columns={nodes.length}
+              group={i}
+              leader={leader}
+              voters={voters}
+              members={members}
+            />
             <span>
               {voters.length}/3
               <small className={quorum && published ? "ready" : "held"}>
