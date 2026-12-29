@@ -211,24 +211,23 @@ digest=$(./target/debug/cellar image inspect "$work/debian" --json | python3 -c 
 ```
 
 Pin the resulting SHA-256 with your deployment. The Rust host verifies it with
-`Image::with_rootfs`. The [launcher](../../crates/cellar/cli/native_deploy/pack_oci.py)
-uses the image's working directory, environment and entrypoint. Extra arguments
-replace its default command. Treat the disk as sensitive if the image contains
-private configuration.
+`Image::with_rootfs`. The [launcher](../../crates/cellar/cli/native_deploy/pack_oci.py) preserves
+the working directory, environment and entrypoint. Arguments replace CMD.
+Protect private image settings.
 
 ### Choose the command user
 
-The image needs `/bin/sh` and standard Linux tools. For a non-root `USER`,
-include `/usr/bin/setpriv`, `id` and `chown`. The [PDF worker](pdf/Dockerfile)
+For shell-less ARM64 roots use `--bootstrap-kernel unkernel.wasm` to install
+BusyBox as `/bin/sh`. Preserve its license and source when redistributing.
+
+For non-root `USER`, include `/usr/bin/setpriv`, `id` and `chown`. The [PDF worker](pdf/Dockerfile)
 uses `USER nobody:nogroup`. Numeric IDs such as `12345:23456` also work.
-If the group is omitted, the launcher uses the primary group or the numeric
-UID for an unknown numeric user.
+The default group is the user’s primary group or the UID for unknown users.
 
 The launcher clears supplementary groups and sets no-new-privileges for
 non-root commands. Use accessible working and input directories. Bootstrap
 runs as guest root. Use trusted images. Docker ports, mounts, resource limits
-and health checks do not transfer. Docker and Python are only needed when
-packaging or testing.
+and health checks do not transfer. Docker and Python are build-time tools.
 
 The [SDK qualification](../../.github/workflows/native-sdk.yml) runs both image
 checks on ARM64 Linux. To check the local Debian image, build the CLI and
