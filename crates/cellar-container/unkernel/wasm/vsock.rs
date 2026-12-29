@@ -404,13 +404,13 @@ impl Bus {
         Ok(())
     }
 
-    pub fn send(&mut self, h: [u8; 44], data: &[u8]) -> Result<()> {
+    pub fn send(&mut self, h: [u8; 44], data: Vec<u8>) -> Result<()> {
         let field = |p: usize| u32::from_le_bytes(h[p..p + 4].try_into().unwrap());
         let port = field(20);
         let op = (field(28) >> 16) as u16;
         if port == INPUT_PORT {
             if let Some(mut export) = self.export.take() {
-                let result = self.input_packet(&mut export, &h, data);
+                let result = self.input_packet(&mut export, &h, &data);
                 self.export = Some(export);
                 return result;
             }
@@ -454,7 +454,9 @@ impl Bus {
                 );
                 socket.received = socket.received.wrapping_add(n);
                 if let Some(tx) = socket.tx.as_ref().filter(|_| n > 0) {
-                    let _ = tx.send(Bytes::copy_from_slice(data));
+                    // The host has already copied the packet out of shared
+                    // guest RAM. Give that allocation directly to the reader.
+                    let _ = tx.send(Bytes::from(data));
                 }
             }
             CREDIT_REQUEST => self.packet(port, CREDIT_UPDATE, &[])?,

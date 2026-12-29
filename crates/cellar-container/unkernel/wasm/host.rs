@@ -292,7 +292,7 @@ impl Host {
                     "vsock packet exceeds receive window"
                 );
                 let data = read(m, p(1), a(2))?;
-                self.bus.send(get(m, p(0))?, &data)?;
+                self.bus.send(get(m, p(0))?, data)?;
                 self.service(m, Duration::ZERO)?;
             }
             "wasm_driver_vsock_rx_len" => return Ok(self.bus.len() as i32),
