@@ -439,6 +439,7 @@ dependencies = [
  "cellar-ltx",
  "cellar-main",
  "chrono",
+ "fastwebsockets",
  "flate2",
  "futures-util",
  "hex",
