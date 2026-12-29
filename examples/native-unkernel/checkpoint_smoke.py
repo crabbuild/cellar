@@ -39,8 +39,9 @@ def check(binary, kernel, parent, export=None, restore=None):
         manifest = bundle / "fixture.json"
 
         def invoke(action, storage, path=artifact, secret=key, error=None):
+            material = [] if action == "kwsnap-save" else [secret]
             result = subprocess.run(
-                [binary, "checkpoint", action, storage, path, secret, kernel],
+                [binary, "checkpoint", action, storage, path, *material, kernel],
                 cwd=root, capture_output=True, timeout=300,
                 env={"PATH": str(empty), "TMPDIR": str(root),
                      "CELLAR_UNKERNEL_CACHE": str(root / "cache")},
@@ -52,6 +53,25 @@ def check(binary, kernel, parent, export=None, restore=None):
             if result.returncode:
                 raise RuntimeError(result.stderr.decode(errors="replace"))
             return json.loads(result.stdout)
+
+        if not restore:
+            # Keep the raw file private and out of the uploaded transfer fixture.
+            raw = root / "guest.kwsnap"
+            digest = root / "trusted.digest"
+            private = root / "exchange"
+            marker = invoke("kwsnap-save", private, raw)
+            with raw.open("rb") as stream:
+                if stream.read(8) != b"KWSNAP1\n":
+                    raise RuntimeError("invalid KWSNAP1 envelope")
+                stream.seek(0)
+                pin = hashlib.sha256()
+                for chunk in iter(lambda: stream.read(65536), b""):
+                    pin.update(chunk)
+            digest.write_bytes(pin.digest())
+            invoke("kwsnap-resume", private, raw, other, error=b"KWSNAP1 digest mismatch")
+            if invoke("kwsnap-resume", private, raw, digest) != marker:
+                raise RuntimeError("KWSNAP1 lost the guest process")
+            invoke("kwsnap-resume", private, raw, digest, error=b"consumed KWSNAP1 checkpoint")
 
         if restore:
             fixture = json.loads(manifest.read_text())
