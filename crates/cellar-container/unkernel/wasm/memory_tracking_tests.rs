@@ -461,3 +461,38 @@ fn serial_field_stores_reuse_flags_only_within_a_straight_line() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn rewritten_pages_share_the_charged_base_across_repeated_captures() -> Result<()> {
+    use crate::unkernel::{governor::test_account, RuntimeLimits};
+    let account = test_account(RuntimeLimits::default().checkpoint_memory_mib(1))?;
+    let engine = Engine::new(Config::new().shared_memory(true).wasm_threads(true))?;
+    let ram = SharedMemory::new(&engine, MemoryType::shared(16, 16)?)?;
+    let flags = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
+    let mut tracker = Tracker::default();
+    let original = vec![7; 768 << 10];
+    host::put(&ram, 0, &original)?;
+    let base = tracker.capture(&ram, Some(&flags), 0, 0, Some(account.clone()))?;
+    let backing = base.image.as_ref().unwrap();
+    dirty::write(&ram, Some(&flags), 0, &original)?;
+    dirty::write(&ram, Some(&flags), PAGE, &[8])?;
+    dirty::write(&ram, Some(&flags), 3 * PAGE, &[0; PAGE])?;
+    dirty::write(&ram, Some(&flags), original.len(), &[9])?;
+    // A second copy of the marked range cannot fit under this governor.
+    let changed = tracker.capture(&ram, Some(&flags), 0, 0, Some(account.clone()))?;
+    assert_eq!(changed.runs[0].1.as_ptr(), backing.data.as_ptr());
+    assert_eq!(changed.read_bytes, original.len() + PAGE);
+    let mut wire = Vec::new();
+    changed.encode(&mut wire)?;
+    assert_eq!(wire, host::read(&ram, 0, ram.data_size())?);
+    dirty::write(&ram, Some(&flags), 0, &original)?;
+    dirty::write(&ram, Some(&flags), original.len(), &[0])?;
+    let reverted = tracker.capture(&ram, Some(&flags), 0, 0, Some(account.clone()))?;
+    assert_eq!(reverted, base);
+    drop((base, reverted));
+    assert_eq!(changed.runs[0].1[0], 7);
+    assert!(Pages::new(Some(account.clone())).grow(1 << 20).is_err());
+    drop(changed);
+    Pages::new(Some(account)).grow(1 << 20)?;
+    Ok(())
+}
