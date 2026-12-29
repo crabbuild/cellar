@@ -295,6 +295,11 @@ jobs:
           python3 examples/native-unkernel/checkpoint_smoke.py \
             --binary target/release/examples/native-unkernel \
             --kwsnap-peer "$wk/target/release/examples/cellar_kwsnap"
+          CELLAR_KWSNAP_PEER="$wk/target/release/examples/cellar_kwsnap" \
+            cargo test --release --locked -j2 -p cellar-container --features unkernel-wasmtime \
+            --test unkernel -- --ignored --exact prepared_guests_are_disposable_and_cell_bound \
+            2>&1 | tee "$RUNNER_TEMP/prepared-exchange.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/prepared-exchange.log"
       - name: Compare portable, serial and compute kernel compilation across process restarts
         run: |
           python3 tools/qualification/unkernel/codegen.py --scratch "$(mktemp -d)" > "$RUNNER_TEMP/codegen.json"

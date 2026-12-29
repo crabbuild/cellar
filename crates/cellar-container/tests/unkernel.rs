@@ -274,13 +274,14 @@ impl Cell for Root {
                     drop(exchanged);
                     let frame = self.0.export_kwsnap1_zstd(&context, &template).await?;
                     ensure!(frame.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]));
+                    let (frame, expected) = exchange_prepared_frame(frame).await?;
                     let digest = Sha256::digest(&frame).into();
                     let restored = self.0.import_kwsnap1(&context, frame, digest).await?;
                     let result = self
                         .0
                         .run_prepared(&context, &restored, Job::new(["cat", "/tmp/marker"]))
                         .await?;
-                    ensure!(result.exit_code == 0 && result.stdout == b"pristine\n");
+                    ensure!(result.exit_code == 0 && result.stdout == expected);
                     restored.invalidate();
                     *self.1.lock().unwrap() = Some(template);
                 }
@@ -1346,6 +1347,33 @@ async fn exercise_http(
     );
     ensure!(provider.active_guests() == 0);
     Ok(())
+}
+
+// The release comparison supplies a separately built WasmKernel executable.
+// Ordinary guest tests exercise Cellar's own compressed round trip.
+#[cfg(feature = "unkernel-wasmtime")]
+async fn exchange_prepared_frame(frame: bytes::Bytes) -> Result<(bytes::Bytes, &'static [u8])> {
+    let Some(peer) = std::env::var_os("CELLAR_KWSNAP_PEER") else {
+        return Ok((frame, b"pristine\n"));
+    };
+    let temp = tempfile::tempdir()?;
+    let before = temp.path().join("cellar.zst");
+    let after = temp.path().join("peer.zst");
+    let kernel = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/qualification/unkernel/unkernel.wasm");
+    tokio::fs::write(&before, frame).await?;
+    let status = tokio::process::Command::new(peer)
+        .arg(kernel)
+        .arg(before)
+        .arg(&after)
+        .arg("--prepared-zstd")
+        .kill_on_drop(true)
+        .status()
+        .await?;
+    ensure!(status.success(), "prepared snapshot peer failed {status}");
+    let returned = tokio::fs::read(after).await?;
+    ensure!(returned.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]));
+    Ok((returned.into(), b"wasmkernel\n"))
 }
 
 #[cfg(feature = "unkernel-wasmtime")]
