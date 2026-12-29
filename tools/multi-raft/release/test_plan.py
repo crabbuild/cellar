@@ -427,7 +427,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(self.verify_evidence(self.evidence())["source_revision"], self.revision)
 
     def test_evidence_package_selector_is_bound_to_revision(self):
-        self.host_package = "cellule"
+        self.host_package = "previous-host"
         before_rename = self.evidence()
         self.assertEqual(self.verify_evidence(before_rename)["source_revision"], self.revision)
         self.host_package = "cellule"
