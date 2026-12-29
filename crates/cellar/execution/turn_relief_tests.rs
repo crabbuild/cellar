@@ -176,6 +176,29 @@ fn the_tasks_of_a_domain_run_on_threads_of_their_executor() {
 }
 
 #[test]
+fn a_task_of_the_host_can_use_more_than_the_default_stack() {
+    /// Uses 4 MiB, twice what a thread has by default.
+    #[inline(never)]
+    fn descend(frames: usize) -> usize {
+        let mut frame = [0_u8; 16 * 1024];
+        std::hint::black_box(&mut frame);
+        let below = if frames > 1 { descend(frames - 1) } else { 0 };
+        below + std::hint::black_box(&frame).len()
+    }
+    let (runtime, _) = executor(1);
+    let started = Instant::now();
+    let used = loop {
+        on_worker(&runtime, wait_for_a_task());
+        let task = async { STANDS_IN.get().then(|| descend(256)) };
+        if let Some(used) = on_worker(&runtime, task) {
+            break used;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60));
+    };
+    assert_eq!(used, 4 * 1024 * 1024);
+}
+
+#[test]
 fn an_executor_without_a_free_thread_does_not_hold_up_its_tasks() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
