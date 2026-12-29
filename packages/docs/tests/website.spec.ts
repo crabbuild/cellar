@@ -1559,6 +1559,8 @@ test("selecting a component, a transcript row and an expanded step shares one tr
   await page.keyboard.press("Escape");
   await expect(map.locator("img")).toHaveAttribute("src", /#link-5$/);
   await page.setViewportSize({ width: 390, height: 844 });
+  // The resize observer swaps the two sets of controls after the viewport changes.
+  await expect(map.locator('[data-layout="narrow"]')).toBeVisible();
   await node("Owner record").click();
   await expect(path).toHaveText("Owner record → Owner");
   await expect(map.locator("img")).toHaveAttribute("width", "320");
