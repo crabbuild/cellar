@@ -137,7 +137,9 @@ For compute commands, `WasiProgram::compile_threaded` links `wasi.thread-spawn`
 and Preview 1 `proc_exit`. Up to three children share at most 4 MiB of fresh
 `env.memory` with the main instance. The caller schedules the four fibers
 cooperatively with 12.5 million fuel units each. A trap or process exit
-ends the group. This profile excludes blocking atomic waits, active data,
+ends the group.
+
+This profile excludes blocking atomic waits, active data,
 start sections, argument imports and descriptors. The
 [example command](tests/support/wasi_command.rs) returns its sum as an exit code.
 
