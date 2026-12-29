@@ -737,6 +737,7 @@ fn private_write_handles_overlap_sparse_gaps_and_rejected_growth() -> Result<()>
 
 #[cfg(unix)]
 #[test]
+#[allow(clippy::disallowed_methods)] // Synchronous test fixture on the test thread.
 fn directory_mount_freezes_names_and_rejects_links_and_overflow() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = std::fs::File::open(tmp.path())?;
