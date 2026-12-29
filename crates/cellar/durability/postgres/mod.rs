@@ -712,25 +712,93 @@ async fn serve(
 mod tests {
     use super::*;
 
+    fn test_client() -> (Client, mpsc::Receiver<Work>) {
+        let (queue, receiver) = mpsc::channel(CAPACITY);
+        let client = Client {
+            queue,
+            proof: Arc::new(Proof {
+                metrics: Arc::default(),
+                limits: Default::default(),
+                ticket: Arc::default(),
+                replication: None,
+                peer: Mutex::default(),
+                changed: Default::default(),
+                admission: Arc::default(),
+                stopped: AtomicBool::new(false),
+            }),
+        };
+        (client, receiver)
+    }
+
+    #[tokio::test]
+    async fn postgres_operator_reports_only_proven_refusals() -> Result<()> {
+        use serde_json::{json, Value};
+
+        let domain = asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+        let check = domain
+            .run(async {
+                let (client, mut receiver) = test_client();
+                let post =
+                    |body: Value| client.operator("POST", body.to_string().into_bytes().into());
+                let invalid = post(json!({"engine":"sqlite"})).await?;
+                assert_eq!(invalid.status, 400);
+                assert!(crate::refusal::proven(&serde_json::from_slice(
+                    &invalid.body
+                )?));
+                assert!(receiver.try_recv().is_err());
+
+                let mut sql = Box::pin(post(
+                    json!({"engine":"pglite","exec":{"sql":"INSERT INTO t VALUES (1)"}}),
+                ));
+                assert!(futures_util::poll!(&mut sql).is_pending());
+                let Work::Execute(job) = receiver.try_recv()? else {
+                    bail!("expected a PostgreSQL script")
+                };
+                assert!(job
+                    .reply
+                    .send(Ok(Answer {
+                        result: Outcome::Refused {
+                            code: "23505".into(),
+                            message: "duplicate key".into(),
+                            rebuild: false,
+                        },
+                        write: None,
+                        observed: None,
+                    }))
+                    .is_ok());
+                let rollback = sql.await?;
+                assert_eq!(rollback.status, 400);
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&rollback.body)?,
+                    json!({"error":"duplicate key","outcome":"not_committed"})
+                );
+
+                let mut snapshot =
+                    Box::pin(post(json!({"engine":"pglite","maintenance":"snapshot"})));
+                assert!(futures_util::poll!(&mut snapshot).is_pending());
+                let Work::Control(control) = receiver.try_recv()? else {
+                    bail!("expected a snapshot request")
+                };
+                drop(control.reply);
+                let lost = snapshot.await?;
+                assert_eq!(lost.status, 400);
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&lost.body)?,
+                    json!({"error":"PostgreSQL maintenance outcome unknown"})
+                );
+                anyhow::Ok(())
+            })
+            .await;
+        domain.shutdown().await;
+        check?
+    }
+
     #[tokio::test]
     async fn postgres_deadline_only_withdraws_unclaimed_work() -> Result<()> {
         let domain = asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
         let check = domain
             .run(async {
-                let (queue, mut receiver) = mpsc::channel(CAPACITY);
-                let client = Client {
-                    queue,
-                    proof: Arc::new(Proof {
-                        metrics: Arc::default(),
-                        limits: Default::default(),
-                        ticket: Arc::default(),
-                        replication: None,
-                        peer: Mutex::default(),
-                        changed: Default::default(),
-                        admission: Arc::default(),
-                        stopped: AtomicBool::new(false),
-                    }),
-                };
+                let (client, mut receiver) = test_client();
                 let now = asyncrt::mono_ms();
                 let held = (0..CAPACITY)
                     .map(|_| client.proof.admission.reserve(now).unwrap())

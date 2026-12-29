@@ -59,10 +59,18 @@ impl Client {
         let started = crate::asyncrt::mono_ms();
         let command = match operator_command(method, body) {
             Ok(Operator::Maintain(action)) => {
-                return Ok(sql::operator::response(self.operate(&action).await))
+                // A lost maintenance reply can follow a completed snapshot.
+                let result = self
+                    .operate(&action)
+                    .await
+                    .map_err(|error| crate::refusal::body(error.to_string(), false));
+                return Ok(sql::operator::response(result));
             }
             Ok(Operator::Sql(command)) => command,
-            Err(error) => return Ok(sql::operator::response(Err(error))),
+            Err(error) => {
+                let refusal = crate::refusal::body(error.to_string(), true);
+                return Ok(sql::operator::response(Err(refusal)));
+            }
         };
         let answer = self.submit(command, None).await?;
         let result = match answer.result {
@@ -77,7 +85,8 @@ impl Client {
                 )
             }
             Outcome::History(names) => Ok(json!({"names":names})),
-            Outcome::Refused { message, .. } => Err(anyhow::anyhow!(message)),
+            // The helper proved rollback or refused before executing the SQL.
+            Outcome::Refused { message, .. } => Err(crate::refusal::body(message, true)),
             _ => bail!("invalid PostgreSQL operator outcome"),
         };
         let mut response = sql::operator::response(result);
