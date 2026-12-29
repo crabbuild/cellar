@@ -444,6 +444,7 @@ dependencies = [
  "hex",
  "hickory-proto",
  "http-body-util",
+ "httparse",
  "hyper",
  "hyper-util",
  "kvm-bindings",

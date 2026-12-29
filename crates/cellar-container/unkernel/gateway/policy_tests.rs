@@ -222,3 +222,16 @@ async fn rotating_aliases_are_scoped_bounded_and_expire() -> Result<()> {
     domain.shutdown().await;
     result?
 }
+
+#[test]
+fn inspected_routes_bind_protocol_and_name_to_receipts() -> Result<()> {
+    let target: SocketAddr = "192.0.2.2:8080".parse()?;
+    let name = "mirror.test";
+    let host = Gateway::default().allow_http_host(name, target)?;
+    let sni = Gateway::default().allow_tls_sni(name, target)?;
+    let raw = Gateway::default().allow_tcp(name, "192.0.2.2:8080".parse()?)?;
+    assert_ne!(host.fingerprint()?, sni.fingerprint()?);
+    assert_ne!(host.fingerprint()?, raw.fingerprint()?);
+    assert!(host.allow_tls_sni(name, target).is_err());
+    Ok(())
+}

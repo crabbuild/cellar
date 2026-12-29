@@ -1,7 +1,8 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! A single flat 9P2000.L export. Guest names never reach a host filesystem.
+//! A hierarchical 9P2000.L export. Guest names never reach a host filesystem.
 use super::share::{self, File, Files};
+use super::tree;
 use crate::Validation;
 use anyhow::{ensure, Result};
 use bytes::Bytes;
@@ -34,13 +35,7 @@ impl Input {
         let mut sorted = BTreeMap::new();
         let mut remaining = 64usize << 20;
         for (name, data) in files {
-            ensure!(
-                sorted.len() < 128
-                    && (1..=255).contains(&name.len())
-                    && !matches!(name.as_str(), "." | "..")
-                    && !name.contains(['/', '\0']),
-                Validation
-            );
+            ensure!(sorted.len() < 128 && tree::valid(&name), Validation);
             remaining = remaining.checked_sub(data.len()).ok_or(Validation)?;
             ensure!(sorted.insert(name, data).is_none(), Validation);
         }
@@ -53,12 +48,13 @@ impl Input {
             digest.update(contents);
         }
         Ok(Self {
-            files: Arc::new(Mutex::new(
+            files: Arc::new(Mutex::new(tree::build(
                 sorted
                     .into_iter()
                     .map(|(n, b)| (n, File::Frozen(b)))
                     .collect(),
-            )),
+                true,
+            )?)),
             writable: false,
             create: false,
             live: false,
@@ -68,18 +64,18 @@ impl Input {
 
     pub(in crate::unkernel) fn private(files: Vec<(String, Vec<u8>)>) -> Result<Self> {
         let mut budget = share::MAX;
-        ensure!(files.len() <= 128, Validation);
-        for (name, bytes) in &files {
-            ensure!(share::valid(name), Validation);
+        let mut entries = Vec::new();
+        for (name, bytes) in files {
             budget = budget.checked_sub(bytes.len()).ok_or(Validation)?;
+            if let Some(dir) = name.strip_suffix('/') {
+                ensure!(bytes.is_empty(), Validation);
+                entries.push((dir.to_string(), File::Directory));
+            } else {
+                entries.push((name, File::Private(bytes)));
+            }
         }
         Ok(Self {
-            files: Arc::new(Mutex::new(
-                files
-                    .into_iter()
-                    .map(|(name, b)| (name, File::Private(b)))
-                    .collect(),
-            )),
+            files: Arc::new(Mutex::new(tree::build(entries, false)?)),
             writable: true,
             create: true,
             live: false,
@@ -107,7 +103,9 @@ impl Input {
         let mut files = self.files.lock().unwrap();
         std::mem::take(&mut *files)
             .into_iter()
+            .filter(|(name, _)| !name.is_empty())
             .map(|(name, file)| match file {
+                File::Directory => Ok((format!("{name}/"), Vec::new())),
                 File::Private(data) => Ok((name, data)),
                 _ => anyhow::bail!(Validation),
             })
@@ -159,8 +157,8 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn qid(out: &mut Vec<u8>, id: usize) {
-    out.push(if id == ROOT { 0x80 } else { 0 });
+fn qid(out: &mut Vec<u8>, id: usize, dir: bool) {
+    out.push(if dir { 0x80 } else { 0 });
     out.extend(0u32.to_le_bytes());
     out.extend((id as u64 + 1).to_le_bytes());
 }
@@ -250,7 +248,7 @@ impl Server {
                     return Err(NOT_FOUND);
                 }
                 self.bind(fid, ROOT)?;
-                qid(out, ROOT);
+                qid(out, ROOT, true);
                 return Ok(());
             }
             108 => return Ok(()), // No outstanding operations to flush.
@@ -261,36 +259,42 @@ impl Server {
         let directory = self.input.files.clone();
         let mut files = directory.lock().unwrap();
         let writable = self.input.writable;
+        let dir = tree::is_dir(&files, id);
         match kind {
             110 => {
                 // Twalk
                 let next = input.word()?;
                 let n = input.short()?;
-                let destination = match n {
-                    0 => id,
-                    1 if id == ROOT => {
-                        let name = input.text()?;
-                        files
-                            .iter()
-                            .position(|entry| entry.0 == name)
-                            .ok_or(NOT_FOUND)?
-                            + 1
-                    }
-                    _ => return Err(NOT_FOUND),
-                };
-                if next == fid {
-                    self.fids.insert(fid, destination);
-                } else {
-                    self.bind(next, destination)?;
+                if n > 16 {
+                    return Err(INVALID);
                 }
+                let mut dest = id;
+                let start = out.len();
                 out.extend(n.to_le_bytes());
-                if n > 0 {
-                    qid(out, destination);
+                for walked in 0..n {
+                    let name = input.text()?;
+                    match tree::walk(&files, dest, name) {
+                        Ok(child) => dest = child,
+                        Err(e) if walked == 0 => return Err(e),
+                        Err(_) => {
+                            out[start..start + 2].copy_from_slice(&walked.to_le_bytes());
+                            return Ok(());
+                        }
+                    }
+                    qid(out, dest, tree::is_dir(&files, dest));
+                }
+                if !input.0.is_empty() {
+                    return Err(INVALID);
+                }
+                if next == fid {
+                    self.fids.insert(fid, dest);
+                } else {
+                    self.bind(next, dest)?;
                 }
             }
             24 => {
                 // Tgetattr, Linux basic attributes
-                let (mode, len) = if id == ROOT {
+                let (mode, len) = if dir {
                     (
                         if self.input.create {
                             0o40700u32
@@ -306,7 +310,7 @@ impl Server {
                     )
                 };
                 out.extend(0x7ffu64.to_le_bytes());
-                qid(out, id);
+                qid(out, id, dir);
                 for v in [mode, 0, 0] {
                     out.extend(v.to_le_bytes());
                 }
@@ -333,44 +337,76 @@ impl Server {
             12 => {
                 // Tlopen
                 let flags = input.word()?;
-                if flags & (3 | 0o100 | 0o1000 | 0o2000) != 0 && (!writable || id == ROOT) {
+                if flags & (3 | 0o100 | 0o1000 | 0o2000) != 0 && (!writable || dir) {
                     return Err(READ_ONLY);
                 }
                 if flags & 0o1000 != 0 {
                     share::change(&mut files, id - 1, 0, None).map_err(|_| 5u32)?;
                 }
-                qid(out, id);
+                qid(out, id, dir);
                 out.extend(0u32.to_le_bytes());
             }
-            116 if id != ROOT => {
+            116 if !dir => {
                 // Tread
                 let (offset, count) = input.range(self.limit)?;
                 let bytes = files[id - 1].1.read(offset, count).map_err(|_| 5u32)?;
                 out.extend((bytes.len() as u32).to_le_bytes());
                 out.extend(bytes);
             }
-            14 if self.input.create && id == ROOT => {
+            14 if self.input.create && dir => {
                 // Tlcreate creates a regular file and retargets this fid.
                 let name = input.text()?;
                 let _flags = input.word()?;
                 let mode = input.word()?;
                 let _gid = input.word()?;
-                if !share::valid(name)
-                    || files.len() >= 128
-                    || !input.0.is_empty()
-                    || mode & 0o170000 != 0 && mode & 0o170000 != 0o100000
-                {
+                if !input.0.is_empty() || mode & 0o170000 != 0 && mode & 0o170000 != 0o100000 {
                     return Err(INVALID);
                 }
-                if files.iter().any(|(n, _)| n == name) {
-                    return Err(17);
-                }
-                files.push((name.to_owned(), File::Private(Vec::new())));
-                self.fids.insert(fid, files.len());
-                qid(out, files.len());
+                let child = tree::create(&mut files, id, name, false)?;
+                self.fids.insert(fid, child);
+                qid(out, child, false);
                 out.extend(0u32.to_le_bytes());
             }
-            118 if writable && id != ROOT => {
+            72 if self.input.create && dir => {
+                let name = input.text()?;
+                input.take(8)?;
+                if !input.0.is_empty() {
+                    return Err(INVALID);
+                }
+                let child = tree::create(&mut files, id, name, true)?;
+                qid(out, child, true);
+            }
+            20 | 74 if self.input.create => {
+                let source = if kind == 74 {
+                    let name = input.text()?;
+                    if !share::valid(name) {
+                        return Err(INVALID);
+                    }
+                    tree::walk(&files, id, name)?
+                } else {
+                    id
+                };
+                let target = *self.fids.get(&input.word()?).ok_or(NOT_FOUND)?;
+                let name = input.text()?;
+                if !input.0.is_empty() {
+                    return Err(INVALID);
+                }
+                tree::rename(&mut files, source, target, name)?;
+            }
+            76 if self.input.create && dir => {
+                let name = input.text()?;
+                let flags = input.word()?;
+                if !share::valid(name) || flags & !0x200 != 0 || !input.0.is_empty() {
+                    return Err(INVALID);
+                }
+                let child = tree::walk(&files, id, name)?;
+                tree::unlink(&mut files, child, flags != 0)?;
+            }
+            122 if self.input.create => {
+                self.fids.remove(&fid);
+                tree::unlink(&mut files, id, dir)?;
+            }
+            118 if writable && !dir => {
                 let (offset, count) = input.range(self.limit)?;
                 if input.0.len() != count {
                     return Err(INVALID);
@@ -378,7 +414,7 @@ impl Server {
                 share::change(&mut files, id - 1, offset, Some(input.0)).map_err(|_| 28u32)?;
                 out.extend((count as u32).to_le_bytes());
             }
-            26 if writable && id != ROOT => {
+            26 if writable && !dir => {
                 // Tsetattr. Support size and the accompanying kernel time hints.
                 let mask = input.word()?;
                 input.take(12)?;
@@ -395,21 +431,25 @@ impl Server {
                 )
                 .map_err(|_| 28u32)?;
             }
-            50 if writable && id != ROOT => {
+            50 if writable && !dir => {
                 input.word()?;
                 files[id - 1].1.sync().map_err(|_| 5u32)?;
             }
-            40 if id == ROOT => {
+            40 if dir => {
                 // Treaddir
                 let (offset, count) = input.range(self.limit)?;
                 let mut entries = Vec::new();
-                for (i, (name, _)) in files.iter().enumerate().skip(offset) {
+                for i in offset..files.len() {
+                    let Some(name) = tree::entry(&files, id, i)? else {
+                        continue;
+                    };
                     if entries.len() + 24 + name.len() > count {
                         break;
                     }
-                    qid(&mut entries, i + 1);
+                    let folder = tree::is_dir(&files, i + 1);
+                    qid(&mut entries, i + 1, folder);
                     entries.extend((i as u64 + 1).to_le_bytes());
-                    entries.push(8); // DT_REG
+                    entries.push(if folder { 4 } else { 8 });
                     entries.extend((name.len() as u16).to_le_bytes());
                     entries.extend(name.as_bytes());
                 }

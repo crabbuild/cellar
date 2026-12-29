@@ -17,7 +17,7 @@ path = "lib.rs"
 unkernel = ["tokio/process"]
 unkernel-kvm = ["unkernel-wasmtime", "dep:wasmkernel-lane", "dep:kvm-bindings", "dep:kvm-ioctls"]
 unkernel-hvf = ["unkernel-wasmtime", "dep:wasmkernel-lane"]
-unkernel-wasmtime = ["tokio/process", "dep:tempfile", "dep:smoltcp", "dep:hickory-proto", "dep:ring", "dep:flate2", "dep:wasmtime", "wasmtime/cache", "dep:wasmparser", "dep:wasm-encoder"]
+unkernel-wasmtime = ["tokio/process", "dep:tempfile", "dep:smoltcp", "dep:httparse", "dep:hickory-proto", "dep:ring", "dep:flate2", "dep:wasmtime", "wasmtime/cache", "dep:wasmparser", "dep:wasm-encoder"]
 unkernel-component = ["unkernel-wasmtime", "wasmtime/component-model"]
 unkernel-component-probe = ["unkernel-component", "wasmtime/wat"]
 
@@ -37,6 +37,7 @@ chrono.workspace = true
 sha1.workspace = true
 sha2.workspace = true
 subtle.workspace = true
+httparse = { workspace = true, optional = true }
 rustls.workspace = true
 tokio-rustls.workspace = true
 tokio-util.workspace = true

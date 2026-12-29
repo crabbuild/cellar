@@ -1,6 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Flat, bounded 9P files. Host grants pin descriptors at setup. No guest
+//! Bounded 9P files. Host grants pin descriptors at setup. No guest
 //! operation resolves a host pathname or opens an additional host file.
 use crate::Validation;
 use anyhow::{ensure, Result};
@@ -8,6 +8,7 @@ use bytes::Bytes;
 use std::io;
 
 pub(super) enum File {
+    Directory,
     Frozen(Bytes),
     Private(Vec<u8>),
     #[cfg(unix)]
@@ -25,6 +26,7 @@ pub(super) fn valid(name: &str) -> bool {
 impl File {
     pub fn len(&self) -> io::Result<usize> {
         Ok(match self {
+            Self::Directory => 0,
             Self::Frozen(b) => b.len(),
             Self::Private(b) => b.len(),
             #[cfg(unix)]
@@ -45,6 +47,7 @@ impl File {
             return Ok(Vec::new());
         }
         Ok(match self {
+            Self::Directory => return Err(io::ErrorKind::InvalidInput.into()),
             Self::Frozen(b) => b[offset..offset + n].to_vec(),
             Self::Private(b) => b[offset..offset + n].to_vec(),
             #[cfg(unix)]
@@ -102,7 +105,7 @@ pub(super) fn change(
                 f.set_len(new as u64)?;
             }
         }
-        File::Frozen(_) => anyhow::bail!(Validation),
+        File::Directory | File::Frozen(_) => anyhow::bail!(Validation),
     }
     Ok(())
 }

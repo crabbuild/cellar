@@ -24,6 +24,7 @@ pub(super) use memory::Memory;
 mod port;
 mod rewrite;
 mod share;
+mod tree;
 mod tty;
 mod vsock;
 
