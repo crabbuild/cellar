@@ -12,7 +12,8 @@
     "application_version": "v1",
     "cells": [
       "Counter",
-      "OtherCounter"
+      "OtherCounter",
+      "Cart"
     ],
     "bindings": [
       {
@@ -29,6 +30,11 @@
         "type": "durable_object_namespace",
         "name": "OTHER_COUNTERS",
         "class_name": "OtherCounter"
+      },
+      {
+        "type": "durable_object_namespace",
+        "name": "CARTS",
+        "class_name": "Cart"
       }
     ]
   }

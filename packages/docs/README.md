@@ -63,10 +63,10 @@ port 3000. Restart it after changes to imported guides or the content inventory.
   an accessible, zoomable SVG in [diagrams.ts](content/diagrams.ts).
 - Describe component groups and directed connections in
   [systems.ts](content/systems.ts). The SVG and the text alternative share
-  an ordered list of steps. Put the decision or condition in the step text.
-  Show the diagram first at every screen size. Use the compact layout when
-  available and allow horizontal scrolling to keep labels at least 12 pixels
-  tall. Readers can choose **Read as text** on each diagram.
+  ordered steps. Put decisions and conditions in the step text.
+- Show the diagram first at every screen size and offer **Read as text**.
+  Use the compact layout when available. Allow horizontal scrolling to keep
+  labels at least 12 pixels tall.
 - Use [the explorer](components/explorer.tsx) and
   [the offline flow definitions](../../tools/docs/build.py) for lifecycle
   diagrams with failure branches. Keep failure assumptions visible.
@@ -90,16 +90,16 @@ diagrams, guide and source examples in reading order. Derive both
 [outlines](components/outline.tsx) from that order. Keep each target in the
 static document so readers can follow links without JavaScript.
 
-Choose the opening for the reader's task. Lead a project with setup and
-prerequisites, a primitive with its SDK exercise, and a comparison with its
-table. Keep architecture diagrams up front. Reference search and operational
-checklists use the guide's second-level headings. Give them descriptive names.
+- Open projects with setup, primitives with an SDK exercise, comparisons
+  with a table and architecture guides with a diagram.
+- Give second-level headings descriptive names. Reference search and
+  operational checklists use these headings.
 
-The homepage and docs navigation share [three stages](lib/model.ts).
-[Collection paths](content/paths.ts) link to guides and their examples.
-[Practice questions](content/checkpoints.ts) connect a topic to a specific
-experiment. [Reference and example diagrams](content/reading-flows.ts) use
-the same SVG viewer as architecture guides.
+The homepage and docs share [three stages](lib/model.ts).
+[Collection paths](content/paths.ts) link guides to examples.
+[Practice questions](content/checkpoints.ts) suggest experiments.
+[Reference and example diagrams](content/reading-flows.ts) share the
+architecture guides’ SVG viewer.
 
 The order, placement and limit diagrams have [dedicated layouts](scripts/feature-flows.ts).
 Keep labels and connections in the flow definitions. The generator checks the
@@ -119,6 +119,9 @@ Picking a binding or destination updates the same route as the keyboard controls
 The [homepage walkthrough](content/home.ts) runs simulations in the browser.
 It sends no requests to a live fleet.
 
+- The [cart simulation](components/cart-demo.tsx) follows Maya’s cart (42)
+  and Leo’s (43). The handlers and restart commands use the
+  [bindings project](../../examples/bindings/README.md#shopping-cart) in four languages.
 - [Alarms and WebSockets](components/home-work.tsx) follow the
   [alarm handler](../../examples/alarm/main.rs) and
   [streaming client](../../examples/streaming/check.mjs).

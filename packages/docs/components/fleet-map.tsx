@@ -88,8 +88,8 @@ function Placement({
           log.
         </p>
         <p>
-          Select a cart and follow its write. The two carts share a log and keep
-          separate SQLite databases.
+          Follow a write to Maya’s cart (42) or Leo’s (43). Both use the same
+          group log, but each keeps its own SQLite database.
         </p>
         <Link
           prefetch={false}

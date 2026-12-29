@@ -10,7 +10,7 @@ import { exercises } from "../content/exercises.ts";
 import { readExcerpt, panels } from "../scripts/code.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { languages } from "../content/languages.ts";
+import { cartSteps, languages } from "../content/languages.ts";
 import { projectCommands, quickstarts } from "../scripts/quickstarts.ts";
 import { entries } from "../scripts/inventory.ts";
 import { primitives } from "../content/primitives.ts";
@@ -240,6 +240,24 @@ test("each homepage language has matching handlers, primitives and a runnable pr
   languages.forEach(({ name, project, syntax }, index) => {
     const handler = handlers[index];
     assert.equal(handler.language, syntax);
+    const guide = entries.find((e) => e.slug === "examples/bindings")!;
+    const steps = cartSteps(languages[index], commands[index]);
+    for (const [, command] of steps) {
+      assert.ok(guide.md.includes(command));
+      assert.equal(spawnSync("sh", ["-n"], { input: command }).status, 0);
+    }
+    for (const [slug, pattern] of [
+      ["examples/bindings", /items/],
+      ["primitives/cells", /namespace|CARTS/],
+    ] as const) {
+      const cart = samples(slug).find(
+        (sample) => sample.label === "Cart · " + name,
+      );
+      assert.ok(cart);
+      assert.equal(cart.language, syntax);
+      assert.match(cart.code, pattern);
+      assert.doesNotMatch(cart.code, /counter/i);
+    }
     assert.equal(
       samples("languages/" + name.toLowerCase())[0].language,
       syntax,
@@ -256,6 +274,13 @@ test("each homepage language has matching handlers, primitives and a runnable pr
     }
     const file = "examples/bindings/project-" + project + ".json";
     const config = JSON.parse(readFileSync("../../" + file, "utf8"));
+    assert.ok(config.primary.cells.includes("Cart"));
+    assert.ok(
+      config.primary.bindings.some(
+        (b: { name: string; class_name: string }) =>
+          b.name === "CARTS" && b.class_name === "Cart",
+      ),
+    );
     assert.ok(commands[index].includes("dev " + file + " --no-watch"));
     const syntaxCheck = spawnSync("sh", ["-n"], {
       input: commands[index],

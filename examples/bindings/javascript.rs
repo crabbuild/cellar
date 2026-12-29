@@ -10,7 +10,8 @@ fn main() -> Result<()> {
         Source::new(include_str!("app.bundle.js"), "app.ts")
             .events([EventKind::Fetch])
             .cell_events("Counter", [EventKind::Fetch])
-            .cell_events("OtherCounter", [EventKind::Fetch]),
+            .cell_events("OtherCounter", [EventKind::Fetch])
+            .cell_events("Cart", [EventKind::Fetch]),
         |application| {
             let stop = application.clone();
             Host::fleet()

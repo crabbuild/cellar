@@ -82,7 +82,7 @@ const examples = [
   ["websocket", "WebSockets", "Accept a socket", Cable],
   ["event-stream", "Events", "Define a stream event", Radio],
   ["filesystem", "Files", "Append to a file", FileStack],
-  ["cells", "Cells", "Route a request", Route],
+  ["cells", "Cells", "Route a cart request", Route],
   ["streams", "Streaming", "Send live updates", Radio],
 ] as const;
 const icons = {
@@ -93,7 +93,7 @@ const icons = {
 };
 
 export default function Home() {
-  const handlers = getArticle("languages").panels;
+  const handlers = getArticle("examples/bindings").panels;
   const alarm = getArticle("primitives/alarms").panels.find(
     (p) => p.label === "Handle",
   );
@@ -123,7 +123,7 @@ export default function Home() {
             <Link
               prefetch={false}
               className="button primary-btn"
-              href="/docs/start/quickstart/"
+              href="#quickstart"
             >
               Get started <ArrowRight size={17} />
             </Link>
@@ -204,32 +204,40 @@ export default function Home() {
         <HomeExamples
           anchor="example-code"
           panels={languages.map(({ name, syntax, runtime }) => {
-            const panel = handlers.find((p) => p.language === syntax);
-            if (!panel) throw Error("Missing " + name + " counter");
+            const index = handlers.findIndex(
+              (p) => p.label === "Cart · " + name && p.language === syntax,
+            );
+            const panel = handlers[index];
+            if (!panel) throw Error("Missing " + name + " cart handler");
             const Icon = icons[name];
             return {
               ...panel,
+              label: name,
               detail: runtime,
               icon: <Icon size={21} />,
-              guide: href("languages/" + name.toLowerCase()),
+              guide: href("examples/bindings") + "#example-code-" + index,
             };
           })}
           more={
             <Link
               prefetch={false}
-              href="/docs/languages/"
+              href="/docs/examples/bindings/#shopping-cart"
               className="text-link"
             >
-              Compare the handlers <ArrowRight size={16} />
+              Explore the cart routes <ArrowRight size={16} />
             </Link>
           }
         >
           <span className="eyebrow">Handlers</span>
-          <h2 id="handlers-title">Write a cell handler.</h2>
+          <h2 id="handlers-title">Write a cart handler.</h2>
           <p>
-            Try the same idea with a counter. Requests for the same name share a
-            count. Rust updates it in one transaction. The other handlers check
-            for changes before saving.
+            When Maya taps “Add book”, <code>POST /carts/42/book</code> reaches{" "}
+            <code>Cart/42</code>. The handler updates the book quantity and
+            leaves the mugs alone.
+          </p>
+          <p>
+            Rust reads and writes in one transaction. Python, TypeScript and
+            JavaScript check the cart’s previous contents before saving.
           </p>
         </HomeExamples>
       </section>
@@ -238,18 +246,19 @@ export default function Home() {
         <div className="wrap start-panel">
           <div>
             <span className="eyebrow">Quickstart</span>
-            <h2 id="start-title">Run the counter locally.</h2>
+            <h2 id="start-title">Run the cart locally.</h2>
             <p>
-              Write to alpha. Stop the server with Ctrl-C, then repeat the first
-              command block. Read through the alias to see what SQLite kept.
+              Try the two carts on your machine. After adding a book, stop the
+              server with Ctrl-C. Run the first block again in the same
+              directory, then read Maya’s cart.
             </p>
             <LanguagePicker anchor="quickstart" />
             <Link
               prefetch={false}
               className="text-link"
-              href="/docs/examples/bindings/"
+              href="/docs/examples/bindings/#shopping-cart"
             >
-              Follow the bindings guide <ArrowRight size={16} />
+              Open the cart guide <ArrowRight size={16} />
             </Link>
           </div>
           <IntroCode commands={bindingCommands} />
@@ -259,19 +268,29 @@ export default function Home() {
       <section id="recipes" aria-labelledby="recipes-title">
         <HomeExamples
           anchor="recipe"
+          initialTask={examples.findIndex(([id]) => id === "cells")}
           panels={examples.map(([id, label, detail, Icon]) => {
             const slug = "primitives/" + id;
-            const panels = getArticle(slug).panels;
+            const panels = getArticle(slug)
+              .panels.map((panel, i) => ({
+                ...panel,
+                guide: href(slug) + "#example-code-" + i,
+              }))
+              .filter(
+                (panel) => id !== "cells" || panel.label.startsWith("Cart · "),
+              );
             return {
               ...panels[0],
               label,
               detail,
               icon: <Icon size={21} />,
-              guide: href(slug) + "#try-it-locally",
+              guide:
+                id === "cells"
+                  ? panels[0].guide
+                  : href(slug) + "#try-it-locally",
               variants: panels
-                .map((p, i) => ({
+                .map((p) => ({
                   ...p,
-                  guide: href(slug) + "#example-code-" + i,
                   detail: id === "websocket" ? "Echo a message" : detail,
                 }))
                 .filter((p) => ["js", "ts", "python"].includes(p.language)),
@@ -290,8 +309,8 @@ export default function Home() {
           <span className="eyebrow">Primitives</span>
           <h2 id="recipes-title">What can a cell do?</h2>
           <p>
-            Choose a task to see the code for your language. Each example links
-            to a runnable project.
+            Start with the cart route. Then explore building blocks for
+            reminders, checkout and live updates in separate runnable examples.
           </p>
         </HomeExamples>
       </section>
@@ -303,8 +322,9 @@ export default function Home() {
           <span className="eyebrow">Multi-Raft</span>
           <h2 id="fleet-title">How does a fleet fail over?</h2>
           <p>
-            Groups share servers, but each elects its own leader. Turn off A and
-            B to see which groups still have the two votes needed to commit.
+            Maya’s and Leo’s carts belong to the same group. Each group elects
+            its own leader. Turn off A and B to see which groups can still
+            commit.
           </p>
           <Link
             className="text-link"
