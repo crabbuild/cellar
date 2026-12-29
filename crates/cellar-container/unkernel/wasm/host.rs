@@ -158,7 +158,7 @@ impl Host {
         Ok(())
     }
 
-    fn service(&mut self, m: &SharedMemory, wait: Duration) -> Result<()> {
+    pub(super) fn service(&mut self, m: &SharedMemory, wait: Duration) -> Result<()> {
         ensure!(!self.stop.is_cancelled(), "stopped");
         let wait = if self.port.is_some() {
             wait.min(Duration::from_millis(5))
@@ -209,6 +209,18 @@ impl Host {
             return self.data.as_ref().map(super::block::Device::Data);
         }
         None
+    }
+
+    pub(super) fn clock_time_get(&mut self, m: &SharedMemory, clock: u32, out: u32) -> Result<()> {
+        if self.bus.active() {
+            self.service(m, Duration::ZERO)?;
+        }
+        super::dirty::write(
+            m,
+            self.dirty.as_ref(),
+            out as usize,
+            &self.now(clock).to_le_bytes(),
+        )
     }
 
     pub fn call(&mut self, op: &str, m: &SharedMemory, args: &[Val]) -> Result<i32> {
@@ -340,12 +352,6 @@ impl Host {
                     buf += arg.len();
                 }
             }
-            "clock_time_get" => {
-                if self.bus.active() {
-                    self.service(m, Duration::ZERO)?;
-                }
-                put(m, a(2), &self.now(a(0) as u32).to_le_bytes())?;
-            }
             "random_get" => {
                 ensure!(a(1) <= 65536, "random buffer too large");
                 let mut bytes = vec![0; a(1)];
@@ -434,7 +440,6 @@ impl Host {
                 }
                 put(m, a(3), &count.to_le_bytes())?;
             }
-            "sched_yield" => self.service(m, Duration::ZERO)?,
             "proc_exit" => anyhow::bail!("kernel exited with status {}", a(0)),
             _ => anyhow::bail!("unsupported kernel import {op}"),
         }

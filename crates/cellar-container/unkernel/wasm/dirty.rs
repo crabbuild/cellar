@@ -231,14 +231,20 @@ pub(super) fn instrument(
             } else {
                 LocalGet(addr).encode(&mut out);
             }
+            // For a paired mark, split the static displacement into pages and
+            // a remainder. If the remainder plus the last byte fits in one page,
+            // even an unaligned base can reach only those two flags. Fold the
+            // pages into the flag store itself, leaving the original store intact.
+            // A larger remainder could reach a third page. Keep the exact add then.
+            let fold = pair && (arg.offset & ((1 << SHIFT) - 1)) + (last as u64) < (1 << SHIFT);
             let offset = (arg.offset as i32).wrapping_add(extra);
-            if offset != 0 {
+            if !fold && offset != 0 {
                 I32Const(offset).encode(&mut out);
                 I32Add.encode(&mut out);
             }
             let flag = MemArg {
                 align: 0,
-                offset: 0,
+                offset: if fold { arg.offset >> SHIFT } else { 0 },
                 target: MemArgTarget::Memory(1),
                 ordering: None,
             };
