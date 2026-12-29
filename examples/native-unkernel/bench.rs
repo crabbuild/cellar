@@ -24,6 +24,9 @@ use std::{
 
 const MEMORY_MIB: u32 = 96;
 
+// Cross the 64 KiB boundary with non-text input and a partial final frame.
+const CHECK_BYTES: usize = 65536 + 17;
+
 struct Probe {
     adapter: Adapter,
     compute: Arc<Unkernel>,
@@ -47,6 +50,26 @@ impl Cell for Probe {
             let Invocation::Fetch(request) = event else {
                 return Ok(Output::Done);
             };
+            if request.method == "OPTIONS" {
+                let template = self
+                    .template
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .context("template unavailable")?;
+                let data: Vec<u8> = (0..CHECK_BYTES).map(|n| (n ^ (n >> 8)) as u8).collect();
+                let job = Job::new(["sh", "-ec", "test ! -e /tmp/prior; touch /tmp/prior; gzip -c /tmp/check >/tmp/out.gz; gzip -dc /tmp/out.gz"])
+                    .file("/tmp/check", data.clone())
+                    .max_output_bytes(CHECK_BYTES + 1024);
+                let result = self.compute.run_prepared(&context, &template, job).await?;
+                ensure!(
+                    result.exit_code == 0 && result.stdout == data && result.stderr.is_empty(),
+                    "prepared gzip round trip or sibling isolation failed"
+                );
+                return Ok(Output::Http(
+                    Response::from_json(&CHECK_BYTES)?.into_http(&context)?,
+                ));
+            }
             if matches!(request.method.as_str(), "PUT" | "PATCH") {
                 let start = cellar::asyncrt::instant();
                 let (retained_bytes, boot_us) = if request.method == "PUT" {
@@ -233,7 +256,8 @@ fn rss_after_trim() -> Result<Option<u64>> {
 }
 
 // All cycles share the original process entry and first completed batch.
-struct Startup {
+struct Campaign {
+    verify_io: bool,
     entry: Instant,
     first_batch_us: Option<u64>,
 }
@@ -244,7 +268,7 @@ async fn measure(
     names: &[String],
     rounds: usize,
     repeats: usize,
-    startup: &mut Startup,
+    campaign: &mut Campaign,
     templates: bool,
 ) -> Result<Value> {
     let mut boot = Samples::default();
@@ -255,8 +279,8 @@ async fn measure(
         ensure!(provider.active_guests() == 0);
         let before = rss()?;
         wave(host, names, "POST", &mut cold, &mut boot).await?;
-        if startup.first_batch_us.is_none() {
-            startup.first_batch_us = Some(micros(startup.entry.elapsed()));
+        if campaign.first_batch_us.is_none() {
+            campaign.first_batch_us = Some(micros(campaign.entry.elapsed()));
         }
         ensure!(provider.active_guests() == names.len());
         let ready = rss()?;
@@ -292,6 +316,25 @@ async fn measure(
             ensure!(provider.retained_template_bytes() == retained);
             ensure!(provider.active_guests() == 0);
         }
+        // Keep compatibility work out of the timed uname samples. Two
+        // restores must each see a pristine filesystem from the same parent.
+        let mut verified = 0usize;
+        if campaign.verify_io {
+            for _ in 0..2 {
+                for result in join_all(
+                    names
+                        .iter()
+                        .map(|name| host.call(name, "OPTIONS", Default::default())),
+                )
+                .await
+                {
+                    ensure!(result? == json!(CHECK_BYTES), "missing compatibility check");
+                    verified += 1;
+                }
+                ensure!(provider.retained_template_bytes() == retained);
+                ensure!(provider.active_guests() == 0);
+            }
+        }
         let retired = rss()?;
         for name in names {
             host.call(name, "DELETE", Default::default()).await?;
@@ -301,6 +344,7 @@ async fn measure(
         ensure!(startup.0.len() == names.len() * rounds);
         json!({
             "startup_us":startup.summary()?,
+            "verified_roundtrips":verified,
             "retained_bytes":setup.retained_bytes,
             "provider_bytes":{"saved":retained,"invalidated":invalidated},
             "setup":setup.summary()?,
@@ -312,7 +356,7 @@ async fn measure(
     };
     let under = cold.request.0.iter().filter(|&&us| us < 1_000_000).count();
     Ok(json!({
-        "first_batch_from_main_us":startup.first_batch_us,
+        "first_batch_from_main_us":campaign.first_batch_us,
         "boot_us":boot.summary()?,
         "cold_request_under_1s":under,
         "cold": cold.summary()?,
@@ -416,7 +460,8 @@ fn main() -> Result<()> {
         let host_us = micros(host_start.elapsed());
         let result = async {
             let start = Instant::now();
-            let mut startup = Startup {
+            let mut campaign = Campaign {
+                verify_io: seconds != 0,
                 entry,
                 first_batch_us: None,
             };
@@ -425,6 +470,7 @@ fn main() -> Result<()> {
             let mut high_water = 0;
             let mut samples = Vec::new();
             let mut next_minute = 0;
+            let mut verified = 0u64;
             loop {
                 let report = measure(
                     &host,
@@ -432,10 +478,17 @@ fn main() -> Result<()> {
                     &names,
                     rounds,
                     repeats,
-                    &mut startup,
+                    &mut campaign,
                     templates,
                 )
                 .await?;
+                if seconds != 0 {
+                    let count = report["prepared"]["verified_roundtrips"]
+                        .as_u64()
+                        .context("missing round trips")?;
+                    ensure!(count == 2 * names.len() as u64);
+                    verified += count;
+                }
                 cycles += 1;
                 let settled = rss()?;
                 if cycles == 1 {
@@ -478,6 +531,7 @@ fn main() -> Result<()> {
                     let trimmed = rss_after_trim()?;
                     let soak = json!({
                         "cycles":cycles,"elapsed_us":micros(elapsed),
+                        "verified_roundtrips":verified,"payload_bytes":CHECK_BYTES,
                         "first_settled_rss":first_rss,"last_settled_rss":settled,
                         "max_settled_rss":high_water,
                         "samples":samples,"rss_after_trim":trimmed,
