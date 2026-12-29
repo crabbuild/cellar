@@ -103,13 +103,23 @@ impl Input {
         names: &[String],
         writable: bool,
     ) -> Result<Self> {
-        Ok(Self {
-            files: Arc::new(Mutex::new(share::grant(root, names, writable)?)),
+        Ok(Self::pinned(share::grant(root, names, writable)?, writable))
+    }
+
+    #[cfg(unix)]
+    pub(in crate::unkernel) fn directory(root: &std::fs::File, writable: bool) -> Result<Self> {
+        Ok(Self::pinned(share::directory(root, writable)?, writable))
+    }
+
+    #[cfg(unix)]
+    fn pinned(files: Files, writable: bool) -> Self {
+        Self {
+            files: Arc::new(Mutex::new(files)),
             writable,
             create: false,
             live: true,
             digest: [0; 32],
-        })
+        }
     }
 
     pub(in crate::unkernel) fn contents(&self) -> Result<Vec<(String, Vec<u8>)>> {

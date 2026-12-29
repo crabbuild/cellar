@@ -734,3 +734,39 @@ fn private_write_handles_overlap_sparse_gaps_and_rejected_growth() -> Result<()>
     assert_eq!(*mode, 0o640);
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::disallowed_methods)] // Synchronous test fixture on the test thread.
+fn directory_mount_freezes_names_and_rejects_links_and_overflow() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = std::fs::File::open(tmp.path())?;
+    std::fs::create_dir_all(tmp.path().join("dir/empty"))?;
+    let leaf = tmp.path().join("dir/.leaf");
+    std::fs::write(&leaf, b"old")?;
+    let mount = Input::directory(&root, false)?;
+    assert!(mount.live && !mount.writable && !mount.create);
+    let moved = tmp.path().join("moved");
+    std::fs::rename(&leaf, &moved)?;
+    std::fs::write(&leaf, b"new")?;
+    let snapshot = mount.files.lock().unwrap();
+    assert_eq!(snapshot.len(), 3);
+    assert_eq!(snapshot[1].0, "dir/.leaf");
+    let mut bytes = Vec::new();
+    snapshot[1].1.read_into(0, 3, &mut bytes)?;
+    assert_eq!(bytes, b"old");
+    assert_eq!(snapshot[2].0, "dir/empty");
+    drop(snapshot);
+    let alias = tmp.path().join("link");
+    std::os::unix::fs::symlink("dir", &alias)?;
+    assert!(Input::directory(&root, true).is_err());
+    std::fs::remove_file(&alias)?;
+    std::fs::hard_link(&leaf, &alias)?;
+    assert!(Input::directory(&root, false).is_err());
+    std::fs::remove_file(&alias)?;
+    for i in 0..128 {
+        std::fs::write(tmp.path().join(i.to_string()), [])?;
+    }
+    assert!(Input::directory(&root, false).is_err());
+    Ok(())
+}

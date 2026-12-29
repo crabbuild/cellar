@@ -157,8 +157,8 @@ pub(super) fn change(
 #[cfg(unix)]
 pub(super) fn grant(root: &std::fs::File, names: &[String], writable: bool) -> Result<Files> {
     use nix::{
-        fcntl::{openat, AtFlags, OFlag},
-        sys::stat::{fstatat, Mode, SFlag},
+        fcntl::{openat, OFlag},
+        sys::stat::Mode,
     };
     use std::os::unix::fs::MetadataExt;
     let directory = root.metadata()?;
@@ -202,34 +202,94 @@ pub(super) fn grant(root: &std::fs::File, names: &[String], writable: bool) -> R
             }
             rest = tail;
         };
-        let before = fstatat(parent, rest, AtFlags::AT_SYMLINK_NOFOLLOW)?;
-        ensure!(
-            (SFlag::from_bits_truncate(before.st_mode) & SFlag::S_IFMT) == SFlag::S_IFREG
-                && before.st_nlink == 1
-                && i128::from(before.st_dev) == i128::from(directory.dev()),
-            Validation
-        );
-        let mode = if writable {
-            OFlag::O_RDWR
-        } else {
-            OFlag::O_RDONLY
-        };
-        let file = std::fs::File::from(openat(
-            parent,
-            rest,
-            mode | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
-            Mode::empty(),
-        )?);
-        let after = file.metadata()?;
-        ensure!(
-            after.is_file()
-                && i128::from(after.ino()) == i128::from(before.st_ino)
-                && after.dev() == directory.dev(),
-            Validation
-        );
-        let file = File::Live(file);
+        let file = pin(parent, rest, directory.dev(), writable)?;
         remaining = remaining.checked_sub(file.len()?).ok_or(Validation)?;
         files.push((name.clone(), file));
     }
     super::tree::build(files, true)
+}
+
+#[cfg(unix)]
+fn pin(parent: &std::fs::File, rest: &str, device: u64, writable: bool) -> Result<File> {
+    use nix::{
+        fcntl::{openat, AtFlags, OFlag},
+        sys::stat::{fstatat, Mode, SFlag},
+    };
+    use std::os::unix::fs::MetadataExt;
+    let before = fstatat(parent, rest, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+    ensure!(
+        (SFlag::from_bits_truncate(before.st_mode) & SFlag::S_IFMT) == SFlag::S_IFREG
+            && before.st_nlink == 1
+            && i128::from(before.st_dev) == i128::from(device),
+        Validation
+    );
+    let mode = if writable {
+        OFlag::O_RDWR
+    } else {
+        OFlag::O_RDONLY
+    };
+    let file = std::fs::File::from(openat(
+        parent,
+        rest,
+        mode | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?);
+    let after = file.metadata()?;
+    ensure!(
+        after.is_file()
+            && i128::from(after.ino()) == i128::from(before.st_ino)
+            && after.dev() == device,
+        Validation
+    );
+    Ok(File::Live(file))
+}
+
+// A directory grant is a fixed set of names. Pin each descriptor while
+// walking its parent, so neither later renames nor guest paths reopen it.
+#[cfg(unix)]
+pub(super) fn directory(root: &std::fs::File, writable: bool) -> Result<Files> {
+    use nix::{
+        dir::Dir,
+        fcntl::{openat, AtFlags, OFlag},
+        sys::stat::{fstatat, Mode, SFlag},
+    };
+    use std::os::unix::fs::MetadataExt;
+    let device = root.metadata()?.dev();
+    let mut remaining = MAX;
+    let mut files = Files::new();
+    let mut pending = vec![(String::new(), root.try_clone()?)];
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
+    while let Some((prefix, parent)) = pending.pop() {
+        // A fresh open file description leaves the caller's cursor alone.
+        let mut entries = Dir::openat(&parent, ".", flags, Mode::empty())?;
+        for item in entries.iter() {
+            let item = item?;
+            let name = item.file_name().to_str()?;
+            if matches!(name, "." | "..") {
+                continue;
+            }
+            ensure!(files.len() < MAX_ENTRIES && valid(name), Validation);
+            let path = format!("{prefix}{name}");
+            ensure!(super::tree::valid(&path), Validation);
+            let stat = fstatat(&parent, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+            if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT == SFlag::S_IFDIR {
+                let dir = std::fs::File::from(openat(&parent, name, flags, Mode::empty())?);
+                let actual = dir.metadata()?;
+                ensure!(
+                    actual.dev() == device
+                        && i128::from(stat.st_dev) == i128::from(device)
+                        && i128::from(actual.ino()) == i128::from(stat.st_ino),
+                    Validation
+                );
+                pending.push((format!("{path}/"), dir));
+                files.push((path, File::Directory(0o555)));
+            } else {
+                let file = pin(&parent, name, device, writable)?;
+                remaining = remaining.checked_sub(file.len()?).ok_or(Validation)?;
+                files.push((path, file));
+            }
+        }
+    }
+    files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    super::tree::build(files, false)
 }
