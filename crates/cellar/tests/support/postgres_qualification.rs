@@ -10,6 +10,7 @@ use futures_util::{stream, StreamExt, TryStreamExt};
 
 const PAGES: usize = 1_310_720;
 const CHUNK: usize = 16_384;
+
 // Bound the initial load separately from the read-back window. A 1,024-row
 // insert normally produces one WAL object, even on the disk-backed store.
 const LOAD_PAGES: usize = 1_024;

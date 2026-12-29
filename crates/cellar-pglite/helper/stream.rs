@@ -160,6 +160,7 @@ fn pump(
         ensure!(at <= end, "WAL stream regressed");
         if at < end {
             let offset = at.0 % SEGMENT_SIZE;
+
             // Match PostgreSQL 17 XLogSendPhysical. The published end is
             // a record boundary. Intermediate messages must stop on a WAL
             // page boundary so the receiver never exposes a partial record.
