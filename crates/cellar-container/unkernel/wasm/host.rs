@@ -145,8 +145,8 @@ impl Host {
         state: &super::Checkpoint,
         initialized: usize,
     ) -> Result<()> {
-        // SAFETY: only the primary invokes restore after initialization and
-        // before entering kw_resume. Single-CPU guests have no other workers.
+        // SAFETY: only the primary invokes restore before entering
+        // kw_resume or starting a secondary CPU.
         unsafe {
             state
                 .memory

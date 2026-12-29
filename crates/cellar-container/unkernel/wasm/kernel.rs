@@ -619,7 +619,7 @@ impl Image {
         });
         // The pinned single-CPU initializer only zeroes BSS. A restore
         // replaces the whole image, including data and all zero holes.
-        if boot.restore.is_none() || self.cpus > 1 {
+        if boot.restore.is_none() {
             host.initialize(&memory, &self.initial)?;
         }
         self.schedule(memory, host, boot.restore, None, Some(workers))
@@ -853,7 +853,11 @@ impl Image {
             &pre,
             state.clone(),
             None,
-            restore.map(|saved| (memory, saved)),
+            restore.map(|saved| Restore {
+                memory,
+                saved,
+                smp: self.cpus > 1,
+            }),
             secondary,
             registers,
         );
@@ -929,11 +933,31 @@ impl Shared {
     }
 }
 
+struct Restore {
+    memory: SharedMemory,
+    saved: Arc<super::Checkpoint>,
+    smp: bool,
+}
+
+// The pinned SMP initializer uses the linker flag 0 -> 1 -> 2 to
+// publish the data segments. Resuming with 0 would overwrite saved data.
+// With 1 the initializer could park behind a CPU that no longer exists.
+fn require_initialized(memory: &SharedMemory, flag: u64) -> Result<()> {
+    let at = usize::try_from(flag)?;
+    ensure!(
+        at != 0 && at.is_multiple_of(4),
+        "invalid SMP initialization flag"
+    );
+    let status = u32::from_le_bytes(super::host::get(memory, at)?);
+    ensure!(status == 2, "incomplete SMP initialization in checkpoint");
+    Ok(())
+}
+
 fn task<'a>(
     pre: &'a wasmtime::InstancePre<Shared>,
     state: Arc<Mutex<State>>,
     fork: Option<(i64, i64)>,
-    restore: Option<(SharedMemory, Arc<super::Checkpoint>)>,
+    restore: Option<Restore>,
     secondary: Option<(i64, bool)>,
     registers: &'static [&'static str],
 ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
@@ -991,18 +1015,19 @@ fn task<'a>(
                 .context("missing IRQ address")?
                 .get(&mut store);
             state.lock().unwrap().host.irq = irq.unwrap_i64() as usize;
-            // The pinned uniprocessor start function only fills BSS
-            // with zeroes beyond the active segments. New RAM is already
-            // zeroed. Avoid touching almost 10 MiB of otherwise clean pages.
-            let single = registers.len() == 2;
-            if !single {
-                linux
-                    .get_typed_func::<(), ()>(&mut store, "initialize")?
-                    .call_async(&mut store, ())
-                    .await?;
+            // The single-CPU module uses preloaded active segments and
+            // already zeroed RAM. Hardware keeps its original initialization
+            // order because the hypervisor owns its stage-two mapping.
+            let shared = registers.len() == 4;
+            let saved_smp = restore.as_ref().is_some_and(|r| r.smp);
+            let initialize = shared
+                .then(|| linux.get_typed_func::<(), ()>(&mut store, "initialize"))
+                .transpose()?;
+            if let Some(init) = initialize.as_ref().filter(|_| !saved_smp) {
+                init.call_async(&mut store, ()).await?;
             }
-            let entry = if let Some((memory, saved)) = restore {
-                let initialized = if single {
+            let entry = if let Some(Restore { memory, saved, smp }) = restore {
+                let initialized = if !shared || smp {
                     0
                 } else {
                     match linux
@@ -1014,15 +1039,33 @@ fn task<'a>(
                         _ => memory.data_size(),
                     }
                 };
-                // SAFETY: no Linux continuation has started. This engine
-                // uses fixed Wasmtime mmap-backed shared memory, and the
-                // multi-CPU path never remaps it.
+                // SAFETY: this primary owns the fixed Wasmtime allocation.
+                // No live guest slice, task or secondary CPU exists yet.
+                // The hardware branch uses the copying restore path.
                 unsafe {
                     state
                         .lock()
                         .unwrap()
                         .host
                         .restore(&memory, &saved, initialized)?;
+                }
+                if smp {
+                    let flag = linux
+                        .get_global(&mut store, "__wasm_init_memory_flag")
+                        .context("missing SMP initialization flag")?
+                        .get(&mut store);
+                    let addr = match flag {
+                        Val::I32(n) => u64::from(n as u32),
+                        Val::I64(n) => n as u64,
+                        _ => anyhow::bail!("invalid SMP initialization flag type"),
+                    };
+                    require_initialized(&memory, addr)?;
+                    // With a published flag, initialize only drops passive
+                    // segments. No BSS zeroing or copy over the restored RAM.
+                    initialize
+                        .context("missing SMP initializer")?
+                        .call_async(&mut store, ())
+                        .await?;
                 }
                 "kw_resume"
             } else {
@@ -1035,4 +1078,25 @@ fn task<'a>(
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smp_resume_accepts_only_a_published_initialization_flag() -> Result<()> {
+        let engine = Engine::new(Config::new().wasm_threads(true).shared_memory(true))?;
+        let memory = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
+        for status in [0u32, 1, 3, u32::MAX] {
+            super::super::host::put(&memory, 128, &status.to_le_bytes())?;
+            assert!(require_initialized(&memory, 128).is_err());
+        }
+        super::super::host::put(&memory, 128, &2u32.to_le_bytes())?;
+        require_initialized(&memory, 128)?;
+        for invalid in [0, 129, 65536, u64::MAX] {
+            assert!(require_initialized(&memory, invalid).is_err());
+        }
+        Ok(())
+    }
 }
