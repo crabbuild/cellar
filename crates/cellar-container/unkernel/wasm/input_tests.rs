@@ -751,7 +751,9 @@ fn directory_mount_freezes_names_and_rejects_links_and_overflow() -> Result<()> 
     let snapshot = mount.files.lock().unwrap();
     assert_eq!(snapshot.len(), 3);
     assert_eq!(snapshot[1].0, "dir/.leaf");
-    assert_eq!(snapshot[1].1.read(0, 3)?, b"old");
+    let mut bytes = Vec::new();
+    snapshot[1].1.read_into(0, 3, &mut bytes)?;
+    assert_eq!(bytes, b"old");
     assert_eq!(snapshot[2].0, "dir/empty");
     drop(snapshot);
     let alias = tmp.path().join("link");
