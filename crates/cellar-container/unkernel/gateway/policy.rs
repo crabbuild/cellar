@@ -305,12 +305,7 @@ impl Config {
                 && (!policy.hosts.is_empty() || !policy.domains.is_empty()),
             Validation
         );
-        let grant = Grant {
-            policy,
-            meter: Mutex::default(),
-            flushed: Default::default(),
-            revoked: Default::default(),
-        };
+        let grant = Grant::new(policy);
         ensure!(
             self.gateways.insert(scope.into(), grant).is_none(),
             Validation
@@ -355,6 +350,15 @@ impl Drop for Slot<'_> {
 }
 
 impl Grant {
+    pub(super) fn new(policy: Gateway) -> Self {
+        Self {
+            policy,
+            meter: Mutex::default(),
+            flushed: Default::default(),
+            revoked: Default::default(),
+        }
+    }
+
     pub(super) fn stats(&self) -> NetworkStats {
         self.meter.lock().unwrap().stats
     }
@@ -375,17 +379,21 @@ impl Grant {
             .map(|ip| (ip, domain::TTL))
     }
 
-    pub(super) fn target(&self, protocol: Protocol, endpoint: SocketAddrV4) -> Option<Destination> {
+    pub(super) fn target(
+        &self,
+        protocol: Protocol,
+        endpoint: SocketAddrV4,
+        now: Instant,
+    ) -> Option<Destination> {
         if self.revoked.is_cancelled() {
             return None;
         }
         self.policy.target(protocol, endpoint).or_else(|| {
-            self.meter.lock().unwrap().aliases.target(
-                &self.policy.domains,
-                protocol,
-                endpoint,
-                asyncrt::instant(),
-            )
+            self.meter
+                .lock()
+                .unwrap()
+                .aliases
+                .target(&self.policy.domains, protocol, endpoint, now)
         })
     }
 
