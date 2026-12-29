@@ -51,7 +51,12 @@ fn configured_runtime(
     standby: Option<cellar_pglite::standby::StandbyOptions>,
     lazy: bool,
 ) -> Result<RuntimeManager> {
-    let app = Registry::new(move |ctx, _| Box::pin(binding(ctx, epoch)));
+    let app =
+        Registry::new(move |ctx, _| Box::pin(binding(ctx, epoch))).cell("Caller", |_, _| {
+            Err(anyhow!(
+                "PostgreSQL binding must go directly to the SQL owner"
+            ))
+        })?;
     let helper = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/cellar-pglite");
     let generation = Generation::build_native(
         epoch,
@@ -67,9 +72,23 @@ fn configured_runtime(
     )?
     .with_pglite_helper(helper)?
     .with_pglite_lazy_restore(lazy);
+    use cellar_pglite::limits::StorageLimits;
     let generation = match standby {
-        Some(options) => generation.with_pglite_standby(options)?,
-        None => generation,
+        // Load the entire heap before taking the benchmark parent. A
+        // mid-load base would measure an incremental against a smaller DB.
+        Some(options) => generation
+            .with_pglite_standby(options)?
+            .with_pglite_limits(StorageLimits {
+                recovery_wal_bytes: 6 << 30,
+                ..StorageLimits::default()
+            })?,
+        // Small hosts should not reserve space for the large qualification.
+        None => generation.with_pglite_limits(StorageLimits {
+            database_bytes: 128 << 20,
+            wal_bytes: 64 << 20,
+            recovery_wal_bytes: 256 << 20,
+            ..StorageLimits::default()
+        })?,
     };
     let storage = ReplicaStorage::new(store, Default::default())?;
     let replication = Replication::start(directory, storage, Default::default())?;

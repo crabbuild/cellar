@@ -841,6 +841,20 @@ async fn cold_recovery_reuses_partial_windows_and_rejects_corrupt_hints() -> any
 #[cfg(all(feature = "pglite", unix))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_peer_proof_survives_an_owner_loss_and_a_follower_restart() -> anyhow::Result<()> {
+    recover_peer_row(None).await
+}
+
+#[cfg(all(feature = "pglite", unix))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the native cellar-pglite helper"]
+async fn postgres_peer_proof_replays_a_real_transaction_on_takeover() -> anyhow::Result<()> {
+    let helper =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/cellar-pglite");
+    recover_peer_row(Some(&helper)).await
+}
+
+#[cfg(all(feature = "pglite", unix))]
+async fn recover_peer_row(helper: Option<&std::path::Path>) -> anyhow::Result<()> {
     with_throttled_log(async |manager, _| {
         let cell = "Sql:peer-test";
         let peer = "follower";
@@ -872,7 +886,8 @@ async fn postgres_peer_proof_survives_an_owner_loss_and_a_follower_restart() -> 
             shipper.activated.store(true, Ordering::Release);
         }
         let durable = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let entry = crate::postgres::unarchived_transaction(&manager.ltx, cell, 7).await?;
+        let entry = crate::postgres::unarchived_transaction(&manager.ltx, cell, 7, helper).await?;
+        let ticket = entry.txid;
         let round = manager
             .ship_postgres(entry, durable.clone())
             .context("inactive PostgreSQL lane")?;
@@ -911,8 +926,8 @@ async fn postgres_peer_proof_survives_an_owner_loss_and_a_follower_restart() -> 
             )?;
         }
         assert_eq!(manager.upload_spilled(gathered, None).await?, 1);
-        crate::postgres::verify_takeover(&manager.ltx, cell, 8).await?;
-        durable.store(1, Ordering::Release);
+        crate::postgres::verify_takeover(&manager.ltx, cell, 8, helper).await?;
+        durable.store(ticket, Ordering::Release);
         assert!(manager.postgres_tiered());
         Ok(())
     })

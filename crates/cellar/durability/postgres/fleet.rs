@@ -228,55 +228,7 @@ impl Proof {
 }
 
 #[cfg(test)]
-pub(crate) async fn unarchived_transaction(
-    ltx: &crate::ltx_repl::LtxRepl,
-    cell: &str,
-    epoch: u64,
-) -> Result<crate::ltx_repl::ShipEntry> {
-    use cellar_pglite::{archive::Wal, wal::Lsn};
-    let (store, prefix) = ltx.retirement_storage();
-    let mut journal = Journal::claim(store, &prefix, cell, epoch, true).await?;
-    journal.begin_snapshot()?;
-    let base = journal.put(vec![1]).await?;
-    let start = Lsn(8192);
-    journal
-        .replace(
-            base,
-            Position {
-                flushed: start,
-                ticket: 0,
-            },
-        )
-        .await?;
-    let inline = vec![42; 16384];
-    journal
-        .record(&Group {
-            wal: Wal {
-                start,
-                end: Position {
-                    flushed: Lsn(start.0 + inline.len() as u64),
-                    ticket: 1,
-                },
-                pieces: vec![Piece::of(&inline)?],
-            },
-            inline,
-        })?
-        .entry()
-}
-
+#[path = "fleet_tests.rs"]
+mod tests;
 #[cfg(test)]
-pub(crate) async fn verify_takeover(
-    ltx: &crate::ltx_repl::LtxRepl,
-    cell: &str,
-    epoch: u64,
-) -> Result<()> {
-    let (store, prefix) = ltx.retirement_storage();
-    let journal = Journal::claim(store, &prefix, cell, epoch, false).await?;
-    let group = journal
-        .tail()
-        .last()
-        .context("missing recovered PostgreSQL transaction")?;
-    assert_eq!(group.wal.end.ticket, 1);
-    assert_eq!(journal.get(&group.wal.pieces[0]).await?, vec![42; 16384]);
-    Ok(())
-}
+pub(crate) use tests::{unarchived_transaction, verify_takeover};

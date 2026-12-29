@@ -4,8 +4,17 @@
 fn main() {}
 
 #[cfg(feature = "native")]
-fn main() {
-    use std::{env, fs::File, io, path::Path, process::Command};
+// Build scripts read the Cargo-selected distribution outside the runtime.
+#[allow(clippy::disallowed_methods)]
+fn main() -> std::io::Result<()> {
+    use std::{
+        env,
+        fs::File,
+        io::{self, Write},
+        path::Path,
+        process::Command,
+    };
+    let mut output = io::stdout().lock();
     let target = env::var("TARGET").unwrap();
     let package = format!("pglite-rs-lib-{target}");
     // The 0.2.7 distribution contains .zst files, but reports DEP_*_ROOT
@@ -41,15 +50,15 @@ fn main() {
         .unwrap()
         .join("lib");
     let out = std::path::PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    println!("cargo:rerun-if-changed=build.rs");
+    writeln!(output, "cargo:rerun-if-changed=build.rs")?;
     for name in ["libpglite.a", "pglite-runtime.tar"] {
         let src = lib.join(format!("{name}.zst"));
-        println!("cargo:rerun-if-changed={}", src.display());
-        let mut input = ruzstd::decoding::StreamingDecoder::new(File::open(src).unwrap()).unwrap();
-        io::copy(&mut input, &mut File::create(out.join(name)).unwrap()).unwrap();
+        writeln!(output, "cargo:rerun-if-changed={}", src.display())?;
+        let mut input = ruzstd::decoding::StreamingDecoder::new(File::open(src)?).unwrap();
+        io::copy(&mut input, &mut File::create(out.join(name))?)?;
     }
-    println!("cargo:rerun-if-changed=helper/buffers.c");
-    println!("cargo:rerun-if-changed=helper/relation_io.c");
+    writeln!(output, "cargo:rerun-if-changed=helper/buffers.c")?;
+    writeln!(output, "cargo:rerun-if-changed=helper/relation_io.c")?;
     // Only the helper supplies the fault callback and embeds PostgreSQL.
     // Never propagate libc interposition into a host or test executable.
     cc::Build::new()
@@ -57,10 +66,12 @@ fn main() {
         .file("helper/buffers.c")
         .file("helper/relation_io.c")
         .compile("cellar_pglite_buffers");
-    println!(
+    writeln!(
+        output,
         "cargo:rustc-link-arg-bin=cellar-pglite={}",
         out.join("libcellar_pglite_buffers.a").display()
-    );
-    println!("cargo:rustc-link-search=native={}", out.display());
-    println!("cargo:rustc-env=CELLAR_PGLITE_TARGET={target}");
+    )?;
+    writeln!(output, "cargo:rustc-link-search=native={}", out.display())?;
+    writeln!(output, "cargo:rustc-env=CELLAR_PGLITE_TARGET={target}")?;
+    Ok(())
 }

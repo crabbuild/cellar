@@ -96,7 +96,7 @@ fn negotiate(s: &mut UnixStream, id: u64, timeline: u32) -> Result<Lsn> {
     loop {
         let mut tag = [0];
         s.read_exact(&mut tag)?;
-        ensure!(tag == [b'Q'], "expected replication query");
+        ensure!(tag == *b"Q", "expected replication query");
         let request = frame(s)?;
         let query = std::str::from_utf8(&request)?.trim_end_matches(['\0', ';']);
         let words: Vec<_> = query.split_whitespace().collect();

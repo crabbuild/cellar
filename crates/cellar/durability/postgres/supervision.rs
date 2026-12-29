@@ -64,6 +64,21 @@ impl Owner {
                 _ => asyncrt::sleep(Duration::from_millis(100 << retry)).await,
             }
         }
+        // The fleet pins follow archive coverage, even if reconstructing
+        // the backend fails. Publishing this ticket leaves admission fenced.
+        let end = self
+            .journal
+            .end()
+            .context("missing reconciled PostgreSQL boundary")?;
+        ensure!(
+            end.ticket >= self.proof.ticket.load(Ordering::Acquire),
+            "PostgreSQL reconciliation lost a proven ticket"
+        );
+        self.proof.published(end.ticket);
+        self.proof
+            .metrics
+            .last_lsn
+            .store(end.flushed.0, Ordering::Relaxed);
         // Once reconstruction has entered blocking storage or started a
         // helper, finish it under this reservation before observing stop.
         Working::open(
@@ -137,5 +152,92 @@ impl Owner {
             self.proof.stopped.store(false, Ordering::Release);
             work = restored;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::postgres::{journal::Group, Client};
+    use cellar_pglite::{
+        archive::{Piece, Wal},
+        wal::Lsn,
+        Position,
+    };
+    use object_store::memory::InMemory;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    #[tokio::test]
+    async fn reconciled_wal_unpins_the_log_even_when_reopening_fails() -> Result<()> {
+        let domain = asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+        let run = domain
+            .run(async {
+                let store = Arc::new(InMemory::new());
+                let mut journal = Journal::claim(store.clone(), "", "pg", 1, true).await?;
+                journal.begin_snapshot()?;
+                // Valid object hash, invalid physical backup. Reconciliation
+                // succeeds but the backend cannot start from this descriptor.
+                let invalid = journal.put(vec![7]).await?;
+                let start = Lsn(8192);
+                journal
+                    .replace(
+                        invalid,
+                        Position {
+                            ticket: 0,
+                            flushed: start,
+                        },
+                    )
+                    .await?;
+                let inline = vec![11; 8192];
+                let end = Position {
+                    ticket: 1,
+                    flushed: Lsn(16384),
+                };
+                journal.pending = Some(journal.record(&Group {
+                    wal: Wal {
+                        start,
+                        end,
+                        pieces: vec![Piece::of(&inline)?],
+                    },
+                    inline,
+                })?);
+                let ticket = Arc::new(AtomicU64::new(0));
+                let proof = Arc::new(Proof {
+                    ticket: ticket.clone(),
+                    metrics: Default::default(),
+                    limits: Default::default(),
+                    admission: Default::default(),
+                    peer: Default::default(),
+                    changed: Default::default(),
+                    replication: None,
+                    stopped: AtomicBool::new(true),
+                });
+                let (queue, receiver) = mpsc::channel(1);
+                let client = Client {
+                    queue,
+                    proof: proof.clone(),
+                };
+                let (_stop, stop) = oneshot::channel();
+                let dir = tempfile::tempdir()?;
+                let mut owner = Owner {
+                    binary: dir.path().join("no-helper"),
+                    dir: dir.path().into(),
+                    limits: Default::default(),
+                    standby: None,
+                    journal,
+                    queue: receiver,
+                    stop,
+                    proof,
+                    timeout: Duration::from_secs(10),
+                };
+                assert!(owner.recover().await.is_err());
+                assert_eq!(Journal::load(store, "", "pg").await?.end(), Some(end));
+                assert_eq!(ticket.load(Ordering::Acquire), 1);
+                assert!(client.covered(0).is_err());
+                anyhow::Ok(())
+            })
+            .await;
+        domain.shutdown().await;
+        run?
     }
 }

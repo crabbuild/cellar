@@ -94,7 +94,7 @@ impl Database<'_> {
             let last = start + CHUNK - 1;
             let (result,_) = self.query(format!("INSERT INTO items SELECT i,0,repeat(md5(i::text),94) FROM generate_series({start},{last}) i"),false).await?;
             assert_eq!(result.affected, CHUNK as u64);
-            if (last + 1) % (8 * CHUNK) == 0 {
+            if (last + 1).is_multiple_of(8 * CHUNK) {
                 eprintln!("loaded {} heap pages", last + 1);
             }
         }
@@ -105,48 +105,92 @@ impl Database<'_> {
         Ok(())
     }
 
+    async fn point(&self, pages: usize, i: usize) -> Result<(bool, u64, u64)> {
+        let write = i.is_multiple_of(5);
+        let block = if write {
+            99 + 100 * ((i / 5 * 7919) % (pages / 100))
+        } else {
+            let offset = (i * 104729) % pages;
+            if offset % 100 == 99 {
+                offset - 1
+            } else {
+                offset
+            }
+        };
+        let sql = if write {
+            format!("UPDATE items SET tick=tick+1,payload=left(payload,256) WHERE ctid='({block},1)' RETURNING id")
+        } else {
+            format!("SELECT id FROM items WHERE ctid='({block},1)'")
+        };
+        let start = mono_us();
+        let (result, retries) = self.query(sql, !write).await?;
+        let elapsed = mono_us() - start;
+        assert_eq!(result.rows, vec![vec![Pg::Int32(block as i32)]]);
+        Ok((write, elapsed, retries))
+    }
+
     async fn exercise(&self, pages: usize) -> Result<()> {
         let changed = pages / 100;
         let mut samples = Samples::default();
         let metrics = maintenance(self.owner, "snapshot").await?;
         let snapshots = metrics["snapshots"].as_u64().unwrap();
         let deltas = metrics["incremental_snapshots"].as_u64().unwrap();
+        assert_eq!(
+            (snapshots, deltas),
+            (1, 0),
+            "expected a full parent at final heap size"
+        );
         let started = mono_us();
         for pass in 0..4 {
             let first = pass * changed / 4;
             let end = (pass + 1) * changed / 4;
-            let mut requests = stream::iter(first*5..end*5).map(|i| async move {
-                let write = i%5==0;
-                let block = if write { 99+100*((i/5*7919)%changed) } else {
-                    let offset = (i*104729)%pages;
-                    if offset%100==99 {offset-1} else {offset}
-                };
-                let sql = if write {
-                    format!("UPDATE items SET tick=tick+1,payload=left(payload,256) WHERE ctid='({block},1)' RETURNING id")
-                } else {
-                    format!("SELECT id FROM items WHERE ctid='({block},1)'")
-                };
-                let start = mono_us();
-                let (result,retries) = self.query(sql,!write).await?;
-                let elapsed = mono_us()-start;
-                assert_eq!(result.rows,vec![vec![Pg::Int32(block as i32)]]);
-                anyhow::Ok((write,elapsed,retries))
-            }).buffer_unordered(4);
-            while let Some((write, elapsed, retries)) = requests.try_next().await? {
-                if write {
-                    samples.writes.push(elapsed)
-                } else {
-                    samples.reads.push(elapsed)
+            let mut requests = stream::iter(first * 5..end * 5)
+                .map(|i| self.point(pages, i))
+                .buffer_unordered(4);
+            let execute = async {
+                while let Some((write, elapsed, retries)) = requests.try_next().await? {
+                    if write {
+                        samples.writes.push(elapsed);
+                    } else {
+                        samples.reads.push(elapsed);
+                    }
+                    samples.retries += retries;
                 }
-                samples.retries += retries;
-            }
-            let before = mono_us();
-            let status = maintenance(self.owner, "checkpoint").await?;
-            eprintln!("checkpoint_us={} status={status}", mono_us() - before);
+                anyhow::Ok(())
+            };
+            let checkpoint = async {
+                // Keep all four client slots live across the maintenance
+                // request. Timings include any pre-admission retries.
+                sleep(Duration::from_millis(5)).await;
+                let before = mono_us();
+                let status = maintenance(self.owner, "checkpoint").await?;
+                eprintln!("checkpoint_us={} status={status}", mono_us() - before);
+                anyhow::Ok(())
+            };
+            futures_util::try_join!(execute, checkpoint)?;
         }
         let elapsed = mono_us() - started;
         let before = mono_us();
-        let status = maintenance(self.owner, "snapshot").await?;
+        // Submit a write while staging the replacement and another
+        // after publication. Recovery must include both exactly once.
+        let overlap = async {
+            sleep(Duration::from_millis(5)).await;
+            let write_started = mono_us();
+            let (row, _) = self
+                .query(
+                    "UPDATE items SET tick=66 WHERE ctid='(1,1)' RETURNING id".into(),
+                    false,
+                )
+                .await?;
+            assert_eq!(row.rows, vec![vec![Pg::Int32(1)]]);
+            anyhow::Ok(mono_us() - write_started)
+        };
+        let snapshot = async {
+            let status = maintenance(self.owner, "snapshot").await?;
+            anyhow::Ok((status, mono_us() - before))
+        };
+        let ((status, incremental_us), overlap_write_us) =
+            futures_util::try_join!(snapshot, overlap)?;
         eprintln!(
             "{}",
             json!({
@@ -154,12 +198,24 @@ impl Database<'_> {
                 "queries_per_second":(changed*5) as f64 * 1e6/elapsed as f64,
                 "reads":Samples::summarize(&mut samples.reads),
                 "writes":Samples::summarize(&mut samples.writes),
-                "admission_retries":samples.retries,"incremental_us":mono_us()-before,"status":status,
+                "admission_retries":samples.retries,"incremental_us":incremental_us,
+                "overlap_write_us":overlap_write_us,"status":status,
             })
         );
         assert_eq!(status["snapshots"], snapshots + 1);
         assert_eq!(status["incremental_snapshots"], deltas + 1);
-        assert_eq!(status["standby_lag_bytes"], 0);
+        let deadline = mono_us() + 30_000_000;
+        loop {
+            let progress = maintenance(self.owner, "status").await?;
+            if progress["standby_lag_bytes"] == 0 {
+                break;
+            }
+            anyhow::ensure!(
+                mono_us() < deadline,
+                "standby lagged after snapshot: {progress}"
+            );
+            sleep(Duration::from_millis(100)).await;
+        }
         assert_eq!(status["restarts"], 0);
         // Keep one additional committed group beyond the incremental.
         let (tail, _) = self
@@ -176,7 +232,7 @@ impl Database<'_> {
         for start in (0..pages).step_by(CHUNK) {
             let end = start + CHUNK;
             let (row,_) = self.query(format!("SELECT count(*), count(*) FILTER (WHERE
-                tick <> CASE WHEN id=0 THEN 77 ELSE (id%100=99)::int END
+                tick <> CASE WHEN id=0 THEN 77 WHEN id=1 THEN 66 ELSE (id%100=99)::int END
                 OR id <> (ctid::text::point)[0]::int
                 OR payload <> left(repeat(md5(id::text),94),CASE WHEN id%100=99 THEN 256 ELSE 3008 END))
                 FROM items WHERE ctid >= '({start},0)' AND ctid < '({end},0)'"),true).await?;

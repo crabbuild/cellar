@@ -279,7 +279,8 @@ fn main() -> Result<()> {
         return stream::run(Path::new(&postgres), id, timeline);
     }
     if command == "version" {
-        println!("cellar-pglite {PROTOCOL} {BUILD}");
+        use std::io::Write;
+        writeln!(io::stdout().lock(), "cellar-pglite {PROTOCOL} {BUILD}")?;
         return Ok(());
     }
     ensure!(

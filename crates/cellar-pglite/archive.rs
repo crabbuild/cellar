@@ -447,7 +447,7 @@ impl Redo {
 
     pub fn finish(self, end: Lsn) -> Result<()> {
         ensure!(self.at == end, "short PGlite WAL");
-        if self.at.0 % SEGMENT_SIZE != 0 {
+        if !self.at.0.is_multiple_of(SEGMENT_SIZE) {
             OpenOptions::new()
                 .write(true)
                 .open(self.root.join(self.at.filename(self.timeline)))?
