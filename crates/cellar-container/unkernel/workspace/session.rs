@@ -358,6 +358,17 @@ impl GuestConsole {
             .await
     }
 
+    /// Wait for output under the session deadline and return the current
+    /// tail and loss count. As with process reads, cancellation or timeout
+    /// discards this attempt. Use `read` for a nonblocking poll.
+    pub async fn next_output(&self, ctx: &Context) -> Result<(Vec<u8>, u64)> {
+        self.owner
+            .upgrade()
+            .context(WorkspaceFenced)?
+            .checked(ctx, async { Ok(self.subscription.next_output().await) })
+            .await
+    }
+
     /// Drain up to the last 64 KiB and the number of older bytes discarded
     /// since the preceding read. Empty means no new data. Never waits for I/O.
     pub async fn read(&self, ctx: &Context) -> Result<(Vec<u8>, u64)> {
@@ -370,7 +381,7 @@ impl GuestConsole {
 }
 
 /// A process bound to one activation and VM. Dropping without waiting
-/// invalidates the entire attempt. Signals are HUP, INT, KILL or TERM.
+/// invalidates the entire attempt.
 pub struct GuestProcess {
     owner: Weak<Live>,
     process: wasm::Process,
@@ -436,12 +447,15 @@ impl GuestProcess {
             .await
     }
 
+    /// Queue a signal by its Linux number (1–15 or 17–31). These are
+    /// guest numbers even when the host runs macOS. Delivery to kwtty
+    /// does not imply that the process handled the signal.
     pub async fn signal(&self, ctx: &Context, signal: u64) -> Result<()> {
-        ensure!(matches!(signal, 1 | 2 | 9 | 15), Validation);
+        let name = super::terminal::signal_name(signal).ok_or(Validation)?;
         self.owner
             .upgrade()
             .context(WorkspaceFenced)?
-            .checked(ctx, self.process.signal(signal))
+            .checked(ctx, self.process.send_signal(name))
             .await
     }
 

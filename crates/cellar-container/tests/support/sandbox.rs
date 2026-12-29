@@ -65,6 +65,20 @@ impl Cell for Activation {
                     let console = live.console(&ctx).await?;
                     ensure!(live.console(&ctx).await.is_err());
                     let size = WindowSize::new(90, 27)?.pixels(900, 540)?;
+                    let signalled = live
+                        .spawn(
+                            &ctx,
+                            [
+                                "sh",
+                                "-ec",
+                                "trap 'exit 23' USR1; printf r; while :; do :; done",
+                            ],
+                        )
+                        .await?;
+                    ensure!(signalled.stdout(&ctx).await? == b"r");
+                    ensure!(signalled.signal(&ctx, 16).await.is_err());
+                    signalled.signal(&ctx, 10).await?;
+                    ensure!(signalled.wait(&ctx).await? == 23);
                     let pipe = live.spawn(&ctx, ["true"]).await?;
                     ensure!(!pipe.is_terminal() && pipe.resize_window(&ctx, size).await.is_err());
                     ensure!(pipe.wait(&ctx).await? == 0);
@@ -104,7 +118,7 @@ impl Cell for Activation {
                     }
                     ensure!(bytes == b"34 115\r\nreceived=hello\r\n");
                     ensure!(pty.wait(&ctx).await? == 0);
-                    let (tail, dropped) = console.read(&ctx).await?;
+                    let (tail, dropped) = console.next_output(&ctx).await?;
                     let marker = b"cellar-console-probe";
                     ensure!(dropped == 0 && tail.windows(marker.len()).any(|w| w == marker));
                     ensure!(console.resize(&ctx, 0, 107).await.is_err());

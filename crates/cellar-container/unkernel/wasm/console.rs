@@ -17,6 +17,7 @@ const DEFAULT_SIZE: u32 = 80 | (24 << 16);
 
 #[derive(Default)]
 struct Buffer {
+    readable: Arc<tokio::sync::Notify>,
     data: VecDeque<u8>,
     dropped: u64,
     input: VecDeque<u8>,
@@ -91,10 +92,26 @@ impl Console {
         buffer
             .data
             .extend(keep.iter().map(|b| b.load(Ordering::Relaxed)));
+        if !keep.is_empty() {
+            buffer.readable.notify_one();
+        }
     }
 }
 
 impl Subscription {
+    pub(in crate::unkernel) async fn next_output(&self) -> (Vec<u8>, u64) {
+        // A polling reader may consume bytes between the wake and this
+        // read. Recheck the queue on every wake, including stored permits.
+        let ready = self.buffer.lock().unwrap().readable.clone();
+        loop {
+            let output = self.take();
+            if !output.0.is_empty() {
+                return output;
+            }
+            ready.notified().await;
+        }
+    }
+
     pub(in crate::unkernel) fn take(&self) -> (Vec<u8>, u64) {
         let mut buffer = self.buffer.lock().unwrap();
         let output = std::mem::take(&mut buffer.data);
@@ -135,6 +152,23 @@ impl Drop for Subscription {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn output_wait_handles_early_writes_and_competing_drains() -> Result<()> {
+        let console = Console::default();
+        let sub = console.subscribe()?;
+        console.write(&[AtomicU8::new(1)]);
+        assert_eq!(sub.next_output().await, (vec![1], 0));
+        console.write(&[AtomicU8::new(2)]);
+        assert_eq!(sub.take(), (vec![2], 0));
+        let mut pending = std::pin::pin!(sub.next_output());
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        console.write(&[]);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        console.write(&[AtomicU8::new(3)]);
+        assert_eq!(pending.await, (vec![3], 0));
+        Ok(())
+    }
 
     #[test]
     fn console_input_is_bounded_and_independent_of_output_and_resize() -> Result<()> {
