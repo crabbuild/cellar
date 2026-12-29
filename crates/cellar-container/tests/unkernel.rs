@@ -22,6 +22,10 @@ mod gateway_resume;
 #[path = "support/governor.rs"]
 mod governor;
 
+#[cfg(feature = "unkernel-wasmtime")]
+#[path = "support/wasi_command.rs"]
+mod wasi_command;
+
 #[path = "../../cellar-javascript/tests/support/native.rs"]
 mod native;
 
@@ -783,6 +787,22 @@ impl Cell for Root {
                     ensure!(denied.unwrap_err().is::<Validation>());
                     ensure!(session.running_snapshot(&context)?);
                 }
+                #[cfg(feature = "unkernel-wasmtime")]
+                "wasi-stdio" => {
+                    use cellar_container::unkernel::WasiProgram;
+                    let program = cellar::asyncrt::try_blocking(|| {
+                        WasiProgram::compile(&wasi_command::echo())
+                    })?
+                    .await??;
+                    for bytes in [vec![0, 255, 10], vec![7, 8, 9, 0]] {
+                        let out = self
+                            .0
+                            .run_wasi(&context, &program, ["binary"], bytes.clone())
+                            .await?;
+                        ensure!(out.exit_code == 7 && out.stdout == bytes && out.stderr == bytes);
+                        ensure!(self.0.active_guests() == 0);
+                    }
+                }
                 "task-switch" => {
                     // Exercise fresh stores, parked tasks and register restoration
                     // with distinct shell variables and repeated pipe hand-offs.
@@ -1200,6 +1220,7 @@ async fn embedded_wasmtime_without_node() -> Result<()> {
         2,
         120,
         &[
+            ("wasi-stdio", 0),
             ("task-switch", 0),
             ("parallel", 0),
             ("start", 1),

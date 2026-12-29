@@ -108,6 +108,26 @@ Treat output as sensitive and untrusted. Provide fresh cell authority for
 every operation. Drain the PTY, wait for exit and drop the console handle
 before forking or committing. Dropping a running process discards the session.
 
+## Disposable WASI commands
+
+The [guest WASI service](unkernel/wasm/wasi/mod.rs) runs a trusted wasm32
+command through Linux kwwasi on a fresh base guest.
+
+```rust
+use cellar::sdk::{containers::ExecOutput, Context};
+use cellar_container::unkernel::{Unkernel, WasiProgram};
+
+async fn run(compute: &Unkernel, ctx: &Context, program: &WasiProgram) -> anyhow::Result<ExecOutput> {
+    compute.run_wasi(ctx, program, ["binary"], vec![0, 255, 10]).await
+}
+```
+
+Call `WasiProgram::compile` once during trusted host setup. Only Preview 1
+arguments, environment, standard I/O and exit are linked. No host descriptors,
+guest file imports, sockets or threads are available. Programs are limited to
+512 KiB of code, 16 MiB of memory, 50 million fuel units and 64 KiB of output.
+Linux CPU time governors are incompatible with this mode.
+
 ## Shared guest files
 
 `Job::read_only_inputs` supplies immutable files at `/mnt/input`.
