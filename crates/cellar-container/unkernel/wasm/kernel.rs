@@ -260,10 +260,6 @@ impl Image {
         let paired_flags = profile == Profile::Serial && cpus == 1;
         let shared_init = cpus > 1 || hardware;
         ensure!((1..=16).contains(&cpus), "expected 1 to 16 virtual CPUs");
-        let smp = (cpus > 1)
-            .then(|| super::bundle::derive(bytes))
-            .transpose()?;
-        let bytes = smp.as_deref().unwrap_or(bytes);
         let mut config = Config::new();
         config
             .shared_memory(true)
@@ -321,17 +317,41 @@ impl Image {
         });
         let rewritten = path.as_deref().and_then(super::cache::load);
         let rewrite_hit = rewritten.is_some();
+        let wasm = match rewritten {
+            Some(wasm) => wasm,
+            None => {
+                use super::dirty::Marks;
+                let marks = if hardware {
+                    None
+                } else if compute {
+                    Some(Marks::FullScan)
+                } else if paired_flags {
+                    Some(Marks::Paired)
+                } else {
+                    Some(Marks::Exact)
+                };
+                Self::rewrite(bytes, cpus, marks)?
+            }
+        };
+        let kernel = Module::from_binary(&engine, &wasm)?;
+        ensure!(
+            kernel
+                .imports()
+                .any(|i| i.module() == "cellar" && i.name() == "dirty")
+                != compute,
+            "unexpected kernel tracking profile"
+        );
+        if let Some(path) = path.filter(|_| !rewrite_hit) {
+            // Failure to populate an optional cache cannot fail a valid boot.
+            let _ = super::cache::save(&path, &wasm);
+        }
+        // Avoid keeping the rewrite, initramfs, disk template and initial
+        // RAM resident together at the compiler's peak. The SMP patch only
+        // changes code. Device assets come from the same pinned input.
+        drop(wasm);
         let mut initrd = None;
         let mut template = None;
         let mut initial = Vec::new();
-        let mut module = wasm_encoder::Module::new();
-        let mut exports = ExportSection::new();
-        let mut arities = Vec::new();
-        let mut params = Vec::new();
-        let mut code = wasm_encoder::CodeSection::new();
-        let mut functions = 0;
-        // Share RAM within one guest, initialize it only at boot and carry
-        // CPU-local globals between Stores on each scheduler.
         for item in wasmparser::Parser::new(0).parse_all(bytes) {
             match item? {
                 Payload::CustomSection(s) => {
@@ -362,7 +382,51 @@ impl Image {
                         initial.push((value as usize, d.data.to_vec()));
                     }
                 }
-                _ if rewrite_hit => {}
+                _ => {}
+            }
+        }
+        Ok(Self {
+            cpus,
+            paired_flags,
+            hardware,
+            #[cfg(feature = "unkernel-hvf")]
+            native: Arc::default(),
+            #[cfg(feature = "unkernel-kvm")]
+            iterations: (profile == Profile::KvmLoops).then(Arc::default),
+            engine,
+            kernel,
+            initrd: initrd.context("missing unkernel initramfs")?,
+            root: None,
+            template: template.context("missing kwdata template")?,
+            initial,
+            rewrite_hit,
+            digest: expected,
+            hardware_checkpoints: false,
+            profile,
+            cache_hit: cache.is_some_and(|c| c.cache_hits() > 0),
+        })
+    }
+
+    // A cached rewrite already includes the SMP relocations. Only derive
+    // the secondary kernel and allocate encoding buffers on a miss.
+    fn rewrite(bytes: &[u8], cpus: u32, marks: Option<super::dirty::Marks>) -> Result<Vec<u8>> {
+        let shared_init = cpus > 1 || marks.is_none();
+        let smp = (cpus > 1)
+            .then(|| super::bundle::derive(bytes))
+            .transpose()?;
+        let bytes = smp.as_deref().unwrap_or(bytes);
+        let mut module = wasm_encoder::Module::new();
+        let mut exports = ExportSection::new();
+        let mut arities = Vec::new();
+        let mut params = Vec::new();
+        let mut code = wasm_encoder::CodeSection::new();
+        let mut functions = 0;
+        // Share RAM within one guest, initialize it only at boot and carry
+        // CPU-local globals between Stores on each scheduler.
+        for item in wasmparser::Parser::new(0).parse_all(bytes) {
+            match item? {
+                Payload::CustomSection(_) => {}
+                Payload::DataSection(_) if !shared_init => {}
                 Payload::ImportSection(section) => {
                     let mut imports = ImportSection::new();
                     for imp in section.into_imports() {
@@ -372,7 +436,7 @@ impl Image {
                         }
                         RoundtripReencoder.parse_import(&mut imports, imp)?;
                     }
-                    if !compute {
+                    if marks != Some(super::dirty::Marks::FullScan) {
                         let pages = u64::from(super::dirty::PAGES);
                         imports.import(
                             "cellar",
@@ -412,21 +476,15 @@ impl Image {
                 Payload::CodeSectionEntry(body) => {
                     // The first function initializes the shared memory before
                     // any secondary CPU starts.
-                    if hardware || (shared_init && code.is_empty()) {
-                        code.raw(body.as_bytes());
-                    } else {
+                    if let Some(marks) = marks.filter(|_| !shared_init || !code.is_empty()) {
                         super::dirty::instrument(
                             body,
                             params[code.len() as usize],
-                            if compute {
-                                super::dirty::Marks::FullScan
-                            } else if paired_flags {
-                                super::dirty::Marks::Paired
-                            } else {
-                                super::dirty::Marks::Exact
-                            },
+                            marks,
                             &mut code,
                         )?;
+                    } else {
+                        code.raw(body.as_bytes());
                     }
                     if code.len() == functions {
                         module.section(&code);
@@ -456,40 +514,7 @@ impl Image {
                 }
             }
         }
-        drop((code, arities, params, exports, smp));
-        let wasm = rewritten.unwrap_or_else(|| module.finish());
-        let kernel = Module::from_binary(&engine, &wasm)?;
-        ensure!(
-            kernel
-                .imports()
-                .any(|i| i.module() == "cellar" && i.name() == "dirty")
-                != compute,
-            "unexpected kernel tracking profile"
-        );
-        if let Some(path) = path.filter(|_| !rewrite_hit) {
-            // Failure to populate an optional cache cannot fail a valid boot.
-            let _ = super::cache::save(&path, &wasm);
-        }
-        Ok(Self {
-            cpus,
-            paired_flags,
-            hardware,
-            #[cfg(feature = "unkernel-hvf")]
-            native: Arc::default(),
-            #[cfg(feature = "unkernel-kvm")]
-            iterations: (profile == Profile::KvmLoops).then(Arc::default),
-            engine,
-            kernel,
-            initrd: initrd.context("missing unkernel initramfs")?,
-            root: None,
-            template: template.context("missing kwdata template")?,
-            initial,
-            rewrite_hit,
-            digest: expected,
-            hardware_checkpoints: false,
-            profile,
-            cache_hit: cache.is_some_and(|c| c.cache_hits() > 0),
-        })
+        Ok(module.finish())
     }
 
     /// Attach a digest-checked read-only root before sharing this compiled image.
