@@ -22,7 +22,7 @@ async fn connection() -> Result<(Bus, Stream)> {
     bus.pump(Duration::ZERO)?;
     let req = bus.pop().unwrap();
     let port = u32::from_le_bytes(req[16..20].try_into()?);
-    bus.send(packet(port, RESPONSE, 0), &[])?;
+    bus.send(packet(port, RESPONSE, 0), Vec::new())?;
     Ok((bus, open.now_or_never().unwrap()?.into_tcp()))
 }
 
@@ -30,8 +30,8 @@ async fn connection() -> Result<(Bus, Stream)> {
 async fn peer_fin_delivers_buffered_data_and_keeps_reverse_path_writable() -> Result<()> {
     let (mut bus, mut stream) = connection().await?;
     let port = stream.port;
-    bus.send(packet(port, DATA, 0), b"hello")?;
-    bus.send(packet(port, SHUTDOWN, SHUTDOWN_SEND), &[])?;
+    bus.send(packet(port, DATA, 0), b"hello".to_vec())?;
+    bus.send(packet(port, SHUTDOWN, SHUTDOWN_SEND), Vec::new())?;
     assert_eq!(
         stream.next().now_or_never().unwrap().unwrap(),
         &b"hello"[..]
@@ -61,7 +61,7 @@ async fn peer_fin_delivers_buffered_data_and_keeps_reverse_path_writable() -> Re
 async fn peer_receive_shutdown_refuses_writes_but_still_delivers_reads() -> Result<()> {
     let (mut bus, mut stream) = connection().await?;
     let port = stream.port;
-    bus.send(packet(port, SHUTDOWN, SHUTDOWN_RCV), &[])?;
+    bus.send(packet(port, SHUTDOWN, SHUTDOWN_RCV), Vec::new())?;
     {
         let mut write = std::pin::pin!(stream.write_all(b"late"));
         assert!(futures_util::poll!(&mut write).is_pending());
@@ -69,8 +69,8 @@ async fn peer_receive_shutdown_refuses_writes_but_still_delivers_reads() -> Resu
         let error = write.now_or_never().unwrap().unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
     }
-    bus.send(packet(port, DATA, 0), b"last")?;
-    bus.send(packet(port, SHUTDOWN, SHUTDOWN_SEND), &[])?;
+    bus.send(packet(port, DATA, 0), b"last".to_vec())?;
+    bus.send(packet(port, SHUTDOWN, SHUTDOWN_SEND), Vec::new())?;
     assert_eq!(stream.next().now_or_never().unwrap().unwrap(), &b"last"[..]);
     assert_eq!(stream.next().now_or_never(), Some(None));
     assert_eq!(&bus.pop().unwrap()[30..32], &RESET.to_le_bytes());
@@ -82,11 +82,14 @@ async fn peer_receive_shutdown_refuses_writes_but_still_delivers_reads() -> Resu
 async fn framed_reads_share_packets_and_join_only_split_payloads() -> Result<()> {
     let (mut bus, mut stream) = connection().await?;
     assert!(stream.read(0).await?.is_empty());
-    bus.send(packet(stream.port, DATA, 0), b"headab")?;
-    bus.send(packet(stream.port, DATA, 0), b"cdtail")?;
-    bus.send(packet(stream.port, SHUTDOWN, SHUTDOWN_SEND), &[])?;
+    let payload = b"headab".to_vec();
+    let start = payload.as_ptr() as usize;
+    bus.send(packet(stream.port, DATA, 0), payload)?;
+    bus.send(packet(stream.port, DATA, 0), b"cdtail".to_vec())?;
+    bus.send(packet(stream.port, SHUTDOWN, SHUTDOWN_SEND), Vec::new())?;
     let header = stream.read(4).await?;
     assert_eq!(header, &b"head"[..]);
+    assert_eq!(header.as_ptr() as usize, start);
     assert_eq!(header.as_ptr().wrapping_add(4), stream.data.as_ptr());
     assert_eq!(stream.read(4).await?, &b"abcd"[..]);
     assert_eq!(stream.read(4).await?, &b"tail"[..]);
