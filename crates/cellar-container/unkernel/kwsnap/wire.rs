@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 pub(super) const PAGE: usize = 65536;
 const MAGIC: &[u8; 8] = b"KWSNAP1\n";
 
+type Region<'a> = (usize, &'a [u8]);
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Header {
@@ -59,7 +61,7 @@ impl State {
     pub fn encode<'a>(
         &self,
         fingerprint: &str,
-        runs: impl Iterator<Item = (usize, &'a [u8])> + Clone,
+        runs: impl Iterator<Item = Region<'a>> + Clone,
     ) -> Result<Vec<u8>> {
         self.encode_reserved(fingerprint, runs, |_| Ok(()))
     }
@@ -67,7 +69,7 @@ impl State {
     pub(super) fn encode_reserved<'a>(
         &self,
         fingerprint: &str,
-        runs: impl Iterator<Item = (usize, &'a [u8])> + Clone,
+        runs: impl Iterator<Item = Region<'a>> + Clone,
         reserve: impl FnOnce(usize) -> Result<()>,
     ) -> Result<Vec<u8>> {
         ensure!(
@@ -137,7 +139,7 @@ impl State {
         artifact: &'a [u8],
         fingerprint: &str,
         size: usize,
-    ) -> Result<(Self, Vec<(usize, &'a [u8])>)> {
+    ) -> Result<(Self, Vec<Region<'a>>)> {
         ensure!(
             artifact.starts_with(MAGIC) && (12..=limit(size)).contains(&artifact.len()),
             "invalid KWSNAP1 envelope"
@@ -177,7 +179,7 @@ impl State {
         );
         let mut pages = Vec::with_capacity(h.chunks);
         let mut next = 0;
-        for record in artifact[end..].chunks_exact(4 + PAGE) {
+        for record in artifact[end..].as_chunks::<{ 4 + PAGE }>().0 {
             let index = u32::from_le_bytes(record[..4].try_into()?) as usize;
             ensure!((next..size / PAGE).contains(&index), "invalid KWSNAP1 page");
             pages.push((index * PAGE, &record[4..]));
