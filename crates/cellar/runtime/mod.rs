@@ -1342,22 +1342,7 @@ impl RuntimeManager {
         crate::cell_runtime::sql_engine::validate(self, cell, spec, pg).await?;
         #[cfg(all(feature = "pglite", unix))]
         if pg {
-            let binary = match &generation.pglite_helper {
-                Some(path) => path.clone(),
-                None => std::env::current_exe()?.with_file_name("cellar-pglite"),
-            };
-            let restored = self
-                .postgres
-                .restore(
-                    self,
-                    cell,
-                    spec,
-                    binary,
-                    generation.pglite_limits,
-                    generation.pglite_standby.clone(),
-                    generation.pglite_lazy,
-                )
-                .await?;
+            let restored = self.postgres.restore(self, cell, spec, &generation).await?;
             self.retirements.restored(cell, spec.epoch);
             return Ok(cellar_logic::RestoreOutcome {
                 restored,

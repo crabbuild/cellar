@@ -90,17 +90,7 @@ impl Owner {
                 requests,
             ))?;
             let mut pending = None;
-            let result = serve(
-                work,
-                &mut self.journal,
-                &mut self.queue,
-                &mut self.stop,
-                &self.proof,
-                self.timeout,
-                kick,
-                &mut pending,
-            )
-            .await;
+            let result = serve(work, &mut self, kick, &mut pending).await;
             self.proof.fence();
             self.refuse_waiters();
             if let Some(task) = pending {

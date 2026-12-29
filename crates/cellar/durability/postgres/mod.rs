@@ -28,7 +28,6 @@ use journal::Journal;
 use physical::Working;
 use std::{
     collections::HashMap,
-    path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
@@ -201,11 +200,15 @@ impl Registry {
         runtime: &CellRuntime,
         cell: &str,
         spec: &cellar_logic::RestoreSpec,
-        binary: PathBuf,
-        limits: StorageLimits,
-        standby: Option<cellar_pglite::standby::StandbyOptions>,
-        lazy: bool,
+        generation: &crate::generation::Generation,
     ) -> Result<bool> {
+        let binary = match &generation.pglite_helper {
+            Some(path) => path.clone(),
+            None => std::env::current_exe()?.with_file_name("cellar-pglite"),
+        };
+        let limits = generation.pglite_limits;
+        let standby = generation.pglite_standby.clone();
+        let lazy = generation.pglite_lazy;
         let key = (cell.to_owned(), spec.epoch);
         let permit = self
             .capacity
@@ -344,14 +347,15 @@ impl Registry {
 
 async fn serve(
     mut work: Working,
-    journal: &mut Journal,
-    queue: &mut mpsc::Receiver<Work>,
-    stop: &mut oneshot::Receiver<()>,
-    proof: &Proof,
-    timeout: Duration,
+    owner: &mut supervision::Owner,
     sync: mpsc::Sender<maintenance::Request>,
     pending: &mut Option<standby::Pending>,
 ) -> Result<()> {
+    let journal = &mut owner.journal;
+    let queue = &mut owner.queue;
+    let stop = &mut owner.stop;
+    let proof = &owner.proof;
+    let timeout = owner.timeout;
     let mut last_probe = asyncrt::mono_ms();
     let mut retained = work.db.position().flushed;
     let mut checkpoint = retained;
