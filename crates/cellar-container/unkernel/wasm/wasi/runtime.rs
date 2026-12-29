@@ -195,7 +195,7 @@ fn buffers(data: &[u8], ptr: u32, n: u32) -> Option<Vec<std::ops::Range<usize>>>
     let iovs = data.get(ptr as usize..)?.get(..n * 8)?;
     let mut ranges = Vec::with_capacity(n);
     let mut left = IO;
-    for chunk in iovs.chunks_exact(8) {
+    for chunk in iovs.as_chunks::<8>().0 {
         let start = u32::from_le_bytes(chunk[..4].try_into().ok()?) as usize;
         let len = u32::from_le_bytes(chunk[4..].try_into().ok()?) as usize;
         data.get(start..)?.get(..len)?;
