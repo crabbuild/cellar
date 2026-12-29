@@ -247,17 +247,16 @@ pub(crate) async fn automatic_checkpoints(rooted: bool, pressure: bool) -> Resul
     fixture.close().await
 }
 
-/// An interval longer than the retained log may grow must not end in a write
-/// outage. The filling log makes a checkpoint due before it refuses entries.
-pub(crate) async fn checkpoints_relieve_a_filling_log(rooted: bool) -> Result<()> {
-    const ENTRIES: usize = 16;
+/// A cluster with this log whose groups never reach their checkpoint interval.
+async fn without_interval(
+    rooted: bool,
+    options: RaftRuntimeOptions,
+    log: ClusterLogLimits,
+) -> Result<(RuntimeCluster, GroupRoute, Vec<CellGroupController>)> {
     let class = RaftClass::new("Counter", 1, [81; 32])?;
-    let mut log = ClusterLogLimits::default();
-    log.retention.group.entries = ENTRIES;
-    log.retention.progress_group.entries = 4;
     let filesystem = Arc::new(DirectFileSystem);
     let cluster = Cluster::with_store_birth(
-        RaftRuntimeOptions::default(),
+        options,
         tempfile::tempdir()?,
         filesystem.clone(),
         class.schema_digest(),
@@ -288,6 +287,18 @@ pub(crate) async fn checkpoints_relieve_a_filling_log(rooted: bool) -> Result<()
         max_parallel: 1,
     });
     let controllers = controller::start_with_limits(&mut fixture, bounds).await?;
+    Ok((fixture, route, controllers))
+}
+
+/// An interval longer than the retained log may grow must not end in a write
+/// outage. The filling log makes a checkpoint due before it refuses entries.
+pub(crate) async fn checkpoints_relieve_a_filling_log(rooted: bool) -> Result<()> {
+    const ENTRIES: usize = 16;
+    let mut log = ClusterLogLimits::default();
+    log.retention.group.entries = ENTRIES;
+    log.retention.progress_group.entries = 4;
+    let (fixture, route, controllers) =
+        Box::pin(without_interval(rooted, RaftRuntimeOptions::default(), log)).await?;
     let bytes = images::image(None, "CREATE TABLE value(n); INSERT INTO value VALUES(23);")?;
     for round in 0..3 * ENTRIES {
         let cell = history(&route, &format!("filling-{round}"))?;
@@ -307,6 +318,58 @@ pub(crate) async fn checkpoints_relieve_a_filling_log(rooted: bool) -> Result<()
             .log
             .cell_group(&route.history)?;
         assert!(group.log_retention_usage()?.retained_entries < ENTRIES);
+        controller.close().await?;
+    }
+    drop(controllers);
+    fixture.close().await
+}
+
+/// Each leader change adds an entry, and a group has a small reserve for them.
+/// A quiet group never reaches its checkpoint interval, so the filling reserve
+/// must make a checkpoint due. Otherwise no voter may campaign anymore.
+pub(crate) async fn checkpoints_relieve_the_election_reserve(rooted: bool) -> Result<()> {
+    const ELECTIONS: usize = 4;
+    let mut log = ClusterLogLimits::default();
+    log.retention.progress_group.entries = ELECTIONS;
+    let (fixture, route, controllers) =
+        Box::pin(without_interval(rooted, registered::written_applies(), log)).await?;
+    for round in 0..3 * ELECTIONS {
+        let (from, to) = (round % 2, (round + 1) % 2);
+        let term = fixture.runtimes[from].status(route.history).await?.term;
+        controller::wait_for(async || {
+            match fixture.runtimes[from]
+                .transfer_leader(route.history, to as u64 + 1)
+                .await
+            {
+                Ok(()) => Ok(true),
+                Err(RuntimeError::NotReady) => Ok(false),
+                Err(error) => Err(error.into()),
+            }
+        })
+        .await
+        .with_context(|| format!("ask for leader change {round}"))?;
+        controller::wait_for(async || {
+            let status = fixture.runtimes[to].status(route.history).await?;
+            Ok(status.ready && status.term > term)
+        })
+        .await
+        .with_context(|| format!("leader change {round} refused by the retained log"))?;
+        // The next change needs room on every voter. Without a clock, this
+        // fixture never gives up a handoff to a voter that has none.
+        controller::wait_for(async || {
+            for voter in &fixture.cluster.voters {
+                let log = voter.log.cell_group(&route.history)?;
+                if log.log_retention_usage()?.retained_entries >= ELECTIONS {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })
+        .await
+        .with_context(|| format!("leader change {round} stays in the retained log"))?;
+    }
+    for controller in &controllers {
+        assert!(controller.usage().checkpoints_published >= 3);
         controller.close().await?;
     }
     drop(controllers);

@@ -390,6 +390,16 @@ async fn checkpoint_controller_relieves_a_filling_extent_log() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn checkpoint_controller_relieves_a_materialized_election_reserve() -> Result<()> {
+    runtime_fixture::checkpoints_relieve_the_election_reserve(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn checkpoint_controller_relieves_an_extent_election_reserve() -> Result<()> {
+    runtime_fixture::checkpoints_relieve_the_election_reserve(true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn checkpoint_controller_materialized_progresses_with_full_apply_capacity() -> Result<()> {
     runtime_fixture::checkpoint_during_apply(false).await
 }
