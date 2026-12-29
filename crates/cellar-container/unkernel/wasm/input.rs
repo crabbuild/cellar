@@ -13,6 +13,7 @@ use std::{
 };
 
 const LIMIT: usize = 64 << 10;
+const REPLY_LIMIT: usize = 1 << 20;
 const ROOT: usize = 0;
 const NOT_FOUND: u32 = 2;
 const INVALID: u32 = 22;
@@ -210,38 +211,68 @@ impl Server {
     /// A vsock transfer may contain fragments or multiple messages.
     pub fn feed(&mut self, data: &[u8], replies: &mut Vec<u8>) -> Result<()> {
         ensure!(
-            self.pending.len() + data.len() <= 2 * LIMIT,
+            data.len() <= 2 * LIMIT - self.pending.len(),
             "input request limit"
         );
-        self.pending.extend_from_slice(data);
+        if self.pending.is_empty() {
+            // Most packets contain whole frames. Only retain the incomplete tail.
+            let consumed = self.frames(data, replies)?;
+            self.pending.extend_from_slice(&data[consumed..]);
+        } else {
+            let mut pending = std::mem::take(&mut self.pending);
+            pending.extend_from_slice(data);
+            let consumed = self.frames(&pending, replies)?;
+            pending.drain(..consumed);
+            self.pending = pending;
+        }
+        Ok(())
+    }
+
+    fn frames(&mut self, data: &[u8], replies: &mut Vec<u8>) -> Result<usize> {
         let mut consumed = 0;
-        while let Some(header) = self.pending[consumed..].get(..7) {
+        while let Some(header) = data[consumed..].get(..7) {
             let size = u32::from_le_bytes(header[..4].try_into()?) as usize;
             ensure!((7..=self.limit).contains(&size), "invalid 9p frame");
-            if self.pending.len() - consumed < size {
+            let Some(frame) = data[consumed..].get(..size) else {
                 break;
+            };
+            let room = REPLY_LIMIT.saturating_sub(replies.len());
+            ensure!(room >= 7, "input response limit");
+            if room >= self.limit {
+                self.reply(frame, replies)?;
+            } else {
+                // Near the credit limit, a rejected reply must not make
+                // the retained queue grow beyond its byte budget.
+                let mut reply = Vec::new();
+                self.reply(frame, &mut reply)?;
+                ensure!(reply.len() <= room, "input response limit");
+                replies.extend_from_slice(&reply);
             }
-            let kind = header[4];
-            let mut reply = header.to_vec();
-            let body = self.pending[consumed + 7..consumed + size].to_vec();
             consumed += size;
-            match self.request(kind, Reader(&body), &mut reply) {
-                Ok(()) => reply[4] = kind + 1,
-                Err(errno) => {
-                    reply.truncate(7);
-                    reply[4] = 7; // Rlerror
-                    reply.extend(errno.to_le_bytes());
-                }
-            }
-            let n = reply.len();
-            ensure!(
-                n <= self.limit && replies.len() + n <= 1 << 20,
-                "input response limit"
-            );
-            reply[..4].copy_from_slice(&(n as u32).to_le_bytes());
-            replies.extend(reply);
         }
-        self.pending.drain(..consumed);
+        Ok(consumed)
+    }
+
+    fn reply(&mut self, frame: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        // A previous frame may still be waiting for peer credit. Only
+        // replace the current response if the operation fails partway.
+        let start = out.len();
+        let kind = frame[4];
+        out.extend_from_slice(&frame[..7]);
+        match self.request(kind, Reader(&frame[7..]), out) {
+            Ok(()) => out[start + 4] = kind + 1,
+            Err(errno) => {
+                out.truncate(start + 7);
+                out[start + 4] = 7; // Rlerror
+                out.extend(errno.to_le_bytes());
+            }
+        }
+        let n = out.len() - start;
+        if n > self.limit {
+            out.truncate(start);
+            anyhow::bail!("input response limit");
+        }
+        out[start..start + 4].copy_from_slice(&(n as u32).to_le_bytes());
         Ok(())
     }
 
@@ -404,9 +435,14 @@ impl Server {
             116 if !dir => {
                 // Tread
                 let (offset, count) = input.range(self.limit)?;
-                let bytes = files[node - 1].1.read(offset, count).map_err(|_| 5u32)?;
-                out.extend((bytes.len() as u32).to_le_bytes());
-                out.extend(bytes);
+                let start = out.len();
+                out.extend(0u32.to_le_bytes());
+                files[node - 1]
+                    .1
+                    .read_into(offset, count, out)
+                    .map_err(|_| 5u32)?;
+                let len = out.len() - start - 4;
+                out[start..start + 4].copy_from_slice(&(len as u32).to_le_bytes());
             }
             14 if self.input.create && dir => {
                 // Tlcreate creates a regular file and retargets this fid.
@@ -531,27 +567,28 @@ impl Server {
             40 if dir => {
                 // Treaddir
                 let (offset, count) = input.range(self.limit)?;
-                let mut entries = Vec::new();
+                let start = out.len();
+                out.extend(0u32.to_le_bytes());
                 for i in offset..files.len() {
                     let Some(name) = tree::entry(&files, id, i)? else {
                         continue;
                     };
-                    if entries.len() + 24 + name.len() > count {
+                    if out.len() - start - 4 + 24 + name.len() > count {
                         break;
                     }
                     let ty = qtype(&files, i + 1);
-                    qid(&mut entries, tree::inode(&files, i + 1), ty);
-                    entries.extend((i as u64 + 1).to_le_bytes());
-                    entries.push(match ty {
+                    qid(out, tree::inode(&files, i + 1), ty);
+                    out.extend((i as u64 + 1).to_le_bytes());
+                    out.push(match ty {
                         QT_DIR => 4,
                         QT_SYMLINK => 10,
                         _ => 8,
                     });
-                    entries.extend((name.len() as u16).to_le_bytes());
-                    entries.extend(name.as_bytes());
+                    out.extend((name.len() as u16).to_le_bytes());
+                    out.extend(name.as_bytes());
                 }
-                out.extend((entries.len() as u32).to_le_bytes());
-                out.extend(entries);
+                let len = out.len() - start - 4;
+                out[start..start + 4].copy_from_slice(&(len as u32).to_le_bytes());
             }
             8 => {
                 // Tstatfs

@@ -329,10 +329,13 @@ fn host_grants_pin_the_original_file_and_reject_links() -> Result<()> {
         frame(7, &READ_ONLY.to_le_bytes())
     );
     assert_eq!(std::fs::read(&file)?, b"abc");
+    let read = b"\x01\0\0\0\x01\0\0\0\0\0\0\0\x08\0\0\0";
+    assert_eq!(exchange(&mut live, 116, read)?, frame(117, b"\x02\0\0\0bc"));
     let old = directory.path().join("old");
     std::fs::rename(&file, &old)?;
     std::fs::write(&file, b"new")?;
     super::share::change(&mut input.files.lock().unwrap(), 0, 0, Some(b"xyz"))?;
+    assert_eq!(exchange(&mut live, 116, read)?, frame(117, b"\x02\0\0\0yz"));
     assert_eq!(std::fs::read(old)?, b"xyz");
     assert_eq!(std::fs::read(file)?, b"new");
     Ok(())
@@ -538,5 +541,73 @@ fn detached_link_fids_cannot_resurrect_an_unlinked_file() -> Result<()> {
         frame(7, &NOT_FOUND.to_le_bytes())
     );
     assert!(input.contents()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn batched_reads_and_partial_walk_failures_preserve_queued_replies() -> Result<()> {
+    let mut server = Server::new(Input::new([("x".into(), Bytes::from_static(b"abcd"))])?);
+    server.bind(1, ROOT).unwrap();
+    server.bind(2, 1).unwrap();
+    let read = frame(116, b"\x02\0\0\0\x01\0\0\0\0\0\0\0\x02\0\0\0");
+    // The first component emits a QID. The second is truncated.
+    let mut bad = frame(110, b"\x01\0\0\0\x03\0\0\0\x02\0\x01\0x\x03\0z");
+    bad[5] = 17;
+    let mut error = frame(7, &INVALID.to_le_bytes());
+    error[5] = 17;
+    let expected = frame(117, b"\x02\0\0\0bc");
+    let batch = [read.clone(), bad, read].concat();
+    for cut in 0..=batch.len() {
+        let mut replies = vec![1, 2, 3];
+        server.feed(&batch[..cut], &mut replies)?;
+        server.feed(&batch[cut..], &mut replies)?;
+        assert_eq!(&replies[..3], &[1, 2, 3]);
+        assert_eq!(&replies[3..], [&expected[..], &error, &expected].concat());
+        assert!(!server.fids.contains_key(&3));
+        assert!(server.pending.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn maximum_read_fits_exactly_and_excess_replies_leave_the_queue_intact() -> Result<()> {
+    let bytes = Bytes::from(vec![0xab; LIMIT]);
+    let mut server = Server::new(Input::new([("x".into(), bytes)])?);
+    server.bind(1, 1).unwrap();
+    let read = frame(116, b"\x01\0\0\0\0\0\0\0\0\0\0\0\xff\xff\xff\xff");
+    let mut replies = Vec::new();
+    for _ in 0..16 {
+        server.feed(&read, &mut replies)?;
+    }
+    assert_eq!(replies.len(), 1 << 20);
+    assert!(server.feed(&read, &mut replies).is_err());
+    assert_eq!(replies.len(), 1 << 20);
+    for reply in replies.chunks_exact(LIMIT) {
+        assert_eq!(&reply[..4], &(LIMIT as u32).to_le_bytes());
+        assert_eq!(&reply[4..7], &[117, 9, 0]);
+        assert_eq!(&reply[7..11], &((LIMIT - 11) as u32).to_le_bytes());
+        assert!(reply[11..].iter().all(|&b| b == 0xab));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_nearly_full_reply_queue_accepts_only_fitting_messages() -> Result<()> {
+    let mut server = Server::new(Input::new([("x".into(), Bytes::from_static(b"abcd"))])?);
+    server.bind(1, 1).unwrap();
+    let read = frame(116, b"\x01\0\0\0\0\0\0\0\0\0\0\0\x04\0\0\0");
+    let mut replies = Vec::with_capacity(REPLY_LIMIT);
+    replies.resize(REPLY_LIMIT - 11, 7);
+    let initial = replies.capacity();
+    assert!(server.feed(&read, &mut replies).is_err());
+    assert_eq!(replies.capacity(), initial);
+    assert_eq!(replies.len(), REPLY_LIMIT - 11);
+    assert!(replies.iter().all(|b| *b == 7));
+    // A read of an unknown fid produces an 11-byte error.
+    server.feed(&frame(116, &2u32.to_le_bytes()), &mut replies)?;
+    assert_eq!(
+        &replies[REPLY_LIMIT - 11..],
+        frame(7, &NOT_FOUND.to_le_bytes())
+    );
     Ok(())
 }

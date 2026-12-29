@@ -60,25 +60,29 @@ impl File {
         })
     }
 
-    pub fn read(&self, offset: usize, count: usize) -> io::Result<Vec<u8>> {
+    pub fn read_into(&self, offset: usize, count: usize, out: &mut Vec<u8>) -> io::Result<()> {
         let n = self.len()?.saturating_sub(offset).min(count);
         if n == 0 {
-            return Ok(Vec::new());
+            return Ok(());
         }
-        Ok(match self {
+        match self {
             Self::Directory(_) | Self::HardLink(_) | Self::Symlink(_) => {
                 return Err(io::ErrorKind::InvalidInput.into())
             }
-            Self::Frozen(b) => b[offset..offset + n].to_vec(),
-            Self::Private(b, _) => b[offset..offset + n].to_vec(),
+            Self::Frozen(b) => out.extend_from_slice(&b[offset..offset + n]),
+            Self::Private(b, _) => out.extend_from_slice(&b[offset..offset + n]),
             #[cfg(unix)]
             Self::Live(file) => {
                 use std::os::unix::fs::FileExt;
-                let mut bytes = vec![0; n];
-                file.read_exact_at(&mut bytes, offset as u64)?;
-                bytes
+                let start = out.len();
+                out.resize(start + n, 0);
+                if let Err(error) = file.read_exact_at(&mut out[start..], offset as u64) {
+                    out.truncate(start);
+                    return Err(error);
+                }
             }
-        })
+        }
+        Ok(())
     }
 
     // The explicit host grant owns this descriptor outside cell storage.
