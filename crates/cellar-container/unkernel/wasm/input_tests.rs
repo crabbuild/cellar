@@ -9,6 +9,85 @@ fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
     bytes
 }
 
+fn exchange(server: &mut Server, op: u8, payload: &[u8]) -> Result<Vec<u8>> {
+    let mut reply = Vec::new();
+    server.feed(&frame(op, payload), &mut reply)?;
+    Ok(reply)
+}
+
+#[test]
+fn links_round_trip_as_opaque_guest_text_and_keep_their_qids() -> Result<()> {
+    let input = Input::private(vec![])?;
+    let mut server = Server::new(input.clone());
+    server.bind(1, ROOT).unwrap();
+    let body = b"\x01\0\0\0\x01\0l\x04\0../t\0\0\0\0";
+    let created = exchange(&mut server, 16, body)?;
+    assert_eq!((created[4], created[7]), (17, QT_SYMLINK));
+    assert_eq!(
+        exchange(&mut server, 16, body)?,
+        frame(7, &17u32.to_le_bytes())
+    );
+    let walk = exchange(&mut server, 110, b"\x01\0\0\0\x02\0\0\0\x01\0\x01\0l")?;
+    assert_eq!(&walk[9..], &created[7..]);
+    let stat = exchange(&mut server, 24, b"\x02\0\0\0\xff\xff\0\0\0\0\0\0")?;
+    assert_eq!(&stat[15..28], &created[7..]);
+    assert_eq!(&stat[28..32], &0o120777u32.to_le_bytes());
+    assert_eq!(&stat[56..64], &4u64.to_le_bytes());
+    let list = exchange(&mut server, 40, b"\x01\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0")?;
+    assert!(list.ends_with(b"\x0a\x01\0l"));
+    assert_eq!(
+        exchange(&mut server, 12, b"\x02\0\0\0\0\0\0\0")?,
+        frame(7, &40u32.to_le_bytes())
+    );
+    assert_eq!(
+        exchange(&mut server, 74, b"\x01\0\0\0\x01\0l\x01\0\0\0\x01\0m")?,
+        frame(75, &[])
+    );
+    let read = frame(23, b"\x04\0../t");
+    assert_eq!(exchange(&mut server, 22, &2u32.to_le_bytes())?, read);
+    let committed = input.contents()?;
+    assert_eq!(committed, vec![("/m".into(), b"../t".to_vec())]);
+    let restored = Input::private(committed)?;
+    let mut next = Server::new(restored.clone());
+    next.bind(1, ROOT).unwrap();
+    assert_eq!(
+        exchange(&mut next, 110, b"\x01\0\0\0\x02\0\0\0\x01\0\x01\0m")?[9],
+        QT_SYMLINK
+    );
+    assert_eq!(exchange(&mut next, 22, &2u32.to_le_bytes())?, read);
+    assert_eq!(
+        exchange(&mut next, 76, b"\x01\0\0\0\x01\0m\0\0\0\0")?,
+        frame(77, &[])
+    );
+    assert!(restored.contents()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn link_creation_obeys_grants_record_validation_and_byte_budget() -> Result<()> {
+    for bad in [vec![], vec![0], vec![255], vec![b'x'; 4096]] {
+        assert!(Input::private(vec![("/l".into(), bad)]).is_err());
+    }
+    assert!(Input::private(vec![("/l".into(), vec![b'x']), ("l".into(), vec![])]).is_err());
+    assert!(Input::private(vec![("/l".into(), vec![b'x']), ("l/y".into(), vec![])]).is_err());
+    let body = b"\x01\0\0\0\x01\0l\x04\0../t\0\0\0\0";
+    let mut frozen = Server::new(Input::new([("file".into(), Bytes::new())])?);
+    frozen.bind(1, ROOT).unwrap();
+    assert_eq!(
+        exchange(&mut frozen, 16, body)?,
+        frame(7, &READ_ONLY.to_le_bytes())
+    );
+    let private = Input::private(vec![("a".into(), vec![0; share::MAX - 3])])?;
+    let mut server = Server::new(private.clone());
+    server.bind(1, ROOT).unwrap();
+    assert_eq!(
+        exchange(&mut server, 16, body)?,
+        frame(7, &28u32.to_le_bytes())
+    );
+    assert_eq!(private.contents()?.len(), 1);
+    Ok(())
+}
+
 #[test]
 fn bounded_flat_names_and_stable_receipts() -> Result<()> {
     let file = |name: &str| (name.to_owned(), Bytes::from_static(b"data"));

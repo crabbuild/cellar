@@ -459,6 +459,9 @@ impl Cell for Root {
                         ("printf retained >/mnt/input/report", 0),
                         ("printf lost >/mnt/input/report; exit 7", 7),
                         ("test $(cat /mnt/input/report) = retained", 0),
+                        ("cd /mnt/input; mkdir links; ln -s ../report links/latest; mv links renamed", 0),
+                        ("cd /mnt/input; rm renamed/latest; exit 7", 7),
+                        ("cd /mnt/input; test -L renamed/latest; test $(readlink renamed/latest) = ../report; test $(cat renamed/latest) = retained; rm renamed/latest; rmdir renamed", 0),
                     ] {
                         let out = self
                             .0

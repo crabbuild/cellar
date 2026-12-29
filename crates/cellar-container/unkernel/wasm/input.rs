@@ -67,7 +67,12 @@ impl Input {
         let mut entries = Vec::new();
         for (name, bytes) in files {
             budget = budget.checked_sub(bytes.len()).ok_or(Validation)?;
-            if let Some(dir) = name.strip_suffix('/') {
+            // A guest path is always relative. A leading slash is reserved
+            // for a symbolic link record in the cell's private SQLite tree.
+            if let Some(link) = name.strip_prefix('/') {
+                let file = tree::symlink(String::from_utf8(bytes)?).map_err(|_| Validation)?;
+                entries.push((link.to_string(), file));
+            } else if let Some(dir) = name.strip_suffix('/') {
                 ensure!(bytes.is_empty(), Validation);
                 entries.push((dir.to_string(), File::Directory));
             } else {
@@ -106,6 +111,7 @@ impl Input {
             .filter(|(name, _)| !name.is_empty())
             .map(|(name, file)| match file {
                 File::Directory => Ok((format!("{name}/"), Vec::new())),
+                File::Symlink(target) => Ok((format!("/{name}"), target.into_bytes())),
                 File::Private(data) => Ok((name, data)),
                 _ => anyhow::bail!(Validation),
             })
@@ -157,8 +163,21 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn qid(out: &mut Vec<u8>, id: usize, dir: bool) {
-    out.push(if dir { 0x80 } else { 0 });
+const QT_DIR: u8 = 0x80;
+const QT_SYMLINK: u8 = 0x02;
+
+fn qtype(files: &Files, id: usize) -> u8 {
+    if tree::is_dir(files, id) {
+        QT_DIR
+    } else if matches!(files[id - 1].1, File::Symlink(_)) {
+        QT_SYMLINK
+    } else {
+        0
+    }
+}
+
+fn qid(out: &mut Vec<u8>, id: usize, kind: u8) {
+    out.push(kind);
     out.extend(0u32.to_le_bytes());
     out.extend((id as u64 + 1).to_le_bytes());
 }
@@ -248,7 +267,7 @@ impl Server {
                     return Err(NOT_FOUND);
                 }
                 self.bind(fid, ROOT)?;
-                qid(out, ROOT, true);
+                qid(out, ROOT, QT_DIR);
                 return Ok(());
             }
             108 => return Ok(()), // No outstanding operations to flush.
@@ -259,7 +278,8 @@ impl Server {
         let directory = self.input.files.clone();
         let mut files = directory.lock().unwrap();
         let writable = self.input.writable;
-        let dir = tree::is_dir(&files, id);
+        let ty = qtype(&files, id);
+        let dir = ty == QT_DIR;
         match kind {
             110 => {
                 // Twalk
@@ -281,7 +301,7 @@ impl Server {
                             return Ok(());
                         }
                     }
-                    qid(out, dest, tree::is_dir(&files, dest));
+                    qid(out, dest, qtype(&files, dest));
                 }
                 if !input.0.is_empty() {
                     return Err(INVALID);
@@ -305,12 +325,18 @@ impl Server {
                     )
                 } else {
                     (
-                        if writable { 0o100600 } else { 0o100444 },
+                        if ty == QT_SYMLINK {
+                            0o120777
+                        } else if writable {
+                            0o100600
+                        } else {
+                            0o100444
+                        },
                         files[id - 1].1.len().map_err(|_| 5u32)? as u64,
                     )
                 };
                 out.extend(0x7ffu64.to_le_bytes());
-                qid(out, id, dir);
+                qid(out, id, ty);
                 for v in [mode, 0, 0] {
                     out.extend(v.to_le_bytes());
                 }
@@ -334,6 +360,33 @@ impl Server {
                     out.extend(v.to_le_bytes());
                 }
             }
+            16 if self.input.create && dir => {
+                let name = input.text()?;
+                let target = input.text()?;
+                let _gid = input.word()?;
+                if !input.0.is_empty() {
+                    return Err(INVALID);
+                }
+                let link = tree::symlink(target.to_owned())?;
+                let child = tree::create(&mut files, id, name, link)?;
+                qid(out, child, QT_SYMLINK);
+            }
+            22 => {
+                if !input.0.is_empty() || dir {
+                    return Err(INVALID);
+                }
+                let File::Symlink(target) = &files[id - 1].1 else {
+                    return Err(INVALID);
+                };
+                if target.len() + 9 > self.limit {
+                    return Err(75); // EOVERFLOW
+                }
+                out.extend((target.len() as u16).to_le_bytes());
+                out.extend(target.as_bytes());
+            }
+            // Linux resolves the link inside the guest namespace. Never
+            // interpret a link fid as its target or open it as a data file.
+            12 | 26 | 50 | 116 | 118 if ty == QT_SYMLINK => return Err(40), // ELOOP
             12 => {
                 // Tlopen
                 let flags = input.word()?;
@@ -343,7 +396,7 @@ impl Server {
                 if flags & 0o1000 != 0 {
                     share::change(&mut files, id - 1, 0, None).map_err(|_| 5u32)?;
                 }
-                qid(out, id, dir);
+                qid(out, id, ty);
                 out.extend(0u32.to_le_bytes());
             }
             116 if !dir => {
@@ -362,9 +415,9 @@ impl Server {
                 if !input.0.is_empty() || mode & 0o170000 != 0 && mode & 0o170000 != 0o100000 {
                     return Err(INVALID);
                 }
-                let child = tree::create(&mut files, id, name, false)?;
+                let child = tree::create(&mut files, id, name, File::Private(Vec::new()))?;
                 self.fids.insert(fid, child);
-                qid(out, child, false);
+                qid(out, child, 0);
                 out.extend(0u32.to_le_bytes());
             }
             72 if self.input.create && dir => {
@@ -373,8 +426,8 @@ impl Server {
                 if !input.0.is_empty() {
                     return Err(INVALID);
                 }
-                let child = tree::create(&mut files, id, name, true)?;
-                qid(out, child, true);
+                let child = tree::create(&mut files, id, name, File::Directory)?;
+                qid(out, child, QT_DIR);
             }
             20 | 74 if self.input.create => {
                 let source = if kind == 74 {
@@ -446,10 +499,14 @@ impl Server {
                     if entries.len() + 24 + name.len() > count {
                         break;
                     }
-                    let folder = tree::is_dir(&files, i + 1);
-                    qid(&mut entries, i + 1, folder);
+                    let ty = qtype(&files, i + 1);
+                    qid(&mut entries, i + 1, ty);
                     entries.extend((i as u64 + 1).to_le_bytes());
-                    entries.push(if folder { 4 } else { 8 });
+                    entries.push(match ty {
+                        QT_DIR => 4,
+                        QT_SYMLINK => 10,
+                        _ => 8,
+                    });
                     entries.extend((name.len() as u16).to_le_bytes());
                     entries.extend(name.as_bytes());
                 }

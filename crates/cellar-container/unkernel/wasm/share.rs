@@ -9,6 +9,8 @@ use std::io;
 
 pub(super) enum File {
     Directory,
+    // Opaque Linux link text. Never resolve it on the host.
+    Symlink(String),
     Frozen(Bytes),
     Private(Vec<u8>),
     #[cfg(unix)]
@@ -27,6 +29,7 @@ impl File {
     pub fn len(&self) -> io::Result<usize> {
         Ok(match self {
             Self::Directory => 0,
+            Self::Symlink(target) => target.len(),
             Self::Frozen(b) => b.len(),
             Self::Private(b) => b.len(),
             #[cfg(unix)]
@@ -47,7 +50,7 @@ impl File {
             return Ok(Vec::new());
         }
         Ok(match self {
-            Self::Directory => return Err(io::ErrorKind::InvalidInput.into()),
+            Self::Directory | Self::Symlink(_) => return Err(io::ErrorKind::InvalidInput.into()),
             Self::Frozen(b) => b[offset..offset + n].to_vec(),
             Self::Private(b) => b[offset..offset + n].to_vec(),
             #[cfg(unix)]
@@ -105,7 +108,7 @@ pub(super) fn change(
                 f.set_len(new as u64)?;
             }
         }
-        File::Directory | File::Frozen(_) => anyhow::bail!(Validation),
+        File::Directory | File::Symlink(_) | File::Frozen(_) => anyhow::bail!(Validation),
     }
     Ok(())
 }
