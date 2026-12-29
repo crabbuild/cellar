@@ -110,6 +110,10 @@ The fleet size check uses the actual captured WAL bytes. A completed
 proof ends the wait. Each transaction keeps its own result and ticket.
 Failed publication fences the speculative suffix, including reads.
 
+Archive cleanup yields to SQL traffic and file synchronization between
+objects. Shutdown waits for the current operation. A later sweep can
+revisit uncollected objects using the new backup’s live set.
+
 ## Retain, restore and reopen
 
 The [supervisor](../../crates/cellar/durability/postgres/supervision.rs)

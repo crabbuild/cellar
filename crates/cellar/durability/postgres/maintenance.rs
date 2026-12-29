@@ -4,7 +4,7 @@
 //! This is opportunistic. Only PostgreSQL performs WAL ordering and
 //! checkpoints. No maintenance completion constitutes a durability proof.
 
-use super::admission::Admission;
+use super::{admission::Admission, collection::Cursor};
 use crate::asyncrt;
 use std::{io, path::PathBuf, sync::Arc, time::Duration};
 use tempfile::TempDir;
@@ -15,6 +15,37 @@ pub(super) enum Request {
     Collect(super::collection::Sweep),
 }
 
+/// Do not compete with WAL publication on the same store. A quiet interval
+/// covers gaps between successive requests from a single client. Under
+/// sustained traffic allow one object per second to avoid starving cleanup.
+struct Pacing {
+    seen: u64,
+    quiet_at: u64,
+    due: u64,
+}
+
+impl Pacing {
+    fn new(now: u64, seen: u64) -> Self {
+        Self {
+            seen,
+            quiet_at: now.saturating_add(25),
+            due: now.saturating_add(1000),
+        }
+    }
+
+    fn ready(&mut self, now: u64, requests: u64, busy: bool) -> bool {
+        if busy || self.seen != requests {
+            self.seen = requests;
+            self.quiet_at = now.saturating_add(25);
+        }
+        if now < self.quiet_at && now < self.due {
+            return false;
+        }
+        self.due = now.saturating_add(1000);
+        true
+    }
+}
+
 pub(super) async fn run(
     root: Arc<TempDir>,
     queue: Arc<Admission>,
@@ -22,19 +53,40 @@ pub(super) async fn run(
     mut requests: mpsc::Receiver<Request>,
 ) -> anyhow::Result<()> {
     let fs = asyncrt::fs();
-    while let Some(request) = requests.recv().await {
-        if requests.is_closed() {
-            break;
-        }
-        if let Request::Collect(sweep) = request {
-            match sweep.run().await {
-                Ok(bytes) => {
+    let count = || metrics.requests.load(std::sync::atomic::Ordering::Relaxed);
+    let mut collecting: Option<(Cursor, Pacing)> = None;
+    while !requests.is_closed() {
+        // Prioritize flushes and closure without cancelling an in-flight
+        // store operation. A later verified snapshot supersedes an old
+        // cursor and scans every older generation against its own live set.
+        if let Some((cursor, pace)) = collecting.as_mut().filter(|_| requests.is_empty()) {
+            let now = asyncrt::mono_ms();
+            if !pace.ready(now, count(), queue.oldest_ms(now).is_some()) {
+                asyncrt::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
+            match cursor.step().await {
+                Ok(Some(bytes)) => {
                     metrics
                         .reclaimed
                         .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
                 }
-                Err(error) => tracing::warn!(%error, "PostgreSQL collection deferred"),
+                Ok(None) => collecting = None,
+                Err(error) => {
+                    tracing::warn!(%error, "PostgreSQL collection deferred");
+                    collecting = None;
+                }
             }
+            continue;
+        }
+        let Some(request) = requests.recv().await else {
+            break;
+        };
+        if requests.is_closed() {
+            break;
+        }
+        if let Request::Collect(sweep) = request {
+            collecting = Some((sweep.start(), Pacing::new(asyncrt::mono_ms(), count())));
             continue;
         }
         let guard = root.clone();
@@ -108,4 +160,62 @@ pub(super) async fn run(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collection_yields_between_requests_and_progresses_under_load() {
+        let mut pace = Pacing::new(0, 1);
+        assert!(!pace.ready(12, 1, false));
+        assert!(!pace.ready(25, 2, false));
+        assert!(!pace.ready(45, 2, true));
+        assert!(!pace.ready(69, 2, false));
+        assert!(pace.ready(70, 2, false));
+        assert!(pace.ready(71, 2, false));
+        assert!(!pace.ready(1070, 20, true));
+        assert!(pace.ready(1071, 21, true));
+        assert!(!pace.ready(1072, 22, true));
+    }
+
+    #[tokio::test]
+    async fn closure_leaves_deferred_objects_for_the_next_sweep() -> anyhow::Result<()> {
+        use object_store::{memory::InMemory, path::Path, ObjectStore};
+        let store = Arc::new(InMemory::new());
+        let key = Path::from(format!("test/data/1/{}", "a".repeat(64)));
+        store.put(&key, vec![1, 2, 3].into()).await?;
+        let sweep = super::super::collection::Sweep {
+            store: store.clone(),
+            prefix: Path::from("test/data"),
+            before: 2,
+            live: Default::default(),
+        };
+        let (sender, receiver) = mpsc::channel(1);
+        assert!(sender.try_send(Request::Collect(sweep)).is_ok());
+        let domain = asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+        let queue = Arc::new(Admission::default());
+        let _busy = queue.reserve(0).unwrap();
+        let root = Arc::new(tempfile::tempdir()?);
+        let result = domain
+            .run(async move {
+                let close = async move {
+                    // Capacity returns only once the worker has taken the sweep.
+                    drop(sender.reserve().await.unwrap());
+                    drop(sender);
+                };
+                let (result, ()) = futures_util::future::join(
+                    run(root, queue, Default::default(), receiver),
+                    close,
+                )
+                .await;
+                result
+            })
+            .await;
+        domain.shutdown().await;
+        result??;
+        assert_eq!(store.head(&key).await?.size, 3);
+        Ok(())
+    }
 }

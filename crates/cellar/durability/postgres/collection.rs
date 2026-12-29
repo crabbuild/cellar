@@ -7,7 +7,7 @@
 
 use anyhow::{ensure, Result};
 use cellar_pglite::archive::{Base, Inventory, Piece};
-use futures_util::TryStreamExt;
+use futures_util::{stream::BoxStream, TryStreamExt};
 use object_store::{path::Path, Error, ObjectStore};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, sync::Arc};
@@ -78,19 +78,35 @@ impl Sweep {
             && !self.live.contains(path)
     }
 
-    pub async fn run(self) -> Result<u64> {
-        let mut objects = self.store.list(Some(&self.prefix));
-        let mut reclaimed = 0_u64;
-        while let Some(object) = objects.try_next().await? {
-            if self.obsolete(&object.location) {
-                match self.store.delete(&object.location).await {
-                    Ok(()) => reclaimed = reclaimed.saturating_add(object.size),
-                    Err(Error::NotFound { .. }) => {}
-                    Err(e) => return Err(e.into()),
-                }
+    pub fn start(self) -> Cursor {
+        let objects = self.store.list(Some(&self.prefix));
+        Cursor {
+            sweep: self,
+            objects,
+        }
+    }
+}
+
+pub(super) struct Cursor {
+    sweep: Sweep,
+    objects: BoxStream<'static, object_store::Result<object_store::ObjectMeta>>,
+}
+
+impl Cursor {
+    /// Return to the scheduler between objects. Once a delete starts, always
+    /// await its completion. Unvisited objects remain eligible next time.
+    pub async fn step(&mut self) -> Result<Option<u64>> {
+        let Some(object) = self.objects.try_next().await? else {
+            return Ok(None);
+        };
+        if self.sweep.obsolete(&object.location) {
+            match self.sweep.store.delete(&object.location).await {
+                Ok(()) => return Ok(Some(object.size)),
+                Err(Error::NotFound { .. }) => {}
+                Err(e) => return Err(e.into()),
             }
         }
-        Ok(reclaimed)
+        Ok(Some(0))
     }
 }
 
@@ -120,7 +136,12 @@ mod tests {
         for obj in [&shared, &stale, &current, &future, &other] {
             store.put(obj, vec![1, 2, 3].into()).await?;
         }
-        assert_eq!(sweep.run().await?, 3);
+        let mut cursor = sweep.start();
+        let mut reclaimed = 0;
+        while let Some(bytes) = cursor.step().await? {
+            reclaimed += bytes;
+        }
+        assert_eq!(reclaimed, 3);
         for obj in [&shared, &current, &future, &other] {
             store.head(obj).await?;
         }
