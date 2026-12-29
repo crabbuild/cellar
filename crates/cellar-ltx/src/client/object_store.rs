@@ -39,8 +39,8 @@ use object_store::aws::{
 use object_store::client::HttpRequestBody;
 use object_store::path::Path as ObjPath;
 use object_store::{
-    Attribute, AttributeValue, Attributes, ClientOptions, GetOptions, GetRange, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, RetryConfig,
+    Attribute, AttributeValue, Attributes, ClientOptions, GetOptions, GetRange, MultipartUpload,
+    ObjectStore, PutMultipartOptions, PutOptions, PutPayload, RetryConfig,
 };
 
 use crate::paged::RangeReader;
@@ -122,6 +122,10 @@ pub const DEFAULT_REGION: &str = "us-east-1";
 /// `put_multipart`; below it, a single `put`. Matches the Go uploader's 5 MiB
 /// `PartSize` default (s3/replica_client.go:99).
 pub const MULTIPART_THRESHOLD: usize = 5 * 1024 * 1024;
+
+/// How many parts an upload of a file aims at when the file is still being
+/// written. S3 allows 10,000, and the size is known only roughly.
+const PLANNED_PARTS: u64 = 5_000;
 
 // ── Config ────────────────────────────────────────────────────────────────────
 
@@ -786,6 +790,21 @@ fn map_os_error(e: object_store::Error) -> Error {
     }
 }
 
+/// Aborts a multipart upload that failed. Its completed parts would otherwise
+/// stay in the storage service.
+async fn settle_multipart<T>(
+    mut upload: Box<dyn MultipartUpload>,
+    result: Result<T>,
+    key: &ObjPath,
+) -> Result<T> {
+    if result.is_err() {
+        if let Err(abort_error) = upload.abort().await {
+            tracing::warn!(%abort_error, %key, "failed LTX multipart upload could not be aborted");
+        }
+    }
+    result
+}
+
 #[async_trait::async_trait]
 impl ReplicaClient for ObjectStoreClient {
     async fn ltx_files(&self, level: i32, seek: TXID) -> Result<Vec<FileInfo>> {
@@ -998,16 +1017,7 @@ impl ReplicaClient for ObjectStoreClient {
                 Ok(())
             }
             .await;
-            if let Err(upload_error) = upload_result {
-                if let Err(abort_error) = upload.abort().await {
-                    tracing::warn!(
-                        %abort_error,
-                        key = %key,
-                        "failed LTX multipart upload could not be aborted"
-                    );
-                }
-                return Err(upload_error);
-            }
+            settle_multipart(upload, upload_result, &key).await?;
         }
 
         Ok(FileInfo {
@@ -1080,12 +1090,70 @@ impl ReplicaClient for ObjectStoreClient {
             Ok(())
         }
         .await;
-        if let Err(error) = upload_result {
-            if let Err(abort_error) = upload.abort().await {
-                tracing::warn!(%abort_error, %key, "failed LTX multipart upload could not be aborted");
-            }
-            return Err(error);
+        settle_multipart(upload, upload_result, &key).await?;
+        Ok(FileInfo {
+            level,
+            min_txid,
+            max_txid,
+            size: size as i64,
+            created_at: Some(
+                std::time::UNIX_EPOCH
+                    + std::time::Duration::from_millis(header.timestamp.max(0) as u64),
+            ),
+            ..Default::default()
+        })
+    }
+
+    async fn write_ltx_file_from_parts(
+        &self,
+        level: i32,
+        min_txid: TXID,
+        max_txid: TXID,
+        mut parts: super::FileParts,
+    ) -> Result<FileInfo> {
+        // All parts but the last have one size, because some stores refuse
+        // others. So a large file needs larger parts from the beginning.
+        let part_size = usize::try_from(parts.size_bound().div_ceil(PLANNED_PARTS))
+            .map_err(|error| Error::Other(error.into()))?
+            .max(self.config.effective_part_size())
+            .max(MULTIPART_THRESHOLD);
+        let first = parts.next(part_size).await?;
+        if first.len() < MULTIPART_THRESHOLD {
+            return self.write_ltx_file(level, min_txid, max_txid, &first).await;
         }
+        let header = ltx::Header::parse(&first)?;
+        let mut attributes = Attributes::new();
+        attributes.insert(
+            Attribute::Metadata(self.config.timestamp_metadata_key.as_str().into()),
+            AttributeValue::from(format_rfc3339_nano(header.timestamp)?),
+        );
+        let store = self.store().await?;
+        let key = ObjPath::from(self.ltx_key(level, min_txid, max_txid));
+        let options = PutMultipartOptions {
+            attributes,
+            extensions: self.upload_extensions.clone(),
+            ..Default::default()
+        };
+        let mut upload = store
+            .put_multipart_opts(&key, options)
+            .await
+            .map_err(map_os_error)?;
+        let upload_result: Result<u64> = async {
+            let mut size = 0;
+            let mut part = first;
+            while !part.is_empty() {
+                size += part.len() as u64;
+                upload
+                    .put_part(PutPayload::from(part))
+                    .await
+                    .map_err(map_os_error)?;
+                part = parts.next(part_size).await?;
+            }
+            upload.complete().await.map_err(map_os_error)?;
+            Ok(size)
+        }
+        .await;
+        let size = settle_multipart(upload, upload_result, &key).await?;
         Ok(FileInfo {
             level,
             min_txid,

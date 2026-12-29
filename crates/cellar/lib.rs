@@ -259,6 +259,8 @@ pub mod replication;
 pub(crate) mod replication_coverage;
 #[path = "durability/replication/dirty_cells.rs"]
 mod replication_dirty_cells;
+#[path = "durability/replication/history.rs"]
+mod replication_history;
 #[path = "durability/replication/options.rs"]
 pub mod replication_options;
 #[path = "durability/replication/work.rs"]

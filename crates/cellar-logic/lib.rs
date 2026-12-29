@@ -27,6 +27,7 @@ pub mod fleet_admission;
 pub mod fleet_placement;
 pub mod format;
 pub mod gate;
+pub mod history;
 pub mod http;
 pub mod isolate;
 pub mod kv;
