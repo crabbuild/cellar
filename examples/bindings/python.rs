@@ -13,7 +13,8 @@ fn main() -> Result<()> {
             Source::new(include_str!("app.py"), "app.py")
                 .events([EventKind::Fetch])
                 .cell_events("Counter", [EventKind::Fetch])
-                .cell_events("OtherCounter", [EventKind::Fetch]),
+                .cell_events("OtherCounter", [EventKind::Fetch])
+                .cell_events("Cart", [EventKind::Fetch]),
             |application, monitor| {
                 let stopped = monitor.clone();
                 Host::fleet()

@@ -29,6 +29,26 @@ def read(origin, binding, name):
     return request(origin, f"/bindings/{binding}/{name}")[1]
 
 
+def check_cart(origin, *, restarted):
+    empty = {"book": 0, "mug": 0}
+    saved = {"book": 1, "mug": 1}
+    maya = "/carts/42"
+    leo = "/carts/43"
+    assert request(origin, leo)[1] == empty
+    if not restarted:
+        assert request(origin, maya)[1] == empty
+        assert request(origin, maya + "/book", "POST")[1] == {"book": 1, "mug": 0}
+        assert request(origin, maya)[1] == {"book": 1, "mug": 0}
+        assert request(origin, maya + "/mug", "POST")[1] == saved
+        request(origin, maya + "/unknown", "POST", (404,))
+        request(origin, maya + "/book", statuses=(404,))
+        request(origin, maya, "POST", (404,))
+        request(origin, maya, "DELETE", (405,))
+        request(origin, "/bindings/CARTS/42", statuses=(404,))
+    assert request(origin, maya)[1] == saved
+    assert request(origin, leo)[1] == empty
+
+
 def check(origin, name):
     """Return the snapshots that a restart must preserve, including cell scopes."""
     first = read(origin, "COUNTERS", name)

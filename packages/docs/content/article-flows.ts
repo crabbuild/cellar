@@ -595,6 +595,9 @@ export const articleFlows: Record<string, Flow[]> = {
   ],
   "examples/bindings": [
     [
+      ["CARTS", "Class Cart"],
+      ["Class Cart", "Cell 42"],
+      ["Class Cart", "Cell 43"],
       ["COUNTERS", "Class Counter"],
       ["COUNTER_ALIAS", "Class Counter"],
       ["OTHER_COUNTERS", "Class OtherCounter"],

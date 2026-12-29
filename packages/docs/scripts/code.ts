@@ -1,6 +1,7 @@
 // Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 import { readFileSync, existsSync } from "node:fs";
 import { excerpts, type Excerpt } from "../content/excerpts.ts";
+import { languages } from "../content/languages.ts";
 import { primitives } from "../content/primitives.ts";
 import { repo, type Item } from "../lib/model.ts";
 
@@ -576,6 +577,11 @@ export function panels({ slug, section }: Item, sha: string) {
   }
   if (selection === bindings)
     result.push(readExcerpt("jsRoute", "JavaScript", sha));
+  if (slug === "examples/bindings" || slug === "primitives/cells") {
+    const prefix = slug === "examples/bindings" ? "cart" : "routeCart";
+    for (const { name } of languages)
+      result.push(readExcerpt(`${prefix}${name}`, "Cart · " + name, sha));
+  }
   if (selection === primitive.streams || slug === "build/streaming") {
     result.push(
       readExcerpt("pyStream", "Python SSE", sha),

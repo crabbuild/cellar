@@ -38,6 +38,31 @@ export const languages = [
 ] as const;
 export type Language = (typeof languages)[number];
 
+export function cartSteps(
+  language: Language,
+  start: string,
+): Quickstart["steps"] {
+  const origin = "http://127.0.0.1:9876/carts";
+  return [
+    [
+      "Start the " + language.name + " cart from the repository root",
+      start,
+      language.needs + " Wait for the server to print ready.",
+    ],
+    [
+      "Add a book and compare carts",
+      `curl -fsS -w '\\n' -X POST ${origin}/42/book
+curl -fsS ${origin}/43`,
+      "Run in a second terminal. With fresh data, Maya has one book and Leo has none.",
+    ],
+    [
+      "Restart and read Maya’s cart",
+      `curl -fsS ${origin}/42`,
+      'After repeating the first block, expect {"book":1,"mug":0}. Each POST adds another item.',
+    ],
+  ];
+}
+
 export function counterSteps(
   language: Language,
   start: string,

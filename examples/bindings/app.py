@@ -1,6 +1,6 @@
 # Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-"""Configured aliases route to named cells with independent durable counters."""
+"""Route requests to named shopping carts and counters."""
 
 import re
 
@@ -58,14 +58,51 @@ class OtherCounter(Counter):
     """Reuse the behavior under a separately configured class namespace."""
 
 
+class Cart:
+    async def fetch(self, request, ctx):
+        snapshot = await ctx.storage.read_json("items")
+        items = snapshot.value if snapshot.present else {"book": 0, "mug": 0}
+        if not isinstance(items, dict) or any(
+            type(items.get(key)) is not int or not 0 <= items[key] <= MAX_COUNT
+            for key in ("book", "mug")
+        ):
+            raise ValueError("invalid cart quantities")
+        if request.method == "GET":
+            return Response.json(items)
+
+        item = request.path.rsplit("/", 1)[-1]
+        if item not in ("book", "mug"):
+            return Response.json({"error": "unknown item"}, 404)
+        if items[item] == MAX_COUNT:
+            return Response.json({"error": "cart limit"}, 409)
+
+        updated = {**items, item: items[item] + 1}
+        try:
+            await ctx.storage.apply(
+                checks={"items": snapshot},
+                puts={"items": updated},
+            )
+        except Conflict as error:
+            if error.outcome != "not_committed":
+                raise
+            return Response.json({"error": "cart changed"}, 409)
+        await ctx.storage.sync()
+        return Response.json(updated)
+
+
 async def fetch(request, ctx):
     if request.method not in ("GET", "POST"):
         return Response.json({"error": "use GET or POST"}, 405)
 
+    cart = re.fullmatch(r"/carts/([A-Za-z0-9_-]{1,64})(?:/(book|mug))?", request.path)
+    if cart and (request.method == "POST") == bool(cart[2]):
+        cell = ctx.namespace("CARTS").get_by_name(cart[1])
+        return await cell.fetch(request)
+
     route = re.fullmatch(r"/bindings/([^/]+)/([^/]*)", request.path)
 
     if route is None:
-        return Response.json({"error": "use /bindings/COUNTERS/demo"}, 404)
+        return Response.json({"error": "unknown route"}, 404)
 
     binding, name = route.groups()
 

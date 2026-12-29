@@ -100,8 +100,9 @@ export function AlarmExample({ handler }: { handler: CodePanel }) {
           <span className="eyebrow">Alarms</span>
           <h2 id="alarms-title">Wake a cell later.</h2>
           <p>
-            Save a job and its deadline together. This Rust handler checks the
-            job ID so a second delivery won’t repeat the update.
+            A cart reminder needs to survive a restart. This Rust example saves
+            a job with its deadline and checks its ID to handle repeat
+            deliveries.
           </p>
           <div className="source-example article-content">
             <CodeExcerpt
@@ -201,8 +202,9 @@ export function RoomExample({ commands }: { commands: string[] }) {
           <span className="eyebrow">WebSockets</span>
           <h2 id="connections-title">State outlives the socket.</h2>
           <p>
-            A room saves its message count before echoing each frame. Send a
-            message, restart the server and reconnect to the same room.
+            How could Maya’s laptop follow changes from her phone? Try a
+            separate WebSocket room. It remembers how many messages it received
+            across reconnects.
           </p>
           <figure className="work-trace" aria-label="WebSocket simulation">
             <div className="diagram-bar">
@@ -245,7 +247,7 @@ export function RoomExample({ commands }: { commands: string[] }) {
               [
                 "Start the streaming example",
                 commands[languages.indexOf(language)],
-                "Stop the counter first. Run from the repository root and wait for ready.",
+                "Stop the cart server first. Run from the repository root and wait for ready.",
               ],
               [
                 "Send two frames with Node.js 24",

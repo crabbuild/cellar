@@ -17,7 +17,8 @@ fn main() -> Result<()> {
         Source::module()
             .events([EventKind::Fetch])
             .cell_events("Counter", [EventKind::Fetch])
-            .cell_events("OtherCounter", [EventKind::Fetch]),
+            .cell_events("OtherCounter", [EventKind::Fetch])
+            .cell_events("Cart", [EventKind::Fetch]),
         |application| {
             let stop = application.clone();
             Host::fleet()

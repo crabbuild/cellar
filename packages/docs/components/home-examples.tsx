@@ -13,6 +13,7 @@ export function HomeExamples({
   panels,
   children,
   anchor,
+  initialTask = 0,
   more,
 }: {
   panels: (CodePanel & {
@@ -23,11 +24,12 @@ export function HomeExamples({
   })[];
   children: ReactNode;
   anchor: "example-code" | "recipe";
+  initialTask?: number;
   more: ReactNode;
 }) {
   const { language, choose } = useLanguage();
   const [wrap, setWrap] = useState(true);
-  const [task, setTask] = useState(0);
+  const [task, setTask] = useState(initialTask);
   const recipes = anchor === "recipe";
   useEffect(() => {
     if (!recipes) return;

@@ -9,6 +9,9 @@ TypeScript and Python.
 
 ```mermaid
 flowchart LR
+    carts["CARTS"] --> cart["Class Cart"]
+    cart --> maya["Cell 42"]
+    cart --> leo["Cell 43"]
     a["COUNTERS"] --> c["Class Counter"]
     b["COUNTER_ALIAS"] --> c
     o["OTHER_COUNTERS"] --> d["Class OtherCounter"]
@@ -27,6 +30,29 @@ Start with Rust, which needs no other runtime:
 ```sh
 cargo run --locked -p cellule --bin cellule -- dev examples/bindings/project-rust.json --no-watch
 ```
+
+## Shopping cart
+
+Maya’s phone and laptop both send requests to `Cart/42`. The router selects
+the `CARTS` binding and uses `42` as the cell name. Leo’s `Cart/43` has
+its own SQLite database.
+
+```sh
+curl -fsS -w '\n' -X POST http://127.0.0.1:9876/carts/42/book
+curl -fsS http://127.0.0.1:9876/carts/43
+```
+
+With fresh data, Maya gets `{"book":1,"mug":0}` and Leo gets `{"book":0,"mug":0}`.
+Stop the server with Ctrl-C and repeat the startup command in the same directory.
+
+```sh
+curl -fsS http://127.0.0.1:9876/carts/42
+echo
+curl -fsS -X POST http://127.0.0.1:9876/carts/42/mug
+```
+
+The first response still contains the book. The second adds a mug.
+Each POST adds one item. Use GET to read without changing the cart.
 
 ## Try it
 
@@ -59,6 +85,7 @@ from zero.
 ```json
 {
   "bindings": [
+    { "type": "durable_object_namespace", "name": "CARTS", "class_name": "Cart" },
     { "type": "durable_object_namespace", "name": "COUNTERS", "class_name": "Counter" },
     { "type": "durable_object_namespace", "name": "COUNTER_ALIAS", "class_name": "Counter" },
     { "type": "durable_object_namespace", "name": "OTHER_COUNTERS", "class_name": "OtherCounter" }
@@ -88,8 +115,8 @@ Ok(Output::Http(cell.fetch(&context, request).await?))
   409 if another request changed the count first.
 - A repeated `POST` adds one again. If a response is lost, the count may or may not have
   changed. Real commands should carry an [operation ID](../../docs/07-routing-rpc.md).
-- A binding is not permission. The handler accepts only the three names that it knows, and this
-  example has no authentication.
+- The router reserves `CARTS` for the cart routes. Only the three counter bindings are
+  available under `/bindings`. This demo has no authentication. Check cart ownership in a real app.
 
 ## Run it in another language
 
