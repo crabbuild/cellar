@@ -2,9 +2,9 @@
 
 //! Opt-in exchange of trusted, stateless prepared machines. A plaintext
 //! KWSNAP1 is never a durable reference, ownership proof or portable ticket.
-mod wire;
+use super::prepared as wire;
 
-use super::{governor::Account, Config, Snapshot, Template, Unkernel};
+use super::super::{governor::Account, Config, Snapshot, Template, Unkernel};
 use crate::Validation;
 use anyhow::{ensure, Context as _, Result};
 use bytes::Bytes;
@@ -14,20 +14,22 @@ impl Config {
     /// Enable plaintext KWSNAP1 import and export for trusted setup code.
     /// Only the pinned one-CPU initramfs without attached devices is supported.
     /// Leave disabled for tenants that can supply their own setup artifacts.
-    pub fn trusted_template_exchange(mut self) -> Result<Self> {
+    pub fn trusted_template_exchange(mut self, scope: impl Into<String>) -> Result<Self> {
+        let scope = scope.into();
+        ensure!(!scope.is_empty() && self.kwsnap.is_none(), Validation);
         let image = self.runtime.image().context(Validation)?;
         ensure!(
             image.virtual_cpus() == 1 && image.root_id() == "base" && !image.hardware(),
             "KWSNAP1 requires the one-CPU Wasmtime base kernel"
         );
-        self.template_exchange = true;
+        self.template_exchange = Some(scope);
         Ok(self)
     }
 
     fn exchange_account(&self, context: &Context) -> Result<Option<Account>> {
         let cell = context.identity().context(Validation)?;
         ensure!(
-            self.template_exchange && self.class == cell.class,
+            self.template_exchange.as_ref() == Some(&cell.scope) && self.class == cell.class,
             Validation
         );
         Ok(self.account(&cell.scope))
@@ -65,8 +67,14 @@ impl Unkernel {
         let size = (config.memory_mib as usize) << 20;
         let authority = context.container_provider_authority()?;
         authority.check(context)?;
+        let fingerprint = config
+            .runtime
+            .image()
+            .context(Validation)?
+            .fingerprint()?
+            .to_owned();
         let saved = asyncrt::try_blocking(move || {
-            let mut saved = wire::decode(&artifact, trusted_sha256, size, account)?;
+            let mut saved = wire::decode(&artifact, trusted_sha256, size, account, &fingerprint)?;
             saved.memory.freeze()?;
             Ok::<_, anyhow::Error>(saved)
         })?

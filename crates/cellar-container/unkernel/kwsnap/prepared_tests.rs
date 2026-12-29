@@ -1,6 +1,9 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 use super::*;
+const MAGIC: &[u8; 8] = b"KWSNAP1\n";
+const BLOCK: usize = 65536;
+const RECORD: usize = BLOCK + 4;
 
 const SIZE: usize = 1 << 20;
 const BANNER: &str = "Linux version 7.3.8+ (unkernel@unkernel) (Ubuntu clang version 22.1.8 (++20260714014902+ca7933e47d3a-1~exp1~20260714135019.80), LLD 22.1.8 (https://github.com/llvm/llvm-project.git 7e959b5dadcfdde3162f33655eb8ee05d0817873)) #bdb9ff8723eb Tue Dec  8 09:12:39 UTC 2026";
@@ -20,7 +23,7 @@ fn sample() -> Result<Checkpoint> {
 }
 
 fn read(data: &[u8]) -> Result<Checkpoint> {
-    decode(data, Sha256::digest(data).into(), SIZE, None)
+    decode(data, Sha256::digest(data).into(), SIZE, None, BANNER)
 }
 
 fn change(artifact: &[u8], edit: impl FnOnce(&mut serde_json::Value)) -> Result<Vec<u8>> {
@@ -87,7 +90,7 @@ fn refuses_unrepresentable_devices_inputs_and_machine_state() -> Result<()> {
 #[test]
 fn refuses_unpinned_truncated_overlapping_and_trailing_data() -> Result<()> {
     let bytes = encode(&sample()?, None)?;
-    assert!(decode(&bytes, [0; 32], SIZE, None).is_err());
+    assert!(decode(&bytes, [0; 32], SIZE, None, BANNER).is_err());
     for end in [0, 7, 8, 11, 12, 15, bytes.len() - 1] {
         assert!(read(&bytes[..end]).is_err());
     }

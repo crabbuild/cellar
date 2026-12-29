@@ -1314,8 +1314,17 @@ async fn prepared_guests_are_disposable_and_cell_bound() -> Result<()> {
             matches!(config.template_memory_limits(total, per_cell), Err(e) if e.is::<Validation>())
         );
     }
+    let ns = cellar::native::cell_id::Namespace::new(
+        "Counter",
+        format!(
+            "cells:v1:{}:{}:Counter",
+            native::SCRIPT.len(),
+            native::SCRIPT
+        ),
+    );
+    let scope = ns.id_from_name("alice").scope();
     let config = Config::wasmtime("Counter", image.clone(), Ownership::LocalChecksAndExpiry)?
-        .trusted_template_exchange()?
+        .trusted_template_exchange(scope)?
         .template_memory_limits(128 << 20, 96 << 20)?;
     exercise(
         &tempfile::tempdir()?,

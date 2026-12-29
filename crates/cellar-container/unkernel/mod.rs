@@ -13,8 +13,6 @@ pub mod component;
 pub use command::{CommandTimeout, OutputChunk};
 mod durable;
 #[cfg(feature = "unkernel-wasmtime")]
-mod exchange;
-#[cfg(feature = "unkernel-wasmtime")]
 mod gateway;
 #[cfg(feature = "unkernel-wasmtime")]
 pub use gateway::{Gateway, NetworkStats};
@@ -23,6 +21,8 @@ mod governor;
 #[cfg(feature = "unkernel-wasmtime")]
 pub use governor::{ResourceLimit, ResourceUsage, RuntimeLimits};
 mod job;
+#[cfg(feature = "unkernel-wasmtime")]
+mod kwsnap;
 #[cfg(feature = "unkernel-wasmtime")]
 mod network;
 #[cfg(feature = "unkernel-wasmtime")]
@@ -129,7 +129,9 @@ pub struct Config {
     #[cfg(feature = "unkernel-wasmtime")]
     checkpoint_key: Option<[u8; 32]>,
     #[cfg(feature = "unkernel-wasmtime")]
-    template_exchange: bool,
+    template_exchange: Option<String>,
+    #[cfg(feature = "unkernel-wasmtime")]
+    kwsnap: Option<(String, Option<[u8; 32]>)>,
     #[cfg(feature = "unkernel-wasmtime")]
     workspace_idle: Duration,
     #[cfg(feature = "unkernel-wasmtime")]
@@ -201,7 +203,9 @@ impl Config {
             #[cfg(feature = "unkernel-wasmtime")]
             checkpoint_key: None,
             #[cfg(feature = "unkernel-wasmtime")]
-            template_exchange: false,
+            template_exchange: None,
+            #[cfg(feature = "unkernel-wasmtime")]
+            kwsnap: None,
             #[cfg(feature = "unkernel-wasmtime")]
             workspace_idle: Duration::from_secs(30),
             #[cfg(feature = "unkernel-wasmtime")]
