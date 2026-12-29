@@ -111,6 +111,7 @@ impl FleetHostAuthorization {
         log: &'a ReplicaLog,
         id: ProposalId,
         join_key: [u8; 32],
+        discovery: Option<crate::raft::discovery::Advertisement>,
         deadline: u64,
         timeout: Duration,
     ) -> BoxFuture<'a, Result<(Self, LifecycleUpdate)>> {
@@ -153,12 +154,13 @@ impl FleetHostAuthorization {
                         // An unknown startup CAS keeps its original physical boot nonce.
                         // The exclusive log must still contain the predecessor's stop
                         // or this exact returned quiescence before any endpoint opens.
-                        if current.record != record.node {
+                        if *current.record != record.node || current.discovery() != discovery {
                             return Err(FleetCatalogError::Conflict);
                         }
                         (record, snapshot)
                     } else {
                         self.catalog.require_return_origin(&snapshot, &gate).await?;
+                        snapshot.require_discovery_boot(discovery).await?;
                         let mut node = gate.node.clone();
                         node.epoch = node.epoch.checked_add(1).ok_or(FleetCatalogError::Limit)?;
                         node.boot = Some(Boot {
@@ -166,6 +168,7 @@ impl FleetHostAuthorization {
                             process: process.bytes(),
                             epoch: node.epoch,
                             join_key,
+                            discovery,
                         });
                         let record = ReturnedBoot {
                             format: 1,
@@ -391,7 +394,7 @@ impl FleetCatalog {
             else {
                 return Err(FleetCatalogError::Conflict);
             };
-            if current.record != cut.node
+            if *current.record != cut.node
                 || preparation.request.operation != operation
                 || snapshot.head.disruption != Some(cut.slot)
             {
@@ -438,7 +441,7 @@ impl FleetHostAuthorization {
                         .checked_returned_cut(&snapshot, selector.operation)
                         .await?;
                     if cut.quiescence != *selector
-                        || cut.node != current.record
+                        || cut.node != *current.record
                         || current.boot_binding()? != boot
                         || current.state() != FleetNodeState::RestartPending
                     {

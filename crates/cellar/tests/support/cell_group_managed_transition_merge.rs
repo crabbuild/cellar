@@ -1270,6 +1270,7 @@ async fn run_inner(
     if recovery_barrier == RecoveryPoint::UnpublishedParents {
         let selected = SelectedDisasterRecovery {
             intent: parent_intent,
+            evacuation: None,
             principal: principal.clone(),
             routed,
             receipts,
@@ -1470,6 +1471,7 @@ async fn run_inner(
             ensure!(intent.archive_holds() == [current.clone()]);
             let selected = SelectedDisasterRecovery {
                 intent,
+                evacuation: None,
                 principal: principal.clone(),
                 routed,
                 receipts,
@@ -1539,6 +1541,7 @@ async fn run_inner(
 }
 
 pub(crate) struct SelectedDisasterRecovery {
+    pub(crate) evacuation: Option<([u8; 16], Vec<std::path::PathBuf>)>,
     pub(crate) intent: cellar::raft::hosting::FleetTransitionRecoveryIntent,
     pub(crate) principal: String,
     pub(crate) routed: Vec<(CellHistory, i64)>,
@@ -1558,6 +1561,7 @@ pub(crate) async fn recover_selected(
 ) -> Result<()> {
     let SelectedDisasterRecovery {
         intent: parent_intent,
+        evacuation,
         principal,
         routed,
         receipts,
@@ -1700,6 +1704,9 @@ pub(crate) async fn recover_selected(
         &mut cluster.roots,
         &mut cluster.nodes,
         &mut cluster.hosts,
+        evacuation
+            .as_ref()
+            .map_or(&[], |(_, joined)| joined.as_slice()),
     )?;
     let absent = Box::pin(
         recovery_control
@@ -1855,6 +1862,7 @@ pub(crate) async fn recover_selected(
                 routed: &routed,
                 receipts: &receipts,
                 authority: &authority,
+                evacuation: evacuation.map(|(id, _)| id),
                 value_delta,
                 tail: tail.as_ref(),
                 uncertain,
@@ -1868,6 +1876,7 @@ pub(crate) async fn recover_selected(
 }
 
 struct RecoveryScenario<'a> {
+    evacuation: Option<[u8; 16]>,
     routed: &'a [(CellHistory, i64)],
     receipts: &'a [CommandReceipt],
     authority: &'a TransitionFence,
@@ -2494,7 +2503,9 @@ async fn check_recovery_voter_reservations(
         let retired_total = fenced.request().intent().required_voter_lineages().iter()
             .map(|lineage| lineage.group).collect::<std::collections::BTreeSet<_>>().len();
         ensure!(retired.retired_histories == retired_total && retired.total_histories == retired_total
-            && retired.fleet_slot_released && retired.applied_revision == before.revision() + 1);
+            && retired.fleet_slot_released == sql.evacuation.is_none()
+            && retired.resumed_evacuation == sql.evacuation
+            && retired.applied_revision == before.revision() + 1);
         ensure!(sql.authority.verifications.load(Ordering::Acquire) == verifications + 1);
         let cut = fixture.catalog.read(TIMEOUT).await?;
         Box::pin(fixture.catalog.check_inventory(&cut, std::slice::from_ref(&directory), TIMEOUT))
@@ -2510,6 +2521,14 @@ async fn check_recovery_voter_reservations(
             let status = Box::pin(fresh.transition_status(namespace, old_operation, TIMEOUT)).await?;
             ensure!(!status.fleet_slot_held && !status.parent_holds_released
                 && status.recovery_completion_digest == Some(hex::encode(completion)));
+        } else if let Some(parent) = sql.evacuation {
+            ensure!(cut.disruption_held());
+            let evacuation = fixture.catalog.evacuation_admission(&cut, ProposalId::new(parent)?, TIMEOUT).await?;
+            ensure!(evacuation.operation().bytes() == parent);
+            let replay = Box::pin(fresh.advance_transition_recovery_retirement(
+                namespace, &request, completion, sql.authority, TIMEOUT,
+            )).await?;
+            ensure!(replay == retired);
         } else {
             ensure!(!fixture.catalog.read(TIMEOUT).await?.disruption_held());
         }

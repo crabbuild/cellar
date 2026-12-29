@@ -101,6 +101,102 @@ fn mutation(id: u8, revision: u64, key: &str, value: &[u8]) -> FleetMutation {
 }
 
 #[tokio::test]
+async fn reservation_and_promotion_reconcile_lost_root_responses() -> Result<()> {
+    use cellar::raft::hosting::{FleetNodeSpec, FleetNodeState, FleetRequestIdentity};
+    use cellar_logic::consensus::{DiskLineage, EngineInstanceId, NodeId};
+
+    let f = Fixture::new().await?;
+    let reader = Fixture::catalog(&f.domain, f.bucket.clone())?;
+    let initial = f.catalog.read(TIMEOUT).await?;
+    let spec = FleetNodeSpec {
+        node: NodeId::new([5; 16])?,
+        disk: DiskLineage::new([6; 16])?,
+        physical_host: IncarnationId::new([7; 16])?,
+        label: "reserve-test".into(),
+        server_name: "reserve.test".into(),
+        capability_digest: [8; 32],
+        storage_instance: Some(EngineInstanceId::new([9; 16])?),
+    };
+    let reserve = FleetRequestIdentity {
+        id: [10; 16],
+        operation: [11; 16],
+        expected_revision: initial.revision(),
+        principal: "provisioner".into(),
+    };
+    // The partition and claim pages exist, but the publishing write failed.
+    f.store.fail_head_before.store(true, Ordering::Release);
+    ensure!(f
+        .catalog
+        .reserve_node(&initial, &reserve, &spec, TIMEOUT)
+        .await
+        .is_err());
+    let cold = reader.read(TIMEOUT).await?;
+    ensure!(cold.revision() == initial.revision() && cold.node_reservation_count() == 0);
+    ensure!(reader
+        .node_reservation(&cold, spec.node, TIMEOUT)
+        .await?
+        .is_none());
+
+    f.store
+        .fail_head_confirmation
+        .store(true, Ordering::Release);
+    ensure!(f
+        .catalog
+        .reserve_node(&initial, &reserve, &spec, TIMEOUT)
+        .await
+        .is_err());
+    let staged = reader.read(TIMEOUT).await?;
+    ensure!(staged.node_reservation_count() == 1);
+    let pending = reader
+        .node_reservation(&staged, spec.node, TIMEOUT)
+        .await?
+        .unwrap();
+    ensure!(pending.id == reserve.id);
+    ensure!(reader
+        .authorize_host(&staged, spec.node, TIMEOUT)
+        .await
+        .is_err());
+    let admit = FleetRequestIdentity {
+        id: [12; 16],
+        expected_revision: staged.revision(),
+        ..reserve.clone()
+    };
+    f.store
+        .fail_head_confirmation
+        .store(true, Ordering::Release);
+    ensure!(reader
+        .register_reserved_node(&staged, &admit, &pending, TIMEOUT)
+        .await
+        .is_err());
+    let cut = f.catalog.read(TIMEOUT).await?;
+    ensure!(cut.node_reservation_count() == 0);
+    let host = f.catalog.authorize_host(&cut, spec.node, TIMEOUT).await?;
+    ensure!(
+        host.state() == FleetNodeState::Registered
+            && host.storage_instance() == spec.storage_instance
+    );
+
+    let next = f
+        .catalog
+        .commit(&cut, &mutation(13, cut.revision(), "later", b"ok"), TIMEOUT)
+        .await?;
+    let replay = f
+        .catalog
+        .reserve_node(&next.snapshot, &reserve, &spec, TIMEOUT)
+        .await?;
+    ensure!(replay.applied_revision == staged.revision());
+    let replay = f
+        .catalog
+        .register_reserved_node(&replay.snapshot, &admit, &pending, TIMEOUT)
+        .await?;
+    ensure!(replay.applied_revision == cut.revision());
+    ensure!(replay.snapshot.revision() == next.applied_revision);
+    ensure!(replay.snapshot.node_reservation_count() == 0);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn fleet_root_concurrent_cas() -> Result<()> {
     let f = Fixture::new().await?;
     let second = Fixture::catalog(&f.domain, f.bucket.clone())?;
@@ -603,6 +699,71 @@ async fn fleet_catalog_closed_domain_refuses_new_io() -> Result<()> {
     ensure!(matches!(
         f.catalog.read(TIMEOUT).await,
         Err(FleetCatalogError::Closed)
+    ));
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn discovery_partitions_are_pinned_and_independent_of_enrollment_order() -> Result<()> {
+    use cellar_logic::consensus::NodeId;
+    use sha2::{Digest, Sha256};
+    let f = Fixture::new().await?;
+    let catalog = FleetCatalog::new(
+        &f.domain,
+        f.bucket.clone(),
+        ClusterId::new([1; 16])?,
+        IncarnationId::new([2; 16])?,
+        "partitioned/",
+    )?;
+    let separation = FleetReplicaSeparation::PhysicalHosts;
+    let count = std::num::NonZeroU16::new(100).unwrap();
+    let cut = catalog
+        .initialize_with_discovery_partitions(separation, count, TIMEOUT)
+        .await?;
+    ensure!(matches!(
+        catalog.initialize(TIMEOUT).await,
+        Err(FleetCatalogError::Conflict)
+    ));
+    let reopened = catalog
+        .initialize_with_discovery_partitions(separation, count, TIMEOUT)
+        .await?;
+    ensure!(cut.revision() == reopened.revision() && reopened.discovery_partitions() == count);
+    let mut population = [0usize; 100];
+    for i in 1..=50_000u128 {
+        let id = NodeId::new(i.to_be_bytes())?;
+        let part = cut.discovery_partition(id);
+        ensure!(reopened.discovery_partition(id) == part);
+        population[usize::from(part)] += 1;
+    }
+    ensure!(
+        population.iter().sum::<usize>() == 50_000
+            && population.iter().all(|n| (350..=650).contains(n))
+    );
+    eprintln!(
+        "50,000 offline placements across 100 partitions, min {}, max {}",
+        population.iter().min().unwrap(),
+        population.iter().max().unwrap()
+    );
+    let path = Path::from(format!(
+        "tenant/partitioned/raft/{}/fleet/head",
+        hex::encode([1; 16])
+    ));
+    let original = f.store.inner.get(&path).await?.bytes().await?;
+    let payload = std::str::from_utf8(&original[13..original.len() - 32])?;
+    let changed = payload.replacen(
+        "\"discovery_partitions\":100,",
+        "\"discovery_partitions\":101,",
+        1,
+    );
+    ensure!(changed != payload);
+    let mut bytes = original[..13].to_vec();
+    bytes.extend_from_slice(changed.as_bytes());
+    bytes.extend_from_slice(&Sha256::digest(&bytes));
+    f.store.inner.put(&path, bytes.into()).await?;
+    ensure!(matches!(
+        catalog.read(TIMEOUT).await,
+        Err(FleetCatalogError::Corrupt("discovery partition policy"))
     ));
     f.close().await;
     Ok(())

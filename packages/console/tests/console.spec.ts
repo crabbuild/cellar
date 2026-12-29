@@ -112,6 +112,9 @@ test.beforeEach(async ({ page }, info) => {
             "data_write",
             "operate",
             "configure",
+            ...(info.title.startsWith("Raft automation hold")
+              ? ["fleet_topology"]
+              : []),
           ],
         },
       }
@@ -351,7 +354,9 @@ test("node details separate sandbox failures from nonzero exits", async ({
   )
   await page.getByRole("link", { name: /node-vancouver-01/ }).click()
   const value = (label: string) =>
-    page.getByText(label, { exact: true }).locator("xpath=following-sibling::dd[1]")
+    page
+      .getByText(label, { exact: true })
+      .locator("xpath=following-sibling::dd[1]")
   await expect(value("Sandbox calls in flight / finished")).toHaveText("2 / 20")
   await expect(value("Mean sandbox call time")).toHaveText("9.0 ms")
   await expect(value("Nonzero exits / fenced or missing")).toHaveText("4 / 3")
@@ -2615,4 +2620,216 @@ test("disk inspection shows the frozen generation and inbound obligations", asyn
   await expect(panel).toContainText("Blocked on Incoming")
   await expect(panel).toContainText("east · Epoch 12")
   await expect(panel).toContainText("planned-stop")
+})
+
+test("Foca observations page by observer and surface expired trust", async ({
+  page,
+}) => {
+  await page.clock.install()
+  let stall = false
+  let release: (() => void) | undefined
+  const catalog_id = "fc".repeat(32)
+  const observer = "aa".repeat(16)
+  await page.route("**/api/v1/fleets/main/raft/**", async (route) => {
+    const url = new URL(route.request().url())
+    const cut = { catalog_id, observed_revision: 17 }
+    if (url.pathname.endsWith("/status"))
+      return route.fulfill({ json: { ...cut, active: null, placement: null } })
+    if (url.pathname.endsWith("/inventory"))
+      return route.fulfill({
+        json: {
+          ...cut,
+          replica_separation: "physical_hosts",
+          nodes: [],
+          namespaces: [],
+          groups: [],
+          live_samples: true,
+          truncated: false,
+        },
+      })
+    if (!url.pathname.endsWith("/discovery"))
+      return route.fulfill({ status: 404 })
+    const second = url.searchParams.get("cursor") === "page-2"
+    if (stall) {
+      await new Promise<void>((resolve) => {
+        release = resolve
+      })
+    }
+    return route.fulfill({
+      json: {
+        ...cut,
+        observer,
+        fleet_id: "12".repeat(16),
+        generation: 2,
+        phase: second ? "stale" : "active",
+        mode: "observe_only",
+        proposed_refreshes: 76,
+        suppressed_refreshes: 31,
+        fresh: !second,
+        trust_age_ms: second ? 5100 : 120,
+        trust_bundle: "bc".repeat(32),
+        certificate_sha256: "de".repeat(32),
+        revoked_peers: second ? 0 : 1,
+        rollout_steps: 1,
+        rollout: {
+          operation_id: "ad".repeat(16),
+          participants: 126,
+          overlap_ready: 126,
+          leaves_ready: 17,
+          retired: 0,
+          paused_for_disruption: false,
+        },
+        partition: 2,
+        partitions: 4,
+        remote_participants: 92,
+        eligible_peers: 33,
+        observed_peers: second ? 33 : 32,
+        exchange_age_ms: 250,
+        rejected_frames: 2,
+        failed_connections: 14,
+        connection_failures: {
+          inbound_errors: 2,
+          inbound_timeouts: 3,
+          outbound_errors: 4,
+          outbound_timeouts: 5,
+        },
+        dropped_frames: 0,
+        renewals: 2,
+        automatic_renewals: 1,
+        last_renewal: "trust_expired",
+        next_cursor: second ? null : "page-2",
+        members: [
+          {
+            node: (second ? "cc" : "bb").repeat(16),
+            service_only: false,
+            trust_stage: second ? "overlap" : "reissued",
+            revoked: !second,
+            epoch: 4,
+            generation: 1,
+            observed: second,
+          },
+        ],
+      },
+    })
+  })
+  await page.evaluate(() => {
+    history.pushState({}, "", "/fleets/main/raft/topology")
+    window.dispatchEvent(new PopStateEvent("popstate"))
+  })
+  await expect(page.getByText("32 of 33 peers observed")).toBeVisible()
+  await expect(
+    page.getByText("Partition 2 · 4 total · 92 remote participants")
+  ).toBeVisible()
+  await expect(
+    page.getByText(
+      "Mode · observe only · 76 proposed refreshes · 31 suppressed"
+    )
+  ).toBeVisible()
+  await expect(page.getByText(/2 renewals \(1 automatic/)).toBeVisible()
+  await expect(page.getByText("Last renewal · trust expired")).toBeVisible()
+  await page.getByText("Connection failures since startup").click()
+  await expect(page.getByText("3 timeouts · 2 other failures")).toBeVisible()
+  await expect(page.getByText("5 timeouts · 4 other failures")).toBeVisible()
+  await expect(
+    page.getByText(/Replace revoked discovery certificates/)
+  ).toBeVisible()
+  await expect(page.getByText("Trust rollout · In progress")).toBeVisible()
+  await expect(page.getByText(/17 verified new leaves/)).toBeVisible()
+  await page.getByText("Observer credentials at sample time").click()
+  await expect(page.getByText("de".repeat(32))).toBeVisible()
+  await expect(page.getByText("bc".repeat(32))).toBeVisible()
+  await page.getByText("Eligible peers", { exact: true }).click()
+  await expect(page.getByText("Managed host", { exact: true })).toBeVisible()
+  await expect(page.getByText("reissued", { exact: true })).toBeVisible()
+  await expect(page.getByText("Revoked", { exact: true })).toBeVisible()
+  await expect(page.getByText("bb".repeat(16))).toBeVisible()
+  await page.getByRole("button", { name: "Next peers" }).click()
+  await expect(
+    page.getByText("Restore catalog access and check the local boot.")
+  ).toBeVisible()
+  await expect(page.getByText("Trust rollout · Last known state")).toBeVisible()
+  await page.getByRole("button", { name: "First page" }).click()
+  await expect(page.getByText("Revision 17 · trust age 120 ms")).toBeVisible()
+  stall = true
+  await page.clock.fastForward(3100)
+  await expect.poll(() => Boolean(release)).toBe(true)
+  await page.clock.fastForward(5100)
+  await expect(page.getByText("Sample expired")).toBeVisible()
+  await expect(page.getByText("Trust rollout · Last known state")).toBeVisible()
+  stall = false
+  const response = page.waitForResponse(/\/discovery\?limit=32$/)
+  release?.()
+  await response
+  await expect(page.getByText("Sample expired")).toBeVisible()
+  await page.clock.fastForward(3100)
+  await expect(page.getByText("Trust rollout · In progress")).toBeVisible()
+})
+
+test("Raft automation hold requires review and keeps rebalance disabled", async ({
+  page,
+}) => {
+  const catalog_id = "fc".repeat(32)
+  const hold_id = "ab".repeat(16)
+  let reviewed = false
+  await page.route("**/api/v1/fleets/main/raft/**", async (route) => {
+    const path = new URL(route.request().url()).pathname
+    const cut = { catalog_id, observed_revision: reviewed ? 18 : 17 }
+    if (path.endsWith("/automation-hold/review")) {
+      expect(route.request().method()).toBe("POST")
+      const request = route.request().postDataJSON()
+      expect(request).toEqual({
+        catalog_id,
+        hold_id,
+        expected_revision: 17,
+        request_id: expect.stringMatching(/^[0-9a-f]{32}$/),
+      })
+      reviewed = true
+      return route.fulfill({ json: { request, applied_revision: 18 } })
+    }
+    if (path.endsWith("/status"))
+      return route.fulfill({
+        json: {
+          ...cut,
+          active: null,
+          placement: null,
+          automation_hold: {
+            hold_id,
+            raised_revision: 16,
+            reviewed_revision: reviewed ? 18 : null,
+            observer: "cc".repeat(16),
+            failures: ["05", "06"].map((id) => ({
+              node: id.repeat(16),
+              boot: "dd".repeat(16),
+              process: "ee".repeat(16),
+              epoch: 2,
+            })),
+          },
+        },
+      })
+    if (path.endsWith("/inventory"))
+      return route.fulfill({
+        json: {
+          ...cut,
+          nodes: [],
+          namespaces: [],
+          groups: [],
+          live_samples: true,
+          truncated: false,
+          replica_separation: "physical_hosts",
+        },
+      })
+    return route.fulfill({ status: 404 })
+  })
+  await page.evaluate(() => {
+    history.pushState({}, "", "/fleets/main/raft/topology")
+    window.dispatchEvent(new PopStateEvent("popstate"))
+  })
+  await page.getByRole("link", { name: /Inspect the affected boots/ }).click()
+  await expect(page.getByText(hold_id)).toBeVisible()
+  const begin = page.getByRole("button", { name: "Begin topology operation" })
+  await expect(begin).toBeDisabled()
+  await page.getByRole("button", { name: "Review hold" }).click()
+  await page.getByRole("button", { name: "Submit", exact: true }).click()
+  await expect(page.getByText(/Reviewed at revision 18/)).toBeVisible()
+  await expect(begin).toBeDisabled()
 })

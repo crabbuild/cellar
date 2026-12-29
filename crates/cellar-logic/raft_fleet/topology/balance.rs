@@ -34,7 +34,9 @@ struct Frame {
 ///
 /// Search first gives remainder copies to nodes with the most existing copies,
 /// breaking ties by node ID. It tries alternate remainder allocations and move
-/// choices when resources, domains or recovery headroom block the first choice.
+/// choices for up to 64 nodes. Larger fleets use a bounded greedy pass
+/// and sparse loss witnesses, and may return BalanceUnproven even for a
+/// feasible layout. The small-fleet search backtracks when resources, domains or recovery headroom block the first choice.
 /// Every move reduces a surplus and a deficit, so a successful result has the
 /// minimum number of replacements for its chosen per-node counts. It does not
 /// optimize workload, leadership, heterogeneous capacity shares or TPS.
@@ -89,6 +91,10 @@ pub fn balance_topology(
     let copies = model.groups.len() * 3;
     let floor = copies / kept.len();
     let remainder = copies % kept.len();
+    if view.nodes.len() > 64 {
+        large::assign(&mut model, &kept, counts, floor, remainder, &mut work)?;
+        return verify(&model, &mut work);
+    }
     let mut extra: Vec<_> = (0..remainder).collect();
     loop {
         work.step()?;

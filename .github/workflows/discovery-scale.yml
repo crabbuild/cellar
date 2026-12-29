@@ -1,0 +1,36 @@
+# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+name: Foca and managed quorum diagnostics
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  local-scale:
+    name: Single-host discovery and quorum checks
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    env:
+      RUSTUP_TOOLCHAIN: "1.98.1"
+      CARGO_BUILD_JOBS: "4"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_TEST_OPT_LEVEL: "1"
+      CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: "true"
+      CARGO_PROFILE_TEST_OVERFLOW_CHECKS: "true"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check test selection and overlapping failure model
+        run: |
+          python3 -m unittest discover -s tools/multi-raft -p test_discovery_scale.py
+          python3 tools/multi-raft/models/incident.py
+      - name: Install the SDK Rust toolchain
+        run: rustup toolchain install 1.98.1 --profile minimal
+      - name: Run placement, repair, rotation and mixed-role loopback trials
+        run: |
+          ulimit -Sn 65536
+          python3 tools/multi-raft/discovery_scale.py --loopback

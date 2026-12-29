@@ -83,7 +83,10 @@ pub fn select_isolated_repair(
     if policy.revision == 0 || policy.max_work == 0 || policy.max_work > 50_000_000 {
         return Err(TopologyError::InvalidPolicy);
     }
-    if nodes.len() < 3 || nodes.len() > 64 || view.occupied.len() > 64 {
+    if nodes.len() < 3
+        || nodes.len() >= super::MAX_FLEET_NODES
+        || view.occupied.len() > super::MAX_FLEET_NODES
+    {
         return Err(TopologyError::Incomplete);
     }
     if policy.max_work < nodes.len() as u64 * 2 {

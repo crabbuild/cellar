@@ -133,6 +133,7 @@ function TopologyStatus({
   status: RaftStatus
   inventory?: RaftInventory
 }) {
+  const hold = status.automation_hold
   const active = inventory?.nodes.filter((n) => n.state === "Active") ?? []
   return (
     <Card>
@@ -145,6 +146,46 @@ function TopologyStatus({
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-5">
+        {hold ? (
+          <section className="space-y-2">
+            <Status label="Automation paused" tone="warning" />
+            <p className="text-sm">
+              Hold <code className="break-all">{hold.hold_id}</code> raised at
+              revision {hold.raised_revision} by {short(hold.observer)}. New
+              automatic isolation and elective placement are paused. Existing
+              repairs retain their authority.
+            </p>
+            <ul className="space-y-1 font-mono text-xs break-all">
+              {hold.failures.map((peer) => (
+                <li key={peer.node}>
+                  Node {peer.node} · boot {peer.boot} · epoch {peer.epoch} ·
+                  process {peer.process}
+                </li>
+              ))}
+            </ul>
+            {hold.reviewed_revision === null ? (
+              <RaftAction
+                fleet={fleet}
+                label="Review hold"
+                title="Confirm investigation of both failures"
+                description="Check platform isolation and quorum status first. Review starts a five-minute health check. It cannot restore a majority or release the hold by itself."
+                permission="fleet_topology"
+                path="/automation-hold/review"
+                template={() => ({
+                  catalog_id: status.catalog_id,
+                  request_id: newId(),
+                  hold_id: hold.hold_id,
+                  expected_revision: status.observed_revision,
+                })}
+              />
+            ) : (
+              <p className="text-sm">
+                Reviewed at revision {hold.reviewed_revision}. Waiting for five
+                minutes of verified health across all active peers.
+              </p>
+            )}
+          </section>
+        ) : null}
         {status.active ? (
           <section className="space-y-2">
             <h3 className="text-sm font-medium">Active operation</h3>
@@ -168,7 +209,11 @@ function TopologyStatus({
         ) : (
           <Nothing
             title="No active topology operation"
-            description="Placement is idle. Begin an operation to rebalance across a keep set of at least four active nodes."
+            description={
+              hold
+                ? "Wait for the catalog to release the hold before starting a rebalance."
+                : "Begin an operation to rebalance across a keep set of at least four active nodes."
+            }
           />
         )}
         {status.placement && !status.active ? (
@@ -183,10 +228,10 @@ function TopologyStatus({
           icon={<Play data-icon="inline-start" />}
           variant="default"
           title="Begin topology operation"
-          description="Rebalance replicas onto the keep set. The keep set needs 4–64 distinct active nodes; policy revision must increase."
+          description="Rebalance replicas onto the keep set. The keep set needs 4–1,024 distinct active nodes and a higher policy revision."
           permission="fleet_topology"
           path="/operations"
-          disabled={Boolean(status.active)}
+          disabled={Boolean(status.active || hold)}
           template={() => ({
             catalog_id: status.catalog_id,
             operation_id: newId(),

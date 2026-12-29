@@ -57,6 +57,15 @@ impl History {
         self.binding.scope().map_err(|_| TransportError::Identity)
     }
 
+    pub(crate) fn matches_route(
+        &self,
+        route: &cellar_logic::cell_group::GroupRoute,
+    ) -> Result<bool, TransportError> {
+        Ok(self.scope()? == route.history
+            && self.birth == route.birth_digest
+            && self.schema == route.schema_digest)
+    }
+
     pub(crate) fn matches(&self, authorization: &FleetGroupAuthorization) -> bool {
         let mut expected = Self::new(authorization);
         expected.partition = self.partition;
@@ -431,4 +440,4 @@ impl RaftPeerFleetMembershipObservation {
 
 #[cfg(test)]
 #[path = "fleet_inspection_wire_tests.rs"]
-mod tests;
+pub(crate) mod tests;

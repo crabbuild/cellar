@@ -121,6 +121,16 @@ impl FleetCatalog {
         .await
     }
 
+    pub(in super::super::super) async fn require_topology_idle(
+        &self,
+        snapshot: &FleetSnapshot,
+    ) -> Result<()> {
+        if self.active_intent(snapshot).await?.is_some() {
+            return Err(FleetCatalogError::Conflict);
+        }
+        Ok(())
+    }
+
     /// Called inside an owned catalog turn. A completed governing layout plus
     /// retained exclusion fences new references after its membership proofs.
     pub(in super::super::super) async fn check_departure_placement(
@@ -128,9 +138,7 @@ impl FleetCatalog {
         snapshot: &FleetSnapshot,
         node: NodeId,
     ) -> Result<()> {
-        if self.active_intent(snapshot).await?.is_some() {
-            return Err(FleetCatalogError::Conflict);
-        }
+        self.require_topology_idle(snapshot).await?;
         let policy = self
             .placement_policy(snapshot)
             .await?

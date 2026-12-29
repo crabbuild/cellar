@@ -86,6 +86,7 @@ encoding_rs = "0.8"
 # version is exact to keep the upgrade a decision rather than a surprise.
 fastwebsockets = { version = "=0.8.1", default-features = false, features = ["upgrade", "unstable-split"] }
 flate2 = "1"
+foca = { version = "=2.0.0", default-features = false }
 futures-util = "0.3"
 getrandom = "0.3"
 glob = "0.3"
@@ -158,6 +159,7 @@ pyo3-build-config = { version = "=0.30.1" }
 proc-macro2 = "1"
 syn = "2"
 rand = "0.8"
+rand_10 = { package = "rand", version = "0.10", default-features = false }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring", "pem"] }
 # Direct paths keep the host adapters active for external SDK workspaces too;
 # workspace-only Cargo patches would be ignored by those consumers.

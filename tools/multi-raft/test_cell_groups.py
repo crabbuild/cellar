@@ -44,7 +44,7 @@ class SqlCampaignTests(unittest.TestCase):
             cli = binaries / "debug/cellar"
             cli.parent.mkdir(parents=True)
             cli.write_bytes(b"SQL CLI fixture")
-            if suite == "cg13-recovery":
+            if suite in ("cg13-recovery", "managed-foca-disaster"):
                 (cli.parent / "cellar-perf-cell-group").write_bytes(b"cold operator fixture")
             output = root / "evidence"
             executed = []
@@ -87,8 +87,8 @@ class SqlCampaignTests(unittest.TestCase):
                 if suite in ("native-docker", "controller-provider", "ordinary-filesystem", "filesystem-conformance", "named-bindings", "workflow-deletion", "provider-journals", "binding-capacity", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "javascript-websockets", "python-websockets", "shared-tcp-sockets", cell_groups.KV_PAYLOAD_SUITE):
                     self.assertIn("--show-output", argv)
                     self.assertNotIn("--nocapture", argv)
-                if suite in ("ordinary-sql-bindings", "ordinary-kv-bindings", "queue-primitives"):
-                    retained = Path(env[{"ordinary-sql-bindings": "CELLAR_CELL_GROUPS_SQL_CLI", "ordinary-kv-bindings": "CELLAR_CELL_GROUPS_KV_CLI", "queue-primitives": "CELLAR_CELL_GROUPS_QUEUE_CLI"}[suite]])
+                if suite in ("managed-foca-recovery", "ordinary-sql-bindings", "ordinary-kv-bindings", "queue-primitives"):
+                    retained = Path(env[{"managed-foca-recovery": "CELLAR_RAFT_OPERATOR_CLI", "ordinary-sql-bindings": "CELLAR_CELL_GROUPS_SQL_CLI", "ordinary-kv-bindings": "CELLAR_CELL_GROUPS_KV_CLI", "queue-primitives": "CELLAR_CELL_GROUPS_QUEUE_CLI"}[suite]])
                     self.assertEqual(retained, output / "cellar")
                     self.assertNotEqual(retained, cli)
                     self.assertEqual(retained.read_bytes(), b"SQL CLI fixture")
@@ -167,7 +167,10 @@ class SqlCampaignTests(unittest.TestCase):
                     argv = entry["argv"]
                     self.assertEqual(argv[argv.index("--")+1:], plan["exact_arguments"](
                         {"id": "CG-13" if disaster else "CG-15"}, case))
-            if suite in ("cg13-recovery", "cg15-reclaim", "native-docker", "binding-capacity",
+            if suite == "managed-foca-disaster":
+                self.assertEqual(record["managed_recovery_operator"]["sha256"],
+                                 cell_groups.sha(output / "cellar-perf-cell-group"))
+            if suite in ("cg13-recovery", "cg15-reclaim", "managed-foca-recovery", "managed-foca-disaster", "native-docker", "binding-capacity",
                          "queue-primitives", cell_groups.KV_PAYLOAD_SUITE):
                 expected = [f"{record['prefix']}/case-{number:02}"
                             for number in range(1, len(executed) + 1)]
@@ -222,7 +225,7 @@ class SqlCampaignTests(unittest.TestCase):
                         "rustfs_native_sandbox_deletion_preserves_input_proof": 2,
                         "rustfs_native_sandbox_start_shares_parent_output_proof": 2,
                     })
-                if suite in ("ordinary-sql-bindings", "ordinary-kv-bindings", "queue-primitives"):
+                if suite in ("managed-foca-recovery", "ordinary-sql-bindings", "ordinary-kv-bindings", "queue-primitives"):
                     self.assertEqual(record["operator_cli"]["sha256"], cell_groups.sha(output / "cellar"))
                 else:
                     self.assertNotIn("operator_cli", record)
@@ -237,6 +240,10 @@ class SqlCampaignTests(unittest.TestCase):
         for suite in ("cg13-recovery", "cg15-reclaim"):
             self.campaign(suite=suite)
             self.campaign("zero", suite=suite)
+
+    def test_foca_disaster_pins_cold_operator_and_isolates_prefixes(self):
+        self.campaign(suite="managed-foca-disaster")
+        self.campaign("zero", suite="managed-foca-disaster")
 
     def test_sql_uses_the_frozen_cli_for_every_case(self):
         self.campaign()
@@ -379,6 +386,15 @@ class KvCampaignTests(unittest.TestCase):
         self.campaign("zero", "ordinary-kv-bindings")
 
 
+
+
+class DiscoveryCampaignTests(unittest.TestCase):
+    campaign = SqlCampaignTests.campaign
+
+    def test_rotation_and_recovery_use_isolated_prefixes_and_frozen_operator(self):
+        self.campaign(suite="managed-foca-recovery")
+        self.campaign("tamper", "managed-foca-recovery")
+        self.campaign("zero", "managed-foca-recovery", keep_going=True)
 
 
 class RetirementCampaignTests(unittest.TestCase):

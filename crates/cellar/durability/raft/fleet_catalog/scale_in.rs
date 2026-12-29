@@ -3,6 +3,9 @@
 //! Immutable restart journal. Only the topology and evacuation root CASes grant
 //! authority. An orphan journal from a failed admission grants none.
 use super::*;
+
+// A full boot roster is larger than an ordinary mutation.
+const PLAN_LIMIT: usize = 2 * ROOT_LIMIT;
 use crate::raft::fleet_stop::FleetBootBinding;
 use serde::Deserialize;
 
@@ -33,10 +36,7 @@ impl FleetCatalog {
         histories::validate_request(&identity)?;
         self.run(timeout, async {
             let key = format!("scale-in/{}", hex::encode(identity.operation));
-            let prior = self
-                .inner
-                .read::<Plan>(&key, PLAN_KIND, REQUEST_LIMIT)
-                .await?;
+            let prior = self.inner.read::<Plan>(&key, PLAN_KIND, PLAN_LIMIT).await?;
             let catalog = self.birth_owner()?.catalog;
             let mut nodes = self.node_records(cut).await?;
             nodes.sort_by_key(|n| n.node);
@@ -82,15 +82,23 @@ impl FleetCatalog {
                         roster,
                     };
                     self.inner
-                        .create_exact(
-                            &key,
-                            &encode(PLAN_KIND, &plan, REQUEST_LIMIT)?,
-                            REQUEST_LIMIT,
-                        )
+                        .create_exact(&key, &encode(PLAN_KIND, &plan, PLAN_LIMIT)?, PLAN_LIMIT)
                         .await?;
                     plan
                 }
             };
+            // A resumed campaign must account for every original child.
+            // Fetch only terminal records named by this immutable plan.
+            let live: std::collections::BTreeSet<_> = nodes.iter().map(|n| n.node).collect();
+            if plan.roster.len() > cellar_logic::raft_fleet::MAX_FLEET_NODES {
+                return Err(FleetCatalogError::Limit);
+            }
+            for (_, _, boot) in &plan.roster {
+                if !live.contains(&boot.node) {
+                    nodes.push(self.retired_record(cut, boot.node).await?);
+                }
+            }
+            nodes.sort_by_key(|n| n.node);
             let mut views = Vec::new();
             for n in nodes {
                 let Some((host, epoch, boot)) = plan

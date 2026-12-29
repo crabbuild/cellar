@@ -40,7 +40,14 @@ import {
   Status,
 } from "@/components/console-ui"
 import { bytes } from "@/lib/api"
-import { short, useRaft, type RaftGroup, type RaftInventory } from "@/lib/raft"
+import { RaftDiscoveryPanel } from "@/components/raft-discovery"
+import {
+  short,
+  useRaft,
+  type RaftGroup,
+  type RaftInventory,
+  type RaftStatus,
+} from "@/lib/raft"
 
 export function range(group: RaftGroup) {
   return `[${group.lower ?? "−∞"}, ${group.upper ?? "+∞"})`
@@ -55,6 +62,7 @@ const stateTone = {
 
 export default function RaftTopology() {
   const { fleet = "" } = useParams()
+  const status = useRaft<RaftStatus>(fleet, "/status")
   const inventory = useRaft<RaftInventory>(fleet, "/inventory?limit=1024")
   const [namespace, setNamespace] = useState("all")
   const [selected, setSelected] = useState<string | null>(null)
@@ -86,10 +94,27 @@ export default function RaftTopology() {
         description="Namespaces, Raft groups and their replicas from the rooted fleet catalog, with live samples from replicas hosted by the console node."
       >
         <Refresh
-          onClick={() => void inventory.refetch()}
-          busy={inventory.isFetching}
+          onClick={() => {
+            void inventory.refetch()
+            void status.refetch()
+          }}
+          busy={inventory.isFetching || status.isFetching}
         />
       </PageHeading>
+      {status.data?.automation_hold ? (
+        <Alert>
+          <AlertTitle>Automation paused after overlapping failures</AlertTitle>
+          <AlertDescription>
+            <Link
+              className="underline"
+              to={`/fleets/${encodeURIComponent(fleet)}/raft/operations`}
+            >
+              Inspect the affected boots and review status in Raft operations
+            </Link>
+          </AlertDescription>
+        </Alert>
+      ) : null}
+      <RaftDiscoveryPanel key={fleet} fleet={fleet} />
       <Feedback loading={inventory.isPending} error={inventory.error}>
         {data ? (
           <>

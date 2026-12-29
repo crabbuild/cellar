@@ -36,6 +36,8 @@ cellar raft fleet first-group reserve NAMESPACE_HEX --plan PLAN.json
 cellar raft fleet first-group publish NAMESPACE_HEX --plan PLAN.json --request-id ID --expected-revision R
 cellar raft fleet first-group archive NAMESPACE_HEX --plan PLAN.json --request-id ID --expected-revision R
 cellar raft fleet first-group apply NAMESPACE_HEX --plan SETUP.json
+cellar raft fleet operation review-hold HOLD_HEX --request-id REQUEST --expected-revision R
+cellar raft fleet discovery status|members|diagnose [--cursor TOKEN] [--limit 64]
 cellar raft fleet status --fleet F --admin-url URL [--json]
 cellar raft fleet rebalance --keep NODE_HEX,... --policy POLICY.json --operation-id OP_HEX --expected-revision R [--wait]
 cellar raft fleet transition status NAMESPACE_HEX --operation-id OP_HEX
@@ -75,6 +77,8 @@ pub(super) enum ParkAction {
 }
 
 pub(super) enum Action {
+    Discovery(String, Option<String>, usize),
+    ReviewHold(crate::fleet::management::RaftFleetAutomationReview),
     GrantMaintenance(String, Box<RaftFleetMaintenanceAction>),
     MaintenanceStatus(String),
     PrepareMaintenance(String, Box<RaftFleetMaintenancePrepare>),
@@ -142,6 +146,14 @@ pub(super) fn parse(arguments: Vec<String>) -> Result<Options> {
             Some(args.next().ok_or_else(|| invalid("missing node ID"))?)
         };
         (format!("nodes_{verb}"), target)
+    } else if command == "discovery" {
+        (
+            command,
+            Some(
+                args.next()
+                    .ok_or_else(|| invalid("missing discovery command"))?,
+            ),
+        )
     } else if command == "first-group" {
         let verb = args
             .next()
@@ -675,6 +687,13 @@ pub(super) fn parse(arguments: Vec<String>) -> Result<Options> {
             request.validate(&node)?;
             Action::NodeCapacity(node, Box::new(request), command == "nodes_activate")
         }
+        ("discovery", Some(verb))
+            if !wait
+                && (verb == "members"
+                    || cursor.is_none() && matches!(verb.as_str(), "status" | "diagnose")) =>
+        {
+            Action::Discovery(verb, cursor.take(), limit)
+        }
         ("status", None)
             if operation_id.is_none()
                 && expected_revision.is_none()
@@ -708,6 +727,22 @@ pub(super) fn parse(arguments: Vec<String>) -> Result<Options> {
         ("status", Some(id)) if !wait && cursor.is_none() => Action::Operation(id),
         ("progress", Some(id)) if !wait => Action::Progress(id, cursor.take(), limit),
         ("wait", Some(id)) if cursor.is_none() => Action::Wait(id),
+        ("review-hold", Some(hold_id)) if !wait && cursor.is_none() => {
+            let request = crate::fleet::management::RaftFleetAutomationReview {
+                catalog_id: catalog_id
+                    .clone()
+                    .ok_or_else(|| invalid("--catalog-id from fleet status is required"))?,
+                hold_id,
+                request_id: request_id
+                    .take()
+                    .ok_or_else(|| invalid("review-hold requires --request-id"))?,
+                expected_revision: expected_revision
+                    .take()
+                    .ok_or_else(|| invalid("review-hold requires --expected-revision"))?,
+            };
+            request.validate()?;
+            Action::ReviewHold(request)
+        }
         ("cancel", Some(id)) if cursor.is_none() => {
             let request = RaftFleetCancel {
                 catalog_id: catalog_id
@@ -725,7 +760,7 @@ pub(super) fn parse(arguments: Vec<String>) -> Result<Options> {
         }
         _ => return Err(invalid("unsupported fleet command or options")),
     };
-    if !matches!(&action, Action::Status) && catalog_id.is_none() {
+    if !matches!(&action, Action::Status | Action::Discovery(..)) && catalog_id.is_none() {
         return Err(invalid("--catalog-id from fleet status is required"));
     }
     if operation_id.is_some()

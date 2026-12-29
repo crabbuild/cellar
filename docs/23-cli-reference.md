@@ -271,7 +271,9 @@ cellar raft fleet status --fleet production --json
 
 | Command | What it does |
 | --- | --- |
-| `status` | Shows the catalog ID, its revision and the nodes |
+| `status` | Shows the catalog ID, revision, placement operation and automation hold |
+| `operation review-hold ID --request-id REQUEST --expected-revision R --catalog-id CATALOG` | Records [operator review](design/multi-raft/quorum-operations.md#management-api-cli-and-console) before a fresh health check |
+| `discovery status`, `discovery members`, `discovery diagnose` | Reads [local Foca observations](design/multi-raft/discovery-operations.md) and paginates peers with `--limit` and `--cursor` |
 | `rebalance --keep NODE,... --policy FILE` | Moves replicas onto the nodes that you keep |
 | `operation status\|progress\|wait\|cancel ID` | Follows or cancels one operation |
 | `nodes add\|qualify\|activate` | Adds a node to the fleet |

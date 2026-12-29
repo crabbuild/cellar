@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+"""Run the local discovery, placement and managed quorum checks in sequence."""
+
+import argparse
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+PLACEMENT = ("balance_thousand_nodes_and_verify_each_single_loss",)
+PARTITION_POLICY = (
+    "discovery_partitions_are_pinned_and_independent_of_enrollment_order",
+    "reservation_and_promotion_reconcile_lost_root_responses",
+)
+LIBRARY = (
+    "raft::discovery::service_owner_tests::service_defunct_renews_the_exact_boot_and_rejects_stale_replay",
+    "raft::discovery::service_owner_tests::service_replacement_revocation_and_withdrawal_fence_old_owners",
+    "raft::discovery::service_owner_tests::managed_and_service_owners_share_only_partition_local_gossip",
+    "raft::fleet_catalog::reservations::tests::pending_claims_fence_cross_partition_enrollment_and_boot",
+    "raft::fleet_catalog::reservations::tests::reservation_race_reconciles_against_one_head_and_fences_stale_cancellation",
+    "raft::fleet_catalog::reservations::tests::reservation_pages_are_scoped_to_the_immutable_partition",
+    "raft::coordination_index::tests::batched_reads_share_paths_and_preserve_missing_and_repeated_slots",
+    "raft::catalog::range_directory::inventory::tests::inventory_rejects_unrooted_routes_and_missing_births",
+    "raft::discovery::tests::cold_join_spreads_across_catalog_and_visits_every_seed",
+    "raft::discovery::tests::seed_selection_covers_large_rosters_and_tracks_changed_generations",
+    "raft::discovery::tests::automatic_renewal_spreads_shared_failures_without_delaying_operator_actions",
+    "raft::discovery::tests::automatic_writers_keep_distinct_slots_across_a_shared_outage",
+    "raft::discovery::tests::local_pressure_slows_gossip_without_extending_probe_deadlines",
+    "raft::discovery::tests::suspension_during_renewal_closes_transport_and_preserves_publication",
+    "raft::discovery::tests::renewal_samples_are_spread_bounded_and_stop_at_convergence",
+    "raft::discovery::tests::roster_change_cancels_only_matching_discovery_dials",
+    "raft::discovery::tests::same_connection_replies_preserve_foca_routing_and_timers",
+    "raft::discovery::tests::receipt_rejects_truncated_oversized_and_multiple_replies",
+    "raft::discovery::tests::delayed_rumor_cannot_discard_a_current_probe_reply",
+    "raft::discovery::tests::retired_member_cannot_poison_live_probes_or_authorize_relays",
+    "raft::discovery::tests::staggered_start_preserves_direct_partition_healing",
+    "raft::discovery::tests::partition_rejoin_limits_silent_dials_and_preserves_direct_attempts",
+    "raft::discovery::tests::retained_generations_trigger_bounded_owner_replacement",
+    "raft::discovery::tests::transport_counters_distinguish_local_deadlines_from_remote_failures",
+    "raft::fleet_catalog::records::tests::probes_span_only_uninterrupted_discovery_publications",
+    "raft::fleet_catalog::records::tests::service_generation_keeps_probe_evidence_only_for_the_exact_binding",
+    "raft::fleet_catalog::trust_rollout::discovery_advancing_the_trust_floor_restarts_probe_authority",
+    "raft::fleet_catalog::automation_hold::tests::automation_hold_is_reviewed_by_exact_cut_and_cleared_by_checked_cas",
+    "raft::fleet_catalog::resources::execution::service::detection::tests::registered_join_wave_cannot_starve_active_probes",
+    "raft::fleet_catalog::resources::execution::service::detection::tests::roster_reuse_requires_the_exact_node_root_and_observer",
+    "raft::fleet_catalog::resources::execution::service::detection::tests::failure_storm_prioritizes_longest_streaks_without_losing_the_sweep",
+    "raft::transport::fleet_inspections::tests::fleet_batch_binds_every_target_and_its_order_to_the_request",
+    "raft::transport::fleet_inspections::tests::fleet_batch_discards_partial_reordered_and_conflicting_streams",
+    "raft::fleet_inspection_wire::tests::terminal_check_requires_the_selected_voter_and_publication",
+    "raft::fleet_catalog::finalization::refresh::tests::terminal_pages_cover_every_voter_across_a_thousand_nodes",
+    "raft::fleet_catalog::managed_recovery_admission::tests::stable_recovery_slot_refuses_generic_writers_and_competing_disruptions",
+    "raft::fleet_catalog::resources::repair::planning::repair_windows_cover_a_thousand_nodes_and_preserve_survivors",
+    "raft::discovery::tests::paged_catalog_and_two_live_discovery_owners",
+    "raft::transport::tests::directory::fleet::rooted_trust_rejects_unenrolled_views_and_changed_pins",
+    "raft::transport::tests::directory::fleet::inspection_endpoint_discovery_refuses_unknown_and_superseded_callers",
+    "raft::transport::tests::directory::fleet::rooted_removal_cancels_pools_origins_and_seed_owners",
+    "raft::transport::tests::directory::fleet::rooted_boot_refresh_restores_only_retained_routes",
+)
+SCALE = (
+    "raft::discovery::quorum_tests::partitioned_owners_repair_across_three_partitions",
+    "raft::discovery::quorum_tests::partitioned_owners_rejoin_after_managed_voter_loss",
+    "raft::discovery::quorum_tests::live_owners_rotate_repair_and_remove",
+    "raft::discovery::quorum_tests::targeted_fallback_rejoins_after_managed_voter_loss",
+    "raft::discovery::tests::thousand_instances_converge_from_sparse_seeds_after_partition",
+    "raft::discovery::tests::thousand_boot_catalog_rollout_verifies_all_generations",
+    "raft::discovery::quorum_tests::service_only_owners_stay_out_of_repair_and_voting",
+)
+TRANSITIONS = ("retirement_keeps_required_archive_pins",)
+MANAGED = (
+    "inspection_group::group_inspection_catches_up_and_cancels_owned_discovery",
+    "targeted_standby_does_not_sweep_unassigned_hosts",
+    "targeted_standby_inspects_more_hosts_than_its_pool_limit",
+    "group_endpoint::targeted_foca_control_host_discovers_restarted_voter",
+    "bootstrap::lifecycle::recovery::foca_thousand_enrollments_voter_rotation_repair_and_archive_verification",
+    "bootstrap::lifecycle::recovery::foca_overlapping_failures_survive_controller_handoff_and_review",
+    "bootstrap::lifecycle::recovery::foca_overlapping_loss_preserves_dispatched_isolation_and_repair",
+    "bootstrap::lifecycle::trust_rollout::foca_suspended_voter_rejects_revoked_leaf_and_rotates_offline",
+    "bootstrap::lifecycle::trust_rollout::foca_revocation_blocks_only_discovery_until_reissue",
+    "bootstrap::lifecycle::trust_rollout::foca_trust_rollout_waits_for_standby_and_preserves_quorum",
+)
+DISASTER = (
+    "foca_second_loss_restores_stable_group_without_releasing_evacuation",
+    "managed_stable_disaster_restores_all_cells",
+)
+RESERVATIONS = (
+    "raft::fleet_catalog::reservations::tests::ten_thousand_reservations_are_independent_of_managed_capacity",
+)
+SERVICE_BINDINGS = (
+    "raft::discovery::service_owner_tests::ten_thousand_service_boots_project_only_the_selected_partition",
+)
+SERVICE_LOOPBACK = (
+    "raft::discovery::service_owner_tests::two_thousand_service_owners_and_a_managed_boot",
+)
+SERVICE_EXTENDED = (
+    "raft::discovery::service_owner_tests::ten_thousand_service_owners_and_a_managed_boot",
+)
+SERVICE_QUORUM = (
+    "raft::discovery::quorum_tests::service_only_fleet_repairs_across_seven_partitions",
+)
+INVENTORY = (
+    "raft::catalog::range_directory::inventory::tests::inventory_walks_8192_groups_on_1000_nodes",
+)
+MANAGED_LOOPBACK = (
+    "raft::discovery::quorum_tests::thousand_live_owners_rotate_repair_and_remove",
+)
+FALLBACK_LOOPBACK = (
+    "raft::discovery::quorum_tests::thousand_targeted_fallback_rejoins_after_managed_voter_loss",
+)
+PARTITION_LOOPBACK = (
+    "raft::discovery::quorum_tests::thousand_partitioned_owners_rotate_repair_and_remove",
+)
+PARTITION_FALLBACK = (
+    "raft::discovery::quorum_tests::thousand_partitioned_owners_rejoin_after_managed_voter_loss",
+)
+LOOPBACK = MANAGED_LOOPBACK + (
+    "raft::discovery::tests::thousand_live_loopback_discovery_owners",
+)
+
+
+def verify(output, cases):
+    # Libtest exits successfully even when a renamed selector matched nothing.
+    passed = re.findall(r"^test (\S+) \.\.\. ok$", output, re.M)
+    summaries = re.findall(r"^test result: (.*)$", output, re.M)
+    expected = f"ok. {len(cases)} passed; 0 failed; 0 ignored;"
+    if (not cases or sorted(passed) != sorted(cases)
+            or len(summaries) != 1 or not summaries[0].startswith(expected)):
+        raise ValueError(f"Incomplete discovery checks. Expected {cases}, passed {passed}")
+
+
+def run(target, cases, *, ignored=False):
+    argv = ["cargo", "test", "--locked", "-p", *target, "--",
+            "--exact", "--test-threads=1", "--color=never", "--format=pretty"]
+    if ignored:
+        argv.append("--ignored")
+    if cases in (RESERVATIONS, SERVICE_BINDINGS, SERVICE_LOOPBACK, SERVICE_QUORUM, SERVICE_EXTENDED,
+                 INVENTORY, LOOPBACK, MANAGED_LOOPBACK, FALLBACK_LOOPBACK,
+                 PARTITION_LOOPBACK, PARTITION_FALLBACK):
+        # Stream convergence and overload samples on stderr, separate from libtest.
+        argv.append("--nocapture")
+    print(" ".join([*argv, *cases]), flush=True)
+    result = subprocess.run([*argv, *cases], cwd=ROOT, stdout=subprocess.PIPE, text=True)
+    print(result.stdout, flush=True)
+    result.check_returncode()
+    verify(result.stdout, cases)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--reservations", action="store_true",
+                        help="also verify 10,000 reservations and 10,000 service publications without listeners")
+    parser.add_argument("--loopback", action="store_true",
+                        help="also verify 8,192 histories and run up to 2,049 TLS listeners on an isolated host")
+    parser.add_argument("--extended-loopback", action="store_true",
+                        help="include catalog trials and 10,001 TLS listeners on a dedicated host")
+    args = parser.parse_args()
+    library = ("cellar-main", "--lib")
+    run(("cellar-logic", "--test", "raft_fleet_topology"), PLACEMENT)
+    run(("cellar-main", "--test", "native_raft_fleet_catalog"), PARTITION_POLICY)
+    run(library, LIBRARY)
+    run(library, SCALE, ignored=True)
+    run(("cellar-main", "--test", "native_cell_groups_managed"), MANAGED)
+    run(("cellar-main", "--test", "native_cell_groups_transitions"), TRANSITIONS)
+    run(("cellar-main", "--test", "native_cell_groups_disaster"), DISASTER)
+    if args.reservations or args.loopback or args.extended_loopback:
+        run(library, RESERVATIONS, ignored=True)
+        run(library, SERVICE_BINDINGS, ignored=True)
+    # Run last. Short-lived TLS connections can exhaust ephemeral ports.
+    if args.loopback:
+        run(library, INVENTORY, ignored=True)
+        run(library, LOOPBACK, ignored=True)
+        # Repeat in a fresh process after the discovery-only trial. A single
+        # pass can miss a renewal storm during evacuation and terminal removal.
+        run(library, MANAGED_LOOPBACK, ignored=True)
+        run(library, FALLBACK_LOOPBACK, ignored=True)
+        run(library, PARTITION_LOOPBACK, ignored=True)
+        run(library, PARTITION_FALLBACK, ignored=True)
+        run(library, SERVICE_QUORUM, ignored=True)
+        run(library, SERVICE_LOOPBACK, ignored=True)
+    if args.extended_loopback:
+        run(library, SERVICE_EXTENDED, ignored=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(str(error))

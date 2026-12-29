@@ -5,7 +5,8 @@
 //! No transition owns a stable group, so its recovery admits its own
 //! `Recovery` disruption. The record pins the exact selected histories and the
 //! Fleet and directory roots it was admitted against. The ordinary managed
-//! recovery stages then run under this slot, and retirement releases it.
+//! recovery stages then run under this slot. Retirement returns an escalated
+//! slot to the exact isolated evacuation that owned it before the disaster.
 use super::{
     disruption::{Disruption, SLOT_KEY},
     histories::{catalog_error, history_mutation, validate_request, Origin},
@@ -19,7 +20,7 @@ use crate::raft::{
 };
 use cellar_logic::{
     cell_group::{GroupHistory, GroupRoute},
-    consensus::{GroupId, IncarnationId},
+    consensus::{GroupId, IncarnationId, ProposalId},
 };
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -30,15 +31,101 @@ const LIMIT: usize = 4096;
 /// One intent holds at most 64 archive cuts.
 const MAX_GROUPS: usize = 64;
 
+// JSON integer arrays exceed the 4 KiB slot well before 64 histories.
+// Keep the same bounded record and encode fixed-width identities compactly.
+mod fixed {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer, const N: usize>(
+        value: &[u8; N],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&URL_SAFE_NO_PAD.encode(value))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>, const N: usize>(
+        deserializer: D,
+    ) -> Result<[u8; N], D::Error> {
+        let encoded = String::deserialize(deserializer)?;
+        URL_SAFE_NO_PAD
+            .decode(encoded)
+            .map_err(D::Error::custom)?
+            .try_into()
+            .map_err(|_| D::Error::custom("invalid recovery identity size"))
+    }
+}
+
+mod selected {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+
+    type Selection = ([u8; 16], [u8; 16]);
+
+    pub fn serialize<S: Serializer>(
+        groups: &[Selection],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut bytes = Vec::with_capacity(groups.len() * 32);
+        for (group, incarnation) in groups {
+            bytes.extend_from_slice(group);
+            bytes.extend_from_slice(incarnation);
+        }
+        serializer.serialize_str(&URL_SAFE_NO_PAD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<Selection>, D::Error> {
+        let encoded = String::deserialize(deserializer)?;
+        let bytes = URL_SAFE_NO_PAD.decode(encoded).map_err(D::Error::custom)?;
+        let (pairs, tail) = bytes.as_chunks::<32>();
+        if !tail.is_empty() || !(1..=super::MAX_GROUPS).contains(&pairs.len()) {
+            return Err(D::Error::custom("invalid recovery selection size"));
+        }
+        Ok(pairs
+            .iter()
+            .map(|pair| {
+                let mut group = [0; 16];
+                let mut incarnation = [0; 16];
+                group.copy_from_slice(&pair[..16]);
+                incarnation.copy_from_slice(&pair[16..]);
+                (group, incarnation)
+            })
+            .collect())
+    }
+}
+
+/// The original operation and its isolation proof stay rooted throughout
+/// recovery. Never reconstruct either from the current membership.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Parent {
+    #[serde(with = "fixed")]
+    pub(super) operation: [u8; 16],
+    #[serde(with = "fixed")]
+    pub(super) slot: [u8; 32],
+    #[serde(with = "fixed")]
+    node: [u8; 16],
+    #[serde(with = "fixed")]
+    isolation: [u8; 32],
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Record {
+    #[serde(with = "fixed")]
     catalog: [u8; 32],
+    #[serde(with = "fixed")]
     namespace_root: [u8; 32],
+    #[serde(with = "fixed")]
     directory_root: [u8; 32],
+    #[serde(with = "fixed")]
     input_root: [u8; 32],
     /// Selected `(group, incarnation)` histories in directory range order.
+    #[serde(with = "selected")]
     groups: Vec<([u8; 16], [u8; 16])>,
+    pub(super) parent: Option<Parent>,
     pub(super) request: FleetRequestIdentity,
 }
 
@@ -50,6 +137,13 @@ impl Record {
             || [self.namespace_root, self.directory_root, self.input_root].contains(&[0; 32])
             || self.groups.is_empty()
             || self.groups.len() > MAX_GROUPS
+            || self.parent.is_some_and(|p| {
+                p.operation == [0; 16]
+                    || p.operation == self.operation()
+                    || p.node == [0; 16]
+                    || p.slot == [0; 32]
+                    || p.isolation == [0; 32]
+            })
             || self.groups.iter().any(|(group, incarnation)| {
                 *group == [0; 16] || *incarnation == [0; 16] || !unique.insert(*group)
             })
@@ -193,6 +287,7 @@ pub struct FleetStableRecoveryAdmission {
 
 /// One admitted stable recovery and its source routes in a rooted view.
 pub(crate) struct ManagedStableRecoveryObservation {
+    pub(crate) evacuation_operation: Option<[u8; 16]>,
     pub(crate) fleet_revision: u64,
     pub(crate) fleet_digest: [u8; 32],
     pub(crate) request: FleetRequestIdentity,
@@ -202,7 +297,7 @@ pub(crate) struct ManagedStableRecoveryObservation {
 }
 
 impl FleetCatalog {
-    /// Claim the empty disruption slot for one exact stable selection. The
+    /// Claim an empty slot or explicitly escalate an isolated evacuation. The
     /// groups must be current, live managed histories in range order, against
     /// the caller's expected directory root, with no transition owning the
     /// topology. Persist the request before calling. An exact retry returns
@@ -213,19 +308,13 @@ impl FleetCatalog {
         request: &FleetRequestIdentity,
         directory: &RangeDirectory,
         groups: &[GroupHistory],
-        expected_directory: [u8; 32],
+        basis: ([u8; 32], Option<[u8; 16]>),
         timeout: Duration,
     ) -> Result<FleetStableRecoveryAdmission> {
         self.check_snapshot(snapshot)?;
         validate_request(request)?;
+        let (expected_directory, predecessor) = basis;
         let deadline = deadline::Deadline::new(self, timeout)?;
-        if self
-            .active_topology_operation(snapshot, deadline.remaining()?)
-            .await?
-            .is_some()
-        {
-            return Err(FleetCatalogError::Conflict);
-        }
         self.run(
             deadline.remaining()?,
             Box::pin(async {
@@ -233,35 +322,49 @@ impl FleetCatalog {
                     .iter()
                     .map(|history| (history.group.bytes(), history.incarnation.bytes()))
                     .collect();
-                if let Some(active) = self.active_disruption(snapshot).await? {
-                    return match active {
-                        Disruption::Recovery(record) if record.operation() == request.operation => {
-                            if record.request != *request
-                                || record.groups != selected
-                                || record.directory_root != expected_directory
-                            {
-                                return Err(FleetCatalogError::PayloadConflict);
-                            }
-                            self.stable_recovery_admission(snapshot, directory, record)
-                                .await
-                        }
-                        other => Err(FleetCatalogError::DisruptionInProgress {
-                            operation: other.operation(),
-                        }),
-                    };
-                }
-                if self
+                // Return the exact receipt even when retirement already
+                // restored the parent. A historical receipt grants no permit.
+                if let Some(bytes) = self
                     .inner
                     .lookup(
                         snapshot.head.tables[FleetTable::Operations.slot()],
                         &operation_key(request.operation),
                     )
                     .await?
-                    .is_some()
                 {
-                    // A released recovery keeps its operation permanently.
-                    return Err(FleetCatalogError::PayloadConflict);
+                    let record: Record = decode(KIND, &bytes, LIMIT)?;
+                    record.validate(self)?;
+                    if record.request != *request
+                        || record.groups != selected
+                        || record.directory_root != expected_directory
+                        || record.namespace_root != directory.namespace().root_digest()
+                        || record.parent.map(|p| p.operation) != predecessor
+                    {
+                        return Err(FleetCatalogError::PayloadConflict);
+                    }
+                    return self
+                        .stable_recovery_admission(snapshot, directory, record)
+                        .await;
                 }
+                // A later placement may block new work, never receipt lookup.
+                self.require_topology_idle(snapshot).await?;
+                let parent = match self.active_disruption(snapshot).await? {
+                    Some(Disruption::Evacuation(record))
+                        if Some(record.operation()) == predecessor =>
+                    {
+                        Some(
+                            self.isolated_recovery_parent(snapshot, record.operation())
+                                .await?,
+                        )
+                    }
+                    Some(other) => {
+                        return Err(FleetCatalogError::DisruptionInProgress {
+                            operation: other.operation(),
+                        })
+                    }
+                    None if predecessor.is_some() => return Err(FleetCatalogError::Conflict),
+                    None => None,
+                };
                 self.require_transition_membership_idle(snapshot).await?;
                 self.require_namespace_declaration(snapshot, directory.namespace(), None)
                     .await?;
@@ -278,12 +381,33 @@ impl FleetCatalog {
                     self.require_live_stable_source(snapshot, directory, route)
                         .await?;
                 }
+                if let Some(parent) = parent {
+                    // Include previous placements as well as birth voters. A
+                    // stable child cannot take over an unrelated namespace.
+                    let lineages = self
+                        .recovery_voter_lineages(
+                            snapshot,
+                            directory,
+                            routes.iter(),
+                            std::iter::empty(),
+                        )
+                        .await?;
+                    let affected: BTreeSet<_> = lineages
+                        .iter()
+                        .filter(|l| l.node.bytes() == parent.node)
+                        .map(|l| l.group)
+                        .collect();
+                    if routes.iter().any(|r| !affected.contains(&r.history)) {
+                        return Err(FleetCatalogError::Conflict);
+                    }
+                }
                 let record = Record {
                     catalog: self.catalog_id()?,
                     namespace_root: directory.namespace().root_digest(),
                     directory_root,
                     input_root: root_digest(snapshot)?,
                     groups: selected,
+                    parent,
                     request: request.clone(),
                 };
                 record.validate(self)?;
@@ -309,6 +433,106 @@ impl FleetCatalog {
             }),
         )
         .await
+    }
+
+    async fn isolated_recovery_parent(
+        &self,
+        snapshot: &FleetSnapshot,
+        operation: [u8; 16],
+    ) -> Result<Parent> {
+        let id = ProposalId::new(operation).map_err(|_| FleetCatalogError::Conflict)?;
+        let active = self.checked_active_evacuation(snapshot, id).await?;
+        // Isolation deliberately prevents new host authorizations. Inspect
+        // the retained record without asking for permission to boot it.
+        let node = self
+            .host_from_record(snapshot, active.admission().node())
+            .await?
+            .record;
+        let proof = self.confirm_node_isolation(snapshot, &node).await?;
+        if active
+            .failure_boot()
+            .is_some_and(|boot| *boot != proof.boot)
+        {
+            return Err(FleetCatalogError::Conflict);
+        }
+        Ok(Parent {
+            operation,
+            slot: active.slot(),
+            node: proof.boot.node,
+            isolation: proof.digest,
+        })
+    }
+
+    // The admission remains immutable after retirement. Replaying a lost
+    // retirement reply must reconstruct the original CAS even after handback.
+    pub(super) async fn stable_recovery_parent(
+        &self,
+        snapshot: &FleetSnapshot,
+        owner: ManagedRecoveryOwner,
+    ) -> Result<Option<Parent>> {
+        let ManagedRecoveryOwner::Stable {
+            operation,
+            admission,
+        } = owner
+        else {
+            return Ok(None);
+        };
+        let bytes = self
+            .inner
+            .lookup(
+                snapshot.head.tables[FleetTable::Operations.slot()],
+                &operation_key(operation),
+            )
+            .await?
+            .ok_or(FleetCatalogError::Conflict)?;
+        let record: Record = decode(KIND, &bytes, LIMIT)?;
+        record.validate(self)?;
+        if record.operation() != operation || hash(&bytes) != admission {
+            return Err(FleetCatalogError::Conflict);
+        }
+        self.confirm_managed_stable_recovery(snapshot, &record)
+            .await?;
+        Ok(record.parent)
+    }
+
+    pub(super) async fn recovery_parent_bytes(
+        &self,
+        snapshot: &FleetSnapshot,
+        parent: Parent,
+    ) -> Result<Vec<u8>> {
+        let bytes = self
+            .inner
+            .lookup(
+                snapshot.head.tables[FleetTable::Operations.slot()],
+                &hex::encode(parent.operation),
+            )
+            .await?
+            .ok_or(FleetCatalogError::Conflict)?;
+        let record: evacuation::Record = decode(evacuation::ADMISSION_KIND, &bytes, LIMIT)?;
+        record.validate(self)?;
+        if record.operation() != parent.operation || hash(&bytes) != parent.slot {
+            return Err(FleetCatalogError::Conflict);
+        }
+        self.confirm_evacuation(snapshot, &record).await?;
+        Ok(bytes)
+    }
+
+    pub(super) async fn confirm_recovery_parent(
+        &self,
+        snapshot: &FleetSnapshot,
+        parent: Parent,
+    ) -> Result<()> {
+        self.recovery_parent_bytes(snapshot, parent).await?;
+        let id = cellar_logic::consensus::NodeId::new(parent.node)
+            .map_err(|_| FleetCatalogError::Corrupt("recovery predecessor"))?;
+        let node = self.host_from_record(snapshot, id).await?.record;
+        if node.state != FleetNodeState::Draining
+            || node.operation() != Some(parent.operation)
+            || self.confirm_node_isolation(snapshot, &node).await?.digest != parent.isolation
+        {
+            return Err(FleetCatalogError::Conflict);
+        }
+        Ok(())
     }
 
     async fn stable_recovery_admission(
@@ -397,6 +621,7 @@ impl FleetCatalog {
                     return Err(FleetCatalogError::Conflict);
                 }
                 Ok(ManagedStableRecoveryObservation {
+                    evacuation_operation: permit.record.parent.map(|p| p.operation),
                     fleet_revision: snapshot.revision(),
                     fleet_digest,
                     request: permit.record.request.clone(),
@@ -497,6 +722,26 @@ impl FleetCatalog {
             return Err(FleetCatalogError::Invalid(
                 "managed stable recovery operation authority",
             ));
+        }
+        if snapshot.head.disruption.is_some()
+            && mutation.changes.iter().any(|c| {
+                c.table == FleetTable::Nodes
+                    || c.table == FleetTable::Operations && c.key.len() == 32
+            })
+        {
+            if let Some(Disruption::Recovery(record)) = self.active_disruption(snapshot).await? {
+                if let Some(parent) = record.parent {
+                    if mutation.changes.iter().any(|c| match c.table {
+                        FleetTable::Nodes => c.key == hex::encode(parent.node),
+                        FleetTable::Operations => c.key == hex::encode(parent.operation),
+                        _ => false,
+                    }) {
+                        return Err(FleetCatalogError::DisruptionInProgress {
+                            operation: record.operation(),
+                        });
+                    }
+                }
+            }
         }
         if snapshot.head.disruption.is_some()
             && (matches!(

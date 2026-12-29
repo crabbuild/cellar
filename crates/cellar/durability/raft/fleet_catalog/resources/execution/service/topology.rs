@@ -7,6 +7,7 @@ use crate::raft::fleet_catalog::deadline::Deadline;
 use sha2::{Digest, Sha256};
 
 struct Collection {
+    nodes: usize,
     revision: u64,
     verification: FleetTopologyVerification,
     memory: Arc<Vec<Permit>>,
@@ -328,6 +329,7 @@ impl TopologyService {
                 )
                 .await?;
             self.collection = Some(Collection {
+                nodes,
                 revision: cut.revision(),
                 verification,
                 memory,
@@ -355,7 +357,12 @@ impl TopologyService {
             .evidence
             .refresh(&operation, deadline.remaining()?)
             .await?;
-        validate_inputs(&operation, &inputs, 64, cut.head.history_count as usize)?;
+        validate_inputs(
+            &operation,
+            &inputs,
+            collection.nodes,
+            cut.head.history_count as usize,
+        )?;
         collection
             .verification
             .refresh_resources(&inputs.request, deadline.remaining()?)

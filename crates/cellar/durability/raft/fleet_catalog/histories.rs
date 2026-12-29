@@ -907,7 +907,7 @@ impl FleetCatalog {
         history: &FleetHistory,
         key: &str,
     ) -> Result<()> {
-        if snapshot.head.history_count >= HISTORY_LIMIT {
+        if snapshot.head.history_count >= ORDINARY_HISTORY_LIMIT {
             return Err(FleetCatalogError::Limit);
         }
         if self

@@ -4,7 +4,21 @@
 //! the fleet, and all rooted reservations keep their node/debt references.
 use super::*;
 use crate::raft::cell_groups::{CellGroupBirthDisposition, CellGroupBirthRequest, RangeDirectory};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+// Two policy keys per retained history fit one bounded radix read.
+// Independent group objects are verified in smaller waves.
+const HISTORY_PAGE: usize = 64;
+const BIRTH_READS: usize = 16;
+
+fn directory_digest(heads: &BTreeMap<[u8; 16], [u8; 32]>) -> [u8; 32] {
+    let mut bytes = Vec::with_capacity(heads.len() * 48);
+    for (namespace, digest) in heads {
+        bytes.extend_from_slice(namespace);
+        bytes.extend_from_slice(digest);
+    }
+    hash(&bytes)
+}
 
 impl FleetCatalog {
     /// Verify every declared namespace and every retained physical history at
@@ -48,6 +62,7 @@ impl FleetCatalog {
         if catalogs.len() != declarations.len() {
             return Err(FleetCatalogError::InventoryIncomplete);
         }
+        let mut heads = BTreeMap::new();
         let owner = self.birth_owner()?;
         for declaration in &declarations {
             let directory = *catalogs
@@ -64,6 +79,7 @@ impl FleetCatalog {
                 self.verify_imported_inventory(snapshot, directory).await?;
             }
             let view = directory.observe().await.map_err(catalog_error)?;
+            heads.insert(declaration.namespace, view.digest());
             if u64::from(view.groups()) > HISTORY_LIMIT {
                 return Err(FleetCatalogError::Limit);
             }
@@ -71,28 +87,35 @@ impl FleetCatalog {
             let mut count = 0u64;
             loop {
                 let page = directory
-                    .group_page(&view, cursor.as_ref(), 16)
+                    .group_page(&view, cursor.as_ref(), HISTORY_PAGE)
                     .await
                     .map_err(catalog_error)?;
-                for route in page.routes {
-                    count = count
-                        .checked_add(1)
-                        .filter(|n| *n <= u64::from(view.groups()))
-                        .ok_or(FleetCatalogError::Corrupt("directory inventory count"))?;
-                    let binding = self.binding(&route.history)?;
-                    let key = binding
-                        .key()
-                        .map_err(|_| FleetCatalogError::Corrupt("inventory binding"))?;
-                    let history =
-                        self.history_inner(snapshot, &key)
-                            .await
-                            .map_err(|error| match error {
-                                FleetCatalogError::Conflict => {
-                                    FleetCatalogError::InventoryIncomplete
-                                }
-                                error => error,
-                            })?;
-                    let expected = self.inventory_birth(directory, &history)?;
+                count = count
+                    .checked_add(page.routes.len() as u64)
+                    .filter(|n| *n <= u64::from(view.groups()))
+                    .ok_or(FleetCatalogError::Corrupt("directory inventory count"))?;
+                let bindings = page
+                    .routes
+                    .iter()
+                    .map(|route| self.binding(&route.history))
+                    .collect::<Result<Vec<_>>>()?;
+                let keys = bindings
+                    .iter()
+                    .map(|binding| {
+                        binding
+                            .key()
+                            .map_err(|_| FleetCatalogError::Corrupt("inventory binding"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let rows = self
+                    .pinned_histories(
+                        snapshot,
+                        &keys.iter().map(String::as_str).collect::<Vec<_>>(),
+                    )
+                    .await?;
+                for ((route, binding), row) in page.routes.into_iter().zip(bindings).zip(rows) {
+                    let history = row.history();
+                    let expected = self.inventory_birth(directory, history)?;
                     if history.binding != binding
                         || expected.route() != &route
                         || !matches!(
@@ -113,6 +136,7 @@ impl FleetCatalog {
             }
         }
         let nodes = self.node_records(snapshot).await?;
+        let enrolled: BTreeSet<_> = nodes.iter().map(|n| n.node).collect();
         let mut cursor = None;
         let mut histories = 0u64;
         loop {
@@ -121,9 +145,13 @@ impl FleetCatalog {
                 .scan(
                     snapshot.head.tables[FleetTable::Histories.slot()],
                     cursor.as_ref(),
-                    128,
+                    HISTORY_PAGE,
                 )
                 .await?;
+            // Bound historical lookups to the old owners named on this page.
+            let mut retired = BTreeSet::new();
+            let mut rows = Vec::with_capacity(page.entries.len());
+            let mut keys = Vec::with_capacity(page.entries.len() * 2);
             for entry in page.entries {
                 histories = histories
                     .checked_add(1)
@@ -150,70 +178,36 @@ impl FleetCatalog {
                 {
                     return Err(FleetCatalogError::Corrupt("inventory history declaration"));
                 }
-                for key in [history.name_key()?, history.group_key()?] {
-                    if self
-                        .inner
-                        .lookup(snapshot.head.tables[FleetTable::Policy.slot()], &key)
-                        .await?
-                        .as_deref()
-                        != Some(entry.key.as_bytes())
-                    {
-                        return Err(FleetCatalogError::Corrupt("inventory history identity"));
-                    }
-                }
                 for member in history.voters.iter().chain(&history.learners) {
-                    if !nodes.iter().any(|node| node.node == member.node) {
-                        return Err(FleetCatalogError::InventoryIncomplete);
+                    if !enrolled.contains(&member.node) && retired.insert(member.node) {
+                        self.retired_record(snapshot, member.node).await?;
                     }
                 }
-                let request = self.inventory_birth(directory, &history)?;
-                let birth = directory
-                    .group_birth_disposition(&request)
-                    .await
-                    .map_err(catalog_error)?;
-                match (&history.state, birth) {
-                    (FleetHistoryState::Reserved, None) if history.allows_managed_genesis() => (),
-                    (
-                        FleetHistoryState::Reserved | FleetHistoryState::Live,
-                        Some(CellGroupBirthDisposition::Live(birth)),
-                    ) if history.check_birth(directory, &birth) => (),
-                    (
-                        FleetHistoryState::Retired {
-                            operation,
-                            retirement,
-                        },
-                        disposition,
-                    ) => {
-                        let materialized = match disposition {
-                            Some(CellGroupBirthDisposition::Live(birth))
-                                if history.check_birth(directory, &birth) =>
-                            {
-                                true
-                            }
-                            None => false,
-                            _ => return Err(FleetCatalogError::InventoryIncomplete),
-                        };
-                        self.require_retired_history(
-                            snapshot,
-                            directory,
-                            request.route(),
-                            *operation,
-                            *retirement,
-                            (&nodes, materialized),
-                        )
-                        .await?;
-                    }
-                    (
-                        FleetHistoryState::Cancelled { operation },
-                        Some(CellGroupBirthDisposition::Cancelled {
-                            history: actual,
-                            operation: decision,
-                        }),
-                    ) if actual == scope && decision.bytes() == *operation => (),
-                    // Cancellation is a terminal directory decision, not a
-                    // caller-supplied enum value or an observation of absence.
-                    _ => return Err(FleetCatalogError::InventoryIncomplete),
-                }
+                keys.extend([history.name_key()?, history.group_key()?]);
+                rows.push((directory, history, entry.key));
+            }
+            let identities = self
+                .inner
+                .lookup_many(
+                    snapshot.head.tables[FleetTable::Policy.slot()],
+                    &keys.iter().map(String::as_str).collect::<Vec<_>>(),
+                )
+                .await?;
+            let (pairs, remainder) = identities.as_chunks::<2>();
+            if !remainder.is_empty()
+                || pairs.len() != rows.len()
+                || rows.iter().zip(pairs).any(|((_, _, key), pair)| {
+                    pair.iter()
+                        .any(|value| value.as_deref() != Some(key.as_bytes()))
+                })
+            {
+                return Err(FleetCatalogError::Corrupt("inventory history identity"));
+            }
+            for wave in rows.chunks(BIRTH_READS) {
+                futures_util::future::try_join_all(wave.iter().map(|(directory, history, _)| {
+                    Box::pin(self.check_inventory_birth(snapshot, directory, history, &nodes))
+                }))
+                .await?;
             }
             cursor = page.next;
             if cursor.is_none() {
@@ -226,8 +220,103 @@ impl FleetCatalog {
         Ok(FleetInventory {
             revision: snapshot.revision(),
             namespaces: declarations.len(),
+            directory_digest: directory_digest(&heads),
             histories,
         })
+    }
+
+    /// Re-read just the bounded namespace heads after physical work and
+    /// before entering the conditional fleet commit. A matching count alone
+    /// cannot establish that the selected routes are unchanged.
+    pub(in super::super) async fn check_directory_heads(
+        &self,
+        directories: &[RangeDirectory],
+        expected: [u8; 32],
+    ) -> Result<()> {
+        if directories.len() > MAX_NAMESPACES {
+            return Err(FleetCatalogError::Limit);
+        }
+        self.inner
+            .domain
+            .run(async {
+                let mut heads = BTreeMap::new();
+                for directory in directories {
+                    let namespace = directory.namespace_config().namespace.bytes();
+                    let view = directory.observe().await.map_err(catalog_error)?;
+                    if heads.insert(namespace, view.digest()).is_some() {
+                        return Err(FleetCatalogError::Invalid("duplicate inventory namespace"));
+                    }
+                }
+                if directory_digest(&heads) != expected {
+                    return Err(FleetCatalogError::Conflict);
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|_| FleetCatalogError::Closed)?
+    }
+
+    async fn check_inventory_birth(
+        &self,
+        snapshot: &FleetSnapshot,
+        directory: &RangeDirectory,
+        history: &FleetHistory,
+        nodes: &[super::super::nodes::NodeRecord],
+    ) -> Result<()> {
+        let scope = history
+            .binding
+            .scope()
+            .map_err(|_| FleetCatalogError::Corrupt("inventory scope"))?;
+        let request = self.inventory_birth(directory, history)?;
+        let birth = directory
+            .group_birth_disposition(&request)
+            .await
+            .map_err(catalog_error)?;
+        match (&history.state, birth) {
+            (FleetHistoryState::Reserved, None) if history.allows_managed_genesis() => (),
+            (
+                FleetHistoryState::Reserved | FleetHistoryState::Live,
+                Some(CellGroupBirthDisposition::Live(birth)),
+            ) if history.check_birth(directory, &birth) => (),
+            (
+                FleetHistoryState::Retired {
+                    operation,
+                    retirement,
+                },
+                disposition,
+            ) => {
+                let materialized = match disposition {
+                    Some(CellGroupBirthDisposition::Live(birth))
+                        if history.check_birth(directory, &birth) =>
+                    {
+                        true
+                    }
+                    None => false,
+                    _ => return Err(FleetCatalogError::InventoryIncomplete),
+                };
+                self.require_retired_history(
+                    snapshot,
+                    directory,
+                    request.route(),
+                    *operation,
+                    *retirement,
+                    (nodes, materialized),
+                )
+                .await?;
+            }
+            (
+                FleetHistoryState::Cancelled { operation },
+                Some(CellGroupBirthDisposition::Cancelled {
+                    history: actual,
+                    operation: decision,
+                }),
+            ) if actual == scope && decision.bytes() == *operation => (),
+            // Cancellation is a terminal directory decision, not a
+            // caller-supplied enum value or an observation of absence.
+            _ => return Err(FleetCatalogError::InventoryIncomplete),
+        }
+
+        Ok(())
     }
 
     fn inventory_birth(
@@ -247,5 +336,23 @@ impl FleetCatalog {
             ));
         }
         Ok(request)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inventory_binds_each_namespace_to_its_exact_head() {
+        let mut heads = BTreeMap::from([([2; 16], [4; 32]), ([1; 16], [3; 32])]);
+        let original = directory_digest(&heads);
+        let sorted = BTreeMap::from([([1; 16], [3; 32]), ([2; 16], [4; 32])]);
+        assert_eq!(directory_digest(&sorted), original);
+        heads.insert([1; 16], [5; 32]);
+        assert_ne!(directory_digest(&heads), original);
+        heads.insert([1; 16], [4; 32]);
+        heads.insert([2; 16], [3; 32]);
+        assert_ne!(directory_digest(&heads), original);
     }
 }

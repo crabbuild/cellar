@@ -37,6 +37,13 @@ export type RaftOperation = {
   last_superseded_admission: string | null
 }
 export type RaftStatus = {
+  automation_hold: {
+    hold_id: string
+    raised_revision: number
+    reviewed_revision: number | null
+    observer: string
+    failures: { node: string; boot: string; process: string; epoch: number }[]
+  } | null
   catalog_id: string
   observed_revision: number
   active: RaftOperation | null
@@ -232,4 +239,58 @@ export function nodeTone(state: RaftNodeState) {
     default:
       return "warning" as const
   }
+}
+
+export type RaftDiscovery = {
+  catalog_id: string
+  fleet_id: string
+  observer: string
+  partition: number
+  partitions: number
+  remote_participants: number
+  observed_revision: number
+  trust_age_ms: number
+  fresh: boolean
+  generation: number
+  phase: string
+  mode: "active" | "observe_only" | "targeted_only"
+  proposed_refreshes: number
+  suppressed_refreshes: number
+  trust_bundle: string
+  certificate_sha256: string
+  revoked_peers: number
+  rollout_steps: number
+  rollout: {
+    operation_id: string
+    participants: number
+    overlap_ready: number
+    leaves_ready: number
+    retired: number
+    paused_for_disruption: boolean
+  } | null
+  eligible_peers: number
+  observed_peers: number
+  exchange_age_ms: number | null
+  rejected_frames: number
+  failed_connections: number
+  connection_failures: {
+    inbound_errors: number
+    inbound_timeouts: number
+    outbound_errors: number
+    outbound_timeouts: number
+  }
+  dropped_frames: number
+  renewals: number
+  automatic_renewals: number
+  last_renewal: string | null
+  members: {
+    node: string
+    service_only: boolean
+    epoch: number
+    generation: number
+    observed: boolean
+    revoked: boolean
+    trust_stage: string | null
+  }[]
+  next_cursor: string | null
 }

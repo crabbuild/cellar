@@ -29,8 +29,9 @@ impl RaftTransport {
         minimum_revision: u64,
     ) -> Result<RaftPeerNode, TransportError> {
         let state = &self.handle.0;
-        let registry = state.registry.lock().map_err(|_| TransportError::Closed)?;
+        let mut registry = state.registry.lock().map_err(|_| TransportError::Closed)?;
         state.admit(&registry)?;
+        registry.request_view(node);
         let trust = registry
             .fleet_trust
             .as_ref()
@@ -206,11 +207,21 @@ impl RaftTransport {
                 false
             }
         });
-        for peer in registry.seed_peers.values() {
+        registry.seed_peers.retain(|node, peer| {
             if !allowed(&peer.peer) {
                 peer.stop.send_replace(true);
             }
-        }
+            // Keep process tombstones through idle periods and isolation.
+            // After terminal retirement the rooted identity claim fences
+            // this ID permanently. A new registration needs the slot.
+            trust.node(*node).is_some()
+        });
+        registry
+            .node_views
+            .retain(|node, _| trust.node(*node).is_some());
+        registry
+            .requested_views
+            .retain(|node| trust.node(*node).is_some());
         let Registry {
             origins,
             inspection_origins,

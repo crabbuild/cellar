@@ -294,6 +294,32 @@ impl RouterDirectory {
                     continue;
                 }
             };
+            // Cold routers may have observed only the source. Resolve the
+            // remaining authorized voters under the same original deadline,
+            // including successors absent from the birth configuration.
+            for voter in authority.router_voters(proof.membership())? {
+                if transport
+                    .managed_group_peer(&history, voter.node, revision)
+                    .is_ok()
+                {
+                    continue;
+                }
+                let Some(host) = trust
+                    .node(voter.node)
+                    .filter(|host| host.permits_transport())
+                else {
+                    continue;
+                };
+                for registration in registrations
+                    .iter()
+                    .filter(|r| r.cluster() == history.cluster)
+                {
+                    if let Some(view) = registration.observe_fleet_node(host, remaining()?).await? {
+                        let peer = view.peer().clone();
+                        transport.accept_node_view(view, &peer)?;
+                    }
+                }
+            }
             if self.install_observed(
                 log,
                 transport,

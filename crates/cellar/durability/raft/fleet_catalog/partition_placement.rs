@@ -94,7 +94,7 @@ impl FleetCatalog {
                         }
                     }
                     let mut candidates = Vec::new();
-                    // The rooted fleet has a 64-node ceiling. Only metadata is read here;
+                    // Only paged metadata is read here.
                     // At most nine selected nodes receive physical-inventory
                     // requests, covering two RF3 children plus recovery room.
                     for node in self.node_records(&snapshot).await? {

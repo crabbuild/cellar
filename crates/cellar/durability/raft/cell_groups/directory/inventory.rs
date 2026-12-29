@@ -4,12 +4,19 @@
 //! A complete traversal is metadata inventory, never serving or release proof.
 use super::*;
 
+#[cfg(test)]
+#[path = "inventory_tests.rs"]
+mod tests;
+
 /// Continuation for one exact observed tree. It cannot be rebased onto a later
 /// root; restart an independent inventory after a topology change.
 #[derive(Clone, Debug)]
 pub struct CellGroupDirectoryCursor {
     root: [u8; 32],
-    after: CellBound,
+    owner: Arc<()>,
+    // A validated in-order continuation, bounded by the AVL height.
+    // Only this module creates cursors and the digest binds every frame.
+    pending: Vec<(GroupRoute, Option<wire::Reference>)>,
 }
 
 pub struct CellGroupDirectoryPage {
@@ -71,30 +78,94 @@ impl RangeDirectory {
         if !(1..=128).contains(&limit) {
             return Err(CatalogError::Limit);
         }
-        if after.is_some_and(|cursor| cursor.root != view.digest) {
+        if let Some(tree) = &view.head.tree {
+            tree.require_complete(self)?;
+        }
+        if after.is_some_and(|cursor| {
+            cursor.root != view.digest || !Arc::ptr_eq(&cursor.owner, &view.owner)
+        }) {
             return Err(CatalogError::Conflict("directory inventory cursor"));
         }
         self.bounded(async {
-            let mut lower = after.map(|cursor| cursor.after.clone());
-            let mut routes = Vec::with_capacity(limit);
-            for _ in 0..limit {
-                let Some(route) = self.successor(view, lower.as_ref()).await? else {
-                    return Ok(CellGroupDirectoryPage { routes, next: None });
-                };
-                lower = Some(route.range.lower().clone());
-                routes.push(route);
-            }
-            let next = if self.successor(view, lower.as_ref()).await?.is_some() {
-                Some(CellGroupDirectoryCursor {
-                    root: view.digest,
-                    after: lower.ok_or(CatalogError::Corrupt("empty directory inventory page"))?,
-                })
-            } else {
-                None
+            // Descend each page once, including across call boundaries.
+            // Prepare the next route before returning a continuation so
+            // an unreadable path cannot masquerade as end-of-inventory.
+            let (mut pending, mut descend) = match after {
+                Some(cursor) => (cursor.pending.clone(), None),
+                None => (Vec::new(), view.head.tree.clone()),
             };
-            Ok(CellGroupDirectoryPage { routes, next })
+            let mut routes = Vec::with_capacity(limit);
+            loop {
+                while let Some(reference) = descend.take() {
+                    if pending.len() >= 32 {
+                        return Err(CatalogError::Limit);
+                    }
+                    if reference.groups > 1 && reference.groups as usize <= limit - routes.len() {
+                        self.append_subtree(reference, &mut routes).await?;
+                        break;
+                    }
+                    let page = self.page(&reference).await?;
+                    pending.push((page.route.decode(self)?, page.right));
+                    descend = page.left;
+                }
+                if pending.is_empty() {
+                    return Ok(CellGroupDirectoryPage { routes, next: None });
+                }
+                if routes.len() == limit {
+                    return Ok(CellGroupDirectoryPage {
+                        routes,
+                        next: Some(CellGroupDirectoryCursor {
+                            root: view.digest,
+                            owner: view.owner.clone(),
+                            pending,
+                        }),
+                    });
+                }
+                let (route, right) = pending
+                    .pop()
+                    .ok_or(CatalogError::Corrupt("directory inventory path"))?;
+                routes.push(route);
+                descend = right;
+            }
         })
         .await
+    }
+
+    /// Only expand subtrees that fit entirely in this page. Validated left
+    /// subtree counts determine in-order positions independently of read order.
+    async fn append_subtree(
+        &self,
+        tree: wire::Reference,
+        routes: &mut Vec<GroupRoute>,
+    ) -> Result<(), CatalogError> {
+        const READS: usize = 16;
+        let mut ordered = vec![None; tree.groups as usize];
+        let mut pending = vec![(0usize, tree)];
+        while !pending.is_empty() {
+            let batch = pending.split_off(pending.len().saturating_sub(READS));
+            let pages = futures_util::future::try_join_all(
+                batch.iter().map(|(_, reference)| self.page(reference)),
+            )
+            .await?;
+            for ((start, _), page) in batch.into_iter().zip(pages) {
+                let index = start + page.left.as_ref().map_or(0, |left| left.groups as usize);
+                let slot = ordered
+                    .get_mut(index)
+                    .filter(|slot| slot.is_none())
+                    .ok_or(CatalogError::Corrupt("directory subtree position"))?;
+                *slot = Some(page.route.decode(self)?);
+                if let Some(left) = page.left {
+                    pending.push((start, left));
+                }
+                if let Some(right) = page.right {
+                    pending.push((index + 1, right));
+                }
+            }
+        }
+        for route in ordered {
+            routes.push(route.ok_or(CatalogError::Corrupt("missing directory subtree route"))?);
+        }
+        Ok(())
     }
 
     async fn successor(
