@@ -129,6 +129,8 @@ pub struct Config {
     #[cfg(feature = "unkernel-wasmtime")]
     workspace_idle: Duration,
     #[cfg(feature = "unkernel-wasmtime")]
+    interactive_console: bool,
+    #[cfg(feature = "unkernel-wasmtime")]
     template_memory: Arc<template_memory::Budget>,
     #[cfg(feature = "unkernel-wasmtime")]
     governor: Option<Arc<governor::Governor>>,
@@ -198,6 +200,8 @@ impl Config {
             checkpoint_key: None,
             #[cfg(feature = "unkernel-wasmtime")]
             workspace_idle: Duration::from_secs(30),
+            #[cfg(feature = "unkernel-wasmtime")]
+            interactive_console: false,
             #[cfg(feature = "unkernel-wasmtime")]
             template_memory: Arc::new(template_memory::Budget::new(usize::MAX, usize::MAX)),
             #[cfg(feature = "unkernel-wasmtime")]

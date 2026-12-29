@@ -171,6 +171,11 @@ impl Host {
             self.vsock_pending = true;
             pending |= 1 << 6;
         }
+        // Only the boot CPU owns the exported host IRQ word. Bit 1
+        // reports console input or a character geometry change.
+        if self.irq != 0 && self.bus.console.take_irq() {
+            pending |= 1 << 1;
+        }
         // Signal the transition to a nonempty RX queue. Clock reads also
         // service the host, including while Linux handles an interrupt.
         // Reasserting the same frame there can stall boot before kwtty starts.
@@ -296,7 +301,7 @@ impl Host {
                     return Ok(frame.len() as i32);
                 }
             }
-            "wasm_driver_console_size" => return Ok(80 | (24 << 16)),
+            "wasm_driver_console_size" => return Ok(self.bus.console.size() as i32),
             "wasm_driver_vsock_init" => self.bus.init(a(0) as u32, a(1)),
             "wasm_driver_vsock_send" => {
                 self.check_cpu()?;
@@ -387,16 +392,25 @@ impl Host {
                 put(m, a(1) + 32, &(self.initrd.len() as u64).to_le_bytes())?;
             }
             "fd_read" | "fd_write" => {
-                if op == "fd_read" && a(0) == 0 {
-                    return Ok(6);
-                }
+                let stdin = op == "fd_read" && a(0) == 0;
                 ensure!(a(2) <= 1024, "too many I/O vectors");
                 let mut total = 0u32;
                 for i in 0..a(2) {
                     let b = a(1) + i * 8;
                     let ptr = u32::from_le_bytes(get(m, b)?) as usize;
                     let len = u32::from_le_bytes(get(m, b + 4)?) as usize;
-                    if op == "fd_read" && a(0) == 4 {
+                    if stdin {
+                        if len == 0 {
+                            continue;
+                        }
+                        region(m, ptr, len)?;
+                        let bytes = self.bus.console.input(len);
+                        put(m, ptr, &bytes)?;
+                        total += bytes.len() as u32;
+                        if bytes.len() < len {
+                            break;
+                        }
+                    } else if op == "fd_read" && a(0) == 4 {
                         let n = len.min(self.initrd.len() - self.pos);
                         put(m, ptr, &self.initrd[self.pos..self.pos + n])?;
                         self.pos += n;
@@ -409,6 +423,9 @@ impl Host {
                     } else {
                         return Ok(8);
                     }
+                }
+                if stdin && total == 0 {
+                    return Ok(6); // WASI EAGAIN. There is no console EOF.
                 }
                 put(m, a(3), &total.to_le_bytes())?;
             }

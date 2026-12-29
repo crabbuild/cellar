@@ -39,6 +39,21 @@ impl Cell for Activation {
                 _ => None,
             };
             match phase {
+                Some("sdk-console-readonly") => {
+                    let session = self
+                        .fixture
+                        .provider
+                        .sandbox(&ctx, "observe")
+                        .await?
+                        .session(Duration::from_secs(8))
+                        .await?;
+                    let attachment = session.console(&ctx).await?;
+                    ensure!(attachment.write_input(&ctx, b"ignored").await.is_err());
+                    ensure!(attachment.resize(&ctx, 34, 80).await.is_err());
+                    attachment.read(&ctx).await?;
+                    drop(attachment);
+                    session.abort().await?;
+                }
                 Some("sdk-terminal") => {
                     let live = self
                         .fixture
@@ -92,6 +107,31 @@ impl Cell for Activation {
                     let (tail, dropped) = console.read(&ctx).await?;
                     let marker = b"cellar-console-probe";
                     ensure!(dropped == 0 && tail.windows(marker.len()).any(|w| w == marker));
+                    ensure!(console.resize(&ctx, 0, 107).await.is_err());
+                    ensure!(console.write_input(&ctx, &[0; 4097]).await.is_err());
+                    console.resize(&ctx, 31, 107).await?;
+                    // The pinned base image attaches a shell to hvc0. Prove
+                    // delivery via a second process so tty echo cannot pass.
+                    console
+                        .write_input(&ctx, b"printf delivered >/tmp/console-marker\n")
+                        .await?;
+                    let script = r#"i=0
+                        while [ $i -lt 40 ]; do
+                            if [ -f /tmp/console-marker ] && [ "$(cat /tmp/console-marker)" = delivered ] &&
+                               [ "$(stty size </dev/console)" = '31 107' ]; then exit 0; fi
+                            i=$((i+1))
+                            sleep 0.05
+                        done
+                        stty size </dev/console
+                        cat /tmp/console-marker
+                        exit 1"#;
+                    let check = live.spawn(&ctx, ["sh", "-ec", script]).await?;
+                    let out = check.stdout(&ctx).await?;
+                    let err = check.stderr(&ctx).await?;
+                    ensure!(
+                        check.wait(&ctx).await? == 0,
+                        "console check failed {out:?} {err:?}"
+                    );
                     ensure!(!live.quiescent());
                     drop(console);
                     ensure!(live.quiescent());
@@ -523,9 +563,18 @@ async fn sandbox_sdk_end_to_end() -> Result<()> {
             "sdk-connect",
             "sdk-continue",
         ][..],
-        &["sdk-live-restart", "sdk-restart", "sdk-disposable"],
+        &[
+            "sdk-live-restart",
+            "sdk-restart",
+            "sdk-disposable",
+            "sdk-console-readonly",
+        ],
     ] {
-        let provider = provider(image.clone(), Duration::from_secs(15))?;
+        let mut config = provider_config(image.clone(), Duration::from_secs(15))?;
+        if phases.contains(&"sdk-terminal") {
+            config = config.allow_interactive_console()?;
+        }
+        let provider = Unkernel::new(config);
         let fixture = Fixture {
             provider: provider.clone(),
             held: Arc::default(),

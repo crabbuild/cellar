@@ -1,40 +1,85 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! An optional subscriber to the Linux console, independent of kwtty.
+//! An optional Linux console attachment, independent of kwtty.
 //! The guest never waits on a consumer or retains data for a future session.
 use anyhow::{ensure, Result};
 use std::{
     collections::VecDeque,
     sync::{
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         Arc, Mutex, Weak,
     },
 };
 
 const CAPACITY: usize = 64 << 10;
+const INPUT_CAPACITY: usize = 4096;
+const DEFAULT_SIZE: u32 = 80 | (24 << 16);
 
 #[derive(Default)]
 struct Buffer {
     data: VecDeque<u8>,
     dropped: u64,
+    input: VecDeque<u8>,
+    size: Option<u32>,
+}
+
+#[derive(Default)]
+struct Device {
+    slot: Mutex<Weak<Mutex<Buffer>>>,
+    changed: AtomicBool,
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Console(Arc<Mutex<Weak<Mutex<Buffer>>>>);
+pub(super) struct Console(Arc<Device>);
 
-pub(in crate::unkernel) struct Subscription(Arc<Mutex<Buffer>>);
+pub(in crate::unkernel) struct Subscription {
+    device: Arc<Device>,
+    buffer: Arc<Mutex<Buffer>>,
+}
 
 impl Console {
     pub(super) fn subscribe(&self) -> Result<Subscription> {
-        let mut slot = self.0.lock().unwrap();
+        let mut slot = self.0.slot.lock().unwrap();
         ensure!(slot.upgrade().is_none(), "console already attached");
-        let data = Arc::new(Mutex::new(Buffer::default()));
-        *slot = Arc::downgrade(&data);
-        Ok(Subscription(data))
+        let buffer = Arc::new(Mutex::new(Buffer::default()));
+        *slot = Arc::downgrade(&buffer);
+        Ok(Subscription {
+            device: self.0.clone(),
+            buffer,
+        })
+    }
+
+    // Clock reads service the device. Avoid taking the slot lock on every
+    // clock call, including inside the Linux console interrupt handler.
+    pub(super) fn take_irq(&self) -> bool {
+        self.0.changed.load(Ordering::Acquire) && self.0.changed.swap(false, Ordering::AcqRel)
+    }
+
+    pub(super) fn size(&self) -> u32 {
+        self.0
+            .slot
+            .lock()
+            .unwrap()
+            .upgrade()
+            .and_then(|active| active.lock().unwrap().size)
+            .unwrap_or(DEFAULT_SIZE)
+    }
+
+    pub(super) fn input(&self, max: usize) -> Vec<u8> {
+        let Some(active) = self.0.slot.lock().unwrap().upgrade() else {
+            return Vec::new();
+        };
+        let mut buffer = active.lock().unwrap();
+        let n = max.min(buffer.input.len());
+        let data = buffer.input.drain(..n).collect();
+        if n != 0 && !buffer.input.is_empty() {
+            self.0.changed.store(true, Ordering::Release);
+        }
+        data
     }
 
     pub(super) fn write(&self, bytes: &[AtomicU8]) {
-        let Some(active) = self.0.lock().unwrap().upgrade() else {
+        let Some(active) = self.0.slot.lock().unwrap().upgrade() else {
             return;
         };
         let mut buffer = active.lock().unwrap();
@@ -51,14 +96,71 @@ impl Console {
 
 impl Subscription {
     pub(in crate::unkernel) fn take(&self) -> (Vec<u8>, u64) {
-        let buffer = std::mem::take(&mut *self.0.lock().unwrap());
-        (buffer.data.into(), buffer.dropped)
+        let mut buffer = self.buffer.lock().unwrap();
+        let output = std::mem::take(&mut buffer.data);
+        (output.into(), std::mem::take(&mut buffer.dropped))
+    }
+
+    pub(in crate::unkernel) fn enqueue(&self, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut buffer = self.buffer.lock().unwrap();
+        ensure!(
+            bytes.len() <= INPUT_CAPACITY - buffer.input.len(),
+            "console input queue full"
+        );
+        buffer.input.extend(bytes);
+        self.device.changed.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub(in crate::unkernel) fn resize(&self, rows: u16, cols: u16) {
+        self.buffer.lock().unwrap().size = Some(u32::from(cols) | (u32::from(rows) << 16));
+        self.device.changed.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        // Detach before signaling the reset. A later attachment gets fresh queues.
+        let mut slot = self.device.slot.lock().unwrap();
+        *slot = Weak::new();
+        if self.buffer.lock().unwrap().size.is_some() {
+            self.device.changed.store(true, Ordering::Release);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn console_input_is_bounded_and_independent_of_output_and_resize() -> Result<()> {
+        let device = Console::default();
+        assert_eq!(device.size(), DEFAULT_SIZE);
+        let tap = device.subscribe()?;
+        tap.enqueue(&[0, 0xff, 42])?;
+        assert!(tap.enqueue(&vec![0; INPUT_CAPACITY - 2]).is_err());
+        tap.resize(31, 107);
+        assert!(device.take_irq());
+        assert!(!device.take_irq());
+        assert_eq!(tap.take(), (vec![], 0));
+        assert_eq!(device.size(), 107 | (31 << 16));
+        assert_eq!(device.input(2), [0, 0xff]);
+        assert!(device.take_irq());
+        assert_eq!(device.input(1024), [42]);
+        assert!(!device.take_irq());
+        tap.enqueue(&vec![1; INPUT_CAPACITY])?;
+        assert!(tap.enqueue(b"x").is_err());
+        drop(tap);
+        assert!(device.take_irq());
+        let _next = device.subscribe()?;
+        assert!(device.input(4096).is_empty());
+        assert_eq!(device.size(), DEFAULT_SIZE);
+        Ok(())
+    }
 
     #[test]
     fn console_tail_is_private_bounded_and_reports_lost_bytes() -> Result<()> {
