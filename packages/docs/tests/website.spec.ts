@@ -3,6 +3,14 @@ import { readFileSync } from "node:fs";
 import { test, expect, type Page } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
 
+// WebKit on macOS uses Option-Tab to include links and buttons in the
+// keyboard traversal order with the default system settings.
+function tabKey(browserName: string) {
+  return browserName === "webkit" && process.platform === "darwin"
+    ? "Alt+Tab"
+    : "Tab";
+}
+
 async function choose(page: Page, label: string, text: string) {
   const trigger = page.getByRole("combobox", { name: label });
   await trigger.click();
@@ -12,7 +20,7 @@ async function choose(page: Page, label: string, text: string) {
   await expect(trigger).toHaveText(text);
 }
 
-test("home, independent group failures, publication and theme", async ({
+test("home shows independent group failures and publication", async ({
   page,
 }) => {
   await page.goto("/");
@@ -28,15 +36,23 @@ test("home, independent group failures, publication and theme", async ({
   await expect(map).toContainText("Waiting for durable publication");
   await map.getByRole("button", { name: "Reset" }).click();
   await expect(map).toContainText("All groups can reply");
+});
+
+test("the quickstart keeps the theme selected on the homepage", async ({
+  page,
+}) => {
+  await page.goto("/");
   await page.getByLabel("Toggle theme").click();
   await expect(page.locator("html")).toHaveClass(/dark/);
-  await page.getByRole("link", { name: "Get started" }).click();
+  await page.getByRole("link", { name: "Get started", exact: true }).click();
+  await expect(page).toHaveURL(/\/docs\/start\/quickstart\/$/);
   await expect(page.locator("h1")).toHaveText("Run your first cell");
   await expect(page.locator("html")).toHaveClass(/dark/);
   await expect(page.locator("pre").first()).toContainText(
     "dev examples/native-counter",
   );
 });
+
 test("homepage links the Cellar runtime to its guides and routing demo", async ({
   page,
 }) => {
@@ -121,7 +137,9 @@ test("hero guides mirror each other around the stack on both layouts", async ({
 
 test("hero guides highlight one wire and explain the focused primitive", async ({
   page,
+  browserName,
 }) => {
+  const tab = tabKey(browserName);
   await page.goto("/");
   const map = page.getByRole("navigation", {
     name: "Explore Cellar architecture",
@@ -133,13 +151,13 @@ test("hero guides highlight one wire and explain the focused primitive", async (
   );
   await expect(hubLink).toHaveText("");
   await hubLink.focus();
-  await page.keyboard.press("Tab");
+  await page.keyboard.press(tab);
   await expect(link).toBeFocused();
   await expect(link).toHaveAccessibleDescription("Handle an HTTP request");
   await expect(map.locator(".guide-hint:visible")).toHaveText(
     "Handle an HTTP request",
   );
-  await page.keyboard.press("Tab");
+  await page.keyboard.press(tab);
   await expect(map.locator(".guide-hint:visible")).toHaveText(
     "Call a method on another cell",
   );
@@ -1875,7 +1893,9 @@ test("a reference drawing can step, switch to text and open the implementation",
 
 test("voter labels remain light against the navy fill in both themes", async ({
   page,
+  browserName,
 }) => {
+  const tab = tabKey(browserName);
   await page.goto("/#durability");
   const voter = page.locator(".proof-voters button").nth(1);
   for (const dark of [false, true]) {
@@ -1887,8 +1907,8 @@ test("voter labels remain light against the navy fill in both themes", async ({
     );
     await voter.click();
     await page.mouse.move(1, 1);
-    await page.keyboard.press("Tab");
-    await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press(tab);
+    await page.keyboard.press("Shift+" + tab);
     await expect(voter).toBeFocused();
     await expect(voter.locator("span").first()).toHaveCSS(
       "color",
