@@ -2,7 +2,7 @@
 
 use super::*;
 use cellar_container::unkernel::{
-    CommandTimeout, GuestProcess, GuestTcp, ManagedSession, OutputChunk,
+    CommandTimeout, GuestProcess, GuestTcp, ManagedSession, OutputChunk, Terminal, WindowSize,
 };
 
 struct Sdk(Arc<Fixture>);
@@ -39,6 +39,64 @@ impl Cell for Activation {
                 _ => None,
             };
             match phase {
+                Some("sdk-terminal") => {
+                    let live = self
+                        .fixture
+                        .provider
+                        .sandbox(&ctx, "terminal")
+                        .await?
+                        .session(Duration::from_secs(8))
+                        .await?;
+                    let console = live.console(&ctx).await?;
+                    ensure!(live.console(&ctx).await.is_err());
+                    let size = WindowSize::new(90, 27)?.pixels(900, 540)?;
+                    let pipe = live.spawn(&ctx, ["true"]).await?;
+                    ensure!(!pipe.is_terminal() && pipe.resize_window(&ctx, size).await.is_err());
+                    ensure!(pipe.wait(&ctx).await? == 0);
+                    let script = r#"stty -echo
+                        echo "term=$TERM"
+                        stty size
+                        echo ready
+                        read line
+                        stty size
+                        echo "received=$line" >&2
+                        printf 'cellar-console-probe\n' >/dev/console"#;
+                    let pty = live
+                        .terminal_with(
+                            &ctx,
+                            ["sh", "-ec", script],
+                            Terminal::new(size).term("vt100")?,
+                        )
+                        .await?;
+                    ensure!(pty.is_terminal() && pty.stderr(&ctx).await?.is_empty());
+                    let mut bytes = Vec::new();
+                    while !bytes.ends_with(b"ready\r\n") {
+                        let part = pty.stdout(&ctx).await?;
+                        ensure!(!part.is_empty() && bytes.len() + part.len() < 1024);
+                        bytes.extend(part);
+                    }
+                    ensure!(bytes == b"term=vt100\r\n27 90\r\nready\r\n");
+                    pty.resize_window(&ctx, WindowSize::new(115, 34)?).await?;
+                    pty.write_stdin(&ctx, b"hello\n").await?;
+                    bytes.clear();
+                    loop {
+                        let part = pty.stdout(&ctx).await?;
+                        if part.is_empty() {
+                            break;
+                        }
+                        ensure!(bytes.len() + part.len() < 1024);
+                        bytes.extend(part);
+                    }
+                    ensure!(bytes == b"34 115\r\nreceived=hello\r\n");
+                    ensure!(pty.wait(&ctx).await? == 0);
+                    let (tail, dropped) = console.read(&ctx).await?;
+                    let marker = b"cellar-console-probe";
+                    ensure!(dropped == 0 && tail.windows(marker.len()).any(|w| w == marker));
+                    ensure!(!live.quiescent());
+                    drop(console);
+                    ensure!(live.quiescent());
+                    live.abort().await?;
+                }
                 Some("sdk-connect") => {
                     let live = self
                         .fixture
@@ -461,6 +519,7 @@ async fn sandbox_sdk_end_to_end() -> Result<()> {
             "sdk-file",
             "sdk-live-fork",
             "sdk-batch",
+            "sdk-terminal",
             "sdk-connect",
             "sdk-continue",
         ][..],

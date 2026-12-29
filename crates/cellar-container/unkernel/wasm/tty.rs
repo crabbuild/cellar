@@ -51,7 +51,7 @@ async fn receive(s: &mut Stream) -> Result<(u8, Bytes)> {
 
 fn size(input: &Value) -> [u8; 8] {
     let mut data = [0; 8];
-    for (i, field) in ["rows", "cols"].iter().enumerate() {
+    for (i, field) in ["rows", "cols", "xpixel", "ypixel"].iter().enumerate() {
         data[2 * i..2 * i + 2]
             .copy_from_slice(&(input[*field].as_u64().unwrap_or_default() as u16).to_le_bytes());
     }
@@ -128,7 +128,8 @@ async fn launch(client: &Client, base: &Env, opts: &Value) -> Result<(Stream, u3
         option(&mut buf, 132, cwd.as_bytes())?;
     }
     if pty {
-        option(&mut buf, 1, b"xterm")?;
+        let term = opts["pty"]["term"].as_str().unwrap_or("xterm");
+        option(&mut buf, 1, term.as_bytes())?;
     } else {
         option(&mut buf, 133, &[])?;
     }

@@ -2,7 +2,7 @@
 
 //! An activation may keep a private VM between requests. Each operation
 //! needs fresh event authority. No handle owns a Context or a durable grant.
-use super::{Base, Job, JobGuest, Sandbox, Workspace, WorkspaceFenced};
+use super::{Base, Job, JobGuest, Sandbox, Terminal, WindowSize, Workspace, WorkspaceFenced};
 use crate::{
     unkernel::{wasm, CommandTimeout, Run},
     Validation,
@@ -74,7 +74,7 @@ impl Live {
 
 /// A private, offline Linux session. Store on the owning activation. Dropping
 /// it discards uncommitted work. Commit consumes the session and requires all
-/// processes to have exited and all TCP handles to have been closed.
+/// processes to have exited and all console and TCP handles to have been closed.
 pub struct ManagedSession(Arc<Live>, Retire);
 
 struct Retire(Weak<Run>);
@@ -119,6 +119,39 @@ impl Sandbox<'_> {
 }
 
 impl ManagedSession {
+    /// Tap future Linux console writes. Only one tap may be active per VM.
+    /// Drop the tap before publishing or forking this session.
+    pub async fn console(&self, ctx: &Context) -> Result<GuestConsole> {
+        let slot = self
+            .0
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .context("session handle limit")?;
+        let vm = self.0.run()?.wasm()?;
+        // An occupied tap is a local conflict, not an ambiguous guest operation.
+        let subscription = self
+            .0
+            .checked(ctx, async { Ok(vm.observe_console()) })
+            .await??;
+        Ok(GuestConsole {
+            owner: Arc::downgrade(&self.0),
+            subscription,
+            _slot: slot,
+        })
+    }
+
+    /// Run argv on a resizable pseudoterminal. Read merged binary output
+    /// through stdout and wait for exit before committing. No implicit shell.
+    pub async fn terminal_with(
+        &self,
+        ctx: &Context,
+        argv: impl IntoIterator<Item = impl Into<String>>,
+        terminal: Terminal,
+    ) -> Result<GuestProcess> {
+        self.launch(ctx, Job::new(argv), Some(terminal)).await
+    }
+
     /// Launch an argv with separate binary pipes. Drain stdout and stderr
     /// concurrently for commands which may fill either bounded pipe.
     pub async fn spawn(
@@ -139,18 +172,23 @@ impl ManagedSession {
         cols: u16,
     ) -> Result<GuestProcess> {
         ensure!(rows != 0 && cols != 0, Validation);
-        self.launch(ctx, Job::new(argv), Some((rows, cols))).await
+        self.terminal_with(
+            ctx,
+            argv,
+            Terminal::new(WindowSize::new(cols, rows)?).term("xterm")?,
+        )
+        .await
     }
 
     async fn launch(
         &self,
         ctx: &Context,
         job: Job,
-        terminal: Option<(u16, u16)>,
+        terminal: Option<Terminal>,
     ) -> Result<GuestProcess> {
         let mut command = job.prepare()?;
-        if let Some((rows, cols)) = terminal {
-            command["options"]["pty"] = serde_json::json!({"rows":rows, "cols":cols});
+        if let Some(terminal) = terminal {
+            command["options"]["pty"] = terminal.value();
         }
         let slot = self
             .0
@@ -193,7 +231,7 @@ impl ManagedSession {
         })
     }
 
-    /// Check whether all handles have been released. The kernel must also
+    /// Check whether all handles, including console taps, have been released. The kernel must also
     /// acknowledge a quiescent checkpoint before publication.
     pub fn quiescent(&self) -> bool {
         self.0.slots.available_permits() == HANDLES
@@ -206,7 +244,7 @@ impl ManagedSession {
     /// workloads. Inspect the destination after a lost acknowledgment.
     pub async fn fork_live(&mut self, ctx: &Context, name: &str) -> Result<Workspace> {
         super::super::volume::validate(name)?;
-        ensure!(self.quiescent(), "live process or TCP handle");
+        ensure!(self.quiescent(), "live process, console or TCP handle");
         let live = &self.0;
         let source = &live.workspace;
         let commit = live
@@ -239,7 +277,7 @@ impl ManagedSession {
     /// Publish once. Failure consumes the private guest. After a lost
     /// acknowledgement, inspect the durable head before starting more work.
     pub async fn commit(self, ctx: &Context) -> Result<Workspace> {
-        ensure!(self.quiescent(), "live process or TCP handle");
+        ensure!(self.quiescent(), "live process, console or TCP handle");
         let _retire = self.1;
         let Live {
             mut workspace,
@@ -269,6 +307,26 @@ impl ManagedSession {
     }
 }
 
+/// A read-only console tap bound to one VM and activation. Console data
+/// may include sensitive kernel diagnostics. Never log it automatically.
+pub struct GuestConsole {
+    owner: Weak<Live>,
+    subscription: wasm::Subscription,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl GuestConsole {
+    /// Drain up to the last 64 KiB and the number of older bytes discarded
+    /// since the preceding read. Empty means no new data. Never waits for I/O.
+    pub async fn read(&self, ctx: &Context) -> Result<(Vec<u8>, u64)> {
+        self.owner
+            .upgrade()
+            .context(WorkspaceFenced)?
+            .checked(ctx, async { Ok(self.subscription.take()) })
+            .await
+    }
+}
+
 /// A process bound to one activation and VM. Dropping without waiting
 /// invalidates the entire attempt. Signals are HUP, INT, KILL or TERM.
 pub struct GuestProcess {
@@ -279,19 +337,23 @@ pub struct GuestProcess {
 }
 
 impl GuestProcess {
-    /// A PTY uses the guest line discipline. Closing stdin sends EOT.
+    /// Report whether the process uses a terminal with merged output.
     pub fn is_terminal(&self) -> bool {
         self.process.tty
     }
 
-    /// Set the live window size. Only valid for a terminal process.
+    /// Set the live window size in character cells.
     pub async fn resize(&self, ctx: &Context, rows: u16, cols: u16) -> Result<()> {
-        ensure!(self.is_terminal() && rows != 0 && cols != 0, Validation);
-        let size = serde_json::json!({"rows":rows,"cols":cols});
+        self.resize_window(ctx, WindowSize::new(cols, rows)?).await
+    }
+
+    /// Deliver a new window size to a PTY. Pipe processes reject this call.
+    pub async fn resize_window(&self, ctx: &Context, size: WindowSize) -> Result<()> {
+        ensure!(self.is_terminal(), Validation);
         self.owner
             .upgrade()
             .context(WorkspaceFenced)?
-            .checked(ctx, self.process.resize(&size))
+            .checked(ctx, self.process.resize(&size.value()))
             .await
     }
 
@@ -304,6 +366,8 @@ impl GuestProcess {
             .await
     }
 
+    /// On a terminal this sends Ctrl-D. Its interpretation depends on the
+    /// guest's line discipline. A pipe receives an ordinary half-close.
     pub async fn close_stdin(&self, ctx: &Context) -> Result<()> {
         self.owner
             .upgrade()

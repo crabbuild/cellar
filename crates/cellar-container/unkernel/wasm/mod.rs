@@ -3,6 +3,8 @@
 mod block;
 mod bundle;
 mod cache;
+mod console;
+pub(super) use console::Subscription;
 mod cow;
 mod cpu;
 mod dirty;
@@ -94,6 +96,7 @@ impl Drop for Handle {
 }
 
 pub(super) struct Guest {
+    console: console::Console,
     cpu: Option<Arc<Cpu>>,
     idle: Arc<idle::Idle>,
     base: std::sync::Weak<Mutex<Option<Arc<Base>>>>,
@@ -124,6 +127,7 @@ impl Guest {
         exit: watch::Sender<Option<i64>>,
     ) -> Result<Self> {
         let (client, mut bus) = vsock::Bus::new();
+        let console = bus.console.clone();
         if let Some(input) = boot.input.clone() {
             bus.mount(input);
         }
@@ -225,6 +229,7 @@ impl Guest {
         })?
         .detach();
         Ok(Self {
+            console,
             cpu,
             base,
             idle,
@@ -239,6 +244,10 @@ impl Guest {
             capacity: Arc::new(Semaphore::new(32)),
             pending: Semaphore::new(64),
         })
+    }
+
+    pub(super) fn observe_console(&self) -> Result<Subscription> {
+        self.console.subscribe()
     }
 
     pub(super) async fn open_process(&self, options: &Value) -> Result<Process> {

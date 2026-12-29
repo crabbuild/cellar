@@ -111,6 +111,7 @@ impl Host {
     pub(super) fn secondary(&self) -> Self {
         let (_, bus) = Bus::new();
         let mut host = Self::new(bus, self.stop.clone(), self.initrd.clone());
+        host.bus.console = self.bus.console.clone();
         host.dirty = self.dirty.clone();
         host.disk = self.disk.clone();
         host.tasks = self.tasks.clone();
@@ -401,8 +402,9 @@ impl Host {
                         self.pos += n;
                         total += n as u32;
                     } else if op == "fd_write" && matches!(a(0), 1 | 2) {
-                        // The boot console is not application output.
-                        region(m, ptr, len)?;
+                        // Separate from kwtty stdout/stderr. No history
+                        // exists until the owning session subscribes.
+                        self.bus.console.write(region(m, ptr, len)?);
                         total = total.checked_add(len as u32).context("invalid output")?;
                     } else {
                         return Ok(8);
