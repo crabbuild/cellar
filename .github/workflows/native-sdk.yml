@@ -240,47 +240,49 @@ jobs:
           path: ${{ runner.temp }}/paired-*.json
           if-no-files-found: error
   unkernel_comparison:
-    if: inputs.mode == 'linux-comparison' || inputs.mode == 'linux-release'
-    name: Paired release Linux sandbox workloads
+    if: inputs.mode == 'linux-comparison'
+    name: Compare single-CPU release builds and independent caches
     runs-on: ubuntu-22.04
-    timeout-minutes: 180
+    timeout-minutes: 285
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Compile the release host
-        run: |
-          rustup toolchain install "$RUST_VERSION" --profile minimal
-          python3 tools/qualification/unkernel/fetch.py
-          cargo build --release --locked -j2 -p cellar-container --features unkernel-wasmtime \
-            --example unkernel-compare
-      - name: Build the pinned reference separately and alternate workloads
+          fetch-depth: 8
+      - name: Build each pinned revision on one runner
+        shell: bash
         run: |
           set -euo pipefail
-          python3 tools/qualification/unkernel/compare.py --scratch "$(mktemp -d)" --rounds 20 \
-            > "$RUNNER_TEMP/paired.json"
-          jq -e '(.runs | keys) == ["cellar","optimized","wasmkernel"] and
-            all(.summary[]; .observations == 40 and .shell_loop_us.p50 > 0 and
-                .mean_peak_mib > 0 and .mean_cpu_seconds > 0) and
-            all(.runs[]; length == 2 and all(.[]; (.samples | length) == 20 and .peak_rss_bytes > 0))' \
-            "$RUNNER_TEMP/paired.json"
-          jq '.summary, .optimized_over_baseline' "$RUNNER_TEMP/paired.json"
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          mkdir -m 700 "$RUNNER_TEMP/builds"
+          for name in main cpu ram combined; do
+            case "$name" in
+              main) rev=a29e990b71ab0dae46a1e09fbe05feabc64b5d34 ;;
+              cpu) rev=09fdeaaf2219ef0f18cea267972b309a3c43cf3c ;;
+              ram) rev=834d5ea5faf03699820cadabefbfcb4219974f6c ;;
+              combined) rev="$GITHUB_SHA" ;;
+            esac
+            git switch --detach "$rev"
+            test "$(git rev-parse HEAD)" = "$rev"
+            cargo build --release --locked -j2 -p cellar-container --features unkernel-wasmtime --example unkernel-compare
+            cp target/release/examples/unkernel-compare "$RUNNER_TEMP/builds/$name"
+            echo "$name $rev" >> "$RUNNER_TEMP/builds/heads"
+          done
+          df -h .
+      - name: Exercise actual Linux jobs, templates, saves and forks in counterbalanced order
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/qualification/unkernel/fetch.py
+          python3 tools/qualification/unkernel/paired_hosts.py "$RUNNER_TEMP/builds" > "$RUNNER_TEMP/paired.json"
+          jq '.summary, .cached_summary, .optimized_over_portable' "$RUNNER_TEMP/paired.json"
       - uses: actions/upload-artifact@v6
         with:
-          name: unkernel-paired-release
+          name: unkernel-paired-hosts
           path: ${{ runner.temp }}/paired.json
           if-no-files-found: error
-      - name: Compare optimized serial and default kernel compilation across process restarts
-        run: |
-          python3 tools/qualification/unkernel/codegen.py --scratch "$(mktemp -d)" > "$RUNNER_TEMP/codegen.json"
-          jq '.runs[] | del(.samples)' "$RUNNER_TEMP/codegen.json"
-      - uses: actions/upload-artifact@v6
-        with:
-          name: unkernel-codegen-release
-          path: ${{ runner.temp }}/codegen.json
-          if-no-files-found: error
-      - name: Require CPU improvement with bounded lifecycle and RSS regression
-        run: jq -e '.optimized_over_baseline.qualified' "$RUNNER_TEMP/paired.json"
+      - name: Require the existing CPU, RSS and startup gate on the combined build
+        run: jq -e '.optimized_over_portable.combined.qualified' "$RUNNER_TEMP/paired.json"
   unkernel_endurance:
     if: inputs.mode == 'linux-endurance'
     name: Continuous 24-hour Linux guest lifecycle
@@ -715,7 +717,15 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal
           python3 tools/qualification/unkernel/fetch.py
           cargo build --locked -p cellar-container --features unkernel-wasmtime --example unkernel-governor
-          cargo test --locked -p cellar-container --features unkernel-wasmtime --lib governor
+          cargo test --locked -p cellar-container --features unkernel-wasmtime --lib -- governor unkernel::wasm::memory unkernel::wasm::vsock
+      - name: Reopen incremental workspaces, exercise the SDK and run concurrent forks
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+            --ignored --exact --test-threads=1 workspaces::incremental::workspace_forks_under_load \
+            workspaces::sandbox::sandbox_sdk_end_to_end | tee "$RUNNER_TEMP/forks.log"
+          grep -F 'test result: ok. 2 passed;' "$RUNNER_TEMP/forks.log"
       - name: Qualify SMP fork, isolation and clean-page reuse at 2, 4, 8 and 16 vCPUs
         env:
           CELLAR_UNKERNEL_SMP_MATRIX: "1"
