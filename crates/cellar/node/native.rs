@@ -352,6 +352,12 @@ impl HostRaft {
 /// Immutable compiled code registrations shared by library nodes and the CLI.
 #[derive(Clone, Default)]
 pub struct CompiledApplications {
+    #[cfg(all(test, feature = "pglite", unix))]
+    pub(super) qualification: Option<(
+        std::path::PathBuf,
+        Option<cellar_pglite::standby::StandbyOptions>,
+        cellar_pglite::limits::StorageLimits,
+    )>,
     factories: HashMap<(String, String), Arc<ApplicationFactory>>,
     runtime_inventories: HashMap<String, String>,
 }
@@ -648,7 +654,18 @@ impl Backend {
         match self {
             Self::Native(applications) => {
                 let registered = applications.build(&graph)?;
-                Generation::build_native(id, graph, options, registered)
+                let generation = Generation::build_native(id, graph, options, registered)?;
+                #[cfg(all(test, feature = "pglite", unix))]
+                if let Some((helper, standby, limits)) = &applications.qualification {
+                    let configured = generation
+                        .with_pglite_helper(helper.clone())?
+                        .with_pglite_limits(*limits)?;
+                    return match standby {
+                        Some(options) => configured.with_pglite_standby(options.clone()),
+                        None => Ok(configured),
+                    };
+                }
+                Ok(generation)
             }
         }
     }
