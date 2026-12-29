@@ -102,7 +102,10 @@ def exercise(lab, trigger, fence, uncovered=False):
             require(code == 1 and proof["outcome"] == "fenced" and proof["fence_code"] == 3
                     and proof["reason"] == "node_lease_expired" and proof["caller_executors_alive"],
                     "expected an expired authority fence")
-        require(any(e["denied"] and e["key"] == "nodes/node1.json" and e["method"] == "PUT"
+        # A protected node reads its own registry record before it writes its
+        # lease, so an unreachable store already refuses that first request.
+        registry = f"fleet/incoming/{nodes['node1']['disk']}.json"
+        require(any(e["denied"] and (e["method"], e["key"]) in (("GET", registry), ("PUT", "nodes/node1.json"))
                     for e in lab.proxy.events[cut:]), "missing renewal refusal")
         lab.proxy.blackout = False
         order = ("node3", "node2", "node1") if uncovered else ("node2", "node3", "node1")

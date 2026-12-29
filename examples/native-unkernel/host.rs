@@ -5,7 +5,7 @@
 use anyhow::{ensure, Result};
 use bytes::Bytes;
 use cellar::sdk::*;
-#[path = "deployment.rs"]
+#[path = "../../crates/cellar-container/sandboxd/deployment.rs"]
 mod deployment;
 pub use deployment::CLASS;
 pub(super) use deployment::NAME;

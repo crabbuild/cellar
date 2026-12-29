@@ -11,9 +11,9 @@ use anyhow::{ensure, Context, Result};
 use base64::Engine;
 use cellar::sdk::{
     ActorIdentity, ActorOptions, ActorPolicy, Application, CompiledApplications, DeploymentGraph,
-    FenceReason, LogOptions, Node, NodeConfig, NodeFleet, NodeOutcome, NodeServices,
-    OwnershipOnEvict, PeerAuth, PeerProbeSigner, ReplicaStorage, ReplicaStorageOptions,
-    ReplicationOptions, ShutdownMode, ShutdownPolicy,
+    FenceReason, LogOptions, LogWindowOptions, Node, NodeConfig, NodeFleet, NodeOutcome,
+    NodeServices, OwnershipOnEvict, PeerAuth, PeerProbeSigner, ReplicaStorage,
+    ReplicaStorageOptions, ReplicationOptions, ShutdownMode, ShutdownPolicy,
 };
 use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
 use object_store::RetryConfig;
@@ -120,15 +120,19 @@ pub(super) fn run_observed(
     let node: Arc<str> = std::env::var("CELLAR_PERF_NODE")?.into();
     let directory = PathBuf::from(std::env::var("CELLAR_PERF_DATA_DIR")?);
     let threads = setting("CELLAR_PERF_THREADS", 1usize)?;
+    // Zero runs the core on the application's executor.
+    let core_threads = setting("CELLAR_PERF_CORE_THREADS", threads)?;
     let rebalance = setting("CELLAR_PERF_REBALANCE", false)?;
     let resident = setting("CELLAR_PERF_MAX_RESIDENT", 256usize)?;
     let cached_routes = setting("CELLAR_PERF_MAX_CACHED_ROUTES", 2_048usize)?;
     let requests = setting("CELLAR_PERF_MAX_REQUESTS", 512usize)?;
     let shutdown_ms = setting("CELLAR_PERF_SHUTDOWN_MS", 30_000u64)?;
-    let log_level = setting(
+    // For example `info,timing=debug`.
+    let log_filter = setting(
         "CELLAR_PERF_LOG_LEVEL",
-        tracing_subscriber::filter::LevelFilter::WARN,
+        tracing_subscriber::EnvFilter::new("warn"),
     )?;
+    let log_level = log_filter.to_string();
     ensure!(
         threads > 0 && resident > 0 && requests > 0 && shutdown_ms > 0,
         "invalid node limits"
@@ -142,6 +146,17 @@ pub(super) fn run_observed(
         (1..=32).contains(&pipeline_depth),
         "invalid log pipeline depth"
     );
+    let window = match setting("CELLAR_PERF_LOG_WINDOW", 0usize)? {
+        0 => LogOptions::default().window,
+        max_appends => Some(LogWindowOptions {
+            max_appends,
+            max_bytes: 8 << 20,
+        }),
+    };
+    let mut replication = ReplicationOptions::default();
+    if let Ok(pages) = std::env::var("CELLAR_PERF_TRUNCATE_PAGES") {
+        replication.truncate_pages = pages.parse()?;
+    }
     let ordered_streams = match transport.as_str() {
         "http" => false,
         "stream" => true,
@@ -156,7 +171,10 @@ pub(super) fn run_observed(
     // as its Raft frontend. Historical workload profiles keep their defaults.
     let primitive = std::env::var_os("CELLAR_PERF_PRIMITIVE").is_some();
     let operation_ms = if primitive { 5_000 } else { 30_000 };
-    let lease_ms = if primitive { 5_000 } else { 10_000 };
+    let lease_ms = setting(
+        "CELLAR_PERF_LEASE_MS",
+        if primitive { 5_000 } else { 10_000 },
+    )?;
     let peer_key: [u8; 32] = base64::engine::general_purpose::STANDARD
         .decode(std::env::var("CELLAR_PERF_PEER_KEY")?)
         .context("invalid CELLAR_PERF_PEER_KEY encoding")?
@@ -187,7 +205,7 @@ pub(super) fn run_observed(
         arguments.bucket,
     )?;
     tracing_subscriber::fmt()
-        .with_max_level(log_level)
+        .with_env_filter(log_filter)
         .with_ansi(false)
         .with_writer(std::io::stderr)
         .try_init()
@@ -197,11 +215,16 @@ pub(super) fn run_observed(
         .thread_name("perf-application")
         .enable_all()
         .build()?;
-    let core = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(threads)
-        .thread_name("perf-core")
-        .enable_all()
-        .build()?;
+    let core = match core_threads {
+        0 => None,
+        threads => Some(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(threads)
+                .thread_name("perf-core")
+                .enable_all()
+                .build()?,
+        ),
+    };
     host.block_on(async {
         let signer = Arc::new(PeerProbeSigner::generate());
         let auth = Arc::new(PeerAuth::new(peer_key, node.as_ref())?);
@@ -219,13 +242,14 @@ pub(super) fn run_observed(
             lease_bucket,
             bucket,
             replica_storage,
-            replication: ReplicationOptions::default(),
+            replication,
             log_transport: Arc::new(cellar::sdk::SignedPeerTransport::from_clients(
                 peer_http.clone(), stream_http, auth.clone(),
             )),
             log: LogOptions {
                 ordered_streams,
                 pipeline_depth,
+                window,
                 ..LogOptions::default()
             },
             fleet_durability,
@@ -273,7 +297,7 @@ pub(super) fn run_observed(
             wall_clock: None,
             http_client: None,
             host_executor: host.handle().clone(),
-            core_executor: core.handle().clone(),
+            core_executor: core.as_ref().unwrap_or(&host).handle().clone(),
             listener: tokio::net::TcpListener::bind(arguments.listen).await?,
             internal_listener: tokio::net::TcpListener::bind(arguments.internal_listen).await?,
             peer_http,
@@ -304,7 +328,7 @@ pub(super) fn run_observed(
             "lease_ttl_ms": lease_ms, "log_transport": transport, "log_pipeline": pipeline_depth,
             "operation_deadline_ms": operation_ms,
             "lease_generation": node.info().lease_generation,
-            "log_level": log_level.to_string(),
+            "log_level": log_level,
         }))?;
         let outcome = node.run_until(async {
             #[cfg(unix)]
@@ -323,7 +347,7 @@ pub(super) fn run_observed(
         observe(outcome.clone());
         let executors_alive = tokio::time::timeout(Duration::from_secs(2), async {
             Ok::<_, anyhow::Error>(host.handle().spawn(async { true }).await?
-                && core.handle().spawn(async { true }).await?)
+                && core.as_ref().unwrap_or(&host).handle().spawn(async { true }).await?)
         }).await??;
         let NodeOutcome::Stopped(stopped) = outcome else {
             report(failed_outcome(&outcome, executors_alive))?;

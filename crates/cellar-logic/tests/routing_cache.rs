@@ -3,8 +3,8 @@
 //! Settled routing history must not retain every business identity ever seen.
 
 use cellar_logic::{
-    on_event, CasOutcome, Config, Effect, Event, Failure, NodeLeaseRecord, OwnerRecord,
-    OwnershipOnEvict, Phase, RestoreOutcome, Route, State, Timer,
+    on_event, AdoptedCell, CasOutcome, Config, Effect, Event, EvictError, EvictRefusal, Failure,
+    NodeLeaseRecord, OwnerRecord, OwnershipOnEvict, Phase, RestoreOutcome, Route, State, Timer,
 };
 use std::collections::VecDeque;
 
@@ -481,6 +481,271 @@ fn live_remote_routes_reuse_authority_and_evict_the_least_recently_used_record()
     assert_eq!(state.cached_routes(), 2);
 }
 
+/// A node whose cells two requests reach, on a clock that the test moves.
+struct Peer {
+    state: State,
+    next: u64,
+}
+
+impl Peer {
+    fn new() -> Self {
+        Self {
+            state: State::new("front", config()),
+            next: 1,
+        }
+    }
+
+    fn lease(expires_ms: u64, generation: &str) -> NodeLeaseRecord {
+        NodeLeaseRecord {
+            lineage: Some("disk".into()),
+            node: "peer".into(),
+            addr: "peer:8081".into(),
+            expires_ms,
+            peer_protocol: 1,
+            generation: generation.into(),
+            log_state: None,
+            etag: "lease".into(),
+        }
+    }
+
+    fn ask(&mut self, cell: &str, at_ms: u64) -> Vec<Effect> {
+        self.next += 1;
+        let effects = on_event(
+            &mut self.state,
+            Event::RequestAt {
+                request: self.next,
+                cell: cell.into(),
+                now_mono_ms: at_ms,
+            },
+        );
+        self.state.validate().unwrap();
+        effects
+    }
+
+    /// Ask for a cell that needs the owner record. Returns whether it also
+    /// needed the owner's lease, which then runs until `expires_ms`.
+    fn resolve(&mut self, cell: &str, at_ms: u64, expires_ms: u64, generation: &str) -> bool {
+        let op = self
+            .ask(cell, at_ms)
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::ReadOwner { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("this route must be resolved");
+        let mut effects = on_event(
+            &mut self.state,
+            Event::OwnerRead {
+                op,
+                now_ms: at_ms,
+                result: Ok(Some(OwnerRecord {
+                    lineage: Some("disk".into()),
+                    node: Some("peer".into()),
+                    epoch: 7,
+                    etag: "owner".into(),
+                })),
+            },
+        );
+        let read = effects.iter().find_map(|effect| match effect {
+            Effect::ReadNodeLease { op, .. } => Some(*op),
+            _ => None,
+        });
+        if let Some(op) = read {
+            effects = on_event(
+                &mut self.state,
+                Event::NodeLeaseRead {
+                    op,
+                    now_ms: at_ms,
+                    result: Ok(Some(Self::lease(expires_ms, generation))),
+                },
+            );
+        }
+        assert!(routed(&effects));
+        self.state.validate().unwrap();
+        read.is_some()
+    }
+
+    /// Ask for a cell whose route still holds. Returns the lease refresh that
+    /// the request set off, if it did.
+    fn reuse(&mut self, cell: &str, at_ms: u64) -> Option<u64> {
+        let effects = self.ask(cell, at_ms);
+        assert!(routed(&effects), "{cell} at {at_ms}: {effects:?}");
+        assert!(!effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::ReadOwner { .. })));
+        effects.iter().find_map(|effect| match effect {
+            Effect::RefreshNodeLease { op, owner, addr } => {
+                assert_eq!((owner.as_str(), addr.as_str()), ("peer", "peer:8081"));
+                Some(*op)
+            }
+            _ => None,
+        })
+    }
+
+    fn refreshed(&mut self, op: u64, at_ms: u64, answer: Result<NodeLeaseRecord, Failure>) {
+        let effects = on_event(
+            &mut self.state,
+            Event::NodeLeaseRefreshed {
+                op,
+                now_ms: at_ms,
+                result: answer.map(Some),
+            },
+        );
+        assert!(effects.is_empty());
+        self.state.validate().unwrap();
+    }
+}
+
+fn routed(effects: &[Effect]) -> bool {
+    effects.iter().any(|effect| {
+        matches!(
+            effect,
+            Effect::Complete {
+                result: Ok(Route::Remote { epoch: 7, .. }),
+                ..
+            }
+        )
+    })
+}
+
+#[test]
+fn routes_last_as_long_as_the_newest_copy_of_their_owners_lease() {
+    let mut peer = Peer::new();
+    assert!(peer.resolve("Account:a", 0, 10_000, "first"));
+    assert!(!peer.resolve("Account:b", 1_000, 0, "first"));
+
+    // One request asks for a newer copy, halfway through the first.
+    assert_eq!(peer.reuse("Account:a", 4_999), None);
+    let refresh = peer.reuse("Account:a", 5_000).unwrap();
+    assert_eq!(peer.reuse("Account:b", 5_001), None);
+    peer.refreshed(refresh, 5_002, Ok(Peer::lease(15_000, "first")));
+
+    // It serves the cells that nobody called meanwhile, too.
+    assert_eq!(peer.reuse("Account:b", 9_998), None);
+    let refresh = peer.reuse("Account:b", 14_000).unwrap();
+    assert_eq!(peer.reuse("Account:a", 14_997), None);
+
+    // The copy ran out before a newer one arrived.
+    assert!(peer.resolve("Account:a", 15_000, 25_000, "first"));
+    peer.refreshed(refresh, 15_001, Ok(Peer::lease(99_000, "first")));
+    assert_eq!(peer.reuse("Account:b", 19_000), None);
+    assert!(peer.resolve("Account:b", 25_000, 35_000, "first"));
+}
+
+#[test]
+fn a_failed_refresh_leaves_the_copy_and_comes_back_later() {
+    let mut peer = Peer::new();
+    peer.resolve("Account:a", 0, 10_000, "first");
+    let refresh = peer.reuse("Account:a", 6_000).unwrap();
+    assert_eq!(peer.reuse("Account:a", 6_500), None);
+    peer.refreshed(refresh, 6_500, Err(Failure::Definite));
+    assert_eq!(peer.reuse("Account:a", 7_499), None);
+    let refresh = peer.reuse("Account:a", 7_500).unwrap();
+    assert_eq!(peer.reuse("Account:a", 9_998), None);
+    peer.refreshed(refresh, 9_999, Ok(Peer::lease(19_000, "first")));
+    assert_eq!(peer.reuse("Account:a", 11_000), None);
+}
+
+#[test]
+fn another_process_of_the_owner_does_not_prolong_its_routes() {
+    let mut peer = Peer::new();
+    peer.resolve("Account:a", 0, 10_000, "first");
+    peer.resolve("Account:b", 0, 0, "first");
+    let refresh = peer.reuse("Account:a", 5_000).unwrap();
+    peer.refreshed(refresh, 5_001, Ok(Peer::lease(15_000, "second")));
+    assert_eq!(peer.reuse("Account:a", 5_002), None);
+    // The new lease itself needs no second read.
+    assert!(!peer.resolve("Account:a", 10_000, 0, "second"));
+    assert!(!peer.resolve("Account:b", 10_002, 0, "second"));
+}
+
+#[test]
+fn a_stale_route_does_not_end_the_others_of_that_owner() {
+    let mut peer = Peer::new();
+    peer.resolve("Account:a", 0, 10_000, "first");
+    peer.resolve("Account:b", 0, 0, "first");
+    let refresh = peer.reuse("Account:a", 9_000).unwrap();
+    peer.refreshed(refresh, 9_001, Ok(Peer::lease(19_000, "first")));
+    on_event(
+        &mut peer.state,
+        Event::InvalidateRemote {
+            cell: "Account:a".into(),
+            node: "peer".into(),
+            epoch: 7,
+            capacity_sample_ms: None,
+        },
+    );
+    assert_eq!(peer.reuse("Account:b", 12_000), None);
+    // The cell itself trusts neither record.
+    assert!(peer.resolve("Account:a", 12_001, 19_000, "first"));
+    assert_eq!(peer.reuse("Account:b", 12_002), None);
+}
+
+#[test]
+fn a_doubted_route_outlives_no_more_than_its_first_lease_copy() {
+    let mut peer = Peer::new();
+    peer.resolve("Account:a", 0, 10_000, "first");
+    peer.resolve("Account:b", 0, 0, "first");
+    let refresh = peer.reuse("Account:a", 9_000).unwrap();
+    peer.refreshed(refresh, 9_001, Ok(Peer::lease(19_000, "first")));
+    let doubt = |peer: &mut Peer, epoch| {
+        let event = Event::DoubtRemote {
+            cell: "Account:a".into(),
+            node: "peer".into(),
+            epoch,
+        };
+        assert!(on_event(&mut peer.state, event).is_empty());
+        peer.state.validate().unwrap();
+    };
+    // A peer in trouble refuses many calls. They need no lookup each.
+    doubt(&mut peer, 7);
+    assert_eq!(peer.reuse("Account:a", 9_002), None);
+    assert_eq!(peer.reuse("Account:a", 10_000), None);
+    doubt(&mut peer, 6);
+    assert_eq!(peer.reuse("Account:a", 10_001), None);
+    doubt(&mut peer, 7);
+    assert!(!peer.resolve("Account:a", 10_002, 0, "first"));
+    doubt(&mut peer, 7);
+    assert_eq!(peer.reuse("Account:a", 10_003), None);
+    assert_eq!(peer.reuse("Account:b", 10_004), None);
+}
+
+#[test]
+fn a_placement_looks_past_a_route_that_still_holds() {
+    let mut peer = Peer::new();
+    peer.resolve("Account:a", 0, 10_000, "first");
+    assert_eq!(peer.reuse("Account:a", 1_000), None);
+    // The owner gave the cell up, and another node chose this one for it.
+    let effects = on_event(
+        &mut peer.state,
+        Event::CapacityRequestAt {
+            request: 100,
+            cell: "Account:a".into(),
+            now_mono_ms: 1_001,
+        },
+    );
+    let lookup = effects.iter().find_map(|effect| match effect {
+        Effect::ReadOwner { op, .. } => Some(*op),
+        _ => None,
+    });
+    let effects = on_event(
+        &mut peer.state,
+        Event::OwnerRead {
+            op: lookup.unwrap_or_else(|| panic!("no ownership lookup: {effects:?}")),
+            now_ms: 1_001,
+            result: Ok(Some(OwnerRecord {
+                lineage: Some("disk".into()),
+                node: None,
+                epoch: 7,
+                etag: "released".into(),
+            })),
+        },
+    );
+    let claims = |effect: &Effect| matches!(effect, Effect::CasOwner { epoch: 8, .. });
+    assert!(effects.iter().any(claims), "{effects:?}");
+    peer.state.validate().unwrap();
+}
+
 #[test]
 fn disabling_routing_history_preserves_inflight_and_queued_requests() {
     let mut limits = config();
@@ -815,13 +1080,10 @@ fn a_zero_route_cache_retains_authority_for_resident_and_dormant_cells() {
     assert_eq!(state.phase(cell), Some(&Phase::Dormant { epoch: 8 }));
 }
 
-#[test]
-fn terminal_adoption_failures_advance_drain_progress_without_counting_stale_replies() {
-    let mut limits = config();
-    limits.max_releases = 1;
-    limits.ownership_on_evict = OwnershipOnEvict::Sticky;
+/// A node with this many idle resident cells.
+fn residents(limits: Config, count: u64) -> State {
     let mut state = State::new("owner", limits);
-    for request_id in 1..=3 {
+    for request_id in 1..=count {
         let cell = format!("Account:drain-{request_id}");
         let op = request(&mut state, request_id, &cell);
         on_event(
@@ -868,6 +1130,15 @@ fn terminal_adoption_failures_advance_drain_progress_without_counting_stale_repl
             },
         );
     }
+    state
+}
+
+#[test]
+fn terminal_adoption_failures_advance_drain_progress_without_counting_stale_replies() {
+    let mut limits = config();
+    limits.max_releases = 1;
+    limits.ownership_on_evict = OwnershipOnEvict::Sticky;
+    let mut state = residents(limits, 3);
     let mut effects = on_event(&mut state, Event::ReleaseAll);
     for expected in 1..=3 {
         assert_eq!(state.settled_handoffs(), expected - 1);
@@ -932,6 +1203,108 @@ fn terminal_adoption_failures_advance_drain_progress_without_counting_stale_repl
     }
     assert_eq!(state.owned_cells(), 0);
     assert_eq!(state.handoffs_in_flight(), 0);
+}
+
+/// What the host reports when this step of a handoff succeeds.
+fn done(effect: &Effect) -> Option<Event> {
+    Some(match *effect {
+        Effect::EnsureDurable { op, .. } => Event::DurabilityChecked { op, result: Ok(()) },
+        Effect::StopRuntime { op, .. } => Event::RuntimeStopped { op },
+        Effect::ReleaseOwner { op, .. } => Event::OwnerReleased {
+            op,
+            result: Ok(CasOutcome::Applied),
+        },
+        Effect::AdoptReleased {
+            op, released_epoch, ..
+        } => Event::SuccessorAdopted {
+            op,
+            result: Ok(AdoptedCell {
+                node: "peer".into(),
+                addr: "peer".into(),
+                epoch: released_epoch + 1,
+                peer_protocol: 1,
+            }),
+        },
+        _ => return None,
+    })
+}
+
+/// Finish every handoff, and look at the number in flight after each step.
+fn drain(state: &mut State, effects: Vec<Effect>, mut check: impl FnMut(usize)) {
+    let mut steps: VecDeque<Event> = effects.iter().filter_map(done).collect();
+    while let Some(step) = steps.pop_front() {
+        steps.extend(on_event(state, step).iter().filter_map(done));
+        check(state.handoffs_in_flight());
+    }
+    assert_eq!(state.owned_cells(), 0);
+}
+
+/// A drain counts a cell until its successor has it. The eviction gives its
+/// permit back earlier, and no other cell may take it then.
+#[test]
+fn a_drain_at_its_ceiling_lets_no_other_cell_leave() {
+    let mut limits = config();
+    limits.max_releases = 2;
+    limits.idle_evict_ms = Some(0);
+    let mut state = residents(limits, 5);
+    let mut effects = on_event(&mut state, Event::ReleaseAll);
+    for _ in ["the final proof", "the stop"] {
+        let step = effects.iter().find_map(done).unwrap();
+        effects.retain(|effect| done(effect).is_some());
+        effects.remove(0);
+        effects.splice(0..0, on_event(&mut state, step));
+    }
+    assert_eq!((state.releasing(), state.evicting()), (1, 1));
+    let resident = (1..=5)
+        .map(|id| format!("Account:drain-{id}"))
+        .find(|cell| matches!(state.phase(cell), Some(Phase::Resident { .. })))
+        .unwrap();
+    let asked = Event::EvictRequested {
+        request: 900,
+        cell: resident,
+        now_mono_ms: 0,
+    };
+    let refused = Err(EvictError::Refused(EvictRefusal::ConcurrencyLimit));
+    assert_eq!(
+        on_event(&mut state, asked),
+        [Effect::EvictionAdmission {
+            request: 900,
+            result: refused
+        }]
+    );
+    drain(&mut state, effects, |handoffs| assert!(handoffs <= 2));
+    assert_eq!(state.handed_off(), 5);
+}
+
+/// Idle evictions have a limit of their own, so a drain can begin with more
+/// cells on their way than it may send at once.
+#[test]
+fn a_drain_adds_no_handoff_to_an_excess_that_it_inherits() {
+    let mut limits = config();
+    limits.max_releases = 1;
+    limits.idle_evict_ms = Some(0);
+    let mut state = residents(limits, 5);
+    let load = cellar_logic::pressure::Load {
+        resident_cells: 5,
+        rss_bytes: 0,
+        in_use_bytes: 0,
+        cgroup_working_set_bytes: None,
+        cgroup_current_bytes: None,
+        container_reserved_bytes: 0,
+    };
+    let sampled = Event::LoadSampled {
+        load,
+        now_mono_ms: 1,
+    };
+    let mut effects = on_event(&mut state, sampled);
+    assert_eq!(state.handoffs_in_flight(), 4);
+    effects.extend(on_event(&mut state, Event::ReleaseAll));
+    let mut before = state.handoffs_in_flight();
+    assert_eq!(before, 4);
+    drain(&mut state, effects, |handoffs| {
+        assert!(handoffs <= before.max(1));
+        before = handoffs;
+    });
 }
 
 #[test]

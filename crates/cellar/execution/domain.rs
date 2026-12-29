@@ -273,6 +273,7 @@ impl ProductionDomainOwner {
         let id = registration.id;
         let mut future = ScopedFuture::new(domain, future);
         future.skip_when_closed = !cleanup;
+        future.is_task = true;
         future.registration = Some(registration);
         let inner = executor.spawn(future);
         self.publish_task(id, inner.abort_handle(), cleanup);
@@ -399,6 +400,8 @@ struct ScopedFuture<F> {
     future: Option<Pin<Box<F>>>,
     registration: Option<TaskRegistration>,
     skip_when_closed: bool,
+    /// An executor polls this as a task, not as a part of other work.
+    is_task: bool,
 }
 
 impl<F> ScopedFuture<F> {
@@ -408,6 +411,7 @@ impl<F> ScopedFuture<F> {
             future: Some(Box::pin(future)),
             registration: None,
             skip_when_closed: false,
+            is_task: false,
         }
     }
 }
@@ -420,6 +424,11 @@ impl<F: Future> Future for ScopedFuture<F> {
         if this.skip_when_closed && this.domain.owner.closed.load(Ordering::Acquire) {
             // A dispatcher still publishing the abort handle will cancel this
             // reservation. Never enter the user's future after admission closes.
+            return Poll::Pending;
+        }
+        if this.is_task && crate::turn_relief::hand_worker_back() {
+            // A thread of the executor itself polls this task next.
+            context.waker().wake_by_ref();
             return Poll::Pending;
         }
         let _scope = DomainScope::enter(this.domain.clone());
@@ -900,16 +909,33 @@ where
 /// contract. Concurrent timer progress requires a domain-owned task on a
 /// multi-thread executor (even with one async worker).
 pub(crate) fn blocking_region<T>(operation: impl FnOnce() -> T) -> T {
+    match handoff_executor() {
+        Some(_) => tokio::task::block_in_place(operation),
+        None => operation(),
+    }
+}
+
+/// Run a borrowed synchronous turn that usually ends at once.
+///
+/// This gives the same guarantees as [`blocking_region`], but the replacement
+/// takes the worker over only when the turn lasts for some milliseconds. Waking
+/// it for every turn costs more than most turns do.
+pub(crate) fn turn_region<T>(turn: impl FnOnce() -> T) -> T {
+    match handoff_executor() {
+        Some(executor) => crate::turn_relief::run(&executor, turn),
+        None => turn(),
+    }
+}
+
+/// The executor of the current task if another of its threads can take over.
+fn handoff_executor() -> Option<tokio::runtime::Handle> {
     let owned_task = OWNED_TASK.get();
     if owned_task.is_none() || owned_task != tokio::task::try_id() {
-        return operation();
+        return None;
     }
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(operation)
-        }
-        _ => operation(),
-    }
+    let executor = tokio::runtime::Handle::try_current().ok()?;
+    let flavor = executor.runtime_flavor();
+    (flavor == tokio::runtime::RuntimeFlavor::MultiThread).then_some(executor)
 }
 
 pub fn block_on<F>(future: F) -> F::Output

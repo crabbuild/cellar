@@ -194,6 +194,16 @@ impl CellHost {
         }
     }
 
+    /// Tell the core again about an armed alarm. Its wake entry can be stored
+    /// long after the activity that installed it.
+    pub(crate) fn report_alarm(&self, cell: &str) {
+        match self {
+            Self::Engine(runtime) => runtime.report_alarm(cell),
+            #[cfg(all(test, cellar_internal_tests))]
+            Self::Scripted(_) => {}
+        }
+    }
+
     /// Make an armed alarm discoverable before a graceful handoff continues.
     /// The runtime cache and the wake flusher share the reporter ordering, so
     /// re-reading after the awaited reconcile gives the core one observation

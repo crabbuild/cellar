@@ -16,10 +16,12 @@ CASES = [("serial", 1), ("hot", 16), ("direct", 24), ("routed", 24), ("read", 24
 
 def schedule(cycles, suite, transport=None):
     """Rotate the hot owner and order, reversing order on alternate cycles."""
-    if transport not in (None, "http", "stream"):
+    if transport not in (None, "default", "http", "stream"):
         raise ValueError("invalid comparison transport")
     groups = [(transport or "http", ["baseline", "candidate", "cello"])]
-    if transport is None and suite == "full":
+    if transport == "default":
+        groups = [("default", ["candidate", "cello"])]
+    elif transport is None and suite == "full":
         groups.append(("default", ["candidate", "cello"]))
     plan = []
     for cycle in range(cycles):
@@ -54,8 +56,27 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def validate(data, spec, meta):
+def validate_guests(meta):
+    for node in (*SERVERS, "n4"):
+        guest = meta["guests"][node]
+        require(
+            guest["vcpus"] == 2
+            and 3_600_000 <= guest["memory_kib"] <= 4 * 2**20
+            and guest["disk_bytes"] == 20 * 2**30,
+            f"unexpected resources on {node}",
+        )
+
+
+def validate_fleet(data, spec, meta):
     require(data["spec"] == spec, "wrong trial")
+    paired = meta.get("paired_depth")
+    if paired is not None:
+        require(
+            meta["suite"] == "services" and meta["transport"] == spec["mode"] == "stream"
+            and type(paired) is int and paired in (1, 2, 4, 8)
+            and meta.get("candidate_pipeline") is None,
+            "invalid paired stream depth",
+        )
     samples = data["samples"]
     require(samples, "no host samples")
     snapshots = [data["initial"], *(s["members"] for s in samples), data["end"]]
@@ -68,6 +89,12 @@ def validate(data, spec, meta):
             f"{node} did not activate",
         )
         state = data["nodes"][node]
+        require(
+            state.get("paired_launch") == (None if paired is None else f"stream {paired}"),
+            f"{node} paired launch mismatch",
+        )
+        if paired is not None and spec["engine"] != "cello":
+            require(state.get("observed_pipeline") == paired, f"{node} observed pipeline mismatch")
         expected_depth = (
             meta.get("candidate_pipeline") if spec["engine"] == "candidate" else None
         )
@@ -84,17 +111,18 @@ def validate(data, spec, meta):
                 meta.get("transport") and observed is not None
             ):
                 require(
-                    observed == (expected_depth or 4),
+                    observed == (paired or expected_depth or 4),
                     f"{node} observed pipeline mismatch",
                 )
-        if meta.get("transport") and spec["engine"] != "cello":
+        if meta.get("transport") in ("http", "stream") and spec["engine"] != "cello":
             require(
                 state.get("transport") == spec["mode"],
                 f"{node} transport mismatch",
             )
             if spec["mode"] == "stream":
                 require(expected_depth in (None, 4), "stream pipeline mismatch")
-        require(state["owned"] == 32 + int(i == spec["rotation"]), f"{node} ownership")
+        if meta["suite"] != "services":
+            require(state["owned"] == 32 + int(i == spec["rotation"]), f"{node} ownership")
         require(
             state["pressured"] is False and state["errors"] == 0, f"{node} unhealthy"
         )
@@ -107,8 +135,17 @@ def validate(data, spec, meta):
             f"{node} missing follower data",
         )
 
+
+def validate(data, spec, meta):
+    validate_fleet(data, spec, meta)
     cases = CASES[:1] if meta["suite"] == "serial" else CASES
     *phases, audit = data["rows"]
+    primitive = meta.get("primitive", "kv")
+    require(
+        ("primitive" not in meta and "primitive" not in audit)
+        or (primitive in ("kv", "sql") and audit.get("primitive") == primitive),
+        "storage primitive mismatch",
+    )
     expected = [(name, c, warm) for name, c in cases for warm in (True, False)]
     require(
         [(r["case"], r["clients"], r["warm"]) for r in phases] == expected,
@@ -144,7 +181,7 @@ def validate(data, spec, meta):
             require(min(row["by_owner"]) > 0, "missing owner")
         require(0 <= row["remote"] <= n, "invalid remote count")
         if row["case"] in ("routed", "read"):
-            # Each client may stop part way through its 12-request routing pattern.
+            # Also validate historical clients with independent routing sequences.
             require(abs(row["remote"] - n * 2 / 3) <= min(64, n * 0.025), "routing mix")
         else:
             require(row["remote"] == 0, "unexpected forwarding")
@@ -161,6 +198,27 @@ def validate(data, spec, meta):
         == 1 + sum(r["count"] for r in phases if r["case"] in ("serial", "hot")),
         "hot counter mismatch",
     )
+    # A barrier may release multiple outputs. This application produces one
+    # gated reply per write, including seeding and warm-up, and none on reads.
+    if spec["engine"] != "cello":
+        for i, node in enumerate(SERVERS):
+            decisions = data["nodes"][node].get("decisions")
+            if decisions is None:  # Earlier binaries lack the breakdown.
+                continue
+            gates = decisions["default"]
+            fleet, bucket, unknown = (gates[k] for k in ("fleet", "bucket", "unknown"))
+            expected = sum(counts[(i - spec["rotation"]) % 3 :: 3])
+            require(
+                fleet["accepted"] > 0
+                and unknown["accepted"] == unknown["released_outputs"] == 0
+                and all(
+                    g["rejected"] == g["refused_outputs"] == 0
+                    and 0 <= g["accepted"] <= g["released_outputs"]
+                    for g in (fleet, bucket, unknown)
+                )
+                and fleet["released_outputs"] + bucket["released_outputs"] == expected,
+                f"{node} proof mismatch",
+            )
     return [row for row in phases if not row["warm"]]
 
 
@@ -186,27 +244,31 @@ def summarize(rows):
     result = []
     for (mode, case, ref), trials in pairs.items():
         speed = [a["rps"] / b["rps"] for a, b in trials]
-        result.append(
-            {
-                "mode": mode,
-                "case": case,
-                "reference": ref,
-                "pairs": len(speed),
-                "candidate_rps": median(a["rps"] for a, b in trials),
-                "reference_rps": median(b["rps"] for a, b in trials),
-                "paired_rps_ratio": median(speed),
-                "low": min(speed),
-                "high": max(speed),
-                "candidate_p99_ms": median(a["p99_ms"] for a, b in trials),
-                "reference_p99_ms": median(b["p99_ms"] for a, b in trials),
-                "paired_p99_ratio": median(
-                    a["p99_ms"] / b["p99_ms"] for a, b in trials
-                ),
-                "background_core_delta": median(
-                    a["other_cores"] - b["other_cores"] for a, b in trials
-                ),
-            }
+        summary = {
+            "mode": mode,
+            "case": case,
+            "reference": ref,
+            "pairs": len(speed),
+            "candidate_rps": median(a["rps"] for a, b in trials),
+            "reference_rps": median(b["rps"] for a, b in trials),
+            "paired_rps_ratio": median(speed),
+            "low": min(speed),
+            "high": max(speed),
+            "background_core_delta": median(
+                a["other_cores"] - b["other_cores"] for a, b in trials
+            ),
+        }
+        for percentile in ("p50", "p95", "p99"):
+            field = percentile + "_ms"
+            summary["candidate_" + field] = median(a[field] for a, _ in trials)
+            summary["reference_" + field] = median(b[field] for _, b in trials)
+            summary[f"paired_{percentile}_ratio"] = median(
+                a[field] / b[field] for a, b in trials
+            )
+        summary["wins_rps_and_p99"] = sum(
+            a["rps"] > b["rps"] and a["p99_ms"] < b["p99_ms"] for a, b in trials
         )
+        result.append(summary)
     return result
 
 
@@ -241,14 +303,7 @@ def report(out):
         meta["plan"] == schedule(meta["cycles"], meta["suite"], meta.get("transport")),
         "incomplete schedule",
     )
-    for node in (*SERVERS, "n4"):
-        guest = meta["guests"][node]
-        require(
-            guest["vcpus"] == 2
-            and 3_600_000 <= guest["memory_kib"] <= 4 * 2**20
-            and guest["disk_bytes"] == 20 * 2**30,
-            f"unexpected resources on {node}",
-        )
+    validate_guests(meta)
     rows = []
     for spec in meta["plan"]:
         name = spec["id"] + ".json"
@@ -259,14 +314,22 @@ def report(out):
             raise ValueError(f"{name}: {error}") from error
         load = host(data["samples"])
         for row in phases:
-            rows.append(dict(**spec, **row, rps_per_vcpu=row["rps"] / 6, **load))
+            rows.append(
+                dict(
+                    **spec, **row, primitive=meta.get("primitive", "kv"),
+                    rps_per_vcpu=row["rps"] / 6, **load
+                )
+            )
     summary = summarize(rows)
+    for row in summary:
+        row["primitive"] = meta.get("primitive", "kv")
     write_csv(out / "trials.csv", rows)
     write_csv(out / "summary.csv", summary)
     for row in summary:
         print(
             "{mode:7} {case:7} vs {reference:9} RPS {paired_rps_ratio:.3f}x "
-            "[{low:.3f}, {high:.3f}] p99 {paired_p99_ratio:.3f}x".format(**row)
+            "[{low:.3f}, {high:.3f}] p99 {paired_p99_ratio:.3f}x "
+            "both improved in {wins_rps_and_p99}/{pairs} pairs".format(**row)
         )
 
 

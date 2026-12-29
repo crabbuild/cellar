@@ -7,7 +7,24 @@ export class Entity {
   }
   async fetch(request) {
     let state;
-    if (request.method === "POST") {
+    const primitive = request.headers.get("x-cellar-primitive");
+    if (primitive === "sql" || primitive === "sql-init") {
+      const sql = this.storage.sql;
+      if (request.method === "POST") {
+        if (primitive === "sql-init") {
+          sql.exec("CREATE TABLE counter(id INTEGER PRIMARY KEY, writes INTEGER NOT NULL, payload TEXT NOT NULL)").toArray();
+        }
+        const payload = await request.text();
+        state = sql.exec(
+          "INSERT INTO counter VALUES(1,1,?) ON CONFLICT(id) DO UPDATE SET writes=writes+1,payload=excluded.payload RETURNING writes,payload",
+          payload,
+        ).one();
+      } else if (request.method === "GET" && primitive === "sql") {
+        state = sql.exec("SELECT writes,payload FROM counter WHERE id=1").one();
+      } else return new Response(null, {status:405});
+    } else if (primitive !== null) {
+      return new Response(null, {status:400});
+    } else if (request.method === "POST") {
       const payload = await request.text();
       state = await this.storage.transaction(async txn => {
         const previous = await txn.get("state");
@@ -19,6 +36,7 @@ export class Entity {
       state = (await this.storage.get("state")) ?? {writes: 0, payload: ""};
     } else return new Response(null, {status:405});
     const result = {writes: state.writes, payload_bytes: new TextEncoder().encode(state.payload).length, node: this.node};
+    if (primitive !== null) result.primitive = "sql";
     if (request.headers.get("x-cellar-verify-payload") === "sha256") {
       const digest = await crypto.subtle.digest("SHA-256",new TextEncoder().encode(state.payload));
       result.payload_sha256 = Array.from(new Uint8Array(digest), x => x.toString(16).padStart(2,"0")).join("");

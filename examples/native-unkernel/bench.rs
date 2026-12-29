@@ -1,6 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Measure fresh Linux boots, warm commands and disposable restores through actual root cells.
+#![recursion_limit = "256"]
 
 mod host;
 

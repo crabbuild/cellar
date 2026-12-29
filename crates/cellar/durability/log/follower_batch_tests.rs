@@ -250,3 +250,112 @@ fn receiver_pressure_bounds_slots_and_expires() {
     assert_eq!(receiver.sample(5050, &spool), [0; 4]);
     assert!(receiver.enter().is_some());
 }
+
+/// Count the writes that reach the socket: each one is a system call here
+/// and, without Nagle's algorithm, a packet and a wake for the peer.
+struct CountWrites(tokio::io::DuplexStream, Arc<std::sync::atomic::AtomicUsize>);
+
+impl CountWrites {
+    fn count(
+        &self,
+        written: std::task::Poll<std::io::Result<usize>>,
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if written.is_ready() {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        written
+    }
+}
+
+impl tokio::io::AsyncRead for CountWrites {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_read(cx, buffer)
+    }
+}
+
+impl tokio::io::AsyncWrite for CountWrites {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let written = std::pin::Pin::new(&mut self.0).poll_write(cx, bytes);
+        self.count(written)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        slices: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let written = std::pin::Pin::new(&mut self.0).poll_write_vectored(cx, slices);
+        self.count(written)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+#[tokio::test]
+async fn a_frame_and_a_burst_of_answers_each_take_one_write() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain
+        .run(async {
+            let store = FollowerStore::new(directory.path(), None, "witness");
+            store.persist(
+                LEADER,
+                FollowerState {
+                    fragment_epoch: 7,
+                    base: 0,
+                    end: 0,
+                    sealed_to: 0,
+                },
+            )?;
+            let writes = || Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let taken = |count: &Arc<std::sync::atomic::AtomicUsize>| {
+                count.load(std::sync::atomic::Ordering::Relaxed)
+            };
+            let (client, server) = tokio::io::duplex(1 << 20);
+            let (sent, answered) = (writes(), writes());
+            let mut client = CountWrites(client, sent.clone());
+            for seq in 1..=5 {
+                write_frame(&mut client, &encode_append(&request(seq, 100))).await?;
+            }
+            assert_eq!(taken(&sent), 5, "a frame took more than one write");
+            client.shutdown().await?;
+
+            // All five frames have arrived, so one sync and one write answer them.
+            serve_log_stream(CountWrites(server, answered.clone()), Arc::new(store)).await?;
+            assert_eq!(taken(&answered), 1, "the answers did not share a write");
+            for _ in 0..5 {
+                let payload = read_frame(&mut client).await?.expect("five answers");
+                let reply: AppendResp = serde_json::from_slice(&payload)?;
+                assert!(reply.ok && reply.end == 5);
+            }
+            assert!(read_frame(&mut client).await?.is_none());
+            anyhow::Ok(())
+        })
+        .await?;
+    domain.shutdown().await;
+    result
+}

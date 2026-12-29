@@ -33,7 +33,7 @@ when to step in.
 | Signal | What it means | Start here |
 | --- | --- | --- |
 | `durability.owner.reason` is not `at_target` | Fewer copies, or slower writes | [Fleet durability](design/fleet-durability.md#use-it) |
-| Log event `log_head_stall` or `log_evict_verdict` | A follower answers slowly, or was removed | [When a follower fails](design/fleet-durability.md#when-a-follower-fails) |
+| Log event `log_head_stall`, `log_stream_expired` or `log_evict_verdict` | A follower answers slowly, not in time, or was removed | [When a follower fails](design/fleet-durability.md#when-a-follower-fails) |
 | `activation_waiting` or `capacity_waiting` above zero, or `shedding` set | The node is at a limit | [See what limits you](16-capacity-scaling.md#see-what-limits-you) |
 | Log event `cell_overload_refused` | One cell is too busy | [Relieve a hot cell](16-capacity-scaling.md#relieve-a-hot-cell) |
 | Log event `ready_gate_expired` | Another node's drain holds up the rollout | [Roll a new version](17-operations.md#roll-a-new-version) |

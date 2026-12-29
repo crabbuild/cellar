@@ -6,12 +6,8 @@ Purpose: Acknowledge a write once follower disks hold it, and finish the object-
 
 Status: **Implemented** · [Usage](../13-fleet-topology.md) · [Recovery guide](../18-recovery-backup.md) · [Code](../../crates/cellar/durability/log/mod.rs)
 
-An object-store upload is the slowest step of a durable write. With two or more
-nodes, the owner also streams each commit to follower nodes, and the reply leaves
-when every follower has synced it to disk. The upload still runs for every write.
-
-The [protected profile](#protected-profile) adds placement and exposure limits. That
-part is experimental.
+The owner streams commits to followers and uploads every write to the bucket.
+The experimental [protected profile](#protected-profile) adds placement and exposure limits.
 
 ## How a write is acknowledged
 
@@ -36,8 +32,11 @@ sequenceDiagram
     O-->>C: Response
 ```
 
-The output gate holds everything that could reveal the write: response heads and
-body chunks, RPC replies, WebSocket messages and outbound calls.
+The gate holds HTTP headers and bodies, RPC replies, WebSocket messages and outbound calls.
+
+Before the first fleet reply, the owner marks its lease so recovery checks the
+followers. After one upload interval waiting for that marker, direct bucket
+uploads begin. The owner stops serving if its lease expires.
 
 | | Fleet proof | Bucket proof |
 | --- | --- | --- |
@@ -121,7 +120,7 @@ curl -s http://10.0.1.11:8081/state \
 | `reason` | What it means | What to do |
 | --- | --- | --- |
 | `at_target` | Two followers confirm each write | Nothing |
-| `below_target` | One follower confirms each write | Add a third node for two copies |
+| `below_target` | One follower confirms each write | Add a third node, or check the one that failed |
 | `degraded` | A follower failed, so writes wait for the bucket | Check that node's disk and the peer network |
 | `no_followers` | No peer has joined | Start another node, or check `--advertise` |
 | `bucket_only` | `CELLAR_DURABILITY=bucket` is set | Nothing |
@@ -141,8 +140,9 @@ stateDiagram-v2
     Fleet --> Bucket: any follower fails
 ```
 
-A new follower starts empty. The owner therefore uploads everything it has shipped
-before it records the new set.
+A new follower starts empty, so the owner first uploads everything it has shipped. While
+others serve, one that failed sits out for 2 s, and for up to a minute if it keeps failing.
+If both hang at once, the owner may be cut off itself, so it takes others only if they answer.
 
 ## When the owner is lost
 
@@ -173,9 +173,8 @@ No node can claim a cell until its previous owner's log is sealed.
 | Object store unreachable past the node lease (`CELLAR_TTL_MS`) | Nodes fence themselves. No acknowledged write is lost | Same |
 | Object-store data lost | Restore from a [backup](../18-recovery-backup.md) | Same |
 
-A blocked recovery writes a `log/…loss.json` record and keeps the affected cells
-unavailable. It continues if a follower returns with its disk. Never delete these
-records to make a cell start.
+A blocked recovery writes a `log/…loss.json` record and keeps the affected cells unavailable. It
+continues if a follower returns with its disk. Never delete these records to make a cell start.
 
 ## Guarantees
 
@@ -242,7 +241,7 @@ for a single command with `Context::fleet_command`.
 | Concern | Source |
 | --- | --- |
 | Follower counts, confirmation and sealing rules | [log_tier.rs](../../crates/cellar-logic/log_tier.rs) |
-| Slow-follower removal | [log_evict.rs](../../crates/cellar-logic/log_evict.rs) |
+| Choice and removal of followers | [recruitment.rs](../../crates/cellar/durability/log/recruitment.rs), [log_evict.rs](../../crates/cellar-logic/log_evict.rs) |
 | Output gate | [output_gate.rs](../../crates/cellar-logic/output_gate.rs) |
 | Log shipping, maintenance and recovery | [durability/log](../../crates/cellar/durability/log/mod.rs) |
 | Log options and environment variables | [options.rs](../../crates/cellar/durability/log/options.rs) |

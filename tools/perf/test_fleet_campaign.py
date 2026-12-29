@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 from fleet_campaign import CampaignProxy, StoreTiming, check_owner
 from fleet_lease import verify_expiry, verify_late_write
 from fleet_matrix import audit, checksum_tree, scenarios
+from fleet_witness import SCENARIOS
 
 
 class CampaignTests(unittest.TestCase):
@@ -103,6 +104,11 @@ class CampaignTests(unittest.TestCase):
             self.assertEqual(cases["canary-" + transport], ("canary", ["--transport", transport]))
             self.assertIn("10000", cases["scale-" + transport][1])
             self.assertIn("--reset-cycles", cases["reset-" + transport][1])
+            witnessed = []
+            for name in ("witness-", "unmarked-"):
+                args = cases[name + transport][1]
+                witnessed += args[args.index("--scenario") + 1:]
+            self.assertCountEqual(witnessed, (*SCENARIOS, "marker"))
             for mode in ("fleet", "protected", "bucket"):
                 self.assertIn("128", cases[mode + "-" + transport][1])
 

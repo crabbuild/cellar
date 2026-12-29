@@ -469,3 +469,100 @@ fn eager_sql_isolated_from_framework_and_busy_cursor() -> anyhow::Result<()> {
     close(scope);
     Ok(())
 }
+
+#[test]
+fn shared_sql_reuses_statements_with_fresh_columns_and_counts() -> anyhow::Result<()> {
+    let cells = Cells::default();
+    let _installed = cells.install();
+    let directory = tempfile::tempdir()?;
+    let scope = "Database:shared";
+    open(
+        scope,
+        directory.path().join("cell.sqlite").to_str().unwrap(),
+    )?;
+    let prepared = |sql: &str, params: &[serde_json::Value]| SqlPreparedRequest {
+        sql: sql.into(),
+        params: params.to_vec(),
+    };
+    let run = |sql: &str, params: &[serde_json::Value]| {
+        let SqlPreparedRequest { sql, params } = prepared(sql, params);
+        let request = SqlRequest::Prepared {
+            sql,
+            params,
+            first: false,
+        };
+        match sql_run(scope, &request) {
+            Ok(SqlResponse::Prepared(result)) => Ok(result),
+            Ok(_) => unreachable!("one prepared statement"),
+            Err(failure) => Err(anyhow::anyhow!(failure.message)),
+        }
+    };
+    assert!(
+        run("CREATE TABLE t(n INTEGER UNIQUE)", &[])?
+            .meta
+            .changed_db
+    );
+    let prepares = Arc::new(AtomicU64::new(0));
+    let observed = prepares.clone();
+    with(scope, |c| {
+        c.authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
+            if USER_SQL.with(std::cell::Cell::get) {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+            authorize_sql(context)
+        }))
+    })
+    .unwrap()?;
+
+    let insert = "INSERT INTO t(n) VALUES(?)";
+    assert!(run(insert, &[1.into()])?.meta.changed_db);
+    let before = prepares.load(Ordering::Relaxed);
+    assert!(before > 0);
+    let meta = run(insert, &[2.into()])?.meta;
+    assert_eq!(
+        (meta.changes, meta.rows_written, meta.last_row_id),
+        (1, 1, 2)
+    );
+    // A batch and a single request share one program.
+    let batch = SqlRequest::Batch {
+        statements: vec![prepared(insert, &[3.into()]), prepared(insert, &[4.into()])],
+    };
+    assert!(sql_run(scope, &batch).is_ok());
+    assert_eq!(prepares.load(Ordering::Relaxed), before);
+
+    // A failed run leaves neither its bindings nor a broken program behind.
+    assert!(run(insert, &[4.into()]).is_err());
+    assert!(run(insert, &[]).is_err());
+    assert_eq!(run(insert, &[5.into()])?.meta.changes, 1);
+    assert!(!run("UPDATE t SET n=0 WHERE n=99", &[])?.meta.changed_db);
+
+    // Scan counts belong to one run, and columns to the current schema.
+    let query = "SELECT * FROM t";
+    let first = run(query, &[])?;
+    let second = run(query, &[])?;
+    assert_eq!((first.rows.len(), first.meta.rows_read), (5, 5));
+    assert_eq!((second.rows.len(), second.meta.rows_read), (5, 5));
+    assert!(
+        run("ALTER TABLE t ADD COLUMN x TEXT DEFAULT 'new'", &[])?
+            .meta
+            .changed_db
+    );
+    let widened = run(query, &[])?;
+    assert_eq!(widened.columns, ["n", "x"]);
+    assert_eq!(widened.rows[0], [serde_json::json!(1), "new".into()]);
+
+    // A read-only request never runs a write that a writer left in the cache.
+    let write = SqlRequest::ReadOnly {
+        sql: insert.into(),
+        params: vec![9.into()],
+        first: false,
+    };
+    assert!(sql_run(scope, &write).is_err());
+    assert_eq!(run(query, &[])?.rows.len(), 5);
+    assert!(run("SELECT 1; SELECT 2", &[]).is_err());
+    assert_eq!(run("SELECT 1;", &[])?.rows.len(), 1);
+    assert!(run("  -- nothing", &[]).is_err());
+    assert!(with(scope, Connection::is_autocommit).unwrap());
+    close(scope);
+    Ok(())
+}

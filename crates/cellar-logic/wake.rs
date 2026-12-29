@@ -9,7 +9,7 @@
 //! old DELETE cannot name a later installation. LIST, rather than successful
 //! callbacks, supplies the cleanup inventory after a lost response or restart.
 use super::Ms;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 /// A SQLite writer epoch and its persistent, non-repeating alarm sequence.
 /// A publication always belongs to a positive ownership epoch. A listed
@@ -83,7 +83,7 @@ impl AlarmSnapshot {
     }
 
     /// Whether this is a later installation. Nothing orders snapshots without a source.
-    pub(crate) fn is_later_than(self, other: Self) -> bool {
+    pub fn is_later_than(self, other: Self) -> bool {
         self.source
             .zip(other.source)
             .is_some_and(|(this, other)| this.id > other.id)
@@ -112,12 +112,42 @@ impl Retirement {
     }
 }
 
+/// What this process knows about the entries of one cell.
+#[derive(Clone, Debug, Default)]
+struct CellWakes {
+    /// Confirmed publications above the retirement frontier, oldest first.
+    confirmed: BTreeMap<PublicationId, AlarmSnapshot>,
+    /// Installations that went without an entry of their own, oldest first,
+    /// each with the minute by which a scan has to find it. One that a later
+    /// installation precedes in time is left out, so the minutes rise.
+    relying: VecDeque<(PublicationId, Ms)>,
+    /// The newest certificate that this process began to publish.
+    retired: Option<Retirement>,
+}
+
+impl CellWakes {
+    /// Whether an entry that outlives `retirement` wakes the cell in `minute`
+    /// or before. Only entries of the same activation count: an earlier one
+    /// can lose its entries to an owner in between.
+    fn finds(&self, epoch: u64, minute: Ms, retirement: Option<Retirement>) -> bool {
+        self.confirmed.iter().any(|(id, alarm)| {
+            id.epoch == epoch
+                && alarm.at_ms.is_some_and(|at_ms| minute_of(at_ms) <= minute)
+                && !retirement.is_some_and(|retirement| retirement.retires(*id))
+        })
+    }
+}
+
 /// A bounded cache of confirmed publications. Recent keys allow eager cleanup
 /// even when observations coalesce. LIST remains the complete inventory after
 /// overflow, cancellation, lost responses, or restart; no arm waits for DELETE.
-#[derive(Default)]
+///
+/// A scan opens every due minute and wakes the cells that it names. SQLite then
+/// supplies the deadline. An entry therefore finds each later installation too
+/// that is not due in an earlier minute, for as long as it stays in the bucket.
+#[derive(Clone, Debug, Default)]
 pub struct WakeCore {
-    confirmed: HashMap<String, BTreeMap<PublicationId, AlarmSnapshot>>,
+    cells: HashMap<String, CellWakes>,
 }
 
 impl WakeCore {
@@ -137,17 +167,25 @@ impl WakeCore {
         })
     }
 
-    /// A completion never replaces a newer installation's cache entry.
+    /// A completion never replaces a newer installation's cache entry, and one
+    /// below the frontier no longer counts: the collector may delete its entry
+    /// at any time.
     pub fn confirm(&mut self, cell: &str, alarm: AlarmSnapshot) {
         let Some(source) = alarm.source else { return };
         if alarm.at_ms.is_some() {
             // A stalled durability proof must not accumulate an unbounded
             // queue. Retain the newest identities, including current coverage.
             const RECENT_PUBLICATIONS: usize = 32;
-            let recent = self.confirmed.entry(cell.to_string()).or_default();
-            recent.insert(source.id, alarm);
-            while recent.len() > RECENT_PUBLICATIONS {
-                recent.pop_first();
+            let wakes = self.cells.entry(cell.to_string()).or_default();
+            if wakes
+                .retired
+                .is_some_and(|retired| retired.retires(source.id))
+            {
+                return;
+            }
+            wakes.confirmed.insert(source.id, alarm);
+            while wakes.confirmed.len() > RECENT_PUBLICATIONS {
+                wakes.confirmed.pop_first();
             }
         }
     }
@@ -156,31 +194,87 @@ impl WakeCore {
         alarm.at_ms.is_some()
             && alarm.source.is_some()
             && self
-                .confirmed
+                .cells
                 .get(cell)
-                .and_then(|recent| recent.last_key_value())
+                .and_then(|wakes| wakes.confirmed.last_key_value())
                 .is_some_and(|(_, confirmed)| confirmed.same_installation(alarm))
     }
 
-    /// Drain only identities below the proven frontier. Forgetting a candidate
-    /// before its DELETE finishes is safe because the collector can rediscover it.
-    pub fn take_retired(&mut self, cell: &str, retirement: Retirement) -> Vec<String> {
-        let mut keys = Vec::new();
-        if let Some(recent) = self.confirmed.get_mut(cell) {
-            recent.retain(|id, alarm| {
-                if retirement.retires(*id) {
-                    keys.push(entry_key(alarm.at_ms.unwrap(), cell, *id));
-                    false
-                } else {
-                    true
-                }
-            });
+    /// Whether an entry in the bucket already finds this installation in time.
+    /// It then needs no entry of its own before its acknowledgment: `retire`
+    /// spares the older entry until a proof or a newer entry replaces it.
+    pub fn rely(&mut self, cell: &str, alarm: AlarmSnapshot) -> bool {
+        /// Past this bound the two oldest merge into the stricter demand.
+        const RELYING: usize = 32;
+        let (Some(at_ms), Some(source)) = (alarm.at_ms.filter(|at| *at >= 0), alarm.source) else {
+            return false;
+        };
+        let Some(wakes) = self.cells.get_mut(cell) else {
+            return false;
+        };
+        let minute = minute_of(at_ms);
+        if !wakes.finds(source.id.epoch, minute, None) {
+            return false;
         }
-        keys
+        let relying = &mut wakes.relying;
+        if relying.back().is_some_and(|(last, _)| *last > source.id) {
+            return false;
+        }
+        while relying.back().is_some_and(|(_, last)| *last >= minute) {
+            relying.pop_back();
+        }
+        relying.push_back((source.id, minute));
+        if relying.len() > RELYING {
+            let (_, minute) = relying.pop_front().expect("more than the bound");
+            relying[0].1 = minute;
+        }
+        true
     }
 
-    pub fn forget(&mut self, cell: &str) {
-        self.confirmed.remove(cell);
+    /// Take the names that a proved certificate retires, before the caller
+    /// publishes it. From here on, no installation can rely on one of them.
+    /// None if a later installation than the proof still needs one: its own
+    /// observation follows, with a certificate that covers it.
+    pub fn retire(&mut self, cell: &str, retirement: Retirement) -> Option<Vec<String>> {
+        let wakes = self.cells.entry(cell.to_string()).or_default();
+        // The minutes rise, so the first one also speaks for those behind it.
+        let later = wakes.relying.iter().find(|(id, _)| *id > retirement.id);
+        if later.is_some_and(|(id, minute)| !wakes.finds(id.epoch, *minute, Some(retirement))) {
+            return None;
+        }
+        wakes.relying.retain(|(id, _)| *id > retirement.id);
+        if wakes
+            .retired
+            .is_none_or(|previous| previous.id < retirement.id)
+        {
+            wakes.retired = Some(retirement);
+        }
+        let mut keys = Vec::new();
+        wakes.confirmed.retain(|id, alarm| {
+            if retirement.retires(*id) {
+                keys.push(entry_key(alarm.at_ms.unwrap(), cell, *id));
+                false
+            } else {
+                true
+            }
+        });
+        Some(keys)
+    }
+
+    /// Drop what the activation of `epoch` and those before it left here. News
+    /// of an old one's end can come late: the next activation on this node may
+    /// already rely on entries of its own, and `retire` has to know of them. For
+    /// the same reason no `retire` of a forgotten activation may follow.
+    pub fn forget(&mut self, cell: &str, epoch: u64) {
+        let Some(wakes) = self.cells.get_mut(cell) else {
+            return;
+        };
+        wakes.confirmed.retain(|id, _| id.epoch > epoch);
+        wakes.relying.retain(|(id, _)| id.epoch > epoch);
+        wakes.retired = wakes.retired.filter(|retired| retired.id.epoch > epoch);
+        if wakes.confirmed.is_empty() && wakes.relying.is_empty() && wakes.retired.is_none() {
+            self.cells.remove(cell);
+        }
     }
 }
 
@@ -197,10 +291,15 @@ pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
+/// The minute that names an entry. A scan sees nothing finer.
+fn minute_of(due_ms: Ms) -> Ms {
+    due_ms.div_euclid(60_000)
+}
+
 /// The time bucket a due timestamp falls in: minute precision, UTC,
 /// lexicographically ordered so the waker LISTs due buckets in order.
 fn minute_bucket(due_ms: i64) -> String {
-    let mins = due_ms.div_euclid(60_000);
+    let mins = minute_of(due_ms);
     let (y, mo, d) = civil_from_days(mins.div_euclid(1440));
     let m = mins.rem_euclid(1440);
     format!("{y:04}-{mo:02}-{d:02}T{:02}:{:02}", m / 60, m % 60)

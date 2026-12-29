@@ -165,6 +165,9 @@ impl Scan {
 /// How many retired cells a node remembers.
 const SEEN_CAPACITY: usize = 4_096;
 
+/// How many restored cells may wait for their start.
+const RESTORED_CAPACITY: usize = 4_096;
+
 /// Fleet barriers share the caller's replica store. Local nodes retain a
 /// separate metadata database; removing a cell never removes these records.
 pub(crate) struct Store {
@@ -175,6 +178,9 @@ pub(crate) struct Store {
     /// are permanent, so an entry never goes stale. Forgetting one is safe: the
     /// next claim of that cell reads its record again.
     seen: std::sync::Mutex<indexmap::IndexSet<String>>,
+    /// The epochs of cells that were restored and have yet to start. Losing an
+    /// entry is safe: the start reads the cell's record again.
+    restored: std::sync::Mutex<std::collections::HashMap<String, u64>>,
     scans: [tokio::sync::Mutex<Scan>; 2],
     /// A local request published while a scan was busy, per scan: the next
     /// discovery resets its backoff, so a racing exhaustion cannot park the
@@ -196,6 +202,7 @@ impl Store {
             prefix,
             local: data.join("cell-retirement.sqlite"),
             seen: Default::default(),
+            restored: Default::default(),
             scans: Default::default(),
             wake: Default::default(),
         }
@@ -234,6 +241,27 @@ impl Store {
             "cell has been permanently retired"
         );
         Ok(())
+    }
+
+    /// The restore of this epoch found no record after the epoch was claimed.
+    pub(crate) fn restored(&self, scope: &str, epoch: u64) {
+        let mut restored = self.restored.lock().unwrap();
+        // Activations that ended before their start leave entries behind.
+        if restored.len() >= RESTORED_CAPACITY {
+            restored.clear();
+        }
+        restored.insert(scope.to_owned(), epoch);
+    }
+
+    /// Admit the start of a runtime. One read after the claim is enough: a
+    /// later record finds the owner, and erasure evicts a cell that runs. A
+    /// start without a restore, such as a generation swap, reads the record.
+    pub(crate) async fn admit_start(&self, scope: &str, epoch: u64) -> Result<()> {
+        let restored = self.restored.lock().unwrap().remove(scope);
+        if restored == Some(epoch) {
+            return Ok(());
+        }
+        self.admit(scope).await
     }
 
     /// Whether this node already knows that the cell is retired. `false` is not

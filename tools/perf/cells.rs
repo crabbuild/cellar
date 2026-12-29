@@ -1,6 +1,9 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Durable entity write workload for the RustFS performance harness.
+//! `CELLAR_PERF_PRIMITIVES=true` adds the routes of `cell_primitives.rs`, and
+//! `CELLAR_PERF_QUEUE_RETRY_S` lets its queues outlast a server that breaks.
+#![recursion_limit = "256"]
 
 use anyhow::{bail, Result};
 use cellar::sdk::http::{Response, Url};
@@ -8,9 +11,12 @@ use cellar::sdk::{Application, Cell, Context, HandlerFuture, Invocation, Output,
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
+mod cell_primitives;
 mod deployment;
 mod embedded;
 mod object_clients;
+#[path = "cello/services.rs"]
+mod services;
 
 #[global_allocator]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
@@ -26,11 +32,46 @@ impl Cell for Entity {
                 bail!("performance cells accept HTTP requests");
             };
             let storage = context.storage()?;
+            let primitive = request
+                .headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("x-cellar-primitive"))
+                .map(|(_, value)| value.as_str());
+            let sql = match primitive {
+                None => false,
+                Some("sql") => true,
+                Some("sql-init") if request.method == "POST" => {
+                    storage.sql(
+                        "CREATE TABLE counter(id INTEGER PRIMARY KEY, writes INTEGER NOT NULL, payload TEXT NOT NULL)",
+                        &[],
+                    )?;
+                    true
+                }
+                _ => bail!("invalid performance primitive"),
+            };
             let verify_payload = request.method == "GET"
                 && request.headers.iter().any(|(key, value)| {
                     key.eq_ignore_ascii_case("x-cellar-verify-payload") && value == "sha256"
                 });
             let state = match request.method.as_str() {
+                "POST" | "GET" if sql => {
+                    let (_, rows, _) = if request.method == "POST" {
+                        let body = request.into_body_reader(&context)?.bytes(&context).await?;
+                        storage.sql(
+                            "INSERT INTO counter VALUES(1,1,?) ON CONFLICT(id) DO UPDATE SET writes=writes+1,payload=excluded.payload RETURNING writes,payload",
+                            &[String::from_utf8(body)?.into()],
+                        )?
+                    } else {
+                        storage.sql("SELECT writes,payload FROM counter WHERE id=1", &[])?
+                    };
+                    let [row] = rows.as_slice() else {
+                        bail!("expected one counter row");
+                    };
+                    let [writes, payload] = row.as_slice() else {
+                        bail!("expected writes and payload");
+                    };
+                    serde_json::json!({"writes": writes, "payload": payload})
+                }
                 "POST" => {
                     let body = request.into_body_reader(&context)?.bytes(&context).await?;
                     let payload = String::from_utf8(body)?;
@@ -59,6 +100,9 @@ impl Cell for Entity {
                 "payload_bytes": payload.len(),
                 "node": self.node.as_ref(),
             });
+            if sql {
+                result["primitive"] = "sql".into();
+            }
             if verify_payload {
                 // Recompute from the actual stored payload only for recovery audits.
                 result["payload_sha256"] =
@@ -96,7 +140,26 @@ fn application(node: Arc<str>) -> Result<Arc<dyn Application>> {
     Ok(Arc::new(registry))
 }
 
+fn primitives(node: Arc<str>) -> Result<Arc<dyn Application>> {
+    let registry = cell_primitives::registry(move || {
+        Arc::new(Entity { node: node.clone() }) as Arc<dyn Cell>
+    })?;
+    Ok(Arc::new(registry))
+}
+
 fn main() -> Result<()> {
+    let services_enabled = embedded::setting("CELLAR_PERF_SERVICES", false)?;
+    let primitives_enabled = embedded::setting("CELLAR_PERF_PRIMITIVES", false)?;
+    if services_enabled && primitives_enabled {
+        bail!("choose either CELLAR_PERF_SERVICES or CELLAR_PERF_PRIMITIVES");
+    }
+    if services_enabled {
+        return embedded::run(services::graph(), services::application);
+    }
+    if primitives_enabled {
+        let retry_after = embedded::setting("CELLAR_PERF_QUEUE_RETRY_S", 0)?;
+        return embedded::run(cell_primitives::graph(retry_after), primitives);
+    }
     embedded::run(deployment::graph(), application)
 }
 

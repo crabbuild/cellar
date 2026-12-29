@@ -48,6 +48,7 @@ impl Profile {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Input {
+    pub root: String,
     pub profile: Profile,
     pub streams: Spec,
     pub job: Request,

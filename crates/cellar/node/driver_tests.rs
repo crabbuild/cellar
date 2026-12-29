@@ -423,6 +423,189 @@ async fn caller_stops_drain_admitted_cells_and_facets_without_exiting_or_stoppin
     Ok(())
 }
 
+/// Hold a request inside its handler and stop the node, which must wait for it.
+/// Return the request once newer events are not among those that it waits for.
+async fn stop_with_an_accepted_request(
+    client: &reqwest::Client,
+    label: &'static str,
+    data_dir: &std::path::Path,
+    mode: ShutdownMode,
+) -> anyhow::Result<(
+    Host,
+    tokio::task::JoinHandle<reqwest::Result<reqwest::Response>>,
+)> {
+    let mut host = host(label, data_dir).await?;
+    let request = client.post(format!("{}/hold", host.origin)).send();
+    let accepted = tokio::spawn(request);
+    tokio::time::timeout(Duration::from_secs(3), host.entered.recv())
+        .await?
+        .context("held application entry observer closed")?;
+    let (unused, _) = oneshot::channel();
+    std::mem::replace(&mut host.stop, unused)
+        .send(mode)
+        .map_err(|_| anyhow::anyhow!("the driver does not listen for a stop"))?;
+    let work = application_work(&host.app).context("the node has no runtime")?;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let probe = work.enter();
+            if work.cohort_pending(1) > 0 {
+                break;
+            }
+            drop(probe);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert!(host.app.is_draining());
+    Ok((host, accepted))
+}
+
+fn application_work(app: &AppHandle) -> Option<Arc<crate::host_services::ApplicationWork>> {
+    let services = app.runtime.as_ref()?.host_services();
+    Some(services.application_work_registry())
+}
+
+/// What a request from a peer counts as while its handler runs.
+fn peer_event(
+    app: &AppHandle,
+) -> Option<(
+    crate::actor::PublicRequestGuard,
+    crate::host_services::ApplicationWorkGuard,
+)> {
+    let request = app.admit_peer_application()?;
+    Some((request, application_work(app)?.enter()))
+}
+
+/// Wait until the stopping node has handed off its cells.
+async fn cells_left(app: &AppHandle) {
+    while app.drain_status().await.occupied > 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_steady_load_from_peers_does_not_delay_the_handoff() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let client = client()?;
+    let (host, accepted) =
+        stop_with_an_accepted_request(&client, "loaded", directory.path(), ShutdownMode::Handoff)
+            .await?;
+    // Each request begins before the previous one ends, so the node never has
+    // an instant without work. Peers go on until the cells have left.
+    let app = host.app.clone();
+    let load = host.domain.spawn(async move {
+        let mut running = peer_event(&app);
+        while app.drain_status().await.occupied > 0 {
+            let next = peer_event(&app);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            running = next;
+        }
+        drop(running);
+    })?;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let status = host.app.drain_status().await;
+    assert_eq!(
+        (status.occupied, status.quiescing),
+        (1, 0),
+        "the stop did not wait for the request that it had accepted"
+    );
+    host.signals.release.add_permits(1);
+    assert_eq!(accepted.await??.text().await?, "loaded:1");
+    tokio::time::timeout(Duration::from_secs(3), load)
+        .await
+        .context("later requests from peers held up the handoff")??;
+    stopped(host.task, ShutdownMode::Handoff).await?;
+    host.domain.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_request_from_a_peer_leaves_time_for_the_handoff() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let client = client()?;
+    let (host, accepted) =
+        stop_with_an_accepted_request(&client, "long", directory.path(), ShutdownMode::Handoff)
+            .await?;
+    let late = peer_event(&host.app).context("a stopping node refused a request from a peer")?;
+    host.signals.release.add_permits(1);
+    assert_eq!(accepted.await??.text().await?, "long:1");
+    // The stop has five seconds and gives such a request half of the rest.
+    tokio::time::timeout(Duration::from_secs(4), cells_left(&host.app))
+        .await
+        .context("a request that came after the stop used up the time of the handoff")?;
+    drop(late);
+    stopped(host.task, ShutdownMode::Handoff).await?;
+    host.domain.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unfinished_upload_from_a_peer_does_not_hold_a_drained_node() -> anyhow::Result<()> {
+    let client = client()?;
+    for mode in [ShutdownMode::Handoff, ShutdownMode::Preserve] {
+        let directory = tempfile::tempdir()?;
+        let (host, accepted) =
+            stop_with_an_accepted_request(&client, "upload", directory.path(), mode).await?;
+        // No handler runs for it, because the rest of its body is missing.
+        let upload = host
+            .app
+            .admit_peer_application()
+            .context("a stopping node refused a request from a peer")?;
+        host.signals.release.add_permits(1);
+        assert_eq!(accepted.await??.text().await?, "upload:1");
+        stopped(host.task, mode).await?;
+        drop(upload);
+        host.domain.shutdown().await;
+    }
+    Ok(())
+}
+
+/// Whether a cell of the node still takes the calls of a running event.
+async fn cell_answers(host: &Host) -> anyhow::Result<bool> {
+    let app = host.app.clone();
+    host.domain
+        .run(async move {
+            let resident = app.presence().await.context("the core has stopped")?;
+            let cell = resident.cells[0].id.clone();
+            let routed = app.request(cell.clone()).await;
+            let routed = routed.map_err(|error| anyhow::anyhow!("a call failed: {error:?}"))?;
+            drop(app.activity(routed.request, cell));
+            Ok(routed.route == cellar_logic::Route::Local)
+        })
+        .await?
+}
+
+/// A preserve stop ends every cell at once. By then it takes no new requests
+/// from peers, and what still runs can call its cells until it ends. That also
+/// holds for an event that begins only now, such as one that another started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_preserve_stop_refuses_its_peers_and_lets_running_work_end() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let client = client()?;
+    let (host, accepted) =
+        stop_with_an_accepted_request(&client, "kept", directory.path(), ShutdownMode::Preserve)
+            .await?;
+    let running = peer_event(&host.app).context("a stopping node refused a request from a peer")?;
+    host.signals.release.add_permits(1);
+    assert_eq!(accepted.await??.text().await?, "kept:1");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while host.app.admit_peer_application().is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .context("a preserve stop went on taking requests from peers")?;
+    let work = application_work(&host.app).context("the node has no runtime")?;
+    let started = work.enter();
+    drop(running);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(cell_answers(&host).await?, "a running event lost its cells");
+    drop(started);
+    stopped(host.task, ShutdownMode::Preserve).await?;
+    host.domain.shutdown().await;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fencing_core_failure_and_cancellation_return_control_and_close_admission(
 ) -> anyhow::Result<()> {
@@ -719,5 +902,86 @@ async fn actual_exit_and_fence_reports_survive_domain_closure() -> anyhow::Resul
             }
         }
     }
+    Ok(())
+}
+
+// Each dispatch blocks its thread until the other one has started. Polled by
+// one task, the first would hold the second back until its wait ran out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dispatches_do_not_wait_for_each_other_in_the_driver() -> anyhow::Result<()> {
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let (first, first_started) = std::sync::mpsc::channel();
+    let (second, second_started) = std::sync::mpsc::channel();
+    let (report, mut met) = mpsc::unbounded_channel();
+    let meet = |started: std::sync::mpsc::Sender<()>, other: std::sync::mpsc::Receiver<()>| {
+        let report = report.clone();
+        async move {
+            let _ = started.send(());
+            let _ = report.send(other.recv_timeout(Duration::from_secs(5)).is_ok());
+        }
+    };
+    let (a, b) = (meet(first, second_started), meet(second, first_started));
+    domain
+        .run(async {
+            let mut calls = FuturesUnordered::from_iter([on_runtime(a), on_runtime(b)]);
+            while calls.next().await.is_some() {}
+        })
+        .await?;
+    assert_eq!(
+        (met.recv().await, met.recv().await),
+        (Some(true), Some(true))
+    );
+    domain.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// The domain starts each dispatch, and the test waits for it outside.
+#[allow(clippy::async_yields_async)]
+async fn a_dispatch_ends_with_its_wait_and_reports_its_panic() -> anyhow::Result<()> {
+    struct Held(mpsc::UnboundedSender<()>);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let (released, mut release) = mpsc::unbounded_channel();
+    let hold = |held: Held| async move {
+        let _held = held;
+        std::future::pending::<()>().await;
+    };
+
+    // A driver that stops waiting cancels the dispatch and frees what it held.
+    let (entered, entry) = oneshot::channel();
+    let held = Held(released.clone());
+    let wait = domain
+        .run(async {
+            on_runtime(async move {
+                let _ = entered.send(());
+                hold(held).await
+            })
+        })
+        .await?;
+    entry.await?;
+    assert!(release.try_recv().is_err());
+    drop(wait);
+    tokio::time::timeout(Duration::from_secs(5), release.recv()).await?;
+
+    // A panic stops the driver, as it did when the driver polled the dispatch.
+    let wait = domain
+        .run(async { on_runtime(async { panic!("broken dispatch") }) })
+        .await?;
+    let failure = tokio::spawn(wait).await.unwrap_err();
+    assert!(failure.is_panic());
+
+    // A closed domain cancels the dispatch and refuses new ones. Neither is a
+    // panic, and neither can hang the drain.
+    let held = Held(released.clone());
+    let wait = domain.run(async { on_runtime(hold(held)) }).await?;
+    domain.shutdown().await;
+    tokio::time::timeout(Duration::from_secs(5), wait).await?;
+    tokio::time::timeout(Duration::from_secs(5), release.recv()).await?;
     Ok(())
 }

@@ -284,14 +284,19 @@ impl HostFileIo for RecordedFile {
     }
 
     fn read_exact_at(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let mut bytes = vec![0; len];
+        self.read_exact_into_at(offset, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn read_exact_into_at(&mut self, offset: u64, output: &mut [u8]) -> io::Result<()> {
         let mut log = self.recorder.log();
-        if len == SIZE {
+        if output.len() == SIZE {
             log.journal_reads += 1;
         }
-        let bytes = log.files[self.file].get(offset as usize..offset as usize + len);
-        bytes
-            .map(<[u8]>::to_vec)
-            .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+        let bytes = log.files[self.file].get(offset as usize..offset as usize + output.len());
+        output.copy_from_slice(bytes.ok_or(io::ErrorKind::UnexpectedEof)?);
+        Ok(())
     }
 
     fn sync_overwrite(&mut self) -> io::Result<()> {

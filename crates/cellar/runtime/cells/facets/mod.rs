@@ -31,6 +31,12 @@ pub(crate) fn facet_scope(class_name: &str, parent_scope: &str, owner: &str, nam
     format!("{class_name}:{}", durable_object_id_hex(&digest))
 }
 
+/// Whether a facet below `parent` has a replication stream, whose rows can
+/// outlive its database.
+pub(crate) fn has_replicated_facets(parent: &storage::StorageIdentity) -> bool {
+    parent.replicated && FACET_TX.get().is_some()
+}
+
 /// Activate a facet's stream through the host loop, which owns the
 /// replicator, and answer its database file and whether it was restored.
 pub(crate) async fn open_facet_file(
@@ -85,6 +91,10 @@ pub(crate) struct FacetStart {
     pub(crate) id_sc: Vec<u8>,
     pub(crate) props_sc: Vec<u8>,
     pub(crate) parent: storage::StorageIdentity,
+    /// Set once the handle behind this call was aborted or deleted. A call
+    /// that is still starting then must not open the database again: a
+    /// replacement may hold it, or the deletion may be past it.
+    pub(crate) closed: Arc<AtomicBool>,
 }
 
 /// A facet ready for one call, with what its reply must wait for.
@@ -613,7 +623,7 @@ async fn prepare_facet_in(
 ) -> Result<LoadedFacet, String> {
     let pending = pending?;
     check_facet_service(&service)?;
-    if start.parent.facet_path.len() >= 3 {
+    if start.parent.facet_depth >= 3 {
         return Err("Facet nesting depth limit exceeded. The maximum depth including the root Durable Object is 4.".into());
     }
     let recorded = host.is_loaded_worker();
@@ -622,8 +632,13 @@ async fn prepare_facet_in(
     let permit = authority.as_ref().map(|activation| {
         let weak = Arc::downgrade(activation);
         let generation = start.source_generation;
+        let closed = start.closed.clone();
         crate::host_channels::FacetOpenAuthority {
             validate: Arc::new(move || {
+                anyhow::ensure!(
+                    !closed.load(Ordering::Acquire),
+                    "the Durable Object facet was aborted"
+                );
                 let activation = weak
                     .upgrade()
                     .ok_or_else(|| anyhow!("facet parent activation has retired"))?;

@@ -34,6 +34,7 @@ struct PinnedStore {
     miss_next_read: AtomicBool,
     publish_after_read: Mutex<std::collections::VecDeque<Vec<u8>>>,
     refuse_listing: AtomicBool,
+    listings: AtomicUsize,
     stall: Mutex<Option<(&'static str, tokio::sync::oneshot::Sender<String>)>>,
     reads: AtomicUsize,
     writes: AtomicUsize,
@@ -153,6 +154,7 @@ impl ObjectStore for PinnedStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.listings.fetch_add(1, Ordering::SeqCst);
         if self.refuse_listing.load(Ordering::SeqCst) {
             return stream::once(async {
                 Err(object_store::Error::NotSupported {
@@ -238,6 +240,19 @@ fn ready_sample(started_ms: u64) -> anyhow::Result<Vec<u8>> {
         leases: vec![serde_json::value::to_raw_value(&lease)?],
     });
     Ok(serde_json::to_vec(&ready)?)
+}
+
+#[test]
+fn a_listing_tells_which_leases_cannot_have_run_out() {
+    let recent = |modified_ms| written_within_a_lease(modified_ms, 1_000_000, 10_000);
+    assert!(recent(1_000_000));
+    assert!(recent(990_001));
+    assert!(!recent(990_000));
+    // A store clock ahead of this node's, and a time before the epoch.
+    assert!(!recent(1_000_001));
+    assert!(!recent(-1));
+    // A node that was never told a lease time reads every record.
+    assert!(!written_within_a_lease(1_000_000, 1_000_000, 0));
 }
 
 #[tokio::test]
@@ -460,63 +475,126 @@ async fn stalled_refresh_cannot_authorize_placement_from_an_expired_view() -> an
 }
 
 #[tokio::test]
-async fn fresh_claim_checks_history_at_lookup_and_again_before_creation() -> anyhow::Result<()> {
+async fn a_first_claim_checks_history_once_and_follows_only_a_creator() -> anyhow::Result<()> {
     with_owner(|store, bucket, owner| async move {
         let cell = "Account:abc";
         let key = "cells/Account:abc/own.json";
+        let claim = || owner.claim_owner(cell, CasGuard::Absent, 1, std::future::ready(Ok(())));
+        let not_committed = |result: Result<CasOutcome, LeaseCasError>| {
+            matches!(result, Err(LeaseCasError::NotCommitted(_)))
+        };
         bucket
             .put("cells/Account:abcd/ltx/e2/entry", vec![1])
             .await?;
-        assert!(owner.read_owner_for_claim(cell).await?.is_none());
 
+        // A lookup leaves the listing to the claim, and a history that nobody
+        // can list is not an absent one.
         store.refuse_listing.store(true, Ordering::SeqCst);
-        assert!(owner.read_owner_for_claim(cell).await.is_err());
-        assert!(matches!(
-            owner.cas_owner_classified(cell, CasGuard::Absent, 1).await,
-            Err(LeaseCasError::NotCommitted(_))
-        ));
+        assert!(owner.read_owner(cell).await?.is_none());
+        assert!(not_committed(claim().await));
         assert!(bucket.get(key).await?.is_none());
         store.refuse_listing.store(false, Ordering::SeqCst);
 
         for suffix in ["e17/0000/entry.ltx", "retired.json"] {
             let history = format!("cells/{cell}/ltx/{suffix}");
-            assert!(owner.read_owner_for_claim(cell).await?.is_none());
             bucket.put(&history, vec![1]).await?;
-            assert_eq!(
-                owner.cas_owner(cell, CasGuard::Absent, 1).await?,
-                CasOutcome::Rejected
-            );
-            assert!(owner.read_owner_for_claim(cell).await.is_err());
+            // The record was lost. An error ends the attempt here, while a
+            // rejection would make the actor look and claim for ever.
+            assert!(not_committed(claim().await));
             assert!(bucket.get(key).await?.is_none());
             bucket.delete(&history).await?;
         }
 
+        store.listings.store(0, Ordering::SeqCst);
+        assert!(owner.read_owner(cell).await?.is_none());
+        assert!(matches!(claim().await, Ok(CasOutcome::Applied)));
+        assert_eq!(store.listings.load(Ordering::SeqCst), 1);
+
         // The initial GET missed a concurrent winner. Its LTX and ownership
         // record are both visible by the time the listing returns.
-        assert_eq!(
-            owner.cas_owner(cell, CasGuard::Absent, 1).await?,
-            CasOutcome::Applied
-        );
         bucket
             .put("cells/Account:abc/ltx/e1/0000/entry.ltx", vec![1])
             .await?;
-        let record = owner.read_owner(cell).await?.unwrap();
         store.miss_next_read.store(true, Ordering::SeqCst);
-        assert_eq!(
-            owner.read_owner_for_claim(cell).await?,
-            Some(record.clone())
-        );
+        assert!(owner.read_owner(cell).await?.is_none());
+        assert!(matches!(claim().await, Ok(CasOutcome::Rejected)));
+        let record = owner.read_owner(cell).await?.unwrap();
         store.refuse_listing.store(true, Ordering::SeqCst);
-        assert_eq!(
-            owner.read_owner_for_claim(cell).await?,
-            Some(record.clone())
-        );
         assert_eq!(
             owner
                 .cas_owner(cell, CasGuard::Match(record.etag), 2)
                 .await?,
             CasOutcome::Applied
         );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_claim_that_is_not_admitted_leaves_the_owner_record_alone() -> anyhow::Result<()> {
+    with_owner(|store, bucket, owner| async move {
+        let cell = "Account:erased";
+        let key = "cells/Account:erased/own.json";
+        let refused = || std::future::ready(Err(anyhow::anyhow!("permanently retired")));
+        assert!(matches!(
+            owner
+                .claim_owner(cell, CasGuard::Absent, 1, refused())
+                .await,
+            Err(LeaseCasError::NotCommitted(_))
+        ));
+        assert!(bucket.get(key).await?.is_none());
+
+        assert_eq!(
+            owner.cas_owner(cell, CasGuard::Absent, 1).await?,
+            CasOutcome::Applied
+        );
+        let record = owner.read_owner(cell).await?.unwrap();
+        let guard = || CasGuard::Match(record.etag.clone());
+        store.take_requests();
+        assert!(matches!(
+            owner.claim_owner(cell, guard(), 2, refused()).await,
+            Err(LeaseCasError::NotCommitted(_))
+        ));
+        assert_eq!(store.take_requests(), (0, 0));
+        assert_eq!(owner.read_owner(cell).await?, Some(record.clone()));
+
+        // The write waits for the answer, however long that takes.
+        let (admit, admitted) = tokio::sync::oneshot::channel::<()>();
+        let claim = owner.claim_owner(cell, guard(), 2, async move {
+            admitted.await.map_err(Into::into)
+        });
+        tokio::pin!(claim);
+        store.take_requests();
+        assert!(futures_util::poll!(claim.as_mut()).is_pending());
+        assert_eq!(store.take_requests(), (0, 0));
+        admit.send(()).unwrap();
+        assert!(matches!(claim.await, Ok(CasOutcome::Applied)));
+        assert_eq!(store.take_requests(), (0, 1));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_first_claim_asks_for_admission_and_history_at_once() -> anyhow::Result<()> {
+    with_owner(|store, bucket, owner| async move {
+        let cell = "Account:new";
+        // Admission that ends only after the listing has begun would hang a
+        // claim that asked for one and then for the other.
+        let listed = async {
+            while store.listings.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+            Ok(())
+        };
+        let claimed = tokio::time::timeout(
+            Duration::from_secs(5),
+            owner.claim_owner(cell, CasGuard::Absent, 1, listed),
+        )
+        .await?;
+        assert!(matches!(claimed, Ok(CasOutcome::Applied)));
+        assert!(bucket.get("cells/Account:new/own.json").await?.is_some());
         Ok(())
     })
     .await
@@ -611,8 +689,8 @@ async fn release_cannot_recreate_a_missing_owner_with_retained_history() -> anyh
             .await?;
         bucket.delete("cells/Account:lost/own.json").await?;
         assert_eq!(owner.release_owner(cell, 1).await?, CasOutcome::Rejected);
+        assert!(owner.cas_owner(cell, CasGuard::Absent, 1).await.is_err());
         assert!(owner.read_owner(cell).await?.is_none());
-        assert!(owner.read_owner_for_claim(cell).await.is_err());
         Ok(())
     })
     .await
@@ -625,7 +703,9 @@ async fn ambiguous_claim_or_release_forces_the_next_release_to_read() -> anyhow:
         // The write landed, but the provider omitted the version token.
         store.omit_next_token.store(true, Ordering::SeqCst);
         assert!(matches!(
-            owner.cas_owner_classified(cell, CasGuard::Absent, 1).await,
+            owner
+                .claim_owner(cell, CasGuard::Absent, 1, std::future::ready(Ok(())))
+                .await,
             Err(LeaseCasError::Ambiguous(_))
         ));
         assert_eq!(store.take_requests(), (0, 1));
@@ -833,6 +913,23 @@ fn every_lease_request_runs_on_the_lease_thread() -> anyhow::Result<()> {
             .all(|name| name.as_deref() == Some(THREAD_NAME)),
         "{served_on:?}"
     );
+    fixture.close();
+    Ok(())
+}
+
+#[test]
+fn a_refused_renewal_ends_the_lease_that_peers_hear_of() -> anyhow::Result<()> {
+    let lease = LeaseRuntime::start()?;
+    let fixture = Fixture::new(Some(&lease))?;
+    fixture.prepare_lineage()?;
+    let told = || fixture.ownership.live.lease.lock().unwrap().is_some();
+    let renewed = fixture.renew()?;
+    assert!(matches!(renewed, Ok(Ok(LeaseCasOutcome::Applied { .. }))));
+    assert!(told());
+    // The guard expects no record, but there is one: another writer has won.
+    let refused = fixture.renew()?;
+    assert!(matches!(refused, Ok(Ok(LeaseCasOutcome::Rejected))));
+    assert!(!told());
     fixture.close();
     Ok(())
 }

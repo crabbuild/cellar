@@ -1068,9 +1068,9 @@ async fn prepare(
     let alarm_tx = tx.clone();
     let alarm_observer: crate::runtime::AlarmObserver = Arc::new(move |cell, alarm| {
         let _ = alarm_tx.send(Message::AlarmObserved {
+            covered: crate::wake_entry::covered(&cell, alarm),
             cell,
             alarm,
-            covered: false,
         });
     });
     let fleet_sample_ms = duration_ms(
