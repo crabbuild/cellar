@@ -600,7 +600,7 @@ impl Image {
             switch: None,
         }));
         let mut linker = Linker::<Shared>::new(&self.engine);
-        let store = Store::new(&self.engine, state.clone());
+        let store = Store::new(&self.engine, Shared::new(state.clone()));
         linker.define(&store, "env", "memory", memory.clone())?;
         if let Some(flags) = dirty {
             linker.define(&store, "cellar", "dirty", flags)?;
@@ -674,14 +674,10 @@ impl Image {
             "wasm_switch_to",
             move |mut c: Caller<'_, Shared>, (prev, next, new, dead): (i64, i64, i32, i32)| {
                 Box::new(async move {
+                    let globals = c.data().registers;
                     let mut regs = [Val::I64(0); 4];
-                    for (reg, name) in regs.iter_mut().zip(registers) {
-                        *reg = c
-                            .get_export(name)
-                            .unwrap()
-                            .into_global()
-                            .unwrap()
-                            .get(&mut c);
+                    for (reg, global) in regs.iter_mut().zip(globals.iter().flatten()) {
+                        *reg = global.get(&mut c);
                     }
                     {
                         let mut s = c.data().lock().unwrap();
@@ -707,12 +703,8 @@ impl Image {
                         let s = c.data().lock().unwrap();
                         (s.regs, s.prev)
                     };
-                    for (name, value) in registers.iter().zip(regs) {
-                        c.get_export(name)
-                            .unwrap()
-                            .into_global()
-                            .unwrap()
-                            .set(&mut c, value)?;
+                    for (global, value) in globals.iter().flatten().zip(regs) {
+                        global.set(&mut c, value)?;
                     }
                     Ok::<_, wasmtime::Error>(prev)
                 })
@@ -831,11 +823,29 @@ struct State {
     switch: Option<Switch>,
 }
 
-type Shared = Arc<Mutex<State>>;
+// Global handles belong to their Store. Only the CPU state and register
+// values cross a Linux task switch, never handles from a different task.
+struct Shared {
+    cpu: Arc<Mutex<State>>,
+    registers: [Option<wasmtime::Global>; 4],
+}
+
+impl Shared {
+    fn new(cpu: Arc<Mutex<State>>) -> Self {
+        Self {
+            cpu,
+            registers: [None; 4],
+        }
+    }
+
+    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, State>> {
+        self.cpu.lock()
+    }
+}
 
 fn task<'a>(
     pre: &'a wasmtime::InstancePre<Shared>,
-    state: Shared,
+    state: Arc<Mutex<State>>,
     fork: Option<(i64, i64)>,
     restore: Option<(SharedMemory, Arc<super::Checkpoint>)>,
     secondary: Option<(i64, bool)>,
@@ -851,7 +861,7 @@ fn task<'a>(
             .clone()
             .try_acquire_owned()
             .context("guest task limit")?;
-        let mut store = Store::new(pre.module().engine(), state.clone());
+        let mut store = Store::new(pre.module().engine(), Shared::new(state.clone()));
         store.set_epoch_deadline(1);
         store.epoch_deadline_callback(|c| {
             let mut state = c.data().lock().unwrap();
@@ -864,13 +874,16 @@ fn task<'a>(
             )
         });
         let linux = pre.instantiate_async(&mut store).await?;
+        // Resolve exports once per new task, before any guest entry point.
+        let mut globals = [None; 4];
+        for (slot, name) in globals.iter_mut().zip(registers) {
+            *slot = Some(linux.get_global(&store, name).context("missing register")?);
+        }
+        store.data_mut().registers = globals;
         if let Some(params) = fork {
             let regs = state.lock().unwrap().regs;
-            for (name, value) in registers.iter().zip(regs) {
-                linux
-                    .get_global(&mut store, name)
-                    .context("missing register")?
-                    .set(&mut store, value)?;
+            for (global, value) in globals.iter().flatten().zip(regs) {
+                global.set(&mut store, value)?;
             }
             linux
                 .get_typed_func::<(i64, i64), ()>(&mut store, "ret_from_fork")?
