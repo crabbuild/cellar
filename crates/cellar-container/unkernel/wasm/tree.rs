@@ -101,7 +101,17 @@ pub(super) fn build(mut files: Files, infer: bool) -> Result<Files> {
     Ok(files)
 }
 
-pub(super) fn create(files: &mut Files, dir: usize, name: &str, folder: bool) -> Reply<usize> {
+pub(super) fn symlink(target: String) -> Reply<File> {
+    if target.len() > 4095 {
+        return Err(36);
+    }
+    if target.is_empty() || target.contains('\0') {
+        return Err(EINVAL);
+    }
+    Ok(File::Symlink(target))
+}
+
+pub(super) fn create(files: &mut Files, dir: usize, name: &str, entry: File) -> Reply<usize> {
     let path = child(files, dir, name)?;
     if resolve(files, &path).is_ok() {
         return Err(17);
@@ -109,11 +119,14 @@ pub(super) fn create(files: &mut Files, dir: usize, name: &str, folder: bool) ->
     if files.len() >= 128 {
         return Err(28);
     }
-    let entry = if folder {
-        File::Directory
-    } else {
-        File::Private(Vec::new())
-    };
+    if let File::Symlink(target) = &entry {
+        let mut remaining = share::MAX.checked_sub(target.len()).ok_or(28u32)?;
+        for (_, file) in files.iter() {
+            remaining = remaining
+                .checked_sub(file.len().map_err(|_| 5u32)?)
+                .ok_or(28u32)?;
+        }
+    }
     files.push((path, entry));
     Ok(files.len())
 }
