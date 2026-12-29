@@ -102,8 +102,9 @@ Command deadlines include pipe backpressure and exclude setup and persistence.
 | Handle | Behavior |
 | --- | --- |
 | `Terminal::new(WindowSize::new(100, 30)?)` | Requests a Linux PTY with merged binary output. Use `resize_window` after opening. |
-| `session.console(ctx)` | Reads the latest 64 KiB and reports lost bytes. `write_input` queues up to 4 KiB for the system console. `resize` sets rows and columns. |
+| `session.console(ctx)` | Use `read` to poll or `next_output` to wait for the latest 64 KiB and loss count. `write_input` queues up to 4 KiB for the system console. `resize` sets rows and columns. |
 
+Managed processes accept Linux signal numbers 1–15 and 17–31 through `signal`.
 Input and resizing require `Config::allow_interactive_console()`. The base
 image runs a privileged guest shell on this device. Input may echo. Use a PTY
 for ordinary process interaction.

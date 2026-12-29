@@ -70,9 +70,32 @@ impl Terminal {
     }
 }
 
+pub(super) fn signal_name(number: u64) -> Option<&'static str> {
+    const NAMES: [&str; 32] = [
+        "", "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV",
+        "USR2", "PIPE", "ALRM", "TERM", "", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG",
+        "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "PWR", "SYS",
+    ];
+    NAMES
+        .get(usize::try_from(number).ok()?)
+        .copied()
+        .filter(|name| !name.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signal_numbers_follow_the_linux_guest() {
+        for n in [0, 16, 32, u64::MAX] {
+            assert!(signal_name(n).is_none());
+        }
+        assert_eq!(signal_name(10), Some("USR1"));
+        assert_eq!(signal_name(18), Some("CONT"));
+        assert_eq!(signal_name(19), Some("STOP"));
+        assert_eq!(signal_name(28), Some("WINCH"));
+    }
 
     #[test]
     fn terminal_options_bound_geometry_and_term() -> Result<()> {
