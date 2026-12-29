@@ -33,7 +33,13 @@ type Call<'a> = Caller<'a, State>;
 #[derive(Clone)]
 pub struct WasiProgram {
     pub(super) bytes: Arc<[u8]>,
-    prepared: InstancePre<State>,
+    plan: Plan,
+}
+
+#[derive(Clone)]
+enum Plan {
+    Command(InstancePre<State>),
+    Threads(super::threads::Program),
 }
 
 impl WasiProgram {
@@ -101,12 +107,35 @@ impl WasiProgram {
         let prepared = linker.instantiate_pre(&module)?;
         Ok(Self {
             bytes: bytes.into(),
-            prepared,
+            plan: Plan::Command(prepared),
+        })
+    }
+
+    /// Compile a bounded, cooperative WASI threads command. The main instance
+    /// and up to three children share at most 4 MiB. Only wasi.thread-spawn
+    /// and Preview 1 proc_exit are available. Blocking atomic waits, start
+    /// sections and active data segments are rejected at approval time.
+    pub fn compile_threaded(bytes: &[u8]) -> Result<Self> {
+        ensure!(
+            (8..=MAX_PROGRAM).contains(&bytes.len()),
+            "invalid WASI program length"
+        );
+        Ok(Self {
+            bytes: bytes.into(),
+            plan: Plan::Threads(super::threads::Program::compile(bytes)?),
         })
     }
 
     pub(super) async fn serve(&self, mut socket: impl Duplex + 'static) -> Result<u32> {
         let process = protocol::handshake(&mut socket, &self.bytes).await?;
+        let prepared = match &self.plan {
+            Plan::Command(prepared) => prepared,
+            Plan::Threads(program) => {
+                let code = program.run().await?;
+                protocol::exit(&mut socket, code).await?;
+                return Ok(code);
+            }
+        };
         let limits = StoreLimitsBuilder::new()
             .memory_size(MAX_MEMORY)
             .memories(1)
@@ -115,7 +144,7 @@ impl WasiProgram {
             .table_elements(8192)
             .build();
         let mut store = Store::new(
-            self.prepared.module().engine(),
+            prepared.module().engine(),
             State {
                 process,
                 socket: Box::new(socket),
@@ -127,7 +156,7 @@ impl WasiProgram {
         store.set_fuel(FUEL)?;
         store.fuel_async_yield_interval(Some(100_000))?;
         let result = async {
-            let instance = self.prepared.instantiate_async(&mut store).await?;
+            let instance = prepared.instantiate_async(&mut store).await?;
             instance
                 .get_typed_func::<(), ()>(&mut store, "_start")?
                 .call_async(&mut store, ())
