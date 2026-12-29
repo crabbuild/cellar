@@ -55,6 +55,8 @@ impl FieldStores {
                 self.base = self.top.take();
             }
             I32Store { memarg }
+            | I32Store8 { memarg }
+            | I64Store8 { memarg }
             | I32Store16 { memarg }
             | I64Store { memarg }
             | I64Store16 { memarg }
@@ -71,7 +73,11 @@ impl FieldStores {
                     })
                     .map(|local| (local, memarg.offset >> SHIFT));
                 let redundant = key.is_some() && key == self.previous;
-                self.previous = key;
+                // A byte store can consume an earlier pair, but its own
+                // one-byte flag cannot establish coverage of two pages.
+                if !redundant {
+                    self.previous = key.filter(|_| memarg.max_align != 0);
+                }
                 return redundant;
             }
             _ => *self = Self::default(),
@@ -282,7 +288,15 @@ pub(super) fn instrument(
             LocalSet(tmp).encode(&mut out);
         }
         LocalSet(slot).encode(&mut out);
-        let last = (1 << arg.max_align) - 1;
+        // The threads prefix identifies the atomic writes matched above.
+        // Unlike plain stores, even with an alignment hint, they trap on
+        // misalignment. Every successful atomic write fits in one page.
+        // Keep the original instruction (including its trap and ordering).
+        let last = if original[at] == 0xfe {
+            0
+        } else {
+            (1 << arg.max_align) - 1
+        };
         // Unaligned stores can span a page even with a natural alignment hint.
         // The second byte is always one, never clearing a previous mark.
         // At most two 4 KiB pages can be touched by a scalar store.
@@ -301,15 +315,18 @@ pub(super) fn instrument(
             // even an unaligned base can reach only those two flags. Fold the
             // pages into the flag store itself, leaving the original store intact.
             // A larger remainder could reach a third page. Keep the exact add then.
-            let fold = pair && (arg.offset & ((1 << SHIFT) - 1)) + (last as u64) < (1 << SHIFT);
-            let offset = (arg.offset as i32).wrapping_add(extra);
-            if !fold && offset != 0 {
-                I32Const(offset).encode(&mut out);
+            let offset = arg.offset + extra as u64;
+            let remainder = offset & ((1 << SHIFT) - 1);
+            // Exact marks also admit a folded displacement when the
+            // byte offset is a whole number of pages.
+            let fold = remainder == 0 || (pair && remainder + (last as u64) < (1 << SHIFT));
+            if !fold {
+                I32Const(offset as i32).encode(&mut out);
                 I32Add.encode(&mut out);
             }
             let flag = MemArg {
                 align: 0,
-                offset: if fold { arg.offset >> SHIFT } else { 0 },
+                offset: if fold { offset >> SHIFT } else { 0 },
                 target: MemArgTarget::Memory(1),
                 ordering: None,
             };
@@ -369,6 +386,43 @@ pub(super) fn write(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_byte_store_can_use_a_pair_but_cannot_seed_one() -> Result<()> {
+        use wasm_encoder::{Function, ValType};
+        let mut function = Function::new([(1, ValType::I32)]);
+        let mut mem = MemArg {
+            align: 0,
+            offset: 1,
+            target: MemArgTarget::Memory(0),
+            ordering: None,
+        };
+        for offset in [1, 2, 3, 4096, 4097] {
+            mem.offset = offset;
+            function.instruction(&LocalGet(0)).instruction(&I32Const(7));
+            if offset == 2 || offset == 4097 {
+                function.instruction(&I32Store(mem));
+            } else {
+                function.instruction(&I32Store8(mem));
+            }
+        }
+        function.instruction(&End);
+        let raw = function.into_raw_body();
+        let body = wasmparser::FunctionBody::new(wasmparser::BinaryReader::new(&raw, 0));
+        let mut fields = FieldStores::default();
+        let mut omitted = Vec::new();
+        for op in body.get_operators_reader()? {
+            let op = op?;
+            if fields.covered(&op) {
+                let Operator::I32Store8 { memarg } = op else {
+                    panic!("lost pair")
+                };
+                omitted.push(memarg.offset);
+            }
+        }
+        assert_eq!(omitted, [3]);
+        Ok(())
+    }
 
     #[test]
     fn full_scan_bounds_canonical_and_padded_atomic_waits() -> Result<()> {
