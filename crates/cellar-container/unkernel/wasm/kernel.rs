@@ -153,6 +153,17 @@ impl Image {
         Ok(self)
     }
 
+    pub(in crate::unkernel) fn fingerprint(&self) -> Result<&str> {
+        // The upstream KWSNAP1 ABI identifies the kernel by its trimmed linux_banner.
+        let banner = self
+            .initial
+            .iter()
+            .flat_map(|(_, bytes)| bytes.split(|b| *b == 0))
+            .find(|field| field.starts_with(b"Linux version ") && field.len() < 512)
+            .context("missing KWSNAP1 kernel banner")?;
+        Ok(std::str::from_utf8(banner)?.trim())
+    }
+
     pub(in crate::unkernel) fn checkpoints(&self) -> bool {
         !self.hardware || self.hardware_checkpoints
     }

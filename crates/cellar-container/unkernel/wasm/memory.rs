@@ -369,7 +369,19 @@ impl Memory {
         self.runs.iter().map(|(_, bytes)| bytes.len()).sum()
     }
 
-    fn chunks(&self) -> impl Iterator<Item = (usize, &[u8])> {
+    pub(in crate::unkernel) fn exchange(
+        size: usize,
+        pages: &[(usize, &[u8])],
+        account: Option<Account>,
+    ) -> Result<Self> {
+        let mut runs = Vec::new();
+        for &(start, page) in pages {
+            retain_pages(&mut runs, &account, start, page)?;
+        }
+        Ok(Self::new(size, runs, account))
+    }
+
+    pub(in crate::unkernel) fn chunks(&self) -> impl Iterator<Item = (usize, &[u8])> + Clone {
         self.runs.iter().flat_map(|(start, data)| {
             data.chunks(PAGE)
                 .enumerate()
