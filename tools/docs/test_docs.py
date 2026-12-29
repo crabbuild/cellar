@@ -91,7 +91,7 @@ class CratesIoReadmeTest(unittest.TestCase):
         with mock.patch.object(Path, 'read_text', autospec=True,
                                side_effect=lambda path, *_, **__: source if path == readme else 'version = "1.2.3"\n'):
             converted = build.crates_io_readme(readme)
-        pages, files = 'https://github.com/crabbuild/cellule', 'https://raw.githubusercontent.com/crabbuild/cellule/v1.2.3'
+        pages, files = 'https://github.com/crabbuild/cellar', 'https://raw.githubusercontent.com/crabbuild/cellar/v1.2.3'
         self.assertEqual(converted, (
             f'[guide]({pages}/blob/v1.2.3/docs/README.md#crates) [crate]({pages}/tree/v1.2.3/crates/cellule) '
             '[here](#hosting) [site](https://example.com/a)\n'

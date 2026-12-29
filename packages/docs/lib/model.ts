@@ -97,4 +97,4 @@ export type SearchEntry = {
 export function href(slug: string) {
   return slug ? "/docs/" + slug + "/" : "/docs/";
 }
-export const repo = "https://github.com/crabbuild/cellule";
+export const repo = "https://github.com/crabbuild/cellar";

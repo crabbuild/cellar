@@ -360,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "cellule-admin"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -384,7 +384,7 @@ dependencies = [
 
 [[package]]
 name = "cellule-axum"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "cellule-container"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "cellule-egress"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -496,7 +496,7 @@ dependencies = [
 
 [[package]]
 name = "cellule-guest"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -514,7 +514,7 @@ dependencies = [
 
 [[package]]
 name = "cellule-javascript"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -551,11 +551,11 @@ dependencies = [
 
 [[package]]
 name = "cellule-logic"
-version = "0.4.1"
+version = "0.5.0"
 
 [[package]]
 name = "cellule-ltx"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -579,7 +579,7 @@ dependencies = [
 
 [[package]]
 name = "cellule"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "cellule-native"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -728,7 +728,7 @@ dependencies = [
 
 [[package]]
 name = "cellule-python"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -766,7 +766,7 @@ dependencies = [
 
 [[package]]
 name = "cellule-raft"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "cellule-raft-proto",
@@ -780,7 +780,7 @@ dependencies = [
 
 [[package]]
 name = "cellule-raft-engine"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "byteorder",
  "crc32fast",

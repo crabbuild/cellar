@@ -107,5 +107,5 @@ $('export').addEventListener('click',()=>{const blob=new Blob([JSON.stringify({e
 for(const id of ['filter','metric','include-cold'])$(id).addEventListener('change',renderHistory);
 renderHistory();controls();
 if(identity.pending)message('An earlier action has an unconfirmed outcome. Retry its original identity before sending another write.');
-fetch('/api/info',{cache:'no-store'}).then(r=>r.json()).then(info=>{$('revision').textContent=info.revision;$('revision').href=`https://github.com/crabbuild/cellule/commit/${encodeURIComponent(info.revision)}`;}).catch(()=>{$('revision').textContent='Version unavailable';});
+fetch('/api/info',{cache:'no-store'}).then(r=>r.json()).then(info=>{$('revision').textContent=info.revision;$('revision').href=`https://github.com/crabbuild/cellar/commit/${encodeURIComponent(info.revision)}`;}).catch(()=>{$('revision').textContent='Version unavailable';});
 void run('read');

@@ -1,9 +1,9 @@
 # Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 [package]
-repository = "https://github.com/crabbuild/cellule"
+repository = "https://github.com/crabbuild/cellar"
 name = "cellule-native"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.94.1"
 license = "Apache-2.0"

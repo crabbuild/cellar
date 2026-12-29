@@ -6,9 +6,9 @@ Copy a live SQLite database to a replica, and restore it from there.
 
 The crate reads committed transactions from SQLite's write-ahead log (WAL) and writes
 them as LTX files. It runs inside your process. The
-[`cellule` host](https://github.com/crabbuild/cellule/blob/v0.4.1/crates/cellule/README.md) uses it to store and recover every cell.
+[`cellule` host](https://github.com/crabbuild/cellar/blob/v0.5.0/crates/cellule/README.md) uses it to store and recover every cell.
 
-![SQLite WAL capture produces L0 LTX segments; replica storage supports restoration or page-on-demand access.](https://raw.githubusercontent.com/crabbuild/cellule/v0.4.1/docs/diagrams/ltx-replication.svg)
+![SQLite WAL capture produces L0 LTX segments; replica storage supports restoration or page-on-demand access.](https://raw.githubusercontent.com/crabbuild/cellar/v0.5.0/docs/diagrams/ltx-replication.svg)
 
 ## Replicate and restore a database
 
@@ -32,7 +32,7 @@ that no commit leaves the WAL before it is captured.
 
 > [!IMPORTANT]
 > A captured file is a local copy, not a durability proof. The Cellule host adds
-> ownership, fencing and the [output gate](https://github.com/crabbuild/cellule/blob/v0.4.1/docs/06-storage-transactions.md#durability-and-external-side-effects)
+> ownership, fencing and the [output gate](https://github.com/crabbuild/cellar/blob/v0.5.0/docs/06-storage-transactions.md#durability-and-external-side-effects)
 > that hold a reply until its write is proven. If you use this crate alone, a commit
 > is safe only after `Replica::sync` returns.
 
@@ -40,21 +40,21 @@ that no commit leaves the WAL before it is captured.
 
 | You want to | Start with | Source |
 | --- | --- | --- |
-| Capture commits | `Db` | [db](https://github.com/crabbuild/cellule/blob/v0.4.1/crates/cellule-ltx/src/db/mod.rs), [wal.rs](https://github.com/crabbuild/cellule/blob/v0.4.1/crates/cellule-ltx/src/wal.rs) |
-| Copy captured files to a replica | `Replica` | [replica.rs](https://github.com/crabbuild/cellule/blob/v0.4.1/crates/cellule-ltx/src/replica.rs) |
-| Restore, up to a transaction if you like | `restore` | [replica.rs](https://github.com/crabbuild/cellule/blob/v0.4.1/crates/cellule-ltx/src/replica.rs) |
-| Store replicas somewhere new | `ReplicaClient` | [client](https://github.com/crabbuild/cellule/blob/v0.4.1/crates/cellule-ltx/src/client/mod.rs) |
-| Use a directory or an object store | `FileReplicaClient`, `ObjectStoreClient` | [file.rs](https://github.com/crabbuild/cellule/blob/v0.4.1/crates/cellule-ltx/src/client/file.rs), [object_store.rs](https://github.com/crabbuild/cellule/blob/v0.4.1/crates/cellule-ltx/src/client/object_store.rs) |
-| Merge a level into the next one | `ReplicaCompactor` | [replica_compactor.rs](https://github.com/crabbuild/cellule/blob/v0.4.1/crates/cellule-ltx/src/replica_compactor.rs) |
-| Merge any files that follow each other, up to a whole database | `FileMerge` | [merge.rs](https://github.com/crabbuild/cellule/blob/v0.4.1/crates/cellule-ltx/src/merge.rs) |
-| Open a database before it is fully downloaded | `paged`, `paged_vfs` | [paged.rs](https://github.com/crabbuild/cellule/blob/v0.4.1/crates/cellule-ltx/src/paged.rs), [paged_vfs.rs](https://github.com/crabbuild/cellule/blob/v0.4.1/crates/cellule-ltx/src/paged_vfs.rs) |
-| Pack the files of many cells into one object | `bundle` | [bundle.rs](https://github.com/crabbuild/cellule/blob/v0.4.1/crates/cellule-ltx/src/bundle.rs) |
-| Read or write the file format | `ltx` | [ltx.rs](https://github.com/crabbuild/cellule/blob/v0.4.1/crates/cellule-ltx/src/ltx.rs), [format reference](https://github.com/crabbuild/cellule/blob/v0.4.1/crates/cellule-ltx/reference/ltx-format.md) |
-| Build verified, immutable images for Raft | `GenerationStore` | [apply.rs](https://github.com/crabbuild/cellule/blob/v0.4.1/crates/cellule-ltx/src/apply.rs), [generation.rs](https://github.com/crabbuild/cellule/blob/v0.4.1/crates/cellule-ltx/src/generation.rs) |
-| Encode a full image with bounded memory | `stream_snapshot` | [stream_snapshot](https://github.com/crabbuild/cellule/blob/v0.4.1/crates/cellule-ltx/src/stream_snapshot/mod.rs) |
-| Supply a clock, files and blocking work | `LtxHost`, `FileSystem` | [host.rs](https://github.com/crabbuild/cellule/blob/v0.4.1/crates/cellule-ltx/src/host.rs) |
+| Capture commits | `Db` | [db](https://github.com/crabbuild/cellar/blob/v0.5.0/crates/cellule-ltx/src/db/mod.rs), [wal.rs](https://github.com/crabbuild/cellar/blob/v0.5.0/crates/cellule-ltx/src/wal.rs) |
+| Copy captured files to a replica | `Replica` | [replica.rs](https://github.com/crabbuild/cellar/blob/v0.5.0/crates/cellule-ltx/src/replica.rs) |
+| Restore, up to a transaction if you like | `restore` | [replica.rs](https://github.com/crabbuild/cellar/blob/v0.5.0/crates/cellule-ltx/src/replica.rs) |
+| Store replicas somewhere new | `ReplicaClient` | [client](https://github.com/crabbuild/cellar/blob/v0.5.0/crates/cellule-ltx/src/client/mod.rs) |
+| Use a directory or an object store | `FileReplicaClient`, `ObjectStoreClient` | [file.rs](https://github.com/crabbuild/cellar/blob/v0.5.0/crates/cellule-ltx/src/client/file.rs), [object_store.rs](https://github.com/crabbuild/cellar/blob/v0.5.0/crates/cellule-ltx/src/client/object_store.rs) |
+| Merge a level into the next one | `ReplicaCompactor` | [replica_compactor.rs](https://github.com/crabbuild/cellar/blob/v0.5.0/crates/cellule-ltx/src/replica_compactor.rs) |
+| Merge any files that follow each other, up to a whole database | `FileMerge` | [merge.rs](https://github.com/crabbuild/cellar/blob/v0.5.0/crates/cellule-ltx/src/merge.rs) |
+| Open a database before it is fully downloaded | `paged`, `paged_vfs` | [paged.rs](https://github.com/crabbuild/cellar/blob/v0.5.0/crates/cellule-ltx/src/paged.rs), [paged_vfs.rs](https://github.com/crabbuild/cellar/blob/v0.5.0/crates/cellule-ltx/src/paged_vfs.rs) |
+| Pack the files of many cells into one object | `bundle` | [bundle.rs](https://github.com/crabbuild/cellar/blob/v0.5.0/crates/cellule-ltx/src/bundle.rs) |
+| Read or write the file format | `ltx` | [ltx.rs](https://github.com/crabbuild/cellar/blob/v0.5.0/crates/cellule-ltx/src/ltx.rs), [format reference](https://github.com/crabbuild/cellar/blob/v0.5.0/crates/cellule-ltx/reference/ltx-format.md) |
+| Build verified, immutable images for Raft | `GenerationStore` | [apply.rs](https://github.com/crabbuild/cellar/blob/v0.5.0/crates/cellule-ltx/src/apply.rs), [generation.rs](https://github.com/crabbuild/cellar/blob/v0.5.0/crates/cellule-ltx/src/generation.rs) |
+| Encode a full image with bounded memory | `stream_snapshot` | [stream_snapshot](https://github.com/crabbuild/cellar/blob/v0.5.0/crates/cellule-ltx/src/stream_snapshot/mod.rs) |
+| Supply a clock, files and blocking work | `LtxHost`, `FileSystem` | [host.rs](https://github.com/crabbuild/cellar/blob/v0.5.0/crates/cellule-ltx/src/host.rs) |
 
-The `internal` module and the [extent store](https://github.com/crabbuild/cellule/blob/v0.4.1/crates/cellule-ltx/src/extent/mod.rs) behind it serve the
+The `internal` module and the [extent store](https://github.com/crabbuild/cellar/blob/v0.5.0/crates/cellule-ltx/src/extent/mod.rs) behind it serve the
 Cellule host. They have no compatibility guarantee.
 
 ## How history is stored
@@ -148,7 +148,7 @@ cargo check -p cellule-ltx --all-features --locked
 cargo test --locked -p cellule-ltx --test checkpoint_scheduling
 ```
 
-The tests live in [`tests/`](https://github.com/crabbuild/cellule/blob/v0.4.1/crates/cellule-ltx/tests/checkpoint_scheduling.rs), because the library test
+The tests live in [`tests/`](https://github.com/crabbuild/cellar/blob/v0.5.0/crates/cellule-ltx/tests/checkpoint_scheduling.rs), because the library test
 target is off. A change to capture or restore also needs the host's crash and recovery
 tests:
 
@@ -156,7 +156,7 @@ tests:
 cargo test -p cellule --test native_raft_ltx --locked -- --test-threads=1
 ```
 
-Read [testing and qualification](https://github.com/crabbuild/cellule/blob/v0.4.1/docs/19-testing-qualification.md) for the rest.
+Read [testing and qualification](https://github.com/crabbuild/cellar/blob/v0.5.0/docs/19-testing-qualification.md) for the rest.
 
 ## Provenance and attribution
 
@@ -184,5 +184,5 @@ Cellule omits Litestream's object-storage leaser. Cellule's own conditional owne
 record carries an epoch, and the LTX prefix includes that epoch. A second lease for
 replicas would compete with it.
 
-[LICENSE](https://github.com/crabbuild/cellule/blob/v0.4.1/crates/cellule-ltx/LICENSE) holds the Apache License, Version 2.0.
-[LICENSE.pierrec-lz4](https://github.com/crabbuild/cellule/blob/v0.4.1/crates/cellule-ltx/LICENSE.pierrec-lz4) holds the BSD 3-Clause License.
+[LICENSE](https://github.com/crabbuild/cellar/blob/v0.5.0/crates/cellule-ltx/LICENSE) holds the Apache License, Version 2.0.
+[LICENSE.pierrec-lz4](https://github.com/crabbuild/cellar/blob/v0.5.0/crates/cellule-ltx/LICENSE.pierrec-lz4) holds the BSD 3-Clause License.

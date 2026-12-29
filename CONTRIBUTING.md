@@ -11,7 +11,7 @@ Install [rustup](https://rustup.rs), native C/C++ build tools, Python 3.10 or la
 curl. The checkout pins its own Rust toolchain.
 
 ```sh
-git clone https://github.com/crabbuild/cellule.git
+git clone https://github.com/crabbuild/cellar.git cellule
 cd cellule
 cargo run -p cellule --bin cellule --locked -- \
   dev examples/native-counter/project.json
@@ -68,7 +68,7 @@ to its tests, including the fleet, container and fault campaigns.
   repository.
 
 Report a bug or propose a feature in an
-[issue](https://github.com/crabbuild/cellule/issues). For a design that spans several
+[issue](https://github.com/crabbuild/cellar/issues). For a design that spans several
 crates, open the issue before you write the code.
 
 Contributions are licensed under [Apache-2.0](LICENSE).

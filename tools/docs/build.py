@@ -16,7 +16,7 @@ from illustrations import illustrations, visual_catalog
 
 ROOT = Path(__file__).resolve().parents[2]
 DOCS = ROOT / "docs"
-REPOSITORY = 'crabbuild/cellule'
+REPOSITORY = 'crabbuild/cellar'
 COPYRIGHT = '<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->\n\n'
 
 # (file name, summary, readers). Titles come from each document's heading.

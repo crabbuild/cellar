@@ -13,7 +13,7 @@
 [package]
 edition = "2021"
 name = "cellule-raft"
-version = "0.4.1"
+version = "0.5.0"
 authors = ["The TiKV Project Developers"]
 description = "Cellule fork of raft-rs with host-seeded election randomness"
 homepage = "https://github.com/tikv/raft-rs"
@@ -30,7 +30,7 @@ categories = [
 ]
 license = "Apache-2.0"
 exclude = ["Cargo.toml.orig"]
-repository = "https://github.com/crabbuild/cellule"
+repository = "https://github.com/crabbuild/cellar"
 
 [lib]
 name = "raft"

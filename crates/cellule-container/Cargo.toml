@@ -2,12 +2,12 @@
 
 [package]
 name = "cellule-container"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.94.1"
 license = "Apache-2.0"
 readme = "README.crates.io.md"
-repository = "https://github.com/crabbuild/cellule"
+repository = "https://github.com/crabbuild/cellar"
 description = "Container and sandbox provider adapters for Cellule applications"
 
 [lib]

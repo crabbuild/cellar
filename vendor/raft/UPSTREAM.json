@@ -18,5 +18,5 @@
     "src/raw_node.rs"
   ],
   "cellule_package": "cellule-raft",
-  "cellule_version": "0.4.1"
+  "cellule_version": "0.5.0"
 }

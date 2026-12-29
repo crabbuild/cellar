@@ -10,9 +10,9 @@
 # this snapshot; it does not track an upstream branch. It serves cellule's RPO=0
 # durability goal for every cell write.
 [package]
-repository = "https://github.com/crabbuild/cellule"
+repository = "https://github.com/crabbuild/cellar"
 name = "cellule-ltx"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "In-process SQLite WAL replication to object storage (LTX format) for cellule."

@@ -56,20 +56,20 @@ axum = { version = "0.8.9", features = ["multipart"] }
 base64 = "0.22"
 bytes = "1"
 cc = "1.4.1"
-cellule = { path = "crates/cellule", version = "=0.4.1" }
+cellule = { path = "crates/cellule", version = "=0.5.0" }
 # Test-only dependency of the host; omit its version to break the publication cycle.
 cellule-admin = { path = "crates/cellule-admin" }
-cellule-axum = { path = "crates/cellule-axum", version = "=0.4.1" }
-cellule-logic = { path = "crates/cellule-logic", version = "=0.4.1" }
-cellule-ltx = { path = "crates/cellule-ltx", version = "=0.4.1" }
-cellule-native = { path = "crates/cellule-native", version = "=0.4.1" }
+cellule-axum = { path = "crates/cellule-axum", version = "=0.5.0" }
+cellule-logic = { path = "crates/cellule-logic", version = "=0.5.0" }
+cellule-ltx = { path = "crates/cellule-ltx", version = "=0.5.0" }
+cellule-native = { path = "crates/cellule-native", version = "=0.5.0" }
 # Shared test-only voter configuration; the native package remains engine-free.
 cellule-primitive-coverage = { path = "examples/primitive-coverage" }
-cellule-python = { path = "crates/cellule-python", version = "=0.4.1" }
-cellule-guest = { path = "crates/cellule-guest", version = "=0.4.1" }
-cellule-container = { path = "crates/cellule-container", version = "=0.4.1" }
-cellule-egress = { path = "crates/cellule-egress", version = "=0.4.1" }
-cellule-javascript = { path = "crates/cellule-javascript", version = "=0.4.1" }
+cellule-python = { path = "crates/cellule-python", version = "=0.5.0" }
+cellule-guest = { path = "crates/cellule-guest", version = "=0.5.0" }
+cellule-container = { path = "crates/cellule-container", version = "=0.5.0" }
+cellule-egress = { path = "crates/cellule-egress", version = "=0.5.0" }
+cellule-javascript = { path = "crates/cellule-javascript", version = "=0.5.0" }
 # Optional embedded adapter; never enabled by the Rust host itself.
 v8 = "=152.2.0"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
@@ -164,8 +164,8 @@ rand_10 = { package = "rand", version = "0.10", default-features = false }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring", "pem"] }
 # Direct paths keep the host adapters active for external SDK workspaces too;
 # workspace-only Cargo patches would be ignored by those consumers.
-raft = { package = "cellule-raft", path = "vendor/raft", version = "=0.4.1", default-features = false, features = ["protobuf-codec"] }
-raft-engine = { package = "cellule-raft-engine", path = "vendor/raft-engine", version = "=0.4.1", default-features = false }
+raft = { package = "cellule-raft", path = "vendor/raft", version = "=0.5.0", default-features = false, features = ["protobuf-codec"] }
+raft-engine = { package = "cellule-raft-engine", path = "vendor/raft-engine", version = "=0.5.0", default-features = false }
 protobuf = "=2.28.0"
 # Application RPC contracts; the Raft protobuf codec above remains independent.
 prost = "=0.14.4"
