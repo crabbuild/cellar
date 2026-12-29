@@ -2,6 +2,58 @@
 rule_files: [discovery.rules.yml]
 evaluation_interval: 15s
 tests:
+  # The observer is receiving packets but missing three local generations.
+  # Brief recovery resets the timer. Stale or inactive observers have separate alerts.
+  - interval: 15s
+    input_series:
+      - series: 'cellar_raft_discovery_eligible_peers{instance="partial"}'
+        values: '125x40'
+      - series: 'cellar_raft_discovery_observed_peers{instance="partial"}'
+        values: '122x10 125 122x12 125 122x14'
+      - series: 'cellar_raft_discovery_trust_fresh{instance="partial"}'
+        values: '1x37 0 1x1'
+      - series: 'cellar_raft_discovery_active{instance="partial"}'
+        values: '1x39 0'
+      - series: 'cellar_raft_discovery_recent_exchange{instance="partial"}'
+        values: '1x38 0 1'
+      - series: 'cellar_raft_discovery_eligible_peers{instance="paused"}'
+        values: '125x38'
+      - series: 'cellar_raft_discovery_observed_peers{instance="paused"}'
+        values: '0x38'
+      - series: 'cellar_raft_discovery_trust_fresh{instance="paused"}'
+        values: '1x38'
+      - series: 'cellar_raft_discovery_active{instance="paused"}'
+        values: '1x38'
+      - series: 'cellar_raft_discovery_recent_exchange{instance="paused"}'
+        values: '1x38'
+      - series: 'cellar_raft_discovery_targeted_only{instance="paused"}'
+        values: '1x38'
+    alert_rule_test:
+      - alertname: CellarDiscoveryCoverageGap
+        eval_time: 5m45s
+        exp_alerts: []
+      - alertname: CellarDiscoveryCoverageGap
+        eval_time: 6m
+        exp_alerts:
+          - exp_labels: {instance: partial, severity: warning}
+            exp_annotations:
+              summary: 3 local peers unobserved. Check published generations and verify endpoints directly.
+      - alertname: CellarDiscoveryCoverageGap
+        eval_time: 6m15s
+        exp_alerts: []
+      - alertname: CellarDiscoveryCoverageGap
+        eval_time: 9m15s
+        exp_alerts: []
+      - alertname: CellarDiscoveryCoverageGap
+        eval_time: 9m30s
+        exp_alerts: []
+    promql_expr_test:
+      - expr: ALERTS{alertname="CellarDiscoveryCoverageGap"}
+        eval_time: 9m45s
+        exp_samples: []
+      - expr: ALERTS{alertname="CellarDiscoveryCoverageGap"}
+        eval_time: 10m
+        exp_samples: []
   - interval: 15s
     input_series:
       - series: 'cellar_raft_discovery_targeted_only{instance="paused"}'

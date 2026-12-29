@@ -230,8 +230,8 @@ The [alerts](../../../tools/multi-raft/discovery.rules.yml) warn after three aut
 Rotations and resumes use slots but do not increase `automatic_renewals`.
 Recent exchange requires an accepted inbound frame within 30 seconds.
 
-The `targeted_only` gauge suppresses missing-exchange warnings. Stale trust and denied leaves still alert.
-Compare `proposed_refreshes_total` and `suppressed_refreshes_total` in observe-only mode.
+`CellarDiscoveryCoverageGap` warns after three minutes of incomplete local coverage despite recent traffic. Compare published generations and verify endpoints directly.
+`targeted_only` suppresses coverage and exchange warnings. Stale trust and denied leaves still alert.
 Test with `promtool test rules tools/multi-raft/discovery.rules.test.yml`.
 
 | Symptom | First action | Evidence to resume |

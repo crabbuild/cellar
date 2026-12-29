@@ -40,6 +40,17 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: Check credentials and listener reachability. Verify each quorum separately.
+      - alert: CellarDiscoveryCoverageGap
+        expr: |
+          (cellar_raft_discovery_eligible_peers - cellar_raft_discovery_observed_peers > 0)
+          and (cellar_raft_discovery_trust_fresh == 1)
+          and (cellar_raft_discovery_active == 1)
+          and (cellar_raft_discovery_recent_exchange == 1)
+          unless (cellar_raft_discovery_targeted_only == 1)
+        for: 3m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value }} local peers unobserved. Check published generations and verify endpoints directly."
       - alert: CellarDiscoveryRenewalPressure
         expr: |
           (
