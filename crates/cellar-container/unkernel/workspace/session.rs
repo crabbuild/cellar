@@ -126,8 +126,32 @@ impl ManagedSession {
         ctx: &Context,
         argv: impl IntoIterator<Item = impl Into<String>>,
     ) -> Result<GuestProcess> {
-        let job = Job::new(argv);
-        let command = job.prepare()?;
+        self.launch(ctx, Job::new(argv), None).await
+    }
+
+    /// Attach stdin and merged stdout/stderr to a guest xterm PTY. Window
+    /// dimensions are in character cells. Read the terminal through stdout.
+    pub async fn terminal(
+        &self,
+        ctx: &Context,
+        argv: impl IntoIterator<Item = impl Into<String>>,
+        rows: u16,
+        cols: u16,
+    ) -> Result<GuestProcess> {
+        ensure!(rows != 0 && cols != 0, Validation);
+        self.launch(ctx, Job::new(argv), Some((rows, cols))).await
+    }
+
+    async fn launch(
+        &self,
+        ctx: &Context,
+        job: Job,
+        terminal: Option<(u16, u16)>,
+    ) -> Result<GuestProcess> {
+        let mut command = job.prepare()?;
+        if let Some((rows, cols)) = terminal {
+            command["options"]["pty"] = serde_json::json!({"rows":rows, "cols":cols});
+        }
         let slot = self
             .0
             .slots
@@ -255,6 +279,22 @@ pub struct GuestProcess {
 }
 
 impl GuestProcess {
+    /// A PTY uses the guest line discipline. Closing stdin sends EOT.
+    pub fn is_terminal(&self) -> bool {
+        self.process.tty
+    }
+
+    /// Set the live window size. Only valid for a terminal process.
+    pub async fn resize(&self, ctx: &Context, rows: u16, cols: u16) -> Result<()> {
+        ensure!(self.is_terminal() && rows != 0 && cols != 0, Validation);
+        let size = serde_json::json!({"rows":rows,"cols":cols});
+        self.owner
+            .upgrade()
+            .context(WorkspaceFenced)?
+            .checked(ctx, self.process.resize(&size))
+            .await
+    }
+
     pub async fn write_stdin(&self, ctx: &Context, data: &[u8]) -> Result<()> {
         ensure!(data.len() <= CHUNK, Validation);
         self.owner
