@@ -119,32 +119,14 @@ impl Replica {
     }
 }
 
-impl Working {
-    pub async fn deliver(mut self, journal: &Journal) -> Result<Self> {
-        let Some(group) = journal.tail().last() else {
-            return Ok(self);
-        };
-        let Some(replica) = self.replica.as_ref() else {
-            return Ok(self);
-        };
-        if replica.worker.published == group.wal.end {
-            return Ok(self);
-        }
-        group.wal.validate(replica.worker.published)?;
-        let wal = group.wal.clone();
-        asyncrt::blocking(move || {
-            let data = self.data();
-            let timeline = self.db.cluster().timeline;
-            let replica = self
-                .replica
-                .as_mut()
-                .context("missing PostgreSQL standby")?;
-            replica.copy(&data, timeline, wal.end, Some(&wal))?;
-            anyhow::Ok(self)
-        })
-        .await?
+impl Replica {
+    pub(super) fn deliver(&mut self, data: &Path, timeline: u32, wal: &Wal) -> Result<()> {
+        wal.validate(self.worker.published)?;
+        self.copy(data, timeline, wal.end, Some(wal))
     }
+}
 
+impl Working {
     pub async fn start_backup(
         mut self,
         journal: &Journal,

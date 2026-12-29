@@ -10,9 +10,13 @@ pub const MAX_FRAME: usize = 8 * 1024 * 1024;
 /// a transport error, never a database refusal.
 pub fn send(writer: &mut impl Write, value: &impl Serialize) -> Result<()> {
     let bytes = serde_json::to_vec(value)?;
+    send_encoded(writer, &bytes)
+}
+
+pub(crate) fn send_encoded(writer: &mut impl Write, bytes: &[u8]) -> Result<()> {
     ensure!(bytes.len() <= MAX_FRAME, "PGlite frame too large");
     writer.write_all(&(bytes.len() as u32).to_be_bytes())?;
-    writer.write_all(&bytes)?;
+    writer.write_all(bytes)?;
     writer.flush()?;
     Ok(())
 }

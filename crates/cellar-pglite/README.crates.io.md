@@ -56,6 +56,25 @@ and PostgreSQL's text codecs. Timestamps with time zones render in UTC.
 
 A failed or lost response after submission can mean a write committed. Reconcile it before retrying.
 
+## Partition by tenant
+
+Bind two independent PGlite database IDs as `EAST` and `WEST` and apply
+the same schema to each. Route reads and writes by a stable numeric key.
+
+```rust
+use cellar::sdk::sql::postgres::{PostgresShards, Value};
+
+let tenants = PostgresShards::new(&context, &["EAST", "WEST"])?;
+let db = tenants.for_key(tenant_id);
+db.prepare("UPDATE accounts SET visits = visits + 1 WHERE tenant_id = $1")
+    .bind([Value::Int64(i64::try_from(tenant_id)?)])
+    .all(&context).await?;
+```
+
+The index is the key modulo the number of bindings. Changing the count
+or order requires migrating the affected data. Each shard has its own
+owner, disk reservation and recovery history. Transactions stay on one shard.
+
 ## Durability and limits
 
 ```mermaid
@@ -73,8 +92,9 @@ flowchart LR
 - One active owner serializes transactions. A group can share a storage
   publication. Each transaction retains its own commit outcome.
 - A conditional archive head selects the base and contiguous WAL. An
-  eligible fleet can prove a small WAL group earlier. The next transaction
-  waits for archive coverage. Losing a response requires reconciliation.
+  eligible fleet can prove a small WAL group earlier. One later group can
+  execute privately during publication. Its replies wait for the earlier
+  archive update and their own durability proof.
 - The default database budget is 12 GiB including indexes and catalogs.
   A 10 GiB heap needs additional room for indexes, bloat and growth.
   [StorageLimits](https://github.com/crabbuild/cellar/blob/v0.4.1/crates/cellar-pglite/limits.rs) also bounds retained WAL and reserves scratch
@@ -115,8 +135,13 @@ cellar sql postgres checkpoint reports-pg --bucket NAME
 cellar sql postgres snapshot reports-pg --bucket NAME
 ```
 
-Status includes admission, proof, replay, flushing, cache and recovery
-counters for the current activation. A snapshot with a standby creates
-a full parent on the first request and independent deltas thereafter.
+Status includes activation counters and `stages` with sample counts, total
+and maximum microseconds. Compare changes in totals and counts over the
+same interval. SQL, quota and commit times are inside helper time. Socket
+exchanges and WAL publications cover groups and can overlap.
+
+A standby receives confirmed WAL asynchronously. A snapshot drains the
+delivery queue, then creates a full parent on the first request and
+independent deltas thereafter.
 
 [Helper tests](https://github.com/crabbuild/cellar/blob/v0.4.1/crates/cellar-pglite/tests/native.rs) · [Owner recovery test](https://github.com/crabbuild/cellar/blob/v0.4.1/crates/cellar/tests/support/postgres_binding.rs)

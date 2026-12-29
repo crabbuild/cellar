@@ -113,7 +113,12 @@ async fn binding(ctx: Context, epoch: u64) -> Result<Output> {
     let db = ctx.sql("DB")?;
     assert_eq!(db.engine(), Engine::Pglite);
     assert!(db.exec(&ctx, "SELECT 1").await.is_err());
-    let pg = db.postgres()?;
+    use cellar::sdk::sql::postgres::PostgresShards;
+    assert!(PostgresShards::new(&ctx, &[]).is_err());
+    assert!(PostgresShards::new(&ctx, &["DB", "DB"]).is_err());
+    assert!(PostgresShards::new(&ctx, &["DB", "LEGACY"]).is_err());
+    let shards = PostgresShards::new(&ctx, &["DB"])?;
+    let pg = shards.for_key(45);
     if epoch == 1 {
         let result = pg
             .prepare("INSERT INTO things VALUES ($1,$2) RETURNING id")
@@ -316,6 +321,19 @@ async fn run_owner(store: Arc<dyn ObjectStore>, epoch: u64) -> Result<()> {
         );
         assert!(owner.await_durable(&cell, epoch, 2).await.is_err());
         exercise_owner(&owner, &cell).await?;
+        let status = maintenance(&owner, "status").await?;
+        let stages = &status["stages"];
+        assert_eq!(stages["archived_commits"], 1 + REQUESTS / 5);
+        assert_eq!(stages["issued"], REQUESTS + 1);
+        assert_eq!(stages["helper"]["samples"], REQUESTS + 1);
+        assert_eq!(
+            stages["capture"]["samples"],
+            stages["publication"]["samples"]
+        );
+        assert!(stages["quota_scans"]
+            .as_u64()
+            .is_some_and(|n| n > 0 && n < REQUESTS / 5));
+        assert!(stages["wal_bytes"].as_u64().is_some_and(|n| n > 0));
         recover_idle_owner(&owner, &cell).await?;
     }
     let history = operator(
@@ -455,6 +473,7 @@ async fn postgres_standby_delta_restore_and_subsequent_wal() -> Result<()> {
                     assert_eq!(metrics["incremental_snapshots"],round);
                     assert_eq!(metrics["restarts"],0);
                     assert_eq!(metrics["standby_lag_bytes"],0);
+                    assert!(metrics["stages"]["delivery"]["samples"].as_u64().is_some_and(|n| n > round));
                 }
                 exec("INSERT INTO s VALUES (10001,7,'tail')").await?;
             } else {
@@ -474,3 +493,128 @@ async fn postgres_standby_delta_restore_and_subsequent_wal() -> Result<()> {
 
 #[path = "postgres_qualification.rs"]
 mod qualification;
+
+#[allow(dead_code)]
+#[path = "proof_fault_gates.rs"]
+mod gates;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_pipeline_holds_later_results_until_the_first_proof() -> Result<()> {
+    pipeline_proof(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_pipeline_discards_later_results_on_failed_proof() -> Result<()> {
+    pipeline_proof(true).await
+}
+
+async fn pipeline_proof(fail: bool) -> Result<()> {
+    use cellar::asyncrt::{mono_ms, sleep};
+    use std::sync::atomic::Ordering;
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let run = domain
+        .run(async {
+            let root = tempfile::tempdir()?;
+            let gate = Arc::new(gates::Gate::default());
+            let store = Arc::new(gates::Store {
+                inner: Arc::new(InMemory::new()),
+                gate: gate.clone(),
+            });
+            let owner = runtime(root.path(), store, deployment(), 1)?;
+            let cell = cellar::engine_api::sql_cell_scope(IDENTITY);
+            owner
+                .restore_cell(
+                    &cell,
+                    &cellar_logic::RestoreSpec {
+                        epoch: 1,
+                        fresh: true,
+                        took_over: false,
+                        resume_local: false,
+                        prior: None,
+                    },
+                )
+                .await?;
+            owner.start_cell(cell.clone(), 1, true).await?;
+            owner.publish_cell(&cell, 1)?;
+            let sql = |s: &str| serde_json::to_vec(&json!({"engine":"pglite","exec":{"sql":s}}));
+            // Initialize the backend before the timed admission window.
+            let init = operator(&owner, sql("CREATE TABLE pipelined(k int PRIMARY KEY)")?).await?;
+            assert_eq!((init.status, init.write_position), (200, Some(1)));
+            let _release = gates::Release(gate.clone(), gate.clone());
+            gate.hold_and_drain().await;
+            let before = gate.entered.load(Ordering::Acquire);
+            let mut first = Box::pin(operator(&owner, sql("INSERT INTO pipelined VALUES(42)")?));
+            let deadline = mono_ms() + 5000;
+            // Queue the next request once the worker owns the first group.
+            // Waiting for the first fsync here can exhaust the admission
+            // window before the second transaction is even submitted.
+            while maintenance(&owner, "status").await?["stages"]["queue"]["samples"] == 1 {
+                assert!(futures_util::poll!(&mut first).is_pending());
+                anyhow::ensure!(
+                    mono_ms() < deadline,
+                    "worker did not take the first request"
+                );
+                sleep(Duration::from_millis(1)).await;
+            }
+            let mut second = Box::pin(operator(&owner, sql("SELECT k FROM pipelined")?));
+            loop {
+                assert!(futures_util::poll!(&mut first).is_pending());
+                if let std::task::Poll::Ready(result) = futures_util::poll!(&mut second) {
+                    let status = maintenance(&owner, "status").await?;
+                    anyhow::bail!(
+                        "second result before proof: {:?}, stages {status}",
+                        result.map(|r| r.status)
+                    );
+                }
+                let status = maintenance(&owner, "status").await?;
+                assert_eq!(status["archive_ticket"], 1);
+                if status["stages"]["issued"] == 3 && gate.entered.load(Ordering::Acquire) > before
+                {
+                    assert_eq!(status["stages"]["overlapped_groups"], 1);
+                    assert_eq!(status["stages"]["capture"]["samples"], 2);
+                    break;
+                }
+                anyhow::ensure!(
+                    mono_ms() < deadline,
+                    "second group did not execute while publication was held"
+                );
+                sleep(Duration::from_millis(1)).await;
+            }
+            if fail {
+                gate.fail();
+                assert!(first.await.is_err());
+                assert!(second.await.is_err());
+                gate.open();
+                let deadline = mono_ms() + 60_000;
+                loop {
+                    let status = maintenance(&owner, "status").await?;
+                    if status["restarts"] == 1 && status["fenced"] == false {
+                        assert_eq!(status["archive_ticket"], 1);
+                        break;
+                    }
+                    anyhow::ensure!(mono_ms() < deadline, "owner did not recover: {status}");
+                    sleep(Duration::from_millis(100)).await;
+                }
+                let check = operator(&owner, sql("SELECT k FROM pipelined")?).await?;
+                assert_eq!((check.status, check.write_position), (200, Some(2)));
+                let body: Value = serde_json::from_slice(&check.body)?;
+                assert_eq!(body["result"]["results"][0]["rows"], json!([]));
+            } else {
+                gate.open();
+                let a = first.await?;
+                let b = second.await?;
+                assert_eq!((a.status, b.status), (200, 200));
+                assert_eq!((a.write_position, b.write_position), (Some(2), Some(3)));
+                let body: Value = serde_json::from_slice(&b.body)?;
+                assert_eq!(body["result"]["results"][0]["rows"], json!([[42]]));
+                assert_eq!(owner.await_durable(&cell, 1, 3).await?.0, 3);
+            }
+            owner
+                .prepare_clean_reload(&[cellar_logic::PresenceCell { id: cell, epoch: 1 }])
+                .await?;
+            anyhow::Ok(())
+        })
+        .await;
+    domain.shutdown().await;
+    run?
+}

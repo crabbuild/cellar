@@ -6,15 +6,34 @@
 
 use crate::{native::Backend, protocol::Failure};
 use anyhow::{ensure, Context, Result};
-use cellar_pglite::{limits::StorageLimits, wal::Lsn};
+use cellar_pglite::{limits::StorageLimits, wal::Lsn, Timing};
+use std::time::Instant;
 
 pub(super) struct Budget {
     pub retained: Lsn,
-    pub limits: StorageLimits,
+    limits: StorageLimits,
+    pub timing: Timing,
+    upper_bytes: u64,
+    since_scan: u16,
 }
 
 impl Budget {
-    pub fn check_database(&self, db: &mut Backend) -> Result<()> {
+    pub fn new(retained: Lsn, limits: StorageLimits) -> Self {
+        Self {
+            retained,
+            limits,
+            timing: Timing::default(),
+            upper_bytes: u64::MAX,
+            since_scan: 0,
+        }
+    }
+
+    pub fn check_database(&mut self, db: &mut Backend) -> Result<()> {
+        // Discard growth only *before* the exact recount. Later changes,
+        // including COMMIT, rollback and maintenance, belong to the next interval.
+        self.upper_bytes = u64::MAX;
+        db.take_growth();
+        self.timing.full_scan = true;
         let bytes: u64 = db
             .text("SELECT pg_catalog.pg_database_size(pg_catalog.current_database())::text")?
             .parse()?;
@@ -39,11 +58,31 @@ impl Budget {
             }
             .into());
         }
+        self.upper_bytes = bytes;
+        self.since_scan = 0;
         Ok(())
     }
 
-    pub fn check_write(&self, db: &mut Backend) -> Result<()> {
-        self.check_database(db)?;
+    pub fn check_write(&mut self, db: &mut Backend, plain_dml: bool) -> Result<()> {
+        let start = Instant::now();
+        let result = self.check(db, plain_dml);
+        self.timing.quota_us += start.elapsed().as_micros() as u64;
+        result
+    }
+
+    fn check(&mut self, db: &mut Backend, plain_dml: bool) -> Result<()> {
+        // Only ordinary DML can reuse the relation inventory. Charge all
+        // extensions, even WAL and temporary files, and never credit a shrink.
+        // Recount before the limit, after schema changes or rollback, and
+        // periodically to retire accumulated overestimates.
+        self.upper_bytes = self.upper_bytes.saturating_add(db.take_growth());
+        self.since_scan = self.since_scan.saturating_add(1);
+        if !plain_dml
+            || self.since_scan >= 256
+            || self.upper_bytes.saturating_add(1024 * 1024) >= self.limits.database_bytes
+        {
+            self.check_database(db)?;
+        }
         let insert = db
             .text("SELECT pg_catalog.pg_current_wal_insert_lsn()::text")?
             .parse()?;

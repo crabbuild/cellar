@@ -102,6 +102,7 @@ impl Relation {
                 &Reply {
                     sequence: 0,
                     result: Outcome::Page { index },
+                    timing: Default::default(),
                 },
             )?;
             let mut bytes = vec![0; range.piece.bytes as usize];

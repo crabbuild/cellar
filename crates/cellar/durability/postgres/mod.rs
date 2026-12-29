@@ -8,6 +8,7 @@ mod admission;
 mod cache;
 mod capacity;
 mod collection;
+mod delivery;
 mod dispatch;
 mod fleet;
 mod flushing;
@@ -15,9 +16,11 @@ pub(crate) use fleet::{fold, PeerProof};
 #[cfg(test)]
 pub(crate) use fleet::{unarchived_transaction, verify_takeover};
 mod journal;
+mod latency;
 mod maintenance;
 mod operations;
 mod physical;
+mod pipeline;
 mod standby;
 mod supervision;
 
@@ -95,6 +98,7 @@ enum Work {
 
 struct Job {
     issued: bool,
+    queued_us: u64,
     permit: Permit,
     command: Command,
     deadline: u64,
@@ -135,7 +139,9 @@ impl Client {
 
     async fn submit(&self, command: Command, deadline: Option<u64>) -> Result<Answer> {
         self.proof.metrics.requests.fetch_add(1, Ordering::Relaxed);
+        let before = asyncrt::mono_us();
         let result = self.enqueue(command, deadline).await;
+        self.proof.metrics.stages.request.finish(before);
         if result
             .as_ref()
             .is_err_and(|e| e.is::<crate::engine_api::CellOverloaded>())
@@ -159,6 +165,7 @@ impl Client {
         let waiting = Arc::new(AtomicBool::new(true));
         let job = Job {
             issued: false,
+            queued_us: asyncrt::mono_us(),
             permit,
             command,
             deadline,
@@ -350,6 +357,7 @@ async fn serve(
     owner: &mut supervision::Owner,
     sync: mpsc::Sender<maintenance::Request>,
     pending: &mut Option<standby::Pending>,
+    delivery: &mut delivery::Delivery,
 ) -> Result<()> {
     let journal = &mut owner.journal;
     let queue = &mut owner.queue;
@@ -360,6 +368,7 @@ async fn serve(
     let mut retained = work.db.position().flushed;
     let mut checkpoint = retained;
     let mut flushing = flushing::Flushing::default();
+    let mut grouping = pipeline::Controller::default();
     loop {
         if let Some(task) = pending.take() {
             (work, *pending) = task.finish(work, journal, &proof.metrics, false).await?;
@@ -410,38 +419,19 @@ async fn serve(
         let Some(first) = first else {
             let now = asyncrt::mono_ms();
             if now.saturating_sub(last_probe) >= 1000 {
+                delivery.drain(&mut work).await?;
                 work = work.probe(proof.metrics.clone()).await?;
                 last_probe = now;
             }
             continue;
         };
-        // Group only the requests already waiting. A single writer never
-        // sleeps to fill a batch. Each query still has its own transaction.
-        let mut jobs = Vec::with_capacity(CAPACITY);
-        let mut barrier = None;
-        let mut control = None;
-        let mut item = Some(first);
-        while let Some(job) = item {
-            match job {
-                Work::Execute(job) => jobs.push(job),
-                Work::Control(request) => {
-                    control = Some(request);
-                    break;
-                }
-                Work::Drain(reply) => {
-                    barrier = Some(reply);
-                    break;
-                }
-            }
-            if jobs.len() >= CAPACITY {
-                break;
-            }
-            item = queue.try_recv().ok();
-        }
+        let mut batch = pipeline::Batch::default();
+        batch.ready(first, queue);
+        let mut jobs = std::mem::take(&mut batch.jobs);
         // A paged activation is read-only until a private complete base
         // exists. Do not let query queue timers expire inside hydration.
         if work.db.is_paged()
-            && (control.is_some()
+            && (batch.control.is_some()
                 || jobs.iter().any(|job| {
                     matches!(&job.command, Command::Script { .. })
                         || matches!(&job.command,Command::Query(q) if !q.read_only)
@@ -461,7 +451,7 @@ async fn serve(
                     live.push(job);
                 }
             }
-            if !live.is_empty() || control.is_some() {
+            if !live.is_empty() || batch.control.is_some() {
                 (work, _) = work.command(Command::Materialize).await?;
                 work = work.rebase(journal).await?;
                 checkpoint = work.base_end;
@@ -470,86 +460,130 @@ async fn serve(
             }
             jobs = live;
         }
-        let (next, mut replies, rebuild) = asyncrt::blocking(move || -> Result<_> {
-            let mut replies = Vec::with_capacity(jobs.len());
-            let mut rebuild = false;
-            let mut writable = None;
-            for Job {
-                issued,
-                permit,
-                command,
-                deadline,
-                waiting,
-                reply,
-            } in jobs
-            {
-                if !issued && (reply.is_closed() || !waiting.swap(false, Ordering::AcqRel)) {
-                    continue;
+        let mut executed;
+        (work, executed) = pipeline::execute(work, jobs, proof.metrics.clone()).await?;
+        let mut depth = 0;
+        loop {
+            let position = work.db.position();
+            let previous = proof.ticket.load(Ordering::Acquire);
+            if position.ticket <= previous {
+                executed.release();
+                if executed.rebuild {
+                    bail!("discarding PostgreSQL working files after quota rollback");
                 }
-                if rebuild || (!issued && asyncrt::mono_ms() >= deadline) {
-                    let _ = reply.send(Err(crate::engine_api::CellOverloaded.into()));
-                    continue;
-                }
-                let before = work.db.position().ticket;
-                let mutating = matches!(&command, Command::Script { .. })
-                    || matches!(&command, Command::Query(q) if !q.read_only);
-                if mutating && writable.is_none() {
-                    writable = Some(capacity::admit_write(work.root.path(), work.limits)?);
-                }
-                let result = if mutating && writable == Some(false) {
-                    Outcome::Refused {
-                        code: "53100".into(),
-                        message: "PostgreSQL free space floor reached".into(),
-                        rebuild: false,
-                    }
-                } else {
-                    work.db.call(command)?
-                };
-                rebuild = matches!(&result, Outcome::Refused { rebuild: true, .. });
-                let after = work.db.position().ticket;
-                let write = (before < after).then_some(after);
-                let observed = (write.is_none() && after > 0).then_some(after);
-                replies.push((
-                    permit,
-                    reply,
-                    Answer {
-                        result,
-                        write,
-                        observed,
-                    },
-                ));
+                break;
             }
-            Ok((work, replies, rebuild))
-        })
-        .await??;
-        work = next;
-        let position = work.db.position();
-        let mut release = || {
-            for (permit, reply, answer) in replies.drain(..) {
-                drop(permit);
-                let _ = reply.send(Ok(answer));
-            }
-        };
-        if position.ticket > proof.ticket.load(Ordering::Acquire) {
             let deadline = asyncrt::mono_ms()
                 .saturating_add(timeout.as_millis().try_into().unwrap_or(u64::MAX));
-            asyncrt::timeout_at(deadline, async {
-                let group = physical::capture_group(journal, &work).await?;
-                proof.prove(journal, group, deadline, &mut release).await
-            })
-            .await
-            .map_err(|_| anyhow!("PGlite proof timeout, outcome unknown"))??;
+            let stages = &proof.metrics.stages;
+            let start = asyncrt::mono_us();
+            let group = asyncrt::timeout_at(deadline, physical::capture_group(journal, &work))
+                .await
+                .context("PGlite capture timeout, outcome unknown")??;
+            stages.capture.finish(start);
+            let wal = group.wal.clone();
+            let standby = work.replica.is_some() || delivery.active();
+            let threshold =
+                work.limits.recovery_wal_bytes - if standby { work.limits.wal_bytes } else { 0 };
+            // Never execute across a lifecycle barrier, frozen snapshot,
+            // retention advance, checkpoint, or a quota-induced rebuild.
+            let overlap = !batch.bounded()
+                && !executed.rebuild
+                && pending.is_none()
+                && stop.is_empty()
+                && depth < CAPACITY
+                && !work.db.is_paged()
+                && position.flushed.0.saturating_sub(retained.0)
+                    < ADVANCE_BYTES.min(work.limits.wal_bytes / 4)
+                && position.flushed.0.saturating_sub(checkpoint.0) < CHECKPOINT_BYTES
+                && position.flushed.0.saturating_sub(work.base_end.0) < threshold;
+            let mut next = pipeline::Batch::default();
+            let mut ahead = None;
+            let total = executed.len();
+            let elapsed = executed.micros;
+            let rebuild = executed.rebuild;
+            {
+                let publish = async {
+                    let start = asyncrt::mono_us();
+                    asyncrt::timeout_at(
+                        deadline,
+                        proof.prove(journal, group, deadline, || executed.release()),
+                    )
+                    .await
+                    .context("PGlite proof timeout, outcome unknown")??;
+                    executed.release();
+                    stages
+                        .commits
+                        .fetch_add(position.ticket - previous, Ordering::Relaxed);
+                    stages
+                        .wal_bytes
+                        .fetch_add(wal.end.flushed.0 - wal.start.0, Ordering::Relaxed);
+                    anyhow::Ok(stages.publish.finish(start))
+                };
+                let target = grouping.target();
+                let mut publish = Box::pin(publish);
+                let completed = if overlap {
+                    asyncrt::select_biased! {
+                        "return a completed proof before collecting more SQL";
+                        result=&mut publish=>Some(result?),
+                        _=next.gather(queue,target)=>None,
+                    }
+                } else {
+                    Some(publish.as_mut().await?)
+                };
+                let duration = if let Some(duration) = completed {
+                    duration
+                } else if next.jobs.is_empty() || !stop.is_empty() {
+                    publish.await?
+                } else {
+                    stages.overlap.fetch_add(1, Ordering::Relaxed);
+                    let execution = pipeline::execute(
+                        work,
+                        std::mem::take(&mut next.jobs),
+                        proof.metrics.clone(),
+                    );
+                    // Both futures finish even when either one fails. The next
+                    // group is private until the previous archive CAS succeeds.
+                    let (published, result) = futures_util::future::join(publish, execution).await;
+                    let duration = published?;
+                    let (source, result) = result?;
+                    work = source;
+                    ahead = Some(result);
+                    duration
+                };
+                grouping.sample(elapsed, total, duration);
+            }
+            if standby {
+                delivery.enqueue(&mut work, &proof.metrics, wal).await?;
+            }
+            if rebuild {
+                bail!("discarding PostgreSQL working files after quota rollback");
+            }
+            if batch.bounded() {
+                break;
+            }
+            batch = next;
+            if let Some(result) = ahead {
+                executed = result;
+            } else if !batch.jobs.is_empty() && stop.is_empty() {
+                (work, executed) =
+                    pipeline::execute(work, std::mem::take(&mut batch.jobs), proof.metrics.clone())
+                        .await?;
+            } else {
+                for job in batch.jobs.drain(..) {
+                    let _ = job
+                        .reply
+                        .send(Err(anyhow!("PGlite activation closing before admission")));
+                }
+                break;
+            }
+            depth += 1;
         }
-        release();
-        if work.replica.is_some() {
-            work = work.deliver(journal).await?;
-        }
-        if rebuild {
-            bail!("discarding PostgreSQL working files after quota rollback");
-        }
-        if let Some(barrier) = barrier {
+        if let Some(barrier) = batch.barrier {
+            delivery.drain(&mut work).await?;
             let _ = barrier.send(());
         }
+        let control = batch.control;
         let durable = journal.end().context("missing PGlite boundary")?.flushed;
         let action = control.as_ref().map(|c| c.action);
         if work.db.is_paged() {
@@ -573,7 +607,7 @@ async fn serve(
             retained = durable;
             checkpoint = durable;
         }
-        let threshold = if work.replica.is_some() {
+        let threshold = if work.replica.is_some() || delivery.active() {
             work.limits.recovery_wal_bytes - work.limits.wal_bytes
         } else {
             work.limits.recovery_wal_bytes
@@ -581,6 +615,7 @@ async fn serve(
         if durable.0 - work.base_end.0 >= threshold
             || matches!(action, Some(operations::Action::Snapshot))
         {
+            delivery.drain(&mut work).await?;
             if work.replica.is_some() {
                 let (source, task) = work.start_backup(journal, control).await?;
                 work = source;
@@ -606,6 +641,7 @@ async fn serve(
             continue;
         }
         if durable.0 - retained.0 >= ADVANCE_BYTES.min(work.limits.wal_bytes / 4) {
+            delivery.drain(&mut work).await?;
             (work, _) = work.command(Command::Advance { through: durable }).await?;
             retained = durable;
             if let Err(mpsc::error::TrySendError::Closed(_)) =
@@ -638,6 +674,7 @@ async fn serve(
             .reply
             .send(Err(anyhow!("PGlite activation closing before admission")));
     }
+    delivery.drain(&mut work).await?;
     asyncrt::blocking(move || {
         drop(work.replica.take());
         let answer = work.db.call(Command::Shutdown);

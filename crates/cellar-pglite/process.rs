@@ -4,7 +4,7 @@
 //! executes these operations on the execution domain's blocking pool.
 
 use crate::limits::StorageLimits;
-use crate::{receive, send, wal::Cluster, Command, Outcome, Position, Reply, Request, PROTOCOL};
+use crate::{receive, wal::Cluster, Command, Outcome, Position, Reply, Request, PROTOCOL};
 use anyhow::{bail, ensure, Context, Result};
 use std::{
     io::{BufReader, BufWriter, Write},
@@ -27,6 +27,7 @@ fn read_reply(
         let Reply {
             sequence: 0,
             result: Outcome::Page { index },
+            ..
         } = reply
         else {
             return Ok(reply);
@@ -149,6 +150,7 @@ impl Session {
                         cluster,
                         position,
                     },
+                ..
             } = read_reply(&mut reader, &mut writer, pager.as_ref())?
             else {
                 bail!("incompatible PGlite helper handshake")
@@ -211,29 +213,77 @@ impl Session {
     /// Any lost reply or inconsistent boundary poisons the connection.
     /// Callers must fence the activation, never retry a dispatched mutation.
     pub fn call(&mut self, command: Command) -> Result<Outcome> {
+        Ok(self
+            .call_group(vec![command])?
+            .pop()
+            .context("empty helper reply")?
+            .result)
+    }
+
+    /// Send independent transactions together. A rebuild refusal terminates
+    /// the prefix. Later commands are known not to have entered the backend.
+    /// Any transport or sequence error fences the entire group.
+    pub fn call_group(&mut self, commands: Vec<Command>) -> Result<Vec<Reply>> {
         ensure!(self.usable, "PGlite session fenced");
+        ensure!(
+            (1..=crate::MAX_GROUP).contains(&commands.len()),
+            "invalid PGlite group size"
+        );
+        ensure!(
+            commands.len() == 1 || commands.iter().all(|c| matches!(c, Command::Query(_))),
+            "maintenance must be issued alone"
+        );
         if self.pager.is_some() {
             ensure!(
-                matches!(&command,Command::Query(q) if q.read_only)
-                    || matches!(
-                        &command,
-                        Command::Migrations | Command::Materialize | Command::Shutdown
-                    ),
+                commands.iter().all(|command| {
+                    matches!(command, Command::Query(q) if q.read_only)
+                        || matches!(
+                            command,
+                            Command::Migrations | Command::Materialize | Command::Shutdown
+                        )
+                }),
                 "PostgreSQL mutation requires a materialized base"
             );
         }
         self.usable = false;
-        self.sequence = self
-            .sequence
-            .checked_add(1)
-            .context("PGlite request sequence exhausted")?;
-        let write = matches!(&command, Command::Script { .. })
-            || matches!(&command,Command::Query(q) if !q.read_only);
-        // A full checkpoint can spend much longer in the kernel than an
-        // application statement, especially after a bulk load. Keep the
-        // ordinary request timeout independent of maintenance.
+        let requests = commands
+            .into_iter()
+            .enumerate()
+            .map(|(i, command)| {
+                let sequence = self
+                    .sequence
+                    .checked_add(1 + i as u64)
+                    .context("PGlite request sequence exhausted")?;
+                anyhow::Ok(Request { sequence, command })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // One bounded request and separately framed replies. Read all
+        // requests before the first reply so socket buffers cannot deadlock.
+        let mut answers = Vec::with_capacity(requests.len());
+        self.exchange(&requests, &mut answers)?;
+        self.usable = !matches!(
+            answers.last().map(|a| &a.result),
+            Some(Outcome::Closed | Outcome::Refused { rebuild: true, .. })
+        );
+        Ok(answers)
+    }
+
+    fn exchange(&mut self, requests: &[Request], answers: &mut Vec<Reply>) -> Result<()> {
+        let bytes = serde_json::to_vec(requests)?;
+        if bytes.len() > crate::MAX_FRAME && requests.len() > 1 {
+            drop(bytes);
+            let (left, right) = requests.split_at(requests.len() / 2);
+            self.exchange(left, answers)?;
+            if !matches!(
+                answers.last().map(|a| &a.result),
+                Some(Outcome::Refused { rebuild: true, .. })
+            ) {
+                self.exchange(right, answers)?;
+            }
+            return Ok(());
+        }
         let maintenance = matches!(
-            command,
+            requests[0].command,
             Command::Checkpoint | Command::StartBackup | Command::FinishBackup | Command::Shutdown
         );
         if maintenance {
@@ -241,21 +291,33 @@ impl Session {
                 .get_ref()
                 .set_read_timeout(Some(Duration::from_secs(120)))?;
         }
-        let request = Request {
-            sequence: self.sequence,
-            command,
-        };
-        send(&mut self.writer, &request)?;
-        let reply: Reply = read_reply(&mut self.reader, &mut self.writer, self.pager.as_ref())
-            .context("PGlite lost reply, commit outcome unknown")?;
-        // A terminal reply can race the backend closing its socket.
-        // There is no next request whose timeout needs to be restored.
-        if maintenance && !matches!(request.command, Command::Shutdown) {
+        crate::frame::send_encoded(&mut self.writer, &bytes)?;
+        for request in requests {
+            let reply = read_reply(&mut self.reader, &mut self.writer, self.pager.as_ref())
+                .context("PGlite lost reply, commit outcome unknown")?;
+            ensure!(
+                reply.sequence == request.sequence,
+                "mismatched PGlite reply"
+            );
+            self.validate(request, &reply)?;
+            self.sequence = request.sequence;
+            let stop = matches!(reply.result, Outcome::Refused { rebuild: true, .. });
+            answers.push(reply);
+            if stop {
+                break;
+            }
+        }
+        if maintenance && !matches!(requests[0].command, Command::Shutdown) {
             self.reader
                 .get_ref()
                 .set_read_timeout(Some(Duration::from_secs(15)))?;
         }
-        ensure!(reply.sequence == self.sequence, "mismatched PGlite reply");
+        Ok(())
+    }
+
+    fn validate(&mut self, request: &Request, reply: &Reply) -> Result<()> {
+        let write = matches!(&request.command, Command::Script { .. })
+            || matches!(&request.command,Command::Query(q) if !q.read_only);
         match (&request.command, &reply.result) {
             (Command::Query(_) | Command::Script { .. }, Outcome::Applied { position, .. }) => {
                 let prev = self.position;
@@ -285,10 +347,7 @@ impl Session {
                     "PGlite retention did not reach the requested boundary"
                 );
             }
-            (Command::Query(_) | Command::Script { .. }, Outcome::Refused { rebuild, .. }) => {
-                self.usable = !*rebuild;
-                return Ok(reply.result);
-            }
+            (Command::Query(_) | Command::Script { .. }, Outcome::Refused { .. }) => {}
             (
                 Command::FlushBuffers { pages, .. },
                 Outcome::Flushed {
@@ -307,11 +366,10 @@ impl Session {
             (Command::Migrations, Outcome::History(_))
             | (Command::StartBackup, Outcome::BackupStarted { .. })
             | (Command::Checkpoint, Outcome::Checkpointed) => {}
-            (Command::Shutdown, Outcome::Closed) => return Ok(Outcome::Closed),
+            (Command::Shutdown, Outcome::Closed) => {}
             _ => bail!("unexpected PGlite response"),
         }
-        self.usable = true;
-        Ok(reply.result)
+        Ok(())
     }
 }
 

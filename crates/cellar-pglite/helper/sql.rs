@@ -14,7 +14,7 @@ use sqlparser::{
     parser::Parser,
 };
 
-fn validate(sql: &str, read_only: bool) -> Result<()> {
+fn validate(sql: &str, read_only: bool) -> Result<bool> {
     ensure!(sql.len() <= MAX_SQL_BYTES, "SQL statement too large");
     let parsed = Parser::parse_sql(&PostgreSqlDialect {}, sql)
         .map_err(|_| anyhow::anyhow!("unsupported or invalid PostgreSQL syntax"))?;
@@ -60,7 +60,10 @@ fn validate(sql: &str, read_only: bool) -> Result<()> {
         allowed,
         "PostgreSQL statement not permitted in this operation"
     );
-    Ok(())
+    Ok(matches!(
+        statement,
+        Ast::Insert(_) | Ast::Update(_) | Ast::Delete(_) | Ast::Merge(_)
+    ))
 }
 
 pub fn bootstrap(db: &mut Backend) -> Result<()> {
@@ -126,13 +129,14 @@ pub fn verify_role(db: &mut Backend) -> Result<()> {
     Ok(())
 }
 
-fn run(db: &mut Backend, q: &Query, migration: Option<String>) -> Result<Vec<ResultSet>> {
+fn run(db: &mut Backend, q: &Query, migration: Option<String>) -> Result<(Vec<ResultSet>, bool)> {
     ensure!(
         (1..=MAX_STATEMENTS).contains(&q.statements.len()),
         "invalid PostgreSQL batch size"
     );
+    let mut plain_dml = migration.is_none();
     for stmt in &q.statements {
-        validate(&stmt.sql, q.read_only)?;
+        plain_dml &= validate(&stmt.sql, q.read_only)?;
     }
     restrict(db)?;
     let mut results = Vec::new();
@@ -166,30 +170,34 @@ fn run(db: &mut Backend, q: &Query, migration: Option<String>) -> Result<Vec<Res
         }
         db.control("UPDATE cellar_private.boundary SET ticket=ticket+1")?;
     }
-    Ok(results)
+    Ok((results, plain_dml))
 }
 
 /// Once COMMIT has been submitted, errors propagate out of the process.
 /// Only a confirmed rollback is safe to report as a refusal.
 pub fn transaction(
     db: &mut Backend,
-    budget: &Budget,
+    budget: &mut Budget,
     q: Query,
     migration: Option<String>,
 ) -> Result<Outcome> {
+    let start = std::time::Instant::now();
     db.control(if q.read_only {
         "BEGIN READ ONLY"
     } else {
         "BEGIN"
     })?;
-    let result = run(db, &q, migration).and_then(|results| {
+    let result = run(db, &q, migration);
+    budget.timing.sql_us = start.elapsed().as_micros() as u64;
+    let result = result.and_then(|(results, plain_dml)| {
         if !q.read_only {
-            budget.check_write(db)?;
+            budget.check_write(db, plain_dml)?;
         }
         Ok(results)
     });
     match result {
         Ok(results) => {
+            let start = std::time::Instant::now();
             ensure!(
                 db.control("COMMIT")?.command == "COMMIT",
                 "unexpected commit response"
@@ -198,6 +206,7 @@ pub fn transaction(
             if !q.read_only {
                 budget.check_flush(position.flushed)?;
             }
+            budget.timing.commit_us = start.elapsed().as_micros() as u64;
             Ok(Outcome::Applied { position, results })
         }
         Err(e) => {
@@ -212,7 +221,7 @@ pub fn transaction(
             // PostgreSQL can retain uncommitted WAL, or empty relation
             // pages, even after a confirmed rollback. Fence that working
             // copy so another transaction cannot carry it into the archive.
-            let rebuild = !q.read_only && budget.check_write(db).is_err();
+            let rebuild = !q.read_only && budget.check_write(db, false).is_err();
             Ok(Outcome::Refused {
                 rebuild,
                 code,
@@ -273,7 +282,7 @@ fn split_script(source: &str) -> Result<Vec<Statement>> {
 
 pub fn script(
     db: &mut Backend,
-    budget: &Budget,
+    budget: &mut Budget,
     migration: Option<String>,
     source: &str,
 ) -> Result<Outcome> {

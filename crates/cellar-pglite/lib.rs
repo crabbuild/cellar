@@ -15,6 +15,8 @@ use wal::{Cluster, Lsn};
 
 /// Handshake revision for this private process boundary.
 pub const PROTOCOL: u32 = 1;
+/// Independent transactions in one private socket request.
+pub const MAX_GROUP: usize = 8;
 pub const MAX_STATEMENTS: usize = 128;
 pub const MAX_SQL_BYTES: usize = 256 * 1024;
 pub const MAX_PARAMS: usize = 1024;
@@ -81,6 +83,18 @@ pub struct Request {
 pub struct Reply {
     pub sequence: u64,
     pub result: Outcome,
+    pub timing: Timing,
+}
+
+/// Per-command helper time. The host measures queueing and replication separately.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Timing {
+    pub helper_us: u64,
+    pub sql_us: u64,
+    pub quota_us: u64,
+    pub commit_us: u64,
+    pub full_scan: bool,
 }
 
 /// A position identifies a validated transaction boundary, not proof of replication.

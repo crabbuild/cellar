@@ -176,8 +176,8 @@ impl Proof {
         self.changed.notify_waiters();
     }
 
-    /// The owner never runs another statement until the archive catches
-    /// up. A peer win can release this batch early but cannot move the
+    /// A later group may execute privately, but cannot publish or release
+    /// until this archive CAS wins. A peer proof alone cannot move the
     /// physical slot, satisfy a drain, or allow the log epoch to seal.
     pub(super) async fn prove(
         &self,

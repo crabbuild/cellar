@@ -223,16 +223,14 @@ fn serve(root: &Path, create: bool, lazy: bool, limits: StorageLimits) -> Result
         sql::bootstrap(&mut db)?;
     }
     sql::verify_role(&mut db)?;
-    let mut budget = Budget {
-        retained: reserve(&mut db)?,
-        limits,
-    };
+    let mut budget = Budget::new(reserve(&mut db)?, limits);
     budget.check_database(&mut db)?;
     let position = position(&mut db)?;
     send(
         &mut output,
         &Reply {
             sequence: 0,
+            timing: Default::default(),
             result: Outcome::Ready {
                 protocol: PROTOCOL,
                 cluster,
@@ -241,23 +239,61 @@ fn serve(root: &Path, create: bool, lazy: bool, limits: StorageLimits) -> Result
         },
     )?;
     let mut backup = None;
-    for sequence in 1..=u64::MAX {
-        let request: Request = receive(&mut input)?;
+    let mut sequence = 0u64;
+    loop {
+        let requests: Vec<Request> = receive(&mut input)?;
         ensure!(
-            request.sequence == sequence,
-            "unexpected PGlite request sequence"
+            (1..=cellar_pglite::MAX_GROUP).contains(&requests.len()),
+            "invalid helper group"
         );
-        let result = dispatch(&mut db, &mut budget, request.command, &mut backup)?;
-        if matches!(result, Outcome::Closed) {
-            db.close()?;
-            env::set_current_dir(root)?;
-            fs::remove_dir_all(runtime)?;
-            send(&mut output, &Reply { sequence, result })?;
-            return Ok(());
+        ensure!(
+            requests.len() == 1
+                || requests
+                    .iter()
+                    .all(|r| matches!(r.command, Command::Query(_))),
+            "grouped control request"
+        );
+        for request in requests {
+            sequence = sequence
+                .checked_add(1)
+                .context("PGlite request sequence exhausted")?;
+            ensure!(
+                request.sequence == sequence,
+                "unexpected PGlite request sequence"
+            );
+            let start = std::time::Instant::now();
+            budget.timing = Default::default();
+            let result = dispatch(&mut db, &mut budget, request.command, &mut backup)?;
+            let closed = matches!(result, Outcome::Closed);
+            let stop = matches!(result, Outcome::Refused { rebuild: true, .. });
+            if closed {
+                db.close()?;
+                env::set_current_dir(root)?;
+                fs::remove_dir_all(runtime)?;
+                return send(
+                    &mut output,
+                    &Reply {
+                        sequence,
+                        result,
+                        timing: budget.timing,
+                    },
+                );
+            }
+            let mut timing = budget.timing;
+            timing.helper_us = start.elapsed().as_micros() as u64;
+            send(
+                &mut output,
+                &Reply {
+                    sequence,
+                    result,
+                    timing,
+                },
+            )?;
+            if stop {
+                return Ok(());
+            }
         }
-        send(&mut output, &Reply { sequence, result })?;
     }
-    bail!("PGlite request sequence exhausted")
 }
 
 fn main() -> Result<()> {

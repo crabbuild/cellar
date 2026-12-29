@@ -114,3 +114,66 @@ impl PreparedStatement {
         Ok(next.all(context).await?.rows.into_iter().next())
     }
 }
+
+/// Fixed, ordered set of independently owned PostgreSQL databases. Callers
+/// must keep binding order and count stable until they migrate existing data.
+/// Transactions and read-after-write guarantees apply within one shard.
+#[derive(Clone, Debug)]
+pub struct PostgresShards {
+    databases: Vec<Postgres>,
+}
+
+impl PostgresShards {
+    /// Resolve each binding eagerly. Aliases of the same database are rejected.
+    pub fn new(context: &Context, bindings: &[&str]) -> Result<Self> {
+        let databases = bindings
+            .iter()
+            .map(|name| context.sql(name).map_err(error)?.postgres())
+            .collect::<Result<Vec<_>>>()?;
+        Self::from_databases(databases)
+    }
+
+    fn from_databases(databases: Vec<Postgres>) -> Result<Self> {
+        let mut seen = std::collections::BTreeSet::new();
+        if databases.is_empty() || databases.iter().any(|db| !seen.insert(db.0.identity())) {
+            return Err(Error::new(
+                "SQL_ERROR",
+                "PostgreSQL shards require distinct database identities",
+            ));
+        }
+        Ok(Self { databases })
+    }
+
+    /// Route every operation for this key to the same database by key modulo
+    /// shard count. Choose a well-distributed tenant or partition key.
+    pub fn for_key(&self, key: u64) -> &Postgres {
+        &self.databases[(key % self.databases.len() as u64) as usize]
+    }
+
+    /// Visit each independently owned database in configuration order.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &Postgres> {
+        self.databases.iter()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shard_keys_are_stable_and_aliases_are_refused() {
+        let named = |id: &str| {
+            Postgres(Database {
+                engine: Engine::Pglite,
+                identity: id.into(),
+            })
+        };
+        assert!(PostgresShards::from_databases(vec![]).is_err());
+        assert!(PostgresShards::from_databases(vec![named("a"), named("a")]).is_err());
+        let shards = PostgresShards::from_databases(vec![named("a"), named("b")]).unwrap();
+        assert_eq!(shards.for_key(0).0.identity(), "a");
+        assert_eq!(shards.for_key(2).0.identity(), "a");
+        assert_eq!(shards.for_key(u64::MAX).0.identity(), "b");
+        assert_eq!(shards.iter().len(), 2);
+    }
+}

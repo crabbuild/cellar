@@ -529,3 +529,72 @@ fn sparse_restore_fetches_verified_chunks_and_fences_a_bad_fault() -> Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn grouped_queries_have_independent_tickets_refusals_and_limits() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut db = Session::init(binary(), root.path())?;
+    assert!(db.call_group(vec![]).is_err());
+    assert!(db
+        .call_group(vec![Command::Checkpoint, query(&["SELECT 1"], true)])
+        .is_err());
+    let result = db.call_group(vec![
+        query(&["CREATE TABLE ledger(k integer primary key)"], false),
+        query(&["INSERT INTO ledger VALUES (1)"], false),
+        query(&["INSERT INTO ledger VALUES (1)"], false),
+        query(&["SELECT k FROM ledger"], true),
+        query(&["INSERT INTO ledger VALUES (2)"], false),
+    ])?;
+    assert_eq!(result.len(), 5);
+    assert!(result[0].timing.full_scan);
+    assert!(!result[1].timing.full_scan);
+    assert!(result[2].timing.full_scan);
+    assert!(matches!(&result[2].result,Outcome::Refused{code,rebuild:false,..} if code=="23505"));
+    for (i, expected) in [(0, 1), (1, 2), (3, 2), (4, 3)] {
+        let Outcome::Applied { position, results } = &result[i].result else {
+            bail!("grouped command failed: {:?}", result[i])
+        };
+        assert_eq!(position.ticket, expected);
+        if i == 3 {
+            assert_eq!(results[0].rows, vec![vec![Value::Int32(1)]]);
+        }
+    }
+    assert_eq!(db.position().ticket, 3);
+    assert!(matches!(db.call(Command::Shutdown)?, Outcome::Closed));
+    Ok(())
+}
+
+#[test]
+fn incremental_accounting_catches_growth_across_small_writes() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let limits = cellar_pglite::limits::StorageLimits {
+        database_bytes: 16 << 20,
+        ..Default::default()
+    };
+    let mut db = Session::init_with_limits(binary(), root.path(), limits)?;
+    let mut inserted = 0;
+    assert!(matches!(
+        db.call(query(&["CREATE TABLE bulk(payload text)"], false))?,
+        Outcome::Applied { .. }
+    ));
+    for _ in 0..128 {
+        let reply = db.call_group(vec![query(
+            &["INSERT INTO bulk SELECT repeat('x',1024) FROM generate_series(1,128)"],
+            false,
+        )])?;
+        match &reply[0].result {
+            Outcome::Applied { .. } => {
+                inserted += 128;
+            }
+            Outcome::Refused { code, message, .. } => {
+                assert_eq!(code, "53100");
+                assert!(message.contains("database quota"));
+                assert!(inserted > 0 && inserted * 1024 < limits.database_bytes);
+                assert!(reply[0].timing.full_scan);
+                return Ok(());
+            }
+            out => bail!("unexpected result {out:?}"),
+        }
+    }
+    bail!("small inserts crossed database quota")
+}

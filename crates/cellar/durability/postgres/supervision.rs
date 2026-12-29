@@ -105,15 +105,18 @@ impl Owner {
                 requests,
             ))?;
             let mut pending = None;
-            let result = serve(work, &mut self, kick, &mut pending).await;
+            let mut delivery = super::delivery::Delivery::default();
+            let result = serve(work, &mut self, kick, &mut pending, &mut delivery).await;
             self.proof.fence();
             self.refuse_waiters();
+            delivery.discard().await;
             if let Some(task) = pending {
                 task.discard().await;
             }
             // The sync task holds a pin on the old cluster. Always join
             // before reusing the reservation for another private directory.
             let maintenance = sync.await?;
+            tracing::debug!(stages=%self.proof.metrics.stages.snapshot(), "PostgreSQL owner stage totals");
             let Err(error) = result else {
                 return maintenance;
             };

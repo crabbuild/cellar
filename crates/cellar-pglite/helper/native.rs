@@ -17,6 +17,8 @@ use std::{
 };
 
 unsafe extern "C" {
+    fn cellar_take_growth() -> u64;
+
     fn cellar_flush_buffers(limit: c_int, budget_us: c_int, remaining: *mut c_int) -> c_int;
 }
 
@@ -217,6 +219,12 @@ impl Backend {
         let io = IO.with(|io| io.take());
         ensure!(!io.overflow, "PostgreSQL result exceeds byte limit");
         Ok(io.output)
+    }
+
+    pub fn take_growth(&mut self) -> u64 {
+        // SAFETY: only the private backend thread enters this counter. It
+        // exchanges a scalar between commands and keeps no Rust references.
+        unsafe { cellar_take_growth() }
     }
 
     pub fn flush_buffers(&mut self, pages: u16, budget_us: u16) -> Result<(u16, u16)> {

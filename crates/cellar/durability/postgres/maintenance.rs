@@ -85,17 +85,20 @@ pub(super) async fn run(
             let host = fs.clone();
             let pressure = queue.clone();
             let guard = root.clone();
+            let telemetry = metrics.clone();
             let slow = asyncrt::try_blocking(move || -> io::Result<bool> {
                 let _private_dir = guard;
                 let started = asyncrt::mono_ms();
                 if !pressure.may_sync(started) {
                     return Ok(false);
                 }
+                let before = asyncrt::mono_us();
                 match host.sync_all(&file) {
                     Ok(()) => {}
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e),
                 }
+                telemetry.stages.sync.finish(before);
                 Ok(asyncrt::mono_ms().saturating_sub(started) >= 2)
             })?
             .await??;

@@ -66,6 +66,11 @@ a storage publication. PostgreSQL enforces read-only transactions. Application
 SQL runs under a restricted role with a statement allowlist. Transaction
 control, session changes, unlogged tables and extensions are unsupported.
 
+For independent tenants, `PostgresShards` routes a numeric key to one of
+several distinct binding identities by modulo. Keep the binding order and
+count stable. Each shard has a separate owner and recovery history.
+Transactions cannot span shards.
+
 The [operator](../../crates/cellar/cli/sql_cli.rs) runs migrations through
 the same owner. A migration and its protected history entry commit together.
 Use separate migration directories for the two SQL dialects.
@@ -88,15 +93,22 @@ Use separate migration directories for the two SQL dialects.
    Each new activation claims a new head version, fencing stale publishers.
    Standalone hosts use the local object store for the same protocol.
 5. For groups up to 128 KiB, the [fleet path](../../crates/cellar/durability/postgres/fleet.rs)
-   can prove a write through all members of an eligible log epoch. The
+   can prove writes through an eligible log epoch. The
    output gate rechecks that grant. A lost grant requires archive proof.
-   The owner waits for publication before serving the next batch or
-   releasing the physical slot.
+   The [pipeline](../../crates/cellar/durability/postgres/pipeline.rs)
+   may execute one later group privately. Its results and subsequent
+   publication wait for the preceding archive update.
 6. [Log pins](../../crates/cellar/durability/log/postgres.rs) prevent
    truncation or reconfiguration across unarchived PostgreSQL rows. During
    takeover the existing follower gather folds the predecessor's contiguous
    suffix before a new generation claims the database. A gap, a mismatched
    boundary or an incompatible engine prevents recovery.
+
+The owner groups queued SQL requests in a bounded socket exchange. During
+publication it adjusts the next group target using execution and storage
+times. A completed proof ends the gathering wait. Each transaction keeps
+its own result and ticket. A failed publication fences the speculative
+suffix, including reads.
 
 ## Retain, restore and reopen
 
@@ -121,9 +133,11 @@ auxiliary forks remain eager. A mutation first completes hydration.
 ## Standby snapshots
 
 An optional [standby](../../crates/cellar/durability/postgres/standby.rs)
-replays on the source timeline over a private Unix socket. A snapshot takes
-a checkpoint and freezes the feed at a known cut. The worker verifies a
-PostgreSQL full backup or a delta relative to the retained full parent.
+replays on the source timeline over a private Unix socket. One bounded
+[delivery worker](../../crates/cellar/durability/postgres/delivery.rs) copies
+confirmed groups in order. The owner drains it before moving the physical
+slot, taking a snapshot or closing. A snapshot checkpoints the source and
+freezes the feed at a known cut.
 
 The source can serve requests during staging until it must catch up. The
 owner verifies any additional captured WAL before replacing the head.
@@ -134,9 +148,12 @@ never serves application reads or proves commits.
 
 - [Quotas](../../crates/cellar-pglite/limits.rs) default to 12 GiB of
   database storage, 256 MiB of retained WAL, a 2 GiB rebase threshold and
-  a 512 MiB free-space floor. The helper checks database size and physical
-  relation count before commit. Statements can consume temporary space
+  a 512 MiB free-space floor. Statements can consume temporary space
   before rollback. Reservations account for capacity inside one host.
+- [Quota accounting](../../crates/cellar-pglite/helper/budget.rs) charges
+  file growth between exact size and relation counts. Schema changes,
+  rollback, uncertain growth and proximity to the quota force a recount.
+  A write still checks the retained WAL budget before commit.
 - Use a matching pinned build and architecture on every owner. Incremental
   recovery also requires the 17.5 backup tools. Both native buffer flushing
   and lazy file access depend on that build's internals.
@@ -146,7 +163,8 @@ never serves application reads or proves commits.
   Neither optimization grants durability credit. Slow storage, checkpoints
   and snapshot catch-up can stall queries beyond 100 ms.
 - [Operator status](../../crates/cellar/durability/postgres/operations.rs)
-  reports per-activation counters and sampled replay lag. Standby backup
-  tools require short paths without whitespace for private socket names.
+  reports sampled replay lag and [stage timings](../../crates/cellar/durability/postgres/latency.rs)
+  for each activation. Standby tools require short paths without whitespace
+  for private socket names.
 
 [Native recovery tests](../../crates/cellar-pglite/tests/native.rs) · [Journal fencing tests](../../crates/cellar/durability/postgres/journal_tests.rs) · [Host qualification](../../crates/cellar/tests/support/postgres_qualification.rs)

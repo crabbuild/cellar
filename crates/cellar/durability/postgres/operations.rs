@@ -11,6 +11,7 @@ use tokio::sync::oneshot;
 
 #[derive(Default)]
 pub(super) struct Metrics {
+    pub stages: super::latency::Stages,
     pub cache_hits: AtomicU64,
     pub page_fetches: AtomicU64,
     pub deferred: AtomicU64,
@@ -47,6 +48,7 @@ impl Proof {
         let counter = |v: &AtomicU64| v.load(Ordering::Relaxed);
         json!({
             "engine": "pglite",
+            "stages":m.stages.snapshot(),
             "cache_hits": counter(&m.cache_hits),
             "fetched_chunks": counter(&m.page_fetches),
             "deferred_at_open": counter(&m.deferred),
