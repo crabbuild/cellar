@@ -102,7 +102,11 @@ Command deadlines include pipe backpressure and exclude setup and persistence.
 | Handle | Behavior |
 | --- | --- |
 | `Terminal::new(WindowSize::new(100, 30)?)` | Requests a Linux PTY with merged binary output. Use `resize_window` after opening. |
-| `session.console(ctx)` | Observes future console writes for this VM. A read drains the latest 64 KiB and reports bytes lost. |
+| `session.console(ctx)` | Reads the latest 64 KiB and reports lost bytes. `write_input` queues up to 4 KiB for the system console. `resize` sets rows and columns. |
+
+Input and resizing require `Config::allow_interactive_console()`. The base
+image runs a privileged guest shell on this device. Input may echo. Use a PTY
+for ordinary process interaction.
 
 Treat output as sensitive and untrusted. Provide fresh cell authority for
 every operation. Drain the PTY, wait for exit and drop the console handle

@@ -118,8 +118,19 @@ impl Sandbox<'_> {
     }
 }
 
+impl super::Config {
+    /// Permit input and resize on the system console of native sessions.
+    /// The base image runs a privileged Linux shell there. Enable only
+    /// for callers trusted to control the entire guest.
+    pub fn allow_interactive_console(mut self) -> Result<Self> {
+        ensure!(self.runtime.image().is_some(), Validation);
+        self.interactive_console = true;
+        Ok(self)
+    }
+}
+
 impl ManagedSession {
-    /// Tap future Linux console writes. Only one tap may be active per VM.
+    /// Attach the Linux console. Only one attachment may be active per VM.
     /// Drop the tap before publishing or forking this session.
     pub async fn console(&self, ctx: &Context) -> Result<GuestConsole> {
         let slot = self
@@ -307,7 +318,7 @@ impl ManagedSession {
     }
 }
 
-/// A read-only console tap bound to one VM and activation. Console data
+/// A console bound to one VM and activation. Console data
 /// may include sensitive kernel diagnostics. Never log it automatically.
 pub struct GuestConsole {
     owner: Weak<Live>,
@@ -316,6 +327,37 @@ pub struct GuestConsole {
 }
 
 impl GuestConsole {
+    fn interactive(&self) -> Result<Arc<Live>> {
+        let live = self.owner.upgrade().context(WorkspaceFenced)?;
+        ensure!(
+            live.workspace.provider.host.config.interactive_console,
+            "interactive console disabled"
+        );
+        Ok(live)
+    }
+
+    /// Queue an entire input chunk for Linux's system console. The queue
+    /// holds 4096 bytes and rejects overflow without consuming a prefix.
+    /// Linux may echo input. Dropping the attachment discards only bytes
+    /// still in the host queue.
+    pub async fn write_input(&self, ctx: &Context, bytes: &[u8]) -> Result<()> {
+        self.interactive()?
+            .checked(ctx, async { Ok(self.subscription.enqueue(bytes)) })
+            .await?
+    }
+
+    /// Set the system console geometry in character cells. The default
+    /// geometry is 24 rows by 80 columns when detached.
+    pub async fn resize(&self, ctx: &Context, rows: u16, cols: u16) -> Result<()> {
+        ensure!(rows != 0 && cols != 0, Validation);
+        self.interactive()?
+            .checked(ctx, async {
+                self.subscription.resize(rows, cols);
+                Ok(())
+            })
+            .await
+    }
+
     /// Drain up to the last 64 KiB and the number of older bytes discarded
     /// since the preceding read. Empty means no new data. Never waits for I/O.
     pub async fn read(&self, ctx: &Context) -> Result<(Vec<u8>, u64)> {
