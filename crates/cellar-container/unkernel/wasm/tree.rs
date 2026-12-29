@@ -12,6 +12,7 @@ const EINVAL: u32 = 22;
 const ENOTDIR: u32 = 20;
 const EISDIR: u32 = 21;
 const ENOTEMPTY: u32 = 39;
+
 type Reply<T> = Result<T, u32>;
 
 pub(super) fn valid(path: &str) -> bool {

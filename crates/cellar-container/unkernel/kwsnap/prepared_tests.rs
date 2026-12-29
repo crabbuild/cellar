@@ -1,6 +1,7 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 use super::*;
+
 const MAGIC: &[u8; 8] = b"KWSNAP1\n";
 const BLOCK: usize = 65536;
 const RECORD: usize = BLOCK + 4;

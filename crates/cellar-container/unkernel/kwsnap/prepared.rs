@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 
 // Address of the exported linux_banner in the pinned uniprocessor kernel.
 const BANNER_ADDRESS: usize = 0xe50d0;
+
 fn banner(memory: &Memory) -> Result<&str> {
     let data = memory
         .chunks()
