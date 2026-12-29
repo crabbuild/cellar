@@ -270,6 +270,10 @@ networking, open TTYs, queued input and other devices are refused.
 Compressed files are refused. The file carries no Cellar ownership records.
 Use authenticated Cellar checkpoints for durable recovery.
 
+The paired release check uses the same kernel on both sides. WasmKernel
+resumes a tagged Linux process and creates a successor. Cellar then resumes
+the successor from WasmKernel's snapshot. Both raw files stay on the runner.
+
 ## Supervised process workers
 
 The [worker](../../examples/native-unkernel/worker.rs) starts a fresh process

@@ -250,11 +250,11 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal
           python3 tools/qualification/unkernel/fetch.py
           cargo build --release --locked -j2 -p cellar-container --features unkernel-wasmtime \
-            --example unkernel-compare
+            --example unkernel-compare --example native-unkernel
       - name: Build the pinned reference separately and alternate workloads
         run: |
           set -euo pipefail
-          python3 tools/qualification/unkernel/compare.py --scratch "$(mktemp -d)" --rounds 20 \
+          python3 tools/qualification/unkernel/compare.py --scratch "$RUNNER_TEMP/paired-workload" --rounds 20 \
             > "$RUNNER_TEMP/paired.json"
           jq -e '(.runs | keys) == ["cellar","compute","optimized","wasmkernel"] and
             (.relative_to_wasmkernel | keys) == ["cellar","compute","optimized"] and
@@ -270,6 +270,17 @@ jobs:
           name: unkernel-paired-release
           path: ${{ runner.temp }}/paired.json
           if-no-files-found: error
+      - name: Resume live processes in WasmKernel and Cellar
+        run: |
+          set -euo pipefail
+          wk="$RUNNER_TEMP/paired-workload/wk"
+          cp tools/qualification/unkernel/kwsnap_reference.rs \
+            "$wk/crates/wasmkernel-sandbox/examples/cellar_kwsnap.rs"
+          (cd "$wk" && cargo +1.98.1 build --release --locked -j1 \
+            -p wasmkernel-sandbox --example cellar_kwsnap)
+          python3 examples/native-unkernel/checkpoint_smoke.py \
+            --binary target/release/examples/native-unkernel \
+            --kwsnap-peer "$wk/target/release/examples/cellar_kwsnap"
       - name: Compare portable, serial and compute kernel compilation across process restarts
         run: |
           python3 tools/qualification/unkernel/codegen.py --scratch "$(mktemp -d)" > "$RUNNER_TEMP/codegen.json"
