@@ -86,6 +86,39 @@ test("homepage links the Cellar runtime to its guides and routing demo", async (
   await expect(page).toHaveURL(/\/docs\/primitives\/cell-storage\/$/);
 });
 
+test("hero guides mirror each other around the stack on both layouts", async ({
+  page,
+}) => {
+  await page.goto("/");
+  const network = page.getByRole("navigation", {
+    name: "Explore Cellar architecture",
+  });
+  for (const width of [390, 840, 841, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    const points = await network.getByRole("link").evaluateAll((links) =>
+      links.map((link) => {
+        const { x, y, width, height } = link.getBoundingClientRect();
+        return { x: x + width / 2, y: y + height / 2 };
+      }),
+    );
+    const [hub, ...guides] = points;
+    expect(guides).toHaveLength(12);
+    for (const { x, y } of guides) {
+      // Allow for subpixel rounding of the mirrored grid tracks.
+      expect(
+        guides.some(
+          (p) => Math.abs(p.x + x - 2 * hub.x) < 1 && Math.abs(p.y - y) < 1,
+        ),
+      ).toBe(true);
+      expect(
+        guides.some(
+          (p) => Math.abs(p.y + y - 2 * hub.y) < 1 && Math.abs(p.x - x) < 1,
+        ),
+      ).toBe(true);
+    }
+  }
+});
+
 test("hero guides highlight one wire and explain the focused primitive", async ({
   page,
 }) => {
@@ -95,7 +128,10 @@ test("hero guides highlight one wire and explain the focused primitive", async (
   });
   const link = map.getByRole("link", { name: "HTTP", exact: true });
   const hubLink = map.getByRole("link", { name: "Try routing requests" });
-  await expect(hubLink).toHaveAccessibleName(/Counter \/ alpha/);
+  await expect(hubLink).toHaveAccessibleName(
+    "Try routing requests to named cells",
+  );
+  await expect(hubLink).toHaveText("");
   await hubLink.focus();
   await page.keyboard.press("Tab");
   await expect(link).toBeFocused();

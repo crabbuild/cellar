@@ -228,7 +228,7 @@
   grid-template: repeat(2, 1fr) / repeat(2, 1fr);
   width: min(1160px, 94%);
   margin: clamp(36px, 3.3vw, 52px) auto 34px;
-  aspect-ratio: 1160 / 356;
+  aspect-ratio: 1160 / 376;
   color: var(--signal);
 }
 .network::before,
@@ -292,8 +292,8 @@
 .network-title {
   position: absolute;
   left: calc(50% - var(--side) * 16.21%);
-  transform: translateX(-50%);
-  top: 3%;
+  top: calc(50% - var(--row) * 42%);
+  transform: translate(-50%, -50%);
   font: 650 clamp(11px, 1vw, 13px)/1.3 var(--body);
   color: var(--muted);
   white-space: nowrap;
@@ -329,13 +329,14 @@
     filter 0.24s ease;
 }
 .network a:is(:hover, :focus-visible) > svg {
-  transform: translateY(-5px);
+  transform: translateY(-3px);
   filter: drop-shadow(0 9px 8px #194eaa3d);
 }
 .cell-hub {
   width: 24%;
-  left: 38%;
-  top: 10%;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
   z-index: 1;
 }
 .cell-hub::before {
@@ -347,22 +348,11 @@
 .cell-hub > svg {
   width: 100%;
 }
-.cell-hub > span {
-  position: absolute;
-  top: 102%;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font: 500 14px var(--mono);
-}
-.cell-hub > span svg {
-  color: var(--accent);
-}
 .named-cell {
   width: 20%;
-  height: 59%;
+  height: 55%;
   left: calc(50% - var(--side) * 16.21% + var(--shift, 0%));
-  top: calc(50% - var(--row) * 2.8% + 8%);
+  top: calc(50% + var(--row) * 2%);
   transform: translate(-50%, -50%);
 }
 .guide-trace:first-of-type {
@@ -371,20 +361,19 @@
 .guide-trace:last-of-type {
   --shift: 20.69%;
 }
-@media (min-width: 841px) {
-  .network-branch:nth-of-type(n + 3) .named-cell > svg {
-    top: 6%;
-  }
-}
+/* Keep the guide names on the outside of both rows. Only the wires
+   cross the space between the plates. */
 .network .named-cell > svg {
   color: var(--cell);
   width: 73%;
   position: absolute;
-  top: 13%;
+  top: calc(50% + var(--row) * 8%);
+  translate: 0 -50%;
 }
 .named-cell span {
   position: absolute;
-  top: 78%;
+  top: calc(50% - var(--row) * 40%);
+  translate: 0 -50%;
   font: 600 clamp(14px, 1.35vw, 16px)/1.25 var(--body);
 }
 .network a:is(:hover, :focus-visible) > span {
@@ -398,13 +387,13 @@
 }
 .request-packet {
   stroke-dasharray: 3 97;
-  stroke-dashoffset: -66;
+  stroke-dashoffset: -75;
 }
 .guide-trace [data-port="1"] .request-packet {
-  stroke-dashoffset: -58;
+  stroke-dashoffset: -64;
 }
 .guide-trace [data-port="2"] .request-packet {
-  stroke-dashoffset: -49;
+  stroke-dashoffset: -48;
 }
 .guide-trace:has(a:focus-visible),
 .network:not(:has(:focus-visible)) .guide-trace:has(a:hover) {
@@ -417,15 +406,12 @@
   pointer-events: none;
   display: var(--hint-display, none);
   left: calc(50% + var(--side) * 50%);
-  top: calc(120% + var(--row) * 50%);
+  top: calc(126% + var(--row) * 50%);
   transform: translate(-50%, -15%);
   width: 64%;
   color: var(--accent);
   font: 600 clamp(14px, 1.25vw, 16px)/1.35 var(--body);
   text-wrap: balance;
-}
-.network:has(.named-cell:is(:hover, :focus-visible)) .cell-hub > span {
-  visibility: hidden;
 }
 @media (prefers-reduced-motion: no-preference) {
   .request-packet {
@@ -456,23 +442,30 @@
     margin: 18px auto 18px;
   }
   .routes-wide,
-  .guide-hint,
-  .cell-hub > span {
+  .guide-hint {
     display: none;
   }
   .routes-compact {
     display: block;
   }
+  .routes-compact .wire {
+    opacity: var(--trace-opacity, 0.55);
+  }
+  .routes-compact [data-port="0"] .request-packet {
+    stroke-dashoffset: -57;
+  }
+  .routes-compact [data-port="1"] .request-packet {
+    stroke-dashoffset: -45;
+  }
+  .routes-compact [data-port="2"] .request-packet {
+    stroke-dashoffset: -32;
+  }
   .cell-hub {
     width: 32%;
-    left: 34%;
-    top: 50%;
-    transform: translateY(-50%);
   }
   .network-title {
     left: calc(50% - var(--side) * 9%);
     top: calc(50% - var(--row) * 70px);
-    transform: translate(-50%, -50%);
     letter-spacing: 0.065em;
   }
   .network-title::before,
@@ -500,10 +493,12 @@
     position: relative;
     width: 32%;
     top: auto;
+    translate: none;
     flex: none;
   }
   .named-cell span {
     position: static;
+    translate: none;
     font-size: clamp(13px, 3.65vw, 16px);
   }
 }

@@ -1,7 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 import {
   AlarmClock,
-  ArrowUpRight,
   Braces,
   Database,
   Globe,
@@ -185,7 +184,7 @@ function Plates() {
 
 function Stack() {
   return (
-    <svg viewBox="-140 -68 280 260" aria-hidden="true">
+    <svg viewBox="-140 -77 280 260" aria-hidden="true">
       <Plates />
       <use href="#storage-layer" y="77" />
       <use href="#cell-face" y="71" transform="scale(.93 1)" fill="#729dff" />
@@ -217,17 +216,17 @@ function Stack() {
   );
 }
 
-// Each branch runs from a guide to a port on the stack. Reflect the wiring
-// for the opposite side, keeping the text and icons upright.
+// Draw the upper-left quarter once. The desktop tiles fan in horizontally,
+// while the phone tiles approach the same stack in a vertical column.
 const desktopTraces = [
-  "M76 84 132 51Q142 45 155 45H343Q362 45 378 54L515 133",
-  "M196 84 229 65Q239 59 251 59H342Q361 59 377 68L511 148",
-  "M316 84H345Q363 84 378 92L507 162",
+  "M76 106 164 157Q180 166 197 166H374C398 166 406 174 430 174H498",
+  "M196 106 254 138Q270 147 287 147H374C398 147 406 157 430 157H498",
+  "M316 106H352C385 106 398 140 430 140H498",
 ];
 const phoneTraces = [
-  "M101 52H119Q129 52 129 62V120Q129 129 138 134L177 156",
-  "M101 97H111Q121 97 121 107V126Q121 135 130 140L171 163",
-  "M101 142H111Q117 142 126 147L168 171",
+  "M101 49H116Q131 49 131 64V121C131 135 144 145 158 145H178",
+  "M101 94H110Q123 94 123 107V129C123 145 139 155 154 155H178",
+  "M101 139H111C125 139 128 165 149 165H178",
 ];
 
 function Trace({ slot, compact = false }: { slot: number; compact?: boolean }) {
@@ -235,7 +234,7 @@ function Trace({ slot, compact = false }: { slot: number; compact?: boolean }) {
   return (
     <svg
       className={compact ? "routes-compact" : "routes-wide"}
-      viewBox={compact ? "0 0 180 177" : "0 0 580 178"}
+      viewBox={compact ? "0 0 180 171" : "0 0 580 188"}
       preserveAspectRatio="none"
       aria-hidden
       fill="none"
@@ -250,6 +249,16 @@ function Trace({ slot, compact = false }: { slot: number; compact?: boolean }) {
           strokeWidth="3.5"
           stroke="currentColor"
         />
+        {!compact && (
+          <circle
+            cx="449"
+            cy={174 - slot * 17}
+            r="3.1"
+            stroke="currentColor"
+            strokeWidth="1.8"
+            fill="var(--paper)"
+          />
+        )}
       </g>
     </svg>
   );
@@ -266,12 +275,9 @@ export function CellNetwork() {
         href="#cells"
         className="cell-hub"
         title="Try routing requests to named cells"
-        aria-label="Counter / alpha. Try routing requests to named cells"
+        aria-label="Try routing requests to named cells"
       >
         <Stack />
-        <span>
-          Counter / alpha <ArrowUpRight size={14} />
-        </span>
       </a>
       {families.map(({ title, id, guides }, quadrant) => (
         <div
