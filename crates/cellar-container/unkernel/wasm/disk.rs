@@ -93,14 +93,173 @@ impl Template {
     }
 }
 
-pub(in crate::unkernel) const MAX_VOLUME_MIB: usize = 512;
+pub(in crate::unkernel) const MAX_VOLUME_MIB: usize = 32 * 1024;
+
+// A large volume keeps one bitmap and digest per committed region.
+// A vCPU has no cell invocation authority. While the owning cell verifies
+// SQLite chunks, stage their packed pages in a private sparse file. A clean
+// digest permits reuse on publish without trusting the scratch file.
+#[derive(Default)]
+struct Overlay {
+    regions: BTreeMap<u32, Region>,
+    count: usize,
+    spill: Option<std::fs::File>,
+    cached: Option<(u32, Box<[u8]>)>,
+    small: Pages,
+}
+
+#[derive(Default)]
+struct Region {
+    map: [u8; 32],
+    key: Option<[u8; 32]>,
+}
+
+impl Region {
+    fn has(&self, n: u32) -> bool {
+        self.map[(n % REGION / 8) as usize] & (1 << (n % 8)) != 0
+    }
+
+    fn header(&self, first: u32) -> Vec<u8> {
+        let mut header = first.to_le_bytes().to_vec();
+        header.extend_from_slice(&self.map);
+        header
+    }
+}
+
+fn verify(header: &[u8], bytes: &[u8], digest: &[u8]) -> Result<()> {
+    ensure!(
+        header.len() == 36
+            && !bytes.is_empty()
+            && bytes.len() <= PAGE * REGION as usize
+            && header[4..]
+                .iter()
+                .map(|b| b.count_ones() as usize)
+                .sum::<usize>()
+                * PAGE
+                == bytes.len(),
+        "invalid volume region"
+    );
+    ensure!(
+        Sha256::new()
+            .chain_update(header)
+            .chain_update(bytes)
+            .finalize()
+            .as_slice()
+            == digest,
+        "invalid volume checksum"
+    );
+    Ok(())
+}
+
+fn first(n: u32) -> u32 {
+    n / REGION * REGION
+}
+
+impl Overlay {
+    fn scratch(&mut self) -> Result<&mut std::fs::File> {
+        if self.spill.is_none() {
+            self.spill = Some(tempfile::tempfile()?);
+        }
+        self.spill.as_mut().context("missing volume scratch")
+    }
+
+    fn load_clean(&mut self, at: u32, key: [u8; 32]) -> Result<()> {
+        if self.cached.as_ref().is_some_and(|(index, _)| *index == at) {
+            return Ok(());
+        }
+        use std::io::{Seek, SeekFrom};
+        let region = &self.regions[&at];
+        let count: usize = region.map.iter().map(|b| b.count_ones() as usize).sum();
+        let file = self.spill.as_mut().context("missing volume scratch")?;
+        file.seek(SeekFrom::Start(u64::from(at) * PAGE as u64))?;
+        let mut data = vec![0; count * PAGE];
+        file.read_exact(&mut data)?;
+        verify(&region.header(at), &data, &key)?;
+        let mut buffer = vec![0; REGION as usize * PAGE].into_boxed_slice();
+        let mut blocks = data.as_chunks::<PAGE>().0.iter();
+        for (i, page) in buffer.as_chunks_mut::<PAGE>().0.iter_mut().enumerate() {
+            if region.has(i as u32) {
+                page.copy_from_slice(blocks.next().context("missing block")?);
+            }
+        }
+        self.cached = Some((at, buffer));
+        Ok(())
+    }
+
+    fn get(&mut self, n: u32, page: &mut [u8; PAGE]) -> Result<()> {
+        use std::io::{Seek, SeekFrom};
+        let at = first(n);
+        if let Some(local) = self.small.get(&n) {
+            page.copy_from_slice(local.as_slice());
+        } else if let Some(key) = self.regions[&at].key {
+            self.load_clean(at, key)?;
+            let offset = (n - at) as usize * PAGE;
+            page.copy_from_slice(
+                &self.cached.as_ref().context("missing cached region")?.1[offset..offset + PAGE],
+            );
+        } else {
+            let file = self.spill.as_mut().context("missing volume scratch")?;
+            file.seek(SeekFrom::Start(u64::from(n) * PAGE as u64))?;
+            file.read_exact(page)?;
+        }
+        Ok(())
+    }
+
+    fn put(&mut self, n: u32, page: &[u8; PAGE], remove: bool, large: bool) -> Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+        let at = first(n);
+        let was = self.regions.get(&at).is_some_and(|r| r.has(n));
+        if large {
+            if let Some(key) = self.regions.get(&at).and_then(|r| r.key) {
+                self.load_clean(at, key)?;
+                let (_, data) = self.cached.take().context("missing volume region")?;
+                // Expand a packed region only on its first modification.
+                // Dense regions already use the logical page offsets.
+                let region = &self.regions[&at];
+                if region.map != [u8::MAX; 32] {
+                    let file = self.spill.as_mut().context("missing volume scratch")?;
+                    for (i, block) in data.as_chunks::<PAGE>().0.iter().enumerate() {
+                        if region.has(i as u32) {
+                            file.seek(SeekFrom::Start((u64::from(at) + i as u64) * PAGE as u64))?;
+                            file.write_all(block)?;
+                        }
+                    }
+                }
+            }
+            if !remove {
+                let file = self.scratch()?;
+                file.seek(SeekFrom::Start(u64::from(n) * PAGE as u64))?;
+                file.write_all(page)?;
+            }
+        } else if remove {
+            self.small.remove(&n);
+        } else {
+            self.small.insert(n, Box::new(*page));
+        }
+        let region = self.regions.entry(at).or_default();
+        region.key = None;
+        let byte = &mut region.map[((n - at) / 8) as usize];
+        let mask = 1 << (n % 8);
+        if remove {
+            *byte &= !mask;
+            self.count -= usize::from(was);
+            if region.map == [0; 32] {
+                self.regions.remove(&at);
+            }
+        } else {
+            *byte |= mask;
+            self.count += usize::from(!was);
+        }
+        Ok(())
+    }
+}
 
 /// One 1 MiB logical region per chunk. A write in a sparse hole cannot
 /// move pages in later regions. Only materialized pages consume storage.
 #[derive(Clone)]
 pub(in crate::unkernel) struct Disk {
     pub(in crate::unkernel) profile: Profile,
-    pages: Arc<Mutex<Pages>>,
+    pages: Arc<Mutex<Overlay>>,
     limit: usize,
 }
 
@@ -119,74 +278,110 @@ impl Disk {
         bytes: &[u8],
         digest: &[u8],
     ) -> Result<()> {
+        self.attach(header, bytes, digest, false)
+    }
+
+    pub(in crate::unkernel) fn attach(
+        &self,
+        header: &[u8],
+        bytes: &[u8],
+        digest: &[u8],
+        committed: bool,
+    ) -> Result<()> {
+        verify(header, bytes, digest)?;
+        let at = u32::from_le_bytes(header[..4].try_into()?);
         ensure!(
-            header.len() == 36
-                && !bytes.is_empty()
-                && bytes.len() <= PAGE * REGION as usize
-                && bytes.len().is_multiple_of(PAGE),
-            "invalid volume region"
-        );
-        ensure!(
-            Sha256::new()
-                .chain_update(header)
-                .chain_update(bytes)
-                .finalize()
-                .as_slice()
-                == digest,
-            "invalid volume checksum"
-        );
-        let first = u32::from_le_bytes(header[..4].try_into()?);
-        ensure!(
-            first.is_multiple_of(REGION) && u64::from(first) < self.profile.bytes / PAGE as u64,
+            at.is_multiple_of(REGION) && u64::from(at) < self.profile.bytes / PAGE as u64,
             "invalid disk offset"
         );
         let mut pages = self.pages.lock().unwrap();
         ensure!(
-            pages.len() + bytes.len() / PAGE <= self.limit,
+            pages.count + bytes.len() / PAGE <= self.limit,
             "volume exceeds changed block limit"
         );
         ensure!(
-            pages.last_key_value().is_none_or(|(n, _)| *n < first),
+            pages.regions.last_key_value().is_none_or(|(n, _)| *n < at),
             "unordered volume regions"
         );
-        let mut blocks = bytes.as_chunks::<PAGE>().0.iter();
-        for i in 0..REGION {
-            if header[4 + i as usize / 8] & (1 << (i % 8)) != 0 {
-                pages.insert(
-                    first + i,
-                    Box::new(*blocks.next().context("missing volume block")?),
-                );
+        let large = self.limit > 8 * REGION as usize;
+        if large && committed {
+            use std::io::{Seek, SeekFrom, Write};
+            let file = pages.scratch()?;
+            file.seek(SeekFrom::Start(u64::from(at) * PAGE as u64))?;
+            file.write_all(bytes)?;
+            pages.count += bytes.len() / PAGE;
+            pages.regions.insert(
+                at,
+                Region {
+                    map: header[4..].try_into()?,
+                    key: Some(digest.try_into()?),
+                },
+            );
+        } else {
+            let mut blocks = bytes.as_chunks::<PAGE>().0.iter();
+            for i in 0..REGION {
+                if header[4 + i as usize / 8] & (1 << (i % 8)) != 0 {
+                    pages.put(
+                        at + i,
+                        blocks.next().context("missing volume block")?,
+                        false,
+                        large,
+                    )?;
+                }
             }
         }
-        ensure!(blocks.next().is_none(), "unexpected volume block");
         Ok(())
     }
 
-    // The supervisor joins the only writer before publication. Drain one
-    // region at a time without holding the disk mutex during SQLite I/O.
+    // The supervisor has joined the last writer. Move scratch state out
+    // before hashing or touching SQLite. A pipe needs all the bytes.
     pub(in crate::unkernel) fn finish(
         self,
         mut emit: impl FnMut(Vec<u8>, Vec<u8>, Vec<u8>) -> Result<()>,
     ) -> Result<()> {
-        let mut pages = std::mem::take(&mut *self.pages.lock().unwrap())
-            .into_iter()
-            .peekable();
-        while let Some(&(n, _)) = pages.peek() {
-            let first = n / REGION * REGION;
-            let mut header = vec![0; 36];
-            header[..4].copy_from_slice(&first.to_le_bytes());
-            let mut data = Vec::new();
-            while let Some((index, page)) = pages.next_if(|(index, _)| *index < first + REGION) {
-                let at = (index - first) as usize;
-                header[4 + at / 8] |= 1 << (at % 8);
-                data.extend_from_slice(page.as_slice());
+        self.drain(false, |key, data| {
+            let (header, bytes) = data.context("missing disk payload")?;
+            emit(key, header, bytes)
+        })
+    }
+
+    pub(in crate::unkernel) fn publish(
+        self,
+        mut emit: impl FnMut(Vec<u8>, Option<(Vec<u8>, Vec<u8>)>) -> Result<()>,
+    ) -> Result<()> {
+        if self.limit <= 8 * REGION as usize {
+            return self.finish(|key, header, data| emit(key, Some((header, data))));
+        }
+        self.drain(true, emit)
+    }
+
+    fn drain(
+        self,
+        reuse: bool,
+        mut emit: impl FnMut(Vec<u8>, Option<(Vec<u8>, Vec<u8>)>) -> Result<()>,
+    ) -> Result<()> {
+        let mut pages = std::mem::take(&mut *self.pages.lock().unwrap());
+        let indices = pages.regions.keys().copied().collect::<Vec<_>>();
+        let mut page = [0; PAGE];
+        for at in indices {
+            if let Some(key) = pages.regions[&at].key.filter(|_| reuse) {
+                emit(key.to_vec(), None)?;
+                continue;
+            }
+            let header = pages.regions[&at].header(at);
+            let mut bytes = Vec::new();
+            for i in 0..REGION {
+                if pages.regions[&at].has(i) {
+                    pages.get(at + i, &mut page)?;
+                    bytes.extend_from_slice(&page);
+                }
             }
             let key = Sha256::new()
                 .chain_update(&header)
-                .chain_update(&data)
+                .chain_update(&bytes)
                 .finalize()
                 .to_vec();
-            emit(key, header, data)?;
+            emit(key, Some((header, bytes)))?;
         }
         Ok(())
     }
@@ -217,21 +412,26 @@ impl Data {
             let len = bytes.len().min(PAGE - start);
             let base = self.template.0.get(&n).map_or(&ZERO, Box::as_ref);
             let range = start..start + len;
+            let existing = pages.regions.get(&first(n)).is_some_and(|r| r.has(n));
+            let mut page = *base;
+            if existing {
+                pages.get(n, &mut page)?;
+            }
             if write {
-                // Skip writes of unchanged blocks, including sparse zeroes.
-                if pages.contains_key(&n) || bytes[..len] != base[range.clone()] {
+                if bytes[..len] != page[range.clone()] {
                     ensure!(
-                        pages.len() < self.disk.limit || pages.contains_key(&n),
+                        existing || pages.count < self.disk.limit,
                         "volume exceeds changed block limit"
                     );
-                    let page = pages.entry(n).or_insert_with(|| Box::new(*base));
                     page[range].copy_from_slice(&bytes[..len]);
-                    if page.as_ref() == base {
-                        pages.remove(&n);
-                    }
+                    pages.put(
+                        n,
+                        &page,
+                        &page == base,
+                        self.disk.limit > 8 * REGION as usize,
+                    )?;
                 }
             } else {
-                let page = pages.get(&n).map_or(base, Box::as_ref);
                 bytes[..len].copy_from_slice(&page[range]);
             }
             offset = offset
@@ -251,6 +451,76 @@ mod tests {
         bytes: SIZE,
         digest: [0; 32],
     };
+
+    #[test]
+    fn clean_regions_reject_corrupt_scratch_before_caching() -> Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+        let disk = Disk::new(16, BASE);
+        let mut map = [0u8; 32];
+        map[0] = 0b101;
+        let header = Region { map, key: None }.header(REGION);
+        let bytes = [vec![3; PAGE], vec![7; PAGE]].concat();
+        let key: [u8; 32] = Sha256::new()
+            .chain_update(&header)
+            .chain_update(&bytes)
+            .finalize()
+            .into();
+        disk.attach(&header, &bytes, &key, true)?;
+        let mut overlay = disk.pages.lock().unwrap();
+        let start = SeekFrom::Start(u64::from(REGION) * PAGE as u64);
+        overlay.scratch()?.seek(start)?;
+        overlay.scratch()?.write_all(&[0])?;
+        assert!(overlay.load_clean(REGION, key).is_err());
+        assert!(overlay.cached.is_none());
+        overlay.scratch()?.seek(start)?;
+        overlay.scratch()?.write_all(&bytes)?;
+        overlay.load_clean(REGION, key)?;
+        let (_, cached) = overlay.cached.as_ref().unwrap();
+        let (pages, tail) = cached.as_chunks::<PAGE>();
+        assert!(tail.is_empty());
+        assert_eq!(pages[0], [3; PAGE]);
+        assert_eq!(pages[1], ZERO);
+        assert_eq!(pages[2], [7; PAGE]);
+        Ok(())
+    }
+
+    #[test]
+    fn committed_regions_reopen_without_cell_storage_and_reuse_clean_digests() -> Result<()> {
+        let data = Data {
+            template: Arc::new(Template(Pages::new(), BASE)),
+            disk: Disk::new(16, BASE),
+        };
+        let region = REGION as usize * PAGE;
+        for (offset, byte) in [(0, 3), (PAGE * 2, 7), (region * 2, 8)] {
+            data.transfer(offset, &mut [byte], true)?;
+        }
+        let reopened = Data {
+            template: data.template.clone(),
+            disk: Disk::new(16, BASE),
+        };
+        let mut keys = Vec::new();
+        data.disk.finish(|key, header, bytes| {
+            reopened.disk.attach(&header, &bytes, &key, true)?;
+            keys.push(key);
+            Ok(())
+        })?;
+        reopened.transfer(PAGE, &mut [4], true)?;
+        for (offset, byte) in [(0, 3), (PAGE, 4), (PAGE * 2, 7), (region * 2, 8)] {
+            let mut buf = [0];
+            reopened.transfer(offset, &mut buf, false)?;
+            assert_eq!(buf, [byte]);
+        }
+        let mut emitted = Vec::new();
+        reopened.disk.publish(|key, payload| {
+            emitted.push((key, payload.is_some()));
+            Ok(())
+        })?;
+        assert_eq!(emitted.len(), 2);
+        assert_ne!(emitted[0].0, keys[0]);
+        assert!(emitted[0].1);
+        assert_eq!(emitted[1], (keys[1].clone(), false));
+        Ok(())
+    }
 
     #[test]
     fn sparse_high_offsets_survive_region_restore() -> Result<()> {
@@ -306,7 +576,7 @@ mod tests {
         data.transfer(PAGE - 2, &mut buf, false)?;
         assert_eq!(buf, [1, 2, 3, 4]);
         data.transfer(PAGE - 2, &mut [0, 0, 7, 7], true)?;
-        assert!(data.disk.pages.lock().unwrap().is_empty());
+        assert_eq!(data.disk.pages.lock().unwrap().count, 0);
         assert!(data.transfer(usize::MAX, &mut buf, false).is_err());
         Ok(())
     }
@@ -337,6 +607,33 @@ mod tests {
         assert_eq!(a.len() + 1, b.len());
         assert_eq!(a.last(), b.last());
         assert_eq!(a[..a.len() - 1], b[..a.len() - 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_scratch_stays_bounded_above_old_ceiling() -> Result<()> {
+        let profile = Profile::new(32u64 << 30, [19; 32])?;
+        let data = Data {
+            template: Arc::new(Template(Pages::new(), profile)),
+            disk: Disk::new(MAX_VOLUME_MIB, profile),
+        };
+        let last = usize::try_from(profile.bytes)? - 1;
+        for offset in [0, 600 << 20, last] {
+            data.transfer(offset, &mut [7], true)?;
+        }
+        let mut high = [0];
+        data.transfer(last, &mut high, false)?;
+        assert_eq!(high, [7]);
+        let overlay = data.disk.pages.lock().unwrap();
+        assert_eq!(overlay.count, 3);
+        assert!(overlay.small.is_empty() && overlay.spill.is_some());
+        drop(overlay);
+        let mut bytes = 0;
+        data.disk.finish(|_, _, data| {
+            bytes += data.len();
+            Ok(())
+        })?;
+        assert_eq!(bytes, 3 * PAGE);
         Ok(())
     }
 

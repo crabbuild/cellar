@@ -6,8 +6,9 @@
 //! Immutable alarm discovery publications and restart-safe reclamation.
 //!
 //! SQLite assigns each installation a writer epoch and sequence. A foreground
-//! PUT proves discovery before acknowledgment. Background work proves SQLite
-//! replication and ownership before it advances a monotone retirement record.
+//! PUT proves discovery before acknowledgment, unless an entry in the bucket
+//! already finds the alarm in time. Background work proves SQLite replication
+//! and ownership before it advances a monotone retirement record.
 //! Paginated, repeated LIST passes reclaim older objects, including mutations
 //! whose caller stopped waiting before their remote effect.
 use crate::bucket::Bucket;
@@ -21,6 +22,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::time::Duration;
 use tracing::warn;
+
+mod maintenance;
+pub(crate) use maintenance::{Maintenance, Schedule};
 
 /// Scan the due wake buckets: used by the boot-time orphan scan and the
 /// periodic waker tick.
@@ -301,6 +305,9 @@ async fn same_node_still_holds_waker(bucket: &Bucket, node: &str) -> bool {
 /// Advisory waker-role lease: one holder per fleet to avoid N nodes polling.
 /// Correctness never depends on it — concurrent wakers race activation CAS
 /// harmlessly — so a caller skips the tick when another node holds the role.
+///
+/// The timers of a dead node wait for the holder's next scan. The role can run
+/// for several ticks, so it also ends with the lease of the node that holds it.
 pub async fn try_hold_waker(bucket: &Bucket, node: &str, now_ms: i64, ttl_ms: i64) -> bool {
     const KEY: &str = "wake/waker.json";
     let body =
@@ -309,10 +316,14 @@ pub async fn try_hold_waker(bucket: &Bucket, node: &str, now_ms: i64, ttl_ms: i6
         // absent (or unreadable): claim if absent
         Ok(None) | Err(_) => None,
         Ok(Some((bytes, etag))) => {
-            let lease = serde_json::from_slice::<WakerRoleLease>(&bytes).ok();
-            let held_by_us = lease.as_ref().is_some_and(|lease| lease.node == node);
-            let expires = lease.map_or(0, |lease| lease.expires_ms);
-            if !cellar_logic::wake::waker_may_claim(held_by_us, expires, now_ms) {
+            let (holder, expires) = serde_json::from_slice::<WakerRoleLease>(&bytes).map_or_else(
+                |_| Default::default(),
+                |lease| (lease.node, lease.expires_ms),
+            );
+            let now = now_ms.max(0) as u64;
+            if !cellar_logic::wake::waker_may_claim(holder == node, expires, now_ms)
+                && !crate::dead_node_gc::lease_has_ended(bucket, &holder, now).await
+            {
                 return false;
             }
             Some(etag)
@@ -353,6 +364,9 @@ pub(crate) trait AlarmHost: Sync {
         epoch: u64,
         position: u64,
     ) -> impl std::future::Future<Output = anyhow::Result<(u64, cellar_logic::ProofSource)>> + Send + 'a;
+
+    /// Tell the core again about an armed alarm, with the coverage it has now.
+    fn report_alarm(&self, cell: &str);
 }
 
 impl AlarmHost for crate::cell_host::CellHost {
@@ -368,6 +382,10 @@ impl AlarmHost for crate::cell_host::CellHost {
     ) -> impl std::future::Future<Output = anyhow::Result<(u64, cellar_logic::ProofSource)>> + Send + 'a
     {
         self.await_durable(cell, epoch, position)
+    }
+
+    fn report_alarm(&self, cell: &str) {
+        self.report_alarm(cell);
     }
 }
 
@@ -473,18 +491,18 @@ impl WakeFlusher {
             id: source.id,
             at_ms: alarm.at_ms(),
         });
-        let previous = publish_retirement(bucket, cell, &proof).await?;
+        // These names leave the cache before the record that retires them can be
+        // seen, so no later alarm rests on one. An alarm that already does keeps
+        // them all: its own maintenance follows and covers this one too.
+        let retired = self.core.lock().unwrap().retire(cell, proof.0);
+        let Some(retired) = retired else {
+            return Ok(());
+        };
+        let mut obsolete = BTreeSet::from_iter(retired);
         // Normal churn must not wait behind the fleet's bounded LIST cursor.
         // The same durable proof authorizes these exact immutable names. This
         // advisory batch can be lost or cancelled without blocking later arms.
-        let mut obsolete: BTreeSet<_> = self
-            .core
-            .lock()
-            .unwrap()
-            .take_retired(cell, proof.0)
-            .into_iter()
-            .collect();
-        if let Some(previous) = previous {
+        if let Some(previous) = publish_retirement(bucket, cell, &proof).await? {
             if let Some(at_ms) = previous.at_ms.filter(|_| proof.0.retires(previous.id)) {
                 obsolete.insert(cellar_logic::wake::entry_key(at_ms, cell, previous.id));
             }
@@ -504,9 +522,18 @@ impl WakeFlusher {
         self.core.lock().unwrap().covered(cell, alarm)
     }
 
-    pub fn forget(&self, cell: &str) {
-        self.core.lock().unwrap().forget(cell);
-        self.settled.lock().unwrap().remove(cell);
+    /// Whether the bucket already holds an entry that finds this alarm in time.
+    /// The entry then stays until the alarm has one of its own.
+    pub(crate) fn rely(&self, cell: &str, alarm: AlarmSnapshot) -> bool {
+        self.core.lock().unwrap().rely(cell, alarm)
+    }
+
+    pub fn forget(&self, cell: &str, epoch: u64) {
+        self.core.lock().unwrap().forget(cell, epoch);
+        let mut settled = self.settled.lock().unwrap();
+        if settled.get(cell).is_some_and(|id| id.epoch <= epoch) {
+            settled.remove(cell);
+        }
     }
 
     // Reuse a retired name at the actual PUT boundary, so the independent
@@ -672,5 +699,53 @@ impl Collector {
         }
         self.cursor = page.page_token;
         Ok(refresh)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TTL_MS: i64 = 180_000;
+
+    async fn lease(bucket: &Bucket, node: &str, expires_ms: i64) -> anyhow::Result<()> {
+        let record = serde_json::json!({
+            "lineage": "00000000000000000000000000000001",
+            "node": node,
+            "generation": "process-generation",
+            "expires_ms": expires_ms,
+        });
+        let key = format!("nodes/{node}.json");
+        bucket.put(&key, serde_json::to_vec(&record)?).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_scan_role_ends_with_the_lease_of_its_holder() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let bucket = Bucket::open_dev(&directory.path().join("fleet.sqlite"))?;
+        let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+        let result = domain
+            .run(async {
+                lease(&bucket, "first", 10_000).await?;
+                lease(&bucket, "second", 20_000).await?;
+                for (node, now_ms, holds) in [
+                    ("first", 0, true),
+                    ("second", 9_999, false),
+                    ("second", 10_000, true),
+                    ("first", 10_000, false),
+                    ("unknown", 20_000, true),
+                    // Nothing says that this holder is gone.
+                    ("second", 20_001, false),
+                    ("second", 20_000 + TTL_MS, true),
+                ] {
+                    let held = try_hold_waker(&bucket, node, now_ms, TTL_MS).await;
+                    assert_eq!(held, holds, "{node} at {now_ms}");
+                }
+                Ok(())
+            })
+            .await;
+        domain.shutdown().await;
+        result?
     }
 }

@@ -50,6 +50,9 @@ pub(crate) const REQUEST_ID_HEADER: &str = "x-cells-request-id";
 pub(crate) const HANDOFF_HEADER: &str = "x-cells-capacity-handoff";
 const RPC_IDLE_HEADER: &str = "x-cells-rpc-idle-ms";
 const RPC_REUSE_HEADER: &str = "x-cells-rpc-reuse-version";
+/// The receiver closes a fetch tunnel that carried no call for this long.
+/// Neither a burst nor a peer that vanished then leaves connections behind.
+const FETCH_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The inner headers node A owns. A overwrites them on the way in and B
 /// strips them on the way out, so an application header with a reserved name
@@ -176,7 +179,7 @@ pub(crate) fn accept(mut request: Request<Incoming>, app: AppHandle) -> HttpRepl
             },
         };
         match (kind, rpc_connection) {
-            (TunnelKind::Do, _) => serve_do(upgraded, app).await,
+            (TunnelKind::Do, _) => serve_do(upgraded, app, FETCH_IDLE).await,
             (TunnelKind::Rpc, Some(connection)) => serve_rpc(upgraded, app, connection).await,
             (TunnelKind::Rpc, None) => (),
         }
@@ -208,7 +211,7 @@ pub(crate) fn accept(mut request: Request<Incoming>, app: AppHandle) -> HttpRepl
 /// dispatch it exactly as the enveloped path did, and let the reply stream
 /// back as an ordinary HTTP response. The connection serves calls until the
 /// peer closes it or an inner upgrade consumes it.
-async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
+async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle, idle: std::time::Duration) {
     let service = service_fn(move |mut inner: Request<Incoming>| {
         let app = app.clone();
         async move {
@@ -353,6 +356,9 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
         }
     });
     let _ = hyper::server::conn::http1::Builder::new()
+        // The wait for the next request starts after the last answer ends.
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(idle)
         .serve_connection(upgraded, service)
         .with_upgrades()
         .await;
@@ -360,7 +366,7 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
 
 struct TunnelSender {
     inner: hyper::client::conn::http1::SendRequest<TunnelBody>,
-    reuse: Option<ReuseWindow>,
+    reuse: ReuseWindow,
 }
 
 /// Cache eligibility is shorter than receiving idle admission. It starts at
@@ -369,17 +375,26 @@ struct TunnelSender {
 struct ReuseWindow {
     domain: crate::asyncrt::DomainToken,
     expires_ms: u64,
+    /// A fetch tunnel starts a new window of this length with each answer.
+    renewal_ms: Option<u64>,
+}
+
+impl ReuseWindow {
+    fn is_open(&self) -> bool {
+        let now = self.domain.mono_ms();
+        now.is_ok_and(|now| now < self.expires_ms)
+    }
+
+    fn renew(&mut self) {
+        if let (Some(length_ms), Ok(now)) = (self.renewal_ms, self.domain.mono_ms()) {
+            self.expires_ms = now.saturating_add(length_ms);
+        }
+    }
 }
 
 impl TunnelSender {
     fn reusable(&self) -> bool {
-        !self.inner.is_closed()
-            && self.reuse.as_ref().is_none_or(|window| {
-                window
-                    .domain
-                    .mono_ms()
-                    .is_ok_and(|now| now < window.expires_ms)
-            })
+        !self.inner.is_closed() && self.reuse.is_open()
     }
 }
 
@@ -432,7 +447,8 @@ pub(crate) struct Peer<'a> {
 static TUNNELS: std::sync::OnceLock<std::sync::Mutex<IdleTunnels>> = std::sync::OnceLock::new();
 /// Completed idle tunnels count against this bound. Active calls own their
 /// senders outside the pool; filling the cache cannot interrupt an active reply.
-const TUNNEL_POOL_CAP: usize = 64;
+/// A burst of more calls dials further connections, and the pool drops those.
+const TUNNEL_POOL_CAP: usize = 1024;
 
 #[derive(Clone, PartialEq, Eq)]
 struct TunnelKey {
@@ -443,30 +459,56 @@ struct TunnelKey {
 }
 
 #[derive(Default)]
-struct IdleTunnels(VecDeque<(TunnelKey, TunnelSender)>);
+struct IdleTunnels {
+    tunnels: VecDeque<(TunnelKey, TunnelSender)>,
+    /// Uses of the pool since the last sweep.
+    unswept: usize,
+}
 
 impl IdleTunnels {
+    /// Drop the tunnels that can carry no more calls.
+    fn sweep(&mut self) {
+        self.tunnels.retain(|(_, sender)| sender.reusable());
+        self.unswept = 0;
+    }
+
+    /// Sweep a pool of n tunnels once in n uses, so that its size does not add
+    /// to the cost of a call.
+    fn sweep_if_due(&mut self) {
+        self.unswept += 1;
+        if self.unswept > self.tunnels.len() {
+            self.sweep();
+        }
+    }
+
+    /// Take the tunnel that came back last. Those that only a burst needed then
+    /// go idle, and the peer closes them.
     fn checkout(&mut self, key: &TunnelKey) -> Option<TunnelSender> {
-        self.0.retain(|(_, sender)| sender.reusable());
-        let index = self
-            .0
-            .iter()
-            .position(|(peer, sender)| peer == key && sender.inner.is_ready())?;
-        self.0.remove(index).map(|(_, sender)| sender)
+        self.sweep_if_due();
+        let found = self.tunnels.iter().rposition(|(peer, sender)| {
+            peer == key && sender.inner.is_ready() && sender.reusable()
+        });
+        let Some(index) = found else {
+            // The caller dials now. The peer also counts expired tunnels until
+            // they close, so holding on to them could make it refuse this one.
+            self.sweep();
+            return None;
+        };
+        self.tunnels.remove(index).map(|(_, sender)| sender)
     }
 
     fn park(&mut self, key: &TunnelKey, sender: TunnelSender) {
-        self.0.retain(|(_, sender)| sender.reusable());
         if !sender.reusable() {
             return;
         }
+        self.sweep_if_due();
         // Evict the least recently returned idle tunnel. Reusing a live peer
         // refreshes its position, while departed peers cannot reserve slots
         // forever. Eviction never touches an active response or replays work.
-        if self.0.len() == TUNNEL_POOL_CAP {
-            self.0.pop_front();
+        if self.tunnels.len() == TUNNEL_POOL_CAP {
+            self.tunnels.pop_front();
         }
-        self.0.push_back((key.clone(), sender));
+        self.tunnels.push_back((key.clone(), sender));
     }
 }
 
@@ -501,15 +543,10 @@ fn tunnel_key(peer: &Peer<'_>, kind: &'static str) -> TunnelKey {
 /// The establishment is a bodiless GET, so the fleet HMAC signs it whole —
 /// the one signature every call on this tunnel then rides.
 async fn establish(peer: &Peer<'_>, kind: &'static str) -> anyhow::Result<TunnelSender> {
-    let reuse_clock = if kind == "rpc" {
-        let domain = crate::asyncrt::services()
-            .domain_token()
-            .context("RPC tunnel source domain is unavailable")?;
-        let started_ms = domain.mono_ms()?;
-        Some((domain, started_ms))
-    } else {
-        None
-    };
+    let domain = crate::asyncrt::services()
+        .domain_token()
+        .context("tunnel source domain is unavailable")?;
+    let started_ms = domain.mono_ms()?;
     let mut request = peer
         .http
         .get(format!("http://{}/peer/tunnel", peer.addr))
@@ -545,15 +582,18 @@ async fn establish(peer: &Peer<'_>, kind: &'static str) -> anyhow::Result<Tunnel
         "tunnel establishment answered {}",
         response.status()
     );
-    let reuse = match reuse_clock {
-        Some((domain, started_ms)) => Some(ReuseWindow {
-            domain,
-            // Leave half the receiving interval for a queued or delayed next
-            // submission. This is a cache hint, never authority to replay work.
-            expires_ms: started_ms
-                .saturating_add(u64::from(rpc_idle_interval(response.headers())?) / 2),
-        }),
-        None => None,
+    let (idle_ms, renewable) = if kind == "rpc" {
+        (u64::from(rpc_idle_interval(response.headers())?), false)
+    } else {
+        (FETCH_IDLE.as_millis() as u64, true)
+    };
+    // Leave half the receiving interval for a queued or delayed next
+    // submission. This is a cache hint, never authority to replay work.
+    let window_ms = idle_ms / 2;
+    let reuse = ReuseWindow {
+        domain,
+        expires_ms: started_ms.saturating_add(window_ms),
+        renewal_ms: renewable.then_some(window_ms),
     };
     let upgraded = response.upgrade().await?;
     let (sender, connection) = hyper::client::conn::http1::Builder::new()
@@ -684,6 +724,7 @@ async fn send_on_tunnel(
         .try_send_request(request)
         .await
         .map_err(Box::new)?;
+    sender.reuse.renew();
     let reusable =
         (response.status() != StatusCode::SWITCHING_PROTOCOLS).then(|| (key.clone(), sender));
     Ok(response.map(|body| PooledResponseBody { body, reusable }))
@@ -866,6 +907,7 @@ async fn serve_rpc(
                     "RPC method header is missing",
                 )));
             };
+            let capacity_handoff = inner.headers().contains_key(HANDOFF_HEADER);
             let body_limit = if matches!(&authority, Some(crate::runtime::RpcAuthority::Name(_))) {
                 crate::application::event_stream::name_resolution::MAX_REQUEST_BYTES
             } else if matches!(&authority, Some(crate::runtime::RpcAuthority::Catalog(_))) {
@@ -931,6 +973,7 @@ async fn serve_rpc(
                     request_id,
                     authority,
                 },
+                capacity_handoff,
             )
             .await;
             let (parts, body) = reply.into_parts();
@@ -1089,6 +1132,7 @@ impl Body for RetainedRpcBody {
 pub(crate) struct RpcControl<'a> {
     pub(crate) reservation: Option<&'a crate::host_channels::RpcReservation>,
     pub(crate) request_id: Option<crate::engine_api::RequestId>,
+    pub(crate) capacity_handoff: bool,
     pub(crate) authority: Option<&'a crate::runtime::RpcAuthority>,
     pub(crate) deadline_ms: Option<u64>,
 }
@@ -1129,6 +1173,9 @@ pub(crate) async fn rpc(
                     REQUEST_ID_HEADER,
                     crate::engine_api::request_id_string(request_id),
                 );
+            }
+            if control.capacity_handoff {
+                inner = inner.header(HANDOFF_HEADER, "1");
             }
             Ok(inner.body(body)?)
         },

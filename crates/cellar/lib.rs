@@ -141,6 +141,9 @@ mod outbound_rpc;
 mod rpc_reservation;
 #[path = "execution/rpc_response.rs"]
 mod rpc_response;
+#[cfg(not(cellar_internal_tests))]
+#[path = "execution/turn_relief.rs"]
+mod turn_relief;
 // Retain host interfaces while their remaining native frontends are ported.
 #[allow(dead_code)]
 #[path = "transport/tcp/mod.rs"]
@@ -230,6 +233,8 @@ pub mod otlp;
 pub mod ownership_store;
 #[path = "fleet/peer/auth.rs"]
 pub mod peer_auth;
+#[path = "fleet/peer/lease.rs"]
+pub(crate) mod peer_lease;
 #[path = "fleet/peer/probe.rs"]
 pub mod peer_probe;
 #[path = "runtime/workers/pool.rs"]
@@ -252,6 +257,8 @@ pub mod replica_storage;
 pub mod replication;
 #[path = "durability/replication/coverage.rs"]
 pub(crate) mod replication_coverage;
+#[path = "durability/replication/dirty_cells.rs"]
+mod replication_dirty_cells;
 #[path = "durability/replication/options.rs"]
 pub mod replication_options;
 #[path = "durability/replication/work.rs"]

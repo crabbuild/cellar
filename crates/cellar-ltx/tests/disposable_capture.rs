@@ -391,6 +391,70 @@ fn measured_l0_read_declines_before_payload_and_preserves_exact_bytes() {
     db.close().unwrap();
 }
 
+#[tokio::test]
+async fn cuts_that_a_merge_covers_can_go_while_capture_continues() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("merged.sqlite");
+    let mut db = Db::open_replicated_with_host(&path, Default::default(), None).unwrap();
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer.execute_batch("CREATE TABLE t(a)").unwrap();
+    let client = FileReplicaClient::new(root.path().join("replica").to_str().unwrap());
+    let staged = db.staged_cuts();
+    assert!(staged.redundant(TXID(u64::MAX)).unwrap().is_empty());
+    for value in 1..=6 {
+        writer
+            .execute("INSERT INTO t VALUES (?1)", [value])
+            .unwrap();
+        db.capture().unwrap();
+        let txid = db.pos().unwrap().txid;
+        let bytes = staged.read_if(txid, |_| true).unwrap().unwrap();
+        client.write_ltx_file(0, txid, txid, &bytes).await.unwrap();
+    }
+
+    let last = db.pos().unwrap().txid;
+    let names = |covered| -> Vec<_> {
+        let files = staged.redundant(TXID(covered)).unwrap();
+        files
+            .iter()
+            .map(|file| file.file_stem().unwrap().to_str().unwrap().to_owned())
+            .collect()
+    };
+    let cut = |txid| format!("{0}-{0}", TXID(txid));
+    assert_eq!(names(0), Vec::<String>::new());
+    assert_eq!(names(3), [cut(1), cut(2), cut(3)]);
+    // The next capture and a reopened database continue from the newest cut.
+    let older: Vec<_> = (1..last.0).map(cut).collect();
+    assert_eq!(names(last.0), older);
+    assert_eq!(names(u64::MAX), older);
+
+    for file in staged.redundant(last).unwrap() {
+        std::fs::remove_file(file).unwrap();
+    }
+    let error = staged.read_if(TXID(1), |_| true).unwrap_err();
+    assert!(
+        matches!(error, cellar_ltx::Error::Io(error) if error.kind() == io::ErrorKind::NotFound)
+    );
+    writer.execute("INSERT INTO t VALUES (7)", []).unwrap();
+    db.capture().unwrap();
+    let next = db.pos().unwrap().txid;
+    assert_eq!(next, TXID(last.0 + 1));
+    assert!(!db.last_sync_timing().snapshot);
+    let bytes = staged.read_if(next, |_| true).unwrap().unwrap();
+    client.write_ltx_file(0, next, next, &bytes).await.unwrap();
+    db.close().unwrap();
+    let mut db = Db::open_replicated_with_host(&path, Default::default(), None).unwrap();
+    assert_eq!(db.pos().unwrap().txid, next);
+    db.close().unwrap();
+
+    let output = root.path().join("restored.sqlite");
+    cellar_ltx::restore(&client, &output, next).await.unwrap();
+    let restored = rusqlite::Connection::open(output).unwrap();
+    let sum: i64 = restored
+        .query_row("SELECT sum(a) FROM t", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(sum, 28);
+}
+
 /// Run this test alone to compare capture time and process peak memory.
 #[test]
 #[ignore = "manual LTX capture benchmark"]

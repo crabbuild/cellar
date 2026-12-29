@@ -116,6 +116,13 @@ pub async fn live_nodes(bucket: &Bucket, now_ms: u64) -> BTreeSet<String> {
     scan_nodes(bucket, now_ms).await.live
 }
 
+/// Whether the lease of a node has run out. A record that is missing or cannot
+/// be read does not say so.
+pub(crate) async fn lease_has_ended(bucket: &Bucket, node: &str, now_ms: u64) -> bool {
+    let read = read_node(bucket, &format!("nodes/{node}.json")).await;
+    matches!(read, Ok(Some((record, _))) if record.node == node && record.expires_ms <= now_ms)
+}
+
 /// The fleet's node records, split by lease state at one instant.
 struct NodeScan {
     dead: Vec<String>,

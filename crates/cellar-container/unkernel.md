@@ -126,7 +126,7 @@ SQLite shares checksummed 1 MiB regions across up to 64 snapshots per disk and r
 | API | Per-volume behavior |
 | --- | --- |
 | `Image::with_data_disk` | Pinned [1–32 GiB template](../../tools/qualification/unkernel/data_disk.py) or built-in 4 GiB disk |
-| `Config::volume_limit_mib` | 1–512 MiB of changed blocks including ext4 metadata, separate from guest RAM. Defaults to 8 MiB |
+| `Config::volume_limit_mib` | 1–32,768 MiB of changed blocks including ext4 metadata. Above 8 MiB (default), reserve private scratch for verified blocks and new writes. Reads cache one region |
 | `Config::volume_retention_mib` | Optional cap on distinct region payloads including snapshots. Excludes SQLite overhead. `ResourceLimit::VolumeRetention` rolls back publication |
 | `Unkernel::volume_usage` | Generation, snapshot count and retained bytes |
 

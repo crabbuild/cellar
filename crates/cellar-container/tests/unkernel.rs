@@ -1,6 +1,8 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 #![cfg(any(feature = "unkernel", feature = "unkernel-wasmtime"))]
+// Match cellar-container when proving Send for futures holding a fleet context.
+#![recursion_limit = "256"]
 #![allow(clippy::disallowed_methods)]
 
 use anyhow::{ensure, Result};
@@ -104,6 +106,16 @@ impl Cell for Root {
                 #[cfg(feature = "unkernel-wasmtime")]
                 phase if phase.starts_with("link-") => {
                     Box::pin(gateway_resume::invoke(&self, &context, phase)).await?;
+                }
+                #[cfg(feature = "unkernel-wasmtime")]
+                "gateway-restored-usage" => {
+                    ensure!(self.0.network_stats(&context)? == Default::default());
+                    let usage = self.0.flush_network_stats(&context).await?;
+                    ensure!(
+                        usage.tcp_connections == 1 && usage.udp_flows == 1 && usage.denied >= 2
+                    );
+                    ensure!(usage.bytes_received > 70006 && usage.active_flows == 0);
+                    ensure!(self.0.flush_network_stats(&context).await? == usage);
                 }
                 #[cfg(feature = "unkernel-wasmtime")]
                 "gateway-other" => {
@@ -380,6 +392,39 @@ impl Cell for Root {
                         .run(&context, Job::new(["test", "!", "-e", "/mnt/input/binary"]))
                         .await?;
                     ensure!(clean.exit_code == 0);
+                    #[cfg(unix)]
+                    {
+                        let dir = tempfile::tempdir()?;
+                        let file = dir.path().join("granted");
+                        std::fs::write(&file, b"old-data")?;
+                        std::fs::write(dir.path().join("other"), b"unlisted")?;
+                        let root = std::fs::File::open(dir.path())?;
+                        let job=Job::new(["sh","-ec",
+                            "test ! -e /mnt/input/other; test $(cat /mnt/input/granted) = old-data; printf new >/mnt/input/granted"])
+                            .host_files(&root,&["granted".into()],true)?;
+                        ensure!(self
+                            .0
+                            .run_once(&context, "live", job.clone())
+                            .await
+                            .is_err());
+                        let out = self.0.run(&context, job).await?;
+                        ensure!(
+                            out.exit_code == 0 && std::fs::read(file)? == b"new",
+                            "{out:?}"
+                        );
+                        ensure!(std::fs::read(dir.path().join("other"))? == b"unlisted");
+                    }
+                    for (cmd, status) in [
+                        ("printf retained >/mnt/input/report", 0),
+                        ("printf lost >/mnt/input/report; exit 7", 7),
+                        ("test $(cat /mnt/input/report) = retained", 0),
+                    ] {
+                        let out = self
+                            .0
+                            .run_shared(&context, "reports", Job::new(["sh", "-ec", cmd]))
+                            .await?;
+                        ensure!(out.exit_code == status, "{out:?}");
+                    }
                 }
                 #[cfg(feature = "unkernel-wasmtime")]
                 phase @ ("volume-seed" | "volume-reopen") => {
@@ -1500,6 +1545,8 @@ async fn gateway_job(provider: &Unkernel, context: &Context, phase: &str) -> Res
         JobState::Completed(_)
     ));
     ensure!(provider.network_stats(context)? == stats);
+    ensure!(provider.flush_network_stats(context).await? == stats);
+    ensure!(provider.flush_network_stats(context).await? == stats);
     ensure!(provider
         .run_once(context, "gateway-run", Job::new(["sh", "-c", &script]))
         .await
@@ -1539,6 +1586,8 @@ async fn gateway_dhcp_dns_tcp_udp_and_cell_policy() -> Result<()> {
         .allow_udp_dns("echo.test", "localhost", udp, &["127.0.0.1".parse()?])?;
     let sink = UdpSocket::bind("127.0.0.1:0").await?;
     let port = sink.local_addr()?.port();
+    let recovery = Config::wasmtime("Counter", image.clone(), Ownership::LocalChecksAndExpiry)?
+        .allow_gateway(&scope, policy.clone())?;
     let limited = Gateway::default()
         .allow_udp("first.test", format!("127.0.0.1:{port}").parse()?)?
         .allow_udp("second.test", format!("127.0.0.1:{port}").parse()?)?
@@ -1578,6 +1627,14 @@ async fn gateway_dhcp_dns_tcp_udp_and_cell_policy() -> Result<()> {
         tokio::try_join!(serve, exercise(&directory, config, 1, 60, &steps))
     })
     .await??;
+    exercise(
+        &directory,
+        recovery,
+        1,
+        60,
+        &[("gateway-restored-usage", 0)],
+    )
+    .await?;
     let mut data = [0; 32];
     let n = tokio::time::timeout(Duration::from_secs(1), sink.recv(&mut data)).await??;
     ensure!(&data[..n] == b"ok");

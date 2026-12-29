@@ -168,20 +168,14 @@ impl Broker {
         self.metadata().metrics(at, waiting)
     }
 
-    async fn rearm(&self, context: &Context, at: i64, wait: bool) -> Result<()> {
+    fn next_wake(&self, at: i64) -> Result<Option<i64>> {
         self.open()?;
         let paused = self.paused()?;
         let consumer = self.consumer();
-        let active=number(&self.exec("SELECT COUNT(DISTINCT lease_id) AS count FROM __sys_queue_messages INDEXED BY __sys_queue_messages_lease WHERE lease_id IS NOT NULL AND leased_until>?",&[at.into()])?.remove(0),"count")? as usize;
-        let capacity = !paused
-            && consumer.as_ref().is_some_and(|consumer| {
-                policy::can_install_lease(
-                    active,
-                    consumer
-                        .max_concurrency
-                        .unwrap_or(self.config.limits.max_concurrency),
-                )
-            });
+        let capacity = match &consumer {
+            Some(consumer) if !paused => self.has_capacity(at, consumer)?,
+            _ => false,
+        };
         let mut ready = Vec::new();
         if capacity {
             let max = consumer.as_ref().unwrap().max_batch_size as i64;
@@ -253,16 +247,20 @@ impl Broker {
             batch = Some(batch.map_or(pending, |batch| batch.min(pending)));
         }
         let sweep = [sweep, receipts, purge].into_iter().flatten().min();
-        match policy::rearm(at, batch, visible, lease, sweep) {
+        Ok(policy::rearm(at, batch, visible, lease, sweep))
+    }
+
+    async fn rearm(&self, context: &Context, at: i64, wait: bool) -> Result<()> {
+        match self.next_wake(at)? {
             None if self.storage.is_raft() => self.storage.cancel_raft_work("queue"),
             Some(deadline) if self.storage.is_raft() => {
                 self.storage.arm_raft_work("queue", deadline)
             }
             None => self.storage.delete_alarm(),
             Some(deadline) if wait => {
-                crate::native_worker::queue_alarm_wait(context, deadline).await
+                crate::native_worker::queue_alarm_wait(context, deadline, at).await
             }
-            Some(deadline) => self.storage.set_alarm(deadline),
+            Some(deadline) => crate::native_worker::queue_alarm(context, deadline, at),
         }
     }
 
@@ -435,7 +433,18 @@ impl Broker {
     }
 
     fn candidates(&self, at: i64, limit: usize) -> Result<Vec<SqlRow>> {
-        self.exec("SELECT seq,id,body,content_type,size,enqueued_at,visible_at,attempts,lease_id,lease_generation,leased_until,purge_on_settle FROM __sys_queue_messages WHERE dlq_target IS NULL AND ((purge_on_settle=1 AND (lease_id IS NULL OR leased_until<=?)) OR (purge_on_settle=0 AND visible_at<=? AND (lease_id IS NULL OR leased_until<=?))) ORDER BY visible_at,seq LIMIT ?",&[at.into(),at.into(),at.into(),(limit as i64).into()])
+        self.exec(CANDIDATES, &[at.into(), i64::try_from(limit)?.into()])
+    }
+
+    fn has_capacity(&self, at: i64, consumer: &Consumer) -> Result<bool> {
+        let rows = self.exec(ACTIVE_BATCHES, &[at.into()])?;
+        let row = rows.first().ok_or_else(|| error("missing lease count"))?;
+        Ok(policy::can_install_lease(
+            usize::try_from(number(row, "count")?)?,
+            consumer
+                .max_concurrency
+                .unwrap_or(self.config.limits.max_concurrency),
+        ))
     }
 
     fn lease_batch(
@@ -444,13 +453,7 @@ impl Broker {
         consumer: &Consumer,
         lease_duration_ms: i64,
     ) -> Result<Option<Value>> {
-        let active=number(&self.exec("SELECT COUNT(DISTINCT lease_id) AS count FROM __sys_queue_messages WHERE lease_id IS NOT NULL AND leased_until>?",&[at.into()])?.remove(0),"count")? as usize;
-        if !policy::can_install_lease(
-            active,
-            consumer
-                .max_concurrency
-                .unwrap_or(self.config.limits.max_concurrency),
-        ) {
+        if !self.has_capacity(at, consumer)? {
             return Ok(None);
         }
         let rows = self.candidates(at, consumer.max_batch_size + 256)?;
@@ -488,6 +491,16 @@ impl Broker {
         {
             return Ok(None);
         }
+        self.install_batch(at, consumer, lease_duration_ms, &rows)
+    }
+
+    fn install_batch(
+        &self,
+        at: i64,
+        consumer: &Consumer,
+        lease_duration_ms: i64,
+        rows: &[SqlRow],
+    ) -> Result<Option<Value>> {
         let facts = rows
             .iter()
             .map(|row| {
@@ -874,6 +887,45 @@ impl Broker {
         Ok(policy::settlement_matches(&current, &submitted).then_some(rows))
     }
 
+    /// A successful settlement frees one slot. Fill at most that slot
+    /// while still in this turn. The alarm owns partial batches, retries,
+    /// reclamation and all Raft deliveries.
+    fn refill(&self, at: i64, consumer: &Consumer) -> Result<Option<Value>> {
+        if self.storage.is_raft() || self.callback.is_some() || self.paused()? {
+            return Ok(None);
+        }
+        // Only take over when a future recovery wake is already installed.
+        // get_alarm hides the generation currently being consumed.
+        let Some(wake) = self.storage.get_alarm()?.filter(|wake| *wake > at) else {
+            return Ok(None);
+        };
+        if !self.has_capacity(at, consumer)? {
+            return Ok(None);
+        }
+        let rows = self.candidates(at, consumer.max_batch_size)?;
+        if rows.len() != consumer.max_batch_size {
+            return Ok(None);
+        }
+        for row in &rows {
+            if optional_text(row, "lease_id")?.is_some()
+                || optional_number(row, "leased_until")?.is_some()
+                || number(row, "purge_on_settle")? != 0
+                || number(row, "attempts")? != 0
+                || number(row, "enqueued_at")? <= self.retention_cutoff(at)
+            {
+                return Ok(None);
+            }
+        }
+        let batch = self.install_batch(at, consumer, self.config.lease_duration_ms, &rows)?;
+        // Keep earlier recovery coverage, including its publication gate.
+        // A newly due batch or a nearer sweep still moves the alarm forward.
+        match self.next_wake(at)? {
+            Some(deadline) if deadline < wake => self.storage.set_alarm(deadline)?,
+            _ => crate::native_worker::refresh_wake_gate(self.storage.scope()?)?,
+        }
+        Ok(batch)
+    }
+
     async fn settle(&self, context: &Context, body: &Value) -> Result<bool> {
         self.open()?;
         let at = clock::capture(&self.storage, now())?;
@@ -916,6 +968,20 @@ impl Broker {
             tracing::error!(%error,"Queue DLQ transfer deferred");
         }
         let rearm_at = clock::capture(&self.storage, now())?;
+        if !exception && !retry_batch && retries.is_empty() {
+            if let Some(batch) = self.refill(rearm_at, &consumer)? {
+                // As for alarm dispatch, the channel send must wait for
+                // the lease position and the current ownership proof.
+                crate::native_worker::queue_dispatch(
+                    context,
+                    consumer.script,
+                    self.queue.clone(),
+                    batch,
+                )
+                .await?;
+                return Ok(true);
+            }
+        }
         self.rearm(context, rearm_at, false).await?;
         Ok(true)
     }

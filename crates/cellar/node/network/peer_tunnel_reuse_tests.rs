@@ -133,6 +133,7 @@ async fn rpc_reuse_retires_an_old_tunnel_before_delayed_submission_crosses_idle_
                     RpcControl {
                         reservation: None,
                         request_id: None,
+                        capacity_handoff: false,
                         authority: None,
                         deadline_ms: None,
                     },
@@ -180,9 +181,9 @@ async fn rpc_reuse_retires_an_old_tunnel_before_delayed_submission_crosses_idle_
                 // it before the checkout behavior under test can observe it.
                 {
                     let mut pool = TUNNELS.get_or_init(Default::default).lock().unwrap();
-                    anyhow::ensure!(pool.0.len() < TUNNEL_POOL_CAP);
-                    anyhow::ensure!(!pool.0.iter().any(|(cached, _)| cached == &key));
-                    pool.0.push_back((key.clone(), sender));
+                    anyhow::ensure!(pool.tunnels.len() < TUNNEL_POOL_CAP);
+                    anyhow::ensure!(!pool.tunnels.iter().any(|(cached, _)| cached == &key));
+                    pool.tunnels.push_back((key.clone(), sender));
                 }
                 let reply =
                     crate::asyncrt::timeout(std::time::Duration::from_secs(2), call()).await;
@@ -336,7 +337,11 @@ async fn rpc_reuse_rejects_a_stopped_owner_even_before_its_io_observes_shutdown(
             let expires_ms = domain.mono_ms()? + 10_000;
             let sender = TunnelSender {
                 inner,
-                reuse: Some(ReuseWindow { domain, expires_ms }),
+                reuse: ReuseWindow {
+                    domain,
+                    expires_ms,
+                    renewal_ms: None,
+                },
             };
             assert!(sender.reusable());
             Ok::<_, anyhow::Error>((sender, connection, owner))
@@ -349,6 +354,139 @@ async fn rpc_reuse_rejects_a_stopped_owner_even_before_its_io_observes_shutdown(
     assert!(!sender.reusable());
     drop((sender, connection, owner));
     Ok(())
+}
+
+/// An idle tunnel of `auth` to `address` and the peer's end of its connection.
+async fn idle_tunnel(
+    auth: &PeerAuth,
+    address: &str,
+    expires_ms: u64,
+    renewal_ms: Option<u64>,
+) -> anyhow::Result<(TunnelKey, TunnelSender, tokio::io::DuplexStream)> {
+    let (client, peer) = tokio::io::duplex(4096);
+    let (mut inner, connection) = hyper::client::conn::http1::Builder::new()
+        .handshake::<_, TunnelBody>(TokioIo::new(client))
+        .await?;
+    crate::asyncrt::spawn(async move {
+        let _ = connection.await;
+    })
+    .detach();
+    inner.ready().await?;
+    let key = TunnelKey {
+        address: address.into(),
+        kind: "rpc",
+        target: "peer".into(),
+        scope: auth.tunnel_scope(),
+    };
+    let domain = crate::asyncrt::services()
+        .domain_token()
+        .context("the test has no domain")?;
+    let reuse = ReuseWindow {
+        domain,
+        expires_ms,
+        renewal_ms,
+    };
+    Ok((key, TunnelSender { inner, reuse }, peer))
+}
+
+#[tokio::test]
+async fn a_new_dial_first_closes_every_expired_tunnel() -> anyhow::Result<()> {
+    use tokio::io::AsyncReadExt;
+    let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain
+        .run(async {
+            let auth = &PeerAuth::new([0; 32], "origin")?;
+            let live_ms = crate::asyncrt::mono_ms() + 60_000;
+            let mut pool = IdleTunnels::default();
+            let mut peers = Vec::new();
+            for (address, expires_ms) in [("a", 0), ("a", 0), ("b", live_ms), ("c", 0)] {
+                let (key, sender, peer) = idle_tunnel(auth, address, expires_ms, None).await?;
+                pool.tunnels.push_back((key, sender));
+                peers.push(peer);
+            }
+            let (key, spare, _peer) = idle_tunnel(auth, "a", live_ms, None).await?;
+            assert!(pool.checkout(&key).is_none());
+            assert_eq!(pool.tunnels.len(), 1);
+            for index in [0, 1, 3] {
+                let mut byte = [0; 1];
+                let read = peers[index].read(&mut byte);
+                let closed = crate::asyncrt::timeout(std::time::Duration::from_secs(5), read);
+                assert_eq!(closed.await??, 0);
+            }
+            // What is left still serves its own peer, and the new tunnel too.
+            pool.park(&key, spare);
+            assert!(pool.checkout(&key).is_some());
+            let other = TunnelKey {
+                address: "b".into(),
+                ..key
+            };
+            assert!(pool.checkout(&other).is_some());
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+    domain.shutdown().await;
+    result?
+}
+
+#[tokio::test]
+async fn only_a_fetch_tunnel_is_renewed_by_its_answers() -> anyhow::Result<()> {
+    let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain
+        .run(async {
+            let auth = &PeerAuth::new([0; 32], "origin")?;
+            for (renewal_ms, reusable) in [(Some(60_000), true), (None, false)] {
+                let (_, mut sender, _peer) = idle_tunnel(auth, "a", 0, renewal_ms).await?;
+                assert!(!sender.reusable());
+                sender.reuse.renew();
+                assert_eq!(sender.reusable(), reusable);
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+    domain.shutdown().await;
+    result?
+}
+
+#[tokio::test]
+async fn the_receiver_closes_a_fetch_tunnel_without_calls() -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain
+        .run(async {
+            let (app, _routes) = super::super::capacity_tests::app("peer")?;
+            let (mut client, server) = tokio::io::duplex(4096);
+            let service = service_fn(move |mut request: Request<Incoming>| {
+                let app = app.clone();
+                let upgrade = hyper::upgrade::on(&mut request);
+                crate::asyncrt::spawn(async move {
+                    let idle = std::time::Duration::from_millis(50);
+                    serve_do(upgrade.await.unwrap(), app, idle).await;
+                })
+                .detach();
+                let mut reply = response(StatusCode::SWITCHING_PROTOCOLS, "");
+                let upgrade = hyper::header::HeaderValue::from_static(TUNNEL_PROTOCOL);
+                reply.headers_mut().insert(hyper::header::UPGRADE, upgrade);
+                async move { Ok::<_, Infallible>(reply) }
+            });
+            crate::asyncrt::spawn(async move {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(server), service)
+                    .with_upgrades()
+                    .await;
+            })
+            .detach();
+            let request =
+                b"GET / HTTP/1.1\r\nupgrade: cellar-tunnel\r\nconnection: upgrade\r\n\r\n";
+            client.write_all(request).await?;
+            let mut answer = String::new();
+            let read = client.read_to_string(&mut answer);
+            crate::asyncrt::timeout(std::time::Duration::from_secs(5), read).await??;
+            assert!(answer.starts_with("HTTP/1.1 101"), "{answer}");
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+    domain.shutdown().await;
+    result?
 }
 
 #[tokio::test]

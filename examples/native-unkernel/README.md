@@ -190,7 +190,7 @@ The [end-to-end check](pdf/smoke.py) builds in a temporary directory, checks
 corruption detection and retries the job with an empty host `PATH`.
 Run `python3 examples/native-unkernel/pdf/smoke.py` after building both binaries.
 
-For hardware user code on Apple Silicon, see the [HVF example](hvf.md).
+See the [Apple HVF](hvf.md) and [experimental ARM64 KVM loop](kvm.rs) examples.
 
 ## Run a packaged OCI image
 
@@ -377,6 +377,7 @@ unused pages once and records
 
 | SDK workflow mode | Minimum duration | Coverage |
 | --- | --- | --- |
+| `linux-managed-load` | 3 minutes | Two cells sharing a sandbox name, stale epochs, failed-command rollback and resource reclamation |
 | `linux-soak` | 15 minutes | Worker retirement, cache reuse and repeated guest lifecycles |
 | `linux-coverage` | Workload dependent | Scale tests, managed worker recovery, dashboard leases and ARM64 image compatibility |
 | `linux-scale` | Workload dependent | Worker revocation, SMP forks, disk restore, large streams and gateway stress |

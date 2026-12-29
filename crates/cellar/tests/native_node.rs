@@ -20,6 +20,8 @@ mod node_fixture;
 use node_fixture::*;
 #[path = "support/node_events.rs"]
 mod node_events;
+#[path = "support/node_facets.rs"]
+mod node_facets;
 #[path = "support/node_filesystem.rs"]
 mod node_filesystem;
 #[path = "support/node_filesystem_capacity.rs"]
@@ -36,6 +38,8 @@ mod node_ingress;
 mod node_preserve;
 #[path = "support/node_retirement.rs"]
 mod node_retirement;
+#[path = "support/node_routes.rs"]
+mod node_routes;
 #[path = "support/node_s3bench.rs"]
 mod node_s3bench;
 use anyhow::{ensure, Context as _, Result};
@@ -2754,7 +2758,7 @@ impl Cell for AlarmResident {
                 .unwrap_or(0)
                 + 1;
             storage.put_json("count", &serde_json::json!(count))?;
-            if request.url.ends_with("/armed") {
+            if request.url.ends_with("armed") {
                 storage.set_alarm(cellar::asyncrt::wall_ms() + 60_000)?;
             }
             Ok(response(count))
@@ -2762,24 +2766,19 @@ impl Cell for AlarmResident {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn full_node_admits_cold_cells_past_a_covered_alarm() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let core = Executor::new("alarm-admission-core")?;
-    let bucket = Bucket::open_dev(&directory.path().join("fleet.sqlite"))?;
-    let (mut config, services) = inputs(
-        "alarm-admission",
-        &directory.path().join("state"),
-        &core,
-        Some(bucket),
-        0,
-    )
-    .await?;
+/// Start a node that has room for two cells.
+async fn crowded_node(
+    name: &str,
+    directory: &Path,
+    core: &Executor,
+    bucket: Bucket,
+) -> Result<Node> {
+    let (mut config, services) = inputs(name, directory, core, Some(bucket), 0).await?;
     config.actor.core.max_resident = 2;
     config.actor.core.max_activations = 2;
     config.actor.core.max_evictions = 1;
     config.actor.core.alarm_resident_ms = 3_600_000;
-    config.actor.core.operation_deadline_ms = Some(1_000);
+    config.actor.core.operation_deadline_ms = Some(5_000);
     config.runtime.handler_budget = Duration::from_secs(4);
     let applications = CompiledApplications::default().register("embedded-node", "test", || {
         Ok(Arc::new(
@@ -2798,6 +2797,74 @@ async fn full_node_admits_cold_cells_past_a_covered_alarm() -> Result<()> {
     })?;
     let node = Node::start(config, services, graph(), applications).await?;
     ready(&node).await?;
+    Ok(node)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn moved_alarms_share_a_wake_entry_until_their_cells_leave() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let core = Executor::new("moved-alarm-core")?;
+    let bucket = Bucket::open_dev(&directory.path().join("fleet.sqlite"))?;
+    let state = directory.path().join("state");
+    let node = crowded_node("moved-alarm", &state, &core, bucket.clone()).await?;
+    let client = client()?;
+    let result = async {
+        for count in ["1", "2", "3"] {
+            for cell in ["/armed", "/rearmed"] {
+                ensure!(
+                    call(&client, &node, reqwest::Method::GET, cell).await? == count,
+                    "alarm cell failed"
+                );
+            }
+        }
+        // The later alarms rest on the entry of the first one, and no cell can
+        // leave on that. This request waits for the node to look after them.
+        ensure!(
+            call(&client, &node, reqwest::Method::GET, "/new")
+                .await
+                .map_err(|error| error.context("cold request past moved alarms"))?
+                == "1",
+            "cold cell was not admitted"
+        );
+        let reader = ExecutionDomain::new(tokio::runtime::Handle::current());
+        let settled = reader.run(async {
+            loop {
+                let entries = bucket.list("wake/entries/").await?;
+                let newest = |entry: &&object_store::ObjectMeta| {
+                    entry.location.as_ref().ends_with("-0000000000000003")
+                };
+                if entries.len() == 2 && entries.iter().filter(newest).count() == 2 {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let settled = tokio::time::timeout(Duration::from_secs(5), settled).await;
+        reader.shutdown().await;
+        settled.map_err(|_| anyhow::anyhow!("a wake entry of a past alarm remains"))???;
+        ensure!(
+            call(&client, &node, reqwest::Method::GET, "/armed").await? == "4",
+            "alarm cell write lost across eviction"
+        );
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    let outcome = node.shutdown(ShutdownMode::Preserve).await?;
+    result?;
+    ensure!(
+        matches!(outcome, NodeOutcome::Stopped(_)),
+        "unexpected stop {outcome:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_node_admits_cold_cells_past_a_covered_alarm() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let core = Executor::new("alarm-admission-core")?;
+    let bucket = Bucket::open_dev(&directory.path().join("fleet.sqlite"))?;
+    let state = directory.path().join("state");
+    let node = crowded_node("alarm-admission", &state, &core, bucket.clone()).await?;
     let client = client()?;
     let result = async {
         ensure!(
@@ -2816,6 +2883,15 @@ async fn full_node_admits_cold_cells_past_a_covered_alarm() -> Result<()> {
                 .map_err(|error| error.context("cold request at full residency"))?
                 == "1",
             "cold cell was not admitted"
+        );
+        // Without this record a scan would wake the cell for an entry of a past
+        // alarm, so the eviction did not overtake it.
+        let reader = ExecutionDomain::new(tokio::runtime::Handle::current());
+        let retired = reader.run(bucket.list("wake/retired/")).await;
+        reader.shutdown().await;
+        ensure!(
+            retired??.len() == 1,
+            "the alarm cell left with its wake entries unsettled"
         );
         ensure!(
             call(&client, &node, reqwest::Method::GET, "/armed").await? == "2",
@@ -2925,6 +3001,10 @@ async fn remote_workflow_deletion_preserves_gated_handler_completion() -> Result
             .await?
             .json()
             .await?;
+        for direction in ["outbound", "inbound"] {
+            let calls = &state["rpc"][direction]["active_requests"];
+            ensure!(calls.is_u64(), "no {direction} call count: {state}");
+        }
         if state["published"]
             .as_array()
             .unwrap()

@@ -353,6 +353,17 @@ async fn with_throttled_log(
         &object_store::throttle::ThrottledStore<object_store::memory::InMemory>,
     ) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
+    with_leased_log(0, check).await
+}
+
+/// The same, on a node that knows how long a lease lives.
+async fn with_leased_log(
+    lease_ttl_ms: u64,
+    check: impl AsyncFnOnce(
+        &NodeLogManager,
+        &object_store::throttle::ThrottledStore<object_store::memory::InMemory>,
+    ) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     use crate::ltx_replication::Replication;
     use crate::sdk::{ExecutionDomain, ReplicaStorage, ReplicaStorageOptions, ReplicationOptions};
 
@@ -363,12 +374,15 @@ async fn with_throttled_log(
             let bucket = Arc::new(crate::bucket::Bucket::open_dev(
                 &directory.path().join("objects.sqlite"),
             )?);
-            let ownership = Arc::new(crate::ownership_store::BucketOwnership::new(
-                (*bucket).clone(),
-                (*bucket).clone(),
-                "bundle-index".into(),
-                "bundle-index-generation".into(),
-            ));
+            let ownership = Arc::new(
+                crate::ownership_store::BucketOwnership::new(
+                    (*bucket).clone(),
+                    (*bucket).clone(),
+                    "bundle-index".into(),
+                    "bundle-index-generation".into(),
+                )
+                .with_lease_ttl_ms(lease_ttl_ms),
+            );
             ownership.prepare_lineage().await?;
             let replica = Replication::start(
                 &directory.path().join("replicas"),
@@ -390,6 +404,7 @@ async fn with_throttled_log(
                 object_store::throttle::ThrottleConfig::default(),
             ));
             slow.store = throttle.clone();
+            slow.cas_store = throttle.clone();
             let manager = Arc::new(NodeLogManager::new(
                 &ownership.log_session()?,
                 Arc::new(slow),
@@ -499,24 +514,42 @@ async fn historical_gc_drains_proven_rows_and_backs_off_until_coverage_arrives(
     .await
 }
 
+/// The record of a retired node, without a log.
+fn tombstone(node: &str, lineage: &str) -> crate::ownership_store::NodeLeaseWire {
+    crate::ownership_store::NodeLeaseWire {
+        profile: None,
+        lineage: lineage.into(),
+        node: node.into(),
+        expires_ms: 0,
+        addr: String::new(),
+        probe_public_key: String::new(),
+        peer_protocol: 1,
+        paced_handoff: true,
+        generation: "peer-generation".into(),
+        log: None,
+        load: Default::default(),
+    }
+}
+
+fn sealed_log() -> crate::ownership_store::NodeLogWire {
+    crate::ownership_store::NodeLogWire {
+        binding: None,
+        state: "sealed".into(),
+        epoch: 1,
+        ensemble: Vec::new(),
+        tiered: 0,
+        may_have_fleet_acks: false,
+        claimant: None,
+        claimed_ms: None,
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dead_leader_sweep_reuses_only_unchanged_logless_tombstones() -> anyhow::Result<()> {
+async fn dead_leader_sweep_reuses_only_unchanged_settled_tombstones() -> anyhow::Result<()> {
     with_throttled_log(async |manager, throttle| {
         let node = "peer-test";
         let key = lease_key(node);
-        let mut lease = crate::ownership_store::NodeLeaseWire {
-            profile: None,
-            lineage: manager.lineage.clone(),
-            node: node.into(),
-            expires_ms: 0,
-            addr: String::new(),
-            probe_public_key: String::new(),
-            peer_protocol: 1,
-            paced_handoff: true,
-            generation: "peer-generation".into(),
-            log: None,
-            load: Default::default(),
-        };
+        let mut lease = tombstone(node, &manager.lineage);
         manager
             .bucket
             .put(&key, serde_json::to_vec(&lease)?)
@@ -532,16 +565,7 @@ async fn dead_leader_sweep_reuses_only_unchanged_logless_tombstones() -> anyhow:
         throttle.config_mut(|cfg| cfg.wait_get_per_call = std::time::Duration::ZERO);
         // Reuse the key with a sealed record. A fresh read must drive
         // the sealed-session collector even though expiry is still zero.
-        lease.log = Some(crate::ownership_store::NodeLogWire {
-            binding: None,
-            state: "sealed".into(),
-            epoch: 1,
-            ensemble: Vec::new(),
-            tiered: 0,
-            may_have_fleet_acks: false,
-            claimant: None,
-            claimed_ms: None,
-        });
+        lease.log = Some(sealed_log());
         let bundle = format!("log/{node}/{}/{}/bundle/1", lease.lineage, lease.generation);
         manager.bucket.put(&bundle, vec![0]).await?;
         manager
@@ -551,10 +575,167 @@ async fn dead_leader_sweep_reuses_only_unchanged_logless_tombstones() -> anyhow:
         manager.sweep_dead_leaders().await?;
         anyhow::ensure!(manager.bucket.get(&bundle).await?.is_none());
         anyhow::ensure!(manager.bucket.get(&key).await?.is_some());
-
+        // Nothing is left of that session, so its record is settled as well.
+        throttle.config_mut(|cfg| cfg.wait_get_per_call = std::time::Duration::from_secs(30));
+        crate::asyncrt::timeout(
+            std::time::Duration::from_secs(2),
+            manager.sweep_dead_leaders(),
+        )
+        .await??;
         Ok(())
     })
     .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dead_leader_sweep_passes_over_a_renewed_record_only_once() -> anyhow::Result<()> {
+    with_leased_log(60_000, async |manager, throttle| {
+        let node = "peer-test";
+        let key = lease_key(node);
+        let mut lease = tombstone(node, &manager.lineage);
+        manager
+            .bucket
+            .put(&key, serde_json::to_vec(&lease)?)
+            .await?;
+        // A record seen for the first time is read, however new it is.
+        manager.sweep_dead_leaders().await?;
+        lease.log = Some(sealed_log());
+        let bundle = format!("log/{node}/{}/{}/bundle/1", lease.lineage, lease.generation);
+        manager.bucket.put(&bundle, vec![0]).await?;
+        manager
+            .bucket
+            .put(&key, serde_json::to_vec(&lease)?)
+            .await?;
+        // A single GET would exceed the entire test window.
+        throttle.config_mut(|cfg| cfg.wait_get_per_call = std::time::Duration::from_secs(30));
+        crate::asyncrt::timeout(
+            std::time::Duration::from_secs(2),
+            manager.sweep_dead_leaders(),
+        )
+        .await??;
+        throttle.config_mut(|cfg| cfg.wait_get_per_call = std::time::Duration::ZERO);
+        anyhow::ensure!(manager.bucket.get(&bundle).await?.is_some());
+        // The record still looks new, but nobody has renewed it since.
+        manager.sweep_dead_leaders().await?;
+        anyhow::ensure!(manager.bucket.get(&bundle).await?.is_none());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dead_leader_sweep_retries_its_own_failed_recovery_at_once() -> anyhow::Result<()> {
+    with_leased_log(60_000, async |manager, _| {
+        let node = "peer-test";
+        let key = lease_key(node);
+        let mut lease = tombstone(node, &manager.lineage);
+        lease.log = Some(crate::ownership_store::NodeLogWire {
+            state: "open".into(),
+            ..sealed_log()
+        });
+        let damaged = format!(
+            "log/{node}/{}/{}/bundle/e1-1.ltxb",
+            lease.lineage, lease.generation
+        );
+        manager.bucket.put(&damaged, vec![0]).await?;
+        manager
+            .bucket
+            .put(&key, serde_json::to_vec(&lease)?)
+            .await?;
+        let state = async || {
+            let read = read_node_record(&manager.bucket, node).await?;
+            let log = read.and_then(|(wire, _)| wire.log).context("no log")?;
+            anyhow::Ok(log.state)
+        };
+        manager.sweep_dead_leaders().await?;
+        anyhow::ensure!(state().await? == "recovering");
+        // The claim that this node just wrote must not pass for the renewal
+        // of a live one.
+        manager.bucket.delete(&damaged).await?;
+        manager.sweep_dead_leaders().await?;
+        anyhow::ensure!(state().await? == "sealed");
+        Ok(())
+    })
+    .await
+}
+
+/// The seal lists the bundles only after it began to close the log. An upload
+/// that ends later can be missing from the list, so it proves nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_that_outlives_the_start_of_a_close_is_not_credited() -> anyhow::Result<()> {
+    use cellar_ltx::{bundle, ltx, TXID};
+    let flushed = |txid| {
+        let header = ltx::Header {
+            version: ltx::VERSION,
+            flags: ltx::HEADER_FLAG_NO_CHECKSUM,
+            page_size: 4096,
+            commit: 1,
+            min_txid: TXID(txid),
+            max_txid: TXID(txid),
+            ..Default::default()
+        };
+        anyhow::Ok(vec![bundle::BundleEntry {
+            cell: "Counter:late".into(),
+            cell_epoch: 1,
+            txid,
+            bytes: ltx::encode_file(&header, &[(1, vec![0; 4096])], 0)?,
+        }])
+    };
+    with_throttled_log(async |manager, throttle| {
+        let (node, lineage, generation) = session_parts(&manager.session)?;
+        let mut lease = tombstone(node, lineage);
+        lease.generation = generation.into();
+        let open = crate::ownership_store::NodeLogWire {
+            state: "open".into(),
+            ..sealed_log()
+        };
+        install_shipper(manager, log_from_wire(&open)?);
+        lease.log = Some(open);
+        manager
+            .bucket
+            .put(&lease_key(node), serde_json::to_vec(&lease)?)
+            .await?;
+        let outcome = manager.put_bundle(flushed(1)?).await;
+        anyhow::ensure!(matches!(outcome, BundleOutcome::Credited));
+
+        throttle.config_mut(|cfg| cfg.wait_put_per_call = std::time::Duration::from_millis(300));
+        let close = async {
+            crate::asyncrt::sleep(std::time::Duration::from_millis(50)).await;
+            manager.closing.store(true, Ordering::SeqCst);
+        };
+        // The close comes first in every poll, also after a pause of this task.
+        let ((), outcome) =
+            futures_util::future::join(close, manager.put_bundle(flushed(2)?)).await;
+        anyhow::ensure!(
+            matches!(outcome, BundleOutcome::Retry),
+            "a closing log took credit for a late bundle"
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// A flush needs an ensemble only for its epoch, so this one has no members.
+fn install_shipper(manager: &NodeLogManager, record: log_tier::LogRecord) {
+    *manager.inner.lock().unwrap() = Some(Arc::new(FleetShipper {
+        transport_budget: manager.transport_budget.clone(),
+        eligible_until: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+        followers: manager.followers,
+        node: manager.session.clone(),
+        transport: manager.transport.clone(),
+        live_log: manager.live_log.clone(),
+        activated: Default::default(),
+        epoch: record.epoch,
+        record,
+        members: Vec::new(),
+        lanes: Vec::new(),
+        pipeline: 1,
+        seq: Default::default(),
+        degraded: Default::default(),
+        outstanding: Default::default(),
+        policy: manager.policy.clone(),
+        stream: None,
+    }));
 }
 
 #[test]

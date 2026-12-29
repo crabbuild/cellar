@@ -39,6 +39,8 @@ mod template_memory;
 #[cfg(feature = "unkernel-wasmtime")]
 pub use template_memory::TemplateMemoryLimit;
 #[cfg(feature = "unkernel-wasmtime")]
+mod shares;
+#[cfg(feature = "unkernel-wasmtime")]
 mod volume;
 #[cfg(feature = "unkernel-wasmtime")]
 pub use volume::VolumeUsage;
@@ -51,7 +53,10 @@ mod workspace;
 #[cfg(feature = "unkernel-wasmtime")]
 pub use worker::IsolatedWorker;
 #[cfg(feature = "unkernel-wasmtime")]
-pub use workspace::{CheckpointStats, Sandbox, SandboxManager, Workspace, WorkspaceFenced};
+pub use workspace::{
+    CheckpointStats, GuestProcess, GuestTcp, ManagedSession, Sandbox, SandboxManager, Workspace,
+    WorkspaceFenced,
+};
 
 use crate::{
     Environment, Fencing, Limits, Operation, Ownership, Provider, ProviderFuture, ProviderSession,
@@ -288,7 +293,8 @@ impl Config {
     }
 
     /// Maximum materialized 4 KiB blocks per durable data disk, measured
-    /// in MiB (1–512). Defaults to 8. This working set is additional to guest RAM.
+    /// in MiB (1–32768). Defaults to 8. Larger quotas use private sparse
+    /// scratch storage for writes and cache one immutable region at a time.
     #[cfg(feature = "unkernel-wasmtime")]
     pub fn volume_limit_mib(mut self, mib: usize) -> Result<Self> {
         ensure!((1..=wasm::MAX_VOLUME_MIB).contains(&mib), Validation);

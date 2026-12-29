@@ -2,9 +2,10 @@
 
 //! The host enforces the grant and owns the workspace head. The worker has
 //! just the one guest's sparse RAM, one command and an optional Ethernet port.
-use super::{exchange, link, stream, wire, IsolatedWorker, Reply, Request};
+use super::{exchange, link, overlay, stream, wire, IsolatedWorker, Reply, Request};
 use crate::unkernel::{
     governor::{Account, Lease},
+    volume::Volume,
     Host,
 };
 use crate::{
@@ -72,7 +73,7 @@ impl IsolatedWorker {
         let image = config.runtime.image().context(Validation)?;
         ensure!(
             config.class == self.class
-                && image.root_id() == "base"
+                && image.root_id() == self.root_id()
                 && !image.hardware()
                 && image.virtual_cpus() == self.profile.cpus
                 && config.memory_mib == self.profile.mib,
@@ -106,6 +107,21 @@ impl IsolatedWorker {
             }
             .into());
         }
+        let mut volume = None;
+        let mut disk = None;
+        if let Some(name) = job.volume.take() {
+            ensure!(!durable && restore.is_none(), Validation);
+            let config = &provider.context(Validation)?.host.config;
+            ensure!(
+                config.volume_mib <= overlay::MAX_MIB,
+                "isolated overlay exceeds worker limit"
+            );
+            let profile = config.runtime.image().context(Validation)?.disk_profile();
+            let loaded = Volume::load(context, &name, config, profile)?;
+            disk = Some((loaded.disk.clone(), config.volume_mib));
+            volume = Some(loaded);
+        }
+        let expected = disk.as_ref().map(|(disk, limit)| (disk.profile, *limit));
         job.validate_workspace()?;
         let (network, driver) = match provider {
             Some(provider) => {
@@ -117,6 +133,7 @@ impl IsolatedWorker {
         let pipes = stream::Pipes::take(&mut job.io, profile, limit)?;
         let streams = pipes.spec();
         let input = wire::Input {
+            root: self.root_id().to_owned(),
             profile,
             streams,
             durable,
@@ -132,15 +149,19 @@ impl IsolatedWorker {
         };
         let (mut command, mut slot) = self.command()?;
         command.arg("--session");
+        if let Some((path, id)) = &self.root {
+            command.arg(path).arg(id);
+        }
         let mut lifetime = self.lifetime;
         let account = provider.and_then(|p| p.host.config.account(&id.scope));
         if let Some(provider) = provider {
             lifetime = lifetime.min(provider.host.config.lifetime);
             slot.provider = Some(Reservation::new(provider, account.clone(), profile)?);
         }
-        let frame =
-            asyncrt::try_blocking(move || wire::encode(profile, &input, restore.as_deref()))?
-                .await??;
+        let frame = asyncrt::try_blocking(move || {
+            overlay::pack(wire::encode(profile, &input, restore.as_deref())?, disk)
+        })?
+        .await??;
         authority.before_effect(context).await?;
         check()?;
         if signal.as_ref().is_some_and(|s| s.aborted()) {
@@ -157,6 +178,8 @@ impl IsolatedWorker {
             network,
             if durable {
                 profile.max()
+            } else if expected.is_some() {
+                overlay::MAX_REPLY
             } else {
                 super::FRAME + 4
             },
@@ -182,9 +205,13 @@ impl IsolatedWorker {
         };
         authority.check(context)?;
         check()?;
-        let (reply, state) =
-            asyncrt::try_blocking(move || wire::decode::<wire::Output>(profile, &bytes, account))?
-                .await??;
+        let (reply, state, returned) = asyncrt::try_blocking(move || {
+            let (header, returned) =
+                overlay::unpack(&bytes, expected.map(|v| v.0), expected.map_or(0, |v| v.1))?;
+            let (reply, state) = wire::decode::<wire::Output>(profile, header, account)?;
+            Ok::<_, anyhow::Error>((reply, state, returned))
+        })?
+        .await??;
         ensure!(
             reply.profile == profile,
             "worker returned a different guest profile"
@@ -211,6 +238,20 @@ impl IsolatedWorker {
         });
         authority.check(context)?;
         check()?;
+        ensure!(
+            returned.is_some() == (volume.is_some() && output.exit_code == 0),
+            Validation
+        );
+        if let (Some(mut volume), Some((disk, limit))) = (volume.take(), returned) {
+            ensure!(expected == Some((disk.profile, limit)), Validation);
+            volume.disk = disk;
+            authority.before_effect(context).await?;
+            check()?;
+            let db = context.storage()?;
+            db.transaction_sync(|tx| volume.publish(tx))?;
+            db.sync().await?;
+            authority.check(context)?;
+        }
         Ok((output, saved))
     }
 
@@ -226,12 +267,21 @@ impl IsolatedWorker {
     ) -> Result<Vec<u8>> {
         let config = &provider.host.config;
         let image = config.runtime.image().context(Validation)?;
-        ensure!(image.root_id() == "base" && !image.hardware(), Validation);
+        ensure!(!image.hardware(), Validation);
         let profile = wire::Profile::new(image.virtual_cpus(), config.memory_mib)?;
-        let (input, restore) =
-            asyncrt::try_blocking(move || wire::decode::<wire::Input>(profile, &frame, None))?
-                .await??;
-        ensure!(input.profile == profile, Validation);
+        let id = image.disk_profile();
+        let (input, restore, overlay) = asyncrt::try_blocking(move || {
+            let (header, overlay) = overlay::unpack(&frame, Some(id), overlay::MAX_MIB)?;
+            let (input, restore) = wire::decode::<wire::Input>(profile, header, None)?;
+            Ok::<_, anyhow::Error>((input, restore, overlay))
+        })?
+        .await??;
+        ensure!(
+            input.profile == profile
+                && input.root == image.root_id()
+                && (overlay.is_none() || !input.durable && restore.is_none()),
+            Validation
+        );
         ensure!(
             input.resume == restore.is_some()
                 // A read-only workspace inspection restores the guest but
@@ -250,6 +300,7 @@ impl IsolatedWorker {
         let network = input.linked.then(Network::default);
         let bridge = link::bind_guest(network.clone()).await?;
         let mode = Mode::Worker {
+            disk: overlay.as_ref().map(|(disk, _)| disk.clone()),
             link: network,
             durable: input.durable,
             restore: restore
@@ -273,6 +324,10 @@ impl IsolatedWorker {
             read_bytes: saved.as_ref().map_or(0, |s| s.memory.read_bytes),
             reused_bytes: saved.as_ref().map_or(0, |s| s.memory.reused_bytes),
         };
-        asyncrt::try_blocking(move || wire::encode(profile, &reply, saved.as_deref()))?.await?
+        let disk = overlay.filter(|_| output.exit_code == 0);
+        asyncrt::try_blocking(move || {
+            overlay::pack(wire::encode(profile, &reply, saved.as_deref())?, disk)
+        })?
+        .await?
     }
 }

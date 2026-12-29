@@ -83,7 +83,7 @@ impl NativeWorker {
             Arc::new(FacetContext {
                 id,
                 props,
-                depth: parent.facet_path.len() + 1,
+                depth: parent.facet_depth + 1,
             }),
         );
         self.activations.insert(

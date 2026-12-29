@@ -41,6 +41,15 @@ case "$transport" in
   default) ;;
   *) echo "invalid comparison transport" >&2; exit 2 ;;
 esac
+if [[ $# -eq 6 ]]; then
+  case "$transport:$6" in
+    stream:1|stream:2|stream:4|stream:8) ;;
+    *) echo "invalid paired stream depth" >&2; exit 2 ;;
+  esac
+  export CELLAR_PERF_LOG_PIPELINE="$6" CELLO_LOG_PIPELINE="$6"
+  # Record only the launch settings. Cello has no native startup report.
+  printf '%s %s\n' "$transport" "$6" > "$bucket.pipeline"
+fi
 echo $$ > "$bucket.pid"
 case "$action" in
   baseline|candidate) cp "$action" cellar; engine=cellar ;;

@@ -20,12 +20,16 @@ on:
           - checkpoint-transfer
           - linux-governor
           - linux-scale
+          - linux-kvm
           - linux-coverage
+          - linux-contracts
           - linux-sandbox
+          - linux-managed-load
           - linux-soak
           - linux-release
           - linux-release-soak
           - linux-comparison
+          - linux-hvf
           - nightly
           - consumer-replay
           - clock-replay
@@ -84,6 +88,40 @@ jobs:
   checks:
     if: github.event_name == 'schedule' || inputs.mode == 'nightly' || inputs.mode == 'qualification'
     uses: ./.github/workflows/ci.yml
+  kvm_loops:
+    if: inputs.mode == 'linux-kvm'
+    name: Linux ARM64 KVM loop qualification
+    # Only this manual hardware campaign can target an operator-selected runner.
+    runs-on: ${{ vars.CELLAR_KVM_RUNNER || 'ubuntu-22.04-arm' }}
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build and check the native decoder
+        run: |
+          test "$(uname -s)" = Linux && test "$(uname -m)" = aarch64 || exit 1
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          cargo test --locked -p cellar-container --features unkernel-kvm --lib wasm::kvm::
+          cargo build --locked -p cellar-container --features unkernel-kvm --example unkernel-kvm
+      - name: Require KVM MMIO exits and a checked Linux process result
+        run: |
+          test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm || {
+            echo "::error::Set CELLAR_KVM_RUNNER to an approved Linux ARM64 runner with read and write access to /dev/kvm"
+            exit 1
+          }
+          cargo test --locked -p cellar-container --features unkernel-kvm --lib repeated_native_exits -- --ignored
+          cd tools/qualification/unkernel
+          gcc -nostdlib -static -o "$RUNNER_TEMP/sum" sum.S
+          python3 - <<'PYTHON'
+          import hashlib, pathlib, urllib.request
+          from hvf import KERNEL, SHA256
+          data = urllib.request.urlopen(KERNEL, timeout=90).read()
+          if hashlib.sha256(data).hexdigest() != SHA256:
+              raise ValueError("set R kernel mismatch")
+          pathlib.Path("smp.wasm").write_bytes(data)
+          PYTHON
+          timeout 330 "$GITHUB_WORKSPACE/target/debug/examples/unkernel-kvm" smp.wasm "$RUNNER_TEMP/sum"
   unkernel_images:
     if: inputs.mode == 'qualification' || inputs.mode == 'linux-release' || inputs.mode == 'linux-coverage'
     name: Native unkernel images and PDF extraction
@@ -130,6 +168,33 @@ jobs:
         run: python3 examples/native-unkernel/pdf/smoke.py
       - name: Resume an authenticated Linux checkpoint in a fresh process
         run: python3 examples/native-unkernel/checkpoint_smoke.py
+  unkernel_hvf:
+    if: inputs.mode == 'linux-hvf'
+    name: Apple Silicon hardware execution and durable forks
+    # Only this manual hardware campaign can target an operator-selected runner.
+    runs-on: ${{ vars.CELLAR_HVF_RUNNER || 'macos-15' }}
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check hardware availability and compile the native probe
+        run: |
+          test "$(uname -s)" = Darwin && test "$(uname -m)" = arm64 || exit 1
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          cargo build --release --locked -j2 -p cellar-container --features unkernel-hvf --example unkernel-hvf
+      - name: Require hardware exits, interruption, recovery and cache reuse
+        run: |
+          test "$(sysctl -n kern.hv_support)" = 1 || {
+            echo "::error::Set CELLAR_HVF_RUNNER to an approved Apple Silicon runner with Hypervisor.framework access"
+            exit 1
+          }
+          python3 tools/qualification/unkernel/hvf.py target/release/examples/unkernel-hvf --rounds 20 > "$RUNNER_TEMP/hvf.json"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: unkernel-hvf
+          path: ${{ runner.temp }}/hvf.json
+          if-no-files-found: error
   unkernel_comparison:
     if: inputs.mode == 'linux-comparison' || inputs.mode == 'linux-release'
     name: Paired release Linux sandbox workloads
@@ -150,12 +215,12 @@ jobs:
           set -euo pipefail
           python3 tools/qualification/unkernel/compare.py --scratch "$(mktemp -d)" --rounds 20 \
             > "$RUNNER_TEMP/paired.json"
-          jq -e '(.runs | keys) == ["cellar","wasmkernel"] and
+          jq -e '(.runs | keys) == ["cellar","optimized","wasmkernel"] and
             all(.summary[]; .observations == 40 and .shell_loop_us.p50 > 0 and
                 .mean_peak_mib > 0 and .mean_cpu_seconds > 0) and
             all(.runs[]; length == 2 and all(.[]; (.samples | length) == 20 and .peak_rss_bytes > 0))' \
             "$RUNNER_TEMP/paired.json"
-          jq '.summary' "$RUNNER_TEMP/paired.json"
+          jq '.summary, .optimized_over_baseline' "$RUNNER_TEMP/paired.json"
       - uses: actions/upload-artifact@v6
         with:
           name: unkernel-paired-release
@@ -170,6 +235,8 @@ jobs:
           name: unkernel-codegen-release
           path: ${{ runner.temp }}/codegen.json
           if-no-files-found: error
+      - name: Require CPU improvement with bounded lifecycle and RSS regression
+        run: jq -e '.optimized_over_baseline.qualified' "$RUNNER_TEMP/paired.json"
   unkernel_soak:
     if: inputs.mode == 'linux-soak' || inputs.mode == 'qualification' || startsWith(inputs.mode, 'linux-release')
     name: Repeated native guest lifecycles and worker retirement
@@ -240,6 +307,48 @@ jobs:
           name: unkernel-soak
           path: ${{ runner.temp }}/soak.json
           if-no-files-found: error
+  unkernel_managed_load:
+    if: inputs.mode == 'linux-managed-load' || inputs.mode == 'linux-sandbox' || inputs.mode == 'qualification' || inputs.mode == 'linux-release' || inputs.mode == 'linux-coverage'
+    name: Managed Linux admission, isolation and rollback
+    runs-on: ubuntu-22.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Prepare the pinned toolchain and guest kernel
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          python3 tools/qualification/unkernel/fetch.py
+      - name: Check admission bounds and dropped-call accounting
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p cellar-container --features unkernel-wasmtime --lib -- \
+            workspace::request::tests workspace::activity::tests | tee "$RUNNER_TEMP/managed-unit.log"
+          grep -F 'dropped_and_failed_calls_leave_distinct_counts ... ok' "$RUNNER_TEMP/managed-unit.log"
+          grep -F 'sandbox_admission_checks_raw_and_encoded_lengths ... ok' "$RUNNER_TEMP/managed-unit.log"
+          grep -F 'sandbox_admission_rejects_invalid_operations ... ok' "$RUNNER_TEMP/managed-unit.log"
+      - name: Exercise concurrent cells through failed commands and stale epochs
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+            --ignored --nocapture --exact workspaces::managed::load::sustained_managed_isolation_and_rollback \
+            | tee "$RUNNER_TEMP/managed-load.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/managed-load.log"
+          sed -n 's/.*managed_load //p' "$RUNNER_TEMP/managed-load.log" > "$RUNNER_TEMP/managed-load.json"
+          jq -se 'length == 1 and (.[0] |
+            .waves >= 3 and .load.sandbox_in_flight == 0 and
+            .load.sandbox_finished == (6 + 8 * .waves) and
+            .load.sandbox_nonzero == (2 * .waves) and .load.sandbox_fenced == (2 * .waves) and
+            .usage.guests == 0 and .usage.vcpus == 0 and .usage.memory_bytes == 0 and
+            .usage.checkpoint_bytes == 0)' "$RUNNER_TEMP/managed-load.json"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: managed-load
+          path: ${{ runner.temp }}/managed-load.json
+          if-no-files-found: error
   unkernel_sandbox:
     if: inputs.mode == 'linux-sandbox' || inputs.mode == 'qualification' || inputs.mode == 'linux-release' || inputs.mode == 'linux-coverage'
     name: Fleet-managed Linux sandboxes and CLI
@@ -256,8 +365,10 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal
           python3 tools/qualification/unkernel/fetch.py
           cargo build --locked -p cellar-main -p cellar-container --features cellar-container/unkernel-component-probe --example unkernel-component \
-            --bin cellar --example unkernel-sandbox --example unkernel-worker
+            --bin cellar --bin cellar-sandboxd --example unkernel-sandbox --example unkernel-worker
           cargo build --locked -p cellar-admin --bin cellar-dashboard
+      - name: Verify per-cell tokens, live rotation and restart with supervised guests
+        run: env -u CELLAR_COMPONENT_PROBE python3 examples/native-unkernel/sandbox_smoke.py --host target/debug/cellar-sandboxd --worker target/debug/examples/unkernel-worker
       - name: Verify sandbox CLI recovery after graceful restart and forced host exit
         run: python3 examples/native-unkernel/sandbox_smoke.py
       - name: Restart the CLI host with metered children and verify failure without fallback
@@ -280,28 +391,15 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -m 700 "$CELLAR_LINUX_TEST_CACHE"
+          # The CLI worker includes the component model. The fleet test only
+          # enables unkernel-wasmtime and may warm a different Wasmtime key.
+          # Exercise the exact companion before starting the 60s recovery budget.
+          "$CELLAR_LINUX_TEST_WORKER" "$PWD/tools/qualification/unkernel/unkernel.wasm" \
+            "$CELLAR_LINUX_TEST_CACHE" 180 --self-test
           cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
             --ignored --nocapture --exact workspaces::managed::managed_sandbox_recovers_after_fencing_and_reclaims_idle_capacity 2>&1 \
             | tee "$RUNNER_TEMP/managed-sandbox.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/managed-sandbox.log"
-      - name: Check admission bounds and dropped-call accounting
-        run: |
-          cargo test --locked -p cellar-container --features unkernel-wasmtime --lib -- \
-            workspace::request::tests workspace::activity::tests
-      - name: Exercise concurrent cells through failed commands and stale epochs
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
-            --ignored --nocapture --exact workspaces::managed::load::sustained_managed_isolation_and_rollback \
-            | tee "$RUNNER_TEMP/managed-load.log"
-          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/managed-load.log"
-          sed -n 's/.*managed_load //p' "$RUNNER_TEMP/managed-load.log" > "$RUNNER_TEMP/managed-load.json"
-          jq -se 'length == 1 and .[0].waves >= 3 and .[0].load.sandbox_in_flight == 0' "$RUNNER_TEMP/managed-load.json"
-      - uses: actions/upload-artifact@v6
-        with:
-          name: managed-load
-          path: ${{ runner.temp }}/managed-load.json
       - uses: actions/setup-node@v6
         with:
           node-version: '24.13.1'
@@ -409,11 +507,12 @@ jobs:
             --ignored --exact --test-threads=1 --nocapture \
             workspaces::scale::pressure::retained_regions_under_pressure \
             gateway_resume::pressure::sustained_gateway \
+            workspaces::scale::extended_volume \
             workspaces::scale::parallel_guests workspaces::scale::large_io \
             workspaces::workspace_restart_forks_idle_pressure_fencing_and_templates \
             workspaces::incremental::workspace_forks_under_load gateway_resume::gateway_mixed_load \
             2>&1 | tee "$RUNNER_TEMP/scale.log"
-          grep -F 'test result: ok. 7 passed;' "$RUNNER_TEMP/scale.log"
+          grep -F 'test result: ok. 8 passed;' "$RUNNER_TEMP/scale.log"
           sed -n 's/.*volume_rotation //p' "$RUNNER_TEMP/scale.log" > "$RUNNER_TEMP/volume-rotation.json"
           jq -se 'length == 1 and .[0].seconds >= 60 and .[0].writes >= 16 and .[0].bytes > 0' "$RUNNER_TEMP/volume-rotation.json"
           sed -n 's/.*gateway_load //p' "$RUNNER_TEMP/scale.log" > "$RUNNER_TEMP/gateway.jsonl"
@@ -427,6 +526,59 @@ jobs:
             ${{ runner.temp }}/gateway.jsonl
             ${{ runner.temp }}/volume-rotation.json
           if-no-files-found: warn
+  linux_contracts:
+    if: inputs.mode == 'linux-contracts' || inputs.mode == 'linux-release'
+    name: Managed Linux release contracts (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: aarch64, runner: ubuntu-22.04-arm }
+          - { arch: x86_64, runner: ubuntu-22.04 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify architecture and build the native sandbox contracts
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          python3 tools/qualification/unkernel/fetch.py
+          # Serialize fat-LTO links for the integration harness and its binaries.
+          free -h
+          df -h .
+          /usr/bin/time -v cargo test --release --locked -j1 -p cellar-container --features unkernel-wasmtime --test unkernel --no-run
+      - name: Check embedded files, managed handles and loopback gateway policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -j1 -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+            --ignored --exact --test-threads=1 embedded_wasmtime_without_node \
+            gateway_dhcp_dns_tcp_udp_and_cell_policy workspaces::sandbox::sandbox_sdk_end_to_end \
+            | tee "$RUNNER_TEMP/contracts.log"
+          grep -F 'test result: ok. 3 passed;' "$RUNNER_TEMP/contracts.log"
+      - name: Require 10,000 managed operations with generation checks and rollback
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -j1 -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+            --ignored --exact --nocapture workspaces::managed::load::managed_release_isolation_and_rollback \
+            2>&1 | tee "$RUNNER_TEMP/managed.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/managed.log"
+          sed -n 's/.*managed_load //p' "$RUNNER_TEMP/managed.log" > "$RUNNER_TEMP/managed.json"
+          jq -se 'length == 1 and .[0].waves >= 1250 and .[0].load.sandbox_finished >= 10006 and
+            .[0].load.sandbox_in_flight == 0 and .[0].usage.guests == 0' "$RUNNER_TEMP/managed.json"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: managed-contracts-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/contracts.log
+            ${{ runner.temp }}/managed.log
+            ${{ runner.temp }}/managed.json
+          if-no-files-found: error
   unkernel_governor:
     if: inputs.mode == 'linux-governor' || inputs.mode == 'qualification' || inputs.mode == 'linux-release'
     name: Native Linux resource pressure
@@ -522,7 +674,7 @@ jobs:
         run: |
           set -euo pipefail
           test_bin=$(cargo test --locked -p cellar-container --features unkernel-wasmtime \
-            --test unkernel --no-run --message-format=json | \
+            --test unkernel --no-run --message-format=json-render-diagnostics | \
             jq -ser '[.[] | select(.target.name == "unkernel" and .executable != null)] |
               if length == 1 then .[0].executable else error("missing unkernel harness") end')
           cp "$test_bin" target/debug/examples/workspace-test

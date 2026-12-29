@@ -740,7 +740,10 @@ impl FollowerStore {
         let mut cursor = Cursor::new(leader, &self.node, checkpoint, start)?;
         let mut entries = Vec::new();
         let mut file = self.open_journal(leader, start.file)?;
-        let image = file.read_exact_at(0, SIZE)?;
+        // Another leader's upkeep may have the kept buffer. Then take a new one.
+        let mut image = std::mem::take(&mut *self.journal_image.lock().unwrap());
+        image.resize(SIZE, 0);
+        file.read_exact_into_at(0, &mut image)?;
         ensure!(
             file.file_len()? == SIZE as u64,
             "follower journal size changed"
@@ -751,6 +754,7 @@ impl FollowerStore {
             "follower journal changed after acknowledgement"
         );
         let ranges = refill_ranges(&image);
+        *self.journal_image.lock().unwrap() = image;
         Ok((entries, Refill { file, ranges }))
     }
 

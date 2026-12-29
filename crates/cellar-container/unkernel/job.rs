@@ -29,7 +29,7 @@ pub struct Job {
     #[cfg(feature = "unkernel-wasmtime")]
     pub(super) volume: Option<String>,
     #[cfg(feature = "unkernel-wasmtime")]
-    input: Option<super::wasm::Input>,
+    pub(super) input: Option<super::wasm::Input>,
     #[cfg(feature = "unkernel-wasmtime")]
     network: Option<String>,
     #[cfg(feature = "unkernel-wasmtime")]
@@ -301,6 +301,7 @@ pub(super) enum Mode {
     Prepared(Arc<Snapshot>),
     #[cfg(feature = "unkernel-wasmtime")]
     Worker {
+        disk: Option<super::wasm::Disk>,
         restore: Option<Snapshot>,
         link: Option<super::Network>,
         durable: bool,
@@ -398,6 +399,13 @@ impl Unkernel {
             #[cfg(feature = "unkernel-wasmtime")]
             super::Runtime::Wasmtime(image) => {
                 if image.hardware() {
+                    #[cfg(feature = "unkernel-kvm")]
+                    if image.is_kvm() {
+                        hash.update(b"\xffkvm-loops");
+                    } else {
+                        hash.update(b"\xffhvf");
+                    }
+                    #[cfg(not(feature = "unkernel-kvm"))]
                     hash.update(b"\xffhvf");
                 }
                 if image.virtual_cpus() > 1 {
@@ -420,6 +428,7 @@ impl Unkernel {
         }
         #[cfg(feature = "unkernel-wasmtime")]
         if let Some(input) = &job.input {
+            ensure!(!input.live && !input.writable, Validation);
             hash.update(b"\xffreadonly");
             hash.update(input.digest);
         }
@@ -506,7 +515,7 @@ impl Unkernel {
                     .config
                     .runtime
                     .image()
-                    .is_some_and(|image| !image.hardware())
+                    .is_some_and(|image| image.checkpoints())
                     && job.volume.is_none()
                     && job.input.is_none()
                     && job.grants.is_empty()
@@ -577,6 +586,13 @@ impl Unkernel {
             })
             .transpose()?;
         #[cfg(feature = "unkernel-wasmtime")]
+        let disk = match &mode {
+            Mode::Worker { disk, .. } => disk.clone(),
+            _ => volume.as_ref().map(|v| v.disk.clone()),
+        };
+        #[cfg(feature = "unkernel-wasmtime")]
+        let mounted_disk = disk.is_some();
+        #[cfg(feature = "unkernel-wasmtime")]
         let (gateway_network, gateway) = match &mode {
             Mode::Worker { link, .. } => (link.clone(), None),
             _ => self.private_link(context, job.gateway, setup)?,
@@ -591,7 +607,7 @@ impl Unkernel {
             #[cfg(feature = "unkernel-wasmtime")]
             boot: super::wasm::Boot {
                 input: job.input.clone(),
-                disk: volume.as_ref().map(|v| v.disk.clone()),
+                disk,
                 restore,
                 // A template is already supervised by its setup job. Keep
                 // the default long-lived entrypoint out of the snapshot.
@@ -635,20 +651,21 @@ impl Unkernel {
                 ensure!(interface["exit_code"] == 0, "guest Ethernet unavailable");
             }
             #[cfg(feature = "unkernel-wasmtime")]
-            if job.input.is_some() {
-                let script="mkdir -p /mnt/input; /usr/bin/kwbox 9p fs1 /mnt/input ro; grep -q ' /mnt/input 9p ro' /proc/mounts";
+            if let Some(input) = &job.input {
+                let script = if input.writable {
+                    "mkdir -p /mnt/input; /usr/bin/kwbox 9p fs1 /mnt/input; grep -q ' /mnt/input 9p rw' /proc/mounts"
+                } else {
+                    "mkdir -p /mnt/input; /usr/bin/kwbox 9p fs1 /mnt/input ro; grep -q ' /mnt/input 9p ro' /proc/mounts"
+                };
                 let mount = call(
                     Operation::ExecOutput,
                     json!({"options":{"cmd":["sh","-ec",script]},"max_bytes":4096}),
                 )
                 .await?;
-                ensure!(
-                    mount["exit_code"] == 0,
-                    "read-only input mount failed: {mount}"
-                );
+                ensure!(mount["exit_code"] == 0, "9P mount failed: {mount}");
             }
             #[cfg(feature = "unkernel-wasmtime")]
-            if volume.is_some() {
+            if mounted_disk {
                 let check = "grep -q ' /data ext4 ' /proc/mounts";
                 let mounted = call(
                     Operation::ExecOutput,
@@ -686,13 +703,22 @@ impl Unkernel {
             #[cfg(not(feature = "unkernel-wasmtime"))]
             let out = execute.await?;
             #[cfg(feature = "unkernel-wasmtime")]
-            if volume.is_some() && out["exit_code"] == 0 {
+            if mounted_disk && out["exit_code"] == 0 {
                 let flushed = call(
                     Operation::ExecOutput,
                     json!({"options":{"cmd":["sh","-ec","sync; umount /data"]},"max_bytes":4096}),
                 )
                 .await?;
                 ensure!(flushed["exit_code"] == 0, "kwdata sync or unmount failed");
+            }
+            #[cfg(feature = "unkernel-wasmtime")]
+            if job.input.as_ref().is_some_and(|i| i.writable) && out["exit_code"] == 0 {
+                let flushed = call(
+                    Operation::ExecOutput,
+                    json!({"options":{"cmd":["sh","-ec","sync; umount /mnt/input"]},"max_bytes":4096}),
+                )
+                .await?;
+                ensure!(flushed["exit_code"] == 0, "9P flush or detach failed");
             }
             Ok::<_, anyhow::Error>(ExecOutput {
                 exit_code: out["exit_code"].as_i64().context("missing exit code")?,

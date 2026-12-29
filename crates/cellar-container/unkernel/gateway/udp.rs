@@ -38,7 +38,7 @@ impl<'a> Udp<'a> {
         route: Route,
         data: &[u8],
     ) -> Result<()> {
-        let Some(target) = grant.policy.target(Protocol::Udp, route.remote) else {
+        let Some(target) = grant.target(Protocol::Udp, route.remote) else {
             grant.count(|s| s.denied += 1);
             return Ok(());
         };

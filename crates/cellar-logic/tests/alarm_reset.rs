@@ -12,10 +12,14 @@ use cellar_logic::{
 const CELL: &str = "__Queue:reset";
 
 fn resident() -> State {
+    resident_among(8)
+}
+
+fn resident_among(max_resident: usize) -> State {
     let mut state = State::new(
         "owner",
         Config {
-            max_resident: 8,
+            max_resident,
             max_cached_routes: 8,
             max_activations: 8,
             max_evictions: 4,
@@ -422,6 +426,108 @@ fn a_draining_cell_leaves_after_its_firing_armed_another_alarm() {
     assert_eq!(stuck.collect::<Vec<_>>(), []);
 }
 
+fn alarm_timer(effects: &[Effect]) -> Option<Timer> {
+    effects.iter().rev().find_map(|effect| match effect {
+        Effect::ScheduleTimer {
+            timer: timer @ Timer::CellAlarm { .. },
+            ..
+        } => Some(timer.clone()),
+        _ => None,
+    })
+}
+
+fn alarm_finished(op: OpId, result: Result<(AlarmSnapshot, bool), Failure>) -> Event {
+    Event::AlarmFinished {
+        op,
+        cell: CELL.into(),
+        epoch: 8,
+        now_ms: 1_001,
+        now_mono_ms: 1_001,
+        result: result.map(|(alarm, covered)| (alarm, covered, None)),
+    }
+}
+
+/// The successor fires the alarm of a cell that the drain gives away. Fired
+/// here, a chain of alarms calls its cell back again and again.
+#[test]
+fn a_due_alarm_calls_a_cell_back_from_an_eviction_but_not_from_a_drain() {
+    for (leave, called_back) in [
+        (Event::ReleaseAll, false),
+        (Event::Evict { cell: CELL.into() }, true),
+    ] {
+        let (mut state, alarm) = firing(installation(1, 1_000));
+        on_event(&mut state, Event::ActivityFinished { request: 1 });
+        let rearmed = Ok((installation(2, 50_000), true));
+        let armed = on_event(&mut state, alarm_finished(alarm, rearmed));
+        on_event(&mut state, leave);
+        assert!(matches!(
+            state.phase(CELL),
+            Some(Phase::EnsuringDurability { .. })
+        ));
+        let due = on_event(
+            &mut state,
+            Event::TimerFired {
+                timer: alarm_timer(&armed).unwrap(),
+                now_ms: 50_000,
+                now_mono_ms: 50_000,
+            },
+        );
+        state.validate().unwrap();
+        let fires = due.iter().any(|e| matches!(e, Effect::FireAlarm { .. }));
+        assert_eq!(fires, called_back, "{due:?}");
+        let resident = matches!(state.phase(CELL), Some(Phase::Resident { .. }));
+        assert_eq!(resident, called_back);
+        // The handoff can still fail. The alarm then has to be alive.
+        assert_eq!(alarm_timer(&due).is_some(), !called_back, "{due:?}");
+    }
+}
+
+/// The unhurried upkeep of the wake entries would hold the cell for seconds.
+#[test]
+fn a_cell_that_only_waits_for_its_wake_entry_asks_for_it_at_once() {
+    let asks = |effects: &[Effect]| {
+        let asked = |effect: &&Effect| matches!(effect, Effect::CoverAlarm { .. });
+        effects.iter().filter(asked).count()
+    };
+    let observation = |covered| Event::AlarmObserved {
+        cell: CELL.into(),
+        alarm: installation(2, 50_000),
+        covered,
+        now_ms: 1_002,
+        now_mono_ms: 1_002,
+    };
+    let other = || Event::ActivityFinished { request: 9 };
+    // The firing armed another alarm, or failed after another activity did.
+    for failed in [false, true] {
+        let (mut state, alarm) = firing(installation(1, 1_000));
+        on_event(&mut state, Event::ReleaseAll);
+        let result = if failed {
+            on_event(&mut state, observation(false));
+            Err(Failure::Definite)
+        } else {
+            Ok((installation(2, 50_000), false))
+        };
+        let effects = on_event(&mut state, alarm_finished(alarm, result));
+        assert_eq!(asks(&effects), 0, "the request can still move the alarm");
+        let effects = on_event(&mut state, Event::ActivityFinished { request: 1 });
+        assert_eq!(asks(&effects), 1, "{effects:?}");
+        assert_eq!(asks(&on_event(&mut state, other())), 0, "it is under way");
+        // Without an entry the report says so, and the cell asks again.
+        assert_eq!(asks(&on_event(&mut state, observation(false))), 1);
+        assert_eq!(asks(&on_event(&mut state, observation(true))), 0);
+        assert!(matches!(
+            state.phase(CELL),
+            Some(Phase::EnsuringDurability { .. })
+        ));
+        state.validate().unwrap();
+    }
+    // A cell that stays leaves it to the upkeep.
+    let mut state = resident();
+    on_event(&mut state, Event::ActivityFinished { request: 1 });
+    assert_eq!(asks(&on_event(&mut state, observation(false))), 0);
+    assert_eq!(asks(&on_event(&mut state, other())), 0);
+}
+
 #[test]
 fn an_idle_cell_hibernates_after_its_firing_armed_another_alarm() {
     let load = Load {
@@ -473,6 +579,93 @@ fn a_later_alarm_waits_for_its_own_wake_entry() {
 
     on_event(&mut state, observation(3, true));
     assert!(state.drain_pins().is_empty());
+}
+
+#[test]
+fn an_alarm_asks_for_a_wake_entry_until_it_has_its_own() {
+    let mut state = resident();
+    let mut asks = |sequence, covered| {
+        let observation = Event::AlarmObserved {
+            cell: CELL.into(),
+            alarm: installation(sequence, 50_000),
+            covered,
+            now_ms: 1_000,
+            now_mono_ms: 1_000,
+        };
+        let effects = on_event(&mut state, observation);
+        let asked = |effect: &Effect| matches!(effect, Effect::ReconcileWakeEntry { .. });
+        effects.iter().any(asked)
+    };
+    assert!(asks(1, false));
+    // The upkeep found no runtime, and the restarted one repeats its report.
+    assert!(asks(1, false));
+    assert!(!asks(1, true));
+    assert!(!asks(1, false), "a late report cannot revoke the entry");
+    assert!(asks(2, false));
+}
+
+#[test]
+fn a_cold_start_on_a_full_node_goes_on_once_an_alarm_is_covered() {
+    let mut state = resident_among(1);
+    let observation = |covered| Event::AlarmObserved {
+        cell: CELL.into(),
+        alarm: installation(1, 50_000),
+        covered,
+        now_ms: 1_000,
+        now_mono_ms: 1_000,
+    };
+    on_event(&mut state, observation(false));
+    on_event(&mut state, Event::ActivityFinished { request: 1 });
+    let cold = Event::Request {
+        request: 2,
+        cell: "Order:cold".into(),
+    };
+    let lookup = on_event(&mut state, cold);
+    let op = lookup.iter().find_map(|effect| match effect {
+        Effect::ReadOwner { op, .. } => Some(*op),
+        _ => None,
+    });
+    let unowned = Event::OwnerRead {
+        op: op.unwrap(),
+        now_ms: 1_000,
+        result: Ok(None),
+    };
+    let leaves = |effects: &[Effect]| {
+        let leaves = |effect: &Effect| matches!(effect, Effect::EnsureDurable { .. });
+        effects.iter().any(leaves)
+    };
+    let effects = on_event(&mut state, unowned);
+    assert_eq!(state.phase("Order:cold"), Some(&Phase::WaitingCapacity));
+    assert!(!leaves(&effects), "{effects:?}");
+    let effects = on_event(&mut state, observation(true));
+    assert!(leaves(&effects), "{effects:?}");
+    state.validate().unwrap();
+}
+
+#[test]
+fn only_news_of_an_alarm_rescues_a_cell_from_eviction() {
+    for (sequence, stays) in [(1, false), (2, true)] {
+        let mut state = resident();
+        let observation = |sequence| Event::AlarmObserved {
+            cell: CELL.into(),
+            alarm: installation(sequence, 50_000),
+            covered: true,
+            now_ms: 1_000,
+            now_mono_ms: 1_000,
+        };
+        on_event(&mut state, observation(1));
+        on_event(&mut state, Event::ActivityFinished { request: 1 });
+        let evicted = on_event(&mut state, Event::Evict { cell: CELL.into() });
+        assert!(
+            matches!(state.phase(CELL), Some(Phase::EnsuringDurability { .. })),
+            "{evicted:?}"
+        );
+        // The node repeats a report when it has looked after the wake entry.
+        on_event(&mut state, observation(sequence));
+        state.validate().unwrap();
+        let resident = matches!(state.phase(CELL), Some(Phase::Resident { .. }));
+        assert_eq!(resident, stays, "report of installation {sequence}");
+    }
 }
 
 #[test]

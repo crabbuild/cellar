@@ -1,7 +1,8 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-//! Eager application queries share the activation's byte-bounded user statement
-//! cache with lazy cursors. Never look up user SQL in the framework cache.
+//! Eager application queries and shared SQL requests use the activation's
+//! byte-bounded user statement cache together with lazy cursors. Never look up
+//! user SQL in the framework cache.
 use super::*;
 use rusqlite::ffi;
 use serde_json::Value;
@@ -24,12 +25,91 @@ pub(super) fn eligible(scope: &str, query: &str) -> bool {
         .any(|verb| keyword.eq_ignore_ascii_case(verb))
 }
 
-// A synchronous checkout never escapes the connection borrow. On any error
-// discard the program, including a VM whose bindings were only partly set.
-struct Checkout<'a> {
+/// Why a query has no program to run.
+pub(super) enum Refusal {
+    /// The text holds a NUL byte.
+    Text(std::ffi::NulError),
+    /// SQLite's result code. The connection still holds its message.
+    Sqlite(i32),
+    /// Only whitespace and comments.
+    Empty,
+    /// More than one statement.
+    Batch,
+}
+
+/// One compiled statement for one synchronous call. It never escapes the
+/// connection borrow. Dropping it discards the program, including a VM whose
+/// bindings were only partly set; `recycle` returns a completed one.
+pub(super) struct Checkout<'a> {
     scope: &'a str,
     key: Option<Arc<str>>,
     statement: *mut ffi::sqlite3_stmt,
+}
+
+impl<'a> Checkout<'a> {
+    /// Take this cell's cached program for `query`, or compile one.
+    ///
+    /// # Safety
+    /// `db` is the live connection of `scope` and outlives the checkout.
+    pub(super) unsafe fn take(
+        scope: &'a str,
+        db: *mut ffi::sqlite3,
+        query: &str,
+    ) -> Result<Self, Refusal> {
+        let cacheable = eligible(scope, query);
+        let lookup = if cacheable {
+            take_cached_sql_statement(scope, query)
+        } else {
+            SqlStatementCacheLookup::Busy
+        };
+        if let SqlStatementCacheLookup::Hit {
+            statement, query, ..
+        } = lookup
+        {
+            return Ok(Self {
+                scope,
+                key: Some(query),
+                statement,
+            });
+        }
+        let sql = CString::new(query).map_err(Refusal::Text)?;
+        let mut statement = std::ptr::null_mut();
+        let mut tail = std::ptr::null();
+        let rc = ffi::sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut statement, &mut tail);
+        let mut checkout = Self {
+            scope,
+            key: None,
+            statement,
+        };
+        if rc != ffi::SQLITE_OK {
+            return Err(Refusal::Sqlite(rc));
+        }
+        if statement.is_null() {
+            return Err(Refusal::Empty);
+        }
+        // A cacheable text has no semicolon, so it cannot hold a second one.
+        if !cacheable && sql_tail_has_statement(db, tail) {
+            return Err(Refusal::Batch);
+        }
+        // A live cursor can be stepping this exact query. Give this call a
+        // one-off VM without replacing the cursor's slot.
+        if matches!(lookup, SqlStatementCacheLookup::Miss) {
+            checkout.key = register_cached_sql_statement(scope, query, statement);
+        }
+        Ok(checkout)
+    }
+
+    pub(super) fn statement(&self) -> *mut ffi::sqlite3_stmt {
+        self.statement
+    }
+
+    /// Return a program that ran to completion to the cache.
+    pub(super) fn recycle(mut self) {
+        if let Some(key) = self.key.take() {
+            let statement = std::mem::replace(&mut self.statement, std::ptr::null_mut());
+            recycle_sql_statement(self.scope, &key, statement);
+        }
+    }
 }
 
 impl Drop for Checkout<'_> {
@@ -52,40 +132,13 @@ pub(super) fn execute(
     unsafe {
         let db = connection.handle();
         let error = |rc| sql_sqlite_failure(scope, db, started, rc);
-        let (statement, key) = match take_cached_sql_statement(scope, query) {
-            SqlStatementCacheLookup::Hit {
-                statement, query, ..
-            } => (statement, Some(query)),
-            lookup => {
-                let sql = CString::new(query).map_err(|e| e.to_string())?;
-                let mut statement = std::ptr::null_mut();
-                let rc = ffi::sqlite3_prepare_v2(
-                    db,
-                    sql.as_ptr(),
-                    -1,
-                    &mut statement,
-                    std::ptr::null_mut(),
-                );
-                if rc != ffi::SQLITE_OK {
-                    return Err(error(rc));
-                }
-                if statement.is_null() {
-                    return Err("SQL code did not contain a statement".into());
-                }
-                // A live cursor can be stepping this exact query. Give the
-                // eager call a one-off VM without replacing the cursor's slot.
-                let key = match lookup {
-                    SqlStatementCacheLookup::Busy => None,
-                    _ => register_cached_sql_statement(scope, query, statement),
-                };
-                (statement, key)
-            }
-        };
-        let mut checkout = Checkout {
-            scope,
-            key,
-            statement,
-        };
+        let checkout = Checkout::take(scope, db, query).map_err(|refusal| match refusal {
+            Refusal::Text(error) => error.to_string(),
+            Refusal::Sqlite(rc) => error(rc),
+            Refusal::Empty => "SQL code did not contain a statement".into(),
+            Refusal::Batch => unreachable!("an eligible query is one statement"),
+        })?;
+        let statement = checkout.statement();
         let expected = ffi::sqlite3_bind_parameter_count(statement) as usize;
         if expected != binds.len() {
             return Err(rusqlite::Error::InvalidParameterCount(
@@ -113,10 +166,7 @@ pub(super) fn execute(
         if step != ffi::SQLITE_DONE {
             return Err(error(step));
         }
-        if let Some(key) = checkout.key.take() {
-            checkout.statement = std::ptr::null_mut();
-            recycle_sql_statement(scope, &key, statement);
-        }
+        checkout.recycle();
         Ok((
             columns,
             rows,

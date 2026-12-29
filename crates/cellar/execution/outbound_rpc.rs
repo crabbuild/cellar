@@ -255,6 +255,17 @@ mod tests {
     }
 
     #[test]
+    fn default_limits_admit_a_thousand_small_calls_at_once() {
+        let budget = Budget::new(RuntimePolicy::default());
+        let args = RpcData::Json("null".into());
+        let admit = || budget.admit("scope", Some("name"), "method", &args);
+        let calls: Vec<_> = std::iter::repeat_with(admit).take(1000).collect();
+        assert!(calls.iter().all(Option::is_some));
+        drop(calls);
+        assert_eq!(budget.usage(), Usage::default());
+    }
+
+    #[test]
     fn buffered_fetch_refuses_host_streams_without_consuming_admission() {
         let budget = Budget::new(RuntimePolicy::default());
         let request = crate::application::Request {

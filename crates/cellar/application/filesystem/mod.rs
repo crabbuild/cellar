@@ -433,9 +433,17 @@ impl Filesystem {
                 let inode = db.open(
                     1,
                     &path,
-                    OpenOptions::write_only().create(true).truncate(true),
+                    OpenOptions::write_only().create(true),
                     self.policy.creation_mask,
                 )?;
+                // A complete overwrite replaces every live chunk in this
+                // transaction. Truncating first would queue a discard range
+                // for chunks immediately rewritten at a newer revision.
+                // Keep the truncate for a shorter file and for empty writes,
+                // where there is no pwrite to advance the version.
+                if data.is_empty() || db.stat(inode)?.size > data.len() as u64 {
+                    db.truncate(inode, 0)?;
+                }
                 let mut offset = 0;
                 while offset < data.len() {
                     let (count, _) = db.bounded_content().pwrite(

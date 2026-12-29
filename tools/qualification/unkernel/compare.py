@@ -24,7 +24,8 @@ DIGESTS = {
     "SHA256SUMS": "61d4410086bd5d5dbeedbb6fc24f4e8c94adc419e73f2e46eda2c6f746441cd2",
 }
 METRICS = ("warm_us", "prepared_uname_close_us", "fork_handle_us",
-           "fork_write_save_us", "reopen_read_save_us", "shell_loop_us")
+           "fork_write_save_us", "reopen_read_save_us", "shell_loop_us",
+           "file_us", "sha256_us", "gzip_roundtrip_us")
 
 
 def digest(path):
@@ -63,11 +64,11 @@ def reference(root):
     return root / "target/release/examples/cellar_reference", fixture
 
 
-def measure(binary, kernel, directory, rounds, cpus):
+def measure(binary, kernel, directory, rounds, cpus, *extra):
     directory.mkdir()
     start = time.monotonic()
     with tempfile.TemporaryFile(dir=directory) as output:
-        with subprocess.Popen([binary, kernel, directory, str(rounds), str(cpus)],
+        with subprocess.Popen([binary, kernel, directory, str(rounds), str(cpus), *extra],
                               stdout=output) as process:
             _, status, stats = os.wait4(process.pid, 0)
             process.returncode = os.waitstatus_to_exitcode(status)
@@ -76,6 +77,10 @@ def measure(binary, kernel, directory, rounds, cpus):
         elapsed = time.monotonic() - start
         output.seek(0)
         rows = json.load(output)
+        if extra:
+            if rows["profile"] != "serial":
+                raise ValueError("wrong kernel profile")
+            rows = rows["samples"]
     if (not isinstance(rows, list) or len(rows) != rounds or
             any(not isinstance(row, list) or len(row) != len(METRICS) or
                 any(type(v) is not int or v < 0 for v in row) or row[2] > row[3]
@@ -95,6 +100,17 @@ def summarize(runs):
                 mean_cpu_seconds=statistics.mean(run["cpu_seconds"] for run in runs))
 
 
+def compare_profiles(baseline, optimized):
+    ratios = {name: optimized[name]["p50"] / baseline[name]["p50"] for name in METRICS}
+    ratios["rss"] = optimized["mean_peak_mib"] / baseline["mean_peak_mib"]
+    ratios["cpu_geomean"] = statistics.geometric_mean(
+        ratios[name] for name in ("shell_loop_us", "sha256_us", "gzip_roundtrip_us"))
+    ratios["qualified"] = (ratios["cpu_geomean"] <= 0.8 and
+                           max(ratios[name] for name in
+                               ("warm_us", "prepared_uname_close_us", "rss")) <= 1.1)
+    return ratios
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scratch", type=Path, required=True, help="private benchmark directory")
@@ -106,16 +122,20 @@ def main():
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     kernel = HERE / "unkernel.wasm"
     binaries = {"cellar": (args.cellar.resolve(strict=True), kernel),
-                "wasmkernel": reference(root / "wk")}
+                "wasmkernel": reference(root / "wk"), "optimized": (args.cellar.resolve(), kernel)}
     runs = {name: [] for name in binaries}
     with tempfile.TemporaryDirectory(dir=root) as tmp:
-        for i, name in enumerate(["cellar", "wasmkernel", "wasmkernel", "cellar"]):
-            runs[name].append(measure(*binaries[name], Path(tmp) / str(i), args.rounds, args.cpus))
+        for i, name in enumerate(["cellar", "wasmkernel", "optimized", "optimized", "wasmkernel", "cellar"]):
+            directory = Path(tmp) / str(i)
+            extra = ["serial", directory / "cache"] if name == "optimized" else []
+            runs[name].append(measure(*binaries[name], directory, args.rounds, args.cpus, *extra))
+    summary = {name: summarize(data) for name, data in runs.items()}
+    ratios = compare_profiles(summary["cellar"], summary["optimized"])
     print(json.dumps(dict(host=platform.platform(), cpus=args.cpus, memory_mib=256,
                           reference=REVISION, reference_set=SET, kernel_sha256=digest(kernel),
                           binaries={k: digest(v[0]) for k, v in binaries.items()},
                           metrics=METRICS, runs=runs,
-                          summary={name: summarize(data) for name, data in runs.items()}),
+                          summary=summary, optimized_over_baseline=ratios),
                      indent=2))
 
 
