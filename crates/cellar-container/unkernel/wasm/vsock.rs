@@ -227,6 +227,7 @@ struct Export {
 }
 
 pub(super) struct Bus {
+    pub(super) console: super::console::Console,
     export: Option<Export>,
     capture: Option<Capture>,
     cid: u32,
@@ -245,6 +246,7 @@ impl Bus {
                 next: Arc::new(AtomicU32::new(65536)),
             },
             Self {
+                console: Default::default(),
                 export: None,
                 capture: None,
                 cid: 0,

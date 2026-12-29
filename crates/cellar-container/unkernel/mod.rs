@@ -56,8 +56,8 @@ mod workspace;
 pub use worker::IsolatedWorker;
 #[cfg(feature = "unkernel-wasmtime")]
 pub use workspace::{
-    CheckpointStats, GuestProcess, GuestTcp, ManagedSession, Sandbox, SandboxManager, Workspace,
-    WorkspaceFenced,
+    CheckpointStats, GuestConsole, GuestProcess, GuestTcp, ManagedSession, Sandbox, SandboxManager,
+    Terminal, WindowSize, Workspace, WorkspaceFenced,
 };
 
 use crate::{

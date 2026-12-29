@@ -17,9 +17,11 @@ pub(super) use retention::Retention;
 mod sandbox;
 pub use sandbox::Sandbox;
 mod session;
-pub use session::{GuestProcess, GuestTcp, ManagedSession};
+pub use session::{GuestConsole, GuestProcess, GuestTcp, ManagedSession};
 mod store;
 mod templates;
+mod terminal;
+pub use terminal::{Terminal, WindowSize};
 
 use super::{portable::Codec, Config, Job, JobGuest, Unkernel};
 use crate::{Cancelled, Validation};

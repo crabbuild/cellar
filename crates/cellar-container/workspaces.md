@@ -97,6 +97,17 @@ Already delivered bytes can outlive a failed command. Wait for
 the final result before assuming a commit. Use buffered output with `run_once`.
 Command deadlines include pipe backpressure and exclude setup and persistence.
 
+[Interactive sessions](unkernel/workspace/session.rs) support `session.terminal_with(ctx, argv, terminal)`.
+
+| Handle | Behavior |
+| --- | --- |
+| `Terminal::new(WindowSize::new(100, 30)?)` | Requests a Linux PTY with merged binary output. Use `resize_window` after opening. |
+| `session.console(ctx)` | Observes future console writes for this VM. A read drains the latest 64 KiB and reports bytes lost. |
+
+Treat output as sensitive and untrusted. Provide fresh cell authority for
+every operation. Drain the PTY, wait for exit and drop the console handle
+before forking or committing. Dropping a running process discards the session.
+
 ## Shared guest files
 
 `Job::read_only_inputs` supplies immutable files at `/mnt/input`.
