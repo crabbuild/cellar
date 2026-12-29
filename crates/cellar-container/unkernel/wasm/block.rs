@@ -128,22 +128,22 @@ pub(super) fn submit(
         return Ok(-5);
     }
     let mut offset = usize::try_from(sector * 512)?;
+    let mut scratch = [0; super::disk::PAGE];
     for (target, len) in segments {
         match disk {
             Device::Root(bytes) => {
                 write_tracked(memory, flags, target, &bytes[offset..offset + len])?
             }
             Device::Data(data) => {
-                for start in (0..len).step_by(4096) {
-                    let size = (len - start).min(4096);
-                    let mut bytes = if write {
-                        super::host::read(memory, target + start, size)?
-                    } else {
-                        vec![0; size]
-                    };
-                    data.transfer(offset + start, &mut bytes, write)?;
+                for start in (0..len).step_by(super::disk::PAGE) {
+                    let size = (len - start).min(super::disk::PAGE);
+                    let bytes = &mut scratch[..size];
+                    if write {
+                        super::host::read_into(memory, target + start, bytes)?;
+                    }
+                    data.transfer(offset + start, bytes, write)?;
                     if !write {
-                        write_tracked(memory, flags, target + start, &bytes)?;
+                        write_tracked(memory, flags, target + start, bytes)?;
                     }
                 }
             }

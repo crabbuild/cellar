@@ -13,7 +13,7 @@ use std::{
 #[cfg(test)]
 const SIZE: u64 = 1 << 32;
 const MAX_TEMPLATE: usize = 8192;
-const PAGE: usize = 4096;
+pub(super) const PAGE: usize = 4096;
 #[cfg(test)]
 const MAX_PAGES: usize = 2048;
 const REGION: u32 = 256;
@@ -119,6 +119,30 @@ impl Region {
         self.map[(n % REGION / 8) as usize] & (1 << (n % 8)) != 0
     }
 
+    // Byte ranges relative to this region, in the same order as its packed
+    // payload. One seek and transfer per run of adjacent materialized pages.
+    fn runs(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        let mut next = 0;
+        std::iter::from_fn(move || {
+            while next < REGION && !self.has(next) {
+                next += 1;
+            }
+            let start = next;
+            while next < REGION && self.has(next) {
+                next += 1;
+            }
+            (start < next).then_some(start as usize * PAGE..next as usize * PAGE)
+        })
+    }
+
+    fn packed_len(&self) -> usize {
+        self.map
+            .iter()
+            .map(|b| b.count_ones() as usize)
+            .sum::<usize>()
+            * PAGE
+    }
+
     fn header(&self, first: u32) -> Vec<u8> {
         let mut header = first.to_le_bytes().to_vec();
         header.extend_from_slice(&self.map);
@@ -169,17 +193,28 @@ impl Overlay {
         }
         use std::io::{Seek, SeekFrom};
         let region = &self.regions[&at];
-        let count: usize = region.map.iter().map(|b| b.count_ones() as usize).sum();
         let file = self.spill.as_mut().context("missing volume scratch")?;
         file.seek(SeekFrom::Start(u64::from(at) * PAGE as u64))?;
-        let mut data = vec![0; count * PAGE];
-        file.read_exact(&mut data)?;
-        verify(&region.header(at), &data, &key)?;
+        // Drop the previous region before allocating its replacement.
+        // Verify packed bytes first. Expand backwards so no unread source
+        // page is overwritten, including when a run overlaps its target.
+        self.cached = None;
         let mut buffer = vec![0; REGION as usize * PAGE].into_boxed_slice();
-        let mut blocks = data.as_chunks::<PAGE>().0.iter();
-        for (i, page) in buffer.as_chunks_mut::<PAGE>().0.iter_mut().enumerate() {
-            if region.has(i as u32) {
-                page.copy_from_slice(blocks.next().context("missing block")?);
+        let packed = region.packed_len();
+        let mut end = packed;
+        file.read_exact(&mut buffer[..end])?;
+        verify(&region.header(at), &buffer[..end], &key)?;
+        if end < buffer.len() {
+            for i in (0..REGION).rev() {
+                let offset = i as usize * PAGE;
+                if region.has(i) {
+                    end -= PAGE;
+                    if end != offset {
+                        buffer.copy_within(end..end + PAGE, offset);
+                    }
+                } else if offset < packed {
+                    buffer[offset..offset + PAGE].fill(0);
+                }
             }
         }
         self.cached = Some((at, buffer));
@@ -218,11 +253,11 @@ impl Overlay {
                 let region = &self.regions[&at];
                 if region.map != [u8::MAX; 32] {
                     let file = self.spill.as_mut().context("missing volume scratch")?;
-                    for (i, block) in data.as_chunks::<PAGE>().0.iter().enumerate() {
-                        if region.has(i as u32) {
-                            file.seek(SeekFrom::Start((u64::from(at) + i as u64) * PAGE as u64))?;
-                            file.write_all(block)?;
-                        }
+                    for range in region.runs() {
+                        file.seek(SeekFrom::Start(
+                            u64::from(at) * PAGE as u64 + range.start as u64,
+                        ))?;
+                        file.write_all(&data[range])?;
                     }
                 }
             }
@@ -361,19 +396,42 @@ impl Disk {
         mut emit: impl FnMut(Vec<u8>, Option<(Vec<u8>, Vec<u8>)>) -> Result<()>,
     ) -> Result<()> {
         let mut pages = std::mem::take(&mut *self.pages.lock().unwrap());
-        let indices = pages.regions.keys().copied().collect::<Vec<_>>();
-        let mut page = [0; PAGE];
-        for at in indices {
-            if let Some(key) = pages.regions[&at].key.filter(|_| reuse) {
+        pages.cached = None;
+        for (&at, region) in &pages.regions {
+            if let Some(key) = region.key.filter(|_| reuse) {
                 emit(key.to_vec(), None)?;
                 continue;
             }
-            let header = pages.regions[&at].header(at);
-            let mut bytes = Vec::new();
-            for i in 0..REGION {
-                if pages.regions[&at].has(i) {
-                    pages.get(at + i, &mut page)?;
-                    bytes.extend_from_slice(&page);
+            let header = region.header(at);
+            let mut bytes = vec![0; region.packed_len()];
+            if self.limit > 8 * REGION as usize {
+                use std::io::{Seek, SeekFrom};
+                let file = pages.spill.as_mut().context("missing volume scratch")?;
+                let base = u64::from(at) * PAGE as u64;
+                if let Some(key) = region.key {
+                    // The worker pipe needs the packed bytes, even on a clean hit.
+                    file.seek(SeekFrom::Start(base))?;
+                    file.read_exact(&mut bytes)?;
+                    verify(&header, &bytes, &key)?;
+                    emit(key.to_vec(), Some((header, bytes)))?;
+                    continue;
+                }
+                let mut offset = 0;
+                for range in region.runs() {
+                    file.seek(SeekFrom::Start(base + range.start as u64))?;
+                    file.read_exact(&mut bytes[offset..offset + range.len()])?;
+                    offset += range.len();
+                }
+            } else {
+                let mut blocks = bytes.as_chunks_mut::<PAGE>().0.iter_mut();
+                for i in 0..REGION {
+                    if region.has(i) {
+                        let page = pages.small.get(&(at + i)).context("missing volume page")?;
+                        blocks
+                            .next()
+                            .context("missing volume block")?
+                            .copy_from_slice(page.as_ref());
+                    }
                 }
             }
             let key = Sha256::new()
@@ -413,26 +471,32 @@ impl Data {
             let base = self.template.0.get(&n).map_or(&ZERO, Box::as_ref);
             let range = start..start + len;
             let existing = pages.regions.get(&first(n)).is_some_and(|r| r.has(n));
-            let mut page = *base;
-            if existing {
-                pages.get(n, &mut page)?;
-            }
-            if write {
-                if bytes[..len] != page[range.clone()] {
-                    ensure!(
-                        existing || pages.count < self.disk.limit,
-                        "volume exceeds changed block limit"
-                    );
-                    page[range].copy_from_slice(&bytes[..len]);
-                    pages.put(
-                        n,
-                        &page,
-                        &page == base,
-                        self.disk.limit > 8 * REGION as usize,
-                    )?;
-                }
+            if !write && !existing {
+                bytes[..len].copy_from_slice(&base[range]);
+            } else if !write && len == PAGE {
+                pages.get(n, (&mut bytes[..len]).try_into()?)?;
             } else {
-                bytes[..len].copy_from_slice(&page[range]);
+                let mut page = *base;
+                if existing {
+                    pages.get(n, &mut page)?;
+                }
+                if write {
+                    if bytes[..len] != page[range.clone()] {
+                        ensure!(
+                            existing || pages.count < self.disk.limit,
+                            "volume exceeds changed block limit"
+                        );
+                        page[range].copy_from_slice(&bytes[..len]);
+                        pages.put(
+                            n,
+                            &page,
+                            &page == base,
+                            self.disk.limit > 8 * REGION as usize,
+                        )?;
+                    }
+                } else {
+                    bytes[..len].copy_from_slice(&page[range]);
+                }
             }
             offset = offset
                 .checked_add(len)
@@ -481,6 +545,14 @@ mod tests {
         assert_eq!(pages[0], [3; PAGE]);
         assert_eq!(pages[1], ZERO);
         assert_eq!(pages[2], [7; PAGE]);
+        // Export through the worker pipe must verify scratch again even
+        // if the guest already populated a clean read cache.
+        overlay.scratch()?.seek(start)?;
+        overlay.scratch()?.write_all(&[0])?;
+        drop(overlay);
+        assert!(disk
+            .finish(|_, _, _| panic!("published corrupt region"))
+            .is_err());
         Ok(())
     }
 
@@ -519,6 +591,85 @@ mod tests {
         assert_ne!(emitted[0].0, keys[0]);
         assert!(emitted[0].1);
         assert_eq!(emitted[1], (keys[1].clone(), false));
+        Ok(())
+    }
+
+    #[test]
+    fn packed_regions_match_memory_through_reopen_and_mutation() -> Result<()> {
+        let data = |mib| Data {
+            template: Arc::new(Template(Pages::new(), BASE)),
+            disk: Disk::new(mib, BASE),
+        };
+        let original = data(8);
+        let large = data(16);
+        let reopened = data(16);
+        let mut expected = vec![0; PAGE * REGION as usize * 2];
+        for (n, page) in expected.as_chunks_mut::<PAGE>().0.iter_mut().enumerate() {
+            // Leading and internal holes, a run spanning bitmap bytes, the
+            // region boundary, and an entirely dense second region.
+            if (3..=19).contains(&n) || n >= 253 {
+                page.fill((n % 253 + 1) as u8);
+            }
+        }
+        original.transfer(0, &mut expected, true)?;
+        large.transfer(0, &mut expected, true)?;
+        let collect = |disk: Disk| -> Result<_> {
+            let mut regions = Vec::new();
+            disk.finish(|key, header, bytes| {
+                regions.push((key, header, bytes));
+                Ok(())
+            })?;
+            Ok(regions)
+        };
+        let reference = collect(original.disk)?;
+        assert_eq!(collect(large.disk)?, reference);
+        for (key, header, bytes) in &reference {
+            reopened.disk.attach(header, bytes, key, true)?;
+        }
+        let mut out = vec![9; expected.len()];
+        reopened.transfer(0, &mut out, false)?;
+        assert_eq!(out, expected);
+        reopened.transfer(PAGE * 2 - 1, &mut [7; 3], true)?;
+        expected[PAGE * 2 - 1..PAGE * 2 + 2].fill(7);
+        let copy = data(8);
+        copy.transfer(0, &mut expected, true)?;
+        assert_eq!(collect(reopened.disk)?, collect(copy.disk)?);
+        Ok(())
+    }
+
+    #[test]
+    fn scatter_write_and_read_preserve_partial_pages_and_dirty_marks() -> Result<()> {
+        use super::super::{
+            block::{submit, Device},
+            host::{get, put},
+        };
+        use wasmtime::{Config, Engine, MemoryType};
+        let engine = Engine::new(Config::new().wasm_threads(true).shared_memory(true))?;
+        let ram = wasmtime::SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
+        let flags = wasmtime::SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
+        let data = Data {
+            template: Arc::new(Template(Pages::new(), BASE)),
+            disk: Disk::new(16, BASE),
+        };
+        let disk = Device::Data(&data);
+        for (i, word) in [1u64 << 32, 1, 5017, 2, 4096, 5000, 16384, 17]
+            .into_iter()
+            .enumerate()
+        {
+            put(&ram, i * 8, &word.to_le_bytes())?;
+        }
+        put(&ram, 4096, &[3; 5000])?;
+        put(&ram, 16384, &[7; 17])?;
+        assert_eq!(submit(&ram, 0, disk, Some(&flags))?, 0);
+        assert_eq!(get::<5>(&flags, 0)?, [0; 5]);
+        put(&ram, 4, &0u32.to_le_bytes())?;
+        put(&ram, 4096, &[0; 5000])?;
+        put(&ram, 16384, &[0; 18])?;
+        assert_eq!(submit(&ram, 0, disk, Some(&flags))?, 0);
+        assert_eq!(get::<5000>(&ram, 4096)?, [3; 5000]);
+        assert_eq!(get::<17>(&ram, 16384)?, [7; 17]);
+        assert_eq!(get::<1>(&ram, 16401)?, [0]);
+        assert_eq!(get::<5>(&flags, 0)?, [0, 1, 1, 0, 1]);
         Ok(())
     }
 
