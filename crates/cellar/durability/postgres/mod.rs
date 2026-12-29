@@ -426,7 +426,8 @@ async fn serve(
             continue;
         };
         let mut batch = pipeline::Batch::default();
-        batch.ready(first, queue);
+        let under_pressure = || !proof.admission.may_sync(asyncrt::mono_ms());
+        batch.ready(first, queue, grouping.limit(under_pressure()));
         let mut jobs = std::mem::take(&mut batch.jobs);
         // A paged activation is read-only until a private complete base
         // exists. Do not let query queue timers expire inside hydration.
@@ -482,6 +483,7 @@ async fn serve(
                 .context("PGlite capture timeout, outcome unknown")??;
             stages.capture.finish(start);
             let wal = group.wal.clone();
+            let wal_bytes = wal.end.flushed.0 - wal.start.0;
             let standby = work.replica.is_some() || delivery.active();
             let threshold =
                 work.limits.recovery_wal_bytes - if standby { work.limits.wal_bytes } else { 0 };
@@ -515,9 +517,7 @@ async fn serve(
                     stages
                         .commits
                         .fetch_add(position.ticket - previous, Ordering::Relaxed);
-                    stages
-                        .wal_bytes
-                        .fetch_add(wal.end.flushed.0 - wal.start.0, Ordering::Relaxed);
+                    stages.wal_bytes.fetch_add(wal_bytes, Ordering::Relaxed);
                     anyhow::Ok(stages.publish.finish(start))
                 };
                 let target = grouping.target();
@@ -526,7 +526,7 @@ async fn serve(
                     asyncrt::select_biased! {
                         "return a completed proof before collecting more SQL";
                         result=&mut publish=>Some(result?),
-                        _=next.gather(queue,target)=>None,
+                        _=next.gather(queue,target,grouping.limit(under_pressure()))=>None,
                     }
                 } else {
                     Some(publish.as_mut().await?)
@@ -551,7 +551,7 @@ async fn serve(
                     ahead = Some(result);
                     duration
                 };
-                grouping.sample(elapsed, total, duration);
+                grouping.sample(elapsed, total, duration, wal_bytes);
             }
             if standby {
                 delivery.enqueue(&mut work, &proof.metrics, wal).await?;
@@ -739,3 +739,7 @@ mod tests {
         check?
     }
 }
+
+#[cfg(test)]
+#[path = "pipeline_failure_tests.rs"]
+mod pipeline_failure_tests;

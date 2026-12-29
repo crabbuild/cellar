@@ -104,11 +104,11 @@ Use separate migration directories for the two SQL dialects.
    suffix before a new generation claims the database. A gap, a mismatched
    boundary or an incompatible engine prevents recovery.
 
-The owner groups queued SQL requests in a bounded socket exchange. During
-publication it adjusts the next group target using execution and storage
-times. A completed proof ends the gathering wait. Each transaction keeps
-its own result and ticket. A failed publication fences the speculative
-suffix, including reads.
+The owner uses execution and publication times to choose how many requests
+to gather. Queue age and recent WAL volume cap bursts already waiting.
+The fleet size check uses the actual captured WAL bytes. A completed
+proof ends the wait. Each transaction keeps its own result and ticket.
+Failed publication fences the speculative suffix, including reads.
 
 ## Retain, restore and reopen
 
