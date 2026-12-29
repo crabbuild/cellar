@@ -415,11 +415,11 @@ impl Image {
             .then(|| super::bundle::derive(bytes))
             .transpose()?;
         let bytes = smp.as_deref().unwrap_or(bytes);
-        let mut module = wasm_encoder::Module::new();
+        use super::rewrite::{Bodies, Module as Rewrite};
+        let mut module = Rewrite::new();
         let mut exports = ExportSection::new();
         let mut arities = Vec::new();
         let mut params = Vec::new();
-        let mut code = wasm_encoder::CodeSection::new();
         let mut functions = 0;
         // Share RAM within one guest, initialize it only at boot and carry
         // CPU-local globals between Stores on each scheduler.
@@ -472,22 +472,28 @@ impl Image {
                         data: &bytes[range.start as usize..range.end as usize],
                     });
                 }
-                Payload::CodeSectionStart { count, .. } => functions = count,
+                Payload::CodeSectionStart { count, size, .. } => {
+                    module.start_code(count, size);
+                    functions = count;
+                    if count == 0 {
+                        module.end_code()?;
+                    }
+                }
                 Payload::CodeSectionEntry(body) => {
                     // The first function initializes the shared memory before
                     // any secondary CPU starts.
-                    if let Some(marks) = marks.filter(|_| !shared_init || !code.is_empty()) {
+                    if let Some(marks) = marks.filter(|_| !shared_init || module.written() != 0) {
                         super::dirty::instrument(
                             body,
-                            params[code.len() as usize],
+                            params[module.written() as usize],
                             marks,
-                            &mut code,
+                            &mut module,
                         )?;
                     } else {
-                        code.raw(body.as_bytes());
+                        module.raw(body.as_bytes());
                     }
-                    if code.len() == functions {
-                        module.section(&code);
+                    if module.written() == functions {
+                        module.end_code()?;
                     }
                 }
                 Payload::ExportSection(section) => {
@@ -514,7 +520,7 @@ impl Image {
                 }
             }
         }
-        Ok(module.finish())
+        module.finish()
     }
 
     /// Attach a digest-checked read-only root before sharing this compiled image.
