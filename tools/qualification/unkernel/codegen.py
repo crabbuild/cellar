@@ -31,6 +31,7 @@ def main():
         reports = [measure(binary, kernel, root, profile, args.rounds, hit)
                    for profile, hit in [("portable", False), ("serial", False),
                                         ("compute", False), ("cached-jit", False),
+                                        ("cached-jit-chained", False), ("cached-jit-chained", True),
                                         ("cached-jit", True), ("compute", True),
                                         ("serial", True), ("portable", True)]]
     print(json.dumps(dict(host=platform.platform(), cpus=1, memory_mib=256,

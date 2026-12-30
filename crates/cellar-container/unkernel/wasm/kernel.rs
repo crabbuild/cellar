@@ -180,6 +180,19 @@ impl Image {
         Ok(image)
     }
 
+    /// Allow experimental tail calls between guest JIT blocks. Each Linux
+    /// task allocates its own dispatch table on demand. This can increase
+    /// compilation costs. Opt in at setup on a single-CPU JIT image only.
+    pub fn with_jit_chaining(mut self) -> Result<Self> {
+        let settings = self
+            .jit
+            .as_mut()
+            .and_then(Arc::get_mut)
+            .context("chaining requires an unused guest JIT image")?;
+        settings.chaining = true;
+        Ok(self)
+    }
+
     /// Cumulative block activity across all guests using this image.
     pub fn guest_jit_stats(&self) -> Option<jit::GuestJitStats> {
         self.jit.as_ref().map(|settings| settings.stats())

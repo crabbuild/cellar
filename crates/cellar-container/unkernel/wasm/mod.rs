@@ -21,6 +21,7 @@ mod input;
 pub(super) use input::Input;
 mod jit;
 pub use jit::GuestJitStats;
+mod jit_dispatch;
 mod kernel;
 #[cfg(feature = "unkernel-kvm")]
 mod kvm;

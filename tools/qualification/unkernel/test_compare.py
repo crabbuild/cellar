@@ -116,19 +116,25 @@ class Paired(unittest.TestCase):
 
     def test_extended_comparison_requires_real_guest_compilation(self):
         with patch("tools.qualification.unkernel.compare.measure") as run:
-            expected = ["portable", None, "serial", "compute", "native", "jit"]
+            expected = ["portable", None, "serial", "compute", "native", "jit", "jit-chained"]
             paired("host", "kernel", ("peer", "set"), Path("test"), 20, 1, extended=True)
             self.assertEqual([c.args[-1] for c in run.call_args_list], expected + expected[::-1])
             with self.assertRaisesRegex(ValueError, "one vCPU"):
                 paired("host", "kernel", ("peer", "set"), Path("test"), 20, 2, extended=True)
         data = dict(profile="jit", transfer_bytes=65553, compile_us=1, cache_hit=False, rewrite_hit=False,
                     samples=[[1] * len(METRICS)], publications=publications())
-        stats = dict(installed=1, rejected=0, exhausted=2, source_bytes=2048,
-                     native_bytes=16384, peak_vm_bytes=16384, compile_ns=10000, backoffs=1)
-        for profile, hit in [("jit", False), ("cached-jit", False), ("cached-jit", True)]:
+        for profile, hit in [("jit", False), ("cached-jit", False), ("cached-jit", True),
+                             ("jit-chained", False), ("cached-jit-chained", False), ("cached-jit-chained", True)]:
+            links = int(profile.endswith("-chained"))
+            stats = dict(installed=1, chained=links, dispatch_tables=links, rejected=0, exhausted=2,
+                         source_bytes=2048, native_bytes=16384, peak_vm_bytes=16384, compile_ns=10000, backoffs=1)
             report = dict(data, profile=profile, cache_hit=hit, rewrite_hit=hit)
             validate(dict(report, jit=stats), 1, profile, hit)
             for bad in (None, dict(stats, rejected=1), dict(stats, installed=0),
+                        dict(stats, chained=1-links), dict(stats, chained=2), dict(stats, chained=True),
+                        dict(stats, dispatch_tables=1-links), dict(stats, dispatch_tables=2),
+                        {k: v for k, v in stats.items() if k != "chained"},
+                        {k: v for k, v in stats.items() if k != "dispatch_tables"},
                         dict(stats, exhausted=-1), dict(stats, source_bytes=True),
                         dict(stats, compile_ns=0), dict(stats, backoffs=2),
                         dict(stats, native_bytes=1), dict(stats, peak_vm_bytes=0),

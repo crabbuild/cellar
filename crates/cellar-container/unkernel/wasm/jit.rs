@@ -3,7 +3,11 @@
 //! Optional guest instruction translation in the pinned single-CPU kernel.
 //! kwemu supplies a small Wasm function. Only the running Linux task can
 //! install it in its own Store. See upstream src/emu/jitcore.zig at 8c60aa6.
-use super::{host, kernel::Shared};
+use super::{
+    host,
+    jit_dispatch::{self, BlockArgs, END, FIRST},
+    kernel::Shared,
+};
 use anyhow::{ensure, Context as _, Result};
 use std::{
     collections::HashMap,
@@ -17,10 +21,6 @@ use wasmtime::{
     Caller, Engine, Extern, ExternType, Func, Instance, Linker, Module, Ref, SharedMemory, Table,
 };
 
-// The verified serial image has 1024 kwemu stubs at the end of table 0.
-// The other entries include kernel functions with the same signature.
-const FIRST: u32 = 7805;
-const END: u32 = 8829;
 const BLOCK_BYTES: usize = 32 * 1024;
 const VM_BYTES: u32 = 2 * 1024 * 1024;
 
@@ -28,15 +28,22 @@ const VM_BYTES: u32 = 2 * 1024 * 1024;
 // entire compilation image, including metadata, before instantiation.
 const VM_NATIVE_BYTES: u32 = 16 * 1024 * 1024;
 
-// Available, wasm32, shared memory, fixed-width SIMD. Deliberately omit
-// table imports, chaining and engine-specific floating-point guarantees.
+// Available, wasm32, shared memory and fixed-width SIMD. No host-specific
+// floating-point assumptions. Opt into the restricted table and tail calls
+// together: a single task owns both ends of each chain.
 const CAPS: i32 = 1 | 2 | 8 | 32;
+const CHAIN_CAPS: i32 = 16 | 128 | 512;
 
 /// Image-wide counts of transient guest instruction blocks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GuestJitStats {
     /// Successfully installed blocks, including later replacements.
     pub installed: u64,
+    /// Installed blocks containing an indirect tail call to the next block.
+    /// Counts translations, not how often the guest takes the branch.
+    pub chained: u64,
+    /// Per-task private dispatch tables allocated since image creation.
+    pub dispatch_tables: u64,
     /// Compile requests refused after spending the VM budget.
     pub exhausted: u64,
     /// Invalid or unsupported requests sent back to the interpreter.
@@ -56,7 +63,10 @@ pub struct GuestJitStats {
 #[derive(Default)]
 pub(super) struct Settings {
     limit: u32,
+    pub(super) chaining: bool,
     installed: AtomicU64,
+    chained: AtomicU64,
+    dispatch_tables: AtomicU64,
     exhausted: AtomicU64,
     rejected: AtomicU64,
     source_bytes: AtomicU64,
@@ -81,6 +91,8 @@ impl Settings {
     pub(super) fn stats(&self) -> GuestJitStats {
         GuestJitStats {
             installed: self.installed.load(Relaxed),
+            chained: self.chained.load(Relaxed),
+            dispatch_tables: self.dispatch_tables.load(Relaxed),
             exhausted: self.exhausted.load(Relaxed),
             rejected: self.rejected.load(Relaxed),
             source_bytes: self.source_bytes.load(Relaxed),
@@ -109,6 +121,7 @@ pub(super) struct Machine {
 #[derive(Default)]
 pub(super) struct Slots {
     entries: HashMap<u32, (Func, u64)>,
+    links: Option<Table>,
     observed: u64,
 }
 
@@ -213,8 +226,9 @@ impl Machine {
             });
         if !stale.is_empty() {
             let table = table(c)?;
+            let links = c.data().slots.links;
             for (index, stub) in stale {
-                table.set(&mut *c, u64::from(index), Ref::Func(Some(stub)))?;
+                jit_dispatch::publish(&mut *c, table, links, index, stub)?;
             }
         }
         c.data_mut().slots.observed = changes;
@@ -226,7 +240,9 @@ impl Machine {
             self.version(index).fetch_add(1, Relaxed);
             self.changes.fetch_add(1, Relaxed);
             if let Some((stub, _)) = c.data_mut().slots.entries.remove(&index) {
-                table(c)?.set(&mut *c, u64::from(index), Ref::Func(Some(stub)))?;
+                let kernel = table(c)?;
+                let links = c.data().slots.links;
+                jit_dispatch::publish(&mut *c, kernel, links, index, stub)?;
             }
         }
         Ok(())
@@ -234,8 +250,10 @@ impl Machine {
 }
 
 // Reject side effects at instantiation and resource definitions before
-// asking Cranelift to compile. The only capability is existing guest RAM.
-fn validate(bytes: &[u8]) -> Result<()> {
+// asking Cranelift to compile. A linked block additionally receives the
+// task's private call table. No tables, segments or initializers of its own.
+fn validate(bytes: &[u8]) -> Result<bool> {
+    let mut linked = false;
     for section in wasmparser::Parser::new(0).parse_all(bytes) {
         match section? {
             Payload::Version {
@@ -245,7 +263,28 @@ fn validate(bytes: &[u8]) -> Result<()> {
             | Payload::CodeSectionEntry(_)
             | Payload::End(_) => {}
             Payload::TypeSection(s) if s.count() <= 8 => {}
-            Payload::ImportSection(s) if s.count() == 1 => {}
+            Payload::ImportSection(s) if (1..=2).contains(&s.count()) => {
+                let mut imports = s.into_imports();
+                let memory = imports.next().context("missing guest RAM")??;
+                ensure!(
+                    memory.module == "env"
+                        && memory.name == "memory"
+                        && matches!(memory.ty,wasmparser::TypeRef::Memory(m) if m.shared && !m.memory64),
+                    "unexpected guest memory import"
+                );
+                if let Some(import) = imports.next() {
+                    let table = import?;
+                    ensure!(
+                        table.module == "env"
+                            && table.name == "table"
+                            && matches!(table.ty,wasmparser::TypeRef::Table(t) if
+                            t.element_type == wasmparser::RefType::FUNCREF && !t.table64 && !t.shared && t.initial==0 && t.maximum.is_none()),
+                        "unexpected guest table import"
+                    );
+                    linked = true;
+                }
+                ensure!(imports.next().is_none(), "unexpected guest imports");
+            }
             // A region can include local cluster helpers. Without tail calls
             // kwemu uses a private i32 global to count their nesting depth.
             Payload::FunctionSection(s) if (1..=128).contains(&s.count()) => {}
@@ -268,10 +307,8 @@ fn validate(bytes: &[u8]) -> Result<()> {
             _ => anyhow::bail!("unexpected guest block section"),
         }
     }
-    Ok(())
+    Ok(linked)
 }
-
-type BlockArgs = (i64, i64, i64, i64);
 
 fn transient_module(engine: &Engine, wasm: &[u8]) -> Result<Module> {
     // Unlike Module::from_binary, this path bypasses the engine cache
@@ -297,13 +334,18 @@ async fn install(
     };
     previous.typed::<BlockArgs, i64>(&*c)?;
     let bytes = host::read(ram, ptr, len)?;
-    validate(&bytes)?;
+    let linked = validate(&bytes)?;
+    let (bytes, chained) = if linked {
+        ensure!(vm.settings.chaining, "guest chaining is disabled");
+        jit_dispatch::lower(&bytes)?
+    } else {
+        (bytes, false)
+    };
     let module = transient_module(c.engine(), &bytes)?;
     let mut imports = module.imports();
     let import = imports.next().context("missing guest RAM")?;
     ensure!(
-        imports.next().is_none()
-            && import.module() == "env"
+        import.module() == "env"
             && import.name() == "memory"
             && matches!(import.ty(), ExternType::Memory(m) if m.is_shared() && !m.is_64()),
         "unexpected guest block imports"
@@ -312,10 +354,34 @@ async fn install(
     if !vm.charge(image.end as usize - image.start as usize) {
         return Ok(false);
     }
-    let instance =
-        Instance::new_async(&mut *c, &module, &[Extern::SharedMemory(ram.clone())]).await?;
+    let memory = Extern::SharedMemory(ram.clone());
+    let instance = if linked {
+        let t = imports.next().context("missing guest call table")?;
+        ensure!(
+            t.module() == "env" && t.name() == "table" && matches!(t.ty(), ExternType::Table(_)),
+            "unexpected guest call table"
+        );
+        let view = match c.data().slots.links {
+            Some(view) => view,
+            None => {
+                let view = jit_dispatch::view(&mut *c, table)?;
+                c.data_mut().slots.links = Some(view);
+                vm.settings.dispatch_tables.fetch_add(1, Relaxed);
+                view
+            }
+        };
+        ensure!(imports.next().is_none(), "unexpected guest module imports");
+        Instance::new_async(&mut *c, &module, &[memory, Extern::Table(view)]).await?
+    } else {
+        ensure!(imports.next().is_none(), "unexpected guest module imports");
+        Instance::new_async(&mut *c, &module, &[memory]).await?
+    };
     let compiled = instance.get_typed_func::<BlockArgs, i64>(&mut *c, "f")?;
-    table.set(&mut *c, u64::from(index), Ref::Func(Some(*compiled.func())))?;
+    let links = c.data().slots.links;
+    jit_dispatch::publish(&mut *c, table, links, index, *compiled.func())?;
+    if chained {
+        vm.settings.chained.fetch_add(1, Relaxed);
+    }
     let version = vm.version(index).fetch_add(1, Relaxed) + 1;
     vm.changes.fetch_add(1, Relaxed);
     c.data_mut()
@@ -332,8 +398,13 @@ pub(super) fn link(
     ram: SharedMemory,
     settings: Arc<Settings>,
 ) -> Result<Arc<Machine>> {
+    let caps = if settings.chaining {
+        CAPS | CHAIN_CAPS
+    } else {
+        CAPS
+    };
     let vm = Arc::new(Machine::new(settings));
-    linker.func_wrap("unkernel", "kw_host_jit_caps", || CAPS)?;
+    linker.func_wrap("unkernel", "kw_host_jit_caps", move || caps)?;
     let freeing = vm.clone();
     linker.func_wrap(
         "unkernel",

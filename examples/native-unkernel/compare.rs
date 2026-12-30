@@ -334,7 +334,13 @@ fn main() -> Result<()> {
         }
         Some("compute" | "native") if cpus == 1 => Image::compile_cached_compute(&kernel, &cache)?,
         Some("jit") if cpus == 1 => Image::compile_jit(&kernel, 256)?,
+        Some("jit-chained") if cpus == 1 => {
+            Image::compile_jit(&kernel, 256)?.with_jit_chaining()?
+        }
         Some("cached-jit") if cpus == 1 => Image::compile_cached_jit(&kernel, &cache, 256)?,
+        Some("cached-jit-chained") if cpus == 1 => {
+            Image::compile_cached_jit(&kernel, &cache, 256)?.with_jit_chaining()?
+        }
         Some("serial") => Image::compile_cached_serial(&kernel, &cache, cpus)?,
         Some("compact") => Image::compile_cached_compact(&kernel, &cache, cpus)?,
         None | Some("portable") => Image::compile_cached_with_cpus(&kernel, &cache, cpus)?,
@@ -393,6 +399,7 @@ fn main() -> Result<()> {
                 "guest JIT: {stats:?}"
             );
             report["jit"] = json!({"installed":stats.installed, "exhausted":stats.exhausted,
+                "chained":stats.chained, "dispatch_tables":stats.dispatch_tables,
                 "rejected":stats.rejected, "source_bytes":stats.source_bytes,
                 "native_bytes":stats.native_bytes, "peak_vm_bytes":stats.peak_vm_bytes,
                 "compile_ns":stats.compile_ns, "backoffs":stats.backoffs});

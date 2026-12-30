@@ -142,12 +142,15 @@ def validate(data, rounds, profile, hit, transfer_bytes=DEFAULT_TRANSFER_BYTES):
             or type(data.get("compile_us")) is not int or data["compile_us"] <= 0)):
         raise ValueError("unexpected profile, compilation time or cache reuse")
     rows = data.get("samples")
-    if profile in ("jit", "cached-jit"):
+    if profile in ("jit", "cached-jit", "jit-chained", "cached-jit-chained"):
         stats = data.get("jit")
+        chaining = profile.endswith("-chained")
         if (not isinstance(stats, dict)
                 or any(type(stats.get(k)) is not int or stats[k] < 0
-                       for k in ("installed", "exhausted", "rejected", "source_bytes",
+                       for k in ("installed", "chained", "dispatch_tables", "exhausted", "rejected", "source_bytes",
                                  "native_bytes", "peak_vm_bytes", "compile_ns", "backoffs"))
+                or any((stats[k] > 0) != chaining or stats[k] > stats["installed"]
+                       for k in ("chained", "dispatch_tables"))
                 or not stats["installed"] or stats["rejected"] or not stats["source_bytes"]
                 or not stats["compile_ns"] or stats["backoffs"] > stats["installed"]
                 or not 0 < stats["peak_vm_bytes"] <= min(stats["native_bytes"], 16 << 20)):
@@ -184,7 +187,7 @@ def profiles(cpus, extended=False):
     if cpus == 1:
         order["compute"] = "compute"
         if extended:
-            order.update(native="native", jit="jit")
+            order.update(native="native", jit="jit", chained="jit-chained")
     elif extended:
         raise ValueError("native file and JIT comparisons require one vCPU")
     else:

@@ -1372,7 +1372,7 @@ async fn jit_workload(provider: &Unkernel, ctx: &Context, recover: bool) -> Resu
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the pinned unkernel kernel"]
 async fn guest_jit_survives_budget_exhaustion_restart_and_fork() -> Result<()> {
-    exercise_jit_recovery(None).await
+    exercise_jit_recovery(None, false).await
 }
 
 #[cfg(feature = "unkernel-wasmtime")]
@@ -1380,26 +1380,42 @@ async fn guest_jit_survives_budget_exhaustion_restart_and_fork() -> Result<()> {
 #[ignore = "requires the pinned unkernel kernel"]
 async fn guest_jit_rebuilds_private_blocks_on_a_kernel_cache_hit() -> Result<()> {
     let cache = tempfile::tempdir()?;
-    exercise_jit_recovery(Some(cache.path())).await
+    exercise_jit_recovery(Some(cache.path()), false).await
 }
 
 #[cfg(feature = "unkernel-wasmtime")]
-async fn exercise_jit_recovery(cache: Option<&std::path::Path>) -> Result<()> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned unkernel kernel"]
+async fn guest_jit_rebuilds_private_dispatch_after_restore() -> Result<()> {
+    let cache = tempfile::tempdir()?;
+    exercise_jit_recovery(Some(cache.path()), true).await
+}
+
+#[cfg(feature = "unkernel-wasmtime")]
+async fn exercise_jit_recovery(cache: Option<&std::path::Path>, chaining: bool) -> Result<()> {
     use cellar_container::unkernel::Image;
     let kernel = std::fs::read(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tools/qualification/unkernel/unkernel.wasm"),
     )?;
-    let image = Arc::new(match cache {
-        Some(path) => Image::compile_cached_jit(&kernel, path, 8)?,
-        None => Image::compile_jit(&kernel, 8)?,
-    });
+    let compile = || -> Result<Image> {
+        let image = match cache {
+            Some(path) => Image::compile_cached_jit(&kernel, path, 8)?,
+            None => Image::compile_jit(&kernel, 8)?,
+        };
+        if chaining {
+            image.with_jit_chaining()
+        } else {
+            Ok(image)
+        }
+    };
+    let image = Arc::new(compile()?);
     ensure!(!image.cache_hit() && !image.rewrite_cache_hit());
     let directory = tempfile::tempdir()?;
     for phase in ["jit-seed", "jit-recover"] {
         let image = match cache {
-            Some(path) if phase == "jit-recover" => {
-                let fresh = Image::compile_cached_jit(&kernel, path, 8)?;
+            Some(_) if phase == "jit-recover" => {
+                let fresh = compile()?;
                 ensure!(fresh.cache_hit() && fresh.rewrite_cache_hit());
                 ensure!(fresh.guest_jit_stats() == Some(Default::default()));
                 Arc::new(fresh)
@@ -1413,6 +1429,9 @@ async fn exercise_jit_recovery(cache: Option<&std::path::Path>) -> Result<()> {
         let after = image.guest_jit_stats().unwrap();
         ensure!(
             after.installed > before.installed
+                && (after.chained > before.chained) == chaining
+                && after.chained <= after.installed
+                && (after.dispatch_tables > before.dispatch_tables) == chaining
                 && after.exhausted > before.exhausted
                 && after.compile_ns > before.compile_ns
                 && after.native_bytes > before.native_bytes
