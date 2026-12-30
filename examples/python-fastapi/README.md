@@ -1,11 +1,11 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # FastAPI orders
 
 Serve a FastAPI application whose data lives in cells. Routes, Pydantic validation and
 OpenAPI work as usual, and each order is a cell with its own database.
 
-[Python guide](../../crates/cellar-python/README.md) · [Python cells](../python/README.md) · [Packaging and tools](../../tools/python/README.md) · [app.py](app.py)
+[Python guide](../../crates/cellule-python/README.md) · [Python cells](../python/README.md) · [Packaging and tools](../../tools/python/README.md) · [app.py](app.py)
 
 ```mermaid
 sequenceDiagram
@@ -30,11 +30,11 @@ script downloads its own CPython 3.14. From the repository root:
 
 ```sh
 export PYTHONDONTWRITEBYTECODE=1
-export PY_ROOT="$HOME/Workspace/cellar-python"
+export PY_ROOT="$HOME/Workspace/cellule-python"
 mkdir -p "$PY_ROOT"
 python3 examples/python-fastapi/package.py \
   --prefix "$PY_ROOT/orders-env-v1" --output "$PY_ROOT/orders-v1"
-target/debug/cellar dev "$PY_ROOT/orders-env-v1/project.json" --no-watch
+target/debug/cellule dev "$PY_ROOT/orders-env-v1/project.json" --no-watch
 ```
 
 `package.py` installs the [locked packages](requirements.lock), builds the host, and
@@ -72,12 +72,12 @@ same `POST` again is safe. Before you repeat a `PATCH`, read the order.
 
 ## The key code
 
-The route is ordinary FastAPI. A dependency passes in the Cellar context, from
+The route is ordinary FastAPI. A dependency passes in the Cellule context, from
 [app.py](app.py):
 
 ```python
 @app.post("/orders/{order_id}", response_model=OrderView, status_code=201)
-async def create_order(order_id: OrderID, order: CreateOrder, ctx: Cellar):
+async def create_order(order_id: OrderID, order: CreateOrder, ctx: Cellule):
     return await forward(ctx, order_id, "POST", order.model_dump())
 ```
 
@@ -94,7 +94,7 @@ await ctx.storage.apply(checks=checks, puts=puts)
 
 ## How it works
 
-- **`buffered_http` connects FastAPI to Cellar.** It turns one request into an ASGI call
+- **`buffered_http` connects FastAPI to Cellule.** It turns one request into an ASGI call
   and collects the response. It belongs to this example, not to the SDK.
 - **[ingress.rs](ingress.rs) picks the cell in Rust.** FastAPI runs inside that cell, so an
   order request needs one Python call instead of two.
@@ -108,7 +108,7 @@ await ctx.storage.apply(checks=checks, puts=puts)
 export PYO3_PYTHON="$(UV_PYTHON_INSTALL_DIR="$PY_ROOT/orders-env-v1/runtime" \
   uv python find --managed-python 3.14.5)"
 PYTHONPATH="$PY_ROOT/orders-env-v1/site" "$PYO3_PYTHON" -B examples/python-fastapi/test_app.py
-python3 -B examples/python-fastapi/test_ingress.py --cellar target/debug/cellar \
+python3 -B examples/python-fastapi/test_ingress.py --cellule target/debug/cellule \
   --project "$PY_ROOT/orders-env-v1/project.json" --output "$PY_ROOT/orders-ingress-test"
 # PASS native ingress: sanitized failures, gateway equivalence, no replay ...
 ```
@@ -128,7 +128,7 @@ To rehearse the installation, stop the server and run this drill. It moves the p
 aside, restores it from a private bucket, and tests the installed host:
 
 ```sh
-cargo run --locked -p cellar-main --example python-fastapi-deployment -- \
+cargo run --locked -p cellule --example python-fastapi-deployment -- \
   "$PY_ROOT/orders-v1" "$PY_ROOT" "$(command -v python3)"
 # PASS FastAPI deployment: bucket publication, original runtime removed, ...
 ```
@@ -146,7 +146,7 @@ python3 examples/python-fastapi/package.py --profile lab \
 Each client waits for its reply:
 
 ```sh
-python3 -B examples/python-fastapi/perf.py --cellar target/debug/cellar \
+python3 -B examples/python-fastapi/perf.py --cellule target/debug/cellule \
   --project "$PY_ROOT/orders-env-lab/project.json" --output "$PY_ROOT/orders-perf"
 ```
 
@@ -154,9 +154,9 @@ python3 -B examples/python-fastapi/perf.py --cellar target/debug/cellar \
 happens under overload. Add `--operation update` to measure writes:
 
 ```sh
-cargo build --locked -p cellar-python --example python-offered-load \
+cargo build --locked -p cellule-python --example python-offered-load \
   --profile lab --no-default-features
-python3 -B examples/python-fastapi/offered_perf.py --cellar target/debug/cellar \
+python3 -B examples/python-fastapi/offered_perf.py --cellule target/debug/cellule \
   --client target/lab/examples/python-offered-load --client-profile lab \
   --project "python=$PY_ROOT/orders-env-lab/project.json" \
   --rates 1000 4000 8000 --output "$PY_ROOT/orders-offered"
@@ -174,7 +174,7 @@ explains. On Linux, `offered_perf.py` can keep the client off the server's CPUs 
 | Access | The example checks nobody. Add authentication in `ingress.rs` or a FastAPI dependency. |
 | Routes | Write them as `async def`. FastAPI runs a plain `def` on a worker thread, where SDK calls fail. |
 | Work after the reply | Use a [queue or an alarm](../../docs/08-asynchronous-work.md). FastAPI background tasks do not survive a crash. |
-| Streaming and WebSockets | The adapter buffers whole bodies and has no lifespan hooks. Use Cellar's [own responses](../../docs/27-streaming-and-websockets.md). |
-| Many orders | Set `CELLAR_MAX_RESIDENT_CELLS` below [`max_objects`](../../crates/cellar-python/README.md#limits). Cells that leave memory keep their data. |
-| Many slow requests | Set `CELLAR_MAX_REQUESTS` to at most half of `max_invocations`. A request that goes through the Python `fetch` to a cell takes two places. |
+| Streaming and WebSockets | The adapter buffers whole bodies and has no lifespan hooks. Use Cellule's [own responses](../../docs/27-streaming-and-websockets.md). |
+| Many orders | Set `CELLULE_MAX_RESIDENT_CELLS` below [`max_objects`](../../crates/cellule-python/README.md#limits). Cells that leave memory keep their data. |
+| Many slow requests | Set `CELLULE_MAX_REQUESTS` to at most half of `max_invocations`. A request that goes through the Python `fetch` to a cell takes two places. |
 | Packages | Change both requirements files, and the versions in `main.rs` and [descriptor.json](descriptor.json). |

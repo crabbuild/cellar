@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Bounded byte inventories of the actual retained proof, never a replacement.
 use anyhow::{ensure, Context, Result};
-use cellar::{bucket::Bucket, sdk::ExecutionDomain};
+use cellule::{bucket::Bucket, sdk::ExecutionDomain};
 use serde_json::Value;
 use std::path::Path;
 

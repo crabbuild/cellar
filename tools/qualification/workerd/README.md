@@ -1,24 +1,24 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
-# Compare Cellar with workerd
+# Compare Cellule with workerd
 
 Runs the same small programs on Cloudflare's open source
-[workerd](https://github.com/cloudflare/workerd) runtime and on Cellar, then compares
+[workerd](https://github.com/cloudflare/workerd) runtime and on Cellule, then compares
 the JSON that each one returns.
 
 ```mermaid
 flowchart LR
     Cases[cases.mjs] --> Workerd[workerd]
-    Cases --> JS[Cellar on Node.js and embedded V8]
-    Native[Equivalent Rust and Python programs] --> Cellar[Cellar]
+    Cases --> JS[Cellule on Node.js and embedded V8]
+    Native[Equivalent Rust and Python programs] --> Cellule[Cellule]
     Workerd --> Reference[reference.json]
     JS --> Compare[Compare]
-    Cellar --> Compare
+    Cellule --> Compare
     Reference --> Compare
 ```
 
 JavaScript runs through the
-[Cloudflare facade](../../../packages/cellar-cloudflare/README.md). Rust and Python
+[Cloudflare facade](../../../packages/cellule-cloudflare/README.md). Rust and Python
 repeat the storage cases with their own SDKs. Each case uses a new cell on a real node.
 
 | What is compared | Rust | Python | Embedded V8 | Node.js |
@@ -48,9 +48,9 @@ npm run check --prefix tools/qualification/workerd
 These read the recorded answers, so they need neither workerd nor Node.js.
 
 ```sh
-cargo nextest run --locked -p cellar-main --test workerd_native \
+cargo nextest run --locked -p cellule --test workerd_native \
   --test-threads=1 --success-output immediate
-cargo test --locked -p cellar-python --features embed --test workerd_python
+cargo test --locked -p cellule-python --features embed --test workerd_python
 ```
 
 Each case prints one line:
@@ -71,7 +71,7 @@ for dir in examples/javascript examples/streaming examples/bindings; do
   npm run --prefix "$dir" build
 done
 npm run build --prefix tools/qualification/workerd
-cargo test --locked -p cellar-javascript --features embed,node \
+cargo test --locked -p cellule-javascript --features embed,node \
   --test workerd_profiles -- --ignored --nocapture --test-threads=1
 ```
 
@@ -79,15 +79,15 @@ cargo test --locked -p cellar-javascript --features embed,node \
 
 | Message | Meaning |
 | --- | --- |
-| `<profile>/<case>: expected …, got …` | Cellar differs from workerd. Fix it, or record a reviewed difference |
+| `<profile>/<case>: expected …, got …` | Cellule differs from workerd. Fix it, or record a reviewed difference |
 | `changed or resolved divergence` | A recorded difference no longer matches. Review it again |
-| `stale divergence` | workerd now gives Cellar's answer. Delete the entry |
+| `stale divergence` | workerd now gives Cellule's answer. Delete the entry |
 | An `AssertionError` from `npm run check` | workerd, its configuration or a case changed. Review it before you record |
 | A status code or a timeout | The case did not run. It cannot be recorded as a difference |
 
 ## Record a reviewed difference
 
-Fix Cellar if you can. If the difference is intended, add Cellar's exact answer and
+Fix Cellule if you can. If the difference is intended, add Cellule's exact answer and
 the reason to [divergences.json](divergences.json), which is `{}` when there are none.
 The key is `profile/case`, where a profile is `rust`, `python`, `node` or `v8`:
 
@@ -107,8 +107,8 @@ reports any further change.
 
 1. Write it in [cases.mjs](cases.mjs) and list its profiles in `profiles.json`.
 2. For Rust or Python, add the equivalent to
-   [workerd_native.rs](../../../crates/cellar/tests/workerd_native.rs) or
-   [workerd_python.py](../../../crates/cellar-python/tests/workerd_python.py).
+   [workerd_native.rs](../../../crates/cellule/tests/workerd_native.rs) or
+   [workerd_python.py](../../../crates/cellule-python/tests/workerd_python.py).
 3. Record the answer from workerd, then review the change to `reference.json`:
 
    ```sh

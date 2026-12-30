@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Provider catalog limits must govern guest response codecs, before a loose
 //! caller can accept a reply which violates the actual owner's declaration.
 use anyhow::{ensure, Context as _, Result};
-use cellar::{bucket::Bucket, sdk::*};
+use cellule::{bucket::Bucket, sdk::*};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -46,7 +46,7 @@ impl Application for Declared {
 
     fn validate_configuration(
         &self,
-        options: &cellar::engine_api::WorkerConfigOptions,
+        options: &cellule::engine_api::WorkerConfigOptions,
     ) -> Result<()> {
         self.inner.validate_configuration(options)
     }

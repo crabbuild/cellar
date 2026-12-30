@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Explicit application-owned S3 clients used by the measuring frontends.
 
 use anyhow::Result;
-use cellar::bucket::{Bucket, StorageBackend};
+use cellule::bucket::{Bucket, StorageBackend};
 use object_store::{aws::AmazonS3Builder, RetryConfig};
 use std::sync::Arc;
 

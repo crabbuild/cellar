@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Guest budgets cross actual codecs, signed peers and nested providers.
 use super::*;
@@ -75,7 +75,7 @@ pub(super) async fn run(inner: Arc<Composite>) -> Result<Value> {
     }
     probes.insert("guest-followup", Probe::new(0, None));
     let app = Arc::new(App { inner, probes });
-    let configure = |config: &mut cellar::sdk::NodeConfig, _: &mut cellar::sdk::NodeServices| {
+    let configure = |config: &mut cellule::sdk::NodeConfig, _: &mut cellule::sdk::NodeServices| {
         // Retain this fixed set of fault probes without unrelated transfers.
         config.actor.core.max_resident = 64;
         config.actor.core.max_cached_routes = 64;

@@ -1,10 +1,10 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Scaling a Multi-Raft fleet
 
 Purpose: Spread independent three-voter groups across storage hosts using Foca for discovery, a paged catalog for placement and Raft for quorum durability.
 
-Status: **Proposed** · [Foca discovery](gossip-discovery.md) · [Control and repair](fleet-control.md) · [Runbook](quorum-operations.md) · [Catalog](../../../crates/cellar/durability/raft/fleet_catalog/README.md)
+Status: **Proposed** · [Foca discovery](gossip-discovery.md) · [Control and repair](fleet-control.md) · [Runbook](quorum-operations.md) · [Catalog](../../../crates/cellule/durability/raft/fleet_catalog/README.md)
 
 ## Scope and sizing
 
@@ -57,7 +57,7 @@ and gossip traffic by the number of local replica seats.
 | Placement | Exact group and boot evidence for a proposed change | An authorized planning operation, independent of Foca liveness |
 
 With 1,000 connected hosts starting above the 64-participant threshold,
-the [adapter](../../../crates/cellar/durability/raft/discovery/service.rs)
+the [adapter](../../../crates/cellule/durability/raft/discovery/service.rs)
 schedules about 333 direct probes per second across the fleet. Periodic
 gossip selects up to 1,000 destinations per second with updates pending.
 Owners started at smaller sizes retain their one-second probe period until
@@ -72,12 +72,12 @@ that saves endpoint lookups by overloading the catalog or starving Raft.
 
 | Path | Current behavior | Proposed boundary |
 | --- | --- | --- |
-| [Registration](../../../crates/cellar/durability/raft/fleet_catalog/nodes.rs) | [Pending identities](discovery-scale.md#stage-identities-before-managed-admission) use partition pages. [Terminal removal](discovery-scale.md#replace-a-retired-host) frees one of 1,024 managed slots | Partition live enrollments. Qualify a separate [incident exchange](quorum-operations.md#execute-a-resumable-campaign) before replacing isolated hosts early |
-| [Catalog](../../../crates/cellar/durability/raft/fleet_catalog/mod.rs) | 49,152 ordinary histories, 65,536 total with managed recovery | Verify actual recovery headroom before fencing |
-| [Startup](../../../crates/cellar/durability/raft/group_host/directory.rs) | Default reads every eligible endpoint. Targeted mode resolves dependencies separately from the pool bound | Qualify churn, sparse routing and cold attachment at fleet scale |
-| [Topology](../../../crates/cellar/durability/raft/fleet_catalog/resources/topology/inputs.rs) and [repair](../../../crates/cellar/durability/raft/fleet_catalog/resources/repair/planning.rs) | Up to 1,024 nodes, eight concurrent probes and 32 spares per large repair pass | Qualify control memory, deadlines and repair time under churn |
-| [Host](../../../crates/cellar/durability/raft/host.rs) and [transport](../../../crates/cellar/durability/raft/transport_options.rs) | Defaults of 128 groups and 128 replication pools. Managed inspection budgets and epoch records cover 1,024 nodes | Size groups, connections, origins and queues independently from measured placement |
-| [Movement](../../../crates/cellar/durability/raft/fleet_catalog/resources/mod.rs) | Two active moves and five-second sample freshness | Increase concurrency only for verified disjoint moves. Refresh physical evidence at admission and settlement |
+| [Registration](../../../crates/cellule/durability/raft/fleet_catalog/nodes.rs) | [Pending identities](discovery-scale.md#stage-identities-before-managed-admission) use partition pages. [Terminal removal](discovery-scale.md#replace-a-retired-host) frees one of 1,024 managed slots | Partition live enrollments. Qualify a separate [incident exchange](quorum-operations.md#execute-a-resumable-campaign) before replacing isolated hosts early |
+| [Catalog](../../../crates/cellule/durability/raft/fleet_catalog/mod.rs) | 49,152 ordinary histories, 65,536 total with managed recovery | Verify actual recovery headroom before fencing |
+| [Startup](../../../crates/cellule/durability/raft/group_host/directory.rs) | Default reads every eligible endpoint. Targeted mode resolves dependencies separately from the pool bound | Qualify churn, sparse routing and cold attachment at fleet scale |
+| [Topology](../../../crates/cellule/durability/raft/fleet_catalog/resources/topology/inputs.rs) and [repair](../../../crates/cellule/durability/raft/fleet_catalog/resources/repair/planning.rs) | Up to 1,024 nodes, eight concurrent probes and 32 spares per large repair pass | Qualify control memory, deadlines and repair time under churn |
+| [Host](../../../crates/cellule/durability/raft/host.rs) and [transport](../../../crates/cellule/durability/raft/transport_options.rs) | Defaults of 128 groups and 128 replication pools. Managed inspection budgets and epoch records cover 1,024 nodes | Size groups, connections, origins and queues independently from measured placement |
+| [Movement](../../../crates/cellule/durability/raft/fleet_catalog/resources/mod.rs) | Two active moves and five-second sample freshness | Increase concurrency only for verified disjoint moves. Refresh physical evidence at admission and settlement |
 | [Maintenance](fleet-operations.md#guarantees) | One disruptive operation | Keep one root owner. Start with serial stops. Gate disjoint maintenance batches on separate qualification |
 
 A namespace built by binary splits from one group to G live groups consumes
@@ -139,7 +139,7 @@ planner resumes accepted work from receipts. A timeout never releases capacity.
 
 For N hosts and a poll period P seconds, budget about N/P head checks per
 second before retries. At 1,000 hosts and 250 ms this is 4,000 checks per
-second. Today's [snapshot reader](../../../crates/cellar/durability/raft/fleet_catalog/mod.rs)
+second. Today's [snapshot reader](../../../crates/cellule/durability/raft/fleet_catalog/mod.rs)
 also reads a pin each time, bringing the idealized total to 8,000 reads per
 second before endpoint, index, route and lease reads. Measure each separately.
 
@@ -152,7 +152,7 @@ considering independently ordered catalogs.
 ## Assemble and place groups
 
 1. Declare the namespace and observe its empty standby. Produce the existing
-   [explicit first-group plan](../../../crates/cellar/fleet/management/raft/first_group.rs)
+   [explicit first-group plan](../../../crates/cellule/fleet/management/raft/first_group.rs)
    with three qualified voter IDs. Reserve, publish, provision the archive
    and prove serving membership. Do not bootstrap from the first three replies.
 2. Split selected ranges through the existing seal, transfer, archive, publish
@@ -175,7 +175,7 @@ draining nodes, suppressed boots and failure domains already used by the group.
 - Examine a bounded sample per eligible zone, using a deterministic permutation
   keyed by policy, history and seat. Rank by lowest projected maximum utilization
   across resource dimensions, then replica count, then stable node ID.
-- For splits, keep the [bounded destination window](../../../crates/cellar-logic/cell_group_placement.rs).
+- For splits, keep the [bounded destination window](../../../crates/cellule-logic/cell_group_placement.rs).
   For moves, widen the search in deterministic pages within the work budget.
   If exhausted, defer with the reason. Never relax separation or capacity.
 - Reserve the copy peak including seed, tail, image and workers. Charge existing
@@ -186,8 +186,8 @@ draining nodes, suppressed boots and failure domains already used by the group.
   incremental cost across mutually exclusive failures. Retry planning on stale
   facts. No heuristic result authorizes a vote.
 
-Use the [sparse scale-in preview](../../../crates/cellar-logic/raft_fleet/topology/sparse.rs)
-and [verifier](../../../crates/cellar-logic/raft_fleet/topology/sparse_verify.rs)
+Use the [sparse scale-in preview](../../../crates/cellule-logic/raft_fleet/topology/sparse.rs)
+and [verifier](../../../crates/cellule-logic/raft_fleet/topology/sparse_verify.rs)
 as a starting point for departures. They assume one node per host. A preview
 neither solves arbitrary scale-out nor exercises the running catalog.
 
@@ -223,7 +223,7 @@ unknown work from durable state before issuing another change.
 | Interrupted split or move | Reopen the original operation. Preserve seals, reservations, pinned history and unknown receipts until confirmed |
 | Incomplete inventory | Block removal. Reconcile against every namespace and retained history before authorizing release |
 
-Use the reverse index for scheduling. Keep the complete [bidirectional inventory](../../../crates/cellar/durability/raft/fleet_catalog/namespaces/inventory.rs)
+Use the reverse index for scheduling. Keep the complete [bidirectional inventory](../../../crates/cellule/durability/raft/fleet_catalog/namespaces/inventory.rs)
 for terminal proofs. Process it in bounded pages at pinned roots. Revalidate
 the relevant roots and obtain fresh quorum and owner evidence before acting.
 Apply the [parallel terminal proof](fleet-control.md#finish-removal-with-fresh-evidence) before releasing the slot.

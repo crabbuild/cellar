@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Fleet-managed namespaces. `provision` declares both namespaces and the
 //! configured nodes. One voter serves the fleet operator API, through which the runner's
@@ -10,8 +10,8 @@ use crate::configuration::{
     PROVISIONING, STARTUP, TIMEOUT,
 };
 use anyhow::{ensure, Context as _, Result};
-use cellar::fleet::management::RaftFleetControl;
-use cellar::raft::hosting::{
+use cellule::fleet::management::RaftFleetControl;
+use cellule::raft::hosting::{
     fleet_capacity_profile_digest, Catalog, CatalogError, CellGroupControllerError,
     CellGroupStartupError, DirectoryLimits, FleetCapacityAttestation, FleetCatalog,
     FleetCatalogError, FleetNodeSpec, FleetReplicaSeparation, FleetRequestIdentity,
@@ -20,7 +20,7 @@ use cellar::raft::hosting::{
     RaftNamespaceConfig, RaftNamespaceRegistration, RaftNodeDirectoryOptions, RaftNodeProfile,
     RaftRuntimeOptions, ReplicaLogOptions, RuntimeError, TransportOptions,
 };
-use cellar::sdk::{consensus::*, Application, ExecutionDomain};
+use cellule::sdk::{consensus::*, Application, ExecutionDomain};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
@@ -87,7 +87,7 @@ fn default_declarations(config: &Config) -> Vec<(Namespace, &'static str)> {
 /// The voters share one machine on the development platform and one Docker
 /// engine on the lab, so replicas are separated by node, not physical host.
 fn physical_host() -> Result<IncarnationId> {
-    let digest = Sha256::digest(b"cellar-primitive-coverage/shared-host");
+    let digest = Sha256::digest(b"cellule-primitive-coverage/shared-host");
     Ok(IncarnationId::new(digest[..16].try_into()?)?)
 }
 
@@ -208,7 +208,7 @@ pub async fn prepare_namespaces(
     peer.label = native.node;
     // A retained restart keeps its registered node and disk, and publishes a
     // fresh process generation. Discovery fences the previous boot.
-    let generation = cellar::machine::random_process_generation();
+    let generation = cellule::machine::random_process_generation();
     let generation = generation
         .get(..32)
         .context("16-byte Raft process generation")?;
@@ -305,7 +305,7 @@ pub async fn prepare_namespaces(
     Ok((cells, declarations))
 }
 
-pub fn node_limits(config: &Config) -> cellar::raft::hosting::CellGroupNodeLimits {
+pub fn node_limits(config: &Config) -> cellule::raft::hosting::CellGroupNodeLimits {
     let mut shared = limits(config.target);
     if config.queue_movement {
         // Two children can coexist with their sealed parents until retirement.
@@ -390,7 +390,7 @@ pub async fn operator(
     service: &RaftCells,
     declarations: &[RaftNamespaceRegistration],
 ) -> Result<axum::Router> {
-    use cellar_admin::{AuditStore, Console, Fleet, FleetInfo, Permission, Principal};
+    use cellule_admin::{AuditStore, Console, Fleet, FleetInfo, Permission, Principal};
     let bucket = config.bucket()?;
     let control = RaftFleetControl::connect(
         domain,
@@ -409,7 +409,7 @@ pub async fn operator(
         Permission::FleetTopology,
     ];
     let token = config.token()?;
-    let router = cellar_admin::router(Console {
+    let router = cellule_admin::router(Console {
         domain: domain.clone(),
         fleets: BTreeMap::from([(
             FLEET.to_owned(),
@@ -419,7 +419,7 @@ pub async fn operator(
                     name: FLEET.into(),
                     environment: "primitive-coverage".into(),
                 },
-                client: cellar::fleet::management::FleetClient::new(bucket, false)
+                client: cellule::fleet::management::FleetClient::new(bucket, false)
                     .with_raft_fleet(control),
             },
         )]),

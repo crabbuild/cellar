@@ -1,19 +1,19 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Axum counter
 
-Write cell handlers with Axum, then serve them from Cellar's HTTP server or from
+Write cell handlers with Axum, then serve them from Cellule's HTTP server or from
 your own, with one OpenAPI document for both.
 
 ## Run it
 
 ```sh
-# Cellar owns the HTTP server.
-cargo run -p cellar-main --bin cellar --locked -- \
+# Cellule owns the HTTP server.
+cargo run -p cellule --bin cellule --locked -- \
   dev examples/axum-counter/project.json
 
 # Or your Axum server owns it. Stop the first one before you start this.
-cargo run -p cellar-axum-counter --bin axum-host --locked
+cargo run -p cellule-axum-counter --bin axum-host --locked
 ```
 
 Both listen on port 9876. [Run an example](../README.md#run-an-example) lists
@@ -59,12 +59,12 @@ Your own server mounts the node beside its other routes, from
 ```rust
 let app = Router::new()
     .route("/outside", get(|| async { "ordinary Axum route" }))
-    .fallback_service(CellarService::new(ingress.clone()));
+    .fallback_service(CelluleService::new(ingress.clone()));
 ```
 
 ## How it works
 
-![Cellar's HTTP server and your own Axum server both reach the same node and cells.](../../docs/diagrams/hosting-modes.svg)
+![Cellule's HTTP server and your own Axum server both reach the same node and cells.](../../docs/diagrams/hosting-modes.svg)
 
 `cell_api` in `lib.rs` registers the cell, its public routes and its OpenAPI schema
 together, so the three cannot drift apart.
@@ -73,10 +73,10 @@ together, so the three cannot drift apart.
 
 | Concern | Change |
 | --- | --- |
-| Generated clients | Export the document without a node: `cargo run -p cellar-axum-counter --bin export-openapi --locked -- openapi.json`. |
+| Generated clients | Export the document without a node: `cargo run -p cellule-axum-counter --bin export-openapi --locked -- openapi.json`. |
 | Peer secret | `axum_host.rs` has a fixed secret for local use. Load your own. |
 | Shutdown | Keep its order: close admission, stop the HTTP server, then shut the node down. |
 | Retries | `increment` has no command ID, so retrying a lost reply can count twice. |
 
-Next: [`cellar-axum`](../../crates/cellar-axum/README.md) and
+Next: [`cellule-axum`](../../crates/cellule-axum/README.md) and
 [HTTP hosting](../../docs/design/http-hosting.md).

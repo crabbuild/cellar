@@ -1,11 +1,11 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! A bounded per-cell notebook: append, business count and receipt commit together.
 
 use crate::support;
 use anyhow::{Context as _, Result};
-use cellar::sdk::filesystem::{Errno, OpenOptions};
-use cellar::sdk::{Cell, Context, HandlerFuture, Invocation, Output, Storage};
+use cellule::sdk::filesystem::{Errno, OpenOptions};
+use cellule::sdk::{Cell, Context, HandlerFuture, Invocation, Output, Storage};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;

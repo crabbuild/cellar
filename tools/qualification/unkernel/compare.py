@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Run independently built Linux hosts in alternating order. No network in guests."""
 
@@ -63,7 +63,7 @@ def reference(root):
                             "--output", target, url], check=True)
         if digest(target) != expected:
             raise ValueError(f"unexpected digest for {name}")
-    example = root / "crates/wasmkernel-sandbox/examples/cellar_reference.rs"
+    example = root / "crates/wasmkernel-sandbox/examples/cellule_reference.rs"
     example.parent.mkdir(exist_ok=True)
     source = (HERE / "reference.rs").read_bytes()
     if example.is_symlink():
@@ -71,9 +71,9 @@ def reference(root):
     if not example.exists() or example.read_bytes() != source:
         example.write_bytes(source)
     subprocess.run(["cargo", "+1.98.1", "build", "--release", "--locked", "-j1",
-                    "-p", "wasmkernel-sandbox", "--example", "cellar_reference"],
+                    "-p", "wasmkernel-sandbox", "--example", "cellule_reference"],
                    cwd=root, check=True)
-    return root / "target/release/examples/cellar_reference", fixture
+    return root / "target/release/examples/cellule_reference", fixture
 
 
 def matched_fixture(kernel, fixture, target):
@@ -126,23 +126,23 @@ def execute(directory, args):
     return data
 
 
-def shared_files(cellar, peer, kernel, scratch, rounds, size):
+def shared_files(cellule, peer, kernel, scratch, rounds, size):
     """Measure kwshm separately. Both runtimes boot the same base kernel."""
     if not 1 <= size <= 1 << 20 or not 1 <= rounds <= 100 or digest(kernel) != BASE_KERNEL:
         raise ValueError("invalid shared file parameters or kernel")
-    binaries = {"cellar": cellar, "wasmkernel": peer}
+    binaries = {"cellule": cellule, "wasmkernel": peer}
     runs = {name: [] for name in binaries}
     order = [*binaries, *reversed(binaries)]
     for i, name in enumerate(order):
         directory = scratch / str(i)
         directory.mkdir()
         args = [binaries[name], kernel, directory, str(rounds), "1"]
-        if name == "cellar":
+        if name == "cellule":
             args.extend(["kwshm", directory / "cache", str(size)])
         else:
             args.extend([str(size), "kwshm"])
         report = execute(directory, args)
-        if name == "cellar" and (report.get("cache_hit") is not False
+        if name == "cellule" and (report.get("cache_hit") is not False
                                   or report.get("rewrite_hit") is not False):
             raise ValueError("expected a fresh shared file benchmark cache")
         rows = report.get("samples")
@@ -242,7 +242,7 @@ def validate_publications(publications, rows):
 def profiles(cpus, extended=False):
     # Keep the tracked serial profile as a control for compact dispatch.
     # The two profiles use the same optimizer, exact marks and CPU count.
-    order = {"cellar": "portable", "wasmkernel": None, "optimized": "serial"}
+    order = {"cellule": "portable", "wasmkernel": None, "optimized": "serial"}
     if cpus == 1:
         order["compute"] = "compute"
         if extended:
@@ -255,7 +255,7 @@ def profiles(cpus, extended=False):
     return order
 
 
-def paired(cellar, kernel, reference_host, scratch, rounds, cpus, partial=None, *, extended=False,
+def paired(cellule, kernel, reference_host, scratch, rounds, cpus, partial=None, *, extended=False,
            native_transfer_bytes=None, matched=False):
     if matched:
         if cpus != 1 or extended or native_transfer_bytes is not None:
@@ -273,7 +273,7 @@ def paired(cellar, kernel, reference_host, scratch, rounds, cpus, partial=None, 
     transfer_bytes = native_transfer_bytes or DEFAULT_TRANSFER_BYTES
     runs = {name: [] for name in order}
     for i, name in enumerate([*order, *reversed(order)]):
-        binary, image = reference_host if name == "wasmkernel" else (cellar, kernel)
+        binary, image = reference_host if name == "wasmkernel" else (cellule, kernel)
         try:
             runs[name].append(measure(binary, image, scratch / str(i), rounds, cpus, order[name],
                                       transfer_bytes=transfer_bytes, matched=matched))
@@ -337,7 +337,7 @@ def compare_profiles(baseline, optimized):
 
 
 def relative_to_reference(summary):
-    """Ratios below one favor Cellar. Keep unlike operations separate."""
+    """Ratios below one favor Cellule. Keep unlike operations separate."""
     reference = summary["wasmkernel"]
     report = {}
     for name, candidate in summary.items():
@@ -390,7 +390,7 @@ def repeatability(runs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scratch", type=Path, required=True, help="private benchmark directory")
-    parser.add_argument("--cellar", type=Path, default=Path("target/release/examples/unkernel-compare"))
+    parser.add_argument("--cellule", type=Path, default=Path("target/release/examples/unkernel-compare"))
     parser.add_argument("--partial", type=Path,
                         help="write completed runs separately on a process failure")
     parser.add_argument("--cpus", type=int, choices=range(1, 17), default=1)
@@ -416,21 +416,21 @@ def main():
     root = args.scratch.resolve()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     kernel = HERE / "unkernel.wasm"
-    cellar = args.cellar.resolve(strict=True)
+    cellule = args.cellule.resolve(strict=True)
     host = reference(root / "wk")
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         if args.shared_file_bytes is not None:
-            print(json.dumps(shared_files(cellar, host[0], kernel, Path(tmp), args.rounds,
+            print(json.dumps(shared_files(cellule, host[0], kernel, Path(tmp), args.rounds,
                                           args.shared_file_bytes), indent=2))
             return
-        runs = paired(cellar, kernel, host, Path(tmp), args.rounds, args.cpus, args.partial,
+        runs = paired(cellule, kernel, host, Path(tmp), args.rounds, args.cpus, args.partial,
                       extended=args.extended, native_transfer_bytes=args.native_transfer_bytes,
                       matched=args.matched_alpine)
-    cellar_digest = digest(cellar)
-    binaries = {name: cellar_digest for name in runs}
+    cellule_digest = digest(cellule)
+    binaries = {name: cellule_digest for name in runs}
     binaries["wasmkernel"] = digest(host[0])
     summary = {name: summarize(data) for name, data in runs.items()}
-    ratios = (compare_profiles(summary["cellar"], summary["optimized"])
+    ratios = (compare_profiles(summary["cellule"], summary["optimized"])
               if "optimized" in summary else None)
     inputs = dict(reference_set=SET)
     if args.matched_alpine:

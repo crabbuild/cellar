@@ -1,10 +1,10 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Native container
 
 Give every name its own container, started on the first request and owned by a cell.
 
-[Local engine guide](../../crates/cellar-container/docker.md) · [Container design](../../docs/design/containers.md) · [Integrations guide](../../docs/09-integrations.md)
+[Local engine guide](../../crates/cellule-container/docker.md) · [Container design](../../docs/design/containers.md) · [Integrations guide](../../docs/09-integrations.md)
 
 ```mermaid
 sequenceDiagram
@@ -33,7 +33,7 @@ docker info
 # Only if your Docker uses another socket, as Colima does.
 export DOCKER_HOST="$(docker context inspect --format '{{.Endpoints.docker.Host}}')"
 
-cargo run -p cellar-main --bin cellar --locked -- \
+cargo run -p cellule --bin cellule --locked -- \
   dev examples/native-container/project.json
 ```
 
@@ -90,7 +90,7 @@ let container = context.container()?;
 - The lock matters. A second `start` would replace the container that the first request
   just started.
 - [server.rs](server.rs) is the program in the container. It reports the cell ID that
-  Cellar passed to it.
+  Cellule passed to it.
 - [container](../container/README.md) looks closer at the HTTP calls, and
   [sandbox](../sandbox/README.md) at the command.
 
@@ -102,7 +102,7 @@ storage. The images stay in your engine's cache.
 | To | Change |
 | --- | --- |
 | Run your own server | Edit the [Dockerfile](Dockerfile), and the port in `main.rs` |
-| Give it more memory or CPU | `instance_type`, as the [engine guide](../../crates/cellar-container/docker.md#declare-a-container) lists |
+| Give it more memory or CPU | `instance_type`, as the [engine guide](../../crates/cellule-container/docker.md#declare-a-container) lists |
 | Let it reach the internet | `StartOptions { enable_internet: true, ..Default::default() }` |
 | Stop it sooner when idle | Call `set_inactivity_timeout` after it starts |
-| Run it on a hosted service | [Choose a provider](../../crates/cellar-container/README.md#choose-a-provider) |
+| Run it on a hosted service | [Choose a provider](../../crates/cellule-container/README.md#choose-a-provider) |

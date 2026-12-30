@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 // Own the store, credentials and namespace. Inventory bypasses the meter.
 import assert from "node:assert/strict";
@@ -38,8 +38,8 @@ assert(
 );
 assert(values.out, "specify --out FILE");
 const root = resolve(import.meta.dirname, "../..");
-const bucket = "cellar-qualification";
-const temp = mkdtempSync(join(tmpdir(), "cellar-s3bench-"));
+const bucket = "cellule-qualification";
+const temp = mkdtempSync(join(tmpdir(), "cellule-s3bench-"));
 const env = {
   PATH: process.env.PATH,
   HOME: temp,
@@ -62,7 +62,7 @@ async function benchmark(endpoint, phase) {
       "--build-jobs",
       "2",
       "-p",
-      "cellar-main",
+      "cellule",
       "--test",
       "native_node",
       "--run-ignored",

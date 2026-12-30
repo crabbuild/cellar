@@ -1,14 +1,14 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Explicit setup runs before voter launch. Ordinary and retained startup open
 //! existing bindings only. Unknown initialization never allocates another nonce.
 use super::*;
-use cellar::raft::hosting::{
+use cellule::raft::hosting::{
     CatalogOptions, CellGroupNodeLimits, InitialMember, NamespaceCommandOrigin, RaftCellsOperator,
     RaftNamespaceConfig, RuntimeError,
 };
-use cellar::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
-use cellar::raft::verification::{
+use cellule::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
+use cellule::raft::verification::{
     cell_groups::{CellGroupArchivePool, RangeDirectory},
     Catalog,
 };
@@ -149,7 +149,7 @@ pub async fn prepare(
             // The whole first publication shares one directory operation deadline.
             let publishing = tokio::time::Instant::now();
             directory.publish(&mutation).await?;
-            cellar::note!(
+            cellule::note!(
                 "raft_perf_initial_map groups={} intent_bytes={} reservation_ms={} publication_ms={}",
                 routes.len(),
                 mutation.encode().len(),
@@ -255,7 +255,7 @@ fn retry_creation(error: &CellEnrollmentError) -> bool {
         )
         || matches!(
             error.cause.refusal(),
-            Some(cellar_logic::consensus::CommandFailure::Overloaded)
+            Some(cellule_logic::consensus::CommandFailure::Overloaded)
         )
 }
 

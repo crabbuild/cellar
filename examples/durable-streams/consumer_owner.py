@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Keep a consumer callback entered through independent-process fenced takeover."""
 import argparse
@@ -128,4 +128,4 @@ if __name__ == "__main__":
     parser.add_argument("--cut",choices=("before_accept","before_commit"),default="before_accept")
     args = parser.parse_args()
     if args.audit: print(json.dumps(audit_evidence(args.audit.resolve())),flush=True)
-    else: exercise(args.binary.resolve(),(args.output or Path(tempfile.mkdtemp(prefix="cellar-consumer-owner-parent-"))/"evidence").resolve(),args.rustfs_image,args.cut)
+    else: exercise(args.binary.resolve(),(args.output or Path(tempfile.mkdtemp(prefix="cellule-consumer-owner-parent-"))/"evidence").resolve(),args.rustfs_image,args.cut)

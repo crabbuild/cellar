@@ -1,6 +1,6 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-import { jsonResponse, request, response } from "@cellar/sdk";
+import { jsonResponse, request, response } from "@cellule/sdk";
 import { createFilesystemAgentSession } from "./session.js";
 import { scriptedFilesystemModel } from "./model.js";
 

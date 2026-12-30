@@ -1,11 +1,11 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 // Real-host fault probes. Production call budgets never use this wall clock.
 import { create, fromBinary, toBinary } from "@bufbuild/protobuf";
 import { configureTextEncoding } from "@bufbuild/protobuf/wire";
-import { jsonResponse, type Context, type Json } from "@cellar/sdk";
-import { createCodec, createMethod, RpcClient, type RpcMethod, type InputLimits } from "@cellar/sdk/rpc";
-import { CounterRegistration, type CounterClient } from "./fixtures/generated/typescript/counter_cellar.js";
+import { jsonResponse, type Context, type Json } from "@cellule/sdk";
+import { createCodec, createMethod, RpcClient, type RpcMethod, type InputLimits } from "@cellule/sdk/rpc";
+import { CounterRegistration, type CounterClient } from "./fixtures/generated/typescript/counter_cellule.js";
 import { GetCountResponseSchema, IncrementRequestSchema, IncrementResponseSchema } from "./fixtures/generated/typescript/counter_pb.js";
 
 interface Budget { remaining(): number; limit(ms: number): void; release(): void }
@@ -15,7 +15,7 @@ interface Transport {
   verify(method: RpcMethod): InputLimits;
   call(metadata: object, body: Uint8Array, signal?: undefined, budget?: Budget): Promise<Uint8Array>;
 }
-const key = Symbol.for("cellar.rpc");
+const key = Symbol.for("cellule.rpc");
 const transport = (ctx: Context) => Reflect.get(ctx, key) as Transport;
 const codec = createCodec({create, fromBinary, toBinary, configureTextEncoding});
 const registered = CounterRegistration.methods["example.counter.v1.Counter/Increment"];

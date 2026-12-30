@@ -1,96 +1,96 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 groups:
-  - name: cellar-raft-discovery
+  - name: cellule-raft-discovery
     interval: 15s
     rules:
-      - alert: CellarDiscoveryMissing
-        expr: up{job="cellar-raft-discovery"} == 0 or (up{job="cellar-raft-discovery"} == 1 unless cellar_raft_discovery_trust_fresh)
+      - alert: CelluleDiscoveryMissing
+        expr: up{job="cellule-raft-discovery"} == 0 or (up{job="cellule-raft-discovery"} == 1 unless cellule_raft_discovery_trust_fresh)
         for: 1m
         labels: {severity: warning}
         annotations:
           summary: Check the observer endpoint and metadata read grant.
-      - alert: CellarDiscoveryTrustStale
-        expr: cellar_raft_discovery_trust_fresh == 0
+      - alert: CelluleDiscoveryTrustStale
+        expr: cellule_raft_discovery_trust_fresh == 0
         keep_firing_for: 15s
         labels: {severity: critical}
         annotations:
           summary: Check catalog access and local boot authorization.
-      - alert: CellarDiscoveryCertificateRevoked
-        expr: cellar_raft_discovery_revoked == 1
+      - alert: CelluleDiscoveryCertificateRevoked
+        expr: cellule_raft_discovery_revoked == 1
         labels: {severity: warning}
         annotations:
           summary: Replace the denied discovery leaf and verify peer traffic.
-      - alert: CellarDiscoveryTransportPressure
+      - alert: CelluleDiscoveryTransportPressure
         expr: |
-          rate(cellar_raft_discovery_dropped_frames_total[1m]) >= 1
-          or rate(cellar_raft_discovery_failed_connections_total[1m]) >= 1
-          or rate(cellar_raft_discovery_rejected_frames_total[1m]) >= 1
+          rate(cellule_raft_discovery_dropped_frames_total[1m]) >= 1
+          or rate(cellule_raft_discovery_failed_connections_total[1m]) >= 1
+          or rate(cellule_raft_discovery_rejected_frames_total[1m]) >= 1
         for: 2m
         labels: {severity: warning}
         annotations:
           summary: Check discovery queues, listener reachability and certificate rejection counters.
-      - alert: CellarDiscoveryFallback
+      - alert: CelluleDiscoveryFallback
         expr: |
-          (cellar_raft_discovery_eligible_peers > 0)
-          and (cellar_raft_discovery_trust_fresh == 1)
-          and (cellar_raft_discovery_active == 0 or cellar_raft_discovery_recent_exchange == 0)
-          unless (cellar_raft_discovery_targeted_only == 1)
+          (cellule_raft_discovery_eligible_peers > 0)
+          and (cellule_raft_discovery_trust_fresh == 1)
+          and (cellule_raft_discovery_active == 0 or cellule_raft_discovery_recent_exchange == 0)
+          unless (cellule_raft_discovery_targeted_only == 1)
         for: 1m
         keep_firing_for: 15s
         labels: {severity: warning}
         annotations:
           summary: Check credentials and listener reachability. Verify each quorum separately.
-      - alert: CellarDiscoveryCoverageGap
+      - alert: CelluleDiscoveryCoverageGap
         expr: |
-          (cellar_raft_discovery_eligible_peers - cellar_raft_discovery_observed_peers > 0)
-          and (cellar_raft_discovery_trust_fresh == 1)
-          and (cellar_raft_discovery_active == 1)
-          and (cellar_raft_discovery_recent_exchange == 1)
-          unless (cellar_raft_discovery_targeted_only == 1)
+          (cellule_raft_discovery_eligible_peers - cellule_raft_discovery_observed_peers > 0)
+          and (cellule_raft_discovery_trust_fresh == 1)
+          and (cellule_raft_discovery_active == 1)
+          and (cellule_raft_discovery_recent_exchange == 1)
+          unless (cellule_raft_discovery_targeted_only == 1)
         for: 3m
         labels: {severity: warning}
         annotations:
           summary: "{{ $value }} local peers unobserved. Check published generations and verify endpoints directly."
-      - alert: CellarDiscoveryRenewalPressure
+      - alert: CelluleDiscoveryRenewalPressure
         expr: |
           (
-            increase(cellar_raft_discovery_automatic_renewals_total[10m])
+            increase(cellule_raft_discovery_automatic_renewals_total[10m])
             or (
-              increase(cellar_raft_discovery_renewals_total[10m])
-              - (increase(cellar_raft_discovery_rollout_steps_total[10m]) or 0 * cellar_raft_discovery_renewals_total)
-              unless cellar_raft_discovery_automatic_renewals_total
+              increase(cellule_raft_discovery_renewals_total[10m])
+              - (increase(cellule_raft_discovery_rollout_steps_total[10m]) or 0 * cellule_raft_discovery_renewals_total)
+              unless cellule_raft_discovery_automatic_renewals_total
             )
           ) >= 3
         labels: {severity: warning}
         annotations:
           summary: Inspect certificate rollout and repeated discovery restarts.
-      - alert: CellarDiscoveryRolloutStalled
+      - alert: CelluleDiscoveryRolloutStalled
         expr: |
-          (cellar_raft_discovery_rollout_participants > cellar_raft_discovery_rollout_retired)
-          and (cellar_raft_discovery_trust_fresh == 1)
-          and (changes(cellar_raft_discovery_rollout_overlap_ready[1m]) == 0)
-          and (changes(cellar_raft_discovery_rollout_leaves_ready[1m]) == 0)
-          and (changes(cellar_raft_discovery_rollout_retired[1m]) == 0)
+          (cellule_raft_discovery_rollout_participants > cellule_raft_discovery_rollout_retired)
+          and (cellule_raft_discovery_trust_fresh == 1)
+          and (changes(cellule_raft_discovery_rollout_overlap_ready[1m]) == 0)
+          and (changes(cellule_raft_discovery_rollout_leaves_ready[1m]) == 0)
+          and (changes(cellule_raft_discovery_rollout_retired[1m]) == 0)
         for: 10m
         labels: {severity: warning}
         annotations:
           summary: Check lagging boots, renewal limits and active disruptions before retiring roots.
-  - name: cellar-raft-status
+  - name: cellule-raft-status
     interval: 15s
     rules:
-      - alert: CellarAutomationStatusMissing
-        expr: up{job="cellar-raft-status"} == 0 or (up{job="cellar-raft-status"} == 1 unless cellar_raft_automation_held)
+      - alert: CelluleAutomationStatusMissing
+        expr: up{job="cellule-raft-status"} == 0 or (up{job="cellule-raft-status"} == 1 unless cellule_raft_automation_held)
         for: 1m
         labels: {severity: warning}
         annotations:
           summary: Check management access and catalog availability.
-      - alert: CellarAutomationReviewRequired
-        expr: cellar_raft_automation_review_pending == 1
+      - alert: CelluleAutomationReviewRequired
+        expr: cellule_raft_automation_review_pending == 1
         labels: {severity: critical}
         annotations:
           summary: Investigate overlapping failures and check each affected quorum before review.
-      - alert: CellarAutomationStillHeld
-        expr: cellar_raft_automation_held == 1 and cellar_raft_automation_review_pending == 0
+      - alert: CelluleAutomationStillHeld
+        expr: cellule_raft_automation_held == 1 and cellule_raft_automation_review_pending == 0
         for: 10m
         labels: {severity: warning}
         annotations:

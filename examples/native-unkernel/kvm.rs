@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Require a real KVM reduction over multiple hardware slices.
 //!
@@ -10,7 +10,7 @@
 //!
 //! ```sh
 //! gcc -static -nostdlib -o sum tools/qualification/unkernel/sum.S
-//! cargo run --locked -p cellar-container --features unkernel-kvm --example unkernel-kvm -- smp.wasm sum
+//! cargo run --locked -p cellule-container --features unkernel-kvm --example unkernel-kvm -- smp.wasm sum
 //! ```
 //!
 //! A cold compile primes the cache. After a cache hit, cancel a running
@@ -22,10 +22,10 @@
 
 mod host;
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{
+use cellule::sdk::{
     http::Response, web::AbortController, Cell, Context, HandlerFuture, Invocation, Output,
 };
-use cellar_container::{
+use cellule_container::{
     unkernel::{Config, Image, Job, RuntimeLimits, Unkernel},
     Ownership,
 };
@@ -62,10 +62,10 @@ impl Probe {
         let mut running = std::pin::pin!(self.0.run(ctx, job));
         let progress = async {
             while self.1.kvm_iterations().saturating_sub(start) < 65536 {
-                cellar::asyncrt::sleep(Duration::from_millis(5)).await;
+                cellule::asyncrt::sleep(Duration::from_millis(5)).await;
             }
         };
-        cellar::asyncrt::select_biased! {
+        cellule::asyncrt::select_biased! {
             "an early exit must fail the probe even if the final slice reached its target";
             result = &mut running => anyhow::bail!("KVM guest exited before cancellation {result:?}"),
             _ = progress => {},
@@ -73,7 +73,7 @@ impl Probe {
         cancel.abort(None)?;
         let result = running.await;
         ensure!(
-            matches!(&result, Err(error) if error.is::<cellar_container::Cancelled>()),
+            matches!(&result, Err(error) if error.is::<cellule_container::Cancelled>()),
             "expected cancellation after KVM progress, got {result:?}"
         );
         self.check_retirement()?;
@@ -159,7 +159,7 @@ fn main() -> Result<()> {
             host.shutdown().await?;
             out
         })?;
-    cellar::cli_output::Output::new(cellar::cli_output::Format::Text)
+    cellule::cli_output::Output::new(cellule::cli_output::Format::Text)
         .line(format_args!("{result}"))?;
     Ok(())
 }

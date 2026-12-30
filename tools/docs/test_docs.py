@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Test the documentation rules and the crates.io README conversion."""
 from pathlib import Path
@@ -84,16 +84,16 @@ class StyleTest(unittest.TestCase):
 
 class CratesIoReadmeTest(unittest.TestCase):
     def test_relative_links_point_at_the_release(self):
-        readme = build.ROOT / 'crates/cellar-axum/README.md'
+        readme = build.ROOT / 'crates/cellule-axum/README.md'
         code = '```rust\nlet x = y[0](z);\n```\n'
-        source = ('[guide](../../docs/README.md#crates) [crate](../cellar) [here](#hosting) [site](https://example.com/a)\n'
+        source = ('[guide](../../docs/README.md#crates) [crate](../cellule) [here](#hosting) [site](https://example.com/a)\n'
                   '![map](../../docs/diagrams/architecture.svg) <img src="../../a.png" alt="A" />\n' + code)
         with mock.patch.object(Path, 'read_text', autospec=True,
                                side_effect=lambda path, *_, **__: source if path == readme else 'version = "1.2.3"\n'):
             converted = build.crates_io_readme(readme)
         pages, files = 'https://github.com/crabbuild/cellar', 'https://raw.githubusercontent.com/crabbuild/cellar/v1.2.3'
         self.assertEqual(converted, (
-            f'[guide]({pages}/blob/v1.2.3/docs/README.md#crates) [crate]({pages}/tree/v1.2.3/crates/cellar) '
+            f'[guide]({pages}/blob/v1.2.3/docs/README.md#crates) [crate]({pages}/tree/v1.2.3/crates/cellule) '
             '[here](#hosting) [site](https://example.com/a)\n'
             f'![map]({files}/docs/diagrams/architecture.svg) <img src="{files}/a.png" alt="A" />\n' + code))
 

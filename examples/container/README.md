@@ -1,10 +1,10 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Container
 
 Put an HTTP server in a container for each cell, and forward requests to it.
 
-[Processes, ports and streams](../../crates/cellar-container/streams.md) · [Local engine guide](../../crates/cellar-container/docker.md)
+[Processes, ports and streams](../../crates/cellule-container/streams.md) · [Local engine guide](../../crates/cellule-container/docker.md)
 
 ```mermaid
 flowchart LR
@@ -20,7 +20,7 @@ This example uses the [native-container](../native-container/README.md) project.
 page covers Docker setup:
 
 ```sh
-cargo run -p cellar-main --bin cellar --locked -- \
+cargo run -p cellule --bin cellule --locked -- \
   dev examples/native-container/project.json
 ```
 
@@ -66,9 +66,9 @@ Ok(Output::Http(response))
 
 ## How it works
 
-- `fetch` goes to the container, whatever host the URL names. Cellar streams the
+- `fetch` goes to the container, whatever host the URL names. Cellule streams the
   response body to the client.
-- A redirect goes back to the client. Cellar never follows one out of the container.
+- A redirect goes back to the client. Cellule never follows one out of the container.
 - `wait_ready` runs after the start, so no request arrives before the server listens.
 - The port is not public. Only this cell can call it.
 
@@ -76,7 +76,7 @@ Ok(Output::Http(response))
 
 | To | Use |
 | --- | --- |
-| Accept WebSockets | `port.upgrade_websocket`, as [streams](../../crates/cellar-container/streams.md) shows |
+| Accept WebSockets | `port.upgrade_websocket`, as [streams](../../crates/cellule-container/streams.md) shows |
 | Speak another protocol | `port.connect`, which opens a TCP connection |
 | Save what the container produced | `context.storage()`, before you answer. The container's disk is temporary. |
 | Reject a caller | Check the request in the gateway handler, before it reaches the cell |

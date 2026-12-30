@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Compare bounded nft cache admission without committing firewall changes."""
 
@@ -12,8 +12,8 @@ import uuid
 
 
 def probe(context, image, rules):
-    task = "cellar-fence-probe-" + uuid.uuid4().hex
-    table = "cellar_" + uuid.uuid4().hex[:24]
+    task = "cellule-fence-probe-" + uuid.uuid4().hex
+    table = "cellule_" + uuid.uuid4().hex[:24]
     rules = rules.replace("__TABLE__", table)
     rules = rules.replace("__OPEN__", "cl9deaprobe0")
     rules = rules.replace("__INTERNAL__", "cl9deaprobe1")
@@ -22,10 +22,10 @@ def probe(context, image, rules):
         *docker, "run", "--name", task,
         "--network", "host", "--cap-add", "NET_ADMIN",
         "--memory", "64m", "--memory-swap", "64m", "--cpus", "0.0625",
-        "--label", "cellar.task=" + task,
-        "--env", "CELLAR_NFT=" + rules, image,
+        "--label", "cellule.task=" + task,
+        "--env", "CELLULE_NFT=" + rules, image,
         "sh", "-c",
-        'printf "%s" "$CELLAR_NFT" | nft --check -f -; status=$?; '
+        'printf "%s" "$CELLULE_NFT" | nft --check -f -; status=$?; '
         'printf "memory_peak="; cat /sys/fs/cgroup/memory.peak; exit "$status"',
     ]
     try:
@@ -49,7 +49,7 @@ def probe(context, image, rules):
         )
         if inspected.returncode == 0:
             container = json.loads(inspected.stdout)[0]
-            if container["Config"]["Labels"].get("cellar.task") != task:
+            if container["Config"]["Labels"].get("cellule.task") != task:
                 raise RuntimeError("probe cleanup ownership mismatch")
             subprocess.run(
                 [*docker, "rm", "--force", container["Id"]],
@@ -66,7 +66,7 @@ def main():
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", args.image):
         parser.error("image must be an immutable local SHA-256 image ID")
     root = Path(__file__).resolve().parents[2]
-    source = (root / "crates/cellar/containers/mod.rs").read_text()
+    source = (root / "crates/cellule/containers/mod.rs").read_text()
     match = re.search(r'const FENCE_RULES: &str = r#"(.*?)"#;', source, re.S)
     if match is None:
         raise RuntimeError("production fence rules not found")

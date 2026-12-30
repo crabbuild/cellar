@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { useState } from "react"
 import { Download } from "lucide-react"
@@ -245,7 +245,7 @@ function Payload({ message }: { message: QueueMessage }) {
           onClick={() => {
             if (buffer)
               download(
-                "cellar-queue-message.bin",
+                "cellule-queue-message.bin",
                 buffer,
                 "application/octet-stream"
               )

@@ -1,7 +1,7 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { DurableObject } from "cloudflare:workers";
-import { workersApplication } from "../../../../packages/cellar-cloudflare/index.js";
+import { workersApplication } from "../../../../packages/cellule-cloudflare/index.js";
 
 const deferred = () => Promise.withResolvers();
 export class Counter extends DurableObject {

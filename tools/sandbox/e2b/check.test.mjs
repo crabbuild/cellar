@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -15,7 +15,7 @@ test("the E2B reference inputs retain the reviewed upstream identity", async () 
 });
 
 test("the E2B check refuses changed or missing protocol sources", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "cellar-e2b-pin-"));
+  const directory = await mkdtemp(join(tmpdir(), "cellule-e2b-pin-"));
   try {
     await cp(new URL("./", import.meta.url), directory, { recursive: true });
     const root = pathToFileURL(directory + "/");

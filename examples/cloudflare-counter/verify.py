@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 """Check actual HTTP state changes, duplicates, stale identities and reads."""
 import argparse
 import concurrent.futures
@@ -27,7 +27,7 @@ def main():
         if params:
             url += '?' + urllib.parse.urlencode(params)
         request = urllib.request.Request(url, method=method,
-            headers={'x-counter-action': '1', 'User-Agent': 'CellarCounterLab/1.0'})
+            headers={'x-counter-action': '1', 'User-Agent': 'CelluleCounterLab/1.0'})
         try:
             response = urllib.request.urlopen(request, timeout=60)
         except urllib.error.HTTPError as error:
@@ -64,9 +64,9 @@ def main():
             timings = dict((key, float(value)) for key, value in re.findall(
                 r'([\w-]+);dur=([\d.]+)', ','.join(headers.get_all('server-timing', []))))
             assert 'cell' in timings, 'Native cell timing is unavailable'
-            assert 'cellar' in timings, 'Native dispatch timing is unavailable'
+            assert 'cellule' in timings, 'Native dispatch timing is unavailable'
             observations.append(timings['cell'])
-            dispatch.append(timings['cellar'])
+            dispatch.append(timings['cellule'])
         if args.max_read_cell_ms is not None:
             assert max(observations) <= args.max_read_cell_ms, f'Warm read cell latency exceeded budget: {observations} ms'
         if args.max_read_dispatch_ms is not None:

@@ -1,12 +1,12 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Real SDK node ownership; no unmanaged controller or per-cell log fallback.
 use super::*;
-use cellar::raft::hosting::{
+use cellule::raft::hosting::{
     NodeRaft, NodeRaftConfig, NodeRaftListeners, RaftCellsConfig, RaftCellsServices,
     RaftHostOptions, RaftManagedHostOptions, RaftNamespaceConfig, RaftNamespaceRegistration,
 };
-use cellar::{
+use cellule::{
     engine_api::{Compat, WorkerConfigOptions},
     fleet::LoadedDeployment,
 };
@@ -36,7 +36,7 @@ pub(super) async fn node(
                 max_outbound_websockets: 8,
                 ownership_on_evict: OwnershipOnEvict::Sticky,
                 require_node_lease: true,
-                peer_protocol: cellar::peer_auth::PROTOCOL_VERSION,
+                peer_protocol: cellule::peer_auth::PROTOCOL_VERSION,
                 operation_deadline_ms: Some(3000),
                 owner_log_recovery_backoff_ms: 50,
                 owner_log_recovery_attempts: 3,
@@ -80,7 +80,7 @@ pub(super) async fn node(
 pub(super) async fn cells(
     node: &Node,
     config: &configuration::Configuration,
-    bucket: &cellar::bucket::Bucket,
+    bucket: &cellule::bucket::Bucket,
     catalog: &FleetCatalog,
     application: Arc<dyn Application>,
     retained: bool,

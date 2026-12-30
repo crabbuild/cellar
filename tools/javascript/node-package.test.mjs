@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { pack } from "./node-package.mjs";
 test("relocatable Node package verifies every input and rejects tampering", async () => {
-  const root = await mkdtemp(join(tmpdir(), "cellar-node-package-"));
+  const root = await mkdtemp(join(tmpdir(), "cellule-node-package-"));
   try {
     await mkdir(join(root, "app"));
     await writeFile(
@@ -57,7 +57,7 @@ test("relocatable Node package verifies every input and rejects tampering", asyn
 });
 
 test("runtime-only preparation is verified without embedding a Rust host", async () => {
-  const root = await mkdtemp(join(tmpdir(), "cellar-node-runtime-"));
+  const root = await mkdtemp(join(tmpdir(), "cellule-node-runtime-"));
   try {
     await mkdir(join(root, "app"));
     await writeFile(
@@ -76,7 +76,7 @@ test("runtime-only preparation is verified without embedding a Rust host", async
     );
     const result = await pack(config, output, { runtimeOnly: true });
     assert.ok(result.files["bin/node"]);
-    assert.equal(result.files["bin/cellar-host"], undefined);
+    assert.equal(result.files["bin/cellule-host"], undefined);
     assert.equal(result.files["launch.sh"], undefined);
     assert.equal(
       spawnSync(join(output, "bin", "node"), [join(output, "verify.mjs")])

@@ -1,11 +1,11 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Reference Python provider and consumer for the all-backend qualification."""
 import asyncio
 from urllib.parse import urlsplit, parse_qsl
-from cellar import Conflict, Response, SDKError
+from cellule import Conflict, Response, SDKError
 from counter_pb2 import Count, GetCountRequest, GetCountResponse, IncrementRequest, IncrementResponse, OperationConflict, OutOfRange
-from counter_cellar import CounterClient, CounterRegistration
+from counter_cellule import CounterClient, CounterRegistration
 import live
 import deadline
 import cycles
@@ -71,7 +71,7 @@ class PythonCounter:
         raise AssertionError("Unregistered helper was invoked")
 
 
-__cellar_rpc__ = {"PythonCounter": CounterRegistration}
+__cellule_rpc__ = {"PythonCounter": CounterRegistration}
 
 
 async def fetch(request, ctx):

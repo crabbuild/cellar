@@ -1,10 +1,10 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Outbound network checks
 
 Check container interception against a real Linux kernel, firewall and Docker engine.
 
-[What is being tested](../../../crates/cellar-egress/README.md) · [Use interception](../../../crates/cellar-container/streams.md#intercept-outbound-http) · [CI workflow](../../../.github/workflows/container-egress.yml)
+[What is being tested](../../../crates/cellule-egress/README.md) · [Use interception](../../../crates/cellule-container/streams.md#intercept-outbound-http) · [CI workflow](../../../.github/workflows/container-egress.yml)
 
 ```mermaid
 flowchart LR
@@ -27,13 +27,13 @@ You need Python 3.11 or later, Cargo, and a Docker context that:
 
 ```sh
 docker context ls
-python3 tools/sandbox/egress/qualify.py --context default --output /tmp/cellar-egress
+python3 tools/sandbox/egress/qualify.py --context default --output /tmp/cellule-egress
 ```
 
 On macOS, start your Docker virtual machine first. The last line names the result:
 
 ```text
-Network qualification passed: /tmp/cellar-egress/<run>/result.json
+Network qualification passed: /tmp/cellule-egress/<run>/result.json
 ```
 
 | Option | Meaning |

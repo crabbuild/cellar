@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 test("Node compiler accepts normal extended JSONC configs and removes stale output on errors", async () => {
-  const root = await mkdtemp(join(tmpdir(), "cellar-node-build-"));
+  const root = await mkdtemp(join(tmpdir(), "cellule-node-build-"));
   try {
     await writeFile(
       join(root, "base.json"),

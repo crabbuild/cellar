@@ -1,10 +1,10 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! One named cell and one SQLite database per repository.
 
 use crate::support;
 use anyhow::{Context as _, Result};
-use cellar::sdk::{Cell, Context, HandlerFuture, Invocation, Output, Storage};
+use cellule::sdk::{Cell, Context, HandlerFuture, Invocation, Output, Storage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -175,7 +175,7 @@ impl Command {
 async fn execute(
     context: &Context,
     storage: &Storage,
-    request: cellar::sdk::Request,
+    request: cellule::sdk::Request,
 ) -> Result<Output> {
     let Request { id, command } = serde_json::from_value(support::payload(context, request).await?)
         .map_err(|_| support::reject(400, "expected an id and a valid command"))?;

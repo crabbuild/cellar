@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { StrictMode } from "react"
 import { createRoot } from "react-dom/client"
@@ -10,7 +10,7 @@ import { ThemeProvider } from "@/components/theme-provider.tsx"
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <ThemeProvider defaultTheme="system" storageKey="cellar-theme-v1">
+    <ThemeProvider defaultTheme="system" storageKey="cellule-theme-v1">
       <ErrorBoundary>
         <App />
       </ErrorBoundary>

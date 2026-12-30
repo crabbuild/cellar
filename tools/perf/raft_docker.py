@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Bounded local Engine control for one immutable, owned container identity.
 
@@ -51,7 +51,7 @@ class UnixConnection(http.client.HTTPConnection):
 class BoundContainer:
     """No mutation is allowed before an exact name/owner/ID binding is checked."""
     def __init__(self, socket_path, api_version, node, owner):
-        require(re.fullmatch(r'cellar-mr14-[a-z0-9-]+', node) is not None, 'invalid fault container name')
+        require(re.fullmatch(r'cellule-mr14-[a-z0-9-]+', node) is not None, 'invalid fault container name')
         require(re.fullmatch(r'1\.[0-9]+', api_version) is not None, 'invalid Engine API version')
         self.name, self.owner, self.identity = node, owner, None
         self.prefix = '/v' + api_version
@@ -79,7 +79,7 @@ class BoundContainer:
             value = self.request('GET', '/json', 200)
             identity = value['Id']
             require(re.fullmatch(r'[0-9a-f]{64}', identity) is not None and value['Name'] == '/' + self.name
-                    and value['Config']['Labels'].get('io.cellar.mr14.run') == self.owner
+                    and value['Config']['Labels'].get('io.cellule.mr14.run') == self.owner
                     and (self.identity is None or self.identity == identity), 'fault container identity or owner changed')
             self.identity = identity
             return json.dumps({'owner': self.owner, 'running': value['State']['Running'], 'paused': value['State']['Paused']})

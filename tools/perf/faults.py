@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Check acknowledged and ambiguous operations across live process failures.
 
@@ -211,7 +211,7 @@ class LostResponse:
 
 class FaultHarness(Harness):
     def __init__(self, args):
-        super().__init__(args, node_binary="cellar-perf-fault-cells")
+        super().__init__(args, node_binary="cellule-perf-fault-cells")
         self.verifications = []
         self.faults = []
 
@@ -518,7 +518,7 @@ def main():
     harness = FaultHarness(args)
     image = json.loads(command("docker", "image", "inspect", args.image))[0]
     sources = ("tools/perf/fault_cells.rs", "tools/perf/faults.py", "tools/perf/deployment.rs",
-               "tools/perf/embedded.rs", "tools/perf/run.py", "tools/perf/Dockerfile", "Cargo.toml", "Cargo.lock", "crates/cellar/Cargo.toml")
+               "tools/perf/embedded.rs", "tools/perf/run.py", "tools/perf/Dockerfile", "Cargo.toml", "Cargo.lock", "crates/cellule/Cargo.toml")
     if "peer-partition" in args.scenario:
         sources += ("tools/perf/peer_partition.py",)
     metadata = {"started_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -527,7 +527,7 @@ def main():
                 "source_sha256": {name: hashlib.sha256(pathlib.Path(name).read_bytes()).hexdigest() for name in sources},
                 "execution": "sdk::Node on caller-owned executors; host-side fsynced operation journal and receipt verifier",
                 "limitations": ["Local single-server RustFS and shared Colima infrastructure.",
-                                "Application implements operation idempotency; Cellar does not promise exactly-once delivery.",
+                                "Application implements operation idempotency; Cellule does not promise exactly-once delivery.",
                                 "Full isolation cuts peer, bucket and public connectivity; peer-partition cuts one owner's traffic to its two peers.",
                                 "Correctness checks, not a throughput measurement or production fleet certification."]}
     (harness.output / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")

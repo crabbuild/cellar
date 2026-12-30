@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Peer-only fault injection in one private container's network namespace."""
 
@@ -44,7 +44,7 @@ class PeerPartition:
         self.harness = harness
         self.owner = owner
         self.peers = [i for i in range(3) if i != owner]
-        self.chain = "CELLAR_" + secrets.token_hex(6)
+        self.chain = "CELLULE_" + secrets.token_hex(6)
         self.created = False
         self.hooks = []
         state = json.loads(command("docker", "inspect", "--format", "{{json .State}}", harness.nodes[owner]))

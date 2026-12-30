@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Discovery at tens of thousands of nodes
 
@@ -13,13 +13,13 @@ Replica count, group density and voting rights are separate decisions.
 
 ## Current boundary
 
-The [catalog](../../../crates/cellar/durability/raft/fleet_catalog/nodes.rs)
+The [catalog](../../../crates/cellule/durability/raft/fleet_catalog/nodes.rs)
 allows 1,024 managed enrollments. Each partition can also host 512
 [service-only bindings](service-listeners.md) backed by reserved identities.
-A [terminal removal](../../../crates/cellar/durability/raft/fleet_catalog/retired_nodes.rs)
+A [terminal removal](../../../crates/cellule/durability/raft/fleet_catalog/retired_nodes.rs)
 frees a slot and retains the old node, disk and engine claims.
 
-Each [owner](../../../crates/cellar/durability/raft/discovery/service.rs)
+Each [owner](../../../crates/cellule/durability/raft/discovery/service.rs)
 tracks only its own gossip partition. The independent trust reader still
 holds the entire managed roster. A single partition requires 999,000
 directed observations for full coverage at 1,000 owners and would require
@@ -27,7 +27,7 @@ directed observations for full coverage at 1,000 owners and would require
 
 ## Choose the gossip partitions
 
-Set a nonzero partition count at [catalog creation](../../../crates/cellar/durability/raft/fleet_catalog/mod.rs).
+Set a nonzero partition count at [catalog creation](../../../crates/cellule/durability/raft/fleet_catalog/mod.rs).
 The default is one. A later initializer must match the original count.
 
 ```rust
@@ -39,7 +39,7 @@ let cut = catalog.initialize_with_discovery_partitions(
 let partition = cut.discovery_partition(node_id);
 ```
 
-The [assignment](../../../crates/cellar/durability/raft/fleet_catalog/discovery_index.rs)
+The [assignment](../../../crates/cellule/durability/raft/fleet_catalog/discovery_index.rs)
 uses the first eight SHA-256 bytes of the node ID as a big-endian integer
 modulo the pinned count. Check the distribution of proposed IDs before
 enrollment. Adding, removing or rotating other nodes never moves a member.
@@ -50,11 +50,11 @@ another partition through the verified Raft directory. Keep enough peers
 in each partition for bidirectional exchanges after a failure. An isolated
 participant can stall a fleet-wide issuer rollout.
 
-The [seed index](../../../crates/cellar/durability/raft/discovery/seeds.rs)
+The [seed index](../../../crates/cellule/durability/raft/discovery/seeds.rs)
 selects up to three local peers. A changed generation reenters the
 missing set. Each selection resolves the current verified binding.
 
-The [verified discovery index](../../../crates/cellar/durability/raft/fleet_catalog/discovery_index.rs)
+The [verified discovery index](../../../crates/cellule/durability/raft/fleet_catalog/discovery_index.rs)
 shares unchanged buckets between local snapshots. A signed replacement
 copies one bucket. A receiver that skipped revisions checks every changed
 bucket against its own prior view. The catalog still serializes admission
@@ -62,7 +62,7 @@ and publication across all partitions.
 
 ## Stage identities before managed admission
 
-A provisioner can [reserve a node](../../../crates/cellar/durability/raft/fleet_catalog/reservations.rs)
+A provisioner can [reserve a node](../../../crates/cellule/durability/raft/fleet_catalog/reservations.rs)
 while the managed roster is full. Each partition has an immutable index.
 One head update publishes its root and the exclusive node, disk, label
 and optional engine claims. Every managed registration and first engine
@@ -155,7 +155,7 @@ invalidates old connections even when the address stays the same.
 | Consumer | Verify after a hint | Independent decision |
 | --- | --- | --- |
 | Managed Raft | Current catalog boot, pinned storage and published process view | The group determines voters and quorum |
-| [Fleet durability](../fleet-durability.md) | Current [node lease](../../../crates/cellar/deployment/fleet.rs), generation and signed peer response | Ownership and installed followers determine who serves and which proofs count |
+| [Fleet durability](../fleet-durability.md) | Current [node lease](../../../crates/cellule/deployment/fleet.rs), generation and signed peer response | Ownership and installed followers determine who serves and which proofs count |
 
 An ordinary fleet can publish its lease without a Raft catalog. Bind the
 discovery credential to that lease generation before accepting packets.
@@ -165,7 +165,7 @@ follower during writes. Require the same durability proofs in both runs.
 
 ## Partition by stable identity
 
-The [service directory](../../../crates/cellar/durability/raft/fleet_catalog/discovery_services.rs)
+The [service directory](../../../crates/cellule/durability/raft/fleet_catalog/discovery_services.rs)
 stores live publication roots by partition. Managed boots still share a
 single roster. Keep the global uniqueness claims for disks, engines,
 names and certificate pins after retirement. Release live slots only with
@@ -200,8 +200,8 @@ a boot. Bound the work of publishing new roots under concurrent joins.
 
 ## Protect recovery during renewals
 
-Every [renewal](../../../crates/cellar/durability/raft/fleet_catalog/discovery_index.rs)
-advances the catalog head. The [control revision](../../../crates/cellar/durability/raft/fleet_catalog/records.rs)
+Every [renewal](../../../crates/cellule/durability/raft/fleet_catalog/discovery_index.rs)
+advances the catalog head. The [control revision](../../../crates/cellule/durability/raft/fleet_catalog/records.rs)
 survives verified managed publications and service generation increments
 alone. New service bindings, withdrawals and trust floor changes advance
 both revisions. A control change

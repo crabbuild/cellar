@@ -1,6 +1,6 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-//! Run a Linux job in a disposable guest and keep its output in a Cellar cell.
+//! Run a Linux job in a disposable guest and keep its output in a Cellule cell.
 
 #![recursion_limit = "256"]
 
@@ -10,8 +10,8 @@ mod prepare;
 mod workspace;
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
-use cellar_container::{
+use cellule::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
+use cellule_container::{
     unkernel::{Config, Distro, Image, Job, JobState, Template, Unkernel},
     Ownership,
 };
@@ -204,7 +204,7 @@ impl Cell for JobLog {
 
 #[allow(clippy::disallowed_methods)] // Host-only startup configuration.
 fn load_image(bytes: &[u8]) -> Result<Image> {
-    match std::env::var_os("CELLAR_UNKERNEL_CACHE") {
+    match std::env::var_os("CELLULE_UNKERNEL_CACHE") {
         Some(path) => Image::compile_cached(bytes, std::path::Path::new(&path)),
         None => Image::compile(bytes),
     }
@@ -213,8 +213,8 @@ fn load_image(bytes: &[u8]) -> Result<Image> {
 #[allow(clippy::disallowed_methods)] // Offline cache preparation, before any node starts.
 fn prepare(kernel: PathBuf) -> Result<()> {
     let directory = PathBuf::from(
-        std::env::var_os("CELLAR_UNKERNEL_CACHE")
-            .context("set CELLAR_UNKERNEL_CACHE to a private absolute directory")?,
+        std::env::var_os("CELLULE_UNKERNEL_CACHE")
+            .context("set CELLULE_UNKERNEL_CACHE to a private absolute directory")?,
     );
     prepare::kernel(&kernel, &directory, 1)
 }
@@ -259,7 +259,7 @@ fn main() -> Result<()> {
     let directory = args
         .next()
         .map(PathBuf::from)
-        .unwrap_or_else(|| "examples/.cellar/native-unkernel".into());
+        .unwrap_or_else(|| "examples/.cellule/native-unkernel".into());
     let compute =
         match action.to_str() {
             Some("run" | "once" | "batch") => {
@@ -271,7 +271,7 @@ fn main() -> Result<()> {
                     Some(
                         args.next()
                             .map(PathBuf::from)
-                            .unwrap_or_else(|| ".cellar/images/pdf-worker".into()),
+                            .unwrap_or_else(|| ".cellule/images/pdf-worker".into()),
                     )
                 } else {
                     None
@@ -308,7 +308,7 @@ fn main() -> Result<()> {
                 }
                 #[expect(
                     clippy::disallowed_methods,
-                    reason = "The CLI loads the operator's kernel before the Cellar node starts"
+                    reason = "The CLI loads the operator's kernel before the Cellule node starts"
                 )]
                 let bytes = std::fs::read(&kernel).with_context(|| {
                     format!(
@@ -318,7 +318,7 @@ fn main() -> Result<()> {
                 })?;
                 let mut image = load_image(&bytes)?;
                 if let Some(bundle) = bundle {
-                    let (root, digest) = cellar::native_deploy::read_unkernel_root(&bundle)?;
+                    let (root, digest) = cellule::native_deploy::read_unkernel_root(&bundle)?;
                     image = image.with_rootfs(root, &digest)?;
                 }
                 if matches!(name, "alpine" | "debian") {
@@ -394,7 +394,7 @@ fn main() -> Result<()> {
         host.shutdown().await?;
         result
     })?;
-    cellar::cli_output::Output::new(cellar::cli_output::Format::Text)
+    cellule::cli_output::Output::new(cellule::cli_output::Format::Text)
         .line(format_args!("{}", serde_json::to_string_pretty(&records)?))?;
     Ok(())
 }

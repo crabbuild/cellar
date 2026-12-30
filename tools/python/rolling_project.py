@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Prepare a private, locked application with changed Python cell code for rolling qualification."""
 import argparse
@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import environment
 
 
-REVISION_HEADER = "x-cellar-code-revision"
+REVISION_HEADER = "x-cellule-code-revision"
 REVISION = "rolling-v2"
 
 
@@ -27,7 +27,7 @@ def main():
     args = parser.parse_args()
     project = json.loads(args.project.read_text())
     root = Path(project["cargo_manifest"]).resolve().parent
-    if project["package"] != "cellar-python" or project["binary"] != "cellar-python-example":
+    if project["package"] != "cellule-python" or project["binary"] != "cellule-python-example":
         raise ValueError("This qualification fixture requires the bundled Python example")
     if not Path(project["cargo_manifest"]).is_absolute():
         raise ValueError("Prepare the provisioned project before generating the rolling variant")
@@ -56,7 +56,7 @@ Counter.fetch = _updated_cell_fetch
 # Private fixture only: never add a deliberately stuck route to the application.
 _previous_watchdog_fetch = fetch
 async def fetch(request, ctx):
-    if request.path == "/__cellar_qualification_stall":
+    if request.path == "/__cellule_qualification_stall":
         import ctypes
         sleep = ctypes.PyDLL(None).sleep
         sleep.argtypes = [ctypes.c_uint]
@@ -84,8 +84,8 @@ async def fetch(request, ctx):
         fields = [f"{key} = {json.dumps(value)}" for key, value in spec.items()]
         dependencies.append(name + " = { " + ", ".join(fields) + " }")
     dependencies.extend([
-        'cellar = { package = "cellar-main", path = ' + json.dumps(str(root / "crates/cellar")) + " }",
-        "cellar-python = { path = " + json.dumps(str(root / "crates/cellar-python")) + ', features = ["embed"] }',
+        'cellule = { path = ' + json.dumps(str(root / "crates/cellule")) + " }",
+        "cellule-python = { path = " + json.dumps(str(root / "crates/cellule-python")) + ', features = ["embed"] }',
     ])
     # A private workspace does not inherit the repository's package profiles.
     # Match them so hashing/crypto verification uses the baseline build settings.
@@ -96,11 +96,11 @@ async def fetch(request, ctx):
     manifest = output / "Cargo.toml"
     manifest.write_text('''[workspace]
 [package]
-name = "cellar-python-rolling-fixture"
+name = "cellule-python-rolling-fixture"
 version = "0.0.0"
 edition = "2021"
 [[bin]]
-name = "cellar-python-rolling-example"
+name = "cellule-python-rolling-example"
 path = "main.rs"
 [dependencies]
 ''' + "\n".join(dependencies) + "\n\n" + "\n\n".join(profiles) + "\n")
@@ -112,7 +112,7 @@ path = "main.rs"
     packages = lambda lock: {(item["name"], item["version"], item.get("source"))
                              for item in tomllib.loads(lock.read_text())["package"]}
     added = packages(output / "Cargo.lock") - packages(root / "Cargo.lock")
-    if added != {("cellar-python-rolling-fixture", "0.0.0", None)}:
+    if added != {("cellule-python-rolling-fixture", "0.0.0", None)}:
         raise ValueError("Rolling fixture changed locked dependencies: " + repr(added))
     inventory = output / "inventory.json"
     archive = output / "environment.tar.gz"
@@ -123,8 +123,8 @@ path = "main.rs"
     with tarfile.open(project["python_environment"]["archive"], "r:gz") as reader:
         metadata = json.load(reader.extractfile("environment.json"))
     environment.bundle(SimpleNamespace(inventory=inventory, prefix=Path(metadata["prefix"]), output=archive))
-    project.update(cargo_manifest=str(manifest), package="cellar-python-rolling-fixture",
-                   binary="cellar-python-rolling-example", features=[])
+    project.update(cargo_manifest=str(manifest), package="cellule-python-rolling-fixture",
+                   binary="cellule-python-rolling-example", features=[])
     project["primary"]["application_version"] = "v2"
     project["python_environment"] = dict(inventory=str(inventory), archive=str(archive))
     (output / "project.json").write_text(json.dumps(project, indent=2) + "\n")

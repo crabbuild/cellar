@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 // Linux qualification only. The runner atomically replaces a voter-local
 // offset file. Monotonic clocks continue through libc without reading it.
@@ -65,7 +65,7 @@ int clock_gettime(clockid_t clock, struct timespec *value) {
     if (result != 0 || clock != CLOCK_REALTIME) {
         return result;
     }
-    const char *path = getenv("CELLAR_PRIMITIVE_CLOCK_FILE");
+    const char *path = getenv("CELLULE_PRIMITIVE_CLOCK_FILE");
     if (path == NULL) {
         return 0;
     }

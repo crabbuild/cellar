@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 """Read every counter through every current RF3 voter, outside the timed interval."""
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path

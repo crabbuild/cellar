@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Multi-tenant accounts
 
@@ -8,7 +8,7 @@ tenant that you checked.
 ## Run it
 
 ```sh
-cargo run -p cellar-main --bin cellar --locked -- \
+cargo run -p cellule --bin cellule --locked -- \
   dev examples/multi-tenant/project.json
 ```
 

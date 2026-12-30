@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Generated Python codec/client boundaries; real host proof is tested separately."""
 import asyncio
@@ -12,24 +12,24 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "crates/cellar-python/python"))
+sys.path.insert(0, str(ROOT / "crates/cellule-python/python"))
 sys.path.insert(0, str(ROOT / "tools/rpc/fixtures/generated/python"))
 sys.path.insert(0, str(ROOT / "tools/rpc/fixtures/profile-generated/python"))
-spec = importlib.util.spec_from_file_location("cellar_rpc", ROOT / "crates/cellar-python/python/rpc.py")
+spec = importlib.util.spec_from_file_location("cellule_rpc", ROOT / "crates/cellule-python/python/rpc.py")
 rpc = importlib.util.module_from_spec(spec)
-sys.modules["cellar_rpc"] = rpc
+sys.modules["cellule_rpc"] = rpc
 spec.loader.exec_module(rpc)
 
-from cellar import SDKError, ValidationError
-from counter_cellar import CounterClient, CounterRegistration
+from cellule import SDKError, ValidationError
+from counter_cellule import CounterClient, CounterRegistration
 from counter_pb2 import Count, GetCountRequest, GetCountResponse, IncrementRequest, IncrementResponse
 from google.protobuf.struct_pb2 import Struct, Value
 from google.protobuf.empty_pb2 import Empty
 from google.protobuf.timestamp_pb2 import Timestamp
 from google.protobuf.duration_pb2 import Duration
 from profile_pb2 import AllTypes, RuntimeMappings
-from profile_cellar import ProfileRegistration
-from cellar_rpc_shapes import CodecCatalog
+from profile_cellule import ProfileRegistration
+from cellule_rpc_shapes import CodecCatalog
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 
 
@@ -100,7 +100,7 @@ class PythonRpc(unittest.TestCase):
             def complete(self, *args): self.completed.append(args)
         async def increment(target, request, context):
             return IncrementResponse(count=Count(value=1))
-        module = SimpleNamespace(__cellar_rpc_dispatch__={"Counter":{rule.name:(increment,rule)}})
+        module = SimpleNamespace(__cellule_rpc_dispatch__={"Counter":{rule.name:(increment,rule)}})
         payload = {"kind":"rpc","event":{"method":rule.name},"object":1,"class":"Counter",
                    "rpc_limits":{rule.digest:dict(max_message_bytes=1048576,max_depth=64,max_elements=100000,max_decoded_slots=7)}}
         bridge = Bridge()
@@ -126,7 +126,7 @@ class PythonRpc(unittest.TestCase):
             async def increment(target, request, context):
                 await release[context.name].wait()
                 return IncrementResponse(count=Count(value=1))
-            module = SimpleNamespace(__cellar_rpc_dispatch__={"Counter":{rule.name:(increment,rule)}})
+            module = SimpleNamespace(__cellule_rpc_dispatch__={"Counter":{rule.name:(increment,rule)}})
             bridges = {name:Bridge() for name in release}
             tasks = {}
             for name, slots in (("strict",7),("loose",1000000)):
@@ -145,7 +145,7 @@ class PythonRpc(unittest.TestCase):
         asyncio.run(run())
 
     def test_native_context_supplies_host_limits_before_client_serialization(self):
-        from cellar import Context as NativeContext, _current_invocation
+        from cellule import Context as NativeContext, _current_invocation
         contract = json.loads((ROOT / "tools/rpc/fixtures/generated/rpc.json").read_text())
         class Bridge:
             def active(self): return True
@@ -170,7 +170,7 @@ class PythonRpc(unittest.TestCase):
         asyncio.run(run())
 
     def test_rpc_control_uses_utf8_without_changing_ordinary_sdk_encoding(self):
-        from cellar import Context as NativeContext, _current_invocation
+        from cellule import Context as NativeContext, _current_invocation
         class Bridge:
             def __init__(self): self.payloads = []
             def active(self): return True
@@ -237,7 +237,7 @@ class PythonRpc(unittest.TestCase):
         ]
         for name, mutate in mutations:
             contract, message = stale_fixture(name, mutate)
-            original = self.increment if name == "counter" else ProfileRegistration.methods["cellar.rpc.conformance.v1.Profile/Echo"]
+            original = self.increment if name == "counter" else ProfileRegistration.methods["cellule.rpc.conformance.v1.Profile/Echo"]
             method = replace(original, input=message(original.input.DESCRIPTOR.full_name), output=message(original.output.DESCRIPTOR.full_name))
             with self.subTest(name=name, mutate=mutate), self.assertRaises(TypeError):
                 CodecCatalog({contract["digest"]: contract}).verify(method)
@@ -257,14 +257,14 @@ class PythonRpc(unittest.TestCase):
                  for rule in CounterRegistration.methods.values()]
         methods = {rule.name: dict(digest=rule.digest, input=rule.input.DESCRIPTOR.full_name,
                                   output=rule.output.DESCRIPTOR.full_name, limits=contract["limits"]) for rule in rules}
-        app = SimpleNamespace(Counter=Counter, __cellar_rpc__={"Counter":rpc.RpcRegistration(rules)})
+        app = SimpleNamespace(Counter=Counter, __cellule_rpc__={"Counter":rpc.RpcRegistration(rules)})
         descriptor = dict(events=[], cells={"Counter":[]}, rpc={"Counter":methods}, rpc_contracts={contract["digest"]:contract})
         with self.assertRaises(TypeError):
             runner.validate(app,json.dumps(descriptor))
         self.assertEqual(constructors,[])
 
     def test_stale_client_never_encodes_or_submits(self):
-        from cellar import Context as NativeContext, _current_invocation
+        from cellule import Context as NativeContext, _current_invocation
         contract, message = stale_fixture("counter", lambda file: setattr(file.message_type[0].field[0], "type", 4))
         method = replace(self.increment, input=message(self.increment.input.DESCRIPTOR.full_name))
         class Bridge:
@@ -321,7 +321,7 @@ class PythonRpc(unittest.TestCase):
         asyncio.run(run())
 
     def test_profile_preserves_scalars_maps_presence_and_well_known_messages(self):
-        method = ProfileRegistration.methods["cellar.rpc.conformance.v1.Profile/Echo"]
+        method = ProfileRegistration.methods["cellule.rpc.conformance.v1.Profile/Echo"]
         message = AllTypes(
             signed32=-(2**31), unsigned32=2**32 - 1, zigzag32=-(2**31),
             fixed_unsigned32=2**32 - 1, fixed_signed32=-(2**31),
@@ -341,7 +341,7 @@ class PythonRpc(unittest.TestCase):
         self.assertEqual(reply.WhichOneof("choice"), "selected_text")
 
     def test_generated_empty_registration_encodes_zero_bytes(self):
-        method = ProfileRegistration.methods["cellar.rpc.conformance.v1.Profile/Ping"]
+        method = ProfileRegistration.methods["cellule.rpc.conformance.v1.Profile/Ping"]
         self.assertIs(method.input, Empty)
         self.assertEqual(rpc.encode_message(Empty(), method), b"")
         self.assertEqual(method.output.FromString(b""), Empty())

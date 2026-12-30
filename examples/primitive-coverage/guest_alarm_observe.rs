@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! The alarm qualification sink attributes callbacks to the live peer socket.
 use super::Observer;
@@ -10,8 +10,8 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use cellar::raft::hosting::{LeadershipTransfer, RaftCellsOperator};
-use cellar::sdk::consensus::{CellId, MemberId};
+use cellule::raft::hosting::{LeadershipTransfer, RaftCellsOperator};
+use cellule::sdk::consensus::{CellId, MemberId};
 use serde::{Deserialize, Serialize};
 use std::{
     net::{IpAddr, SocketAddr},

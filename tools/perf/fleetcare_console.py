@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-"""Keep a private three-node FleetCare lab and its Cellar console running in Colima or Docker Desktop."""
+"""Keep a private three-node FleetCare lab and its Cellule console running in Colima or Docker Desktop."""
 
 import argparse
 import fcntl
@@ -30,13 +30,13 @@ def private_file(path, content):
 
 def console_config(port):
     return {
-        "listen": "0.0.0.0:4174", "assets": "/opt/cellar/console",
+        "listen": "0.0.0.0:4174", "assets": "/opt/cellule/console",
         "audit": "/data/console-audit.sqlite",
         "origins": [f"http://127.0.0.1:{port}", f"http://localhost:{port}"],
         "fleets": [{"id": "fleetcare", "name": "FleetCare", "environment": "Local",
                     "bucket": "s3://fleetcare", "endpoint": "http://rustfs:9000",
                     "region": "us-east-1"}],
-        "users": [{"id": "builder", "token_env": "CELLAR_DASHBOARD_TOKEN",
+        "users": [{"id": "builder", "token_env": "CELLULE_DASHBOARD_TOKEN",
                    "grants": {"fleetcare": ["metadata_read", "data_read", "data_write",
                                             "operate", "configure"]}}],
     }
@@ -78,12 +78,12 @@ class Lab:
     def __init__(self, args):
         self.args = args
         checkout = hashlib.sha256(str(ROOT).encode()).hexdigest()[:8]
-        self.profile = f"cellar-fleetcare-{ROOT.parent.name}" if ROOT.parent.parent.name == "worktrees" else f"cellar-fleetcare-{checkout}"
+        self.profile = f"cellule-fleetcare-{ROOT.parent.name}" if ROOT.parent.parent.name == "worktrees" else f"cellule-fleetcare-{checkout}"
         self.desktop = args.backend == "docker-desktop"
         self.context = "desktop-linux" if self.desktop else f"colima-{self.profile}"
-        self.image = f"cellar-fleetcare-console:{checkout}"
+        self.image = f"cellule-fleetcare-console:{checkout}"
         self.store_image = mirrored(args.image_mirror, RUSTFS)
-        self.directory = ROOT / ".cellar/fleetcare-console"
+        self.directory = ROOT / ".cellule/fleetcare-console"
         self.directory.mkdir(parents=True, exist_ok=True)
         self.directory.chmod(0o700)
         self.state_path = self.directory / "lab.json"
@@ -287,16 +287,16 @@ done
             state["published"] = True
             self.save(state)
         for node in range(1, 4):
-            env = self.env_file(f"node{node}", {**aws, "CELLAR_NODE": f"node{node}",
+            env = self.env_file(f"node{node}", {**aws, "CELLULE_NODE": f"node{node}",
                 "FLEETCARE_TOKEN": state["app_token"], "FLEETCARE_PROFILE": state["profile"],
                 "FLEETCARE_ASYNC": "1", "FLEETCARE_SIMULATOR": "http://technician:8080",
-                "CELLAR_TEST_DATA_DIR": "/data/state", "CELLAR_ASSET_CACHE_DIR": "/data/asset-cache",
-                "CELLAR_NATIVE_FLEET": "1", "CELLAR_TOKIO_THREADS": str(cpus),
-                "CELLAR_PLACEMENT_WEIGHT": "1",
-                "CELLAR_MAX_RSS_MB": "0", "CELLAR_MAX_RESIDENT_CELLS": "256",
-                "CELLAR_MAX_CACHED_ROUTES": "2048", "CELLAR_MAX_REQUESTS": "128",
-                "CELLAR_DURABILITY": state["durability"], "CELLAR_SHUTDOWN_TOTAL_MS": "120000",
-                "CELLAR_SHUTDOWN_REPORT_JSON": "1", "RUST_LOG": "warn"})
+                "CELLULE_TEST_DATA_DIR": "/data/state", "CELLULE_ASSET_CACHE_DIR": "/data/asset-cache",
+                "CELLULE_NATIVE_FLEET": "1", "CELLULE_TOKIO_THREADS": str(cpus),
+                "CELLULE_PLACEMENT_WEIGHT": "1",
+                "CELLULE_MAX_RSS_MB": "0", "CELLULE_MAX_RESIDENT_CELLS": "256",
+                "CELLULE_MAX_CACHED_ROUTES": "2048", "CELLULE_MAX_REQUESTS": "128",
+                "CELLULE_DURABILITY": state["durability"], "CELLULE_SHUTDOWN_TOTAL_MS": "120000",
+                "CELLULE_SHUTDOWN_REPORT_JSON": "1", "RUST_LOG": "warn"})
             self.ensure_container(f"fleetcare-node{node}", "--network", "fleetcare", "--network-alias", f"node{node}",
                 "--cpus", str(cpus), "--memory", f"{memory}g", "--memory-swap", f"{memory}g", "--read-only",
                 "--tmpfs", "/tmp:rw,size=64m", "--ulimit", "nofile=65536:65536", "--env-file", env,
@@ -306,17 +306,17 @@ done
                 "--listen", "0.0.0.0:8080", "--internal-listen", "0.0.0.0:8081", "--advertise", f"node{node}:8081",
                 restart="no" if self.desktop else "unless-stopped")
         for node in range(1, 4):
-            self.wait(f"http://127.0.0.1:{state['port']+node}/.well-known/cellar/health")
+            self.wait(f"http://127.0.0.1:{state['port']+node}/.well-known/cellule/health")
         config = self.directory / "console.json"
         private_file(config, json.dumps(console_config(state["port"]), indent=2) + "\n")
-        env = self.env_file("console", {**aws, "CELLAR_DASHBOARD_TOKEN": state["console_token"]})
+        env = self.env_file("console", {**aws, "CELLULE_DASHBOARD_TOKEN": state["console_token"]})
         private_file(self.directory / "dashboard-token.txt", state["console_token"] + "\n")
         self.ensure_container("fleetcare-console", "--network", "fleetcare", "--cpus", "0.5",
             "--memory", "512m", "--memory-swap", "512m", "--env-file", env,
             "--publish", f"127.0.0.1:{state['port']}:4174",
             "--mount", f"type=bind,src={config},dst=/config/console.json,readonly",
             "--mount", "type=volume,src=fleetcare-console-audit,dst=/data",
-            "--entrypoint", "cellar-dashboard", self.image, "--config", "/config/console.json")
+            "--entrypoint", "cellule-dashboard", self.image, "--config", "/config/console.json")
         self.wait(f"http://127.0.0.1:{state['port']}/api/v1/session",
                   {"Authorization": f"Bearer {state['console_token']}"})
         if not state["seeded"]:
@@ -396,7 +396,7 @@ def main():
     args = parser.parse_args()
     if args.port is not None and not 1024 <= args.port <= 65525:
         parser.error("port must be in 1024..65525 (reserves the next ten ports)")
-    state_path = ROOT / ".cellar/fleetcare-console/lab.json"
+    state_path = ROOT / ".cellule/fleetcare-console/lab.json"
     if args.backend is None:
         args.backend = json.loads(state_path.read_text()).get("backend", "colima") if state_path.exists() else "colima"
     lab = Lab(args)

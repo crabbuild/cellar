@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 export const percentile = (values, p) => {
   const sorted = values.filter(Number.isFinite).toSorted((a,b)=>a-b);
   return sorted.length ? sorted[Math.max(0, Math.ceil(p*sorted.length)-1)] : null;

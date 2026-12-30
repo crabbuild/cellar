@@ -1,10 +1,10 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import assert from "node:assert/strict";
 import test from "node:test";
 import { create, fromBinary, toBinary } from "@bufbuild/protobuf";
 import { configureTextEncoding } from "@bufbuild/protobuf/wire";
-import { createCodec } from "../../packages/cellar-sdk/rpc/codec.js";
+import { createCodec } from "../../packages/cellule-sdk/rpc/codec.js";
 import {
   CountSchema,
   IncrementRequestSchema,
@@ -66,7 +66,7 @@ test("input graph budgets reject cycles, nesting, size and shared bytes", () => 
   encodeMessage(IncrementRequestSchema, {operationId:"😀",delta:9007199254740993n});
 });
 
-test("Cellar's codec preserves BOMs and exact Unicode across the RPC boundary", () => {
+test("Cellule's codec preserves BOMs and exact Unicode across the RPC boundary", () => {
   for (const operationId of ["\ufeffhello", "😀", "\u0000hello"]) {
     const bytes = encodeMessage(IncrementRequestSchema, { delta: 1n, operationId });
     const reply = decodeMessage(IncrementRequestSchema, bytes);

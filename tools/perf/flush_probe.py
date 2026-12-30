@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 """Sample each directory's flush latency until SIGTERM, then print a summary.
 
 Usage: python3 tools/perf/flush_probe.py DIRECTORY...

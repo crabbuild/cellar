@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Observe the real native owner around independently generated guest handlers.
 use super::*;
@@ -17,7 +17,7 @@ pub(super) struct Visit {
 #[derive(Default)]
 pub(super) struct Audit {
     visits: Mutex<Vec<Visit>>,
-    services: Mutex<BTreeMap<String, Arc<cellar::host_services::HostServices>>>,
+    services: Mutex<BTreeMap<String, Arc<cellule::host_services::HostServices>>>,
 }
 
 impl Audit {
@@ -30,7 +30,7 @@ impl Audit {
             .lock()
             .unwrap()
             .entry(node.clone())
-            .or_insert_with(cellar::asyncrt::services);
+            .or_insert_with(cellule::asyncrt::services);
         let mut visits = self.visits.lock().unwrap();
         ensure!(visits.len() < 4096, "profile audit exceeded bounded corpus");
         visits.push(Visit {
@@ -179,7 +179,7 @@ impl Application for Composite {
 
     fn validate_configuration(
         &self,
-        options: &cellar::engine_api::WorkerConfigOptions,
+        options: &cellule::engine_api::WorkerConfigOptions,
     ) -> Result<()> {
         for (class, application) in &self.providers {
             let mut selected = options.clone();

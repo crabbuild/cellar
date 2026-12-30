@@ -1,17 +1,17 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Explicit fresh-namespace setup for the managed Docker qualification. Ordinary
 //! controller/voter opens never call this initializer or infer missing roots.
 use super::*;
-use cellar::fleet::management::{
+use cellule::fleet::management::{
     RaftFleetConnection, RaftFleetControl, RaftFleetNamespace, RaftFleetNamespaceScope,
 };
-use cellar::raft::hosting::{
+use cellule::raft::hosting::{
     Catalog, CatalogOptions, DirectoryLimits, FleetCatalog, FleetReplicaSeparation,
     FleetRequestIdentity, RaftManagedHostOptions,
 };
-use cellar::sdk::consensus::*;
-use cellar_logic::NamespaceMode;
+use cellule::sdk::consensus::*;
+use cellule_logic::NamespaceMode;
 use serde::Deserialize;
 use std::io::Read as _;
 

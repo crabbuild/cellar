@@ -1,13 +1,15 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Opt-in Linux namespace launcher for IsolatedWorker. Install next to
 //! the trusted unkernel-worker binary. The parent still owns supervision.
+#![recursion_limit = "256"]
 #![allow(clippy::disallowed_methods)] // CLI process setup and namespace checks.
+
 mod host;
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
-use cellar_container::unkernel::{IsolatedWorker, Job};
+use cellule::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
+use cellule_container::unkernel::{IsolatedWorker, Job};
 use host::{Host, CLASS};
 use serde_json::json;
 use std::{path::PathBuf, sync::Arc, time::Duration};

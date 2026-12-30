@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! CG-13 `rustfs_disaster` unmanaged deployment. Five voter slots each host
 //! every group whose roster names the slot; one-shot operator processes run
@@ -6,7 +6,7 @@
 //! production deployment policy.
 
 use super::*;
-use cellar_logic::cell_group::{CellBound, CellId, CellKey};
+use cellule_logic::cell_group::{CellBound, CellId, CellKey};
 use object_store::{
     aws::{AmazonS3Builder, S3ConditionalPut},
     prefix::PrefixStore,
@@ -26,7 +26,7 @@ const NAMESPACE: [u8; 16] = [2; 16];
 const SOURCE_CELLS: [u8; 16] = [8; 16];
 
 /// A group's directory route: history, range and epoch.
-pub(super) type BirthRoute = cellar::raft::verification::cell_groups::GroupRoute;
+pub(super) type BirthRoute = cellule::raft::verification::cell_groups::GroupRoute;
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -83,9 +83,9 @@ impl Paths {
         let value =
             |name: &str, fallback: &str| std::env::var(name).unwrap_or_else(|_| fallback.into());
         let paths = Self {
-            config: value("CELLAR_GROUP_CONFIG", "/config/config.json").into(),
-            step: value("CELLAR_CG13_STEP", "/config/step.json").into(),
-            data: value("CELLAR_GROUP_DATA", "/data").into(),
+            config: value("CELLULE_GROUP_CONFIG", "/config/config.json").into(),
+            step: value("CELLULE_CG13_STEP", "/config/step.json").into(),
+            data: value("CELLULE_GROUP_DATA", "/data").into(),
         };
         ensure!(
             paths.config.is_absolute() && paths.step.is_absolute() && paths.data.is_absolute(),
@@ -125,7 +125,7 @@ impl Config {
             "isolated RustFS endpoint required"
         );
         ensure!(
-            config.prefix.starts_with("cellar-cg13-") && config.token.len() == 64,
+            config.prefix.starts_with("cellule-cg13-") && config.token.len() == 64,
             "isolated run required"
         );
         for peers in &config.peers {
@@ -403,7 +403,7 @@ pub(super) fn history_text(history: &GroupHistory) -> String {
 pub(super) fn journal(data: &std::path::Path, history: &GroupHistory) -> PathBuf {
     use sha2::Digest;
     let mut hash = sha2::Sha256::new();
-    hash.update(b"cellar-node-group-archive-journal-1");
+    hash.update(b"cellule-node-group-archive-journal-1");
     for bytes in [
         history.cluster.bytes(),
         history.namespace.bytes(),

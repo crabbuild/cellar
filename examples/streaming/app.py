@@ -1,11 +1,11 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """SSE progress, worker echo, and a hibernating cell with a durable frame count."""
 
 import json
 import re
 
-from cellar import Response, StreamingResponse, WebSocketResponse, sse_event
+from cellule import Response, StreamingResponse, WebSocketResponse, sse_event
 
 
 async def progress():

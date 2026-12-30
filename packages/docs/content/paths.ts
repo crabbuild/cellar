@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 import type { Section } from "../lib/model.ts";
 
 export const learningTasks: Record<string, string> = {
@@ -108,7 +108,7 @@ export const recipes: Record<string, [string, string, string]> = {
   ],
   "axum-counter": [
     "Shared registry|Register the counter handlers once.",
-    "HTTP host|Choose native Cellar ingress or the application-owned Axum router.",
+    "HTTP host|Choose native Cellule ingress or the application-owned Axum router.",
     "Counter|Both hosts call the same named cell and can expose the OpenAPI definition.",
   ],
   bindings: [

@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -6,9 +6,9 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import {
   eventWebSocket,
   websocketResponse,
-} from "../../packages/cellar-cloudflare/websocket.js";
-import { installSocketGlobals } from "../../packages/cellar-cloudflare/websocket-pair.js";
-import { containerPort } from "../../packages/cellar-cloudflare/port.js";
+} from "../../packages/cellule-cloudflare/websocket.js";
+import { installSocketGlobals } from "../../packages/cellule-cloudflare/websocket-pair.js";
+import { containerPort } from "../../packages/cellule-cloudflare/port.js";
 
 function fixture(maximum = 256) {
   const scope = new AsyncLocalStorage(),

@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -21,7 +21,7 @@ test("real published packages and upstream reference retain exact identities", a
 });
 
 test("source drift and fixture path escape refuse verification", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "cellar-sandbox-fixture-"));
+  const directory = await mkdtemp(join(tmpdir(), "cellule-sandbox-fixture-"));
   try {
     await writeFile(join(directory, "source.js"), "original");
     const files = [{ path: "source.js", sha256: digest("original") }];

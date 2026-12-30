@@ -1,11 +1,11 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Durable Python agent
 
 Run a [PydanticAI](https://ai.pydantic.dev/) agent that continues after a crash. A cell
 saves each model decision, tool result and file, and an alarm starts the next step.
 
-[Python guide](../../crates/cellar-python/README.md) · [Agent with sessions](../filesystem-agent/README.md) · [Vercel AI SDK agent](../vercel-agent/README.md) · [app.py](app.py)
+[Python guide](../../crates/cellule-python/README.md) · [Agent with sessions](../filesystem-agent/README.md) · [Vercel AI SDK agent](../vercel-agent/README.md) · [app.py](app.py)
 
 ```mermaid
 sequenceDiagram
@@ -35,10 +35,10 @@ export PYO3_PYTHON="$(command -v python3.14)"
 "$PYO3_PYTHON" -m venv examples/python-agent/.venv
 examples/python-agent/.venv/bin/python -m pip install --require-hashes \
   --only-binary :all: -r examples/python-agent/requirements.lock
-export CELLAR_PYTHON_SITE_PACKAGES="$(examples/python-agent/.venv/bin/python -c \
+export CELLULE_PYTHON_SITE_PACKAGES="$(examples/python-agent/.venv/bin/python -c \
   'import sysconfig; print(sysconfig.get_path("purelib"))')"
-export CELLAR_AGENT_MODEL=demo
-cargo run --locked -p cellar-main --bin cellar -- \
+export CELLULE_AGENT_MODEL=demo
+cargo run --locked -p cellule --bin cellule -- \
   dev examples/python-agent/project.json --no-watch
 ```
 
@@ -77,7 +77,7 @@ server again. The saved alarm finishes the task. Do not add `--clean`, which del
 ## Use a real model
 
 ```sh
-export CELLAR_AGENT_MODEL=gpt-4.1-mini
+export CELLULE_AGENT_MODEL=gpt-4.1-mini
 read -r -s OPENAI_API_KEY
 export OPENAI_API_KEY
 ```
@@ -95,7 +95,7 @@ acts, from [app.py](app.py):
 @agent.tool_plain
 async def save_note(text: Annotated[str, Field(min_length=1, max_length=1000)]) -> str:
     """Save a note in this agent's durable notebook."""
-    # No side effect here. Cellar commits the intent before executing it.
+    # No side effect here. Cellule commits the intent before executing it.
     raise CallDeferred
 ```
 
@@ -128,9 +128,9 @@ await ctx.storage.sync()
 Keep the variables from above:
 
 ```sh
-cargo build --locked -p cellar-main --bin cellar
-PYTHONPATH="$CELLAR_PYTHON_SITE_PACKAGES" "$PYO3_PYTHON" -B examples/python-agent/test_app.py
-python3 examples/python-agent/smoke.py --cellar target/debug/cellar
+cargo build --locked -p cellule --bin cellule
+PYTHONPATH="$CELLULE_PYTHON_SITE_PACKAGES" "$PYO3_PYTHON" -B examples/python-agent/test_app.py
+python3 examples/python-agent/smoke.py --cellule target/debug/cellule
 # PASS PydanticAI: deferred tools, durable restart, receipts, ...
 ```
 
@@ -143,7 +143,7 @@ This needs [`uv`](https://docs.astral.sh/uv/). It builds the executable with its
 CPython and wheels:
 
 ```sh
-export PY_ROOT="$HOME/Workspace/cellar-python"
+export PY_ROOT="$HOME/Workspace/cellule-python"
 mkdir -p "$PY_ROOT"
 python3 examples/python-agent/package.py --profile release \
   --prefix "$PY_ROOT/agent-env-v1" --output "$PY_ROOT/agent-v1"
@@ -154,7 +154,7 @@ how to publish and install it. This drill kills the packaged host during file wo
 erases its disk, and lets a new node finish the task:
 
 ```sh
-CELLAR_PYTHON_AGENT_PACKAGE="$PY_ROOT/agent-v1" cargo test --locked -p cellar-python \
+CELLULE_PYTHON_AGENT_PACKAGE="$PY_ROOT/agent-v1" cargo test --locked -p cellule-python \
   --features embed --test agent_filesystem -- --ignored --nocapture
 ```
 
@@ -168,4 +168,4 @@ CELLAR_PYTHON_AGENT_PACKAGE="$PY_ROOT/agent-v1" cargo test --locked -p cellar-py
 | Tools that change the cell | The `tools` phase in `DurableAgent.alarm` | Commit the effect, its receipt and the next alarm together |
 | Email, payments and other services | A phase of your own | Save the intent first, then send a stable idempotency key that the service accepts |
 | Access | The module's `fetch` | The example checks nobody. Verify the caller, and put the tenant in the agent name. |
-| Supervision | The module's `/health` route | Keep the [instance header](../../tools/python/README.md#process-supervision), or `cellar supervise` restarts a healthy host |
+| Supervision | The module's `/health` route | Keep the [instance header](../../tools/python/README.md#process-supervision), or `cellule supervise` restarts a healthy host |

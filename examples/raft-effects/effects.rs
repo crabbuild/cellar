@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Explicit producer lanes and a receiver transaction; no mutable Cell factory.
 use anyhow::{ensure, Result};
-use cellar::sdk::consensus::*;
+use cellule::sdk::consensus::*;
 use futures_util::future::BoxFuture;
 use std::sync::{Arc, RwLock};
 

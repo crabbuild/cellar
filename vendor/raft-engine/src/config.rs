@@ -123,7 +123,7 @@ pub struct Config {
     pub prefill_limit: Option<ReadableSize>,
 
     /// Length of the zero-filled files that existing log files may have been
-    /// made from (Cellar patch).
+    /// made from (Cellule patch).
     ///
     /// The newest file of a queue may then still hold zeros that were never
     /// written. When it has exactly this length and every byte after its last

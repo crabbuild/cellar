@@ -42,7 +42,7 @@ Each entry in the [bindings project](../../../../examples/bindings/project-rust.
 Run the Rust version from the repository root. Compare the [Rust](https://cellule.dev/docs/concepts/cells/#example-code-0), [Python](https://cellule.dev/docs/concepts/cells/#example-code-1) and [TypeScript](https://cellule.dev/docs/concepts/cells/#example-code-2) examples to see where each adapter validates names and resolves bindings.
 
 ```sh
-cargo run --locked -p cellar-main --bin cellar -- \
+cargo run --locked -p cellule --bin cellule -- \
   dev examples/bindings/project-rust.json --no-watch
 ```
 

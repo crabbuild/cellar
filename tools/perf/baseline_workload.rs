@@ -1,12 +1,12 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Fleet/bucket adapter for the same SQL workload. The application receipt is
 //! committed with the business mutation; the native host owns the output gate.
 use crate::reference_workload::{apply, Change, Sql, State, READ_SQL};
 use anyhow::{bail, ensure, Context as _, Result};
-use cellar::application::storage::SqlValue;
-use cellar::sdk::http::{Response, Url};
-use cellar::sdk::{
+use cellule::application::storage::SqlValue;
+use cellule::sdk::http::{Response, Url};
+use cellule::sdk::{
     Application, Cell, Context, HandlerFuture, Invocation, Output, Registry, Storage,
 };
 use serde::{Deserialize, Serialize};
@@ -114,7 +114,7 @@ impl Workload {
             (1..=4096).contains(&sequence),
             "baseline receipt bound: 4096 commands per cell"
         );
-        let now = cellar::asyncrt::wall_ms();
+        let now = cellule::asyncrt::wall_ms();
         ensure!(
             retry_until_ms > now && retry_until_ms <= now.saturating_add(300_000),
             "expired or excessive retry window"

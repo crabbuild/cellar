@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import {
   request,
@@ -8,7 +8,7 @@ import {
   type ContainerExecOutput,
   type ContainerReconciliation,
   type ContainerSnapshot,
-} from "../../packages/cellar-sdk/index.js";
+} from "../../packages/cellule-sdk/index.js";
 
 async function control(ctx: Context) {
   const container: Container = ctx.container;
@@ -159,13 +159,13 @@ async function control(ctx: Context) {
   await container.exec({ cmd: "tool --flag" });
   // @ts-expect-error Container bytes are typed, not silently coerced strings.
   await socket.write("hello");
-  // @ts-expect-error Use the Cellar option spelling, not Workers compatibility.
+  // @ts-expect-error Use the Cellule option spelling, not Workers compatibility.
   await container.start({ enableInternet: true });
 }
 void control;
 
 async function providerCapabilities(
-  context: import("../../packages/cellar-sdk/index.js").Context,
+  context: import("../../packages/cellule-sdk/index.js").Context,
 ) {
   const capabilities = await context.container.capabilities();
   const environment: "unspecified" | "linux" | "worker_isolate" =
@@ -181,7 +181,7 @@ void providerCapabilities;
 
 // Dynamic allocations keep a complete checkpoint and string integer identity.
 async function namedSandboxes(
-  ctx: import("../../packages/cellar-sdk/index.js").Context,
+  ctx: import("../../packages/cellule-sdk/index.js").Context,
 ) {
   const child = await ctx.sandboxes.start("build", "SANDBOXES");
   const generation: string = child.generation;

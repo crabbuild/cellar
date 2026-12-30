@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 // Each row gives one capability a navigable scope, a concrete decision and a failure boundary.
 export type Primitive = [
   slug: string,
@@ -401,9 +401,9 @@ export const primitives: Record<string, Primitive[]> = {
     [
       "values",
       "Native values and codecs",
-      "cellar::sdk::primitives",
+      "cellule::sdk::primitives",
       "webapi",
-      "reference/crates/cellar-native",
+      "reference/crates/cellule-native",
       "Move structured values between Rust adapters and encode them at the protocol boundary.",
       "A message crosses a runtime boundary. Check whether it contains only JSON values or also binary data and richer types.",
       "Choose the appropriate structured clone, JSON, encoding, compression or RPC codec. Validate decoded sizes and preserve typed errors.",
@@ -452,7 +452,7 @@ export const primitives: Record<string, Primitive[]> = {
       "Sandbox providers",
       "containers::BindingJournal",
       "sandbox",
-      "reference/crates/cellar-container",
+      "reference/crates/cellule-container",
       "Match a workload’s limits and required operations to a sandbox provider.",
       "A preview job needs a temporary filesystem and a listening port. List the required capabilities before selecting a provider.",
       "Match the required process, filesystem, volume, port and egress capabilities to a tested provider. Keep the host journal with its owner.",

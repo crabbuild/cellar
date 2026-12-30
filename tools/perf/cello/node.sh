@@ -1,5 +1,5 @@
 #!/bin/bash
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 # Runs only in a new, isolated guest. Both engines use the same per-trial bucket.
 set -euo pipefail
 # shellcheck source=/dev/null
@@ -18,7 +18,7 @@ case "$action" in
   stop)
     if [[ -s "$bucket.pid" ]]; then
       p=$(cat "$bucket.pid")
-      if [[ -r "/proc/$p/comm" ]] && grep -Eq '^(cello|cellar)$' "/proc/$p/comm"; then
+      if [[ -r "/proc/$p/comm" ]] && grep -Eq '^(cello|cellule)$' "/proc/$p/comm"; then
         kill -KILL "$p"
       fi
     fi
@@ -30,13 +30,13 @@ ip=$4
 transport=$5
 mkdir "$bucket"
 export RUST_LOG=warn
-export CELLAR_PERF_NODE="$node" CELLAR_PERF_DATA_DIR="$HOME/$bucket"
-export CELLAR_PERF_DURABILITY=fleet CELLAR_PERF_THREADS=2 CELLAR_PERF_REBALANCE=false
+export CELLULE_PERF_NODE="$node" CELLULE_PERF_DATA_DIR="$HOME/$bucket"
+export CELLULE_PERF_DURABILITY=fleet CELLULE_PERF_THREADS=2 CELLULE_PERF_REBALANCE=false
 export CELLO_NODE="$node" CELLO_WATCH="$HOME/$bucket" CELLO_DURABILITY=fleet
 export CELLO_TOKIO_THREADS=2 CELLO_REBALANCE_INTERVAL_MS=0 CELLO_MAX_RESIDENT_CELLS=256
 case "$transport" in
   http|stream)
-    export CELLAR_PERF_LOG_TRANSPORT="$transport" CELLO_LOG_TRANSPORT="$transport"
+    export CELLULE_PERF_LOG_TRANSPORT="$transport" CELLO_LOG_TRANSPORT="$transport"
     export CELLO_LOG_PIPELINE=4 CELLO_LOG_WINDOW=0 ;;
   default) ;;
   *) echo "invalid comparison transport" >&2; exit 2 ;;
@@ -46,13 +46,13 @@ if [[ $# -eq 6 ]]; then
     stream:1|stream:2|stream:4|stream:8) ;;
     *) echo "invalid paired stream depth" >&2; exit 2 ;;
   esac
-  export CELLAR_PERF_LOG_PIPELINE="$6" CELLO_LOG_PIPELINE="$6"
+  export CELLULE_PERF_LOG_PIPELINE="$6" CELLO_LOG_PIPELINE="$6"
   # Record only the launch settings. Cello has no native startup report.
   printf '%s %s\n' "$transport" "$6" > "$bucket.pipeline"
 fi
 echo $$ > "$bucket.pid"
 case "$action" in
-  baseline|candidate) cp "$action" cellar; engine=cellar ;;
+  baseline|candidate) cp "$action" cellule; engine=cellule ;;
   cello) engine=cello; bucket="s3://$bucket" ;;
   *) exit 1 ;;
 esac

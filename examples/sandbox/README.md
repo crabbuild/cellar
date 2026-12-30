@@ -1,10 +1,10 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Sandbox
 
 Run a tool inside a cell's container, and return its exit code and output.
 
-[Processes, ports and streams](../../crates/cellar-container/streams.md) · [Files](../../crates/cellar-container/files.md) · [Local engine guide](../../crates/cellar-container/docker.md)
+[Processes, ports and streams](../../crates/cellule-container/streams.md) · [Files](../../crates/cellule-container/files.md) · [Local engine guide](../../crates/cellule-container/docker.md)
 
 ```mermaid
 sequenceDiagram
@@ -23,7 +23,7 @@ This example uses the [native-container](../native-container/README.md) project.
 page covers Docker setup:
 
 ```sh
-cargo run -p cellar-main --bin cellar --locked -- \
+cargo run -p cellule --bin cellule --locked -- \
   dev examples/native-container/project.json
 ```
 
@@ -66,15 +66,15 @@ let output = container
 - `cmd` is a list of arguments, not a shell line. The command is fixed, so a caller
   cannot choose what runs.
 - `output` collects at most 4096 bytes, and fails if the tool writes more.
-- A nonzero `exit_code` is a normal result. An error means that Cellar does not know how
+- A nonzero `exit_code` is a normal result. An error means that Cellule does not know how
   the command ended, and it never runs the command again.
 
 ## Adapt it
 
 | To | Use |
 | --- | --- |
-| Follow a long command as it runs | `read_stdout` and `write` on the process, as [streams](../../crates/cellar-container/streams.md) shows |
-| Pass files in and out | `write_file` and `read_file`, from the [files guide](../../crates/cellar-container/files.md) |
-| Run code that you do not trust | The `runsc` runtime, and no internet access. Read the [security notes](../../crates/cellar-container/docker.md#security) first. |
-| Give each job its own sandbox | [Named sandboxes](../../crates/cellar-container/allocations.md) |
-| Write the cell in Python or TypeScript | `exec_output` or `execOutput`, from the [container guide](../../crates/cellar-container/README.md#use-it) |
+| Follow a long command as it runs | `read_stdout` and `write` on the process, as [streams](../../crates/cellule-container/streams.md) shows |
+| Pass files in and out | `write_file` and `read_file`, from the [files guide](../../crates/cellule-container/files.md) |
+| Run code that you do not trust | The `runsc` runtime, and no internet access. Read the [security notes](../../crates/cellule-container/docker.md#security) first. |
+| Give each job its own sandbox | [Named sandboxes](../../crates/cellule-container/allocations.md) |
+| Write the cell in Python or TypeScript | `exec_output` or `execOutput`, from the [container guide](../../crates/cellule-container/README.md#use-it) |

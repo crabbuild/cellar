@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Fleet control and recovery at scale
 
@@ -60,16 +60,16 @@ group, policy and physical evidence at admission.
 
 ## Decide when to repair
 
-The [detector](../../../crates/cellar/durability/raft/fleet_catalog/resources/execution/service/detection.rs)
+The [detector](../../../crates/cellule/durability/raft/fleet_catalog/resources/execution/service/detection.rs)
 schedules up to four active boots per round and reserves two slots for its sweep.
 Reuse the verified roster only for the same catalog, observer and node root. Inactive boots count toward the witness threshold.
 Age hints on the observer’s clock. They only prioritize probes. Isolation may need an extra round.
 
-The [worker](../../../crates/cellar/durability/raft/fleet_catalog/resources/execution/service/recovery.rs)
+The [worker](../../../crates/cellule/durability/raft/fleet_catalog/resources/execution/service/recovery.rs)
 requires one unavailable boot, three consecutive direct failures and no
 other fresh suspicion for new automatic isolation intent. Repeated direct failures
 on two active boots, or one alongside an isolation intent, raise a
-[catalog hold](../../../crates/cellar/durability/raft/fleet_catalog/automation_hold.rs).
+[catalog hold](../../../crates/cellule/durability/raft/fleet_catalog/automation_hold.rs).
 
 It blocks new automatic isolation, drains, maintenance and elective placement
 across controller restarts. Existing obligations continue. After
@@ -77,8 +77,8 @@ across controller restarts. Existing obligations continue. After
 five uninterrupted minutes of clean checks covering every active peer.
 A new overlap requires fresh review.
 
-- Above 64 enrollments, require [direct failures](../../../crates/cellar/durability/raft/fleet_catalog/resources/execution/service/witness.rs) from another active host and zone for 30 seconds after local grace. Smaller fleets can enable `FleetFailureRecoveryPlatform::require_cross_zone_witness`.
-- Set distinct zone labels. Upgrade controllers last. The [inspection RPC](../../../crates/cellar/durability/raft/node_inspection_transport.rs) binds both boots. Refusals, successful probes and gaps over five seconds break the streak.
+- Above 64 enrollments, require [direct failures](../../../crates/cellule/durability/raft/fleet_catalog/resources/execution/service/witness.rs) from another active host and zone for 30 seconds after local grace. Smaller fleets can enable `FleetFailureRecoveryPlatform::require_cross_zone_witness`.
+- Set distinct zone labels. Upgrade controllers last. The [inspection RPC](../../../crates/cellule/durability/raft/node_inspection_transport.rs) binds both boots. Refusals, successful probes and gaps over five seconds break the streak.
 - Check `witness_target`, `witness_boot`, `witness_failures` and `witness_age_ms`. [Discovery-only renewals](discovery-scale.md#protect-recovery-during-renewals) preserve probe authority. Existing isolation resumes from the catalog.
 
 Run observation and proposal automatically. Default to explicit operator
@@ -111,10 +111,10 @@ substitutes for the platform receipt.
 
 ## Finish removal with fresh evidence
 
-The [terminal pass](../../../crates/cellar/durability/raft/fleet_catalog/finalization/refresh.rs)
+The [terminal pass](../../../crates/cellule/durability/raft/fleet_catalog/finalization/refresh.rs)
 checks a pinned enrollment map and groups work across pages by physical host.
-Each [request](../../../crates/cellar/durability/raft/fleet_inspection_transport.rs) carries up to 32 checks for one boot.
-All 24,576 observations for 8,192 live groups must meet the [60-second limit](../../../crates/cellar/durability/raft/fleet_catalog/finalization/terminal.rs).
+Each [request](../../../crates/cellule/durability/raft/fleet_inspection_transport.rs) carries up to 32 checks for one boot.
+All 24,576 observations for 8,192 live groups must meet the [60-second limit](../../../crates/cellule/durability/raft/fleet_catalog/finalization/terminal.rs).
 Qualification at that load remains open.
 
 ### Separate durable preparation from the final check
@@ -143,8 +143,8 @@ Qualification at that load remains open.
 
 ### Bound the last pass
 
-The [scheduler](../../../crates/cellar/durability/raft/fleet_catalog/finalization/refresh.rs) allows eight concurrent single reads with 16 MiB of free control memory.
-With 1 GiB and 32 free request slots it allows 16 concurrent [batches](../../../crates/cellar/durability/raft/fleet_quorum_batch.rs)
+The [scheduler](../../../crates/cellule/durability/raft/fleet_catalog/finalization/refresh.rs) allows eight concurrent single reads with 16 MiB of free control memory.
+With 1 GiB and 32 free request slots it allows 16 concurrent [batches](../../../crates/cellule/durability/raft/fleet_quorum_batch.rs)
 of 32, one per physical host. Requests split at 128 KiB.
 Each row needs its own ReadIndex. Missing, repeated or mismatched results
 invalidate the batch.
@@ -166,7 +166,7 @@ Any future narrowing requires a separate proof covering every mutation path.
 
 Suppose A is isolated while repairing group A, B, C. B then loses its
 disk before a replacement becomes a voter. C alone cannot complete the move.
-[Failure isolation](../../../crates/cellar/durability/raft/fleet_catalog/failure_recovery.rs)
+[Failure isolation](../../../crates/cellule/durability/raft/fleet_catalog/failure_recovery.rs)
 requires terminal removal to clear the slot. For stable histories an operator
 can authorize a recovery child while keeping the original evacuation rooted.
 
@@ -184,9 +184,9 @@ stateDiagram-v2
 
 ### Keep one owner throughout
 
-Use [escalate_stable_recovery](../../../crates/cellar/fleet/management/raft/stable_recovery.rs)
+Use [escalate_stable_recovery](../../../crates/cellule/fleet/management/raft/stable_recovery.rs)
 with the evacuation ID, pinned directory and up to 64 affected groups. Require
-confirmed isolation and idle movement. [Retirement](../../../crates/cellar/durability/raft/fleet_catalog/managed_recovery_retirement.rs)
+confirmed isolation and idle movement. [Retirement](../../../crates/cellule/durability/raft/fleet_catalog/managed_recovery_retirement.rs)
 restores the same evacuation atomically. Check `resumed_evacuation` before continuing.
 Unsettled moves and joint changes remain blocked. The general incident design follows.
 
@@ -244,7 +244,7 @@ unaffected groups. Never add a force-release command or synthesize a quorum.
 
 | Concern | Existing source |
 | --- | --- |
-| Slot and permanent isolation | [disruption.rs](../../../crates/cellar/durability/raft/fleet_catalog/disruption.rs), [isolation.rs](../../../crates/cellar/durability/raft/fleet_catalog/isolation.rs) |
-| Admission and movement | [resources](../../../crates/cellar/durability/raft/fleet_catalog/resources/mod.rs), [membership](../../../crates/cellar/durability/raft/cell_groups/membership.rs) |
-| Inventory and terminal receipts | [inventory.rs](../../../crates/cellar/durability/raft/fleet_catalog/namespaces/inventory.rs), [receipts.rs](../../../crates/cellar/durability/raft/fleet_catalog/finalization/receipts.rs) |
-| Transition recovery | [transition_verify.rs](../../../crates/cellar/fleet/management/raft/transition_verify.rs) |
+| Slot and permanent isolation | [disruption.rs](../../../crates/cellule/durability/raft/fleet_catalog/disruption.rs), [isolation.rs](../../../crates/cellule/durability/raft/fleet_catalog/isolation.rs) |
+| Admission and movement | [resources](../../../crates/cellule/durability/raft/fleet_catalog/resources/mod.rs), [membership](../../../crates/cellule/durability/raft/cell_groups/membership.rs) |
+| Inventory and terminal receipts | [inventory.rs](../../../crates/cellule/durability/raft/fleet_catalog/namespaces/inventory.rs), [receipts.rs](../../../crates/cellule/durability/raft/fleet_catalog/finalization/receipts.rs) |
+| Transition recovery | [transition_verify.rs](../../../crates/cellule/fleet/management/raft/transition_verify.rs) |

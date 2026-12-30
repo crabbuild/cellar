@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import type { ReactNode } from "react"
 import { Link, useParams } from "react-router-dom"
@@ -441,7 +441,7 @@ function LeaseFleet({
           ) : (
             <Nothing
               title="No node observations"
-              description="Start a Cellar application with this fleet’s bucket. Its lease appears here when it is published."
+              description="Start a Cellule application with this fleet’s bucket. Its lease appears here when it is published."
               unread={nodes.warnings}
             />
           )}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Qualify shared-group archives, effects and managed requests against local RustFS.
 
@@ -473,7 +473,7 @@ SUITES = {
             "rustfs_node_axum_websocket_sessions_survive_leader_moves",
         ),
         "the V8 and Node Rooms over Axum on hosted shared RF3",
-        "Materialized Quorum through CellarService. Verify attachments, tags, auto-response "
+        "Materialized Quorum through CelluleService. Verify attachments, tags, auto-response "
         "renewals and dialed frames across a leader move. Stop the leader and check survival "
         "of the other owner's session, its peer's 1006 close callback, reconnect and typed "
         "polled refusal. Each runtime hosts its three voters in one process.",
@@ -495,7 +495,7 @@ SUITES = {
         "shared_websockets",
         ("rustfs_python_axum_websocket_sessions_survive_leader_moves",),
         "the CPython Room over Axum on hosted shared RF3",
-        "Materialized Quorum through CellarService. Verify attachments, tags, auto-response "
+        "Materialized Quorum through CelluleService. Verify attachments, tags, auto-response "
         "renewals and dialed frames across a leader move. Stop the leader and check survival "
         "of the other owner's session, its peer's 1006 close callback, reconnect and typed "
         "polled refusal. The voters share one host process.",
@@ -741,7 +741,7 @@ SUITES = {
         "Materialized Quorum. Check both committed writes, bridge admission release, "
         "retired-context refusal and a fresh same-cell call under the same owner and term. "
         "Each runtime hosts three voters in one process. Requires the built guest bundle "
-        "at CELLAR_PRIMITIVE_JAVASCRIPT_BUNDLE and a supported Node executable.",
+        "at CELLULE_PRIMITIVE_JAVASCRIPT_BUNDLE and a supported Node executable.",
     ),
     "javascript-filesystem-leader": (
         "shared_filesystem",
@@ -1376,29 +1376,29 @@ SUITES = {
 }
 
 # Suites whose fixture lives in a language adapter crate: its package and the
-# features its test target needs. Every other suite qualifies `cellar` itself.
+# features its test target needs. Every other suite qualifies `cellule` itself.
 ADAPTER_PACKAGES = {
-    "javascript-websockets": ("cellar-javascript", "embed,node"),
-    "javascript-axum-websockets": ("cellar-javascript", "embed,node"),
-    "python-websockets": ("cellar-python", "embed"),
-    "python-axum-websockets": ("cellar-python", "embed"),
-    "javascript-bindings": ("cellar-javascript", "embed,node"),
-    "python-bindings": ("cellar-python", "embed"),
-    "python-cron-leader": ("cellar-python", "embed"),
-    "python-alarm-leader": ("cellar-python", "embed"),
-    "python-filesystem-leader": ("cellar-python", "embed"),
-    "python-guest-deadline": ("cellar-python", "embed"),
-    "javascript-guest-deadline": ("cellar-javascript", "embed,node"),
-    "javascript-filesystem-leader": ("cellar-javascript", "embed,node"),
-    "javascript-queue-s3": ("cellar-javascript", "embed,node"),
-    "python-queue-s3": ("cellar-python", "embed"),
-    "python-named-service-cancellation": ("cellar-python", "embed"),
-    "javascript-named-service-cancellation": ("cellar-javascript", "embed,node"),
-    "javascript-typed-rpc": ("cellar-javascript", "embed,node"),
-    "python-typed-rpc": ("cellar-python", "embed"),
-    "python-dependent-typed-rpc": ("cellar-python", "embed"),
-    "javascript-dependent-typed-rpc": ("cellar-javascript", "embed,node"),
-    "javascript-dependent-typed-rpc-s3": ("cellar-javascript", "node"),
+    "javascript-websockets": ("cellule-javascript", "embed,node"),
+    "javascript-axum-websockets": ("cellule-javascript", "embed,node"),
+    "python-websockets": ("cellule-python", "embed"),
+    "python-axum-websockets": ("cellule-python", "embed"),
+    "javascript-bindings": ("cellule-javascript", "embed,node"),
+    "python-bindings": ("cellule-python", "embed"),
+    "python-cron-leader": ("cellule-python", "embed"),
+    "python-alarm-leader": ("cellule-python", "embed"),
+    "python-filesystem-leader": ("cellule-python", "embed"),
+    "python-guest-deadline": ("cellule-python", "embed"),
+    "javascript-guest-deadline": ("cellule-javascript", "embed,node"),
+    "javascript-filesystem-leader": ("cellule-javascript", "embed,node"),
+    "javascript-queue-s3": ("cellule-javascript", "embed,node"),
+    "python-queue-s3": ("cellule-python", "embed"),
+    "python-named-service-cancellation": ("cellule-python", "embed"),
+    "javascript-named-service-cancellation": ("cellule-javascript", "embed,node"),
+    "javascript-typed-rpc": ("cellule-javascript", "embed,node"),
+    "python-typed-rpc": ("cellule-python", "embed"),
+    "python-dependent-typed-rpc": ("cellule-python", "embed"),
+    "javascript-dependent-typed-rpc": ("cellule-javascript", "embed,node"),
+    "javascript-dependent-typed-rpc-s3": ("cellule-javascript", "node"),
 }
 
 ROUTING_SUITES = ("routing-range-repairs", "routing-authority", "routing-endpoint", "routing-advice", "routing-boot", "routing-removed", "routing-read-cohorts")
@@ -1659,14 +1659,14 @@ def sources(suite):
 def backend(root):
     record = json.loads((root / "environment.json").read_text())
     if (record["phase"] != "backend-ready"
-            or not re.fullmatch(r"cellar-multi-raft-[0-9a-f]{16}", record["owner"])
-            or not re.fullmatch(r"colima-cellar-multi-raft(?:-[a-z0-9-]+)?", record["context"])
+            or not re.fullmatch(r"cellule-multi-raft-[0-9a-f]{16}", record["owner"])
+            or not re.fullmatch(r"colima-cellule-multi-raft(?:-[a-z0-9-]+)?", record["context"])
             or not re.fullmatch(r"http://127\.0\.0\.1:[0-9]+", record["endpoint"])):
         raise ValueError("requires an owned, running loopback RustFS backend")
     docker = ["docker", "--context", record["context"]]
     actual = json.loads(command(docker + [
         "inspect", "--format",
-        '{"owner":{{json (index .Config.Labels "cellar.multi-raft.run")}},'
+        '{"owner":{{json (index .Config.Labels "cellule.multi-raft.run")}},'
         '"image":{{json .Image}},"running":{{json .State.Running}},'
         '"limits":{{json .HostConfig}},"ports":{{json .NetworkSettings.Ports}}}',
         record["container"],
@@ -1691,8 +1691,8 @@ def backend(root):
 
 def docker_configuration(profile, environment):
     """Bind physical execution to this run's selected private Engine, without pulling."""
-    socket = Path(environment.get("CELLAR_DOCKER_BACKEND_SOCKET", ""))
-    image = environment.get("CELLAR_DOCKER_BACKEND_IMAGE", "")
+    socket = Path(environment.get("CELLULE_DOCKER_BACKEND_SOCKET", ""))
+    image = environment.get("CELLULE_DOCKER_BACKEND_IMAGE", "")
     if not socket.is_absolute() or not socket.is_socket():
         raise RuntimeError("native Docker requires an explicit absolute Engine socket")
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
@@ -1785,17 +1785,17 @@ def main():
         env = dict(os.environ)
         # Avoid inheriting session credentials or arbitrary AWS endpoint overrides.
         for key in list(env):
-            if key.startswith(("AWS_", "CELLAR_CELL_GROUPS_RUSTFS_")):
+            if key.startswith(("AWS_", "CELLULE_CELL_GROUPS_RUSTFS_")):
                 del env[key]
         # The recorded Cargo CLI must be the one the operator fixture invokes.
-        env.pop("CELLAR_RAFT_OPERATOR_CLI", None)
+        env.pop("CELLULE_RAFT_OPERATOR_CLI", None)
         env.update(
             AWS_ACCESS_KEY_ID=credentials["RUSTFS_ACCESS_KEY"],
             AWS_SECRET_ACCESS_KEY=credentials["RUSTFS_SECRET_KEY"],
             AWS_EC2_METADATA_DISABLED="true",
-            CELLAR_CELL_GROUPS_RUSTFS_ENDPOINT=remote["endpoint"],
-            CELLAR_CELL_GROUPS_RUSTFS_BUCKET=bucket,
-            CELLAR_CELL_GROUPS_RUSTFS_PREFIX=prefix,
+            CELLULE_CELL_GROUPS_RUSTFS_ENDPOINT=remote["endpoint"],
+            CELLULE_CELL_GROUPS_RUSTFS_BUCKET=bucket,
+            CELLULE_CELL_GROUPS_RUSTFS_PREFIX=prefix,
             CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_TEST_DEBUG="0",
             CARGO_PROFILE_TEST_OPT_LEVEL="1",
             CARGO_PROFILE_TEST_DEBUG_ASSERTIONS="true",
@@ -1816,8 +1816,8 @@ def main():
         binaries = cargo_target_directory(env) / "debug"
         record["target_directory"] = str(binaries.parent)
         if docker_suite:
-            env.update(CELLAR_DOCKER_BACKEND_SOCKET=record["docker_backend"]["socket"],
-                       CELLAR_DOCKER_BACKEND_IMAGE=record["docker_backend"]["image"])
+            env.update(CELLULE_DOCKER_BACKEND_SOCKET=record["docker_backend"]["socket"],
+                       CELLULE_DOCKER_BACKEND_IMAGE=record["docker_backend"]["image"])
         if docker_suite or args.suite in ADAPTER_PACKAGES or args.suite in ("controller-provider", "named-bindings", "provider-journals", "binding-capacity", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "immutable-payloads", "queue-primitives", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "shared-tcp-sockets"):
             env.update(CARGO_PROFILE_TEST_OPT_LEVEL="1",
                        CARGO_PROFILE_TEST_DEBUG_ASSERTIONS="true",
@@ -1825,7 +1825,7 @@ def main():
             record["test_profile"] = {key: env[key] for key in (
                 "CARGO_PROFILE_TEST_OPT_LEVEL", "CARGO_PROFILE_TEST_DEBUG_ASSERTIONS",
                 "CARGO_PROFILE_TEST_OVERFLOW_CHECKS", "CARGO_PROFILE_TEST_DEBUG")}
-        package, features = ADAPTER_PACKAGES.get(args.suite, ("cellar-main", None))
+        package, features = ADAPTER_PACKAGES.get(args.suite, ("cellule", None))
         if args.suite in ("binding-settlement", "binding-settlement-output-loss"):
             features = "qualification-sql-reply-loss"
         cargo = ["cargo", "+1.98.1", "test", "-p", package,
@@ -1845,7 +1845,7 @@ def main():
                 # Standalone cases reuse deterministic catalog identities with
                 # different declared minima. They must not inherit each other's
                 # catalog, receipts or archive state within the same campaign.
-                env["CELLAR_CELL_GROUPS_RUSTFS_PREFIX"] = f"{prefix}/case-{number:02}"
+                env["CELLULE_CELL_GROUPS_RUSTFS_PREFIX"] = f"{prefix}/case-{number:02}"
             argv = cargo + [selection]
             if number and formal:
                 # Use the exact libtest selectors retained by plan.py. The
@@ -1889,7 +1889,7 @@ def main():
                                        "elapsed_seconds": round(time.monotonic() - started, 3),
                                        "output": log.name, "sha256": sha(log)})
             if isolated_cases:
-                record["commands"][-1]["store_prefix"] = env["CELLAR_CELL_GROUPS_RUSTFS_PREFIX"]
+                record["commands"][-1]["store_prefix"] = env["CELLULE_CELL_GROUPS_RUSTFS_PREFIX"]
             match = re.search(rf"Running [^\n]*\(([^\n)]+/{re.escape(target)}-[a-f0-9]+)\)", output)
             if match:
                 executable = Path(match[1])
@@ -1903,25 +1903,25 @@ def main():
                 "managed-ingress", "managed-lifecycle", "managed-foca-recovery", "ordinary-sql-bindings",
                 "ordinary-kv-bindings", "queue-primitives", *ROUTING_SUITES
             ) and result.returncode == 0:
-                current_cli = binaries / "cellar" if match else None
+                current_cli = binaries / "cellule" if match else None
                 if current_cli is None or not current_cli.is_file():
                     raise RuntimeError("missing managed operator CLI provenance")
                 cli_hash = sha(current_cli)
                 if operator_cli is None:
-                    operator_cli = out / "cellar"
+                    operator_cli = out / "cellule"
                     shutil.copy2(current_cli, operator_cli)
                     record["operator_cli"] = {"path": operator_cli.name, "sha256": cli_hash}
                 if cli_hash != record["operator_cli"]["sha256"] or sha(operator_cli) != cli_hash:
                     raise RuntimeError("managed operator CLI changed during qualification")
-                env["CELLAR_RAFT_OPERATOR_CLI"] = str(operator_cli)
+                env["CELLULE_RAFT_OPERATOR_CLI"] = str(operator_cli)
                 if args.suite == "ordinary-sql-bindings":
-                    env["CELLAR_CELL_GROUPS_SQL_CLI"] = str(operator_cli)
+                    env["CELLULE_CELL_GROUPS_SQL_CLI"] = str(operator_cli)
                 if args.suite == "queue-primitives":
-                    env["CELLAR_CELL_GROUPS_QUEUE_CLI"] = str(operator_cli)
+                    env["CELLULE_CELL_GROUPS_QUEUE_CLI"] = str(operator_cli)
                 if args.suite == "ordinary-kv-bindings":
-                    env["CELLAR_CELL_GROUPS_KV_CLI"] = str(operator_cli)
+                    env["CELLULE_CELL_GROUPS_KV_CLI"] = str(operator_cli)
             if args.suite in ("cg13-recovery", "managed-transition-disaster-closure", "managed-disaster-outbox", "managed-disaster-retry", "managed-foca-disaster"):
-                current_operator = binaries / "cellar-perf-cell-group" if match else None
+                current_operator = binaries / "cellule-perf-cell-group" if match else None
                 if current_operator is None or not current_operator.is_file():
                     raise RuntimeError("missing cold managed recovery operator provenance")
                 operator_hash = sha(current_operator)

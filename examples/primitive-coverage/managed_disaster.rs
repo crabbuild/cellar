@@ -1,20 +1,20 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Drive one selected stable history at a time. The launcher signs a distinct
 //! membership-bound challenge for every namespace sharing the lost cohort.
 use crate::configuration::{Config, Mode};
 use anyhow::{ensure, Context as _, Result};
-use cellar::fleet::management::*;
-use cellar::raft::hosting::{
+use cellule::fleet::management::*;
+use cellule::raft::hosting::{
     CellGroupControllerError, CellGroupPermanentFenceAuthority, CellGroupRecoveryPool,
     FleetRecoveryAttachRequest, RaftCellsOperator, RaftNamespaceRegistration, RouteEpoch,
     RuntimeError,
 };
-use cellar::sdk::{consensus::*, ExecutionDomain};
+use cellule::sdk::{consensus::*, ExecutionDomain};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 
-#[path = "../../crates/cellar/tests/support/cell_group_archive_verifier.rs"]
+#[path = "../../crates/cellule/tests/support/cell_group_archive_verifier.rs"]
 mod verifier;
 
 const BUDGET: Duration = Duration::from_secs(12);

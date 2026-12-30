@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Independent controller model of the native shared-range population."""
 import hashlib
@@ -7,7 +7,7 @@ from functools import lru_cache
 DEFAULT_OCCUPANCY = 32
 MAX_OCCUPANCY = 1_000
 NAMESPACE = bytes([2] * 16)
-DOMAIN = b'cellar-cell-route-1\0'
+DOMAIN = b'cellule-cell-route-1\0'
 
 
 def require(condition, message):

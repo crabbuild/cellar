@@ -1,5 +1,5 @@
 {
-  "name": "@cellar/rpc-tools",
+  "name": "@cellule/rpc-tools",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -13,7 +13,7 @@
     "@bufbuild/protobuf": "2.16.0",
     "@bufbuild/protoc-gen-es": "2.16.0",
     "@bufbuild/protoplugin": "2.16.0",
-    "@cellar/sdk": "file:../../packages/cellar-sdk",
+    "@cellule/sdk": "file:../../packages/cellule-sdk",
     "abort-controller": "3.0.0",
     "typescript": "7.0.2",
     "typescript-transpile": "npm:typescript@5.4.5"

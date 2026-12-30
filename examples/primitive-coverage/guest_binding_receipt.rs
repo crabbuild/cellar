@@ -1,10 +1,10 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Exact receipt identities and lookups for the package's sequential named calls.
 use crate::configuration::{cluster, Namespace, TIMEOUT};
 use anyhow::{ensure, Context as _, Result};
-use cellar::raft::verification::cell_groups::cell_image_history_digest;
-use cellar::{
+use cellule::raft::verification::cell_groups::cell_image_history_digest;
+use cellule::{
     application::{decode_rpc_result, encode_rpc},
     engine_api::RpcData,
     sdk::consensus::{
@@ -12,14 +12,14 @@ use cellar::{
         CommandFailure, CommandId, Durability, QueryOptions, RaftCells,
     },
 };
-use cellar_native::clone::StructuredValue;
+use cellule_native::clone::StructuredValue;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 pub(super) fn first_lane(source: &CellHistory, sequence: u64) -> Result<CommandId> {
     let mut identity = Sha256::new();
-    identity.update(b"cellar-native-binding-client-1");
+    identity.update(b"cellule-native-binding-client-1");
     identity.update(cell_image_history_digest(source));
     identity.update(0_u64.to_be_bytes());
     let mut client: [u8; 16] = identity.finalize()[..16].try_into()?;

@@ -1,12 +1,12 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import assert from "node:assert/strict";
 import test from "node:test";
 import { create, fromBinary, toBinary } from "@bufbuild/protobuf";
 import { configureTextEncoding } from "@bufbuild/protobuf/wire";
-import { createCodec } from "../../packages/cellar-sdk/rpc/codec.js";
+import { createCodec } from "../../packages/cellule-sdk/rpc/codec.js";
 import { AllTypesSchema } from "./fixtures/profile-generated/javascript/profile_pb.js";
-import { ProfileRegistration } from "./fixtures/profile-generated/javascript/profile_cellar.js";
+import { ProfileRegistration } from "./fixtures/profile-generated/javascript/profile_cellule.js";
 
 const codec = createCodec({create, fromBinary, toBinary, configureTextEncoding});
 
@@ -41,7 +41,7 @@ test("non-finite protobuf floats and nested messages keep their actual values", 
 });
 
 test("generated services handle Empty and imported well-known message schemas", () => {
-  const ping = ProfileRegistration.methods["cellar.rpc.conformance.v1.Profile/Ping"];
+  const ping = ProfileRegistration.methods["cellule.rpc.conformance.v1.Profile/Ping"];
   assert.equal(ping.input, "google.protobuf.Empty");
   assert.deepEqual(ping.encodeRequest({}), new Uint8Array());
   assert.equal(ping.decodeResponse(new Uint8Array()).$typeName, "google.protobuf.Empty");

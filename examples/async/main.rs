@@ -1,7 +1,7 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use crate::support;
-use cellar::sdk::{Cell, Context, HandlerFuture, Invocation, Output};
+use cellule::sdk::{Cell, Context, HandlerFuture, Invocation, Output};
 use std::{sync::Arc, time::Duration};
 
 pub struct Background;
@@ -18,7 +18,7 @@ impl Cell for Background {
                 // Event-owned work is included in graceful drain, but is not a durable job.
                 let background = context.clone();
                 context.wait_until(async move {
-                    cellar::asyncrt::sleep(Duration::from_millis(100)).await;
+                    cellule::asyncrt::sleep(Duration::from_millis(100)).await;
                     let storage = background.storage()?;
                     let count = storage
                         .get_json("completed")?

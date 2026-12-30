@@ -1,10 +1,10 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import * as module from "./celld/container/index.js";
 import {
   workersApplication,
   durableObjectNamespace,
-} from "../../../../packages/cellar-cloudflare/index.js";
+} from "../../../../packages/cellule-cloudflare/index.js";
 
 const app = workersApplication(module, {
   namespaces: { MY_CONTAINER: "MyContainer" },

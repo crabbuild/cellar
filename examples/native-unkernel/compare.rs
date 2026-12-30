@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Paired offline workloads. See tools/qualification/unkernel/compare.py.
 // Match the host while proving Send and Sync for the comparison cell.
@@ -8,8 +8,8 @@ mod host;
 
 use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use cellar::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
-use cellar_container::{
+use cellule::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
+use cellule_container::{
     unkernel::{CheckpointPublication, Config, Image, Job, Unkernel},
     Adapter, Limits, Operation, Ownership,
 };
@@ -49,7 +49,7 @@ impl Progress {
         *self = Self {
             round,
             phase,
-            since: cellar::asyncrt::instant(),
+            since: cellule::asyncrt::instant(),
         };
     }
 }
@@ -79,12 +79,12 @@ impl Comparison {
         for round in 0..=self.rounds {
             let bytes = payload(self.transfer_bytes, round);
             self.progress.lock().unwrap().enter(round, "shared write");
-            let start = cellar::asyncrt::instant();
+            let start = cellule::asyncrt::instant();
             live.write_shared_file_at(ctx, "transfer", 0, &bytes)
                 .await?;
             let upload = start.elapsed().as_micros();
             self.progress.lock().unwrap().enter(round, "shared read");
-            let start = cellar::asyncrt::instant();
+            let start = cellule::asyncrt::instant();
             let copy = live
                 .read_shared_file_at(ctx, "transfer", 0, bytes.len())
                 .await?;
@@ -133,7 +133,7 @@ fn publication(p: CheckpointPublication) -> serde_json::Value {
     })
 }
 
-fn check(out: cellar::sdk::containers::ExecOutput, expected: &[u8]) -> Result<()> {
+fn check(out: cellule::sdk::containers::ExecOutput, expected: &[u8]) -> Result<()> {
     ensure!(
         out.exit_code == 0 && out.stdout == expected && out.stderr.is_empty(),
         "unexpected guest response {out:?}"
@@ -206,13 +206,13 @@ impl Cell for Comparison {
             };
             for round in 1..=self.rounds {
                 progress(round, "warm uname");
-                let start = cellar::asyncrt::instant();
+                let start = cellule::asyncrt::instant();
                 let result = call(Operation::ExecOutput, command.clone()).await?;
                 let uname = start.elapsed().as_micros();
                 record("uname");
                 ensure!(result == json!({"stdout":"TGludXgK","stderr":"","exit_code":0}));
                 progress(round, "shell loop");
-                let start = cellar::asyncrt::instant();
+                let start = cellule::asyncrt::instant();
                 let result = call(Operation::ExecOutput, arithmetic.clone()).await?;
                 let shell = start.elapsed().as_micros();
                 record("shell");
@@ -225,7 +225,7 @@ impl Cell for Comparison {
                 {
                     progress(round, name);
                     let command = json!({"options":{"cmd":["sh","-ec",script]},"max_bytes":64});
-                    let start = cellar::asyncrt::instant();
+                    let start = cellule::asyncrt::instant();
                     let out = call(Operation::ExecOutput, command).await?;
                     *time = start.elapsed().as_micros();
                     record(name);
@@ -242,7 +242,7 @@ impl Cell for Comparison {
                 // and text conversion. Include the public adapter's codec.
                 let payload = payload(self.transfer_bytes, round);
                 progress(round, "upload");
-                let start = cellar::asyncrt::instant();
+                let start = cellule::asyncrt::instant();
                 let input =
                     json!({"path":"/tmp/transfer","mode":384,"data":STANDARD.encode(&payload)});
                 let result = call(Operation::WriteFile, input).await?;
@@ -250,7 +250,7 @@ impl Cell for Comparison {
                 record("upload");
                 ensure!(result.is_null(), "unexpected upload response");
                 progress(round, "download");
-                let start = cellar::asyncrt::instant();
+                let start = cellule::asyncrt::instant();
                 let input = json!({"path":"/tmp/transfer","max_bytes":payload.len()});
                 let result = call(Operation::ReadFile, input).await?;
                 let data = STANDARD.decode(result.as_str().context("missing downloaded file")?)?;
@@ -274,11 +274,11 @@ impl Cell for Comparison {
                 for round in 1..=self.rounds {
                     let payload = payload(self.transfer_bytes, round);
                     progress(round, "native upload");
-                    let start = cellar::asyncrt::instant();
+                    let start = cellule::asyncrt::instant();
                     live.write_file(&ctx, "/tmp/transfer", &payload).await?;
                     let upload = start.elapsed().as_micros();
                     progress(round, "native download");
-                    let start = cellar::asyncrt::instant();
+                    let start = cellule::asyncrt::instant();
                     let data = live.read_file(&ctx, "/tmp/transfer", payload.len()).await?;
                     let download = start.elapsed().as_micros();
                     ensure!(data == payload, "native transfer mismatch");
@@ -302,7 +302,7 @@ impl Cell for Comparison {
             {
                 let round = samples.len() + 1;
                 progress(round, "restore prepared guest");
-                let start = cellar::asyncrt::instant();
+                let start = cellule::asyncrt::instant();
                 check(
                     self.runtime
                         .run_prepared(&ctx, &template, Job::new(["uname", "-s"]))
@@ -311,7 +311,7 @@ impl Cell for Comparison {
                 )?;
                 let prepared = start.elapsed().as_micros();
                 progress(round, "fork child and commit");
-                let start = cellar::asyncrt::instant();
+                let start = cellule::asyncrt::instant();
                 let mut child = parent.fork(&ctx, "child").await?;
                 let handle = start.elapsed().as_micros();
                 check(
@@ -328,7 +328,7 @@ impl Cell for Comparison {
                 child.hibernate(&ctx).await?;
                 drop(child);
                 progress(round, "reopen child and commit");
-                let start = cellar::asyncrt::instant();
+                let start = cellule::asyncrt::instant();
                 let mut saved = self.runtime.workspace(&ctx, "child").await?;
                 check(saved.run(&ctx, shell("cat /tmp/id")).await?, b"child\n")?;
                 let restore_commit = start.elapsed().as_micros();
@@ -528,7 +528,7 @@ fn main() -> Result<()> {
     } else {
         result["samples"].clone()
     };
-    cellar::cli_output::Output::new(cellar::cli_output::Format::Text)
+    cellule::cli_output::Output::new(cellule::cli_output::Format::Text)
         .line(format_args!("{result}"))?;
     Ok(())
 }

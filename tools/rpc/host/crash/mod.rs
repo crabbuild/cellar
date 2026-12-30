@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Abrupt process-loss qualification, separate from graceful fleet handoff.
 mod evidence;
@@ -10,7 +10,7 @@ pub(crate) mod sqlite;
 pub use gate::{Counter, Gate, Point};
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::{bucket::Bucket, sdk::ShutdownMode};
+use cellule::{bucket::Bucket, sdk::ShutdownMode};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
@@ -97,8 +97,8 @@ async fn recovered_read(client: &reqwest::Client, base: &str, target: &str) -> R
             ensure!(
                 status.is_server_error()
                     && [
-                        "Cellar RPC Unavailable (Unknown)",
-                        "Cellar RPC DeadlineExceeded (Unknown)"
+                        "Cellule RPC Unavailable (Unknown)",
+                        "Cellule RPC DeadlineExceeded (Unknown)"
                     ]
                     .iter()
                     .any(|message| body.contains(message)),

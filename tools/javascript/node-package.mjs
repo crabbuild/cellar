@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 // Stage a target-specific, relocatable directory with the real Node runtime,
-// native Cellar host, emitted modules, and installed npm dependencies.
+// native Cellule host, emitted modules, and installed npm dependencies.
 import {
   cp,
   mkdir,
@@ -59,7 +59,7 @@ export async function pack(
     await mkdir(join(stage, "bin"));
     await mkdir(join(stage, "app"));
     if (!runtimeOnly)
-      await cp(resolve(base, config.host), join(stage, "bin", "cellar-host"), {
+      await cp(resolve(base, config.host), join(stage, "bin", "cellule-host"), {
         dereference: true,
       });
     const node = config.node ? resolve(base, config.node) : process.execPath;
@@ -87,7 +87,7 @@ export async function pack(
     if (!runtimeOnly)
       await writeFile(
         join(stage, "launch.sh"),
-        `#!/bin/sh\nset -eu\nROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\nunset NODE_OPTIONS NODE_PATH\n"$ROOT/bin/node" "$ROOT/verify.mjs"\nexport CELLAR_NODE_EXECUTABLE="$ROOT/bin/node"\nexport CELLAR_NODE_ENTRY="$ROOT/app/"${shellEntry}\nexec "$ROOT/bin/cellar-host" "$@"\n`,
+        `#!/bin/sh\nset -eu\nROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\nunset NODE_OPTIONS NODE_PATH\n"$ROOT/bin/node" "$ROOT/verify.mjs"\nexport CELLULE_NODE_EXECUTABLE="$ROOT/bin/node"\nexport CELLULE_NODE_ENTRY="$ROOT/app/"${shellEntry}\nexec "$ROOT/bin/cellule-host" "$@"\n`,
       );
     if (!runtimeOnly) await chmod(join(stage, "launch.sh"), 0o755);
     const files = {};
@@ -113,7 +113,7 @@ export async function pack(
     await walk(stage);
     const manifest = {
       format: 1,
-      kind: "cellar-node-directory",
+      kind: "cellule-node-directory",
       platform: process.platform,
       arch: process.arch,
       node: process.versions.node,

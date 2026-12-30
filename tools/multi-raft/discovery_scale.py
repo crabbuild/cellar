@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Run the local discovery, placement and managed quorum checks in sequence."""
 
@@ -158,14 +158,14 @@ def main():
     parser.add_argument("--extended-loopback", action="store_true",
                         help="include catalog trials and 10,001 TLS listeners on a dedicated host")
     args = parser.parse_args()
-    library = ("cellar-main", "--lib")
-    run(("cellar-logic", "--test", "raft_fleet_topology"), PLACEMENT)
-    run(("cellar-main", "--test", "native_raft_fleet_catalog"), PARTITION_POLICY)
+    library = ("cellule", "--lib")
+    run(("cellule-logic", "--test", "raft_fleet_topology"), PLACEMENT)
+    run(("cellule", "--test", "native_raft_fleet_catalog"), PARTITION_POLICY)
     run(library, LIBRARY)
     run(library, SCALE, ignored=True)
-    run(("cellar-main", "--test", "native_cell_groups_managed"), MANAGED)
-    run(("cellar-main", "--test", "native_cell_groups_transitions"), TRANSITIONS)
-    run(("cellar-main", "--test", "native_cell_groups_disaster"), DISASTER)
+    run(("cellule", "--test", "native_cell_groups_managed"), MANAGED)
+    run(("cellule", "--test", "native_cell_groups_transitions"), TRANSITIONS)
+    run(("cellule", "--test", "native_cell_groups_disaster"), DISASTER)
     if args.reservations or args.loopback or args.extended_loopback:
         run(library, RESERVATIONS, ignored=True)
         run(library, SERVICE_BINDINGS, ignored=True)

@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Actual assignment boundary used by the managed voter process adapter."""
 from pathlib import Path
@@ -80,9 +80,9 @@ class ManagedVoterTests(unittest.TestCase):
         self.assertEqual(caught.exception.status, 503)
         self.assertEqual(self.voter.client.open.call_count, 1)
         wire = self.voter.client.open.call_args.args[0]
-        self.assertEqual(wire.get_header('X-cellar-node'), identity(4)['node'])
-        self.assertEqual(wire.get_header('X-cellar-disk'), identity(4)['disk'])
-        self.assertEqual(wire.get_header('X-cellar-process'), word(81))
+        self.assertEqual(wire.get_header('X-cellule-node'), identity(4)['node'])
+        self.assertEqual(wire.get_header('X-cellule-disk'), identity(4)['disk'])
+        self.assertEqual(wire.get_header('X-cellule-process'), word(81))
 
     def test_child_activation_assignment_survives_a_lost_reply(self):
         request={'group_id':word(12),'incarnation_id':word(13),'request_id':word(70)}

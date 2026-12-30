@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Exercise a restored FastAPI executable with empty-environment native hosts."""
 import argparse
@@ -24,20 +24,20 @@ def host(executable, store, work, name):
     with log.open("wb") as output:
         child = subprocess.Popen([str(executable), "--no-control-plane", "--listen", "127.0.0.1:0",
                                   "--internal-listen", "127.0.0.1:0"], stdout=output, stderr=output,
-            env={"CELLAR_NATIVE_FLEET": "1", "CELLAR_INTERNAL_DEV_STORE": str(store),
-                 "CELLAR_BUCKET": "cellar-dev", "CELLAR_NODE": "fastapi-example",
-                 "CELLAR_TEST_DATA_DIR": str(work / "node"), "CELLAR_TOKIO_THREADS": "2",
-                 "CELLAR_PLACEMENT_WEIGHT": "1", "CELLAR_REBALANCE_INTERVAL_MS": "0",
-                 "CELLAR_DURABILITY": "bucket", "CELLAR_SHUTDOWN_TOTAL_MS": "8000",
-                 "CELLAR_SHUTDOWN_REPORT_JSON": "1"})
+            env={"CELLULE_NATIVE_FLEET": "1", "CELLULE_INTERNAL_DEV_STORE": str(store),
+                 "CELLULE_BUCKET": "cellule-dev", "CELLULE_NODE": "fastapi-example",
+                 "CELLULE_TEST_DATA_DIR": str(work / "node"), "CELLULE_TOKIO_THREADS": "2",
+                 "CELLULE_PLACEMENT_WEIGHT": "1", "CELLULE_REBALANCE_INTERVAL_MS": "0",
+                 "CELLULE_DURABILITY": "bucket", "CELLULE_SHUTDOWN_TOTAL_MS": "8000",
+                 "CELLULE_SHUTDOWN_REPORT_JSON": "1"})
         try:
             deadline = time.monotonic() + 30
             while True:
                 text = log.read_text(errors="replace")
                 addresses = {}
                 for line in text.splitlines():
-                    for key, prefix in [("origin", "cellar listening on "),
-                                        ("internal", "cellar internal listening on ")]:
+                    for key, prefix in [("origin", "cellule listening on "),
+                                        ("internal", "cellule internal listening on ")]:
                         if line.startswith(prefix):
                             addresses[key] = "http://" + line.removeprefix(prefix).split()[0]
                 if len(addresses) == 2:
@@ -87,7 +87,7 @@ def main():
         if args.expect_free_threaded:
             assert not health["gil_enabled"], health
         schema = request(origin, "/openapi.json")
-        assert schema["info"]["title"] == "Cellar Orders"
+        assert schema["info"]["title"] == "Cellule Orders"
         assert "post" in schema["paths"]["/orders/{order_id}"]
         assert b"swagger-ui" in request(origin, "/docs")
         request(origin, "/orders/missing", status=404)

@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use std::{collections::BTreeSet, path::Path};
 
@@ -36,10 +36,10 @@ mod tests {
     fn leaf_with_test_only_directory_is_rejected() {
         assert_eq!(
             conflicts(&[
-                "crates/cellar/node/driver.rs",
-                "crates/cellar/node/driver/tests.rs"
+                "crates/cellule/node/driver.rs",
+                "crates/cellule/node/driver/tests.rs"
             ]),
-            ["crates/cellar/node/driver.rs"]
+            ["crates/cellule/node/driver.rs"]
         );
     }
 

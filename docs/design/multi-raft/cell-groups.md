@@ -1,10 +1,10 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Cell groups
 
 Purpose: Let many small databases share one Raft log, one leader and one set of voters.
 
-Status: **Experimental** · [Usage](README.md#write-a-replicated-class) · [Example](../../../examples/raft-counter/README.md) · [Code](../../../crates/cellar/durability/raft/cell_groups/README.md)
+Status: **Experimental** · [Usage](README.md#write-a-replicated-class) · [Example](../../../examples/raft-counter/README.md) · [Code](../../../crates/cellule/durability/raft/cell_groups/README.md)
 
 A Raft group costs elections, heartbeats and a log on three disks, however little it
 stores. A **cell group** spreads that cost over many cells, and each node hosts many
@@ -112,7 +112,7 @@ stateDiagram-v2
 - After the seal there is no way back. A crashed operation continues from its record.
 - Cells keep their data, receipts, versions and version tokens.
 
-With a fleet catalog, `RaftHostOptions::automatic_partitions` lets Cellar split groups
+With a fleet catalog, `RaftHostOptions::automatic_partitions` lets Cellule split groups
 that are too large, too busy, or dominated by one cell, and merge small ones. You can
 also [run the steps yourself](fleet-operations.md#create-split-or-merge-groups).
 
@@ -170,10 +170,10 @@ stop talking, keep all data on disk, and wake on the next request.
 
 | Concern | Source |
 | --- | --- |
-| Pure rules for cells, ranges and consensus | [cell_group.rs](../../../crates/cellar-logic/cell_group.rs), [consensus.rs](../../../crates/cellar-logic/consensus.rs) |
-| When to split or merge | [cell_group_placement.rs](../../../crates/cellar-logic/cell_group_placement.rs) |
-| One group's state machine | [owner.rs](../../../crates/cellar/durability/raft/cell_groups/owner.rs) |
-| All groups of a node | [runtime](../../../crates/cellar/durability/raft/cell_groups/runtime/mod.rs) |
-| Routing, commands and queries | [dispatch](../../../crates/cellar/durability/raft/cell_groups/dispatch/mod.rs), [directory](../../../crates/cellar/durability/raft/cell_groups/directory/mod.rs) |
-| Voter changes | [membership.rs](../../../crates/cellar/application/consensus/group_client/membership.rs) |
-| Host options | [host.rs](../../../crates/cellar/durability/raft/host.rs), [options.rs](../../../crates/cellar/durability/raft/options.rs) |
+| Pure rules for cells, ranges and consensus | [cell_group.rs](../../../crates/cellule-logic/cell_group.rs), [consensus.rs](../../../crates/cellule-logic/consensus.rs) |
+| When to split or merge | [cell_group_placement.rs](../../../crates/cellule-logic/cell_group_placement.rs) |
+| One group's state machine | [owner.rs](../../../crates/cellule/durability/raft/cell_groups/owner.rs) |
+| All groups of a node | [runtime](../../../crates/cellule/durability/raft/cell_groups/runtime/mod.rs) |
+| Routing, commands and queries | [dispatch](../../../crates/cellule/durability/raft/cell_groups/dispatch/mod.rs), [directory](../../../crates/cellule/durability/raft/cell_groups/directory/mod.rs) |
+| Voter changes | [membership.rs](../../../crates/cellule/application/consensus/group_client/membership.rs) |
+| Host options | [host.rs](../../../crates/cellule/durability/raft/host.rs), [options.rs](../../../crates/cellule/durability/raft/options.rs) |

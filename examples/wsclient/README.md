@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # WebSocket client
 
@@ -7,7 +7,7 @@ Open a WebSocket from a handler, to one of your own cells or to another server.
 ## Run it
 
 ```sh
-cargo run -p cellar-main --bin cellar --locked -- \
+cargo run -p cellule --bin cellule --locked -- \
   dev examples/wsclient/project.json
 ```
 
@@ -28,7 +28,7 @@ To dial another server, stop the example and start the
 
 ```sh
 echo 'WEBSOCKET_PEER=ws://127.0.0.1:9876/rooms/outbound' > examples/wsclient/.dev.vars
-cargo run -p cellar-main --bin cellar --locked -- \
+cargo run -p cellule --bin cellule --locked -- \
   dev examples/wsclient/project.json --port 9877
 ```
 

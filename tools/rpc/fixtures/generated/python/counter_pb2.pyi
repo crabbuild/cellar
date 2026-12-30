@@ -1,6 +1,6 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-import builtins as _cellar_rpc_builtins
+import builtins as _cellule_rpc_builtins
 
 from google.protobuf import descriptor as _descriptor
 from google.protobuf import message as _message
@@ -25,7 +25,7 @@ class IncrementResponse(_message.Message):
     count: Count
     out_of_range: OutOfRange
     operation_conflict: OperationConflict
-    def __init__(self, count: _Optional[_Union[Count, _Mapping[_cellar_rpc_builtins.str, _cellar_rpc_builtins.object]]] = ..., out_of_range: _Optional[_Union[OutOfRange, _Mapping[_cellar_rpc_builtins.str, _cellar_rpc_builtins.object]]] = ..., operation_conflict: _Optional[_Union[OperationConflict, _Mapping[_cellar_rpc_builtins.str, _cellar_rpc_builtins.object]]] = ...) -> None: ...
+    def __init__(self, count: _Optional[_Union[Count, _Mapping[_cellule_rpc_builtins.str, _cellule_rpc_builtins.object]]] = ..., out_of_range: _Optional[_Union[OutOfRange, _Mapping[_cellule_rpc_builtins.str, _cellule_rpc_builtins.object]]] = ..., operation_conflict: _Optional[_Union[OperationConflict, _Mapping[_cellule_rpc_builtins.str, _cellule_rpc_builtins.object]]] = ...) -> None: ...
 
 class Count(_message.Message):
     __slots__ = ("value",)
@@ -51,4 +51,4 @@ class GetCountResponse(_message.Message):
     __slots__ = ("count",)
     COUNT_FIELD_NUMBER: _ClassVar[int]
     count: Count
-    def __init__(self, count: _Optional[_Union[Count, _Mapping[_cellar_rpc_builtins.str, _cellar_rpc_builtins.object]]] = ...) -> None: ...
+    def __init__(self, count: _Optional[_Union[Count, _Mapping[_cellule_rpc_builtins.str, _cellule_rpc_builtins.object]]] = ...) -> None: ...

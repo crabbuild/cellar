@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Operate a fleet
 
@@ -16,23 +16,23 @@ the node without a credential.
 ## Start a node
 
 ```sh
-CELLAR_NODE=node-a CELLAR_SHUTDOWN_REPORT_JSON=1 ./my-app \
+CELLULE_NODE=node-a CELLULE_SHUTDOWN_REPORT_JSON=1 ./my-app \
   --bucket s3://cells/production \
-  --data-dir /var/lib/cellar \
+  --data-dir /var/lib/cellule \
   --listen 0.0.0.0:8080 \
   --internal-listen 10.0.1.11:8081 \
   --advertise 10.0.1.11:8081
 ```
 
 ```text
-cellar listening on 0.0.0.0:8080 (ownership=s3)
-cellar internal listening on 10.0.1.11:8081 (advertise=10.0.1.11:8081)
+cellule listening on 0.0.0.0:8080 (ownership=s3)
+cellule internal listening on 10.0.1.11:8081 (advertise=10.0.1.11:8081)
 ```
 
 Run the executable under a process supervisor such as systemd or your container
 platform, with these two settings:
 
-- **Stop grace:** longer than `CELLAR_SHUTDOWN_TOTAL_MS`. A shorter grace kills the
+- **Stop grace:** longer than `CELLULE_SHUTDOWN_TOTAL_MS`. A shorter grace kills the
   node in the middle of a drain.
 - **Restart policy:** restart on failure, with the same node name and data
   directory.
@@ -45,7 +45,7 @@ error can destroy the only copy of a recent write. See
 ## Check readiness
 
 ```sh
-curl -i http://10.0.1.11:8080/.well-known/cellar/health
+curl -i http://10.0.1.11:8080/.well-known/cellule/health
 ```
 
 | Reply | Meaning |
@@ -87,7 +87,7 @@ While it drains, the node answers new public requests with 503, `Retry-After` an
 
 ## Read the shutdown report
 
-With `CELLAR_SHUTDOWN_REPORT_JSON=1`, the node prints one JSON line before it exits:
+With `CELLULE_SHUTDOWN_REPORT_JSON=1`, the node prints one JSON line before it exits:
 
 ```json
 {
@@ -121,7 +121,7 @@ jq -e '.outcome == "stopped"
 Exit status 0 is not enough: an incomplete drain also exits with 0. An incomplete
 stop loses no acknowledged write, but other nodes must first wait for the lease to
 expire and recover the log. An embedded host reads the same facts from
-[`ShutdownReport`](../crates/cellar/node/lifecycle.rs).
+[`ShutdownReport`](../crates/cellule/node/lifecycle.rs).
 
 ## Roll a new version
 
@@ -129,7 +129,7 @@ Replace one node at a time:
 
 1. Publish and install the executable. See
    [packaging and deployment](12-packaging-deployment.md).
-2. Check the fleet with `cellar diagnose --bucket s3://cells/production`.
+2. Check the fleet with `cellule diagnose --bucket s3://cells/production`.
 3. Stop one node with a handoff, and test its report.
 4. Start the new version with the same name, directory and addresses.
 5. Wait for a 200 from its health endpoint, then send a test read and write.
@@ -151,7 +151,7 @@ curl -s http://10.0.1.11:8081/state \
 
 | You see | Cause | What to do |
 | --- | --- | --- |
-| `activeRequestCount` above zero | A request or background task still runs | Shorten it, or raise `CELLAR_SHUTDOWN_TOTAL_MS` |
+| `activeRequestCount` above zero | A request or background task still runs | Shorten it, or raise `CELLULE_SHUTDOWN_TOTAL_MS` |
 | `alarmFiring` is true | An alarm handler still runs | Wait for it to finish |
 | `alarm_uncovered` | The alarm has no durable wake-up record of its own yet. This is normal for a few seconds after an alarm moves | If it stays, check the object store. A node without a bucket must use Preserve |
 | Nothing pinned, and cells remain | No node can take them | Start a node, or check that the others are ready |
@@ -171,7 +171,7 @@ protects your data: another node may already own the cells.
 | --- | --- | --- |
 | `node_lease_expired` | The node could not renew in time | Object-store latency, CPU starvation, a paused machine |
 | `node_lease_missing` | Something deleted the lease | Bucket lifecycle rules and cleanup scripts |
-| `node_lease_mismatch` | Another process took the name | Two processes with the same `CELLAR_NODE` |
+| `node_lease_mismatch` | Another process took the name | Two processes with the same `CELLULE_NODE` |
 
 1. Find the cause before you restart. A node that fences repeatedly moves its cells
    each time.
@@ -184,7 +184,7 @@ protects your data: another node may already own the cells.
 | --- | --- | --- |
 | `fenced` | Find the cause, as above | The node is ready and a test write succeeds |
 | `core_failed` | Keep the logs, and take the node out of traffic | A fixed build passes your tests |
-| `replication_failed` | Check the disk, the bucket and the peers | `cellar diagnose` passes and receipts match |
+| `replication_failed` | Check the disk, the bucket and the peers | `cellule diagnose` passes and receipts match |
 | Many 503 replies, or slow requests | [Find the limit](16-capacity-scaling.md#see-what-limits-you) | Latency and backlog are back to normal |
 | Disk full | Add space. Do not delete files under the data directory | Reads and writes succeed again |
 | Recovery reports missing writes | Keep every disk and object. Follow [recovery](18-recovery-backup.md) | The missing copy returns, or you restored a backup |
@@ -205,11 +205,11 @@ Record what happened with the
 | A restore drill | An untested backup is a guess. See [how to run one](18-recovery-backup.md) |
 | Credentials rotate on one node first | A wrong credential fences every node that uses it |
 
-The [management console](../crates/cellar-admin/README.md) shows nodes, cells and
+The [management console](../crates/cellule-admin/README.md) shows nodes, cells and
 backlogs, and records who stopped what.
 
 ## Limits
 
-- Cellar never starts a replacement machine. Your supervisor or platform does.
+- Cellule never starts a replacement machine. Your supervisor or platform does.
 - Nodes that host Raft groups need an extra proof before they stop. Follow the
   [Raft fleet steps](design/multi-raft/fleet-operations.md) for them.

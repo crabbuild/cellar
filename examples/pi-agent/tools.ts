@@ -1,10 +1,10 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import {createHash} from 'node:crypto';
 import type {AgentTool} from '@earendil-works/pi-agent-core';
 import {Type} from 'typebox';
-import type {Batch, Context, Json} from '@cellar/sdk';
-import {createFilesystemTools, filesystemToolRefusal, type FilesystemToolRequest} from '@cellar/sdk/filesystem-tools';
+import type {Batch, Context, Json} from '@cellule/sdk';
+import {createFilesystemTools, filesystemToolRefusal, type FilesystemToolRequest} from '@cellule/sdk/filesystem-tools';
 
 const path = Type.String({minLength: 1, maxLength: 4096});
 const integer = Type.String({maxLength: 19, pattern: '^(0|[1-9][0-9]*)$'});

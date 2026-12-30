@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Cell filesystem
 
@@ -8,7 +8,7 @@ receipt. Every notebook name is a separate cell with its own files.
 ## Run it
 
 ```sh
-cargo run -p cellar-main --bin cellar --locked -- \
+cargo run -p cellule --bin cellule --locked -- \
   dev examples/filesystem/project.json
 ```
 
@@ -50,7 +50,7 @@ Press Ctrl-C and run it again. The text and the receipts are still there.
 The class opts in when the host registers it, from [examples/main.rs](../main.rs):
 
 ```rust
-.filesystem("Notebook", cellar::sdk::filesystem::Policy::default())?
+.filesystem("Notebook", cellule::sdk::filesystem::Policy::default())?
 ```
 
 `tx.fs()` then writes files inside the cell's transaction, from [main.rs](main.rs):
@@ -98,10 +98,10 @@ again: you get the first receipt, and the text is never added twice.
 
 | Concern | Change |
 | --- | --- |
-| Other file operations | `context.fs()` and `tx.fs()` also have directories, positioned reads, rename and truncate. See the [filesystem API](../../crates/cellar/application/filesystem/README.md#choose-a-call). |
-| Size | This example stops at 128 entries of up to 4,096 bytes. Set your own bounds, and keep them under the class's [filesystem limits](../../crates/cellar/application/filesystem/README.md#limits). |
+| Other file operations | `context.fs()` and `tx.fs()` also have directories, positioned reads, rename and truncate. See the [filesystem API](../../crates/cellule/application/filesystem/README.md#choose-a-call). |
+| Size | This example stops at 128 entries of up to 4,096 bytes. Set your own bounds, and keep them under the class's [filesystem limits](../../crates/cellule/application/filesystem/README.md#limits). |
 | Large shared objects | Store them in [Blob](../blob/README.md), which streams and which other cells can read. |
-| Programs that need real paths | Cell files have no mount. Copy them [into a container](../../crates/cellar-container/files.md). |
+| Programs that need real paths | Cell files have no mount. Copy them [into a container](../../crates/cellule-container/files.md). |
 
 Check a change with the [focused smoke test](../README.md#find-your-way-around) and
 `--example filesystem`.

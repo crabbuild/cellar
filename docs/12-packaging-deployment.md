@@ -1,11 +1,11 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Packaging and deployment
 
 Build your application into one executable, verify it, publish it, and roll it through
 the fleet. Roll it back the same way.
 
-[Configuration](11-configuration.md) · [Operations](17-operations.md) · [CLI reference](23-cli-reference.md) · [Code](../crates/cellar/cli/native_deploy/mod.rs)
+[Configuration](11-configuration.md) · [Operations](17-operations.md) · [CLI reference](23-cli-reference.md) · [Code](../crates/cellule/cli/native_deploy/mod.rs)
 
 ![Build the executable, verify the package, publish it, install the verified bytes, roll out with your supervisor, then observe. A failed gate stops the promotion.](diagrams/deployment-flow.svg)
 
@@ -13,28 +13,28 @@ Three things change separately. Keep them apart:
 
 | Thing | Where it lives | What changes it |
 | --- | --- | --- |
-| Package | A local directory | `cellar build` |
-| Deployment pointer | One object in the bucket. It names the package that the fleet should serve | `cellar deploy` |
-| Running executable | The disk of each node | `cellar install`, then your process supervisor |
+| Package | A local directory | `cellule build` |
+| Deployment pointer | One object in the bucket. It names the package that the fleet should serve | `cellule deploy` |
+| Running executable | The disk of each node | `cellule install`, then your process supervisor |
 
-**Cellar never replaces its own executable.** New Rust code runs only after you install
+**Cellule never replaces its own executable.** New Rust code runs only after you install
 it and restart each node.
 
 ## Follow the steps
 
 ```sh
 # 1. Build: compile the application and write a package directory.
-cellar build project.json --output release-v2
+cellule build project.json --output release-v2
 
 # 2. Verify: pin the package digest, then check the executable against it.
 digest=$(shasum -a 256 release-v2/package.json | cut -d ' ' -f 1)
-cellar candidate release-v2 --package-sha256 "$digest"
+cellule candidate release-v2 --package-sha256 "$digest"
 
 # 3. Publish: upload everything, then move the deployment pointer.
-cellar deploy release-v2 --bucket s3://cells/production --region us-west-2
+cellule deploy release-v2 --bucket s3://cells/production --region us-west-2
 
 # 4. Install: on each host, download the executable to a new path.
-cellar install release-v2 --bucket s3://cells/production --region us-west-2 \
+cellule install release-v2 --bucket s3://cells/production --region us-west-2 \
   --output /opt/my-app/v2
 ```
 
@@ -64,8 +64,8 @@ A project file names the Cargo target, the cells and the bindings. This is
 ```json
 {
   "cargo_manifest": "../../Cargo.toml",
-  "package": "cellar-main",
-  "binary": "cellar-native-counter",
+  "package": "cellule",
+  "binary": "cellule-native-counter",
   "profile": "dev",
   "primary": {
     "script_name": "native-counter",
@@ -133,12 +133,12 @@ fn main() -> Result<()> {
 | `Host::fleet()` | The published deployment, and waits for the first one | Production |
 | `Host::local(graph)` | The configuration compiled into the executable, and ignores the pointer | Local runs, tests, or a fixed configuration |
 
-Set `CELLAR_NATIVE_FLEET=1` to make a `Host::local` executable follow the published
+Set `CELLULE_NATIVE_FLEET=1` to make a `Host::local` executable follow the published
 deployment instead.
 
 ## Know what a running node does
 
-A node looks at the deployment pointer every `CELLAR_DEPLOY_POLL_S`:
+A node looks at the deployment pointer every `CELLULE_DEPLOY_POLL_S`:
 
 ```mermaid
 flowchart TD
@@ -151,12 +151,12 @@ flowchart TD
 
 | You changed | Running nodes | You do |
 | --- | --- | --- |
-| Configuration, bindings or static files, with the same executable | Adopt it in place | `cellar deploy` |
-| `application_version`, and the executable registers both versions | Adopt it in place | `cellar deploy` |
-| Rust code, dependencies or a language environment | Keep serving the previous version | `cellar deploy`, then replace each node |
+| Configuration, bindings or static files, with the same executable | Adopt it in place | `cellule deploy` |
+| `application_version`, and the executable registers both versions | Adopt it in place | `cellule deploy` |
+| Rust code, dependencies or a language environment | Keep serving the previous version | `cellule deploy`, then replace each node |
 
 - Requests in flight finish on the version that admitted them. A cell that stays busy
-  longer than `CELLAR_DEPLOY_MAX_AGE_S` is moved anyway: its work is cancelled and its
+  longer than `CELLULE_DEPLOY_MAX_AGE_S` is moved anyway: its work is cancelled and its
   WebSockets close.
 - `POST /reload` on the internal listener looks at the pointer at once and answers
   `adopted`, `unchanged`, `failed` or `unavailable`.
@@ -172,7 +172,7 @@ Finish the rollout soon, or publish the previous package again.
 1. Publish the previous package, so that the previous executable may start again:
 
    ```sh
-   cellar deploy release-v1 --bucket s3://cells/production --region us-west-2
+   cellule deploy release-v1 --bucket s3://cells/production --region us-west-2
    ```
 
 2. Replace the nodes one at a time with the previous executable.
@@ -195,9 +195,9 @@ the other.
 | Queue messages and events | Expect old payloads for as long as they are retained |
 | Workflow steps | Keep the name and kind of each step while instances run |
 | Peer protocol | Nodes that speak different versions refuse each other's calls with 426. Plan a full stop for a release that changes it |
-| Cellar's own stored formats | Before 1.0, a release may change them without a migration. Read its release notes |
+| Cellule's own stored formats | Before 1.0, a release may change them without a migration. Read its release notes |
 
-## Release Cellar itself
+## Release Cellule itself
 
 Maintainers release the CLI and the container images with
 [release.yml](../.github/workflows/release.yml), and publish the crates by hand:
@@ -211,7 +211,7 @@ Maintainers release the CLI and the container images with
    cd release-candidate
    gh release create "$(cat tag.txt)" --draft \
      --target "$(cat source.txt)" --title "$(cat tag.txt)" \
-     --notes-file release-notes.md LICENSE NOTICE cellar-*.gz
+     --notes-file release-notes.md LICENSE NOTICE cellule-*.gz
    ```
 
 3. Publish the draft. CI then builds and pushes the container images from the tag.
@@ -222,7 +222,7 @@ Maintainers release the CLI and the container images with
 
 - One build produces an executable for one target. Build on each platform that you run,
   or set `target`.
-- Cellar does not start machines or processes. [`cellar supervise`](23-cli-reference.md)
+- Cellule does not start machines or processes. [`cellule supervise`](23-cli-reference.md)
   restarts one unhealthy process on one host and nothing more.
 - A package carries no schema changes. Your cells create and upgrade their own tables. See
   [storage](06-storage-transactions.md).

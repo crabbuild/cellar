@@ -1,10 +1,10 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! A pending Python task is not a clean drain; process exit bounds its lifetime.
 use super::{case, recovery, Case, Trigger, DELTA};
 use crate::{application::Composite, crash::process::wait_groups_gone};
 use anyhow::{ensure, Context as _, Result};
-use cellar_python::{Incomplete, PythonApplication, Report};
+use cellule_python::{Incomplete, PythonApplication, Report};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::os::unix::process::CommandExt;

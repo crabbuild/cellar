@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Dropping a held reply after source death must still join the measuring proxy."""
 import json
@@ -61,7 +61,7 @@ class PeerUpgradeTests(unittest.TestCase):
                 def do_POST(self):
                     self.connection.settimeout(3)
                     self.rfile.read(int(self.headers["Content-Length"]))
-                    self.send_response(101);self.send_header("Connection","upgrade");self.send_header("Upgrade","cellar-log-stream");self.end_headers()
+                    self.send_response(101);self.send_header("Connection","upgrade");self.send_header("Upgrade","cellule-log-stream");self.end_headers()
                     try:
                         self.wfile.write(b"\x00\xffserver");self.wfile.flush()
                         received=self.rfile.read(14)
@@ -70,7 +70,7 @@ class PeerUpgradeTests(unittest.TestCase):
                     self.close_connection=True
                 def do_GET(self):
                     self.connection.settimeout(3)
-                    self.send_response(101);self.send_header("Connection","upgrade");self.send_header("Upgrade","cellar-tunnel");self.end_headers()
+                    self.send_response(101);self.send_header("Connection","upgrade");self.send_header("Upgrade","cellule-tunnel");self.end_headers()
                     try:
                         request=message(self.rfile)
                         require(request["headers"][b"x-cells-rpc-method"]==b"__streamAck","missing inner RPC")
@@ -96,7 +96,7 @@ class PeerUpgradeTests(unittest.TestCase):
                 require(not thread.is_alive(),"upgrade backend did not join")
             try:
                 source=socket.create_connection(proxy.address,timeout=2)
-                head=b"GET /peer/tunnel HTTP/1.1\r\nHost: fixture\r\nContent-Length: 0\r\nConnection: upgrade\r\nUpgrade: cellar-tunnel\r\n\r\n" if rpc else b"POST /peer/log/tail HTTP/1.1\r\nHost: fixture\r\nContent-Length: 0\r\nConnection: upgrade\r\nUpgrade: cellar-log-stream\r\n\r\n"
+                head=b"GET /peer/tunnel HTTP/1.1\r\nHost: fixture\r\nContent-Length: 0\r\nConnection: upgrade\r\nUpgrade: cellule-tunnel\r\n\r\n" if rpc else b"POST /peer/log/tail HTTP/1.1\r\nHost: fixture\r\nContent-Length: 0\r\nConnection: upgrade\r\nUpgrade: cellule-log-stream\r\n\r\n"
                 source.sendall(head+payload)
                 reader=source.makefile("rb")
                 reply=message(reader,response=True)

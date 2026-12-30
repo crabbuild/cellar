@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Generate static SVG explanations shared by the guides and crate READMEs.
 
@@ -33,11 +33,11 @@ VISUALS = [
     ('decision-loop', 'Decisions and effects',
      'The serial actor calls the pure core and receives adapter completions.', '03-architecture.md'),
     ('hosting-modes', 'Choose an HTTP host',
-     'Cellar-owned HTTP and external Axum ingress share the cell runtime.', '10-embedding.md'),
+     'Cellule-owned HTTP and external Axum ingress share the cell runtime.', '10-embedding.md'),
     ('management-requests', 'Follow a console request',
      'Authentication, owner routing, cell state and the separate audit store.', 'design/management-console.md'),
     ('native-primitives', 'Values and runtime authority',
-     'Owned Rust values and codecs stay separate from host lifecycle policy.', '../crates/cellar-native/README.md'),
+     'Owned Rust values and codecs stay separate from host lifecycle policy.', '../crates/cellule-native/README.md'),
     ('sdk-lifetimes', 'Understand overlapping lifetimes',
      'Generation adoption can overlap an old invocation and its background work.', '05-sdk-and-lifetimes.md'),
     ('transaction-boundaries', 'Keep atomic changes together',
@@ -47,7 +47,7 @@ VISUALS = [
     ('event-delivery', 'Publish, consume and acknowledge',
      'Source atomicity, durable dispatch, local inbox protection and checkpoint settlement.', '26-event-delivery.md'),
     ('ltx-replication', 'Capture and restore SQLite',
-     'WAL capture, LTX segments, replica storage and restored state.', '../crates/cellar-ltx/README.md'),
+     'WAL capture, LTX segments, replica storage and restored state.', '../crates/cellule-ltx/README.md'),
 ]
 
 
@@ -229,18 +229,18 @@ def illustrations():
     drawings['filesystem-contract'] = d.svg()
 
     d = Diagram('Find the crate that owns the change',
-                'Axum and administration integrate with cellar. The host uses the pure logic core, '
+                'Axum and administration integrate with cellule. The host uses the pure logic core, '
                 'native value primitives and LTX replication. Selected relationships, not every Cargo dependency.', 700)
     d.label(48, 89, 'Application entry points above; runtime internals below.')
-    d.panel(120, 132, 300, 108, 'cellar-axum', ['HTTP handlers and ingress', 'Optional OpenAPI'], 'cyan')
-    d.panel(540, 132, 300, 108, 'cellar-admin', ['Management API and console', 'Owner-routed controls'], 'cyan')
-    d.panel(300, 308, 360, 108, 'cellar', ['Application SDK, host and CLI', 'Execution and fleet coordination'], 'green')
+    d.panel(120, 132, 300, 108, 'cellule-axum', ['HTTP handlers and ingress', 'Optional OpenAPI'], 'cyan')
+    d.panel(540, 132, 300, 108, 'cellule-admin', ['Management API and console', 'Owner-routed controls'], 'cyan')
+    d.panel(300, 308, 360, 108, 'cellule', ['Application SDK, host and CLI', 'Execution and fleet coordination'], 'green')
     d.arrow('M270 240V274H410V308', 'cyan')
     d.arrow('M690 240V274H550V308', 'cyan')
     for x, title, body, color in [
-        (48, 'cellar-logic', ['Pure state transitions', 'Decisions return effects'], 'amber'),
-        (348, 'cellar-native', ['Owned values and codecs', 'Web and byte primitives'], 'green'),
-        (648, 'cellar-ltx', ['SQLite WAL capture', 'LTX replication and restore'], 'violet'),
+        (48, 'cellule-logic', ['Pure state transitions', 'Decisions return effects'], 'amber'),
+        (348, 'cellule-native', ['Owned values and codecs', 'Web and byte primitives'], 'green'),
+        (648, 'cellule-ltx', ['SQLite WAL capture', 'LTX replication and restore'], 'violet'),
     ]:
         d.panel(x, 516, 264, 116, title, body, color)
         d.arrow(f'M480 416V468H{x + 132}V516', color)
@@ -262,18 +262,18 @@ def illustrations():
     drawings['decision-loop'] = d.svg()
 
     d = Diagram('Two hosts, one cell runtime',
-                'Cellar may serve public HTTP itself or receive requests from an application-owned Axum server '
-                'through CellarService and an IngressHandle. Both retain Cellar ownership, recovery and output gates.', 670)
-    d.label(48, 89, 'Choose who serves public HTTP; Cellar retains cell authority and write proof.')
-    d.region(40, 122, 416, 334, 'CELLAR-OWNED PUBLIC HTTP', 'cyan')
+                'Cellule may serve public HTTP itself or receive requests from an application-owned Axum server '
+                'through CelluleService and an IngressHandle. Both retain Cellule ownership, recovery and output gates.', 670)
+    d.label(48, 89, 'Choose who serves public HTTP; Cellule retains cell authority and write proof.')
+    d.region(40, 122, 416, 334, 'CELLULE-OWNED PUBLIC HTTP', 'cyan')
     d.region(504, 122, 416, 334, 'APPLICATION-OWNED AXUM HTTP', 'green')
-    d.panel(64, 178, 368, 96, 'Cellar public listener', ['sdk::Host or Node::start'], 'cyan')
+    d.panel(64, 178, 368, 96, 'Cellule public listener', ['sdk::Host or Node::start'], 'cyan')
     d.panel(64, 338, 368, 96, 'Axum application', ['Registered gateways and handlers'], 'cyan')
     d.panel(528, 178, 368, 96, 'Outer Axum server', ['Your routes, listener and shutdown'], 'green')
-    d.panel(528, 338, 368, 96, 'CellarService', ['IngressHandle from start_external'], 'green')
+    d.panel(528, 338, 368, 96, 'CelluleService', ['IngressHandle from start_external'], 'green')
     d.arrow('M248 274V338', 'cyan')
     d.arrow('M712 274V338', 'green')
-    d.panel(128, 524, 704, 98, 'Cellar node and durable cells',
+    d.panel(128, 524, 704, 98, 'Cellule node and durable cells',
             ['Owner routing, activation, SQLite, recovery and output gates'], 'violet')
     d.arrow('M248 434V524', 'cyan')
     d.arrow('M712 434V524', 'green')
@@ -302,8 +302,8 @@ def illustrations():
 
     d = Diagram('Owned values do not grant cell authority',
                 'Callers supply Rust values to native codecs and web primitives, which return owned values. '
-                'The Cellar host separately owns event dispatch, activation authority, resource lifetimes and durability.', 586)
-    d.label(48, 89, 'cellar-native operates on caller-owned data without a JavaScript engine.')
+                'The Cellule host separately owns event dispatch, activation authority, resource lifetimes and durability.', 586)
+    d.label(48, 89, 'cellule-native operates on caller-owned data without a JavaScript engine.')
     d.panel(48, 154, 264, 142, 'Rust values', ['Text, bytes and graphs', 'Caller-owned resource state'], 'cyan')
     d.panel(348, 154, 264, 142, 'Native primitives', ['JSON, RPC and encoding', 'Crypto, compression and web'], 'green')
     d.panel(648, 154, 264, 142, 'Owned results', ['Encoded bytes and values', 'Streams, bodies and forms'], 'cyan')
@@ -360,7 +360,7 @@ def illustrations():
                 'Application receipt protocol: commit a mutation and digest-checked receipt atomically. '
                 'If the proven reply is lost, retry the same ID and digest. Read the receipt and return its stored '
                 'result through the output gate without applying the mutation again.', 792)
-    d.label(48, 89, 'Application receipt protocol; Cellar does not invent command IDs or replay business calls.')
+    d.label(48, 89, 'Application receipt protocol; Cellule does not invent command IDs or replay business calls.')
     actors = [(160, 'Client', 'cyan'), (480, 'Cell owner', 'green'), (800, 'Cell SQLite', 'violet')]
     for x, title, color in actors:
         d.panel(x - 100, 136, 200, 74, title, [], color)
@@ -408,8 +408,8 @@ def illustrations():
     d = Diagram('Capture SQLite commits and restore state',
                 'A source SQLite WAL feeds capture into L0 LTX segments. Replica storage retains files and bundles, '
                 'with compaction and snapshots. Restore or page-on-demand access reconstructs state. '
-                'Cellar adds ownership fencing and output proof around these mechanics.', 670)
-    d.label(48, 89, 'cellar-ltx supplies replication mechanics; the host decides when a write is proven.')
+                'Cellule adds ownership fencing and output proof around these mechanics.', 670)
+    d.label(48, 89, 'cellule-ltx supplies replication mechanics; the host decides when a write is proven.')
     for x, y, title, body, color in [
         (48, 154, 'SQLite source', ['Committed WAL data', 'Cell-local database'], 'violet'),
         (348, 154, 'WAL capture', ['Capture committed pages', 'Report the write position'], 'green'),

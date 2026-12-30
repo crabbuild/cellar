@@ -1,10 +1,10 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! The runner's deployment description: voter identities, endpoints, storage
 //! and namespace policy. Secrets stay in private files the runner names here.
 use anyhow::{ensure, Context as _, Result};
-use cellar::bucket::{Bucket, StaticCredentials};
-use cellar::raft::hosting::{
+use cellule::bucket::{Bucket, StaticCredentials};
+use cellule::raft::hosting::{
     CatalogOptions, CellGroupArchiveLimits, CellGroupArchiveTailLimits,
     CellGroupArchiveUploadLimits, CellGroupBirthSpec, CellGroupCheckpointLimits,
     CellGroupControllerLimits, CellGroupHostLimits, CellGroupNodeArchiveOptions,
@@ -12,7 +12,7 @@ use cellar::raft::hosting::{
     CellSqlLimits, DirectoryLimits, FleetCatalog, InitialMember, LogOpenMode, ManifestLimits,
     RaftNamespaceRegistration, RaftPeerNode, RaftTls, RouteEpoch, VersionKeys, VersionSigningKey,
 };
-use cellar::sdk::{consensus::*, ExecutionDomain};
+use cellule::sdk::{consensus::*, ExecutionDomain};
 use serde::Deserialize;
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -22,7 +22,7 @@ use std::{
 };
 
 /// Path of this voter's configuration file.
-pub const ENV: &str = "CELLAR_PRIMITIVE_COVERAGE";
+pub const ENV: &str = "CELLULE_PRIMITIVE_COVERAGE";
 pub const SCRIPT: &str = "primitive-coverage";
 pub const VERSION: &str = "1";
 /// The registered Raft class that serves the `sdk` path.
@@ -356,8 +356,8 @@ impl Config {
     pub fn connection(
         &self,
         declarations: &[RaftNamespaceRegistration],
-    ) -> Result<cellar::fleet::management::RaftFleetConnection> {
-        use cellar::fleet::management::{
+    ) -> Result<cellule::fleet::management::RaftFleetConnection> {
+        use cellule::fleet::management::{
             RaftFleetConnection, RaftFleetNamespace, RaftFleetNamespaceScope,
         };
         Ok(RaftFleetConnection {
@@ -466,15 +466,15 @@ impl Namespace {
     pub fn class(self) -> &'static str {
         match self {
             Self::Probe => PROBE,
-            Self::Sql => cellar::deploy::SQL_CLASS,
-            Self::Kv => cellar::deploy::KV_CLASS,
-            Self::Queue | Self::GuestQueue | Self::DeadLetter => cellar::deploy::QUEUE_CLASS,
-            Self::Events => cellar::deploy::EVENT_STREAM_CLASS,
-            Self::EventCatalog => cellar::deploy::EVENT_CATALOG_CLASS,
+            Self::Sql => cellule::deploy::SQL_CLASS,
+            Self::Kv => cellule::deploy::KV_CLASS,
+            Self::Queue | Self::GuestQueue | Self::DeadLetter => cellule::deploy::QUEUE_CLASS,
+            Self::Events => cellule::deploy::EVENT_STREAM_CLASS,
+            Self::EventCatalog => cellule::deploy::EVENT_CATALOG_CLASS,
         }
     }
 
-    pub fn definition(self, application: &dyn cellar::sdk::Application) -> Result<Arc<RaftClass>> {
+    pub fn definition(self, application: &dyn cellule::sdk::Application) -> Result<Arc<RaftClass>> {
         match self {
             Self::Queue | Self::DeadLetter => crate::queue::definition(self),
             _ => Ok(application.resolve_raft_class(self.class())?),
@@ -618,8 +618,8 @@ pub fn limits(target: Target) -> CellGroupNodeLimits {
     }
 }
 
-pub fn worker_options(script: &str) -> cellar::engine_api::WorkerConfigOptions {
-    cellar::engine_api::WorkerConfigOptions {
+pub fn worker_options(script: &str) -> cellule::engine_api::WorkerConfigOptions {
+    cellule::engine_api::WorkerConfigOptions {
         src: String::new(),
         script_name: script.into(),
         do_classes: vec![],

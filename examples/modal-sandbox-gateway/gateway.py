@@ -1,6 +1,6 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-"""Cellar gateway for Modal Sandboxes."""
+"""Cellule gateway for Modal Sandboxes."""
 import asyncio
 import base64
 import binascii
@@ -15,15 +15,15 @@ import modal
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
-APP_NAME = "cellar-sandbox-gateway"
-PROFILE = "cellar-modal-python-v1"
+APP_NAME = "cellule-sandbox-gateway"
+PROFILE = "cellule-modal-python-v1"
 ALLOW_INTERNET = False
 SANDBOX_IMAGE = modal.Image.debian_slim(python_version="3.13")
 GATEWAY_IMAGE = modal.Image.debian_slim(python_version="3.13").pip_install("fastapi==0.165.0")
 
 app = modal.App(APP_NAME)
 
-ROUTE_ID = re.compile(r"cellar-[0-9a-f]{32}")
+ROUTE_ID = re.compile(r"cellule-[0-9a-f]{32}")
 PROOF = re.compile(r"[0-9a-f]{64}")
 RESOURCE_ID = re.compile(r"sb-[a-zA-Z0-9-]{1,125}")
 MAX_INPUT = 2 * 1024 * 1024
@@ -80,7 +80,7 @@ def start_options(value):
         not string_map(value["env"])
         or not string_map(labels)
         or len(labels) > 8
-        or any(k.startswith("cellar.") or len(k.encode()) > 40 or len(v.encode()) > 256
+        or any(k.startswith("cellule.") or len(k.encode()) > 40 or len(v.encode()) > 256
                for k, v in labels.items())
         or (argv is not None and not command(argv))
         or not bounded_integer(value["lifetime_seconds"], 1, 86400)
@@ -133,7 +133,7 @@ class Gateway:
         # owned sandbox by name if the create reply or Dict update is lost.
         sandbox = await modal.Sandbox.create.aio(
             *argv, image=SANDBOX_IMAGE, name=name,
-            tags={**labels, "cellar.proof": proof, "cellar.profile": PROFILE, "cellar.name": name},
+            tags={**labels, "cellule.proof": proof, "cellule.profile": PROFILE, "cellule.name": name},
             env=env, timeout=lifetime, block_network=not internet,
         )
         await self.reservations.put.aio(name, {**record, "id": sandbox.object_id})
@@ -159,7 +159,7 @@ class Gateway:
             if not known_id:
                 raise Refusal(409, "create_unresolved") from None
             raise Refusal(404, "unknown_sandbox") from None
-        if (tags.get("cellar.proof"), tags.get("cellar.profile"), tags.get("cellar.name")) != (
+        if (tags.get("cellule.proof"), tags.get("cellule.profile"), tags.get("cellule.name")) != (
             proof, PROFILE, name
         ):
             raise Refusal(409, "resource_mismatch")
@@ -232,9 +232,9 @@ def application(gateway, secret):
     async def route(request: Request, name: str):
         if not authenticated(request, secret):
             return JSONResponse({"error": "unauthorized"}, status_code=401)
-        profile = request.headers.get("x-cellar-profile")
-        proof = request.headers.get("x-cellar-proof", "")
-        exact_id = request.headers.get("x-cellar-resource")
+        profile = request.headers.get("x-cellule-profile")
+        proof = request.headers.get("x-cellule-proof", "")
+        exact_id = request.headers.get("x-cellule-resource")
         if profile != PROFILE:
             return JSONResponse({"error": "profile_mismatch"}, status_code=409)
         if not ROUTE_ID.fullmatch(name) or not PROOF.fullmatch(proof) or (
@@ -270,8 +270,8 @@ def application(gateway, secret):
     return api
 
 
-@app.function(image=GATEWAY_IMAGE, secrets=[modal.Secret.from_name("cellar-sandbox-gateway")], timeout=150)
+@app.function(image=GATEWAY_IMAGE, secrets=[modal.Secret.from_name("cellule-sandbox-gateway")], timeout=150)
 @modal.asgi_app()
 def gateway():
     reservations = modal.Dict.from_name(f"{APP_NAME}-{PROFILE}", create_if_missing=True)
-    return application(Gateway(reservations), os.environ.get("CELLAR_GATEWAY_TOKEN"))
+    return application(Gateway(reservations), os.environ.get("CELLULE_GATEWAY_TOKEN"))

@@ -1,7 +1,7 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-name: Cellar SDK
-run-name: Cellar SDK (${{ inputs.mode || 'nightly' }})
+name: Cellule SDK
+run-name: Cellule SDK (${{ inputs.mode || 'nightly' }})
 
 # Nightly runs every native test and one Python ABI on main. Qualification, for
 # release candidates, adds the other ABI, the reviewed records and the release
@@ -97,7 +97,7 @@ jobs:
     if: inputs.mode == 'linux-kvm'
     name: Linux ARM64 KVM loop qualification
     # Only this manual hardware campaign can target an operator-selected runner.
-    runs-on: ${{ vars.CELLAR_KVM_RUNNER || 'ubuntu-22.04-arm' }}
+    runs-on: ${{ vars.CELLULE_KVM_RUNNER || 'ubuntu-22.04-arm' }}
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v6
@@ -108,11 +108,11 @@ jobs:
       - name: Build and check the native decoder
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
-          cargo test --locked -p cellar-container --features unkernel-kvm --lib wasm::kvm::
-          cargo build --locked -p cellar-container --features unkernel-kvm --example unkernel-kvm
+          cargo test --locked -p cellule-container --features unkernel-kvm --lib wasm::kvm::
+          cargo build --locked -p cellule-container --features unkernel-kvm --example unkernel-kvm
       - name: Require KVM MMIO exits, cancellation, cache reuse and a checked Linux result
         run: |
-          cargo test --locked -p cellar-container --features unkernel-kvm --lib repeated_native_exits -- --ignored
+          cargo test --locked -p cellule-container --features unkernel-kvm --lib repeated_native_exits -- --ignored
           cd tools/qualification/unkernel
           gcc -nostdlib -static -o "$RUNNER_TEMP/sum" sum.S
           python3 - <<'PYTHON'
@@ -146,8 +146,8 @@ jobs:
       - name: Build the CLI and embedded Wasmtime example
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
-          cargo build --locked -p cellar-main -p cellar-container \
-            --features cellar-container/unkernel-wasmtime --bin cellar --example native-unkernel
+          cargo build --locked -p cellule -p cellule-container \
+            --features cellule-container/unkernel-wasmtime --bin cellule --example native-unkernel
       - name: Prepare the pinned guest kernel and local builder
         run: |
           python3 tools/qualification/unkernel/fetch.py
@@ -183,7 +183,7 @@ jobs:
     if: inputs.mode == 'linux-hvf'
     name: Apple Silicon hardware execution and durable forks
     # Only this manual hardware campaign can target an operator-selected runner.
-    runs-on: ${{ vars.CELLAR_HVF_RUNNER || 'macos-15' }}
+    runs-on: ${{ vars.CELLULE_HVF_RUNNER || 'macos-15' }}
     timeout-minutes: 100
     steps:
       - uses: actions/checkout@v6
@@ -194,7 +194,7 @@ jobs:
       - name: Compile the native probe
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
-          cargo build --release --locked -j2 -p cellar-container --features unkernel-hvf --example unkernel-hvf
+          cargo build --release --locked -j2 -p cellule-container --features unkernel-hvf --example unkernel-hvf
       - name: Compare hardware guest lifecycles against the pinned native host
         shell: bash
         run: |
@@ -211,7 +211,7 @@ jobs:
             (.boot_run_retire_us | length) == 40 and (.wasmkernel_samples_us | length) == 40 and
             (.syscall_exits | length) == 40 and all(.syscall_exits[]; . > 0) and
             .durable_syscall_exits > 0 and .cache_hit' "$RUNNER_TEMP/hvf.json"
-          jq '{cellar_us,wasmkernel_us,relative_to_wasmkernel}' "$RUNNER_TEMP/hvf.json"
+          jq '{cellule_us,wasmkernel_us,relative_to_wasmkernel}' "$RUNNER_TEMP/hvf.json"
       - uses: actions/upload-artifact@v6
         with:
           name: unkernel-hvf
@@ -240,7 +240,7 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal
           python3 -m unittest tools.qualification.unkernel.test_compare
           python3 tools/qualification/unkernel/fetch.py
-          cargo build --release --locked -j2 -p cellar-container --features unkernel-wasmtime --example unkernel-compare
+          cargo build --release --locked -j2 -p cellule-container --features unkernel-wasmtime --example unkernel-compare
           scratch=$(mktemp -d)
           failed=0
           for count in 1 2 4 8 16; do
@@ -252,7 +252,7 @@ jobs:
               continue
             fi
             if ! jq -e --argjson n "$count" '
-              (if $n == 1 then ["cellar","compute","optimized"] else ["cellar","compact","optimized"] end) as $profiles |
+              (if $n == 1 then ["cellule","compute","optimized"] else ["cellule","compact","optimized"] end) as $profiles |
               .cpus == $n and .memory_mib == 256 and .transfer_bytes == 65553 and
               (.summary | keys) == ($profiles + ["wasmkernel"]) and
               (.repeatability | keys) == $profiles and
@@ -277,7 +277,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          CELLAR_UNKERNEL_SMP_MATRIX=1 cargo test --release --locked -j2 -p cellar-container \
+          CELLULE_UNKERNEL_SMP_MATRIX=1 cargo test --release --locked -j2 -p cellule-container \
             --features unkernel-wasmtime --test unkernel -- --ignored --exact \
             workspaces::workspace_compact_smp 2>&1 | tee "$RUNNER_TEMP/compact-workspaces.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/compact-workspaces.log"
@@ -303,7 +303,7 @@ jobs:
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
           python3 tools/qualification/unkernel/fetch.py
-          cargo build --release --locked -j2 -p cellar-container --features unkernel-wasmtime \
+          cargo build --release --locked -j2 -p cellule-container --features unkernel-wasmtime \
             --example unkernel-compare --example native-unkernel
       - name: Build the pinned reference separately and alternate workloads
         run: |
@@ -311,7 +311,7 @@ jobs:
           python3 -m unittest tools.qualification.unkernel.test_compare
           python3 tools/qualification/unkernel/compare.py --scratch "$RUNNER_TEMP/paired-workload" --rounds 20 --extended \
             > "$RUNNER_TEMP/paired.json"
-          jq -e '["cellar","chained","compact_compute","compute","fast","jit","native","optimized","parallel"] as $profiles |
+          jq -e '["cellule","chained","compact_compute","compute","fast","jit","native","optimized","parallel"] as $profiles |
             (.runs | keys) == ($profiles + ["wasmkernel"]) and
             (.relative_to_wasmkernel | keys) == $profiles and
             (.repeatability | keys) == $profiles and
@@ -413,11 +413,11 @@ jobs:
             --rounds 20 --shared-file-bytes 1048576 > "$RUNNER_TEMP/paired-shared.json"
           jq -e --slurpfile base "$RUNNER_TEMP/paired.json" '
             .kernel_sha256 == $base[0].kernel_sha256 and .reference == $base[0].reference and
-            .binaries.cellar == $base[0].binaries.cellar and
+            .binaries.cellule == $base[0].binaries.cellule and
             .binaries.wasmkernel == $base[0].binaries.wasmkernel and
             .cpus == 1 and .memory_mib == 256 and .transfer_bytes == 1048576 and
-            .order == ["cellar","wasmkernel","wasmkernel","cellar"] and
-            (.runs | keys) == ["cellar","wasmkernel"] and (.summary | keys) == (.runs | keys) and
+            .order == ["cellule","wasmkernel","wasmkernel","cellule"] and
+            (.runs | keys) == ["cellule","wasmkernel"] and (.summary | keys) == (.runs | keys) and
             all(.runs[]; length == 2 and all(.[];
               .profile == "kwshm" and .transfer_bytes == 1048576 and (.samples | length) == 20)) and
             all(.summary[]; .observations == 40 and .write_us.p50 > 0 and .read_us.p50 > 0)' \
@@ -431,20 +431,20 @@ jobs:
       - name: Verify bounded save admission in the pinned comparison adapter
         run: |
           cd "$RUNNER_TEMP/paired-workload/wk"
-          cargo +1.98.1 test --locked --release -j1 -p wasmkernel-sandbox --example cellar_reference
-      - name: Resume live processes in WasmKernel and Cellar
+          cargo +1.98.1 test --locked --release -j1 -p wasmkernel-sandbox --example cellule_reference
+      - name: Resume live processes in WasmKernel and Cellule
         run: |
           set -euo pipefail
           wk="$RUNNER_TEMP/paired-workload/wk"
           cp tools/qualification/unkernel/kwsnap_reference.rs \
-            "$wk/crates/wasmkernel-sandbox/examples/cellar_kwsnap.rs"
+            "$wk/crates/wasmkernel-sandbox/examples/cellule_kwsnap.rs"
           (cd "$wk" && cargo +1.98.1 build --release --locked -j1 \
-            -p wasmkernel-sandbox --example cellar_kwsnap)
+            -p wasmkernel-sandbox --example cellule_kwsnap)
           python3 examples/native-unkernel/checkpoint_smoke.py \
             --binary target/release/examples/native-unkernel \
-            --kwsnap-peer "$wk/target/release/examples/cellar_kwsnap"
-          CELLAR_KWSNAP_PEER="$wk/target/release/examples/cellar_kwsnap" \
-            cargo test --release --locked -j2 -p cellar-container --features unkernel-wasmtime \
+            --kwsnap-peer "$wk/target/release/examples/cellule_kwsnap"
+          CELLULE_KWSNAP_PEER="$wk/target/release/examples/cellule_kwsnap" \
+            cargo test --release --locked -j2 -p cellule-container --features unkernel-wasmtime \
             --test unkernel -- --ignored --exact prepared_guests_are_disposable_and_cell_bound \
             2>&1 | tee "$RUNNER_TEMP/prepared-exchange.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/prepared-exchange.log"
@@ -452,7 +452,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --release --locked -j2 -p cellar-container --features unkernel-wasmtime \
+          cargo test --release --locked -j2 -p cellule-container --features unkernel-wasmtime \
             --test unkernel -- --ignored --exact --test-threads=1 \
             guest_jit_survives_budget_exhaustion_restart_and_fork \
             guest_jit_rebuilds_private_blocks_on_a_kernel_cache_hit \
@@ -474,13 +474,13 @@ jobs:
           rustup target add --toolchain "$RUST_VERSION" wasm32-wasip1
           rustc --edition 2021 --target wasm32-wasip1 -O -C strip=symbols \
             examples/native-unkernel/wasi_inputs.rs -o "$RUNNER_TEMP/inputs.wasm"
-          cargo run --release --locked -j2 -p cellar-container --features unkernel-wasmtime \
+          cargo run --release --locked -j2 -p cellule-container --features unkernel-wasmtime \
             --example unkernel-wasi -- tools/qualification/unkernel/unkernel.wasm \
             --inputs "$RUNNER_TEMP/inputs.wasm" | tee "$RUNNER_TEMP/wasi-inputs.json"
           jq -e '. == {"exit":0,"stderr":"","stdout":"b25lAHR3bwo="}' "$RUNNER_TEMP/wasi-inputs.json"
           rustc --edition 2021 --target wasm32-wasip1 -O -C strip=symbols \
             examples/native-unkernel/wasi_scratch.rs -o "$RUNNER_TEMP/scratch.wasm"
-          cargo run --release --locked -j2 -p cellar-container --features unkernel-wasmtime \
+          cargo run --release --locked -j2 -p cellule-container --features unkernel-wasmtime \
             --example unkernel-wasi -- tools/qualification/unkernel/unkernel.wasm \
             --scratch "$RUNNER_TEMP/scratch.wasm" | tee "$RUNNER_TEMP/wasi-scratch.json"
           jq -e '. == {"exit":0,"stderr":"","stdout":"b25lAHR3bwo="}' "$RUNNER_TEMP/wasi-scratch.json"
@@ -515,7 +515,7 @@ jobs:
     name: Continuous 24-hour Linux guest lifecycle
     # The hosted job limit is six hours. Keep the entire measurement in one
     # resident process on a dedicated runner. Never splice independent samples.
-    runs-on: [self-hosted, linux, cellar-unkernel-soak]
+    runs-on: [self-hosted, linux, cellule-unkernel-soak]
     timeout-minutes: 1650
     steps:
       - uses: actions/checkout@v6
@@ -525,7 +525,7 @@ jobs:
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
           python3 tools/qualification/unkernel/fetch.py
-          cargo build --release --locked -j2 -p cellar-container --features unkernel-wasmtime --example unkernel-bench
+          cargo build --release --locked -j2 -p cellule-container --features unkernel-wasmtime --example unkernel-bench
       - name: Measure one process for a full day after cache warmup
         shell: bash
         run: |
@@ -549,7 +549,7 @@ jobs:
       # Each confined job compiles the kernel inside its own namespace.
       # Use optimized Wasmtime with the same worker CPU and wall limits.
       SOAK_PROFILE: release
-      CELLAR_UNKERNEL_SOAK_SECONDS: ${{ startsWith(inputs.mode, 'linux-release') && '7200' || '900' }}
+      CELLULE_UNKERNEL_SOAK_SECONDS: ${{ startsWith(inputs.mode, 'linux-release') && '7200' || '900' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -558,7 +558,7 @@ jobs:
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
           python3 tools/qualification/unkernel/fetch.py
-          cargo build --locked --profile "$SOAK_PROFILE" -j2 -p cellar-container --features unkernel-wasmtime \
+          cargo build --locked --profile "$SOAK_PROFILE" -j2 -p cellule-container --features unkernel-wasmtime \
             --example unkernel-bench --example unkernel-worker --example unkernel-confined
       - name: Exercise a fresh Linux namespace per offline command
         run: |
@@ -572,16 +572,16 @@ jobs:
             "$(mktemp -d)" 240 --confined-test 2
       - name: Check process retirement and repeated resident-host cycles
         env:
-          CELLAR_UNKERNEL_TEMPLATES: "1"
-          CELLAR_UNKERNEL_GOVERNOR: "1"
+          CELLULE_UNKERNEL_TEMPLATES: "1"
+          CELLULE_UNKERNEL_GOVERNOR: "1"
         run: |
           set -euo pipefail
-          export CELLAR_UNKERNEL_CACHE="$(mktemp -d)"
+          export CELLULE_UNKERNEL_CACHE="$(mktemp -d)"
           bin="target/$SOAK_PROFILE/examples"
           "$bin/unkernel-worker" "$PWD/tools/qualification/unkernel/unkernel.wasm" \
-            "$CELLAR_UNKERNEL_CACHE" 180 --self-test
+            "$CELLULE_UNKERNEL_CACHE" 180 --self-test
           "$bin/unkernel-bench" 4 3 10 > "$RUNNER_TEMP/soak.json"
-          jq -e --argjson seconds "$CELLAR_UNKERNEL_SOAK_SECONDS" '
+          jq -e --argjson seconds "$CELLULE_UNKERNEL_SOAK_SECONDS" '
             .soak.cycles >= 2 and .soak.elapsed_us >= ($seconds * 1000000) and
             .soak.rss_after_trim > 0 and (.soak.samples | length) >= 2 and
             .soak.samples[0].cycle == 1 and .soak.samples[0].rss_bytes == .soak.first_settled_rss and
@@ -594,7 +594,7 @@ jobs:
       - name: Compare settled memory before any final allocator trim
         if: startsWith(inputs.mode, 'linux-release')
         run: |
-          python3 - "$RUNNER_TEMP/soak.json" "$CELLAR_UNKERNEL_SOAK_SECONDS" <<'PYTHON'
+          python3 - "$RUNNER_TEMP/soak.json" "$CELLULE_UNKERNEL_SOAK_SECONDS" <<'PYTHON'
           import json
           from pathlib import Path
           import sys
@@ -627,7 +627,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked -p cellar-container --features unkernel-wasmtime --lib -- \
+          cargo test --locked -p cellule-container --features unkernel-wasmtime --lib -- \
             workspace::request::tests workspace::activity::tests | tee "$RUNNER_TEMP/managed-unit.log"
           grep -F 'dropped_and_failed_calls_leave_distinct_counts ... ok' "$RUNNER_TEMP/managed-unit.log"
           grep -F 'sandbox_admission_checks_raw_and_encoded_lengths ... ok' "$RUNNER_TEMP/managed-unit.log"
@@ -636,7 +636,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+          cargo test --locked -p cellule-container --features unkernel-wasmtime --test unkernel -- \
             --ignored --nocapture --exact workspaces::managed::load::sustained_managed_isolation_and_rollback \
             | tee "$RUNNER_TEMP/managed-load.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/managed-load.log"
@@ -656,7 +656,7 @@ jobs:
     if: inputs.mode == 'linux-recovery' || inputs.mode == 'linux-sandbox' || inputs.mode == 'qualification' || inputs.mode == 'linux-release' || inputs.mode == 'linux-coverage'
     name: Fleet-managed Linux sandboxes and CLI
     env:
-      CELLAR_COMPONENT_PROBE: target/debug/examples/unkernel-component
+      CELLULE_COMPONENT_PROBE: target/debug/examples/unkernel-component
     runs-on: ubuntu-22.04
     timeout-minutes: 75
     steps:
@@ -667,19 +667,19 @@ jobs:
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
           python3 tools/qualification/unkernel/fetch.py
-          cargo build --locked -p cellar-main -p cellar-container --features cellar-container/unkernel-component-probe --example unkernel-component \
-            --bin cellar --bin cellar-sandboxd --example unkernel-sandbox --example unkernel-worker
-          cargo build --locked -p cellar-admin --bin cellar-dashboard
+          cargo build --locked -p cellule -p cellule-container --features cellule-container/unkernel-component-probe --example unkernel-component \
+            --bin cellule --bin cellule-sandboxd --example unkernel-sandbox --example unkernel-worker
+          cargo build --locked -p cellule-admin --bin cellule-dashboard
       - name: Require delivery of an admitted TLS response during node drain
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked -p cellar-container --features unkernel-wasmtime --bin cellar-sandboxd -- \
+          cargo test --locked -p cellule-container --features unkernel-wasmtime --bin cellule-sandboxd -- \
             --exact server::tls::tests::tls_forwards_a_response_after_listener_shutdown | tee "$RUNNER_TEMP/tls-drain.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/tls-drain.log"
       - name: Verify per-cell tokens, live rotation and restart with supervised guests
         if: inputs.mode != 'linux-recovery'
-        run: env -u CELLAR_COMPONENT_PROBE python3 examples/native-unkernel/sandbox_smoke.py --host target/debug/cellar-sandboxd --worker target/debug/examples/unkernel-worker
+        run: env -u CELLULE_COMPONENT_PROBE python3 examples/native-unkernel/sandbox_smoke.py --host target/debug/cellule-sandboxd --worker target/debug/examples/unkernel-worker
       - name: Verify sandbox CLI recovery after graceful restart and forced host exit
         if: inputs.mode != 'linux-recovery'
         run: python3 examples/native-unkernel/sandbox_smoke.py
@@ -691,37 +691,37 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          export CELLAR_UNKERNEL_TEST_DISK="$RUNNER_TEMP/large.kw"
-          python3 tools/qualification/unkernel/data_disk.py 32 "$CELLAR_UNKERNEL_TEST_DISK"
-          cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+          export CELLULE_UNKERNEL_TEST_DISK="$RUNNER_TEMP/large.kw"
+          python3 tools/qualification/unkernel/data_disk.py 32 "$CELLULE_UNKERNEL_TEST_DISK"
+          cargo test --locked -p cellule-container --features unkernel-wasmtime --test unkernel -- \
             --ignored --exact multi_chunk_volume_survives_restart_and_restore | tee "$RUNNER_TEMP/volumes.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/volumes.log"
       - name: Recover through an isolated worker on the surviving fleet node
         env:
-          CELLAR_LINUX_TEST_WORKER: ${{ github.workspace }}/target/debug/examples/unkernel-worker
-          CELLAR_LINUX_TEST_CACHE: ${{ runner.temp }}/fleet-worker-cache
-          CELLAR_LINUX_LEASE_STORE: ${{ runner.temp }}/linux-leases.sqlite
+          CELLULE_LINUX_TEST_WORKER: ${{ github.workspace }}/target/debug/examples/unkernel-worker
+          CELLULE_LINUX_TEST_CACHE: ${{ runner.temp }}/fleet-worker-cache
+          CELLULE_LINUX_LEASE_STORE: ${{ runner.temp }}/linux-leases.sqlite
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -m 700 "$CELLAR_LINUX_TEST_CACHE"
+          mkdir -m 700 "$CELLULE_LINUX_TEST_CACHE"
           # Let the worker prepare from an empty cache, then exercise the same
           # binary with a lost mutation reply on a separate pair of nodes.
           recover() {
-            cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+            cargo test --locked -p cellule-container --features unkernel-wasmtime --test unkernel -- \
               --ignored --nocapture --exact "workspaces::managed::$1" 2>&1 | tee "$RUNNER_TEMP/$2.log"
             grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/$2.log"
             grep -F "linux-worker-prepared already_cached=$3" "$RUNNER_TEMP/$2.log"
           }
           recover managed_sandbox_recovers_after_fencing_and_reclaims_idle_capacity managed-sandbox false
-          unset CELLAR_LINUX_LEASE_STORE
+          unset CELLULE_LINUX_LEASE_STORE
           recover managed_sandbox_lost_worker_reply_after_fencing managed-loss true
           sed -n 's/.*linux-console-sample //p' "$RUNNER_TEMP/managed-loss.log" > "$RUNNER_TEMP/loss-counters.jsonl"
           jq -se 'length == 2 and (.[1] | .sandbox_errors == 1 and .sandbox_fenced == 4 and
             .sandbox_nonzero == 1 and .commits == 2 and .guests == 0 and .memory_bytes == 0 and
             .checkpoint_bytes == 0 and .vcpus == 0)' "$RUNNER_TEMP/loss-counters.jsonl"
-          "$CELLAR_LINUX_TEST_WORKER" "$PWD/tools/qualification/unkernel/unkernel.wasm" \
-            "$CELLAR_LINUX_TEST_CACHE" 180 --self-test
+          "$CELLULE_LINUX_TEST_WORKER" "$PWD/tools/qualification/unkernel/unkernel.wasm" \
+            "$CELLULE_LINUX_TEST_CACHE" 180 --self-test
       - uses: actions/setup-node@v6
         with:
           node-version: '24.13.1'
@@ -731,15 +731,15 @@ jobs:
           npm ci
           npx playwright install --with-deps chromium
           npm run build
-          export CELLAR_LINUX_LEASE_LOG="$RUNNER_TEMP/managed-sandbox.log"
-          export CELLAR_LINUX_DASHBOARD="$RUNNER_TEMP/linux-dashboard.json"
-          export CELLAR_LINUX_CONSOLE_TOKEN="$(openssl rand -hex 32)"
+          export CELLULE_LINUX_LEASE_LOG="$RUNNER_TEMP/managed-sandbox.log"
+          export CELLULE_LINUX_DASHBOARD="$RUNNER_TEMP/linux-dashboard.json"
+          export CELLULE_LINUX_CONSOLE_TOKEN="$(openssl rand -hex 32)"
           jq -n --arg assets "$PWD/dist" '{
             listen: "127.0.0.1:4174", assets: $assets, audit: "audit.sqlite",
             origins: ["http://127.0.0.1:4174"],
             fleets: [{id:"main",name:"Linux",environment:"Test",local_store:"linux-leases.sqlite"}],
-            users: [{id:"reader",token_env:"CELLAR_LINUX_CONSOLE_TOKEN",grants:{main:["metadata_read"]}}]
-          }' > "$CELLAR_LINUX_DASHBOARD"
+            users: [{id:"reader",token_env:"CELLULE_LINUX_CONSOLE_TOKEN",grants:{main:["metadata_read"]}}]
+          }' > "$CELLULE_LINUX_DASHBOARD"
           npm run test:ui -- --workers=1 --grep 'Linux node'
       - name: Save numeric lease observations
         shell: bash
@@ -766,14 +766,14 @@ jobs:
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
           python3 tools/qualification/unkernel/fetch.py
-          cargo build --release --locked -j2 -p cellar-container --features unkernel-wasmtime --example unkernel-bench
+          cargo build --release --locked -j2 -p cellule-container --features unkernel-wasmtime --example unkernel-bench
       - name: Measure 10,000 warm requests through four concurrent cells
         env:
-          CELLAR_UNKERNEL_GOVERNOR: "1"
-          CELLAR_UNKERNEL_TEMPLATES: "1"
+          CELLULE_UNKERNEL_GOVERNOR: "1"
+          CELLULE_UNKERNEL_TEMPLATES: "1"
         run: |
           set -euo pipefail
-          export CELLAR_UNKERNEL_CACHE="$(mktemp -d)"
+          export CELLULE_UNKERNEL_CACHE="$(mktemp -d)"
           target/release/examples/unkernel-bench 4 25 100 | tee "$RUNNER_TEMP/governed-warm.json"
           jq -e '
             .governor.peak_guests == 4 and .governor.sampled_cpu_ns > 0 and
@@ -804,7 +804,7 @@ jobs:
           sudo apt-get install -y g++-aarch64-linux-gnu
           bash tools/qualification/unkernel/build_iwasm.sh "$RUNNER_TEMP/wamr"
           python3 tools/qualification/unkernel/fetch.py
-          cargo build --locked -p cellar-container --features unkernel-wasmtime --example unkernel-wasi
+          cargo build --locked -p cellule-container --features unkernel-wasmtime --example unkernel-wasi
           python3 tools/qualification/unkernel/wasi.py target/debug/examples/unkernel-wasi \
             tools/qualification/unkernel/unkernel.wasm "$RUNNER_TEMP/wamr/build/iwasm"
       - name: Verify a GiB of writes, snapshot recycling and connection lifetimes
@@ -813,9 +813,9 @@ jobs:
           set -euo pipefail
           rustup toolchain install "$RUST_VERSION" --profile minimal
           python3 tools/qualification/unkernel/fetch.py
-          export CELLAR_UNKERNEL_TEST_DISK="$RUNNER_TEMP/pressure.kw"
-          python3 tools/qualification/unkernel/data_disk.py 32 "$CELLAR_UNKERNEL_TEST_DISK"
-          cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+          export CELLULE_UNKERNEL_TEST_DISK="$RUNNER_TEMP/pressure.kw"
+          python3 tools/qualification/unkernel/data_disk.py 32 "$CELLULE_UNKERNEL_TEST_DISK"
+          cargo test --locked -p cellule-container --features unkernel-wasmtime --test unkernel -- \
             --ignored --exact --test-threads=1 --nocapture \
             workspaces::scale::pressure::persistent_io_endurance gateway_resume::pressure::gateway_endurance \
             2>&1 | tee "$RUNNER_TEMP/io-endurance.log"
@@ -852,8 +852,8 @@ jobs:
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
           python3 tools/qualification/unkernel/fetch.py
-          cargo build --locked -p cellar-container --features unkernel-wasmtime --example unkernel-worker
-          cargo test --locked -p cellar-container --features unkernel-wasmtime --lib unkernel::
+          cargo build --locked -p cellule-container --features unkernel-wasmtime --example unkernel-worker
+          cargo test --locked -p cellule-container --features unkernel-wasmtime --lib unkernel::
       - name: Run network jobs, recover a durable worker and reject stale writers
         run: |
           target/debug/examples/unkernel-worker "$PWD/tools/qualification/unkernel/unkernel.wasm" \
@@ -876,9 +876,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          export CELLAR_UNKERNEL_TEST_DISK="$RUNNER_TEMP/pressure.kw"
-          python3 tools/qualification/unkernel/data_disk.py 32 "$CELLAR_UNKERNEL_TEST_DISK"
-          cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+          export CELLULE_UNKERNEL_TEST_DISK="$RUNNER_TEMP/pressure.kw"
+          python3 tools/qualification/unkernel/data_disk.py 32 "$CELLULE_UNKERNEL_TEST_DISK"
+          cargo test --locked -p cellule-container --features unkernel-wasmtime --test unkernel -- \
             --ignored --exact --test-threads=1 --nocapture \
             prepared_guests_are_disposable_and_cell_bound \
             workspaces::scale::pressure::retained_regions_under_pressure \
@@ -925,12 +925,12 @@ jobs:
           # Serialize fat-LTO links for the integration harness and its binaries.
           free -h
           df -h .
-          /usr/bin/time -v cargo test --release --locked -j1 -p cellar-container --features unkernel-wasmtime --test unkernel --no-run
+          /usr/bin/time -v cargo test --release --locked -j1 -p cellule-container --features unkernel-wasmtime --test unkernel --no-run
       - name: Check embedded files, managed handles and loopback gateway policy
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --release --locked -j1 -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+          cargo test --release --locked -j1 -p cellule-container --features unkernel-wasmtime --test unkernel -- \
             --ignored --exact --test-threads=1 embedded_wasmtime_without_node \
             gateway_dhcp_dns_tcp_udp_and_cell_policy workspaces::sandbox::sandbox_sdk_end_to_end \
             | tee "$RUNNER_TEMP/contracts.log"
@@ -939,7 +939,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --release --locked -j1 -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+          cargo test --release --locked -j1 -p cellule-container --features unkernel-wasmtime --test unkernel -- \
             --ignored --exact --nocapture workspaces::managed::load::managed_release_isolation_and_rollback \
             2>&1 | tee "$RUNNER_TEMP/managed.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/managed.log"
@@ -970,21 +970,21 @@ jobs:
           set -euo pipefail
           rustup toolchain install "$RUST_VERSION" --profile minimal
           python3 tools/qualification/unkernel/fetch.py
-          cargo build --locked -p cellar-container --features unkernel-wasmtime --example unkernel-governor
-          cargo test --locked -p cellar-container --features unkernel-wasmtime --lib -- \
+          cargo build --locked -p cellule-container --features unkernel-wasmtime --example unkernel-governor
+          cargo test --locked -p cellule-container --features unkernel-wasmtime --lib -- \
             governor wasm::host::park_tests | tee "$RUNNER_TEMP/governor-tests.log"
           grep -F 'only_smp_park_busy_can_request_one_more_checkpoint ... ok' "$RUNNER_TEMP/governor-tests.log"
       - name: Qualify SMP fork, isolation and clean-page reuse at 2, 4, 8 and 16 vCPUs
         env:
-          CELLAR_UNKERNEL_SMP_MATRIX: "1"
+          CELLULE_UNKERNEL_SMP_MATRIX: "1"
         run: |
           set -euo pipefail
-          cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+          cargo test --locked -p cellule-container --features unkernel-wasmtime --test unkernel -- \
             --ignored --exact workspaces::workspace_smp | tee "$RUNNER_TEMP/smp.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/smp.log"
       - name: Run concurrent cells with and without admission limits
         run: |
-          export CELLAR_UNKERNEL_CACHE="$(mktemp -d)"
+          export CELLULE_UNKERNEL_CACHE="$(mktemp -d)"
           probe=target/debug/examples/unkernel-governor
           "$probe" 4 4 5 control
           "$probe" 4 4 5 memory
@@ -995,15 +995,15 @@ jobs:
           done
       - name: Measure governed warm execution and prepared restores
         run: |
-          cargo build --locked -p cellar-container --features unkernel-wasmtime --example unkernel-bench
-          export CELLAR_UNKERNEL_CACHE="$(mktemp -d)"
-          export CELLAR_UNKERNEL_GOVERNOR=1 CELLAR_UNKERNEL_TEMPLATES=1
+          cargo build --locked -p cellule-container --features unkernel-wasmtime --example unkernel-bench
+          export CELLULE_UNKERNEL_CACHE="$(mktemp -d)"
+          export CELLULE_UNKERNEL_GOVERNOR=1 CELLULE_UNKERNEL_TEMPLATES=1
           target/debug/examples/unkernel-bench 4 10 100
       - name: Verify CPU interruption, recovery, checkpoints and SMP
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+          cargo test --locked -p cellule-container --features unkernel-wasmtime --test unkernel -- \
             --ignored --test-threads=1 --exact governor::governor_pressure_cpu_and_recovery \
             workspaces::workspace_smp | tee "$RUNNER_TEMP/governor.log"
           grep -F 'test result: ok. 2 passed;' "$RUNNER_TEMP/governor.log"
@@ -1023,7 +1023,7 @@ jobs:
           test "$(uname -m)" = arm64
           rustup toolchain install "$RUST_VERSION" --profile minimal
           python3 tools/qualification/unkernel/fetch.py
-          cargo test --locked -p cellar-container --features unkernel-wasmtime --test unkernel -- \
+          cargo test --locked -p cellule-container --features unkernel-wasmtime --test unkernel -- \
             --ignored --exact gateway_resume::gateway_under_load --nocapture |
             tee "$RUNNER_TEMP/gateway-load.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/gateway-load.log"
@@ -1046,14 +1046,14 @@ jobs:
         run: |
           test "$(uname -m)" = "${{ matrix.arch }}"
           rustup toolchain install "$RUST_VERSION" --profile minimal
-          cargo build --locked -p cellar-container --features unkernel-wasmtime --example native-unkernel
+          cargo build --locked -p cellule-container --features unkernel-wasmtime --example native-unkernel
           python3 tools/qualification/unkernel/fetch.py
           python3 examples/native-unkernel/checkpoint_smoke.py --export "$RUNNER_TEMP/fixture"
       - name: Publish a two-CPU workspace and force fleet lease expiry
         shell: bash
         run: |
           set -euo pipefail
-          test_bin=$(cargo test --locked -p cellar-container --features unkernel-wasmtime \
+          test_bin=$(cargo test --locked -p cellule-container --features unkernel-wasmtime \
             --test unkernel --no-run --message-format=json-render-diagnostics | \
             jq -ser '[.[] | select(.target.name == "unkernel" and .executable != null)] |
               if length == 1 then .[0].executable else error("missing unkernel harness") end')
@@ -1079,7 +1079,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked -p cellar-container --features unkernel-wasmtime --lib -- \
+          cargo test --locked -p cellule-container --features unkernel-wasmtime --lib -- \
             --exact unkernel::wasm::memory::tracking_tests::dirty_and_full_captures_agree_across_cow_siblings_and_reuse |
             tee "$RUNNER_TEMP/memory-tracking.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/memory-tracking.log"
@@ -1216,7 +1216,7 @@ jobs:
       - name: Build the release CLI and filesystem application
         run: |
           set -o pipefail
-          cargo build --release --locked -p cellar-main --bin cellar --bin cellar-native-examples \
+          cargo build --release --locked -p cellule --bin cellule --bin cellule-native-examples \
             2>&1 | tee "$RUNNER_TEMP/filesystem-release/build.log"
           python3 - <<'PY'
           import hashlib, json, os, platform, subprocess
@@ -1228,7 +1228,7 @@ jobs:
               "profile": "release",
               "executables": {
                   name: hashlib.sha256((Path("target/release") / name).read_bytes()).hexdigest()
-                  for name in ("cellar", "cellar-native-examples")
+                  for name in ("cellule", "cellule-native-examples")
               },
           }
           Path(os.environ["RUNNER_TEMP"], "filesystem-release", "artifacts.json").write_text(json.dumps(result, indent=2) + "\n")
@@ -1236,7 +1236,7 @@ jobs:
       - name: Exercise the release filesystem application and restart
         run: |
           set -o pipefail
-          python3 examples/focused_smoke.py --cellar target/release/cellar \
+          python3 examples/focused_smoke.py --cellule target/release/cellule \
             --example filesystem --profile release \
             2>&1 | tee "$RUNNER_TEMP/filesystem-release/smoke.log"
           python3 - <<'PY'
@@ -1343,7 +1343,7 @@ jobs:
       - name: Select embedded Python
         run: echo "PYO3_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
       - name: Check native-only libraries without Python
-        run: PYO3_PYTHON=/nonexistent/cellar-native-only cargo check -p cellar-main -p cellar-python --no-default-features --lib --locked
+        run: PYO3_PYTHON=/nonexistent/cellule-native-only cargo check -p cellule -p cellule-python --no-default-features --lib --locked
       - name: Test native Python prerequisite capture
         run: python3 tools/python/test_native_prerequisites.py
       - name: Test Python qualification guards
@@ -1359,16 +1359,16 @@ jobs:
           python3 tools/rpc/test_python_failure.py
       - name: Test embedded Python adapter
         env:
-          CELLAR_FS_PY_CANCELLATION_REPORT: ${{ runner.temp }}/filesystem-python-task-cancellation.json
-          CELLAR_FS_CONCURRENCY_REPORT_DIR: ${{ runner.temp }}/filesystem-python-concurrency
+          CELLULE_FS_PY_CANCELLATION_REPORT: ${{ runner.temp }}/filesystem-python-task-cancellation.json
+          CELLULE_FS_CONCURRENCY_REPORT_DIR: ${{ runner.temp }}/filesystem-python-concurrency
         run: |
-          python -m venv .cellar/rpc/python
-          .cellar/rpc/python/bin/python -m pip install protobuf==7.34.2
-          export CELLAR_RPC_PYTHON_SITE="$(.cellar/rpc/python/bin/python -c 'import site; print(site.getsitepackages()[0])')"
-          .cellar/rpc/python/bin/python -B tools/rpc/test_python_rpc.py
-          cargo test -p cellar-python --features embed --locked -- --test-threads=1
-          cargo test --locked -p cellar-python --features embed --test filesystem -- --read-only
-          cargo test --locked -p cellar-python --features embed --test filesystem -- --task-cancellation
+          python -m venv .cellule/rpc/python
+          .cellule/rpc/python/bin/python -m pip install protobuf==7.34.2
+          export CELLULE_RPC_PYTHON_SITE="$(.cellule/rpc/python/bin/python -c 'import site; print(site.getsitepackages()[0])')"
+          .cellule/rpc/python/bin/python -B tools/rpc/test_python_rpc.py
+          cargo test -p cellule-python --features embed --locked -- --test-threads=1
+          cargo test --locked -p cellule-python --features embed --test filesystem -- --read-only
+          cargo test --locked -p cellule-python --features embed --test filesystem -- --task-cancellation
       - name: Preserve Python filesystem task-cancellation observations
         if: always()
         uses: actions/upload-artifact@v6
@@ -1380,11 +1380,11 @@ jobs:
           if-no-files-found: ignore
       - name: Verify native and Python baseline harness
         run: |
-          cargo build -p cellar-python --example python-offered-load --no-default-features --locked
+          cargo build -p cellule-python --example python-offered-load --no-default-features --locked
           python tools/python/test_offered.py target/debug/examples/python-offered-load
-          cargo build -p cellar-python --example python-baseline --no-default-features --locked
+          cargo build -p cellule-python --example python-baseline --no-default-features --locked
           cp target/debug/examples/python-baseline "$RUNNER_TEMP/baseline-native"
-          cargo build -p cellar-python --example python-baseline --features embed --locked
+          cargo build -p cellule-python --example python-baseline --features embed --locked
           cp target/debug/examples/python-baseline "$RUNNER_TEMP/baseline-python"
           python tools/python/baseline.py --native-host "$RUNNER_TEMP/baseline-native" \
             --python-host "selected=$RUNNER_TEMP/baseline-python" \
@@ -1433,52 +1433,52 @@ jobs:
       - name: Qualify actual loaded Python threading ABI
         run: |
           python -m pip install uv==0.11.19
-          export CELLAR_ABI_PREFIX="$(mktemp -d "$RUNNER_TEMP/cellar-abi-runtime-XXXXXX")"
-          uv python install "$OPPOSITE_RUNTIME" --install-dir "$CELLAR_ABI_PREFIX" --no-bin
-          export CELLAR_OPPOSITE_PYTHON="$(UV_PYTHON_INSTALL_DIR="$CELLAR_ABI_PREFIX" uv python find --managed-python "$OPPOSITE_RUNTIME")"
+          export CELLULE_ABI_PREFIX="$(mktemp -d "$RUNNER_TEMP/cellule-abi-runtime-XXXXXX")"
+          uv python install "$OPPOSITE_RUNTIME" --install-dir "$CELLULE_ABI_PREFIX" --no-bin
+          export CELLULE_OPPOSITE_PYTHON="$(UV_PYTHON_INSTALL_DIR="$CELLULE_ABI_PREFIX" uv python find --managed-python "$OPPOSITE_RUNTIME")"
           python -O tools/python/qualify_loaded_abi.py --host "$RUNNER_TEMP/baseline-python" \
-            --compiled-python "$PYO3_PYTHON" --opposite-python "$CELLAR_OPPOSITE_PYTHON" \
+            --compiled-python "$PYO3_PYTHON" --opposite-python "$CELLULE_OPPOSITE_PYTHON" \
             --output "$RUNNER_TEMP/python-loaded-abi"
       - name: Exercise embedded Python package
         run: |
-          export CELLAR_PYTHON_PREFIX="$(mktemp -d "$RUNNER_TEMP/cellar-python-XXXXXX")"
-          uv python install "$ABI_RUNTIME" --install-dir "$CELLAR_PYTHON_PREFIX/runtime" --no-bin
-          export PYO3_PYTHON="$(UV_PYTHON_INSTALL_DIR="$CELLAR_PYTHON_PREFIX/runtime" uv python find --managed-python "$ABI_RUNTIME")"
+          export CELLULE_PYTHON_PREFIX="$(mktemp -d "$RUNNER_TEMP/cellule-python-XXXXXX")"
+          uv python install "$ABI_RUNTIME" --install-dir "$CELLULE_PYTHON_PREFIX/runtime" --no-bin
+          export PYO3_PYTHON="$(UV_PYTHON_INSTALL_DIR="$CELLULE_PYTHON_PREFIX/runtime" uv python find --managed-python "$ABI_RUNTIME")"
           export PYTHONDONTWRITEBYTECODE=1
           "$PYO3_PYTHON" -I -B -m pip download --require-hashes --only-binary :all: \
-            -r examples/python/requirements.lock --dest "$CELLAR_PYTHON_PREFIX/wheels"
-          "$PYO3_PYTHON" -I -B -m pip install --no-index --find-links "$CELLAR_PYTHON_PREFIX/wheels" \
-            --require-hashes --only-binary :all: --target "$CELLAR_PYTHON_PREFIX/site" \
+            -r examples/python/requirements.lock --dest "$CELLULE_PYTHON_PREFIX/wheels"
+          "$PYO3_PYTHON" -I -B -m pip install --no-index --find-links "$CELLULE_PYTHON_PREFIX/wheels" \
+            --require-hashes --only-binary :all: --target "$CELLULE_PYTHON_PREFIX/site" \
             -r examples/python/requirements.lock
-          unset CELLAR_PYTHON_INVENTORY
-          cargo build -p cellar-python --bin cellar-python-example --features embed --locked
-          export CELLAR_PYTHON_INVENTORY="$CELLAR_PYTHON_PREFIX/inventory.json"
+          unset CELLULE_PYTHON_INVENTORY
+          cargo build -p cellule-python --bin cellule-python-example --features embed --locked
+          export CELLULE_PYTHON_INVENTORY="$CELLULE_PYTHON_PREFIX/inventory.json"
           python tools/python/environment.py capture --python "$PYO3_PYTHON" \
-            --site-packages "$CELLAR_PYTHON_PREFIX/site" --native-host target/debug/cellar-python-example --source examples/python/app.py \
+            --site-packages "$CELLULE_PYTHON_PREFIX/site" --native-host target/debug/cellule-python-example --source examples/python/app.py \
             --filename app.py --descriptor examples/python/descriptor.json \
-            --target x86_64-unknown-linux-gnu --output "$CELLAR_PYTHON_INVENTORY"
-          python tools/python/environment.py bundle "$CELLAR_PYTHON_INVENTORY" \
-            --prefix "$CELLAR_PYTHON_PREFIX" --output "$CELLAR_PYTHON_PREFIX/environment.tar.gz"
+            --target x86_64-unknown-linux-gnu --output "$CELLULE_PYTHON_INVENTORY"
+          python tools/python/environment.py bundle "$CELLULE_PYTHON_INVENTORY" \
+            --prefix "$CELLULE_PYTHON_PREFIX" --output "$CELLULE_PYTHON_PREFIX/environment.tar.gz"
           python tools/python/environment.py project examples/python/project.json \
-            --inventory "$CELLAR_PYTHON_INVENTORY" --archive "$CELLAR_PYTHON_PREFIX/environment.tar.gz" \
-            --output "$CELLAR_PYTHON_PREFIX/project.json"
-          cargo build -p cellar-main --bin cellar --example python-package-qualification --locked
-          python examples/python/smoke.py --cellar target/debug/cellar \
-            --project "$CELLAR_PYTHON_PREFIX/project.json" --with-cron ${{ matrix.python == '3.14t' && '--expect-free-threaded' || '' }}
-          target/debug/cellar build "$CELLAR_PYTHON_PREFIX/project.json" --output "$RUNNER_TEMP/python-package"
-          python tools/python/qualify_inventory.py --host target/debug/cellar-python-example \
-            --inventory "$CELLAR_PYTHON_INVENTORY" --scratch-prefix "$CELLAR_PYTHON_PREFIX"
-          python tools/python/qualify_prerequisites.py --inventory "$CELLAR_PYTHON_INVENTORY" \
-            --native-host target/debug/cellar-python-example --target-dir target \
+            --inventory "$CELLULE_PYTHON_INVENTORY" --archive "$CELLULE_PYTHON_PREFIX/environment.tar.gz" \
+            --output "$CELLULE_PYTHON_PREFIX/project.json"
+          cargo build -p cellule --bin cellule --example python-package-qualification --locked
+          python examples/python/smoke.py --cellule target/debug/cellule \
+            --project "$CELLULE_PYTHON_PREFIX/project.json" --with-cron ${{ matrix.python == '3.14t' && '--expect-free-threaded' || '' }}
+          target/debug/cellule build "$CELLULE_PYTHON_PREFIX/project.json" --output "$RUNNER_TEMP/python-package"
+          python tools/python/qualify_inventory.py --host target/debug/cellule-python-example \
+            --inventory "$CELLULE_PYTHON_INVENTORY" --scratch-prefix "$CELLULE_PYTHON_PREFIX"
+          python tools/python/qualify_prerequisites.py --inventory "$CELLULE_PYTHON_INVENTORY" \
+            --native-host target/debug/cellule-python-example --target-dir target \
             --output "$RUNNER_TEMP/python-prerequisite-qualification"
-          python tools/python/rolling_project.py "$CELLAR_PYTHON_PREFIX/project.json" \
-            --native-host target/debug/cellar-python-example \
+          python tools/python/rolling_project.py "$CELLULE_PYTHON_PREFIX/project.json" \
+            --native-host target/debug/cellule-python-example \
             --output "$RUNNER_TEMP/python-rolling-project"
-          target/debug/cellar build "$RUNNER_TEMP/python-rolling-project/project.json" \
+          target/debug/cellule build "$RUNNER_TEMP/python-rolling-project/project.json" \
             --output "$RUNNER_TEMP/python-package-v2"
-          cargo run -p cellar-main --example python-package-qualification --locked -- \
+          cargo run -p cellule --example python-package-qualification --locked -- \
             "$RUNNER_TEMP/python-package" "$RUNNER_TEMP" "$RUNNER_TEMP/python-package-v2" \
-            --supervisor "$PWD/target/debug/cellar"
+            --supervisor "$PWD/target/debug/cellule"
       - uses: actions/upload-artifact@v6
         if: always()
         with:
@@ -1509,13 +1509,13 @@ jobs:
       - name: Select embedded Python
         run: echo "PYO3_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
       - name: Doctests
-        run: cargo test --workspace --exclude cellar-javascript --exclude cellar-rpc-qualification --all-features --doc --locked
+        run: cargo test --workspace --exclude cellule-javascript --exclude cellule-rpc-qualification --all-features --doc --locked
       - name: Embedded Rust disposable Linux guests
         run: |
           python3 tools/qualification/unkernel/fetch.py --distros
-          cargo test --locked -p cellar-container --features unkernel-wasmtime \
+          cargo test --locked -p cellule-container --features unkernel-wasmtime \
             --test unkernel -- --include-ignored --test-threads=1
-          cargo build --locked -p cellar-container --features unkernel-wasmtime --example native-unkernel
+          cargo build --locked -p cellule-container --features unkernel-wasmtime --example native-unkernel
           python3 examples/native-unkernel/smoke.py target/debug/examples/native-unkernel \
             tools/qualification/unkernel/unkernel.wasm
       - name: Qualify dense filesystem writes and cold recovery
@@ -1524,12 +1524,12 @@ jobs:
           CARGO_PROFILE_TEST_OPT_LEVEL: "1"
           CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: "true"
           CARGO_PROFILE_TEST_OVERFLOW_CHECKS: "true"
-          CELLAR_FS_CAPACITY_MIB: "10"
-          CELLAR_FS_CAPACITY_REPORT: ${{ runner.temp }}/filesystem-dense-capacity.json
-          RUST_LOG: 'warn,cellar::actor::effects=info,store[node_lease_store]=debug'
+          CELLULE_FS_CAPACITY_MIB: "10"
+          CELLULE_FS_CAPACITY_REPORT: ${{ runner.temp }}/filesystem-dense-capacity.json
+          RUST_LOG: 'warn,cellule::actor::effects=info,store[node_lease_store]=debug'
         run: |
           set -o pipefail
-          cargo test --locked -p cellar-main --all-features --test native_node --no-run
+          cargo test --locked -p cellule --all-features --test native_node --no-run
           # Complete build writeback before the live durability qualification.
           sync -f "${CARGO_TARGET_DIR:-$PWD/target}"
           # FULL-sync lease commits on the root disk have stalled past the
@@ -1544,7 +1544,7 @@ jobs:
             cat "$RUNNER_TEMP/flush-probe.log"
           }
           trap report_probe EXIT
-          cargo test --locked -p cellar-main --all-features --test native_node \
+          cargo test --locked -p cellule --all-features --test native_node \
             filesystem_dense_capacity_cold_recovery -- --ignored --nocapture \
             2>&1 | tee "$RUNNER_TEMP/filesystem-dense-capacity.log"
       - name: Preserve dense filesystem observations
@@ -1558,31 +1558,31 @@ jobs:
           if-no-files-found: ignore
       - name: Test Axum feature modes and generated contract
         run: |
-          cargo test -p cellar-axum --no-default-features --locked --no-run
+          cargo test -p cellule-axum --no-default-features --locked --no-run
           # Keep compiler writeback outside the live one-second lease checks.
           sync -f "${CARGO_TARGET_DIR:-$PWD/target}"
-          cargo test -p cellar-axum --no-default-features --locked
-          cargo check -p cellar-axum-counter --no-default-features --bins --locked
-          cargo run -p cellar-axum-counter --bin export-openapi --locked -- "$RUNNER_TEMP/counter-openapi.json"
+          cargo test -p cellule-axum --no-default-features --locked
+          cargo check -p cellule-axum-counter --no-default-features --bins --locked
+          cargo run -p cellule-axum-counter --bin export-openapi --locked -- "$RUNNER_TEMP/counter-openapi.json"
           diff examples/axum-counter/openapi.json "$RUNNER_TEMP/counter-openapi.json"
           python3 examples/axum-counter/generate_client.py "$RUNNER_TEMP/counter-openapi.json" "$RUNNER_TEMP/counter-client.rs"
           rustfmt --edition 2021 "$RUNNER_TEMP/counter-client.rs"
           diff examples/axum-counter/generated_client.rs "$RUNNER_TEMP/counter-client.rs"
       - name: Build a Rust application package
         run: |
-          cargo run -p cellar-main --bin cellar --locked -- \
+          cargo run -p cellule --bin cellule --locked -- \
             build examples/native-counter/project.json \
             --output "$RUNNER_TEMP/native-counter-package"
       - name: Exercise native Rust examples
         run: |
-          cargo build -p cellar-main --bin cellar --bin cellar-native-examples \
-            --bin cellar-example-embedded --locked
-          python3 examples/focused_smoke.py --cellar target/debug/cellar --with-cron
-          python3 examples/smoke.py --cellar target/debug/cellar
-          python3 examples/smoke.py --cellar target/debug/cellar \
+          cargo build -p cellule --bin cellule --bin cellule-native-examples \
+            --bin cellule-example-embedded --locked
+          python3 examples/focused_smoke.py --cellule target/debug/cellule --with-cron
+          python3 examples/smoke.py --cellule target/debug/cellule
+          python3 examples/smoke.py --cellule target/debug/cellule \
             --project examples/team-services/project.json --suite team
-          python3 examples/platform_smoke.py --cellar target/debug/cellar \
-            --embedded target/debug/cellar-example-embedded --with-containers
+          python3 examples/platform_smoke.py --cellule target/debug/cellule \
+            --embedded target/debug/cellule-example-embedded --with-containers
 
   native_shards:
     if: github.event_name == 'schedule' || inputs.mode == 'nightly' || inputs.mode == 'qualification'
@@ -1635,7 +1635,7 @@ jobs:
         env:
           # Failed native fixtures retain synthetic recovery observations here.
           TMPDIR: ${{ runner.temp }}/native-failure-fixtures
-          CELLAR_FS_FAULT_REPORT: ${{ runner.temp }}/filesystem-proof-fault.json
+          CELLULE_FS_FAULT_REPORT: ${{ runner.temp }}/filesystem-proof-fault.json
           NATIVE_SHARD: ${{ matrix.shard }}
           # Live fixtures sometimes miss a deadline on a hosted runner. Nightly
           # runs each failed test once more and reports it either way; a
@@ -1697,14 +1697,14 @@ jobs:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_LAB_DEBUG: '0'
       PYTHONDONTWRITEBYTECODE: '1'
-      CELLAR_LOAD_REPETITIONS: ${{ inputs.load_repetitions }}
-      CELLAR_LOAD_READ_CELLS: ${{ inputs.load_read_cells }}
-      CELLAR_LOAD_PYTHON_READ_MODE: ${{ inputs.load_python_read_mode }}
-      CELLAR_LOAD_CELL_ECHO: ${{ inputs.load_cell_echo }}
-      CELLAR_LOAD_BODY_BYTES: ${{ inputs.load_body_bytes }}
-      CELLAR_LOAD_SHA: ${{ inputs.replay_sha }}
-      CELLAR_LOAD_PYTHON: ${{ matrix.python }}
-      CELLAR_LOAD_BASELINE_SHA: ${{ inputs.load_baseline_sha }}
+      CELLULE_LOAD_REPETITIONS: ${{ inputs.load_repetitions }}
+      CELLULE_LOAD_READ_CELLS: ${{ inputs.load_read_cells }}
+      CELLULE_LOAD_PYTHON_READ_MODE: ${{ inputs.load_python_read_mode }}
+      CELLULE_LOAD_CELL_ECHO: ${{ inputs.load_cell_echo }}
+      CELLULE_LOAD_BODY_BYTES: ${{ inputs.load_body_bytes }}
+      CELLULE_LOAD_SHA: ${{ inputs.replay_sha }}
+      CELLULE_LOAD_PYTHON: ${{ matrix.python }}
+      CELLULE_LOAD_BASELINE_SHA: ${{ inputs.load_baseline_sha }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -1719,28 +1719,28 @@ jobs:
           python tools/python/test_build_identity.py
           python - <<'PY'
           import os, re, subprocess
-          repetitions = int(os.environ['CELLAR_LOAD_REPETITIONS'])
+          repetitions = int(os.environ['CELLULE_LOAD_REPETITIONS'])
           if not 1 <= repetitions <= 5:
               raise SystemExit('load_repetitions must be from 1 to 5')
-          if not 0 <= int(os.environ['CELLAR_LOAD_READ_CELLS']) <= 64:
+          if not 0 <= int(os.environ['CELLULE_LOAD_READ_CELLS']) <= 64:
               raise SystemExit('load_read_cells must be from 0 to 64')
-          read_mode = os.environ['CELLAR_LOAD_PYTHON_READ_MODE']
+          read_mode = os.environ['CELLULE_LOAD_PYTHON_READ_MODE']
           if read_mode not in ('nested', 'initial', 'direct-initial'):
               raise SystemExit('invalid Python read mode')
-          if read_mode != 'nested' and not int(os.environ['CELLAR_LOAD_READ_CELLS']):
+          if read_mode != 'nested' and not int(os.environ['CELLULE_LOAD_READ_CELLS']):
               raise SystemExit('optimized Python read modes require load_read_cells')
-          if os.environ['CELLAR_LOAD_CELL_ECHO'] not in ('true', 'false'):
+          if os.environ['CELLULE_LOAD_CELL_ECHO'] not in ('true', 'false'):
               raise SystemExit('load_cell_echo must be a boolean')
-          if os.environ['CELLAR_LOAD_CELL_ECHO'] == 'true' and int(os.environ['CELLAR_LOAD_READ_CELLS']):
+          if os.environ['CELLULE_LOAD_CELL_ECHO'] == 'true' and int(os.environ['CELLULE_LOAD_READ_CELLS']):
               raise SystemExit('cell echo and cell reads are distinct workloads')
-          if not 0 <= int(os.environ['CELLAR_LOAD_BODY_BYTES']) <= 65536:
+          if not 0 <= int(os.environ['CELLULE_LOAD_BODY_BYTES']) <= 65536:
               raise SystemExit('load_body_bytes must be from 0 to 65536')
           actual = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
-          expected = os.environ.get('CELLAR_LOAD_SHA', '').lower()
+          expected = os.environ.get('CELLULE_LOAD_SHA', '').lower()
           if expected and actual != expected:
               raise SystemExit('Load checkout differs from requested SHA')
           print(f'Optimized load source {actual}', flush=True)
-          baseline = os.environ['CELLAR_LOAD_BASELINE_SHA']
+          baseline = os.environ['CELLULE_LOAD_BASELINE_SHA']
           if baseline and not re.fullmatch('[0-9a-f]{40}', baseline):
               raise SystemExit('load_baseline_sha must be a full lowercase commit SHA')
           cpus = sorted(os.sched_getaffinity(0))
@@ -1748,8 +1748,8 @@ jobs:
               raise SystemExit('Offered load requires disjoint host/client CPU sets')
           width = len(cpus) // 2
           with open(os.environ['GITHUB_ENV'], 'a') as environment:
-              environment.write('CELLAR_LOAD_HOST_CPUS=' + ','.join(map(str, cpus[:width])) + '\n')
-              environment.write('CELLAR_LOAD_CLIENT_CPUS=' + ','.join(map(str, cpus[width:2*width])) + '\n')
+              environment.write('CELLULE_LOAD_HOST_CPUS=' + ','.join(map(str, cpus[:width])) + '\n')
+              environment.write('CELLULE_LOAD_CLIENT_CPUS=' + ','.join(map(str, cpus[width:2*width])) + '\n')
           PY
       - uses: actions/checkout@v6
         if: inputs.load_baseline_sha != ''
@@ -1763,12 +1763,12 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
           export PYO3_PYTHON="$(command -v python)"
-          cargo build -p cellar-python --example python-offered-load --example python-baseline --no-default-features --profile lab --locked
+          cargo build -p cellule-python --example python-offered-load --example python-baseline --no-default-features --profile lab --locked
           cp target/lab/examples/python-baseline "$RUNNER_TEMP/load-native"
-          cargo build -p cellar-python --example python-baseline --features embed --profile lab --locked
+          cargo build -p cellule-python --example python-baseline --features embed --profile lab --locked
           cp target/lab/examples/python-baseline "$RUNNER_TEMP/load-python"
-          if test -n "$CELLAR_LOAD_BASELINE_SHA"; then
-            test "$(git -C .python-load-reference rev-parse HEAD)" = "$CELLAR_LOAD_BASELINE_SHA"
+          if test -n "$CELLULE_LOAD_BASELINE_SHA"; then
+            test "$(git -C .python-load-reference rev-parse HEAD)" = "$CELLULE_LOAD_BASELINE_SHA"
             # A workload change must not masquerade as an adapter speedup.
             for fixture in baseline.rs baseline_host.rs baseline_native.rs baseline_app.py; do
               cmp "tools/python/$fixture" ".python-load-reference/tools/python/$fixture"
@@ -1783,7 +1783,7 @@ jobs:
           PY
             CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target-python-load-reference" cargo build \
               --manifest-path .python-load-reference/Cargo.toml \
-              -p cellar-python --example python-baseline --features embed --profile lab --locked
+              -p cellule-python --example python-baseline --features embed --profile lab --locked
             cp target-python-load-reference/lab/examples/python-baseline "$RUNNER_TEMP/load-python-before"
           fi
           python - <<'PY'
@@ -1794,8 +1794,8 @@ jobs:
           root = Path(os.environ['RUNNER_TEMP'])
           source = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
           builds = [('native', 'load-native', source), ('selected', 'load-python', source)]
-          if os.environ['CELLAR_LOAD_BASELINE_SHA']:
-              builds.append(('baseline', 'load-python-before', os.environ['CELLAR_LOAD_BASELINE_SHA']))
+          if os.environ['CELLULE_LOAD_BASELINE_SHA']:
+              builds.append(('baseline', 'load-python-before', os.environ['CELLULE_LOAD_BASELINE_SHA']))
           report = dict(profile='lab', rustc=subprocess.check_output(['rustc', '-vV'], text=True),
                         python=sys.version, cargo_profiles=tomllib.loads(Path('Cargo.toml').read_text()).get('profile', {}),
                         profile_debug=os.environ['CARGO_PROFILE_LAB_DEBUG'], executables={label:dict(source=revision,
@@ -1812,13 +1812,13 @@ jobs:
         run: |
           python tools/python/churn.py --native-host "$RUNNER_TEMP/load-native" \
             --python-host "selected=$RUNNER_TEMP/load-python" --output "$RUNNER_TEMP/python-load/churn" \
-            --build-profile lab --population 128 --rounds 16 --concurrency 4 --repetitions "$CELLAR_LOAD_REPETITIONS"
+            --build-profile lab --population 128 --rounds 16 --concurrency 4 --repetitions "$CELLULE_LOAD_REPETITIONS"
           python tools/python/churn_report.py "$RUNNER_TEMP/python-load/churn/churn.json" > "$RUNNER_TEMP/python-load/churn/report.md"
           python tools/python/test_churn.py --evidence "$RUNNER_TEMP/python-load/churn/churn.json"
           python - "$RUNNER_TEMP/python-load/churn/churn.json" <<'PY'
           import json, os, sys
           report = json.load(open(sys.argv[1]))
-          expected_free = os.environ['CELLAR_LOAD_PYTHON'].endswith('t')
+          expected_free = os.environ['CELLULE_LOAD_PYTHON'].endswith('t')
           for case in report['cases']:
               runtime = case['python_runtime']
               if runtime is not None and (runtime['free_threaded'] != expected_free or runtime['gil_enabled'] == expected_free):
@@ -1828,22 +1828,22 @@ jobs:
         if: ${{ !cancelled() && steps.build_hosts.outcome == 'success' }}
         run: |
           comparison=()
-          if test -n "$CELLAR_LOAD_BASELINE_SHA"; then
+          if test -n "$CELLULE_LOAD_BASELINE_SHA"; then
             comparison=(--python-host "baseline=$RUNNER_TEMP/load-python-before")
           fi
-          workload=(--body-bytes "$CELLAR_LOAD_BODY_BYTES")
-          if test "$CELLAR_LOAD_READ_CELLS" -gt 0; then
-            workload=(--body-bytes 0 --read-cells "$CELLAR_LOAD_READ_CELLS")
-          elif test "$CELLAR_LOAD_CELL_ECHO" = true; then
+          workload=(--body-bytes "$CELLULE_LOAD_BODY_BYTES")
+          if test "$CELLULE_LOAD_READ_CELLS" -gt 0; then
+            workload=(--body-bytes 0 --read-cells "$CELLULE_LOAD_READ_CELLS")
+          elif test "$CELLULE_LOAD_CELL_ECHO" = true; then
             workload+=(--cell-echo)
           fi
           python tools/python/offered.py --client target/lab/examples/python-offered-load \
             --native-host "$RUNNER_TEMP/load-native" --python-host "selected=$RUNNER_TEMP/load-python" \
             "${comparison[@]}" "${workload[@]}" \
-            --python-read-mode "$CELLAR_LOAD_PYTHON_READ_MODE" \
+            --python-read-mode "$CELLULE_LOAD_PYTHON_READ_MODE" \
             --output "$RUNNER_TEMP/python-load/offered" --build-profile lab \
-            --host-cpus "$CELLAR_LOAD_HOST_CPUS" --client-cpus "$CELLAR_LOAD_CLIENT_CPUS" \
-            --rates 500 5000 15000 --duration-ms 5000 --warmup-ms 500 --max-inflight 64 --repetitions "$CELLAR_LOAD_REPETITIONS"
+            --host-cpus "$CELLULE_LOAD_HOST_CPUS" --client-cpus "$CELLULE_LOAD_CLIENT_CPUS" \
+            --rates 500 5000 15000 --duration-ms 5000 --warmup-ms 500 --max-inflight 64 --repetitions "$CELLULE_LOAD_REPETITIONS"
           python - "$RUNNER_TEMP/python-load/offered/offered.json" <<'PY'
           import json, os, sys
           from pathlib import Path
@@ -1852,13 +1852,13 @@ jobs:
           report = json.load(open(sys.argv[1]))
           if report['status'] != 'complete':
               raise SystemExit('Incomplete offered-load experiment')
-          if report['read_cells'] != int(os.environ['CELLAR_LOAD_READ_CELLS']):
+          if report['read_cells'] != int(os.environ['CELLULE_LOAD_READ_CELLS']):
               raise SystemExit('Measured cell population differs from requested workload')
-          if report['python_read_mode'] != os.environ['CELLAR_LOAD_PYTHON_READ_MODE']:
+          if report['python_read_mode'] != os.environ['CELLULE_LOAD_PYTHON_READ_MODE']:
               raise SystemExit('Measured Python read path differs from requested workload')
-          if report['cell_echo'] != (os.environ['CELLAR_LOAD_CELL_ECHO'] == 'true'):
+          if report['cell_echo'] != (os.environ['CELLULE_LOAD_CELL_ECHO'] == 'true'):
               raise SystemExit('Measured echo route differs from requested workload')
-          expected_body = 0 if report['read_cells'] else int(os.environ['CELLAR_LOAD_BODY_BYTES'])
+          expected_body = 0 if report['read_cells'] else int(os.environ['CELLULE_LOAD_BODY_BYTES'])
           expected_route = '/' if report['read_cells'] else ('/cell-echo' if report['cell_echo'] else '/echo')
           builds = json.loads((Path(sys.argv[1]).parent.parent / 'builds.json').read_text())
           for host in report['hosts']:
@@ -1866,7 +1866,7 @@ jobs:
                   raise SystemExit('Measured executable differs from frozen build')
           for case in report['cases']:
               runtime = case['python_runtime']
-              free = os.environ['CELLAR_LOAD_PYTHON'].endswith('t')
+              free = os.environ['CELLULE_LOAD_PYTHON'].endswith('t')
               if runtime is not None and (runtime['free_threaded'] != free or runtime['gil_enabled'] == free):
                   raise SystemExit('Measured Python ABI/GIL state differs from selected runtime')
               root = Path(sys.argv[1]).parent / f"{case['runtime']}-{case['repetition']}"
@@ -1901,13 +1901,13 @@ jobs:
     steps:
       - name: Validate replay source
         env:
-          CELLAR_NATIVE_REPLAY_SHA: ${{ inputs.replay_sha }}
+          CELLULE_NATIVE_REPLAY_SHA: ${{ inputs.replay_sha }}
         run: |
           python3 - <<'PY'
           import os
           import re
 
-          selected = os.environ["CELLAR_NATIVE_REPLAY_SHA"]
+          selected = os.environ["CELLULE_NATIVE_REPLAY_SHA"]
           if selected and not re.fullmatch(r"[0-9a-fA-F]{40}", selected):
               raise SystemExit("Replay source must be a full 40-character commit SHA")
           PY
@@ -1921,10 +1921,10 @@ jobs:
           rustup default "$RUST_VERSION"
       - name: Replay fresh event fixtures
         env:
-          CELLAR_NATIVE_REPLAY_MODE: ${{ inputs.mode }}
-          CELLAR_NATIVE_REPLAY_SHA: ${{ inputs.replay_sha }}
-          CELLAR_NATIVE_REPETITIONS: ${{ inputs.repetitions }}
-          CELLAR_NATIVE_REPLAY_ROOT: /tmp/cellar-native-replay-${{ github.run_id }}-${{ github.run_attempt }}
+          CELLULE_NATIVE_REPLAY_MODE: ${{ inputs.mode }}
+          CELLULE_NATIVE_REPLAY_SHA: ${{ inputs.replay_sha }}
+          CELLULE_NATIVE_REPETITIONS: ${{ inputs.repetitions }}
+          CELLULE_NATIVE_REPLAY_ROOT: /tmp/cellule-native-replay-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           python3 - <<'PY'
           import json
@@ -1943,22 +1943,22 @@ jobs:
                   "node_events::event_settlement_race::settlement_race_reset_invalidates_pending_ack_and_extension",
               ], 20),
           }
-          mode = os.environ["CELLAR_NATIVE_REPLAY_MODE"]
+          mode = os.environ["CELLULE_NATIVE_REPLAY_MODE"]
           if mode not in fixtures:
               raise SystemExit("Unknown native replay mode")
           selected_cases, maximum = fixtures[mode]
-          repetitions = int(os.environ["CELLAR_NATIVE_REPETITIONS"])
+          repetitions = int(os.environ["CELLULE_NATIVE_REPETITIONS"])
           if not 1 <= repetitions <= maximum:
               raise SystemExit(f"{mode} repetitions must be an integer from 1 to {maximum}")
           actual = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-          expected = os.environ.get("CELLAR_NATIVE_REPLAY_SHA", "").lower()
+          expected = os.environ.get("CELLULE_NATIVE_REPLAY_SHA", "").lower()
           if expected and actual != expected:
               raise SystemExit("Native replay checkout differs from requested commit")
           print(f"Native replay source {actual}", flush=True)
-          root = Path(os.environ["CELLAR_NATIVE_REPLAY_ROOT"])
+          root = Path(os.environ["CELLULE_NATIVE_REPLAY_ROOT"])
           root.mkdir(parents=True, exist_ok=True)
           environment = dict(os.environ, TMPDIR=str(root))
-          command = ["cargo", "test", "-p", "cellar-main", "--all-features", "--test", "native_node", "--locked", "--"]
+          command = ["cargo", "test", "-p", "cellule", "--all-features", "--test", "native_node", "--locked", "--"]
           for selected in selected_cases:
               listed = subprocess.run(command + [selected, "--exact", "--list"], check=True,
                                       env=environment, stdout=subprocess.PIPE, text=True)
@@ -1989,17 +1989,17 @@ jobs:
         with:
           name: native-replay-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            /tmp/cellar-native-replay-${{ github.run_id }}-${{ github.run_attempt }}/replay.json
-            /tmp/cellar-native-replay-${{ github.run_id }}-${{ github.run_attempt }}/**/failure.json
-            /tmp/cellar-native-replay-${{ github.run_id }}-${{ github.run_attempt }}/**/cold-read-failure.json
-            /tmp/cellar-native-replay-${{ github.run_id }}-${{ github.run_attempt }}/**/cold-start-failure.json
-            /tmp/cellar-native-replay-${{ github.run_id }}-${{ github.run_attempt }}/**/cold-adopt-failure.json
-            /tmp/cellar-native-replay-${{ github.run_id }}-${{ github.run_attempt }}/**/initial-settlement-failure.json
-            /tmp/cellar-native-replay-${{ github.run_id }}-${{ github.run_attempt }}/**/initial-fetch-failure.json
-            /tmp/cellar-native-replay-${{ github.run_id }}-${{ github.run_attempt }}/**/settlement-failure.json
-            /tmp/cellar-native-replay-${{ github.run_id }}-${{ github.run_attempt }}/**/delayed-cold-read.json
-            /tmp/cellar-native-replay-${{ github.run_id }}-${{ github.run_attempt }}/**/accepted-prefix.json
-            /tmp/cellar-native-replay-${{ github.run_id }}-${{ github.run_attempt }}/**/post-recovery-fetch.json
+            /tmp/cellule-native-replay-${{ github.run_id }}-${{ github.run_attempt }}/replay.json
+            /tmp/cellule-native-replay-${{ github.run_id }}-${{ github.run_attempt }}/**/failure.json
+            /tmp/cellule-native-replay-${{ github.run_id }}-${{ github.run_attempt }}/**/cold-read-failure.json
+            /tmp/cellule-native-replay-${{ github.run_id }}-${{ github.run_attempt }}/**/cold-start-failure.json
+            /tmp/cellule-native-replay-${{ github.run_id }}-${{ github.run_attempt }}/**/cold-adopt-failure.json
+            /tmp/cellule-native-replay-${{ github.run_id }}-${{ github.run_attempt }}/**/initial-settlement-failure.json
+            /tmp/cellule-native-replay-${{ github.run_id }}-${{ github.run_attempt }}/**/initial-fetch-failure.json
+            /tmp/cellule-native-replay-${{ github.run_id }}-${{ github.run_attempt }}/**/settlement-failure.json
+            /tmp/cellule-native-replay-${{ github.run_id }}-${{ github.run_attempt }}/**/delayed-cold-read.json
+            /tmp/cellule-native-replay-${{ github.run_id }}-${{ github.run_attempt }}/**/accepted-prefix.json
+            /tmp/cellule-native-replay-${{ github.run_id }}-${{ github.run_attempt }}/**/post-recovery-fetch.json
           include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 7

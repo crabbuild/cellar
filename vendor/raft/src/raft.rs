@@ -1,5 +1,5 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
-// Modified for Cellar: accept the owning host's election RNG seed.
+// Modified for Cellule: accept the owning host's election RNG seed.
 
 // Copyright 2015 The etcd Authors
 //
@@ -250,7 +250,7 @@ pub struct RaftCore<T: Storage> {
     randomized_election_timeout: usize,
     min_election_timeout: usize,
     max_election_timeout: usize,
-    // Cellar adapter: a host-seeded stream avoids hidden process RNG decisions.
+    // Cellule adapter: a host-seeded stream avoids hidden process RNG decisions.
     election_rng: Option<rand::rngs::StdRng>,
 
     /// The logger for the raft structure.
@@ -331,7 +331,7 @@ impl<T: Storage> Raft<T> {
         Self::new_with_election_seed(c, store, logger, None)
     }
 
-    /// Cellar adapter: preserve the election algorithm with an explicit RNG seed.
+    /// Cellule adapter: preserve the election algorithm with an explicit RNG seed.
     pub fn new_with_election_seed(
         c: &Config, store: T, logger: &Logger, seed: Option<[u8; 32]>,
     ) -> Result<Self> {

@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 // Adapted from shadcn/ui (MIT).
 import * as React from "react";
 import { cva, type VariantProps } from "class-variance-authority";

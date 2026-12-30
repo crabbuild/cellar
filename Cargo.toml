@@ -1,11 +1,11 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-# Modified for Cellar from Celld.
-# Clean-sheet cellar workspace. `crates/cellar-logic` owns all behavioral state and
-# decisions; `crates/cellar` is only an effect executor and adapter host.
+# Modified for Cellule from Celld.
+# Clean-sheet cellule workspace. `crates/cellule-logic` owns all behavioral state and
+# decisions; `crates/cellule` is only an effect executor and adapter host.
 [workspace]
 resolver = "2"
-members = ["crates/*", "examples/axum-counter", "examples/fleetcare", "examples/primitive-coverage", "tools/xtask", "tools/cellar-rpc-codegen", "tools/cellar-recovery-tests", "tools/rpc/host"]
+members = ["crates/*", "examples/axum-counter", "examples/fleetcare", "examples/primitive-coverage", "tools/xtask", "tools/cellule-rpc-codegen", "tools/cellule-recovery-tests", "tools/rpc/host"]
 exclude = ["vendor/raft-engine", "vendor/raft-proto", "vendor/raft"]
 
 # Size-tuned: fat LTO prunes unused dependency code, panic=abort drops
@@ -56,20 +56,20 @@ axum = { version = "0.8.9", features = ["multipart"] }
 base64 = "0.22"
 bytes = "1"
 cc = "1.4.1"
-cellar = { package = "cellar-main", path = "crates/cellar", version = "=0.4.1" }
+cellule = { path = "crates/cellule", version = "=0.5.0" }
 # Test-only dependency of the host; omit its version to break the publication cycle.
-cellar-admin = { path = "crates/cellar-admin" }
-cellar-axum = { path = "crates/cellar-axum", version = "=0.4.1" }
-cellar-logic = { path = "crates/cellar-logic", version = "=0.4.1" }
-cellar-ltx = { path = "crates/cellar-ltx", version = "=0.4.1" }
-cellar-native = { path = "crates/cellar-native", version = "=0.4.1" }
+cellule-admin = { path = "crates/cellule-admin" }
+cellule-axum = { path = "crates/cellule-axum", version = "=0.5.0" }
+cellule-logic = { path = "crates/cellule-logic", version = "=0.5.0" }
+cellule-ltx = { path = "crates/cellule-ltx", version = "=0.5.0" }
+cellule-native = { path = "crates/cellule-native", version = "=0.5.0" }
 # Shared test-only voter configuration; the native package remains engine-free.
-cellar-primitive-coverage = { path = "examples/primitive-coverage" }
-cellar-python = { path = "crates/cellar-python", version = "=0.4.1" }
-cellar-guest = { path = "crates/cellar-guest", version = "=0.4.1" }
-cellar-container = { path = "crates/cellar-container", version = "=0.4.1" }
-cellar-egress = { path = "crates/cellar-egress", version = "=0.4.1" }
-cellar-javascript = { path = "crates/cellar-javascript", version = "=0.4.1" }
+cellule-primitive-coverage = { path = "examples/primitive-coverage" }
+cellule-python = { path = "crates/cellule-python", version = "=0.5.0" }
+cellule-guest = { path = "crates/cellule-guest", version = "=0.5.0" }
+cellule-container = { path = "crates/cellule-container", version = "=0.5.0" }
+cellule-egress = { path = "crates/cellule-egress", version = "=0.5.0" }
+cellule-javascript = { path = "crates/cellule-javascript", version = "=0.5.0" }
 # Optional embedded adapter; never enabled by the Rust host itself.
 v8 = "=152.2.0"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
@@ -82,7 +82,7 @@ encoding_rs = "0.8"
 #
 # The feature is unstable by name, so a 0.8.x release can rename or drop it
 # without upstream calling that a break, and a caret range would take it. Deno
-# Land maintains fastwebsockets, so cellar carries that risk knowingly; the
+# Land maintains fastwebsockets, so cellule carries that risk knowingly; the
 # version is exact to keep the upgrade a decision rather than a surprise.
 fastwebsockets = { version = "=0.8.1", default-features = false, features = ["upgrade", "unstable-split"] }
 flate2 = "1"
@@ -165,8 +165,8 @@ rayon = "1.12"
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring", "pem"] }
 # Direct paths keep the host adapters active for external SDK workspaces too;
 # workspace-only Cargo patches would be ignored by those consumers.
-raft = { package = "cellar-raft", path = "vendor/raft", version = "=0.4.1", default-features = false, features = ["protobuf-codec"] }
-raft-engine = { package = "cellar-raft-engine", path = "vendor/raft-engine", version = "=0.4.1", default-features = false }
+raft = { package = "cellule-raft", path = "vendor/raft", version = "=0.5.0", default-features = false, features = ["protobuf-codec"] }
+raft-engine = { package = "cellule-raft-engine", path = "vendor/raft-engine", version = "=0.5.0", default-features = false }
 protobuf = "=2.28.0"
 # Application RPC contracts; the Raft protobuf codec above remains independent.
 prost = "=0.14.4"

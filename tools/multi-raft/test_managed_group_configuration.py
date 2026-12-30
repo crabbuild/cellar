@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Fence keys and mutable live configurations must never enter voter copies."""
 import sys
@@ -15,14 +15,14 @@ class ManagedConfigurationTests(unittest.TestCase):
         with patch('managed_group_configuration.subprocess.run', side_effect=AssertionError('unsafe copy entered')):
             for extra in ('controller-private.pem', 'managed-launcher.json', 'ca.der', '../config.json'):
                 with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, 'only bounded configuration'):
-                    copy('colima-cellar-multi-raft-cg13', 'a'*64, 'owned',
+                    copy('colima-cellule-multi-raft-cg13', 'a'*64, 'owned',
                          {'config.json': b'{}', extra: b'private'})
 
     def test_running_container_refuses_even_valid_tls_snapshot(self):
         with patch('managed_group_configuration.owned_container', return_value={'State':{'Running':True}}), \
                 patch('managed_group_configuration.subprocess.run', side_effect=AssertionError('live copy entered')):
             with self.assertRaisesRegex(ValueError, 'under a live process'):
-                copy('colima-cellar-multi-raft-cg13', 'a'*64, 'owned', {'config.json':b'{}'})
+                copy('colima-cellule-multi-raft-cg13', 'a'*64, 'owned', {'config.json':b'{}'})
 
 
 if __name__ == '__main__':

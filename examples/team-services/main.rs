@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use crate::{counter, support};
 use anyhow::Result;
-use cellar::sdk::{Application, Invocation, Output, Registry};
+use cellule::sdk::{Application, Invocation, Output, Registry};
 use std::sync::Arc;
 
 pub fn api() -> Result<Arc<dyn Application>> {

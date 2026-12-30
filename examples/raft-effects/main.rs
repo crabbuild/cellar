@@ -1,19 +1,19 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! A finite three-node producer/receiver recovery drill, with retained disks.
 #![allow(clippy::disallowed_methods)]
 mod configuration;
 mod effects;
 use anyhow::{ensure, Context as _, Result};
-use cellar::engine_api::{Compat, WorkerConfigOptions};
-use cellar::fleet::LoadedDeployment;
-use cellar::raft::hosting::{
+use cellule::engine_api::{Compat, WorkerConfigOptions};
+use cellule::fleet::LoadedDeployment;
+use cellule::raft::hosting::{
     CatalogOptions, LogOpenMode, NodeRaft, NodeRaftConfig, NodeRaftListeners, RaftCellsConfig,
     RaftCellsOperator, RaftCellsServices, RaftGroupAssignment, RaftGroupPlacement, RaftHostOptions,
     RaftPeerNode, RaftRuntimeOptions, RaftTls, ReplicaLogOptions, TransportOptions, VersionKeys,
     VersionSigningKey,
 };
-use cellar::sdk::{consensus::*, *};
+use cellule::sdk::{consensus::*, *};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -76,7 +76,7 @@ async fn node(root: &Path, label: &str, application: Arc<dyn Application>) -> Re
                 max_outbound_websockets: 8,
                 ownership_on_evict: OwnershipOnEvict::Sticky,
                 require_node_lease: true,
-                peer_protocol: cellar::peer_auth::PROTOCOL_VERSION,
+                peer_protocol: cellule::peer_auth::PROTOCOL_VERSION,
                 operation_deadline_ms: Some(5000),
                 owner_log_recovery_backoff_ms: 100,
                 owner_log_recovery_attempts: 3,
@@ -212,7 +212,7 @@ async fn main() -> Result<()> {
     let arguments: Vec<_> = std::env::args().skip(1).collect();
     ensure!(
         arguments.len() == 4,
-        "usage: cellar-raft-effects DATA_DIR CA.der CERT.der KEY.der"
+        "usage: cellule-raft-effects DATA_DIR CA.der CERT.der KEY.der"
     );
     let root = PathBuf::from(&arguments[0]);
     std::fs::create_dir_all(&root)?;
@@ -223,7 +223,7 @@ async fn main() -> Result<()> {
             .map_err(|error| anyhow::anyhow!(error))?,
     )?;
     let fresh = !root.join("catalog.sqlite").exists();
-    let store = cellar::bucket::Bucket::open_dev(&root.join("catalog.sqlite"))?.raft_store();
+    let store = cellule::bucket::Bucket::open_dev(&root.join("catalog.sqlite"))?.raft_store();
     // Development-only stable keys, never production credentials.
     let sender = Arc::new(RaftEffectSigningKey::new([51; 32])?);
     let receiver = Arc::new(RaftEffectSigningKey::new([52; 32])?);
@@ -298,6 +298,6 @@ async fn main() -> Result<()> {
     let joined = drain(&mut services, &mut nodes).await;
     result?;
     joined?;
-    cellar::note!("Producer/receiver recovery passed. Repeat with the same data directory to verify durable deduplication across restart; retain its disks and catalog.");
+    cellule::note!("Producer/receiver recovery passed. Repeat with the same data directory to verify durable deduplication across restart; retain its disks and catalog.");
     Ok(())
 }

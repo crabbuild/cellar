@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Native Rust counterparts of app.ts, app.js and app.py.
 
 use anyhow::{bail, Result};
-use cellar::{
+use cellule::{
     native::web::Headers,
     sdk::{
         http::Response,

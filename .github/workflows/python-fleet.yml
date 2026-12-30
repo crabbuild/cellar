@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 name: Python fleet recovery
 
@@ -32,7 +32,7 @@ defaults:
 
 # A new diagnostic run must not cancel an earlier run's recovery evidence.
 concurrency:
-  group: cellar-python-fleet-${{ github.run_id }}-${{ github.run_attempt }}
+  group: cellule-python-fleet-${{ github.run_id }}-${{ github.run_attempt }}
   cancel-in-progress: false
 
 jobs:
@@ -73,34 +73,34 @@ jobs:
           docker build -f tools/python/fleet.Dockerfile \
             --build-arg PYTHON_RUNTIME="$PYTHON_RUNTIME" \
             --build-arg SOURCE_REVISION="$(git rev-parse HEAD)" \
-            --build-arg TARGET_CACHE_ID="cellar-python-fleet-${GITHUB_RUN_ID}-${PYTHON_RUNTIME}" \
-            -t cellar-python-fleet:verified . \
+            --build-arg TARGET_CACHE_ID="cellule-python-fleet-${GITHUB_RUN_ID}-${PYTHON_RUNTIME}" \
+            -t cellule-python-fleet:verified . \
             2>&1 | tee "$RUNNER_TEMP/python-fleet-evidence/image-build.log"
-          docker image inspect cellar-python-fleet:verified \
+          docker image inspect cellule-python-fleet:verified \
             > "$RUNNER_TEMP/python-fleet-evidence/image.json"
           docker pull "$RUSTFS_IMAGE"
       - name: Check the image runtime and export the exact executables
         run: |
-          docker run --rm -i --network none --entrypoint /bin/sh cellar-python-fleet:verified \
-            -c 'exec "$(cat /usr/local/share/cellar/python-executable)" -I -S -B -' \
+          docker run --rm -i --network none --entrypoint /bin/sh cellule-python-fleet:verified \
+            -c 'exec "$(cat /usr/local/share/cellule/python-executable)" -I -S -B -' \
             > "$RUNNER_TEMP/python-fleet-evidence/image-runtime.json" <<'PY'
           import json, ssl, sqlite3, sys
           print(json.dumps({'version':list(sys.version_info[:3]),
                             'free_threaded':'t' in sys.abiflags, 'gil_enabled':sys._is_gil_enabled()}))
           PY
-          docker run --rm --network none --entrypoint sha256sum cellar-python-fleet:verified \
-            /usr/local/bin/python-fleet /usr/local/bin/cellar-perf-cells /usr/local/bin/cellar-perf-load \
+          docker run --rm --network none --entrypoint sha256sum cellule-python-fleet:verified \
+            /usr/local/bin/python-fleet /usr/local/bin/cellule-perf-cells /usr/local/bin/cellule-perf-load \
             > "$RUNNER_TEMP/python-fleet-evidence/image-binaries.sha256"
-          export_container="cellar-python-export-${GITHUB_RUN_ID}"
-          docker create --name "$export_container" cellar-python-fleet:verified
+          export_container="cellule-python-export-${GITHUB_RUN_ID}"
+          docker create --name "$export_container" cellule-python-fleet:verified
           trap 'docker rm -f "$export_container" >/dev/null' EXIT
-          test ! -e /opt/cellar-python
-          sudo mkdir /opt/cellar-python
-          sudo docker cp "$export_container:/opt/cellar-python/." /opt/cellar-python/
+          test ! -e /opt/cellule-python
+          sudo mkdir /opt/cellule-python
+          sudo docker cp "$export_container:/opt/cellule-python/." /opt/cellule-python/
           mkdir "$RUNNER_TEMP/fleet-bin"
           docker cp "$export_container:/usr/local/bin/." "$RUNNER_TEMP/fleet-bin/"
-          docker cp "$export_container:/etc/ld.so.conf.d/cellar-python.conf" "$RUNNER_TEMP/cellar-python.conf"
-          echo "LD_LIBRARY_PATH=$(paste -sd: "$RUNNER_TEMP/cellar-python.conf")" >> "$GITHUB_ENV"
+          docker cp "$export_container:/etc/ld.so.conf.d/cellule-python.conf" "$RUNNER_TEMP/cellule-python.conf"
+          echo "LD_LIBRARY_PATH=$(paste -sd: "$RUNNER_TEMP/cellule-python.conf")" >> "$GITHUB_ENV"
           python3 - <<'PY'
           import hashlib, json, os
           from pathlib import Path
@@ -112,7 +112,7 @@ jobs:
               raise SystemExit(f'Unexpected image runtime: {runtime}')
           lines = (evidence / 'image-binaries.sha256').read_text().splitlines()
           expected = {'/usr/local/bin/' + name for name in
-                      ('python-fleet', 'cellar-perf-cells', 'cellar-perf-load')}
+                      ('python-fleet', 'cellule-perf-cells', 'cellule-perf-load')}
           if len(lines) != 3 or {line.split()[1] for line in lines} != expected:
               raise SystemExit('Missing or duplicate executable identities from the image')
           for line in lines:
@@ -122,18 +122,18 @@ jobs:
                   raise SystemExit(f'Exported executable differs from image: {path.name}')
           PY
       - name: Verify read/write load client against a deterministic HTTP peer
-        run: python3 tools/perf/check_load.py --load "$RUNNER_TEMP/fleet-bin/cellar-perf-load"
+        run: python3 tools/perf/check_load.py --load "$RUNNER_TEMP/fleet-bin/cellule-perf-load"
       - name: Native S3 recovery control
         run: |
           python3 tools/python/fleet_smoke.py \
-            --host "$RUNNER_TEMP/fleet-bin/cellar-perf-cells" \
-            --load "$RUNNER_TEMP/fleet-bin/cellar-perf-load" --runtime native \
+            --host "$RUNNER_TEMP/fleet-bin/cellule-perf-cells" \
+            --load "$RUNNER_TEMP/fleet-bin/cellule-perf-load" --runtime native \
             --rustfs-image "$RUSTFS_IMAGE" --output "$RUNNER_TEMP/python-fleet-evidence/native"
       - name: Python S3 recovery and joined shutdown
         run: |
           python3 tools/python/fleet_smoke.py \
             --host "$RUNNER_TEMP/fleet-bin/python-fleet" \
-            --load "$RUNNER_TEMP/fleet-bin/cellar-perf-load" --runtime python \
+            --load "$RUNNER_TEMP/fleet-bin/cellule-perf-load" --runtime python \
             --rustfs-image "$RUSTFS_IMAGE" --output "$RUNNER_TEMP/python-fleet-evidence/python"
           python3 - <<'PY'
           import json, os
@@ -155,7 +155,7 @@ jobs:
         run: |
           python3 tools/python/fleet_smoke.py \
             --host "$RUNNER_TEMP/fleet-bin/python-fleet" \
-            --load "$RUNNER_TEMP/fleet-bin/cellar-perf-load" --runtime python \
+            --load "$RUNNER_TEMP/fleet-bin/cellule-perf-load" --runtime python \
             --python-path direct-initial \
             --rustfs-image "$RUSTFS_IMAGE" \
             --output "$RUNNER_TEMP/python-fleet-evidence/python-direct-initial"
@@ -174,11 +174,11 @@ jobs:
           cases = [('native', 'bridge'), ('python', 'bridge'), ('python', 'direct-initial'),
                    ('python', 'direct-initial'), ('python', 'bridge'), ('native', 'bridge')]
           for index, (runtime, path_mode) in enumerate(cases, 1):
-              binary = 'python-fleet' if runtime == 'python' else 'cellar-perf-cells'
+              binary = 'python-fleet' if runtime == 'python' else 'cellule-perf-cells'
               subprocess.run(['python3', 'tools/python/fleet_smoke.py',
                   '--host', str(root / 'fleet-bin' / binary), '--runtime', runtime,
                   '--python-path', path_mode,
-                  '--load', str(root / 'fleet-bin/cellar-perf-load'),
+                  '--load', str(root / 'fleet-bin/cellule-perf-load'),
                   '--rustfs-image', os.environ['RUSTFS_IMAGE'],
                   '--output', str(root / 'python-fleet-evidence' / f'measured-{index}-{runtime}-{path_mode}'),
                   '--host-cpus', ','.join(map(str, cpus[1:3])), '--client-cpus', str(cpus[0]),

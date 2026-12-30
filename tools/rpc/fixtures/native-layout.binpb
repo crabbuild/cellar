@@ -4,8 +4,8 @@
 EmptyB}
 com.google.protobufB
 EmptyProtoPZ.google.golang.org/protobuf/types/known/emptypb¯¢GPB™Google.Protobuf.WellKnownTypesbproto3
-êÄ
-native-layout.protocellar.rpc.native_layout.v1google/protobuf/empty.proto"áw
+†Ä
+native-layout.protocellule.rpc.native_layout.v1google/protobuf/empty.proto"áw
 Wide
 	field_000 (	Rfield000
 	field_001 (	Rfield001
@@ -519,31 +519,31 @@ EmptyProtoPZ.google.golang.org/protobuf/types/known/emptypb¯¢GPB™Google.P
 	field_508˝ (	Rfield508
 	field_509˛ (	Rfield509
 	field_510ˇ (	Rfield510
-	field_511Ä (	Rfield511"B
-Outer9
-absent (2!.cellar.rpc.native_layout.v1.WideRabsent"C
-Batch:
-values (2".cellar.rpc.native_layout.v1.OuterRvalues"Ü
-Variant7
-wide (2!.cellar.rpc.native_layout.v1.WideH Rwide9
-other (2!.cellar.rpc.native_layout.v1.WideH RotherB
-value"H
-Variants<
-values (2$.cellar.rpc.native_layout.v1.VariantRvalues"∞
-MappedG
-values (2/.cellar.rpc.native_layout.v1.Mapped.ValuesEntryRvalues]
+	field_511Ä (	Rfield511"C
+Outer:
+absent (2".cellule.rpc.native_layout.v1.WideRabsent"D
+Batch;
+values (2#.cellule.rpc.native_layout.v1.OuterRvalues"à
+Variant8
+wide (2".cellule.rpc.native_layout.v1.WideH Rwide:
+other (2".cellule.rpc.native_layout.v1.WideH RotherB
+value"I
+Variants=
+values (2%.cellule.rpc.native_layout.v1.VariantRvalues"≤
+MappedH
+values (20.cellule.rpc.native_layout.v1.Mapped.ValuesEntryRvalues^
 ValuesEntry
-key (	Rkey8
-value (2".cellar.rpc.native_layout.v1.OuterRvalue:8"ì
-RecursiveWide7
-wide (2!.cellar.rpc.native_layout.v1.WideH Rwide@
-next (2*.cellar.rpc.native_layout.v1.RecursiveNextH RnextB
-value"í
-RecursiveNext9
-absent (2!.cellar.rpc.native_layout.v1.WideRabsentF
-children (2*.cellar.rpc.native_layout.v1.RecursiveWideRchildren"T
-RecursiveBatchB
-values (2*.cellar.rpc.native_layout.v1.RecursiveWideRvalues2ú
-LayoutN
-Echo".cellar.rpc.native_layout.v1.Batch".cellar.rpc.native_layout.v1.BatchB
-Read.google.protobuf.Empty".cellar.rpc.native_layout.v1.Batchbproto3
+key (	Rkey9
+value (2#.cellule.rpc.native_layout.v1.OuterRvalue:8"ï
+RecursiveWide8
+wide (2".cellule.rpc.native_layout.v1.WideH RwideA
+next (2+.cellule.rpc.native_layout.v1.RecursiveNextH RnextB
+value"î
+RecursiveNext:
+absent (2".cellule.rpc.native_layout.v1.WideRabsentG
+children (2+.cellule.rpc.native_layout.v1.RecursiveWideRchildren"U
+RecursiveBatchC
+values (2+.cellule.rpc.native_layout.v1.RecursiveWideRvalues2ü
+LayoutP
+Echo#.cellule.rpc.native_layout.v1.Batch#.cellule.rpc.native_layout.v1.BatchC
+Read.google.protobuf.Empty#.cellule.rpc.native_layout.v1.Batchbproto3

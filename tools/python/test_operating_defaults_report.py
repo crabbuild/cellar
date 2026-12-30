@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Exercise report refusal against a real complete default-workload evidence file."""
 import argparse
@@ -16,7 +16,7 @@ class QualificationReport(unittest.TestCase):
     document = None
 
     def run_report(self, document, succeeds):
-        with tempfile.TemporaryDirectory(prefix="cellar-default-report-") as root:
+        with tempfile.TemporaryDirectory(prefix="cellule-default-report-") as root:
             path = Path(root) / "evidence.json"
             path.write_text(json.dumps(document))
             for flags in ([], ["-O"]):

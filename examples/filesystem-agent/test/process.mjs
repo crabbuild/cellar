@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -8,13 +8,13 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 
-const program = process.env.CELLAR_FS_HOST;
-assert.ok(program, "CELLAR_FS_HOST must name the built cellar-filesystem-agent-example executable");
+const program = process.env.CELLULE_FS_HOST;
+assert.ok(program, "CELLULE_FS_HOST must name the built cellule-filesystem-agent-example executable");
 const entry = fileURLToPath(new URL("./crash-fixture.mjs", import.meta.url));
-const root = await mkdtemp(join(tmpdir(), "cellar-filesystem-"));
+const root = await mkdtemp(join(tmpdir(), "cellule-filesystem-"));
 const children = new Set(), evidence = [];
 const supported = ["accepted", "provider", "decision", "tool", "completed", "uncertain-resume", "uncertain-abandon", "uncertain-before-resume", "uncertain-before-abandon"];
-const cases = process.env.CELLAR_FS_TEST_CASES?.split(",") ?? supported;
+const cases = process.env.CELLULE_FS_TEST_CASES?.split(",") ?? supported;
 assert.ok(cases.length && cases.every(value => supported.includes(value)), "Select known process cases");
 
 async function until(check, label, timeout = 60_000) {
@@ -31,17 +31,17 @@ async function start(boundary, generation) {
   let stdout = "", stderr = "";
   const child = spawn(resolve(program), ["--listen", "127.0.0.1:0", "--internal-listen", "127.0.0.1:0"], {
     env: {
-      ...process.env, CELLAR_NODE_ENTRY: entry, CELLAR_NODE_EXECUTABLE: process.execPath,
-      CELLAR_NODE: `fs-${boundary}-${generation}`, CELLAR_TEST_DATA_DIR: join(root, `${boundary}-${generation}-data`),
-      CELLAR_BUCKET: "cellar-dev", CELLAR_INTERNAL_DEV_STORE: join(root, `${boundary}-bucket.sqlite`),
-      CELLAR_DURABILITY: "bucket", CELLAR_TOKIO_THREADS: "2", CELLAR_PLACEMENT_WEIGHT: "1",
-      CELLAR_WAKER_TICK_MS: "250", CELLAR_REBALANCE_INTERVAL_MS: "0", CELLAR_HANDLER_BUDGET_S: "60",
-      CELLAR_SHUTDOWN_TOTAL_MS: "8000", CELLAR_FS_TEST_PAUSE: generation === 1 ? boundary : "",
-      CELLAR_FS_TEST_MARKER: join(root, `${boundary}.marker`), CELLAR_FS_TEST_CALLS: join(root, `${boundary}.calls`),
-      CELLAR_FS_TEST_COMPLETED: join(root, `${boundary}.completed`), RUST_LOG: "warn",
-      CELLAR_FS_TEST_REQUESTS: join(root, `${boundary}.requests`),
-      CELLAR_FS_TEST_COMMIT_MARKER: join(root, `${boundary}.committed`),
-      CELLAR_FS_TEST_WRITES: join(root, `${boundary}.writes`),
+      ...process.env, CELLULE_NODE_ENTRY: entry, CELLULE_NODE_EXECUTABLE: process.execPath,
+      CELLULE_NODE: `fs-${boundary}-${generation}`, CELLULE_TEST_DATA_DIR: join(root, `${boundary}-${generation}-data`),
+      CELLULE_BUCKET: "cellule-dev", CELLULE_INTERNAL_DEV_STORE: join(root, `${boundary}-bucket.sqlite`),
+      CELLULE_DURABILITY: "bucket", CELLULE_TOKIO_THREADS: "2", CELLULE_PLACEMENT_WEIGHT: "1",
+      CELLULE_WAKER_TICK_MS: "250", CELLULE_REBALANCE_INTERVAL_MS: "0", CELLULE_HANDLER_BUDGET_S: "60",
+      CELLULE_SHUTDOWN_TOTAL_MS: "8000", CELLULE_FS_TEST_PAUSE: generation === 1 ? boundary : "",
+      CELLULE_FS_TEST_MARKER: join(root, `${boundary}.marker`), CELLULE_FS_TEST_CALLS: join(root, `${boundary}.calls`),
+      CELLULE_FS_TEST_COMPLETED: join(root, `${boundary}.completed`), RUST_LOG: "warn",
+      CELLULE_FS_TEST_REQUESTS: join(root, `${boundary}.requests`),
+      CELLULE_FS_TEST_COMMIT_MARKER: join(root, `${boundary}.committed`),
+      CELLULE_FS_TEST_WRITES: join(root, `${boundary}.writes`),
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -58,13 +58,13 @@ async function start(boundary, generation) {
   };
   const addresses = await until(async () => {
     alive();
-    const ingress = /cellar listening on (\S+)/.exec(stdout)?.[1];
-    const internal = /cellar internal listening on (\S+)/.exec(stdout)?.[1];
+    const ingress = /cellule listening on (\S+)/.exec(stdout)?.[1];
+    const internal = /cellule internal listening on (\S+)/.exec(stdout)?.[1];
     return ingress && internal ? { ingress: `http://${ingress}`, internal: `http://${internal}` } : null;
   }, "host startup");
   await until(async () => {
     alive();
-    try { return (await fetch(`${addresses.ingress}/.well-known/cellar/health`)).ok; }
+    try { return (await fetch(`${addresses.ingress}/.well-known/cellule/health`)).ok; }
     catch { return false; }
   }, "host readiness");
   return { ...addresses, child, exited, logs, alive };
@@ -263,7 +263,7 @@ try {
     evidence.push({ boundary, calls, version: snapshot.version, receipts: snapshot.receipts, followup: next.text });
     console.log(`PASS ${boundary}: SIGKILL, empty-node bucket recovery, atomic file/receipt replay, follow-up workspace`);
   }
-  if (process.env.CELLAR_FS_TEST_REPORT) await writeFile(process.env.CELLAR_FS_TEST_REPORT, JSON.stringify({ evidence }, null, 2));
+  if (process.env.CELLULE_FS_TEST_REPORT) await writeFile(process.env.CELLULE_FS_TEST_REPORT, JSON.stringify({ evidence }, null, 2));
 } finally {
   await Promise.all([...children].map(async child => {
     if (child.exitCode === null && child.signalCode === null) {

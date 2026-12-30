@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Managed Raft fleet lab
 
@@ -38,15 +38,15 @@ These counts do not measure network traffic or establish fleet capacity.
 ## Prepare the VM and the image
 
 ```sh
-colima start cellar-raft-perf --cpu 8 --memory 24 --disk 100 --activate=false
-docker --context colima-cellar-raft-perf build -f tools/perf/raft.Dockerfile \
-  --build-arg TARGET_CACHE_ID=cellar-my-checkout-raft \
+colima start cellule-raft-perf --cpu 8 --memory 24 --disk 100 --activate=false
+docker --context colima-cellule-raft-perf build -f tools/perf/raft.Dockerfile \
+  --build-arg TARGET_CACHE_ID=cellule-my-checkout-raft \
   --build-arg SOURCE_REVISION="$(git rev-parse HEAD)" \
-  -t cellar-raft-perf:my-checkout .
+  -t cellule-raft-perf:my-checkout .
 ```
 
 - A fleet of N nodes needs N + 2 CPUs and 3N + 4 GiB visible in the VM.
-- The profile must be `cellar-raft-perf`, or `cellar-si` followed by four to eight
+- The profile must be `cellule-raft-perf`, or `cellule-si` followed by four to eight
   hexadecimal digits. For the second form, pass `--context` and `--backing-disk`.
 - The image must match your checkout, documentation included.
 
@@ -57,8 +57,8 @@ placement budgets. The [workload](raft_profiles.json) is needed only to measure 
 move. This writes one of each, for six nodes and 20 small cells:
 
 ```sh
-mkdir -p "$HOME/cellar-fleet"
-PYTHONPATH=examples/ec2-counter python3 - "$HOME/cellar-fleet" <<'PY'
+mkdir -p "$HOME/cellule-fleet"
+PYTHONPATH=examples/ec2-counter python3 - "$HOME/cellule-fleet" <<'PY'
 import json, sys
 from pathlib import Path
 from configure import policy
@@ -82,11 +82,11 @@ every disk to its full size before use, about 34 GiB for this policy.
 ## Scale out, then in
 
 ```sh
-image=$(docker --context colima-cellar-raft-perf image inspect \
-  cellar-raft-perf:my-checkout --format '{{.Id}}')
-run=$HOME/cellar-fleet/run-1
+image=$(docker --context colima-cellule-raft-perf image inspect \
+  cellule-raft-perf:my-checkout --format '{{.Id}}')
+run=$HOME/cellule-fleet/run-1
 python3 tools/perf/raft_fleet.py provision --image "$image" --cells 20 \
-  --policy "$HOME/cellar-fleet/policy.json" --output "$run"
+  --policy "$HOME/cellule-fleet/policy.json" --output "$run"
 python3 tools/perf/raft_fleet_operations.py admit --run "$run"
 python3 tools/perf/raft_fleet_operations.py seed --run "$run"
 python3 tools/perf/raft_fleet_operations.py scale-out --run "$run"
@@ -132,10 +132,10 @@ Provision a new run with the workload, then replace `scale-out` with the load
 driver:
 
 ```sh
-run=$HOME/cellar-fleet/run-2
+run=$HOME/cellule-fleet/run-2
 python3 tools/perf/raft_fleet.py provision --image "$image" --cells 20 \
-  --policy "$HOME/cellar-fleet/policy.json" \
-  --workload-profile "$HOME/cellar-fleet/workload.json" --output "$run"
+  --policy "$HOME/cellule-fleet/policy.json" \
+  --workload-profile "$HOME/cellule-fleet/workload.json" --output "$run"
 python3 tools/perf/raft_fleet_operations.py admit --run "$run"
 python3 tools/perf/raft_fleet_operations.py seed --run "$run"
 python3 tools/perf/raft_fleet_load.py --run "$run" --stage-metrics
@@ -168,13 +168,13 @@ the fleet isolate a failed node permanently, so that node cannot return.
 ## Clean up
 
 Nothing is deleted. Containers, volumes and networks start with
-`cellar-fleet-<run id>` and carry the label `io.cellar.fleet.lab=<run id>`.
+`cellule-fleet-<run id>` and carry the label `io.cellule.fleet.lab=<run id>`.
 
 - Stop a run with the [clean-up commands](README.md#clean-up) before you provision
   the next one with `--allow-stopped-runs`.
 - The disks are loop devices that last for one VM boot. After a VM restart, a saved
   device name can point at another disk, so do not start old containers.
-- To free the space, delete the VM: `colima delete --data cellar-raft-perf`. This
+- To free the space, delete the VM: `colima delete --data cellule-raft-perf`. This
   destroys every run and image in it.
 
 The run directory's `config/` folder holds generated credentials. Never publish it.

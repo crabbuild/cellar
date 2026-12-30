@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Measure Raft cells
 
@@ -32,27 +32,27 @@ Use a dedicated Colima profile. Eight CPUs and 24 GiB cover every built-in
 profile, and three-node runs also fit in 16 GiB.
 
 ```sh
-colima start cellar-multi-raft --cpu 8 --memory 24 --disk 100 --activate=false
-docker --context colima-cellar-multi-raft build -f tools/perf/raft.Dockerfile \
-  --build-arg TARGET_CACHE_ID=cellar-my-checkout-raft \
+colima start cellule-multi-raft --cpu 8 --memory 24 --disk 100 --activate=false
+docker --context colima-cellule-multi-raft build -f tools/perf/raft.Dockerfile \
+  --build-arg TARGET_CACHE_ID=cellule-my-checkout-raft \
   --build-arg SOURCE_REVISION="$(git rev-parse HEAD)" \
-  -t cellar-raft-perf:my-checkout .
-image=$(docker --context colima-cellar-multi-raft image inspect \
-  cellar-raft-perf:my-checkout --format '{{.Id}}')
+  -t cellule-raft-perf:my-checkout .
+image=$(docker --context colima-cellule-multi-raft image inspect \
+  cellule-raft-perf:my-checkout --format '{{.Id}}')
 ```
 
 `raft_run.py` and `baseline_run.py` accept only a context whose name starts with
-`colima-cellar-multi-raft`. They compare the sources in the image with your
+`colima-cellule-multi-raft`. They compare the sources in the image with your
 checkout, documentation included, and refuse any difference. Rebuild after every
 edit.
 
 ## Find the write limit
 
 ```sh
-python3 tools/perf/raft.py --context colima-cellar-multi-raft \
-  --image cellar-raft-perf:my-checkout --cells-per-primary 500 \
-  --seconds 60 --repeats 2 --concurrency 1 4 16 --output .cellar/raft-perf/limit
-python3 tools/perf/analyze_raft.py .cellar/raft-perf/limit --p99-limit-ms 200
+python3 tools/perf/raft.py --context colima-cellule-multi-raft \
+  --image cellule-raft-perf:my-checkout --cells-per-primary 500 \
+  --seconds 60 --repeats 2 --concurrency 1 4 16 --output .cellule/raft-perf/limit
+python3 tools/perf/analyze_raft.py .cellule/raft-perf/limit --p99-limit-ms 200
 ```
 
 For a quick check, use `--cells-per-primary 4 --seconds 2 --repeats 1
@@ -75,8 +75,8 @@ a path that the VM shares. It uses a fixed subnet: run one at a time in a VM.
 ```sh
 python3 tools/perf/raft_run.py --image "$image" \
   --profile tools/perf/raft_profiles.json --profile-name local-q0 \
-  --output .cellar/raft-perf/q0
-python3 tools/perf/raft_analyze.py .cellar/raft-perf/q0
+  --output .cellule/raft-perf/q0
+python3 tools/perf/raft_analyze.py .cellule/raft-perf/q0
 ```
 
 A profile in [`raft_profiles.json`](raft_profiles.json) fixes the topology, the
@@ -106,12 +106,12 @@ same probes and no fault. The parser also lists `leader-loss`,
 `minority-partition`, `disk-stall` and `snapshot-crash`. They have no driver, and
 the runner refuses them before it creates anything.
 
-To isolate a slow leader disk, run the [native benchmark](../../crates/cellar/tests/support/cell_group_slow_leader.rs).
+To isolate a slow leader disk, run the [native benchmark](../../crates/cellule/tests/support/cell_group_slow_leader.rs).
 It uses three voters on one machine. Each trial holds the leader's next Raft
 log sync for 250 ms while the followers keep running.
 
 ```sh
-cargo nextest run --locked -p cellar-main --all-features --test native_cell_groups_public \
+cargo nextest run --locked -p cellule --all-features --test native_cell_groups_public \
   --run-ignored only --no-capture -E 'test(slow_leader::quorum_latency)'
 ```
 
@@ -133,8 +133,8 @@ for the deterministic check.
 
 ```sh
 python3 tools/perf/baseline_run.py --mode fleet --image "$image" \
-  --profile tools/perf/raft_profiles.json --output .cellar/raft-perf/fleet
-python3 tools/perf/compare_runs.py .cellar/raft-perf/q0 .cellar/raft-perf/fleet
+  --profile tools/perf/raft_profiles.json --output .cellule/raft-perf/fleet
+python3 tools/perf/compare_runs.py .cellule/raft-perf/q0 .cellule/raft-perf/fleet
 ```
 
 `compare_runs.py` prints a ratio only when the durability contract, hardware,
@@ -171,7 +171,7 @@ then use the [clean-up commands](README.md#clean-up).
 
 | Runner | Resource names | Label |
 | --- | --- | --- |
-| `raft.py` | `cellar-raft-<timestamp>-…` | None. Select with `--filter name=cellar-raft-<timestamp>`. |
-| `raft_run.py`, `baseline_run.py` | `cellar-mr14-<run id>-…` | `io.cellar.mr14.run=<run id>` |
+| `raft.py` | `cellule-raft-<timestamp>-…` | None. Select with `--filter name=cellule-raft-<timestamp>`. |
+| `raft_run.py`, `baseline_run.py` | `cellule-mr14-<run id>-…` | `io.cellule.mr14.run=<run id>` |
 
 The run directory's `config/` folder holds generated credentials. Never publish it.

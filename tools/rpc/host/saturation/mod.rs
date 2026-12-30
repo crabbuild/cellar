@@ -1,11 +1,11 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Independent SDK source count/byte saturation over real local and peer routes.
 mod gate;
 mod matrix;
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::*;
+use cellule::sdk::*;
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 
@@ -55,20 +55,20 @@ impl Side {
 
     fn usage(
         self,
-        source: &cellar::host_services::HostServices,
-        owner: &cellar::host_services::HostServices,
-    ) -> cellar::host_services::OutboundRpcUsage {
+        source: &cellule::host_services::HostServices,
+        owner: &cellule::host_services::HostServices,
+    ) -> cellule::host_services::OutboundRpcUsage {
         if self == Self::Source {
             source.outbound_rpc_usage()
         } else if self == Self::ProviderResponse {
             let usage = owner.rpc_response_usage();
-            cellar::host_services::OutboundRpcUsage {
+            cellule::host_services::OutboundRpcUsage {
                 active_requests: usage.active_buffers,
                 reserved_request_bytes: usage.reserved_response_bytes,
             }
         } else {
             let usage = owner.inbound_rpc_usage();
-            cellar::host_services::OutboundRpcUsage {
+            cellule::host_services::OutboundRpcUsage {
                 active_requests: usage.active_requests,
                 reserved_request_bytes: usage.reserved_request_bytes,
             }

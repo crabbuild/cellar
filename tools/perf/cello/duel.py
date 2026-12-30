@@ -1,5 +1,5 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
-"""Compare every data primitive on Cellar and Cello fleets that run side by side.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
+"""Compare every data primitive on Cellule and Cello fleets that run side by side.
 
 Three servers each run one process of every fleet. The client loads one fleet
 at a time, in short slices and in a random order, so that a busy host slows
@@ -158,7 +158,7 @@ class Lab:
         keys = f"""export AWS_ACCESS_KEY_ID={self.state["access"]}
 export AWS_SECRET_ACCESS_KEY={self.state["secret"]}
 export AWS_REGION=us-east-1
-export CELLAR_PERF_PEER_KEY={base64.b64encode(secrets.token_bytes(32)).decode()}
+export CELLULE_PERF_PEER_KEY={base64.b64encode(secrets.token_bytes(32)).decode()}
 export CELLO_OPERATOR_TOKEN={secrets.token_hex(32)}
 """
         for node in GUESTS:
@@ -318,7 +318,7 @@ def run(lab, args):
             bucket, port = fleet["bucket"], fleet["port"]
             fleet["state"] = lab.each(
                 lambda n: json.loads(
-                    lab.guest(n, f"bash duel.sh inspect cellar {bucket} {port}")
+                    lab.guest(n, f"bash duel.sh inspect cellule {bucket} {port}")
                 )
             )
             fleet["errors"] = lab.each(
@@ -338,7 +338,7 @@ def run(lab, args):
         raise
     finally:
         buckets = " ".join(f["bucket"] for f in fleets)
-        lab.each(lambda n: lab.guest(n, f"bash duel.sh stop cellar {buckets}"))
+        lab.each(lambda n: lab.guest(n, f"bash duel.sh stop cellule {buckets}"))
         for fleet in fleets:
             shutil.rmtree(lab.store() / fleet["bucket"], ignore_errors=True)
     return result

@@ -2,7 +2,7 @@
   {
     "id": "defaults",
     "method": "Echo",
-    "type": "cellar.rpc.conformance.v1.AllTypes",
+    "type": "cellule.rpc.conformance.v1.AllTypes",
     "json": {},
     "canonical": {},
     "bytes": []
@@ -10,7 +10,7 @@
   {
     "id": "scalar-boundaries",
     "method": "Echo",
-    "type": "cellar.rpc.conformance.v1.AllTypes",
+    "type": "cellule.rpc.conformance.v1.AllTypes",
     "json": {
       "signed32": -2147483648,
       "unsigned32": 4294967295,
@@ -426,7 +426,7 @@
   {
     "id": "opposite-boundaries",
     "method": "Echo",
-    "type": "cellar.rpc.conformance.v1.AllTypes",
+    "type": "cellule.rpc.conformance.v1.AllTypes",
     "json": {
       "signed32": 2147483647,
       "zigzag32": 2147483647,
@@ -510,7 +510,7 @@
   {
     "id": "present-zero",
     "method": "Echo",
-    "type": "cellar.rpc.conformance.v1.AllTypes",
+    "type": "cellule.rpc.conformance.v1.AllTypes",
     "json": {
       "present": "0",
       "selectedText": ""
@@ -531,7 +531,7 @@
   {
     "id": "recursive-oneof",
     "method": "Echo",
-    "type": "cellar.rpc.conformance.v1.AllTypes",
+    "type": "cellule.rpc.conformance.v1.AllTypes",
     "json": {
       "selectedChild": {
         "name": "choice",
@@ -590,7 +590,7 @@
   {
     "id": "nan-floats",
     "method": "Echo",
-    "type": "cellar.rpc.conformance.v1.AllTypes",
+    "type": "cellule.rpc.conformance.v1.AllTypes",
     "json": {
       "float32": "NaN",
       "float64": "NaN"
@@ -619,7 +619,7 @@
   {
     "id": "unknown-negative-enum",
     "method": "Echo",
-    "type": "cellar.rpc.conformance.v1.AllTypes",
+    "type": "cellule.rpc.conformance.v1.AllTypes",
     "json": {
       "state": -1234
     },
@@ -644,7 +644,7 @@
   {
     "id": "empty-bytes-and-values",
     "method": "Echo",
-    "type": "cellar.rpc.conformance.v1.AllTypes",
+    "type": "cellule.rpc.conformance.v1.AllTypes",
     "json": {
       "data": "",
       "byName": {
@@ -704,7 +704,7 @@
   {
     "id": "nested-service-type",
     "method": "EchoChild",
-    "type": "cellar.rpc.conformance.v1.AllTypes.Child",
+    "type": "cellule.rpc.conformance.v1.AllTypes.Child",
     "json": {
       "name": "child",
       "recursive": {
@@ -859,7 +859,7 @@
   {
     "id": "runtime-mappings",
     "method": "EchoMappings",
-    "type": "cellar.rpc.conformance.v1.RuntimeMappings",
+    "type": "cellule.rpc.conformance.v1.RuntimeMappings",
     "json": {
       "wrapped64": "-9223372036854775808",
       "wrappedBytes": "AP+A",
@@ -1270,7 +1270,7 @@
   {
     "id": "wrapper-presence",
     "method": "EchoMappings",
-    "type": "cellar.rpc.conformance.v1.RuntimeMappings",
+    "type": "cellule.rpc.conformance.v1.RuntimeMappings",
     "json": {
       "wrapped64": "0",
       "wrappedBytes": "",

@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Guest control refusals precede routing; fresh generated calls must progress.
 use anyhow::{ensure, Context as _, Result};
-use cellar::{bucket::Bucket, sdk::*};
+use cellule::{bucket::Bucket, sdk::*};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -15,7 +15,7 @@ use crate::{application::Composite, fleet};
 const OWNER: &str = "guest-control-owner";
 const SOURCE: &str = "guest-control-source";
 
-type Services = Arc<Mutex<BTreeMap<String, Arc<cellar::host_services::HostServices>>>>;
+type Services = Arc<Mutex<BTreeMap<String, Arc<cellule::host_services::HostServices>>>>;
 
 struct Observed {
     inner: Arc<Composite>,
@@ -31,7 +31,7 @@ impl Observed {
             .lock()
             .unwrap()
             .entry(node.into())
-            .or_insert_with(cellar::asyncrt::services);
+            .or_insert_with(cellule::asyncrt::services);
         Ok(())
     }
 }
@@ -47,7 +47,7 @@ impl Application for Observed {
 
     fn validate_configuration(
         &self,
-        options: &cellar::engine_api::WorkerConfigOptions,
+        options: &cellule::engine_api::WorkerConfigOptions,
     ) -> Result<()> {
         self.inner.validate_configuration(options)
     }

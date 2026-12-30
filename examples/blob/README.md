@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Blob storage
 
@@ -7,7 +7,7 @@ Store, read and delete objects in a bucket, from a handler that needs no cell.
 ## Run it
 
 ```sh
-cargo run -p cellar-main --bin cellar --locked -- \
+cargo run -p cellule --bin cellule --locked -- \
   dev examples/blob/project.json
 ```
 
@@ -61,7 +61,7 @@ match bucket.get(context, key, GetOptions::default()).await? {
 
 | Concern | Change |
 | --- | --- |
-| Large uploads | This example collects at most 64 KiB. Stream with `put_stream`, or [upload in parts](../../crates/cellar/application/blob/README.md). |
+| Large uploads | This example collects at most 64 KiB. Stream with `put_stream`, or [upload in parts](../../crates/cellule/application/blob/README.md). |
 | Concurrent writers | Set `only_if` in `WriteOptions`, so an outdated writer cannot overwrite a newer object. |
 | References in cells | Blob and SQLite commit separately. Store the object under a unique key first, then commit the reference. Expect unreferenced objects after a crash. |
 | Access | Check the caller before you build the key. |

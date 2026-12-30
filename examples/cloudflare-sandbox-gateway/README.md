@@ -1,14 +1,14 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Cloudflare sandbox gateway
 
-The Worker that lets Cellar start sandboxes as Cloudflare Containers. Deploy it once,
-then point the [Cloudflare provider](../../crates/cellar-container/cloudflare.md) at
+The Worker that lets Cellule start sandboxes as Cloudflare Containers. Deploy it once,
+then point the [Cloudflare provider](../../crates/cellule-container/cloudflare.md) at
 its URL.
 
 ```mermaid
 flowchart LR
-    Host["Cellar host"] -->|"HTTPS and bearer secret"| Worker["Gateway Worker"]
+    Host["Cellule host"] -->|"HTTPS and bearer secret"| Worker["Gateway Worker"]
     Worker --> Object["Durable Object, one per sandbox"]
     Object --> Container["Linux container"]
     Object --> Alarm["Alarm that destroys it at its deadline"]
@@ -24,7 +24,7 @@ ignores.
 
 ```sh
 cd examples/cloudflare-sandbox-gateway
-echo "CELLAR_GATEWAY_TOKEN=$(openssl rand -hex 32)" > .dev.vars
+echo "CELLULE_GATEWAY_TOKEN=$(openssl rand -hex 32)" > .dev.vars
 npx wrangler@4.170.0 dev
 ```
 
@@ -55,13 +55,13 @@ Wrangler login.
    ```sh
    cd examples/cloudflare-sandbox-gateway
    npx wrangler@4.170.0 deploy --dry-run
-   npx wrangler@4.170.0 secret put CELLAR_GATEWAY_TOKEN
+   npx wrangler@4.170.0 secret put CELLULE_GATEWAY_TOKEN
    npx wrangler@4.170.0 deploy
    ```
 
-3. Give your Cellar host the Worker URL with a trailing slash, the same secret and the
+3. Give your Cellule host the Worker URL with a trailing slash, the same secret and the
    same profile. The
-   [provider guide](../../crates/cellar-container/cloudflare.md#configure-it) has the
+   [provider guide](../../crates/cellule-container/cloudflare.md#configure-it) has the
    Rust code.
 
 The Worker refuses every request until the secret is installed.
@@ -79,7 +79,7 @@ The Worker refuses every request until the secret is installed.
 ## Routes
 
 Paths start with `/v1/sandboxes/<name>`. Every request carries the bearer secret,
-`X-Cellar-Profile`, and `X-Cellar-Proof`, which ties the sandbox to one Cellar binding.
+`X-Cellule-Profile`, and `X-Cellule-Proof`, which ties the sandbox to one Cellule binding.
 
 | Path | Method | Purpose |
 | --- | --- | --- |
@@ -101,10 +101,10 @@ Reads and waits are long polls. An empty answer with `"eof": false` means ask ag
 
 ## Change the image or policy
 
-- Deploy a separate Worker with a new `CELLAR_PROFILE`. Keep the old one until every
+- Deploy a separate Worker with a new `CELLULE_PROFILE`. Keep the old one until every
   sandbox that uses it is destroyed.
 - A snapshot restores only onto the image that it came from.
-- Redeploy the gateway from the same Cellar revision when you upgrade the host.
+- Redeploy the gateway from the same Cellule revision when you upgrade the host.
 - Give your own scripts a custom `User-Agent`. Cloudflare's bot filter can refuse the
   default one of a scripting library.
 

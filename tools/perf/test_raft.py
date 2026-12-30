@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """The independent verifier must reject plausible but inconsistent run evidence."""
 import copy
@@ -252,10 +252,10 @@ class IsolationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             report = Path(directory) / 'report.json'
             before = json.dumps({'measurements': [], 'completed': False, 'cells': 3, 'cells_per_group': 32,
-                'context': 'colima-cellar-multi-raft', 'port_base': 19800, 'tick_ms': 100})
+                'context': 'colima-cellule-multi-raft', 'port_base': 19800, 'tick_ms': 100})
             report.write_text(before)
             argv = ['raft.py', '--continue-setup', directory, '--cells-per-primary', '1',
-                '--concurrency', '1', '--context', 'colima-cellar-multi-raft', '--port-base', '19900']
+                '--concurrency', '1', '--context', 'colima-cellule-multi-raft', '--port-base', '19900']
             with patch('sys.argv', argv), patch('raft.command') as remote:
                 with self.assertRaisesRegex(ValueError, 'port base'):
                     main()

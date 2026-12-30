@@ -1,10 +1,10 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use crate::application::{response, stub};
 use crate::config::*;
 use crate::contracts::*;
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{
+use cellule::sdk::{
     clone::StructuredValue,
     http::{OutboundRequest, Response},
     queue::{self, Body},
@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS quarantine(effect_id TEXT PRIMARY KEY, payload_json T
 
 pub async fn flush(context: &Context, config: &AppConfig, tenant: usize) -> Result<()> {
     let storage = context.storage()?;
-    let now = cellar::asyncrt::wall_ms();
+    let now = cellule::asyncrt::wall_ms();
     let (_, rows, _) = storage.sql(
         "SELECT effect_id,payload_json FROM outbox WHERE delivered=0 AND next_attempt_ms<=?1 ORDER BY next_attempt_ms LIMIT 20",
         &[json!(now)])?;
@@ -89,7 +89,7 @@ pub async fn flush(context: &Context, config: &AppConfig, tenant: usize) -> Resu
 pub fn consume(
     context: Context,
     config: Arc<AppConfig>,
-    batch: cellar::engine_api::QueueBatch,
+    batch: cellule::engine_api::QueueBatch,
 ) -> HandlerFuture<Output> {
     queue::dispatch(batch, move |event| {
         let context = context.clone();
@@ -141,7 +141,7 @@ pub fn consume(
                         json!(effect.source_scope),
                         json!(effect.version),
                         json!(serde_json::to_string(&effect.snapshot)?),
-                        json!(cellar::asyncrt::wall_ms()),
+                        json!(cellule::asyncrt::wall_ms()),
                     ])?
                 };
                 db.batch(&context, &[receipt, mutation]).await?;
@@ -160,11 +160,11 @@ async fn cell_command(
     command: Command,
 ) -> Result<Receipt> {
     let data =
-        cellar::sdk::encode_rpc(&StructuredValue::from_json(serde_json::to_value(command)?)?)?;
+        cellule::sdk::encode_rpc(&StructuredValue::from_json(serde_json::to_value(command)?)?)?;
     let reply = stub(context, tenant, kind, id)?
         .rpc(context, "command", data)
         .await?;
-    let value = cellar::sdk::decode_rpc_result(&reply)?.to_json()?;
+    let value = cellule::sdk::decode_rpc_result(&reply)?.to_json()?;
     let receipt: Receipt = serde_json::from_value(value["receipt"].clone())?;
     ensure!(
         receipt.accepted,
@@ -233,7 +233,7 @@ async fn participant(
                 url: format!("http://participant/api/{tenant}/{kind}/{id}/{path}"),
                 method: "GET".into(),
                 headers: Vec::new(),
-                body: cellar::engine_api::RequestBody::Bytes(Vec::new().into()),
+                body: cellule::engine_api::RequestBody::Bytes(Vec::new().into()),
                 entrypoint: None,
             },
         )
@@ -509,7 +509,7 @@ pub async fn system(context: &Context, config: &AppConfig, request: Request) -> 
         "cron" => {
             ensure!(tenant == 0 && id == 0, "invalid cron target");
             reconcile(context, config).await?;
-            json!({"scope": cellar_logic::cron::reserved_cell(SCRIPT), "reconciled": true})
+            json!({"scope": cellule_logic::cron::reserved_cell(SCRIPT), "reconciled": true})
         }
         "sql" => {
             ensure!(id < 3, "unknown reporting partition");
@@ -546,7 +546,7 @@ pub async fn system(context: &Context, config: &AppConfig, request: Request) -> 
                     context,
                     "policy",
                     &serde_json::to_string(&input)?,
-                    cellar::sdk::kv::PutOptions {
+                    cellule::sdk::kv::PutOptions {
                         metadata: Some(json!({"version": 1})),
                         ..Default::default()
                     },
@@ -554,10 +554,10 @@ pub async fn system(context: &Context, config: &AppConfig, request: Request) -> 
                 .await?;
             }
             let value = kv
-                .get_with_metadata(context, "policy", cellar::sdk::kv::ReadType::Json)
+                .get_with_metadata(context, "policy", cellule::sdk::kv::ReadType::Json)
                 .await?;
             let payload = match value.value {
-                Some(cellar::sdk::kv::ReadValue::Json(v)) => v,
+                Some(cellule::sdk::kv::ReadValue::Json(v)) => v,
                 None => Value::Null,
                 _ => anyhow::bail!("unexpected KV encoding"),
             };

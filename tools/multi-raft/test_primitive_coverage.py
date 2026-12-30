@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Synthetic report fixtures exercise refusal, never qualify the runtime."""
 
@@ -41,15 +41,15 @@ def activity_records(symbols, command, config):
         other = ("native", "axum", "sdk")[seq - 4]
         sibling = f'["{command}",{seq - 3},"lost-{other}"]'
     state = f'[{result},{result},{sibling},[[5,"lost-native"],[6,"lost-axum"]],5,null]'
-    if "cellar::sdk::Storage::put_many_json" in symbols:
+    if "cellule::sdk::Storage::put_many_json" in symbols:
         state = state[:-1] + f',{result}]'
     records = []
     for symbol in symbols:
-        error = {"cellar::sdk::storage::SqlCursorRefusal": "CountLimit",
-                 "cellar::sdk::event_log::Error": "CursorExpired", "cellar::sdk::cell_storage::Error": "ReadOnly",
-                 "cellar::sdk::TransactionStorage::fs": "CapabilityMissing"}.get(symbol)
-        write = (symbol.endswith(("::append", "::put_json", "::execute")) and symbol != "cellar::sdk::Storage::put_json"
-                 or symbol.startswith("cellar::sdk::Storage::") and symbol.rsplit("::", 1)[1] in {
+        error = {"cellule::sdk::storage::SqlCursorRefusal": "CountLimit",
+                 "cellule::sdk::event_log::Error": "CursorExpired", "cellule::sdk::cell_storage::Error": "ReadOnly",
+                 "cellule::sdk::TransactionStorage::fs": "CapabilityMissing"}.get(symbol)
+        write = (symbol.endswith(("::append", "::put_json", "::execute")) and symbol != "cellule::sdk::Storage::put_json"
+                 or symbol.startswith("cellule::sdk::Storage::") and symbol.rsplit("::", 1)[1] in {
                      "sql", "put_many_json", "put_clone", "put_stored_clone", "put_many_clone", "put_many_stored_clone"})
         kind = "committed" if write else "refused" if error else "observed"
         outcome = {"outcome": kind, "result_sha256": coverage.sha(b"5" if error == "CursorExpired" else result.encode()),
@@ -136,7 +136,7 @@ def kv_readback_rows():
     for index, (name, value) in enumerate(probes):
         outcome = {"outcome": "observed", "result_sha256": coverage.sha(value),
                    "state_sha256": coverage.sha(value), "error_code": None}
-        row = {"symbol": f"cellar::sdk::kv::Namespace::{name}", "expected": outcome,
+        row = {"symbol": f"cellule::sdk::kv::Namespace::{name}", "expected": outcome,
                "observed": outcome, "proof": "none", "duplicate_commits": 0}
         records.extend(({**row, "identity": f"baseline-read-{index}"},
                         {**copy.deepcopy(row), "identity": f"retained/read-{index}"}))
@@ -181,7 +181,7 @@ def kv_clock_fixture(path, voters, history="kv/group/initial"):
     ]
     for index, event in enumerate(events, 1):
         event["sequence"] = index
-    symbol = "cellar::sdk::kv::Namespace::get"
+    symbol = "cellule::sdk::kv::Namespace::get"
     records = []
     original = r'{"title":"durable"}'
 
@@ -750,7 +750,7 @@ class GuestQueueRetryTests(unittest.TestCase):
     def test_refuses_ledger_records_unbound_to_the_receipt_or_settlement(self):
         self.refuse([(("records", 0, "observed", "result_sha256"), "f" * 64), (("records", 0, "proof"), "none"),
                      (("records", 1, "expected", "state_sha256"), "f" * 64), (("records", 1, "proof"), "quorum"),
-                     (("records", 4, "identity"), "queue-settlement/primitive-guest-q1/cellar.Batch.ack_all")],
+                     (("records", 4, "identity"), "queue-settlement/primitive-guest-q1/cellule.Batch.ack_all")],
                     "does not bind")
         self.refuse([(("records", 4), self.REMOVE)], "record each public symbol once")
 
@@ -792,7 +792,7 @@ class GuestArchiveRetryTests(unittest.TestCase):
         self.ledger = {"records": []}
         for name, operation, count, writes in (("apply", "original", 2, 1), ("sync", "original", 2, 1),
                                                ("put_json", "original", 2, 1), ("delete", "next", 6, 2)):
-            symbol = f"cellar.Storage.{name}"
+            symbol = f"cellule.Storage.{name}"
             self.ledger["records"].append({"symbol": symbol, "proof": "s3", "identity": f"cells/one/{operation}/{symbol}",
                                            "observed": {"outcome": "committed", "result_sha256": guest_result(count, writes)}})
 
@@ -831,7 +831,7 @@ class GuestArchiveRetryTests(unittest.TestCase):
             {"symbol": symbol, "proof": "s3", "identity": f"cells/one/{operation}/{symbol}",
              "observed": {"outcome": "committed", "result_sha256": guest_result(count, writes)}}
             for operation, count, writes in (("original", 2, 1), ("next", 6, 2))
-            for symbol in ("@cellar/sdk::Context.storage.apply", "@cellar/sdk::Context.storage.sync")
+            for symbol in ("@cellule/sdk::Context.storage.apply", "@cellule/sdk::Context.storage.sync")
         ]
         self.check(self.observation)
         for row in self.ledger["records"][2:]:
@@ -874,7 +874,7 @@ class GuestArchiveRetryTests(unittest.TestCase):
 class CoverageTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.temp = tempfile.TemporaryDirectory(prefix="cellar-primitive-coverage-")
+        cls.temp = tempfile.TemporaryDirectory(prefix="cellule-primitive-coverage-")
         cls.addClassCleanup(cls.temp.cleanup)
         cls.root = Path(cls.temp.name)
         cls.revision = "a" * 40
@@ -1023,7 +1023,7 @@ class CoverageTests(unittest.TestCase):
                                 "proof": config["minimum"] if kind == "committed" else "none",
                                 "duplicate_commits": 0})
                 if (entry["id"], scenario) == (coverage.NODE_STORAGE_ENTRY, "retry"):
-                    sync = "@cellar/sdk::Context.storage.sync"
+                    sync = "@cellule/sdk::Context.storage.sync"
                     records.append({**records[-1], "symbol": sync, "identity": f"{command}/{sync}"})
                     if guest_archive:
                         later = {**recorded, "result_sha256": guest_result(6, 2)}
@@ -1034,7 +1034,7 @@ class CoverageTests(unittest.TestCase):
                 if (entry["id"], scenario) == (coverage.PYTHON_STORAGE_ENTRY, "retry"):
                     later = "cells/one/next" if guest_archive else f"next-{index}"
                     for op, name in ((command, "sync"), (command, "put_json"), (later, "delete")):
-                        extra = f"cellar.Storage.{name}"
+                        extra = f"cellule.Storage.{name}"
                         row = {**records[-1], "symbol": extra, "identity": f"{op}/{extra}"}
                         if guest_archive and name == "delete":
                             outcome = {**row["observed"], "result_sha256": guest_result(6, 2)}
@@ -1070,7 +1070,7 @@ class CoverageTests(unittest.TestCase):
                 ordered.append({"kind": "stream-append-receipt-replayed", "subjects": [append]})
                 for sequence, event in enumerate(ordered, 1):
                     event["sequence"] = sequence
-                symbol = "cellar::sdk::Storage::emit"
+                symbol = "cellule::sdk::Storage::emit"
                 recorded = {"outcome": "committed", "result_sha256": "a" * 64, "state_sha256": "a" * 64,
                             "error_code": None}
                 records.append({"symbol": symbol, "identity": f"{append}/{symbol}", "expected": recorded,
@@ -1081,7 +1081,7 @@ class CoverageTests(unittest.TestCase):
                 observations["events"], records = guest_queue_rows(entry["language"], process_ids[:3], config)
             if queue and scenario == "clock":
                 delayed, lease = f"delayed-{index}", f"lease-{index}"
-                clock_rows = [("clock-delay", delayed, "cellar::sdk::queue::Producer::send", b"1")]
+                clock_rows = [("clock-delay", delayed, "cellule::sdk::queue::Producer::send", b"1")]
                 ordered = observations["events"]
                 transfer = next(n for n, event in enumerate(ordered) if event["kind"] == "clock-leader-changed")
                 complete = next(n for n, event in enumerate(ordered) if event["kind"] == "timer-recovered")
@@ -1091,7 +1091,7 @@ class CoverageTests(unittest.TestCase):
                 if config["path"] == "sdk":
                     ordered.insert(complete + 1, {"kind": "queue-lease-recovered", "subjects": [lease]})
                     ordered.insert(transfer, {"kind": "queue-lease-observed", "subjects": [lease]})
-                    clock_rows.append(("clock-lease", lease, "cellar::sdk::queue::Event::ack_all",
+                    clock_rows.append(("clock-lease", lease, "cellule::sdk::queue::Event::ack_all",
                                        b'{"attempts":2,"generation":2,"stale_refused":true}'))
                 for sequence, event in enumerate(ordered, 1):
                     event["sequence"] = sequence
@@ -1111,7 +1111,7 @@ class CoverageTests(unittest.TestCase):
                 if config["path"] == "sdk":
                     for member, action, result in zip(members, ("ack", "retry"), ("acknowledged", "dead-lettered")):
                         ordered.append({"kind": "queue-crash-recovered", "subjects": [member]})
-                        symbol = f"cellar::sdk::queue::Message::{action}"
+                        symbol = f"cellule::sdk::queue::Message::{action}"
                         state = f'{{"attempts":2,"generation":2,"settlement":"{result}","stale_refused":true}}'.encode()
                         outcome = {"outcome": "observed", "result_sha256": coverage.sha(state),
                                    "state_sha256": coverage.sha(state), "error_code": None}
@@ -1126,7 +1126,7 @@ class CoverageTests(unittest.TestCase):
                 parent = f"held-sql-parent-{index}"
                 interrupted = {"outcome": "interrupted", "error_code": "Interrupted", "checkpoints": 2,
                                "result_sha256": coverage.sha(b""), "state_sha256": coverage.sha(b"1")}
-                records.append({"symbol": "cellar::sdk::sql::PreparedStatement::run", "identity": parent,
+                records.append({"symbol": "cellule::sdk::sql::PreparedStatement::run", "identity": parent,
                                 "expected": interrupted, "observed": interrupted,
                                 "proof": config["minimum"], "duplicate_commits": 0})
                 ordered = observations["events"]
@@ -1142,8 +1142,8 @@ class CoverageTests(unittest.TestCase):
                 identity = f"kv-edit/{'a' * 64}/{'b' * 24}/1/{revision}"
                 outcome = {"outcome": "committed", "result_sha256": "a" * 64,
                            "state_sha256": "b" * 64, "error_code": None}
-                records = [row for row in records if row["symbol"] != "cellar::sdk::kv::EditIdentity"]
-                records.append({"symbol": "cellar::sdk::kv::EditIdentity", "identity": identity,
+                records = [row for row in records if row["symbol"] != "cellule::sdk::kv::EditIdentity"]
+                records.append({"symbol": "cellule::sdk::kv::EditIdentity", "identity": identity,
                                 "expected": outcome, "observed": outcome,
                                 "proof": config["minimum"], "duplicate_commits": 0})
                 ordered = observations["events"]
@@ -1258,7 +1258,7 @@ class CoverageTests(unittest.TestCase):
         marker = cls.encode({"cell": run["cell"], "source_revision": cls.revision,
                              "configuration": run["configuration"], "observations_sha256": run["observations"]["sha256"],
                              "ledger_sha256": run["ledger"]["sha256"]})
-        return (f"\nrunning 1 test\ntest {run['case']} ... cellar_primitive_evidence ".encode() + marker
+        return (f"\nrunning 1 test\ntest {run['case']} ... cellule_primitive_evidence ".encode() + marker
                 + b"\nok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 31 filtered out; finished in 1.00s\n")
 
     @classmethod
@@ -1579,7 +1579,7 @@ class CoverageTests(unittest.TestCase):
     def test_adapter_symbols_require_their_exact_owner_and_family(self):
         for change, expected in (
                 (lambda entry: entry["symbols"].append("unrelated::ControllerProvider"), "qualified public API"),
-                (lambda entry: entry["owners"].remove("crates/cellar-container/lib.rs"), "owning family/module"),
+                (lambda entry: entry["owners"].remove("crates/cellule-container/lib.rs"), "owning family/module"),
                 (lambda entry: entry.update(family="other"), "owning family/module")):
             contracts = dict(self.contracts)
             value = json.loads(contracts["primitive-inventory.json"])
@@ -1595,7 +1595,7 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual({config["backend"] for _, _, _, config, _ in runs}, {"fleet", "bucket", "cell-group-raft"})
         self.assertIn("fence", {scenario for _, scenario, *_ in runs})
         for key, value, error in (("provider", "none", "provider"), ("state", "ephemeral", "replicated"),
-                                  ("symbols", [coverage.UNKERNEL_ROOT, "cellar_container::extra"], "Misclassified")):
+                                  ("symbols", [coverage.UNKERNEL_ROOT, "cellule_container::extra"], "Misclassified")):
             with self.subTest(key=key):
                 inventory = copy.deepcopy(self.inventory)
                 next(entry for entry in inventory["entries"] if entry["id"] == "unkernel")[key] = value
@@ -1610,7 +1610,7 @@ class CoverageTests(unittest.TestCase):
                 ("primitive-coverage-requirements.json",
                  lambda obj: obj["language_scenarios"]["filesystem"].remove("archive"), "hybrid language fault schedule"),
                 ("primitive-inventory.json",
-                 lambda obj: obj["entries"][-1]["symbols"].append("cellar::sdk::Storage::sql_cursor"),
+                 lambda obj: obj["entries"][-1]["symbols"].append("cellule::sdk::Storage::sql_cursor"),
                  "qualified public API"),
                 ("primitive-inventory.json",
                  lambda obj: obj["entries"][-1]["paths"].append("axum"), "language primitive applicability")):
@@ -1626,11 +1626,11 @@ class CoverageTests(unittest.TestCase):
         source = json.loads((coverage.ROOT / coverage.PACKAGE / "primitive-inventory.json").read_bytes())
         symbol = next(entry["symbols"][0] for entry in self.inventory["entries"])
         for change, expected in (
-                (lambda value: value.update(status="reviewed", unclassified=["cellar::sdk::Unreviewed"]),
+                (lambda value: value.update(status="reviewed", unclassified=["cellule::sdk::Unreviewed"]),
                  "Reviewed inventory retains unclassified"),
                 (lambda value: value.update(unclassified=[symbol]), "also classified"),
-                (lambda value: value.update(unclassified=["cellar::sdk::b", "cellar::sdk::a"]), "unclassified export"),
-                (lambda value: value.update(unclassified=["cellar::sdk::a", "cellar::sdk::a"]), "unclassified export"),
+                (lambda value: value.update(unclassified=["cellule::sdk::b", "cellule::sdk::a"]), "unclassified export"),
+                (lambda value: value.update(unclassified=["cellule::sdk::a", "cellule::sdk::a"]), "unclassified export"),
                 (lambda value: value.update(unclassified=["unrelated::Api"]), "unclassified export"),
                 (lambda value: value.pop("unclassified"), "inventory fields")):
             contracts = dict(self.contracts)
@@ -1735,7 +1735,7 @@ class CoverageTests(unittest.TestCase):
         for name, data in self.contracts.items():
             (package / name).write_bytes(self.encode(inventory) if name == "primitive-inventory.json" else data)
         coverage.check_catalog(root)
-        self.put("source/crates/cellar/sdk.rs", b"pub use existing::Api;\npub use new::Api;\n")
+        self.put("source/crates/cellule/sdk.rs", b"pub use existing::Api;\npub use new::Api;\n")
         with self.assertRaisesRegex(coverage.CoverageError, "SDK root changed"):
             coverage.check_catalog(root)
 
@@ -1817,53 +1817,53 @@ class ExportAuditTests(unittest.TestCase):
     """Synthetic rustdoc fixtures exercise the export walker; CI audits the real build."""
 
     SYMBOLS = {
-        "storage": ["cellar::sdk::Storage", "cellar::sdk::Storage::get", "cellar::sdk::Storage::put",
-                    "cellar::sdk::Cell", "cellar::sdk::Cell::invoke", "cellar::sdk::Invocation",
-                    "cellar::sdk::queue", "cellar::sdk::queue::Producer", "cellar::sdk::queue::Producer::send",
-                    "cellar::sdk::install_hook"],
-        "codecs": ["cellar::sdk::primitives", "cellar::sdk::primitives::web", "cellar::sdk::web",
-                   "cellar::sdk::web::Request", "cellar::sdk::web::Request::new", "cellar::sdk::web::Request::url"],
-        "container": ["cellar_container::ControllerProvider", "cellar_container::ControllerProvider::new",
-                      "cellar_container::controller", "cellar_container::controller::Reply",
-                      "cellar_container::Rules", "cellar_container::Rules::new"],
+        "storage": ["cellule::sdk::Storage", "cellule::sdk::Storage::get", "cellule::sdk::Storage::put",
+                    "cellule::sdk::Cell", "cellule::sdk::Cell::invoke", "cellule::sdk::Invocation",
+                    "cellule::sdk::queue", "cellule::sdk::queue::Producer", "cellule::sdk::queue::Producer::send",
+                    "cellule::sdk::install_hook"],
+        "codecs": ["cellule::sdk::primitives", "cellule::sdk::primitives::web", "cellule::sdk::web",
+                   "cellule::sdk::web::Request", "cellule::sdk::web::Request::new", "cellule::sdk::web::Request::url"],
+        "container": ["cellule_container::ControllerProvider", "cellule_container::ControllerProvider::new",
+                      "cellule_container::controller", "cellule_container::controller::Reply",
+                      "cellule_container::Rules", "cellule_container::Rules::new"],
     }
 
     def setUp(self):
-        self.native = Rustdoc("cellar_native")
+        self.native = Rustdoc("cellule_native")
         web = self.native.module(self.native.root, "web")
         self.request = self.native.struct(web, "Request", methods=("new", "url"))
-        self.cellar = Rustdoc("cellar")
-        application = self.cellar.module(self.cellar.root, "application")
-        self.storage = self.cellar.struct(application, "Storage", methods=("get", "put"), fields=("limit",))
-        self.cellar.implementation(self.storage, ("fmt",), trait={"path": "Debug", "id": 0, "args": None})
-        self.invocation = self.cellar.enum(application, "Invocation", ("Fetch", "Queue"))
-        self.cellar.trait(application, "Cell", ("invoke",))
-        self.cellar.function(application, "install_hook", hidden=True)
-        self.cellar.function(application, "private_helper", visibility="crate")
-        self.queue = self.cellar.module(application, "queue")
-        self.cellar.struct(self.queue, "Producer", methods=("send",))
-        self.sdk = self.cellar.module(self.cellar.root, "sdk")
+        self.cellule = Rustdoc("cellule")
+        application = self.cellule.module(self.cellule.root, "application")
+        self.storage = self.cellule.struct(application, "Storage", methods=("get", "put"), fields=("limit",))
+        self.cellule.implementation(self.storage, ("fmt",), trait={"path": "Debug", "id": 0, "args": None})
+        self.invocation = self.cellule.enum(application, "Invocation", ("Fetch", "Queue"))
+        self.cellule.trait(application, "Cell", ("invoke",))
+        self.cellule.function(application, "install_hook", hidden=True)
+        self.cellule.function(application, "private_helper", visibility="crate")
+        self.queue = self.cellule.module(application, "queue")
+        self.cellule.struct(self.queue, "Producer", methods=("send",))
+        self.sdk = self.cellule.module(self.cellule.root, "sdk")
         self.application = application
-        self.cellar.use(self.sdk, "crate::application", "application", application, glob=True)
-        self.cellar.use(self.sdk, "cellar_native", "primitives", self.cellar.foreign(self.native, self.native.root))
-        self.cellar.use(self.sdk, "cellar_native::web", "web", self.cellar.foreign(self.native, web))
-        self.container = Rustdoc("cellar_container")
+        self.cellule.use(self.sdk, "crate::application", "application", application, glob=True)
+        self.cellule.use(self.sdk, "cellule_native", "primitives", self.cellule.foreign(self.native, self.native.root))
+        self.cellule.use(self.sdk, "cellule_native::web", "web", self.cellule.foreign(self.native, web))
+        self.container = Rustdoc("cellule_container")
         provider = self.container.struct(self.container.root, "ControllerProvider", methods=("new",))
         controller = self.container.module(self.container.root, "controller")
         reply = self.container.struct(controller, "Reply")
         self.container.use(self.container.root, "controller::Reply", "Reply", reply, visibility="crate")
         self.provider = provider
-        self.logic, self.ltx = Rustdoc("cellar_logic"), Rustdoc("cellar_ltx")
-        self.egress = Rustdoc("cellar_egress")
+        self.logic, self.ltx = Rustdoc("cellule_logic"), Rustdoc("cellule_ltx")
+        self.egress = Rustdoc("cellule_egress")
         rules = self.egress.struct(self.egress.root, "Rules", methods=("new",))
-        self.container.use(self.container.root, "cellar_egress::Rules", "Rules",
+        self.container.use(self.container.root, "cellule_egress::Rules", "Rules",
                            self.container.foreign(self.egress, rules))
         self.inventory = {"entries": [{"id": key, "symbols": list(symbols)} for key, symbols in self.SYMBOLS.items()],
                           "unclassified": []}
 
     def docs(self):
         return {doc.crate: doc.json()
-                for doc in (self.cellar, self.container, self.native, self.logic, self.ltx, self.egress)}
+                for doc in (self.cellule, self.container, self.native, self.logic, self.ltx, self.egress)}
 
     def audit(self, inventory=None, modes=None):
         docs = self.docs()
@@ -1882,15 +1882,15 @@ class ExportAuditTests(unittest.TestCase):
         self.assertEqual(set(result["modes"]), set(coverage.EXPORT_MODES))
         exports = coverage.ExportGraph(self.docs()).exports()
         # Private items and trait impls add no names; fields and variants are optional.
-        self.assertNotIn("cellar::sdk::private_helper", exports)
-        self.assertNotIn("cellar::sdk::Storage::fmt", exports)
-        self.assertFalse(exports["cellar::sdk::Storage::limit"]["required"])
-        self.assertFalse(exports["cellar::sdk::Invocation::Fetch"]["required"])
-        self.assertTrue(exports["cellar::sdk::install_hook"]["hidden"])
+        self.assertNotIn("cellule::sdk::private_helper", exports)
+        self.assertNotIn("cellule::sdk::Storage::fmt", exports)
+        self.assertFalse(exports["cellule::sdk::Storage::limit"]["required"])
+        self.assertFalse(exports["cellule::sdk::Invocation::Fetch"]["required"])
+        self.assertTrue(exports["cellule::sdk::install_hook"]["hidden"])
 
     def test_added_export_refuses(self):
-        for add in (lambda: self.cellar.implementation(self.storage, ("delete",)),
-                    lambda: self.cellar.struct(self.application, "Alarm"),
+        for add in (lambda: self.cellule.implementation(self.storage, ("delete",)),
+                    lambda: self.cellule.struct(self.application, "Alarm"),
                     lambda: self.native.function(self.native.root, "digest")):
             with self.subTest(add=add):
                 self.setUp()
@@ -1899,49 +1899,49 @@ class ExportAuditTests(unittest.TestCase):
                     self.audit()
 
     def test_removed_export_refuses(self):
-        block = self.cellar.index[str(self.storage)]["inner"]["struct"]["impls"][0]
-        self.cellar.index[str(block)]["inner"]["impl"]["items"].pop()
+        block = self.cellule.index[str(self.storage)]["inner"]["struct"]["impls"][0]
+        self.cellule.index[str(block)]["inner"]["impl"]["items"].pop()
         with self.assertRaisesRegex(coverage.CoverageError,
-                                    r"absent from the compiled exports \(1\):\n  cellar::sdk::Storage::put"):
+                                    r"absent from the compiled exports \(1\):\n  cellule::sdk::Storage::put"):
             self.audit()
 
     def test_renamed_export_refuses_both_names(self):
-        method = self.cellar.index[str(self.storage)]["inner"]["struct"]["impls"][0]
-        put = self.cellar.index[str(method)]["inner"]["impl"]["items"][1]
-        self.cellar.index[str(put)]["name"] = "insert"
+        method = self.cellule.index[str(self.storage)]["inner"]["struct"]["impls"][0]
+        put = self.cellule.index[str(method)]["inner"]["impl"]["items"][1]
+        self.cellule.index[str(put)]["name"] = "insert"
         with self.assertRaises(coverage.CoverageError) as refused:
             self.audit()
-        self.assertIn("absent from the compiled exports (1):\n  cellar::sdk::Storage::put", str(refused.exception))
-        self.assertIn("Unclassified compiled exports (1):\n  cellar::sdk::Storage::insert", str(refused.exception))
+        self.assertIn("absent from the compiled exports (1):\n  cellule::sdk::Storage::put", str(refused.exception))
+        self.assertIn("Unclassified compiled exports (1):\n  cellule::sdk::Storage::insert", str(refused.exception))
 
     def test_aliased_export_refuses_until_classified(self):
-        self.cellar.use(self.sdk, "crate::application::Storage", "Store", self.storage)
-        with self.assertRaisesRegex(coverage.CoverageError, r"exports \(1\):\n  cellar::sdk::Store$"):
+        self.cellule.use(self.sdk, "crate::application::Storage", "Store", self.storage)
+        with self.assertRaisesRegex(coverage.CoverageError, r"exports \(1\):\n  cellule::sdk::Store$"):
             self.audit()
         # Members stay under the type's own name, so the alias adds one symbol.
-        self.assertEqual(self.audit(self.classify("cellar::sdk::Store"))["unclassified_exports"], 0)
+        self.assertEqual(self.audit(self.classify("cellule::sdk::Store"))["unclassified_exports"], 0)
         self.setUp()
-        self.cellar.use(self.sdk, "crate::application::queue", "jobs", self.queue)
-        with self.assertRaisesRegex(coverage.CoverageError, r"Unclassified compiled exports \(1\):\n  cellar::sdk::jobs$"):
+        self.cellule.use(self.sdk, "crate::application::queue", "jobs", self.queue)
+        with self.assertRaisesRegex(coverage.CoverageError, r"Unclassified compiled exports \(1\):\n  cellule::sdk::jobs$"):
             self.audit()
         self.setUp()
-        self.container.use(self.container.root, "cellar_native::web::Request", "Request",
+        self.container.use(self.container.root, "cellule_native::web::Request", "Request",
                            self.container.foreign(self.native, self.request))
-        with self.assertRaisesRegex(coverage.CoverageError, r"\(1\):\n  cellar_container::Request$"):
+        with self.assertRaisesRegex(coverage.CoverageError, r"\(1\):\n  cellule_container::Request$"):
             self.audit()
 
     def test_explicit_names_shadow_glob_imports(self):
-        producer = self.cellar.index[str(self.queue)]["inner"]["module"]["items"][0]
-        self.cellar.use(self.sdk, "crate::application::queue::Producer", "Storage", producer)
+        producer = self.cellule.index[str(self.queue)]["inner"]["module"]["items"][0]
+        self.cellule.use(self.sdk, "crate::application::queue::Producer", "Storage", producer)
         with self.assertRaises(coverage.CoverageError) as refused:
             self.audit()
-        self.assertIn("cellar::sdk::Storage::get\n  cellar::sdk::Storage::put", str(refused.exception))
+        self.assertIn("cellule::sdk::Storage::get\n  cellule::sdk::Storage::put", str(refused.exception))
 
     def test_hidden_glob_and_module_exports_are_compiled_names(self):
-        for add, symbol in ((lambda: self.cellar.function(self.application, "reset_for_tests", hidden=True),
-                             "cellar::sdk::reset_for_tests"),
-                            (lambda: self.cellar.module(self.queue, "internal", hidden=True), "cellar::sdk::queue::internal"),
-                            (lambda: self.cellar.function(self.cellar.root, "unrelated"), None)):
+        for add, symbol in ((lambda: self.cellule.function(self.application, "reset_for_tests", hidden=True),
+                             "cellule::sdk::reset_for_tests"),
+                            (lambda: self.cellule.module(self.queue, "internal", hidden=True), "cellule::sdk::queue::internal"),
+                            (lambda: self.cellule.function(self.cellule.root, "unrelated"), None)):
             with self.subTest(symbol=symbol):
                 self.setUp()
                 add()
@@ -1954,24 +1954,24 @@ class ExportAuditTests(unittest.TestCase):
     def test_members_use_the_canonical_public_path(self):
         inventory = copy.deepcopy(self.inventory)
         codecs = inventory["entries"][1]["symbols"]
-        codecs[codecs.index("cellar::sdk::web::Request::new")] = "cellar::sdk::primitives::web::Request::new"
+        codecs[codecs.index("cellule::sdk::web::Request::new")] = "cellule::sdk::primitives::web::Request::new"
         with self.assertRaises(coverage.CoverageError) as refused:
             self.audit(inventory)
-        self.assertIn("absent from the compiled exports (1):\n  cellar::sdk::primitives::web::Request::new",
+        self.assertIn("absent from the compiled exports (1):\n  cellule::sdk::primitives::web::Request::new",
                       str(refused.exception))
-        self.assertIn("Unclassified compiled exports (1):\n  cellar::sdk::web::Request::new", str(refused.exception))
+        self.assertIn("Unclassified compiled exports (1):\n  cellule::sdk::web::Request::new", str(refused.exception))
 
     def test_naming_one_variant_requires_the_whole_enum(self):
-        with self.assertRaisesRegex(coverage.CoverageError, r"\(1\):\n  cellar::sdk::Invocation::Queue$"):
-            self.audit(self.classify("cellar::sdk::Invocation::Fetch"))
-        self.audit(self.classify("cellar::sdk::Invocation::Fetch", "cellar::sdk::Invocation::Queue",
-                                 "cellar::sdk::Storage::limit"))
+        with self.assertRaisesRegex(coverage.CoverageError, r"\(1\):\n  cellule::sdk::Invocation::Queue$"):
+            self.audit(self.classify("cellule::sdk::Invocation::Fetch"))
+        self.audit(self.classify("cellule::sdk::Invocation::Fetch", "cellule::sdk::Invocation::Queue",
+                                 "cellule::sdk::Storage::limit"))
 
     def test_feature_modes_must_compile_the_same_exports(self):
         docs = self.docs()
-        self.cellar.implementation(self.storage, ("debug_dump",))
+        self.cellule.implementation(self.storage, ("debug_dump",))
         mixed = self.docs()
-        with self.assertRaisesRegex(coverage.CoverageError, r"differ in mixed.*\n  cellar::sdk::Storage::debug_dump"):
+        with self.assertRaisesRegex(coverage.CoverageError, r"differ in mixed.*\n  cellule::sdk::Storage::debug_dump"):
             coverage.audit_exports(self.inventory, lambda mode: mixed if mode == "mixed" else docs)
 
     def test_mixed_adapter_exports_must_match_exactly(self):
@@ -1981,7 +1981,7 @@ class ExportAuditTests(unittest.TestCase):
         mixed = self.docs()
         inventory = copy.deepcopy(self.inventory)
         inventory["entries"].append({"id": "unkernel", "symbols": [
-            "cellar_container::unkernel", "cellar_container::unkernel::Job", "cellar_container::unkernel::Job::status"]})
+            "cellule_container::unkernel", "cellule_container::unkernel::Job", "cellule_container::unkernel::Job::status"]})
 
         def audit(default, full):
             return coverage.audit_exports(inventory, lambda mode: full if mode == "mixed" else default)
@@ -1996,54 +1996,54 @@ class ExportAuditTests(unittest.TestCase):
         inventory["entries"][-1]["symbols"].pop()
         with self.assertRaisesRegex(coverage.CoverageError, "Job::status"):
             audit(base, mixed)
-        inventory["entries"][-1]["symbols"].append("cellar_container::unkernel::Job::status")
+        inventory["entries"][-1]["symbols"].append("cellule_container::unkernel::Job::status")
         self.container.function(module, "unexpected")
         with self.assertRaisesRegex(coverage.CoverageError, "unkernel::unexpected"):
             audit(base, self.docs())
 
     def test_unclassified_list_must_equal_the_audit(self):
-        self.cellar.implementation(self.storage, ("delete",))
+        self.cellule.implementation(self.storage, ("delete",))
         inventory = copy.deepcopy(self.inventory)
-        inventory["unclassified"] = ["cellar::sdk::Storage::delete"]
+        inventory["unclassified"] = ["cellule::sdk::Storage::delete"]
         self.assertEqual(self.audit(inventory)["unclassified_exports"], 1)
-        for pending, expected in ((["cellar::sdk::Storage::delete", "cellar::sdk::Storage::gone"], "absent exports \\(1\\)"),
-                                  (["cellar::sdk::Storage::delete", "cellar::sdk::Storage::limit"], "optional"),
+        for pending, expected in ((["cellule::sdk::Storage::delete", "cellule::sdk::Storage::gone"], "absent exports \\(1\\)"),
+                                  (["cellule::sdk::Storage::delete", "cellule::sdk::Storage::limit"], "optional"),
                                   ([], r"Unclassified compiled exports \(1\)")):
             with self.subTest(pending=pending):
                 inventory["unclassified"] = pending
                 with self.assertRaisesRegex(coverage.CoverageError, expected):
                     self.audit(inventory)
-        inventory = self.classify("cellar::sdk::Storage::delete")
-        inventory["unclassified"] = ["cellar::sdk::Storage::delete"]
+        inventory = self.classify("cellule::sdk::Storage::delete")
+        inventory["unclassified"] = ["cellule::sdk::Storage::delete"]
         with self.assertRaisesRegex(coverage.CoverageError, "names classified"):
             self.audit(inventory)
 
     def test_rustdoc_inputs_are_compiler_output_for_every_crate_and_mode(self):
         data = self.docs()
-        encoded = json.dumps(data["cellar"]).encode()
-        self.assertEqual(coverage.read_rustdoc(encoded, "cellar")["root"], self.cellar.root)
+        encoded = json.dumps(data["cellule"]).encode()
+        self.assertEqual(coverage.read_rustdoc(encoded, "cellule")["root"], self.cellule.root)
         for change, expected in ((lambda doc: doc.update(format_version=coverage.RUSTDOC_FORMAT - 1), "Unreviewed"),
                                  (lambda doc: doc.update(includes_private=True), "private items"),
                                  (lambda doc: doc.pop("target"), "tables"),
                                  (lambda doc: doc.update(root=self.sdk), "does not document crate")):
             with self.subTest(expected=expected):
-                doc = copy.deepcopy(data["cellar"])
+                doc = copy.deepcopy(data["cellule"])
                 change(doc)
                 with self.assertRaisesRegex(coverage.CoverageError, expected):
-                    coverage.read_rustdoc(json.dumps(doc).encode(), "cellar")
+                    coverage.read_rustdoc(json.dumps(doc).encode(), "cellule")
         with self.assertRaisesRegex(coverage.CoverageError, "Incomplete native rustdoc crates"):
-            coverage.audit_exports(self.inventory, lambda mode: {k: v for k, v in data.items() if k != "cellar_ltx"})
-        macos = Rustdoc("cellar_ltx", "aarch64-apple-darwin").json()
+            coverage.audit_exports(self.inventory, lambda mode: {k: v for k, v in data.items() if k != "cellule_ltx"})
+        macos = Rustdoc("cellule_ltx", "aarch64-apple-darwin").json()
         with self.assertRaisesRegex(coverage.CoverageError, "Mixed rustdoc targets"):
-            coverage.audit_exports(self.inventory, lambda mode: {**data, "cellar_ltx": macos})
-        other = Rustdoc("cellar_other")
-        self.cellar.use(self.sdk, "cellar_other::Helper", "Helper",
-                        self.cellar.foreign(other, other.function(other.root, "Helper")))
-        with self.assertRaisesRegex(coverage.CoverageError, "Cellar crate lacks rustdoc JSON: cellar_other"):
+            coverage.audit_exports(self.inventory, lambda mode: {**data, "cellule_ltx": macos})
+        other = Rustdoc("cellule_other")
+        self.cellule.use(self.sdk, "cellule_other::Helper", "Helper",
+                        self.cellule.foreign(other, other.function(other.root, "Helper")))
+        with self.assertRaisesRegex(coverage.CoverageError, "Cellule crate lacks rustdoc JSON: cellule_other"):
             self.audit()
 
     def test_generation_exposes_unstable_options_only_to_rustdoc(self):
-        with tempfile.TemporaryDirectory(prefix="cellar-export-generation-") as scratch:
+        with tempfile.TemporaryDirectory(prefix="cellule-export-generation-") as scratch:
             scratch = Path(scratch)
             sysroot, tools, target = scratch / "sysroot", scratch / "bin", scratch / "target"
             (sysroot / "bin").mkdir(parents=True)
@@ -2085,14 +2085,14 @@ for crate, doc in docs.items():
                              {(None, " ".join(coverage.RUSTDOC_FLAGS), None)})
             self.assertEqual({call["bootstrap"] for call in calls if call["tool"] == "rustdoc"}, {"1"})
             for mode in coverage.EXPORT_MODES:
-                self.assertEqual(coverage.rustdoc_loader(scratch / "out")(mode)["cellar"]["root"], self.cellar.root)
+                self.assertEqual(coverage.rustdoc_loader(scratch / "out")(mode)["cellule"]["root"], self.cellule.root)
 
 
 class RunCheckTests(unittest.TestCase):
     """One synthetic run's artifacts; this checks the format, never a runtime."""
 
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="cellar-primitive-run-")
+        self.temp = tempfile.TemporaryDirectory(prefix="cellule-primitive-run-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         package = coverage.ROOT / coverage.PACKAGE
@@ -2175,7 +2175,7 @@ class RunCheckTests(unittest.TestCase):
         marker = marker or {"cell": self.cell, "source_revision": self.revision, "configuration": self.config,
                             "observations_sha256": coverage.sha(observed), "ledger_sha256": coverage.sha(recorded)}
         (self.root / "context.json").write_text(json.dumps(self.context))
-        (self.root / "output.log").write_text(f"running 1 test\ncellar_primitive_evidence {json.dumps(marker)}\n")
+        (self.root / "output.log").write_text(f"running 1 test\ncellule_primitive_evidence {json.dumps(marker)}\n")
         (self.root / "journal.jsonl").write_text("".join(f"{line}\n" for line in self.journal))
         return coverage.check_run(self.root, self.root / "context.json", self.root / "output.log",
                                   journal_path=self.root / "journal.jsonl" if journal else None,
@@ -2234,7 +2234,7 @@ class RunCheckTests(unittest.TestCase):
             coverage.check_queue_groups(observations, entry, "retry", config)
 
     def test_cell_queue_requires_receipt_delivery_history_and_sibling(self):
-        symbols = [coverage.EVENT_REPLAYS["cell-queue"], "cellar::sdk::cell_queue::CellQueue::stats"]
+        symbols = [coverage.EVENT_REPLAYS["cell-queue"], "cellule::sdk::cell_queue::CellQueue::stats"]
         entry = {"id": "cell-queue", "symbols": symbols}
         config = {"path": "native", "minimum": "s3", "occupancy": 2}
         command = "c" * 32 + ":1"
@@ -2283,7 +2283,7 @@ class RunCheckTests(unittest.TestCase):
 
     def test_log_replay_checks_every_path_against_its_receipt_and_exact_trimmed_state(self):
         entry = {"id": "cell-event-log", "symbols": [coverage.EVENT_REPLAYS["cell-event-log"],
-                 "cellar::sdk::event_log::Error", "cellar::sdk::event_log::EventLog::read"]}
+                 "cellule::sdk::event_log::Error", "cellule::sdk::event_log::EventLog::read"]}
         command = "a" * 32 + ":1"
         for path in ("sdk", "native", "axum"):
             config = {"path": path, "minimum": "s3", "occupancy": 2}
@@ -2301,8 +2301,8 @@ class RunCheckTests(unittest.TestCase):
 
     def test_kv_sql_replay_binds_both_writes_and_sibling_history(self):
         entry = {"id": "cell-kv-sql", "symbols": [coverage.EVENT_REPLAYS["cell-kv-sql"],
-                 "cellar::sdk::cell_storage::Sql::execute", "cellar::sdk::cell_storage::Error",
-                 "cellar::sdk::TransactionStorage::fs"]}
+                 "cellule::sdk::cell_storage::Sql::execute", "cellule::sdk::cell_storage::Error",
+                 "cellule::sdk::TransactionStorage::fs"]}
         command = "b" * 32 + ":1"
         for path in ("sdk", "native", "axum"):
             config = {"path": path, "minimum": "quorum", "occupancy": 2}
@@ -2318,15 +2318,15 @@ class RunCheckTests(unittest.TestCase):
                     coverage.check_log_window(bad, entry, command, config)
 
     def test_storage_replay_requires_raw_copies_and_typed_cursor_limit(self):
-        symbols = ["cellar::sdk::Storage::put_many_json", "cellar::sdk::Storage::sql",
-                   "cellar::sdk::storage::SqlCursorRefusal"]
+        symbols = ["cellule::sdk::Storage::put_many_json", "cellule::sdk::Storage::sql",
+                   "cellule::sdk::storage::SqlCursorRefusal"]
         entry = {"id": "cell-storage", "symbols": symbols}
         command = "d" * 32 + ":1"
         for path in ("sdk", "native", "axum"):
             config = {"path": path, "minimum": "s3", "occupancy": 2}
             rows = activity_records(symbols, command, config)
             coverage.check_log_window(rows, entry, command, config)
-            scoped = activity_records(["cellar::sdk::cell_storage::Kv::put_json"], command, config)
+            scoped = activity_records(["cellule::sdk::cell_storage::Kv::put_json"], command, config)
             for index, change in ((0, {"state_sha256": scoped[0]["observed"]["state_sha256"]}),
                                   (1, {"outcome": "observed"}), (2, {"error_code": "StatementByteLimit"})):
                 bad = copy.deepcopy(rows)
@@ -2375,7 +2375,7 @@ class RunCheckTests(unittest.TestCase):
             observation, records = saved
 
     def test_stream_append_reply_loss_replays_one_original_receipt_on_the_sdk_cell(self):
-        symbol = "cellar::sdk::Storage::emit"
+        symbol = "cellule::sdk::Storage::emit"
         append = f"52434231{'d' * 24}:4"
         records = [{"symbol": symbol, "identity": f"{append}/{symbol}", "observed": {"outcome": "committed"}}]
         observation = {"events": [{"kind": kind, "subjects": [append]}
@@ -2411,7 +2411,7 @@ class RunCheckTests(unittest.TestCase):
         )]
         records = []
         for member, action, result in (("m1", "ack", "acknowledged"), ("m2", "retry", "dead-lettered")):
-            symbol = f"cellar::sdk::queue::Message::{action}"
+            symbol = f"cellule::sdk::queue::Message::{action}"
             state = f'{{"attempts":2,"generation":2,"settlement":"{result}","stale_refused":true}}'.encode()
             records.append({"identity": f"crash-batch/{member}/{symbol}", "symbol": symbol,
                             "observed": {"outcome": "observed", "state_sha256": coverage.sha(state)}})
@@ -2443,8 +2443,8 @@ class RunCheckTests(unittest.TestCase):
             return {"identity": f"{identity}/{symbol}", "symbol": symbol,
                     "expected": {"outcome": "observed", "state_sha256": coverage.sha(state)}}
 
-        submit = row("clock-delay/delayed-one", "cellar::sdk::queue::Producer::send", b"1")
-        lease = row("clock-lease/original", "cellar::sdk::queue::Event::ack_all",
+        submit = row("clock-delay/delayed-one", "cellule::sdk::queue::Producer::send", b"1")
+        lease = row("clock-lease/original", "cellule::sdk::queue::Event::ack_all",
                     b'{"attempts":2,"generation":2,"stale_refused":true}')
         seen = event("queue-lease-observed", "original")
         elected = event("clock-leader-changed", "old", "new")
@@ -2475,7 +2475,7 @@ class RunCheckTests(unittest.TestCase):
         size = coverage.KV_OPERATOR_VALUE_BYTES
         payload = f"{size}/{coverage.sha(b'v' * size)}"
         cut = f"{revision}/{payload}"
-        record = {"symbol": "cellar::sdk::kv::EditIdentity",
+        record = {"symbol": "cellule::sdk::kv::EditIdentity",
                   "identity": f"kv-edit/{'a' * 64}/{'b' * 24}/1/{revision}",
                   "expected": {"outcome": "committed"}}
         events = [{"kind": kind, "subjects": subjects} for kind, subjects in (
@@ -2508,7 +2508,7 @@ class RunCheckTests(unittest.TestCase):
         with self.assertRaisesRegex(coverage.CoverageError, "bind the signed request"):
             check()
         record["identity"] = signed
-        record["symbol"] = "cellar::sdk::kv::RevisionCondition"
+        record["symbol"] = "cellule::sdk::kv::RevisionCondition"
         with self.assertRaisesRegex(coverage.CoverageError, "committed edit"):
             check()
 
@@ -2518,7 +2518,7 @@ class RunCheckTests(unittest.TestCase):
         identity = f"kv-edit/{history}/{'b' * 24}/1/{revision}"
         size = coverage.KV_OPERATOR_VALUE_BYTES
         cut = f"{revision}/{size}/{coverage.sha(b'v' * size)}"
-        record = {"symbol": "cellar::sdk::kv::EditIdentity", "identity": identity,
+        record = {"symbol": "cellule::sdk::kv::EditIdentity", "identity": identity,
                   "expected": {"outcome": "committed"}}
         events = [{"kind": kind, "subjects": [subject]} for kind, subject in (
             ("commit-reply-lost", identity), ("kv-edit-reply-lost", cut),
@@ -2709,7 +2709,7 @@ class RunCheckTests(unittest.TestCase):
     def test_sql_interruption_requires_the_same_parent_around_the_kill(self):
         outcome = {"outcome": "interrupted", "checkpoints": 2, "state_sha256": coverage.sha(b"1")}
         records = [{"identity": "original-parent", "expected": outcome,
-                    "symbol": "cellar::sdk::sql::PreparedStatement::run"}]
+                    "symbol": "cellule::sdk::sql::PreparedStatement::run"}]
         events = [{"kind": "dependent-commit-observed", "subjects": ["original-parent"]},
                   {"kind": "leader-killed", "subjects": ["owner"]},
                   {"kind": "parent-interrupted", "subjects": ["original-parent"]}]

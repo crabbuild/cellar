@@ -1,7 +1,7 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use super::*;
-use cellar::sdk::ExecutionDomain;
+use cellule::sdk::ExecutionDomain;
 
 #[tokio::test]
 async fn completed_and_failed_awaits_keep_separate_stage_times() -> Result<()> {

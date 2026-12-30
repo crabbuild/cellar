@@ -1,17 +1,17 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Cloudflare peer relay
 
-Lets Cellar nodes in separate Cloudflare Containers talk to each other. It carries
+Lets Cellule nodes in separate Cloudflare Containers talk to each other. It carries
 their peer connections over authenticated WebSockets, through a Worker that you
 write. Use it to benchmark a small fleet there.
 
 ```mermaid
 sequenceDiagram
-    participant A as Cellar node 0
+    participant A as Cellule node 0
     participant R as Relay in container 0
     participant W as Your Worker
-    participant B as Cellar node 1
+    participant B as Cellule node 1
     A->>R: TCP bytes
     R->>W: Binary WebSocket message
     W->>B: TCP bytes
@@ -22,7 +22,7 @@ sequenceDiagram
 ## Use it
 
 Import [peer.mjs](peer.mjs) in the Node.js process that supervises each container, and
-point the Cellar node at the local port:
+point the Cellule node at the local port:
 
 ```js
 import net from "node:net";
@@ -46,9 +46,9 @@ completed TCP write it returns credit as a text message, `a:<bytes>`.
 
 | Guarantee | Detail |
 | --- | --- |
-| Bytes are unchanged | The relay does not read or alter Cellar's protocol |
+| Bytes are unchanged | The relay does not read or alter Cellule's protocol |
 | A slow receiver stops the sender | Each direction sends only as much as it has credit for |
-| Bad credit closes the connection | Cellar then sees a closed peer connection |
+| Bad credit closes the connection | Cellule then sees a closed peer connection |
 | Credit is not durability | It says nothing about whether an application write was saved |
 
 ## Test and measure
@@ -66,7 +66,7 @@ npm run bench --prefix tools/perf/cloudflare
 ```
 
 Compare two revisions on the same machine. The numbers describe neither Cloudflare
-latency nor Cellar throughput.
+latency nor Cellule throughput.
 
 ## Limits
 

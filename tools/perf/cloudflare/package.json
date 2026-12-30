@@ -1,5 +1,5 @@
 {
-  "name": "cellar-cloudflare-peer-relay",
+  "name": "cellule-cloudflare-peer-relay",
   "private": true,
   "type": "module",
   "scripts": {

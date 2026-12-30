@@ -1,10 +1,10 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Route requests to named shopping carts and counters."""
 
 import re
 
-from cellar import Conflict, Response
+from cellule import Conflict, Response
 
 
 MAX_COUNT = 9_007_199_254_740_991

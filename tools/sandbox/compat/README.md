@@ -1,10 +1,10 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Workers and Sandbox SDK 0.12 harness
 
 Checks the Cloudflare facade against published `@cloudflare/containers` and
 `@cloudflare/sandbox` 0.12 packages and unmodified example applications. Start here
-after you change `packages/cellar-cloudflare`.
+after you change `packages/cellule-cloudflare`.
 
 ```mermaid
 flowchart LR
@@ -34,11 +34,11 @@ working application.
 
 ## Run the native tests
 
-These start a real Cellar host and Node.js. A local stand-in plays the container
+These start a real Cellule host and Node.js. A local stand-in plays the container
 engine, so you need neither Docker nor an account.
 
 ```sh
-cargo test --locked -p cellar-javascript --features node --test workers_module
+cargo test --locked -p cellule-javascript --features node --test workers_module
 ```
 
 | Test | Checks |
@@ -58,7 +58,7 @@ covers embedded V8 when you add the `embed` feature.
 `sandbox_image` runs the real Sandbox container. Use a disposable Docker or Podman
 engine, because the test creates containers, networks and firewall rules.
 
-1. Pull the pinned image. Also load a fence image, the firewall helper that `cellar
+1. Pull the pinned image. Also load a fence image, the firewall helper that `cellule
    build` makes for any project that declares containers.
 
    ```sh
@@ -69,14 +69,14 @@ engine, because the test creates containers, networks and firewall rules.
 2. Point the test at the engine:
 
    ```sh
-   CELLAR_SANDBOX_ENGINE_SOCKET=/path/to/private/docker.sock \
-   CELLAR_SANDBOX_FENCE_IMAGE=sha256:YOUR_FENCE_IMAGE_ID \
-   cargo test --locked -p cellar-javascript --features node \
+   CELLULE_SANDBOX_ENGINE_SOCKET=/path/to/private/docker.sock \
+   CELLULE_SANDBOX_FENCE_IMAGE=sha256:YOUR_FENCE_IMAGE_ID \
+   cargo test --locked -p cellule-javascript --features node \
      --test sandbox_image -- --ignored --test-threads=1 --nocapture
    ```
 
 It runs commands, files, background processes, streamed output and preview URLs
-through the published SDK, then checks Cellar's own file API against the same
+through the published SDK, then checks Cellule's own file API against the same
 image. One case selects the SDK's RPC transport with `SANDBOX_TRANSPORT=rpc`.
 
 Afterward it removes the networks that it labelled, and fails if one of its
@@ -110,5 +110,5 @@ reformat them.
 
 A full run is still not complete SDK conformance. Hibernating WebSockets, hosted
 Cloudflare and other CPU architectures are outside this harness. The
-[package README](../../../packages/cellar-cloudflare/README.md) lists what the facade
+[package README](../../../packages/cellule-cloudflare/README.md) lists what the facade
 supports.

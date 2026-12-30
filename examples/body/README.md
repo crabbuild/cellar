@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Request and response bodies
 
@@ -7,7 +7,7 @@ Collect a small body under your own limit, or stream a large one straight throug
 ## Run it
 
 ```sh
-cargo run -p cellar-main --bin cellar --locked -- \
+cargo run -p cellule --bin cellule --locked -- \
   dev examples/body/project.json
 ```
 
@@ -70,7 +70,7 @@ while let Some(chunk) = stream.next().await {
 
 | Concern | Change |
 | --- | --- |
-| Limits | Set a limit for each route, as `/body` does. `CELLAR_MAX_REQUEST_BODY_BYTES` caps every request to the node. |
+| Limits | Set a limit for each route, as `/body` does. `CELLULE_MAX_REQUEST_BODY_BYTES` caps every request to the node. |
 | Uploads | Give the stream to [Blob](../blob/README.md) with `put_stream`. |
 | Errors in mid-stream | The status line is already sent. The client sees a broken body, so check its length or digest. |
 

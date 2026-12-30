@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Docker platform for the CG-13 drivers: one owned network, RustFS and voters.
 
@@ -24,7 +24,7 @@ sys.path.append(str(ROOT / 'tools/multi-raft'))
 from group_configuration import copy_configuration  # noqa: E402
 from group_fence import fence_and_delete  # noqa: E402
 
-LABEL = 'io.cellar.dr.run'
+LABEL = 'io.cellule.dr.run'
 VOTER = ('--cpus', '1', '--memory', '3g', '--memory-swap', '3g')
 OPERATOR = ('--cpus', '1', '--memory', '2g', '--memory-swap', '2g')
 STORE = ('--cpus', '2', '--memory', '4g', '--memory-swap', '4g')
@@ -41,7 +41,7 @@ class DockerPlatform:
         self.image, self.port_base = settings['image'], settings['port_base']
         self.owner = context.scenario['owner']
         self.label = f'{LABEL}={self.owner}'
-        self.network = f'cellar-cg13-{self.owner}'
+        self.network = f'cellule-cg13-{self.owner}'
         self.subnet = ipaddress.ip_network(context.scenario['subnet'])
         self.private = Path(context.directory) / 'config'
         self.directory = Path(context.directory)
@@ -66,11 +66,11 @@ class DockerPlatform:
         require(network['Labels'].get(LABEL) == self.owner
                 and network['IPAM']['Config'][0]['Subnet'] == str(self.subnet),
                 'owned network differs from the planned subnet')
-        volume = self.volume(f'cellar-cg13-{self.owner}-objects')
+        volume = self.volume(f'cellule-cg13-{self.owner}-objects')
         # RustFS runs as UID 10001; prepare its one volume without credentials.
         self.docker('run', '--rm', '--network', 'none', '--label', self.label, '--entrypoint', 'chown',
                     '-v', volume + ':/data', self.image, '10001:10001', '/data')
-        self.docker('run', '-d', '--label', self.label, '--name', f'cellar-cg13-{self.owner}-rustfs',
+        self.docker('run', '-d', '--label', self.label, '--name', f'cellule-cg13-{self.owner}-rustfs',
                     '--network', self.network, '--network-alias', 'rustfs', *STORE,
                     '-p', f'127.0.0.1:{self.port_base}:9000', '-v', volume + ':/data',
                     '-e', 'RUSTFS_ACCESS_KEY=' + config['access'], '-e', 'RUSTFS_SECRET_KEY=' + config['secret'],
@@ -102,7 +102,7 @@ class DockerPlatform:
         container = self.docker('create', '--label', self.label, '--restart=no', '--name', name,
                                 '--network', self.network, '--ip', self.host(step['generation'], slot), *VOTER,
                                 '-p', f'127.0.0.1:{self.port_base + 1 + slot}:{8080 + slot}',
-                                '-v', volume + ':/data', '-e', 'CELLAR_GROUP_ACTION=cg13-node', self.image)
+                                '-v', volume + ':/data', '-e', 'CELLULE_GROUP_ACTION=cg13-node', self.image)
         self.names[container] = name
         self.stage(container, config, step)
         self.docker('start', container)
@@ -135,7 +135,7 @@ class DockerPlatform:
 
     def operator(self, config, step, volume=None):
         args = ['create', '--label', self.label, '--network', self.network, *OPERATOR,
-                '-e', 'CELLAR_GROUP_ACTION=cg13-operator']
+                '-e', 'CELLULE_GROUP_ACTION=cg13-operator']
         if volume:
             args += ['-v', volume + ':/data']
         container = self.docker(*args, self.image)

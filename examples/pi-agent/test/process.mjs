@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
@@ -9,16 +9,16 @@ import {fileURLToPath} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
 import {DatabaseSync} from 'node:sqlite';
 
-const program = process.env.CELLAR_PI_HOST;
-assert.ok(program, 'CELLAR_PI_HOST must name the built cellar-pi-agent-example executable');
-const live = process.env.CELLAR_PI_TEST_LIVE === '1';
+const program = process.env.CELLULE_PI_HOST;
+assert.ok(program, 'CELLULE_PI_HOST must name the built cellule-pi-agent-example executable');
+const live = process.env.CELLULE_PI_TEST_LIVE === '1';
 if (live) {
-  assert.equal(process.env.CELLAR_PI_PROVIDER, 'openai', 'live test requires CELLAR_PI_PROVIDER=openai');
-  assert.ok(process.env.OPENAI_API_KEY && process.env.CELLAR_PI_MODEL, 'live test needs a key and model');
+  assert.equal(process.env.CELLULE_PI_PROVIDER, 'openai', 'live test requires CELLULE_PI_PROVIDER=openai');
+  assert.ok(process.env.OPENAI_API_KEY && process.env.CELLULE_PI_MODEL, 'live test needs a key and model');
 }
 const evidence = [];
 const entry = fileURLToPath(new URL('./crash-fixture.mjs', import.meta.url));
-const root = await mkdtemp(join(tmpdir(), 'cellar-pi-'));
+const root = await mkdtemp(join(tmpdir(), 'cellule-pi-'));
 const children = new Set();
 
 async function until(check, description, timeout = 60_000) {
@@ -38,18 +38,18 @@ async function start(boundary, generation) {
   assert.deepEqual(await readdir(data), [], 'every node must start with empty local storage');
   let stdout = '', stderr = '';
   const child = spawn(resolve(program), ['--listen', '127.0.0.1:0', '--internal-listen', '127.0.0.1:0'], {
-    env: {...process.env, CELLAR_NODE_ENTRY: entry, CELLAR_NODE_EXECUTABLE: process.execPath,
-      CELLAR_NODE: `pi-${boundary}-${generation}`,
-      CELLAR_TEST_DATA_DIR: data,
-      CELLAR_PI_FILESYSTEM: filesystem ? '1' : '0',
-      CELLAR_PI_TEST_LIVE: filesystem ? '0' : (live ? '1' : '0'),
-      CELLAR_BUCKET: 'cellar-dev', CELLAR_INTERNAL_DEV_STORE: join(root, `${boundary}-bucket.sqlite`),
-      CELLAR_DURABILITY: 'bucket', CELLAR_TOKIO_THREADS: '2', CELLAR_PLACEMENT_WEIGHT: '1',
-      CELLAR_WAKER_TICK_MS: '250',
-      CELLAR_REBALANCE_INTERVAL_MS: '0', CELLAR_HANDLER_BUDGET_S: '60',
-      CELLAR_SHUTDOWN_TOTAL_MS: '8000', CELLAR_PI_PAUSE_AT: generation === 1 ? boundary : '',
-      CELLAR_PI_MARKER: join(root, `${boundary}.marker`), CELLAR_PI_CALLS: join(root, `${boundary}.calls`),
-      CELLAR_PI_COMPLETIONS: join(root, `${boundary}.completed`),
+    env: {...process.env, CELLULE_NODE_ENTRY: entry, CELLULE_NODE_EXECUTABLE: process.execPath,
+      CELLULE_NODE: `pi-${boundary}-${generation}`,
+      CELLULE_TEST_DATA_DIR: data,
+      CELLULE_PI_FILESYSTEM: filesystem ? '1' : '0',
+      CELLULE_PI_TEST_LIVE: filesystem ? '0' : (live ? '1' : '0'),
+      CELLULE_BUCKET: 'cellule-dev', CELLULE_INTERNAL_DEV_STORE: join(root, `${boundary}-bucket.sqlite`),
+      CELLULE_DURABILITY: 'bucket', CELLULE_TOKIO_THREADS: '2', CELLULE_PLACEMENT_WEIGHT: '1',
+      CELLULE_WAKER_TICK_MS: '250',
+      CELLULE_REBALANCE_INTERVAL_MS: '0', CELLULE_HANDLER_BUDGET_S: '60',
+      CELLULE_SHUTDOWN_TOTAL_MS: '8000', CELLULE_PI_PAUSE_AT: generation === 1 ? boundary : '',
+      CELLULE_PI_MARKER: join(root, `${boundary}.marker`), CELLULE_PI_CALLS: join(root, `${boundary}.calls`),
+      CELLULE_PI_COMPLETIONS: join(root, `${boundary}.completed`),
       RUST_LOG: 'warn'}, stdio: ['ignore', 'pipe', 'pipe'],
   });
   children.add(child);
@@ -61,12 +61,12 @@ async function start(boundary, generation) {
   const addresses = await until(async () => {
     if (spawnError) throw spawnError;
     if (child.exitCode !== null) throw new Error(`Host exited: ${stdout}\n${stderr}`);
-    const ingress = /cellar listening on (\S+)/.exec(stdout)?.[1];
-    const internal = /cellar internal listening on (\S+)/.exec(stdout)?.[1];
+    const ingress = /cellule listening on (\S+)/.exec(stdout)?.[1];
+    const internal = /cellule internal listening on (\S+)/.exec(stdout)?.[1];
     return ingress && internal ? {ingress: `http://${ingress}`, internal: `http://${internal}`} : null;
   }, 'host startup');
   await until(async () => {
-    try { return (await fetch(`${addresses.ingress}/.well-known/cellar/health`)).ok; }
+    try { return (await fetch(`${addresses.ingress}/.well-known/cellule/health`)).ok; }
     catch { return false; }
   }, 'host readiness');
   return {...addresses, child, exited, data, logs: () => `${stdout}\n${stderr}`};
@@ -154,7 +154,7 @@ try {
       const assistants = result.messages.filter(message => message.role === 'assistant');
       assert.equal(assistants.length, 2);
       assert.ok(assistants.every(message => message.provider === 'openai'
-        && message.model === process.env.CELLAR_PI_MODEL && message.usage.totalTokens > 0));
+        && message.model === process.env.CELLULE_PI_MODEL && message.usage.totalTokens > 0));
       assert.ok(assistants.at(-1).content.some(part => part.type === 'text' && /3|three/i.test(part.text)));
     }
     const calls = (await readFile(join(root, `${boundary}.calls`), 'utf8')).trim().split('\n');
@@ -173,8 +173,8 @@ try {
     evidence.push({boundary, providerCalls: calls.length, capturedFiles, emptyLocalRecovery: true, result});
     console.log(`PASS ${boundary}: SIGKILL, cold bucket recovery, ${result.toolReceipts} tool receipts, ${expectedCalls} provider calls, idempotent retry`);
   }
-  if (process.env.CELLAR_PI_TEST_REPORT) {
-    await writeFile(process.env.CELLAR_PI_TEST_REPORT, JSON.stringify({live, evidence}, null, 2));
+  if (process.env.CELLULE_PI_TEST_REPORT) {
+    await writeFile(process.env.CELLULE_PI_TEST_REPORT, JSON.stringify({live, evidence}, null, 2));
   }
 } finally {
   await Promise.all([...children].map(async child => {

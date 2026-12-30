@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Independent reader for the checksummed, identity-bound follower state record."""
 import hashlib
@@ -24,7 +24,7 @@ def read_state(directory, leader=None, node=None):
     require(len(parts)==3 and all(parts) and len(parts[1])==32 and all(c in "0123456789abcdef" for c in parts[1]),"invalid follower state session")
     state=value["state"];keys=("fragment_epoch","base","end","sealed_to")
     require(set(state)==set(keys) and all(type(state[key]) is int and 0<=state[key]<(1<<64) for key in keys) and state["base"]<=state["end"] and (state["fragment_epoch"]!=0 or state["base"]==state["end"]==0),"invalid follower state range")
-    payload=b"cellar-follower-state\0"+struct.pack("<I",1)
+    payload=b"cellule-follower-state\0"+struct.pack("<I",1)
     for key in ("leader","node"):
         encoded=value[key].encode();require(len(encoded)<=1024,"follower identity exceeds bound")
         payload+=struct.pack("<I",len(encoded))+encoded

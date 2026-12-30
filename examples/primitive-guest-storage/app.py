@@ -1,11 +1,11 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import asyncio
 import re
 from json import dumps
 from urllib.parse import urlsplit
 
-from cellar import Request, Response, SDKError, StreamingResponse
+from cellule import Request, Response, SDKError, StreamingResponse
 
 
 MAX_SAFE_INTEGER = 2**53 - 1

@@ -1,10 +1,10 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 #![allow(clippy::disallowed_methods)]
 mod ordinary_cell_queue;
 
 use anyhow::{ensure, Result};
-use cellar_python::{EventKind, Options, PythonRuntime, Source};
+use cellule_python::{EventKind, Options, PythonRuntime, Source};
 
 fn main() -> Result<()> {
     let source =

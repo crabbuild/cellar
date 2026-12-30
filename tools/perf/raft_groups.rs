@@ -1,10 +1,10 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! A frozen population is partitioned by complete canonical routing keys. Cell
 //! identity, physical group identity and placement remain separate quantities.
 use super::*;
-use cellar::raft::hosting::{CellBound, CellGroupBirthSpec, CellRange, InitialMember, RouteEpoch};
-use cellar_logic::cell_group::CellKey;
+use cellule::raft::hosting::{CellBound, CellGroupBirthSpec, CellRange, InitialMember, RouteEpoch};
+use cellule_logic::cell_group::CellKey;
 use sha2::{Digest, Sha256};
 
 pub const DEFAULT_OCCUPANCY: usize = 32;
@@ -189,7 +189,7 @@ impl Layout {
     pub fn enrollment(&self, cell: usize) -> Result<CellEnrollmentRequest> {
         let history = self.history(cell)?;
         let mut digest = Sha256::new();
-        digest.update(b"cellar-perf-cell-enrollment-1\0");
+        digest.update(b"cellule-perf-cell-enrollment-1\0");
         digest.update(history.cell.routing_preimage(history.namespace));
         digest.update(history.incarnation.bytes());
         Ok(CellEnrollmentRequest {

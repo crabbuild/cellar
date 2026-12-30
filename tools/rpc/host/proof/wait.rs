@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! T14: cancellation and deadlines while real durability proof is withheld.
 use super::*;
@@ -420,9 +420,9 @@ async fn case_inner(app: Arc<Composite>, client: &reqwest::Client, case: Case) -
 
 async fn warm_failure(
     error: anyhow::Error,
-    owner: cellar::sdk::Node,
-    ingress: cellar::sdk::Node,
-    replica: Option<cellar::sdk::Node>,
+    owner: cellule::sdk::Node,
+    ingress: cellule::sdk::Node,
+    replica: Option<cellule::sdk::Node>,
     url: &str,
     provider: &str,
 ) -> anyhow::Error {
@@ -433,7 +433,7 @@ async fn warm_failure(
     let probes = match fresh {
         Ok(client) => {
             let health = client
-                .get(format!("{url}/.well-known/cellar/health"))
+                .get(format!("{url}/.well-known/cellule/health"))
                 .send()
                 .await
                 .map(|reply| reply.status());

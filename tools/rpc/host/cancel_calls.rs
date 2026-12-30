@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Bounded native caller controls for the real proof-wait qualification.
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{rpc, web, Context};
+use cellule::sdk::{rpc, web, Context};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,

@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Discovery contracts for Fleet and Multi-Raft
 
@@ -18,15 +18,15 @@ Foca hint → refresh queue → authority read → authenticated connection
                          periodic or direct lookup
 ```
 
-Keep decisions in `cellar-logic`. The actor owns lifecycle state and emits
+Keep decisions in `cellule-logic`. The actor owns lifecycle state and emits
 effects for reads, conditional writes, timers, authentication and shutdown.
 The host execution domain supplies clocks, randomness, storage and tasks.
 Tag completions with scope, operation and expected generation. Discard a
 late dial result. Reconcile a late write by its receipt.
 
 Expose scoped service selection, connection and watch operations through
-[the SDK](../../crates/cellar/sdk.rs). Keep enrollment grants and exact
-storage routes private to the host. Preserve [Raft hosting exports](../../crates/cellar/durability/raft/hosting.rs)
+[the SDK](../../crates/cellule/sdk.rs). Keep enrollment grants and exact
+storage routes private to the host. Preserve [Raft hosting exports](../../crates/cellule/durability/raft/hosting.rs)
 while extracting the common Foca owner. The pure core has no dependency on
 Foca or an async runtime.
 
@@ -132,21 +132,21 @@ cross-partition dependencies and recheck failed dials with gossip disabled.
 ### Fleet
 
 Publish a discovery binding only after the
-[node lease](../../crates/cellar/fleet/ownership.rs) commits. Bind lineage,
+[node lease](../../crates/cellule/fleet/ownership.rs) commits. Bind lineage,
 node, generation, protocol, address and lease key. Recheck the current lease
 around a binding read. Never extend its validity through service renewal.
-Keep [lease I/O](../../crates/cellar/fleet/lease_runtime.rs) independent of
-discovery queues and [follower selection](../../crates/cellar/durability/log/recruitment.rs)
+Keep [lease I/O](../../crates/cellule/fleet/lease_runtime.rs) independent of
+discovery queues and [follower selection](../../crates/cellule/durability/log/recruitment.rs)
 under Fleet control.
 
 Extend the peer handshake to prove the leased generation
-on the connected channel. A [diagnostic probe](../../crates/cellar/fleet/peer/probe.rs)
+on the connected channel. A [diagnostic probe](../../crates/cellule/fleet/peer/probe.rs)
 alone does not supply that proof.
 
 ### Multi-Raft
 
 Feed verified changes into the
-[targeted directory](../../crates/cellar/durability/raft/group_host/directory.rs).
+[targeted directory](../../crates/cellule/durability/raft/group_host/directory.rs).
 Keep its independent safety poll, current boot checks, storage pin and
 published process verification. A gossip observation cannot create a peer
 pool, enroll a host or establish leadership. Only a committed group transition

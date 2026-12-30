@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { useEffect, type ReactNode } from "react"
 import { Link } from "react-router-dom"
@@ -69,7 +69,7 @@ export function PageHeading({
 }) {
   const { name } = useFleet()
   useEffect(() => {
-    document.title = `${title} · ${name} · Cellar`
+    document.title = `${title} · ${name} · Cellule`
   }, [title, name])
   return (
     <div className="page-heading">

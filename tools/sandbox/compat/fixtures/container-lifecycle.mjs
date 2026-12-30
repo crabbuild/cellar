@@ -1,7 +1,7 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { Container } from "@cloudflare/containers";
-import { workersApplication } from "../../../../packages/cellar-cloudflare/index.js";
+import { workersApplication } from "../../../../packages/cellule-cloudflare/index.js";
 
 // Only observe the published lifecycle. Its readiness, idle alarms, signal,
 // state transitions and monitor callbacks run unchanged.

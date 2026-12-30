@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Protected Fleet data, peer and activation cuts with pre-replay receipt checks."""
 
@@ -191,7 +191,7 @@ def exercise(lab, case, relay):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    parser.add_argument("--binary", type=Path, default=Path("target/debug/cellar-perf-fault-cells"))
+    parser.add_argument("--binary", type=Path, default=Path("target/debug/cellule-perf-fault-cells"))
     parser.add_argument("--transport", choices=("http", "stream"), required=True)
     parser.add_argument("--case", choices=("peer", "marker", "stall", "stale"), required=True)
     args = parser.parse_args()

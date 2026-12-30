@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use super::*;
 use axum::{
@@ -8,7 +8,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use cellar::peer_auth::PeerAuth;
+use cellule::peer_auth::PeerAuth;
 use serde::Deserialize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::net::TcpListener;
@@ -181,7 +181,7 @@ pub(super) async fn run(
         Default::default(),
     )
     .await?;
-    transport.install_physical_group(cellar::raft::verification::GroupRoute {
+    transport.install_physical_group(cellule::raft::verification::GroupRoute {
         scope: config::history(options.generation)?,
         schema_digest: app.class.schema_digest(),
         revision: 1,
@@ -552,17 +552,17 @@ impl Node {
 fn tls() -> Result<RaftTls> {
     Ok(RaftTls::new(
         vec![
-            include_bytes!("../../../crates/cellar/transport/tcp/fixtures/ca.der")
+            include_bytes!("../../../crates/cellule/transport/tcp/fixtures/ca.der")
                 .to_vec()
                 .into(),
         ],
         vec![
-            include_bytes!("../../../crates/cellar/transport/tcp/fixtures/server.der")
+            include_bytes!("../../../crates/cellule/transport/tcp/fixtures/server.der")
                 .to_vec()
                 .into(),
         ],
         rustls::pki_types::PrivatePkcs8KeyDer::from(
-            include_bytes!("../../../crates/cellar/transport/tcp/fixtures/key.der").to_vec(),
+            include_bytes!("../../../crates/cellule/transport/tcp/fixtures/key.der").to_vec(),
         )
         .into(),
     )?)

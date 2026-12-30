@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Integrations
 
@@ -46,7 +46,7 @@ sequenceDiagram
 ```
 
 - A call leaves the node only after the cell's earlier writes are durable.
-- Cellar never repeats a call for you. [Commit a key first](06-storage-transactions.md#durability-and-external-side-effects),
+- Cellule never repeats a call for you. [Commit a key first](06-storage-transactions.md#durability-and-external-side-effects),
   and send it with every attempt.
 - Canceling stops your wait. It does not undo what the other side did.
 
@@ -64,7 +64,7 @@ Each handle belongs to something, and ends with it:
 ## Call an HTTP service
 
 ```rust
-use cellar::sdk::{http::{OutboundRequest, Response}, Context};
+use cellule::sdk::{http::{OutboundRequest, Response}, Context};
 
 async fn notify(context: &Context, url: String, effect_id: &str) -> anyhow::Result<()> {
     let request = OutboundRequest {
@@ -86,7 +86,7 @@ async fn notify(context: &Context, url: String, effect_id: &str) -> anyhow::Resu
 In Python and TypeScript, the response is live, and you read it in chunks:
 
 ```python
-from cellar import Request
+from cellule import Request
 
 async def prices(ctx):
     response = await ctx.fetch_stream(Request("https://prices.example.com/today"))
@@ -94,7 +94,7 @@ async def prices(ctx):
 ```
 
 ```ts
-import { request, type Context } from "@cellar/sdk";
+import { request, type Context } from "@cellule/sdk";
 
 async function prices(ctx: Context) {
   const response = await ctx.fetchStream(request("https://prices.example.com/today"));
@@ -107,11 +107,11 @@ async function prices(ctx: Context) {
 | To control | Use |
 | --- | --- |
 | How long you wait for the response to start | `fetch_with_signal` and `abort_timeout` |
-| How long any request can take, with its body | `NodeConfig::http`, or `CELLAR_FETCH_TIMEOUT_S` |
+| How long any request can take, with its body | `NodeConfig::http`, or `CELLULE_FETCH_TIMEOUT_S` |
 | Redirects | `redirect`: `Follow`, `Manual` or `Error` |
-| TLS, DNS, proxies and connection pools | [`HttpClientFactory`](../crates/cellar/transport/http/policy.rs), in `NodeServices::http_client` |
+| TLS, DNS, proxies and connection pools | [`HttpClientFactory`](../crates/cellule/transport/http/policy.rs), in `NodeServices::http_client` |
 
-> Cellar does not filter destinations. If a user supplies the URL, check it against an
+> Cellule does not filter destinations. If a user supplies the URL, check it against an
 > allowlist, and block internal addresses in your network. Remember redirects.
 
 ## Store large objects
@@ -124,7 +124,7 @@ let object = context.blob("UPLOADS")?
 
 Write the object under a new, unique key, and then commit that key in the cell. A crash
 between the two leaves an unused object, never a broken reference. Delete unused objects
-later. The [Blob guide](../crates/cellar/application/blob/README.md) covers streams,
+later. The [Blob guide](../crates/cellule/application/blob/README.md) covers streams,
 ranges, conditions and multipart uploads.
 
 ## Open a WebSocket
@@ -144,13 +144,13 @@ How you read depends on who opened it:
 | A cell | `Invocation::WebSocketMessage` events | As long as the cell stays active. The open socket keeps it in memory. |
 
 Use `upgrade_websocket` to send your own headers, or to read the response of a server
-that declines. Cellar never reconnects, so do that yourself and catch up by sequence
+that declines. Cellule never reconnects, so do that yourself and catch up by sequence
 number. See the [client example](../examples/wsclient/README.md).
 
 ## Open a TCP connection
 
 ```rust
-use cellar::application::{sockets::SocketOptions, Context};
+use cellule::application::{sockets::SocketOptions, Context};
 
 async fn exchange(context: &Context, address: &str) -> anyhow::Result<Vec<u8>> {
     let socket = context.connect(address, SocketOptions::default())?;
@@ -188,7 +188,7 @@ let output = container.exec_output(&context, options, 4096).await?;
 
 Each cell of a class that you list under `containers` in the project file can run one
 container. The program inside can use any language. The
-[container guide](../crates/cellar-container/README.md) has complete examples in Rust and
+[container guide](../crates/cellule-container/README.md) has complete examples in Rust and
 Python, and helps you choose between Docker, Podman and hosted sandboxes.
 
 | Plan for | Because |
@@ -261,8 +261,8 @@ To share one instance, call `get` with a name instead of `load`.
 
 | Concern | Source |
 | --- | --- |
-| Outbound HTTP and services | [service](../crates/cellar/application/service/mod.rs), [http](../crates/cellar/application/http/mod.rs) |
-| Blob | [blob](../crates/cellar/application/blob/mod.rs) |
-| WebSockets, TCP | [websocket.rs](../crates/cellar/application/websocket.rs), [sockets](../crates/cellar/application/sockets/mod.rs) |
-| Containers | [containers](../crates/cellar/application/containers/mod.rs), [cellar-container](../crates/cellar-container/lib.rs) |
-| Facets, loader | [facets.rs](../crates/cellar/application/facets.rs), [loader](../crates/cellar/application/loader/mod.rs) |
+| Outbound HTTP and services | [service](../crates/cellule/application/service/mod.rs), [http](../crates/cellule/application/http/mod.rs) |
+| Blob | [blob](../crates/cellule/application/blob/mod.rs) |
+| WebSockets, TCP | [websocket.rs](../crates/cellule/application/websocket.rs), [sockets](../crates/cellule/application/sockets/mod.rs) |
+| Containers | [containers](../crates/cellule/application/containers/mod.rs), [cellule-container](../crates/cellule-container/lib.rs) |
+| Facets, loader | [facets.rs](../crates/cellule/application/facets.rs), [loader](../crates/cellule/application/loader/mod.rs) |

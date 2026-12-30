@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use super::*;
 use std::{
@@ -64,11 +64,11 @@ async fn cancelled_store_diagnostics_do_not_delay_timeout_delivery() -> Result<(
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(writer)
         .finish();
-    let domain = cellar::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let domain = cellule::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
     let task = domain.spawn(
         async {
             let started = Instant::now();
-            let result = cellar::asyncrt::timeout(Duration::from_millis(10), async {
+            let result = cellule::asyncrt::timeout(Duration::from_millis(10), async {
                 let _log = CancellationLog;
                 std::future::pending::<()>().await;
             })

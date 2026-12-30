@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Frozen, serial occupancy campaigns over the existing real RF3 workload owner.
 
@@ -55,7 +55,7 @@ def committed_manifest(source_revision):
     with tarfile.open(fileobj=io.BytesIO(data)) as archive:
         for member in archive:
             path = Path(member.name)
-            if not member.isfile() or set(path.parts) & {'.git', '.cellar', 'node_modules', '__pycache__'} or path.name == '.DS_Store' or path.suffix == '.pyc':
+            if not member.isfile() or set(path.parts) & {'.git', '.cellule', 'node_modules', '__pycache__'} or path.name == '.DS_Store' or path.suffix == '.pyc':
                 continue
             result[member.name] = hashlib.sha256(archive.extractfile(member).read()).hexdigest()
     return result
@@ -72,7 +72,7 @@ def config(path):
     require(value['source_revision'] == revision(), 'configured source revision differs from checkout')
     require(value['rustfs_image'] == RUSTFS, 'RustFS digest differs from the qualified adapter')
     require(re.fullmatch(r'(sha256:[0-9a-f]{64}|[^\s]+@sha256:[0-9a-f]{64})', value['image']) is not None,
-            'Cellar image must use an immutable digest')
+            'Cellule image must use an immutable digest')
     require(type(value['port_base']) is int and 1024 <= value['port_base'] <= 65530, 'invalid explicit port allocation')
     for name in ('data_root', 'profiles_file'):
         target = Path(value[name])
@@ -199,7 +199,7 @@ def preflight(settings, identifier, engine=None):
             'disks': disks, 'historical_controls': controls, 'fault_schedule': schedule, 'fault_engine': fault_engine, 'fault_capability': capability}
 
 
-def engine_info(engine, nodes, cidr, labels=('io.cellar.mr14.run',), *, minimum=None):
+def engine_info(engine, nodes, cidr, labels=('io.cellule.mr14.run',), *, minimum=None):
     """Bind a dedicated engine, then refuse missing Linux limits, capacity, idleness or a free pool."""
     engine.bind()
     info = read_json_text(engine.invoke('info', '--format',
@@ -226,7 +226,7 @@ def engine_info(engine, nodes, cidr, labels=('io.cellar.mr14.run',), *, minimum=
     return info
 
 
-def image_build(settings, engine, binary_name='cellar-perf-raft'):
+def image_build(settings, engine, binary_name='cellule-perf-raft'):
     """Refuse uncommitted inputs, a stale image or another compiler before any resource exists."""
     require(source_manifest() == committed_manifest(settings['source_revision']), 'runtime inputs differ from the committed source')
     build = verify_image(settings['image'], engine.invoke, binary_name=binary_name)

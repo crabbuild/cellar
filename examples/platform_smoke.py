@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Verify separate-process WebSockets, standalone embedding and optional Rust containers."""
 import argparse
@@ -17,19 +17,19 @@ from smoke import Host, private_project, request
 EXAMPLES = Path(__file__).resolve().parent
 
 
-def outbound(cellar):
-    with tempfile.TemporaryDirectory(prefix="cellar-outbound-example-") as temporary:
+def outbound(cellule):
+    with tempfile.TemporaryDirectory(prefix="cellule-outbound-example-") as temporary:
         root = Path(temporary)
         peer_root, client_root = root / "peer", root / "client"
         peer_root.mkdir()
         client_root.mkdir()
-        peer = Host(cellar, private_project(EXAMPLES / "wsecho/project.json", peer_root), peer_root)
+        peer = Host(cellule, private_project(EXAMPLES / "wsecho/project.json", peer_root), peer_root)
         client = None
         try:
             peer_origin = peer.ready()
             project = private_project(EXAMPLES / "wsclient/project.json", client_root)
             (client_root / ".dev.vars").write_text("WEBSOCKET_PEER=" + peer_origin.replace("http://", "ws://", 1) + "/rooms/outbound\n")
-            client = Host(cellar, project, client_root)
+            client = Host(cellule, project, client_root)
             assert request(client.ready(), "/wsclient/outbound") == {"echo": "native Rust hello"}
             assert request(peer_origin, "/rooms/outbound/state") == {"messages": 1}
             print("PASS outbound WebSocket: separate Rust hosts, network upgrade and durable message", flush=True)
@@ -42,7 +42,7 @@ def outbound(cellar):
 
 
 def embedded(binary):
-    with tempfile.TemporaryDirectory(prefix="cellar-embedded-example-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="cellule-embedded-example-") as temporary:
         root = Path(temporary)
         for restart in (False, True):
             log = root / "embedded.log"
@@ -75,14 +75,14 @@ def embedded(binary):
         print("PASS embedded Node: owned runtimes, drain proofs and preserving restart", flush=True)
 
 
-def containers(cellar):
-    with tempfile.TemporaryDirectory(prefix="cellar-container-example-") as temporary:
+def containers(cellule):
+    with tempfile.TemporaryDirectory(prefix="cellule-container-example-") as temporary:
         root = Path(temporary)
         project = private_project(EXAMPLES / "native-container/project.json", root)
         # Exercise the documented Dockerfile path, including native image/fence staging.
         for name in ("Dockerfile", "server.rs"):
             shutil.copyfile(EXAMPLES / "native-container" / name, root / name)
-        host = Host(cellar, project, root)
+        host = Host(cellule, project, root)
         try:
             origin = host.ready()
             alice = request(origin, "/sandboxes/alice/hello")
@@ -104,14 +104,14 @@ def containers(cellar):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cellar", type=Path, required=True)
+    parser.add_argument("--cellule", type=Path, required=True)
     parser.add_argument("--embedded", type=Path, required=True)
     parser.add_argument("--with-containers", action="store_true", help="requires a reachable engine socket and Linux fence support")
     args = parser.parse_args()
-    outbound(args.cellar.resolve())
+    outbound(args.cellule.resolve())
     embedded(args.embedded.resolve())
     if args.with_containers:
-        containers(args.cellar.resolve())
+        containers(args.cellule.resolve())
 
 
 if __name__ == "__main__":

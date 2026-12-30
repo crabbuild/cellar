@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Build matched local RF3 profiles for the 1,000 active cell throughput goal."""
 import argparse
@@ -47,7 +47,7 @@ if __name__ == '__main__':
     parser.add_argument('--schedule', choices=('uniform', 'balanced'), default='balanced')
     parser.add_argument('--rate', type=int, choices=(100, 250, 500, 750, 1020), default=1020,
                         help='diagnostic offered rate, leaves the 1,000/s acceptance floor unchanged')
-    parser.add_argument('--dual-cpu', action='store_true', help='pin two vCPUs and 4 GiB per Cellar container')
+    parser.add_argument('--dual-cpu', action='store_true', help='pin two vCPUs and 4 GiB per Cellule container')
     parser.add_argument('--sql-workers', type=int, choices=range(1, 17))
     parser.add_argument('--small-delta', action='store_true', help='enforce a 1 MiB encoded delta ceiling')
     parser.add_argument('--sustained', action='store_true', help='allow a balanced 1800-second run with disk-backed replay')

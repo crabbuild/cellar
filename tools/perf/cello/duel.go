@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 // Closed-loop client for fleets that run side by side on the same guests. It
 // loads one fleet at a time, in short slices and in a random order, so a busy

@@ -1,5 +1,5 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
-// Modified for Cellar: accept the owning host's election RNG seed.
+// Modified for Cellule: accept the owning host's election RNG seed.
 
 // Copyright 2015 The etcd Authors
 //
@@ -304,7 +304,7 @@ impl<T: Storage> RawNode<T> {
         Self::new_with_election_seed(config, store, logger, None)
     }
 
-    /// Cellar adapter: use the owning host's seed for election randomness.
+    /// Cellule adapter: use the owning host's seed for election randomness.
     pub fn new_with_election_seed(
         config: &Config, store: T, logger: &Logger, seed: Option<[u8; 32]>,
     ) -> Result<Self> {

@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use super::super::{
     application::Fixture,
@@ -8,8 +8,8 @@ use super::super::{
 use super::{probes, recovery, Case, Trigger, DELTA, OWNER, SOURCE};
 use crate::{application::Composite, fleet};
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{NodeOutcome, ShutdownMode};
-use cellar_python::PythonApplication;
+use cellule::sdk::{NodeOutcome, ShutdownMode};
+use cellule_python::PythonApplication;
 use serde_json::{json, Value};
 use std::{
     path::Path,

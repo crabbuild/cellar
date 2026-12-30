@@ -1,7 +1,7 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use super::*;
-use cellar::raft::hosting::{
+use cellule::raft::hosting::{
     FleetDockerResourcePolicy, FleetNodeState, FleetResourceBounds, FleetTopologyPolicy,
 };
 use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
@@ -93,7 +93,7 @@ fn namespace() -> Result<NamespaceConfig> {
 
 #[tokio::test]
 async fn pending_status_read_does_not_block_host_authorization() -> Result<()> {
-    use cellar::raft::hosting::FleetCatalogError;
+    use cellule::raft::hosting::FleetCatalogError;
     use object_store::throttle::{ThrottleConfig, ThrottledStore};
 
     let store = Arc::new(ThrottledStore::new(
@@ -241,7 +241,7 @@ fn managed_config_refuses_unbacked_image_reservations_and_unknown_commands() -> 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn managed_configuration_opens_the_native_runtime_with_its_installed_bounds() -> Result<()> {
-    use cellar::raft::verification::{RaftRuntime, ReplicaLog};
+    use cellule::raft::verification::{RaftRuntime, ReplicaLog};
     let m = Managed::open(bucket()?, config(), namespace()?, "Counter", true).await?;
     let journal = tempfile::tempdir()?;
     m.bootstrap(journal.path()).await?;
@@ -292,7 +292,7 @@ async fn managed_configuration_opens_the_native_runtime_with_its_installed_bound
         .domain
         .run(ReplicaLog::open(
             options.infrastructure.log,
-            Arc::new(cellar_ltx::DirectFileSystem),
+            Arc::new(cellule_ltx::DirectFileSystem),
         ))
         .await??;
     let opened = m
@@ -310,7 +310,7 @@ async fn managed_configuration_opens_the_native_runtime_with_its_installed_bound
         .domain
         .run(ReplicaLog::open(
             retained_options,
-            Arc::new(cellar_ltx::DirectFileSystem)
+            Arc::new(cellule_ltx::DirectFileSystem)
         ))
         .await?
         .is_err());
@@ -328,7 +328,7 @@ fn ec2_extension_keeps_the_original_five_node_placement() -> Result<()> {
         node: 10,
         start_balanced: false,
         ip: "10.0.1.10".parse()?,
-        bucket: "cellar-scale-fixture".into(),
+        bucket: "cellule-scale-fixture".into(),
         zone: "us-west-2a".into(),
         cpu_millis: 1000,
         memory_bytes: 4 << 30,
@@ -366,7 +366,7 @@ fn ec2_dense_counter_requires_backing_for_all_replica_images() -> Result<()> {
         node: 1,
         start_balanced: false,
         ip: "10.0.0.1".parse()?,
-        bucket: "cellar-scale-fixture".into(),
+        bucket: "cellule-scale-fixture".into(),
         zone: "us-west-2a".into(),
         cpu_millis: 1000,
         memory_bytes: 8 << 30,

@@ -1,6 +1,6 @@
 # shadcn/ui
 
-The components in `components/ui/` adapt shadcn/ui for the Cellar website.
+The components in `components/ui/` adapt shadcn/ui for the Cellule website.
 
 MIT License
 

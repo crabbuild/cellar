@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Keep suite construction off the stack used to poll native startup/cleanup.
 //! The Python host keeps its normal stack; no suite gets another task or budget.
@@ -7,7 +7,7 @@ use crate::{
     qualify, remote, saturation, worker, Suite,
 };
 use anyhow::Result;
-use cellar_python::PythonApplication;
+use cellule_python::PythonApplication;
 use futures_util::future::LocalBoxFuture;
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Arc};

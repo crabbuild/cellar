@@ -1,10 +1,10 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Run the shipped process watchdog against an actually installed Python host.
 #![allow(clippy::disallowed_methods)]
 use super::{installed_host::InstalledHost, rolling, Process};
 use anyhow::{ensure, Context as _, Result};
-use cellar::{
+use cellule::{
     bucket::Bucket,
     native_deploy::{current_target, Package},
 };
@@ -112,7 +112,7 @@ fn signal(pid: u32, signal: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn qualify(package: &Path, scratch: &Path, cellar: &Path) -> Result<()> {
+pub(super) async fn qualify(package: &Path, scratch: &Path, cellule: &Path) -> Result<()> {
     let data: Package = serde_json::from_slice(&std::fs::read(package.join("package.json"))?)?;
     data.validate()?;
     let runtime = data
@@ -149,7 +149,7 @@ pub(super) async fn qualify(package: &Path, scratch: &Path, cellar: &Path) -> Re
     let records = work.path().join("supervisor.jsonl");
     let log = work.path().join("supervisor-child.log");
     let process = Process(
-        Command::new(cellar)
+        Command::new(cellule)
             .env_clear()
             .args([
                 "supervise",
@@ -180,17 +180,17 @@ pub(super) async fn qualify(package: &Path, scratch: &Path, cellar: &Path) -> Re
                 "--internal-listen",
                 "127.0.0.1:0",
             ])
-            .env("CELLAR_NATIVE_FLEET", "1")
-            .env("CELLAR_INTERNAL_DEV_STORE", &store)
-            .env("CELLAR_BUCKET", "cellar-dev")
-            .env("CELLAR_NODE", "supervised-python")
-            .env("CELLAR_WATCH", work.path().join("supervised-node"))
-            .env("CELLAR_TOKIO_THREADS", "2")
-            .env("CELLAR_PLACEMENT_WEIGHT", "1")
-            .env("CELLAR_REBALANCE_INTERVAL_MS", "0")
-            .env("CELLAR_DURABILITY", "bucket")
-            .env("CELLAR_SHUTDOWN_TOTAL_MS", "8000")
-            .env("CELLAR_SHUTDOWN_REPORT_JSON", "1")
+            .env("CELLULE_NATIVE_FLEET", "1")
+            .env("CELLULE_INTERNAL_DEV_STORE", &store)
+            .env("CELLULE_BUCKET", "cellule-dev")
+            .env("CELLULE_NODE", "supervised-python")
+            .env("CELLULE_WATCH", work.path().join("supervised-node"))
+            .env("CELLULE_TOKIO_THREADS", "2")
+            .env("CELLULE_PLACEMENT_WEIGHT", "1")
+            .env("CELLULE_REBALANCE_INTERVAL_MS", "0")
+            .env("CELLULE_DURABILITY", "bucket")
+            .env("CELLULE_SHUTDOWN_TOTAL_MS", "8000")
+            .env("CELLULE_SHUTDOWN_REPORT_JSON", "1")
             .stdout(Stdio::from(std::fs::File::create(&records)?))
             .stderr(Stdio::from(std::fs::File::create(&log)?))
             .spawn()?,
@@ -210,7 +210,7 @@ pub(super) async fn qualify(package: &Path, scratch: &Path, cellar: &Path) -> Re
     // leaving native lease renewal and the handoff peer operational.
     let mut trigger = Box::pin(
         client
-            .get(format!("{origin}/__cellar_qualification_stall"))
+            .get(format!("{origin}/__cellule_qualification_stall"))
             .send(),
     );
     if let futures_util::future::Either::Left((response, _)) = futures_util::future::select(
@@ -294,6 +294,6 @@ pub(super) async fn qualify(package: &Path, scratch: &Path, cellar: &Path) -> Re
         "watchdog replacement did not drain: {report}"
     );
     peer.stop(&client, true).await?;
-    cellar::cli_output::Output::new(cellar::cli_output::Format::Text).line(format_args!("PASS production Python supervisor: instance health, forced kill, joined restart, exact receipt, new write and complete handoff"))?;
+    cellule::cli_output::Output::new(cellule::cli_output::Format::Text).line(format_args!("PASS production Python supervisor: instance health, forced kill, joined restart, exact receipt, new write and complete handoff"))?;
     Ok(())
 }

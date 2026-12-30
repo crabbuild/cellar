@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Closed-loop HTTP read/write measurements, with per-cell acknowledgement accounting.
 
-// The load generator runs outside Cellar's execution boundary. Its clock and
-// accounting files belong to the measuring client, not to a Cellar node.
+// The load generator runs outside Cellule's execution boundary. Its clock and
+// accounting files belong to the measuring client, not to a Cellule node.
 #![allow(clippy::disallowed_methods)]
 
 use anyhow::{bail, Context, Result};
@@ -89,7 +89,8 @@ fn save(path: &Path, accounting: &Accounting) -> Result<()> {
 }
 
 fn report(value: serde_json::Value) -> Result<()> {
-    cellar::cli_output::Output::new(cellar::cli_output::Format::Text).line(format_args!("{value}"))
+    cellule::cli_output::Output::new(cellule::cli_output::Format::Text)
+        .line(format_args!("{value}"))
 }
 
 fn unix_ms() -> Result<u64> {
@@ -105,7 +106,7 @@ async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     anyhow::ensure!(
         args.len() == 8,
-        "usage: cellar-perf-load write|read|verify URLS CELLS CONCURRENCY SECONDS BYTES ACCOUNTING.json"
+        "usage: cellule-perf-load write|read|verify URLS CELLS CONCURRENCY SECONDS BYTES ACCOUNTING.json"
     );
     let urls: Vec<_> = args[2].split(',').map(str::to_owned).collect();
     let cells: usize = args[3].parse()?;
@@ -161,7 +162,7 @@ async fn main() -> Result<()> {
                 let result = async {
                     let response = client
                         .get(format!("{}/cells/{cell:04}", urls[cell % urls.len()]))
-                        .header("x-cellar-verify-payload", "sha256")
+                        .header("x-cellule-verify-payload", "sha256")
                         .send()
                         .await?;
                     if let Err(error) = response.error_for_status_ref() {

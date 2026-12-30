@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 """Exercise the built CLI across independent host processes, without Node.js."""
 
 import json
@@ -11,7 +11,7 @@ import tempfile
 
 def check(binary, kernel, root):
     env = {**os.environ, "PATH": str(root)}
-    env.pop("CELLAR_UNKERNEL_CACHE", None)
+    env.pop("CELLULE_UNKERNEL_CACHE", None)
 
     def invoke(*args, data=b""):
         # Only guest operations and preparation get a kernel. The default path doesn't
@@ -30,7 +30,7 @@ def check(binary, kernel, root):
     rows = []
     for run_id in (1, 2):
         if run_id == 2:
-            env["CELLAR_UNKERNEL_CACHE"] = str(root.resolve() / "cache")
+            env["CELLULE_UNKERNEL_CACHE"] = str(root.resolve() / "cache")
             for hit in (False, True):
                 result = invoke("prepare", kernel)
                 if result != {"prepared": True, "already_cached": hit}:

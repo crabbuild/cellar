@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Disposable shared-group voters/operator for the Docker disaster drill.
 //! This is qualification infrastructure, not production deployment policy.
@@ -17,11 +17,11 @@ mod recovery;
 mod service;
 
 use anyhow::{ensure, Context, Result};
-use cellar::application::consensus::*;
-use cellar::raft::hosting::{VersionKeys, VersionSigningKey};
-use cellar::raft::verification::{cell_groups::*, *};
-use cellar::sdk::ExecutionDomain;
-use cellar_ltx::{
+use cellule::application::consensus::*;
+use cellule::raft::hosting::{VersionKeys, VersionSigningKey};
+use cellule::raft::verification::{cell_groups::*, *};
+use cellule::sdk::ExecutionDomain;
+use cellule_ltx::{
     generation::{GenerationStore, ReadServices},
     internal::{CacheLimits, NodeExtentStore, EXTENT_BYTES},
     stream_snapshot::{ScratchLimits, ScratchPool},
@@ -35,7 +35,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 async fn main() -> Result<()> {
     let domain = Arc::new(ExecutionDomain::new(tokio::runtime::Handle::current()));
     // CG-13 roles carry five slots and their own private inputs.
-    let action = std::env::var("CELLAR_GROUP_ACTION").unwrap_or_default();
+    let action = std::env::var("CELLULE_GROUP_ACTION").unwrap_or_default();
     if action.starts_with("cg13-") {
         let result = domain.run(cg13::run(domain.clone(), &action)).await?;
         domain.shutdown().await;
@@ -72,7 +72,7 @@ async fn main() -> Result<()> {
 }
 
 fn output(value: Value) -> Result<()> {
-    cellar::cli_output::Output::new(cellar::cli_output::Format::Json)
+    cellule::cli_output::Output::new(cellule::cli_output::Format::Json)
         .line(format_args!("{}", serde_json::to_string(&value)?))
 }
 

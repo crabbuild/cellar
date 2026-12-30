@@ -1,15 +1,15 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Scripted KV operations shared by the primitive voter application's SDK,
 //! native HTTP and Axum paths.
 use anyhow::{ensure, Result};
-use cellar::sdk::consensus::{
+use cellule::sdk::consensus::{
     CellCommandError, CellHistory, CellId, ClusterId, CommandFailure, IncarnationId, NamespaceId,
 };
-use cellar::sdk::kv::{
+use cellule::sdk::kv::{
     ListOptions, ListedKey, PutIdentity, PutOptions, ReadType, ReadValue, WithMetadata,
 };
-use cellar::sdk::Context;
+use cellule::sdk::Context;
 use futures_util::{stream, TryStreamExt as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -385,7 +385,7 @@ pub async fn execute(context: &Context, request: Request) -> Result<Value> {
 
 pub fn refusal(error: &anyhow::Error) -> Option<&'static str> {
     let failure = error.downcast_ref::<CommandFailure>().or_else(|| {
-        let call = error.downcast_ref::<cellar::sdk::cells::CallError>()?;
+        let call = error.downcast_ref::<cellule::sdk::cells::CallError>()?;
         if call.ambiguous {
             return None;
         }

@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1800 1440" role="img" aria-labelledby="title desc">
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 <title id="title">Multi-Raft on Cell Groups — replication rationale</title>
 <desc id="desc">A leader prepares a private SQLite transaction and captures cell-addressed LTX page changes. One group log replicates updates for many cells to three voters. Committed entries update the selected cell image on each replica. Image and manifest synchronization precedes atomic root and applied-index publication. Groups share node infrastructure while retaining independent elections. Cells retain separate databases but share group leadership, placement and apply order. This is the shared-group target architecture; production cutover is pending.</desc>
 <defs><pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M40 0H0V40" fill="none" stroke="#1e293b" stroke-width="0.5"/></pattern>

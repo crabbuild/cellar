@@ -1,12 +1,12 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Noncommutative reference workload for the MR-14 runner. All state changes,
 //! payload bytes and conditional results cross the normal receipt/LTX boundary.
 use crate::reference_workload::{apply, decode, Change, State, Transition, READ_SQL};
 use crate::{counter, raft_groups::Layout};
 use anyhow::{ensure, Result};
-use cellar::raft::hosting::RaftCellsOperator;
-use cellar::sdk::{consensus::*, Application, Output, RaftClass, Registry};
+use cellule::raft::hosting::RaftCellsOperator;
+use cellule::sdk::{consensus::*, Application, Output, RaftClass, Registry};
 use sha2::{Digest, Sha256};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -166,7 +166,7 @@ impl Api {
             })
             .map_err(|_| anyhow::anyhow!("query identity exhausted"))?;
         let mut digest = Sha256::new();
-        digest.update(b"cellar-perf-reference-query-1\0");
+        digest.update(b"cellule-perf-reference-query-1\0");
         digest.update(RaftCellsOperator::new(&cells).identity().process.bytes());
         digest.update(sequence.to_be_bytes());
         let invocation = ProposalId::new(digest.finalize()[..16].try_into()?)?;
@@ -189,8 +189,8 @@ impl Api {
 
     fn complete(
         mut body: serde_json::Value,
-        version: cellar_logic::cell_group::CellVersion,
-        witness: cellar_logic::cell_group::CommitWitness,
+        version: cellule_logic::cell_group::CellVersion,
+        witness: cellule_logic::cell_group::CommitWitness,
         token: CellVersionToken,
         served_by: Option<u64>,
         served_by_node: Option<NodeId>,

@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { containerPort } from "../../packages/cellar-cloudflare/port.js";
-import { streamedResponse } from "../../packages/cellar-cloudflare/response.js";
+import { containerPort } from "../../packages/cellule-cloudflare/port.js";
+import { streamedResponse } from "../../packages/cellule-cloudflare/response.js";
 
 function fixture(limit = 4) {
   const requests = [];

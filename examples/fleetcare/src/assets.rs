@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Publish immutable technician documentation, then use the normal SDK asset
 //! resolver and generation binding. Publication is application bootstrap work.
 use anyhow::{Context, Result};
-use cellar::{
+use cellule::{
     assets::{AssetCache, AssetCacheOptions, AssetResolver},
     bucket::Bucket,
     protocol::*,
@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 pub const MANUAL: &[u8] = b"FleetCare technician manual v1\nInspect device, reserve inventory, record work, attach evidence.\n";
 
 pub async fn install(
-    graph: &mut cellar::sdk::DeploymentGraph,
+    graph: &mut cellule::sdk::DeploymentGraph,
     bucket: &Bucket,
     cache: &AssetCache,
 ) -> Result<()> {
@@ -68,9 +68,9 @@ pub async fn install(
 }
 
 /// The daemon executable owns this preflight runtime and captures its own
-/// command arguments and credentials. The Cellar SDK receives built clients.
+/// command arguments and credentials. The Cellule SDK receives built clients.
 #[allow(clippy::disallowed_methods)]
-pub fn daemon_bootstrap(graph: &mut cellar::sdk::DeploymentGraph) -> Result<()> {
+pub fn daemon_bootstrap(graph: &mut cellule::sdk::DeploymentGraph) -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     let value = |key: &str| -> Result<String> {
         let i = args
@@ -96,12 +96,12 @@ pub fn daemon_bootstrap(graph: &mut cellar::sdk::DeploymentGraph) -> Result<()> 
         client.clone(),
         client.clone(),
         client,
-        cellar::bucket::StorageBackend::S3,
+        cellule::bucket::StorageBackend::S3,
         name,
         String::new(),
     )?;
     let cache = AssetCache::new(AssetCacheOptions::new(std::env::var(
-        "CELLAR_ASSET_CACHE_DIR",
+        "CELLULE_ASSET_CACHE_DIR",
     )?))?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

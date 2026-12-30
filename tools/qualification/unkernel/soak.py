@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 """Run one resident Linux host and verify its resource and RSS history."""
 
 import argparse
@@ -74,12 +74,12 @@ def verify(report, seconds, growth_mib):
 def run(binary, kernel, output, seconds, growth_mib):
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory(dir=output) as cache:
-        env = dict(os.environ, CELLAR_UNKERNEL_TEMPLATES="1", CELLAR_UNKERNEL_GOVERNOR="1",
-                   CELLAR_UNKERNEL_CACHE=cache, CELLAR_UNKERNEL_SOAK_SECONDS="0")
-        env.pop("CELLAR_UNKERNEL_IMAGE", None)
+        env = dict(os.environ, CELLULE_UNKERNEL_TEMPLATES="1", CELLULE_UNKERNEL_GOVERNOR="1",
+                   CELLULE_UNKERNEL_CACHE=cache, CELLULE_UNKERNEL_SOAK_SECONDS="0")
+        env.pop("CELLULE_UNKERNEL_IMAGE", None)
         with (output / "warmup.json").open("xb") as warmup:
             subprocess.run([binary, "1", "1", "1", kernel], env=env, stdout=warmup, check=True)
-        env["CELLAR_UNKERNEL_SOAK_SECONDS"] = str(seconds)
+        env["CELLULE_UNKERNEL_SOAK_SECONDS"] = str(seconds)
         with (output / "soak.json").open("xb") as data, (output / "progress.log").open("xb") as log:
             with subprocess.Popen([binary, "4", "3", "10", kernel], env=env,
                                   stdout=data, stderr=log) as process:

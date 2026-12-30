@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 ARG RUST_IMAGE=rust:1.98.1-bookworm
 ARG NODE_IMAGE=node:24-bookworm-slim
@@ -30,11 +30,11 @@ COPY vendor ./vendor
 COPY examples ./examples
 COPY tools ./tools
 # Archived source can predate cached artifacts; force Cargo to check this snapshot.
-RUN --mount=type=cache,id=cellar-console-registry,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,id=cellule-console-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=${TARGET_CACHE_ID},target=/src/target \
     find Cargo.toml Cargo.lock crates examples tools vendor -type f -exec touch {} + && \
-    cargo build --release --locked --jobs ${BUILD_JOBS} -p fleetcare --bin fleetcare-daemon --bin fleetcare-load --bin fleetcare-publish --bin fleetcare-raft -p cellar-admin --bin cellar-dashboard -p cellar-main --bin cellar && \
-    mkdir /out && cp target/release/fleetcare-* target/release/cellar-dashboard target/release/cellar /out/ && \
+    cargo build --release --locked --jobs ${BUILD_JOBS} -p fleetcare --bin fleetcare-daemon --bin fleetcare-load --bin fleetcare-publish --bin fleetcare-raft -p cellule-admin --bin cellule-dashboard -p cellule --bin cellule && \
+    mkdir /out && cp target/release/fleetcare-* target/release/cellule-dashboard target/release/cellule /out/ && \
     rm -f /out/*.d
 
 FROM ${NODE_IMAGE} AS browser
@@ -52,11 +52,11 @@ FROM ${CONSOLE_STAGE} AS console
 FROM ${RUNTIME_IMAGE}
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates python3 && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/ /usr/local/bin/
-COPY --from=console /app/dist/ /opt/cellar/console/
+COPY --from=console /app/dist/ /opt/cellule/console/
 COPY tools/perf/fleetcare-simulator.py /usr/local/bin/
 # Development-only Raft transport certificates for the quorum lab.
-COPY crates/cellar/transport/tcp/fixtures/ /opt/cellar/tls/
-COPY LICENSE NOTICE /usr/share/doc/cellar/
+COPY crates/cellule/transport/tcp/fixtures/ /opt/cellule/tls/
+COPY LICENSE NOTICE /usr/share/doc/cellule/
 WORKDIR /data
 STOPSIGNAL SIGINT
 ENTRYPOINT ["fleetcare-daemon"]

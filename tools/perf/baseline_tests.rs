@@ -1,12 +1,12 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Exercise the actual HTTP -> native cell -> LTX -> output gate -> restore
 //! path. The local object store exercises conditional object APIs; it is not S3.
 #![allow(clippy::disallowed_methods)]
 use super::*;
 use anyhow::ensure;
-use cellar::bucket::Bucket;
-use cellar::sdk::*;
+use cellule::bucket::Bucket;
+use cellule::sdk::*;
 use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
 
@@ -34,7 +34,7 @@ async fn start(
             max_outbound_websockets: 8,
             ownership_on_evict: OwnershipOnEvict::Release,
             require_node_lease: true,
-            peer_protocol: cellar::peer_auth::PROTOCOL_VERSION,
+            peer_protocol: cellule::peer_auth::PROTOCOL_VERSION,
             operation_deadline_ms: Some(5_000),
             owner_log_recovery_backoff_ms: 50,
             owner_log_recovery_attempts: 3,

@@ -1,8 +1,8 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import json
 
-from cellar import Request, Response, SDKError
+from cellule import Request, Response, SDKError
 
 
 async def fetch(request, ctx):

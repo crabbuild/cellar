@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use super::{framing, receiver};
 use anyhow::{ensure, Context, Result};
-use cellar::sdk::rpc::{self, prost::Message};
+use cellule::sdk::rpc::{self, prost::Message};
 use serde_json::{json, Value};
 use std::{
     net::SocketAddr,
@@ -74,7 +74,7 @@ struct Arm {
 struct Control {
     contract: Arc<rpc::Contract>,
     destination: Mutex<Option<SocketAddr>>,
-    receiving: Mutex<Option<Arc<cellar::host_services::HostServices>>>,
+    receiving: Mutex<Option<Arc<cellule::host_services::HostServices>>>,
     arm: Mutex<Option<Arm>>,
     observations: Mutex<Vec<Value>>,
     last_request: Mutex<Option<(String, String)>>,
@@ -162,11 +162,11 @@ impl Relay {
         *self.control.destination.lock().unwrap() = Some(address);
     }
 
-    pub fn receiving(&self, services: Arc<cellar::host_services::HostServices>) {
+    pub fn receiving(&self, services: Arc<cellule::host_services::HostServices>) {
         *self.control.receiving.lock().unwrap() = Some(services);
     }
 
-    pub fn receiving_usage(&self) -> Result<cellar::host_services::InboundRpcUsage> {
+    pub fn receiving_usage(&self) -> Result<cellule::host_services::InboundRpcUsage> {
         Ok(self.control.receiver()?.inbound_rpc_usage())
     }
 
@@ -289,7 +289,7 @@ async fn connection(stream: TcpStream, control: Arc<Control>) -> Result<()> {
                         .is_some_and(|scope| scope.starts_with(&format!("{}:", arm.class)))
             }) {
                 let (digest, bytes) = rpc::decode_envelope(
-                    &cellar::engine_api::RpcData::Structured(body.clone().into()),
+                    &cellule::engine_api::RpcData::Structured(body.clone().into()),
                     framing::MAX_BODY,
                 )?;
                 ensure!(
@@ -350,7 +350,7 @@ async fn connection(stream: TcpStream, control: Arc<Control>) -> Result<()> {
                 proof["forwarded_elements"] = json!(elements);
                 proof["source_message_valid"] = json!(true);
                 if matches!(arm.fault, Fault::ElementRefusal | Fault::ByteRefusal) {
-                    let cellar::engine_api::RpcData::Structured(encoded) =
+                    let cellule::engine_api::RpcData::Structured(encoded) =
                         rpc::encode_envelope(&digest, forwarded, framing::MAX_BODY)?
                     else {
                         anyhow::bail!("binary fault envelope was not structured");
@@ -408,7 +408,7 @@ async fn connection(stream: TcpStream, control: Arc<Control>) -> Result<()> {
                 );
                 let reply = rpc::decode_reply(
                     control.contract.digest(),
-                    &cellar::engine_api::RpcData::Structured(body.clone().into()),
+                    &cellule::engine_api::RpcData::Structured(body.clone().into()),
                     rpc::Limits::default(),
                 );
                 if let Some(code) = arm.fault.refusal_code() {
@@ -495,7 +495,7 @@ async fn connection(stream: TcpStream, control: Arc<Control>) -> Result<()> {
 }
 
 impl Control {
-    fn receiver(&self) -> Result<Arc<cellar::host_services::HostServices>> {
+    fn receiver(&self) -> Result<Arc<cellule::host_services::HostServices>> {
         self.receiving
             .lock()
             .unwrap()

@@ -1,6 +1,6 @@
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
-  "name": "cellar-counter-lab",
+  "name": "cellule-counter-lab",
   "main": "worker.js",
   "compatibility_date": "2026-10-29",
   "workers_dev": true,
@@ -17,7 +17,7 @@
       "image": "./Dockerfile",
       "image_build_context": "../..",
       "image_vars": {
-        "CELLAR_COMMIT": "development"
+        "CELLULE_COMMIT": "development"
       },
       "instance_type": "standard-1",
       "max_instances": 1
@@ -40,12 +40,12 @@
   "r2_buckets": [
     {
       "binding": "PROBES",
-      "bucket_name": "cellar-counter-demo"
+      "bucket_name": "cellule-counter-demo"
     }
   ],
   "vars": {
-    "R2_BUCKET": "cellar-counter-demo",
-    "CELLAR_REVISION": "development"
+    "R2_BUCKET": "cellule-counter-demo",
+    "CELLULE_REVISION": "development"
   },
   "observability": {
     "enabled": true

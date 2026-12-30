@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Live portable-profile qualification with independent generated language clients.
 mod application;
@@ -6,9 +6,9 @@ mod matrix;
 mod native;
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::*;
-use cellar_javascript::{EventKind, JavaScriptRuntime, NodeOptions, NodeRuntime, Options, Source};
-use cellar_python::{
+use cellule::sdk::*;
+use cellule_javascript::{EventKind, JavaScriptRuntime, NodeOptions, NodeRuntime, Options, Source};
+use cellule_python::{
     EventKind as PythonEvent, Options as PythonOptions, PythonRuntime, Source as PythonSource,
 };
 use serde_json::Value;
@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 
-const SERVICE: &str = "cellar.rpc.conformance.v1.Profile";
+const SERVICE: &str = "cellule.rpc.conformance.v1.Profile";
 
 #[derive(serde::Deserialize)]
 struct Vector {
@@ -80,9 +80,9 @@ pub(super) fn execute(expected_mode: crate::python_mode::Mode) -> Result<Value> 
     python_options
         .module_paths
         .push(root.join("tools/rpc/profile").canonicalize()?);
-    let site = std::env::var_os("CELLAR_RPC_PYTHON_SITE")
+    let site = std::env::var_os("CELLULE_RPC_PYTHON_SITE")
         .map(PathBuf::from)
-        .unwrap_or_else(|| root.join(".cellar/rpc/python/lib/python3.14/site-packages"));
+        .unwrap_or_else(|| root.join(".cellule/rpc/python/lib/python3.14/site-packages"));
     python_options.module_paths.push(site.canonicalize()?);
     let python_source =
         PythonSource::new(include_str!("../../profile/live.py"), "rpc/profile/live.py")

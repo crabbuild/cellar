@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { DurableObject } from "cloudflare:workers";
 
-const sandboxName = /^cellar-[a-f0-9]{32}$/;
+const sandboxName = /^cellule-[a-f0-9]{32}$/;
 const handleName = /^[a-f0-9]{32}$/;
 const snapshotId = /^[\x21-\x7e]{1,256}$/;
 const snapshotName = /^[A-Za-z0-9._-]{1,64}$/;
@@ -64,22 +64,22 @@ function parseRoute(pathname) {
 
 export default {
   async fetch(request, env) {
-    if (!(await authorized(request, env.CELLAR_GATEWAY_TOKEN))) {
+    if (!(await authorized(request, env.CELLULE_GATEWAY_TOKEN))) {
       return failure(401, "unauthorized");
     }
     const route = parseRoute(new URL(request.url).pathname);
     if (!route) return failure(404, "unknown_route");
-    if (request.headers.get("X-Cellar-Profile") !== env.CELLAR_PROFILE) {
+    if (request.headers.get("X-Cellule-Profile") !== env.CELLULE_PROFILE) {
       return failure(409, "profile_mismatch");
     }
-    if (!/^[a-f0-9]{64}$/.test(request.headers.get("X-Cellar-Proof") ?? "")) {
+    if (!/^[a-f0-9]{64}$/.test(request.headers.get("X-Cellule-Proof") ?? "")) {
       return failure(400, "invalid_proof");
     }
     // Pass only protocol authority to the DO. The gateway token never enters
     // a sandbox, and direct DO access requires the private binding.
     const headers = new Headers({
-      "X-Cellar-Profile": env.CELLAR_PROFILE,
-      "X-Cellar-Proof": request.headers.get("X-Cellar-Proof"),
+      "X-Cellule-Profile": env.CELLULE_PROFILE,
+      "X-Cellule-Proof": request.headers.get("X-Cellule-Proof"),
     });
     const stub = env.SANDBOXES.getByName(route.id);
     return stub.fetch(new Request(request.url, {
@@ -146,10 +146,10 @@ function base64(value, limit) {
 function startOptions(input, env) {
   if (!object(input) || !integer(input.lifetime_ms, 1000, maxLifetime) || !stringMap(input.env)
       || (input.entrypoint !== null && !argv(input.entrypoint))
-      || typeof input.internet !== "boolean" || (input.internet && env.CELLAR_ALLOW_INTERNET !== "true")
+      || typeof input.internet !== "boolean" || (input.internet && env.CELLULE_ALLOW_INTERNET !== "true")
       || (input.snapshot != null && !(typeof input.snapshot === "string" && snapshotId.test(input.snapshot)))
       || !stringMap(input.labels, Boolean) || Object.keys(input.labels).length > 9
-      || Object.entries(input.labels).some(([key, value]) => key === "cellar"
+      || Object.entries(input.labels).some(([key, value]) => key === "cellule"
         || text.encode(key).length > 16 || text.encode(value).length > 64
         || /[\p{Cc}]/u.test(key + value))) {
     throw new Error("invalid start options");
@@ -303,7 +303,7 @@ const terminalStart = 'n=0; while [ "$(stty size 2>/dev/null)" = "0 0" ] && [ "$
   + 'do n=$((n + 1)); sleep 0.01; done; exec "$@"';
 
 function command(options) {
-  return options.pty ? ["/bin/sh", "-c", terminalStart, "cellar-terminal", ...options.cmd] : options.cmd;
+  return options.pty ? ["/bin/sh", "-c", terminalStart, "cellule-terminal", ...options.cmd] : options.cmd;
 }
 
 // No read is in flight on the handle and no request waits for its exit.
@@ -358,7 +358,7 @@ export class SandboxGateway extends DurableObject {
     // inspect() is null unless a container runs. A snapshot restore reports
     // an empty image, so the label alone establishes identity.
     const info = await this.ctx.container.inspect();
-    if (info && info.labels?.cellar !== record.proof) {
+    if (info && info.labels?.cellule !== record.proof) {
       throw new Error("container identity mismatch");
     }
     return info;
@@ -372,11 +372,11 @@ export class SandboxGateway extends DurableObject {
     await this.ctx.storage.setAlarm(record.expires);
     await this.ctx.storage.put("binding", record);
     const start = {
-      instance: this.env.CELLAR_INSTANCE_TYPE,
+      instance: this.env.CELLULE_INSTANCE_TYPE,
       enableInternet: options.internet,
       env: options.env,
       entrypoint: options.entrypoint ?? undefined,
-      labels: { ...options.labels, cellar: proof },
+      labels: { ...options.labels, cellule: proof },
     };
     // A restore replaces the image; Cloudflare ties the snapshot to its image.
     if (options.snapshot) start.containerSnapshot = { id: options.snapshot };
@@ -732,8 +732,8 @@ export class SandboxGateway extends DurableObject {
   async fetch(request) {
     const route = parseRoute(new URL(request.url).pathname);
     if (!route) return failure(404, "unknown_route");
-    const proof = request.headers.get("X-Cellar-Proof");
-    const profile = request.headers.get("X-Cellar-Profile");
+    const proof = request.headers.get("X-Cellule-Proof");
+    const profile = request.headers.get("X-Cellule-Profile");
     this.#reap();
     if (route.kind !== "sandbox" && request.method !== "POST") return failure(405, "unknown_operation");
     let options;

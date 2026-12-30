@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Fixture operator for exact, resource-backed managed voter replacement.
 use crate::configuration::{id, Config, Namespace, INITIAL_VOTERS, TIMEOUT};
@@ -9,13 +9,13 @@ use axum::{
     routing::post,
     Json, Router,
 };
-use cellar::raft::hosting::{
+use cellule::raft::hosting::{
     Catalog, DirectoryLimits, FleetCatalog, FleetMovementExecutionRequest, FleetMovementRequest,
     FleetRequestIdentity, FleetResourceAttestation, FleetResourceBounds, FleetResourceRequest,
     JoiningMember, RaftHostOptions, RaftNamespaceRegistration, RepairPlan,
 };
-use cellar::raft::verification::cell_groups::RangeDirectory;
-use cellar::sdk::{consensus::*, ExecutionDomain};
+use cellule::raft::verification::cell_groups::RangeDirectory;
+use cellule::sdk::{consensus::*, ExecutionDomain};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;

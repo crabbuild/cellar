@@ -1,7 +1,7 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 """Compare follower batch and preallocated WAL barriers on a scratch volume.
 
-A storage microbenchmark only. No Cellar data or on-disk format is consumed.
+A storage microbenchmark only. No Cellule data or on-disk format is consumed.
 Both paths retain the independent synced and renamed end watermark.
 """
 

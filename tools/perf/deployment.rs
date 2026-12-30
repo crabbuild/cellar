@@ -1,10 +1,10 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Deployment shared by the bounded counter and fault-recovery fixtures.
 
-use cellar::engine_api::{Compat, WorkerConfigOptions};
-use cellar::fleet::LoadedDeployment;
-use cellar::generation::DeploymentGraph;
+use cellule::engine_api::{Compat, WorkerConfigOptions};
+use cellule::fleet::LoadedDeployment;
+use cellule::generation::DeploymentGraph;
 
 pub fn graph() -> DeploymentGraph {
     DeploymentGraph::single(LoadedDeployment {

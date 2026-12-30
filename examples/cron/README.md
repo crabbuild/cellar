@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Cron
 
@@ -8,7 +8,7 @@ delivered twice.
 ## Run it
 
 ```sh
-cargo run -p cellar-main --bin cellar --locked -- \
+cargo run -p cellule --bin cellule --locked -- \
   dev examples/cron/project.json
 ```
 
@@ -40,7 +40,7 @@ Each occurrence arrives as an event, from [examples/main.rs](../main.rs):
 ```rust
 Invocation::Scheduled(event) => {
     // Occurrences can retry: the sink deduplicates by cron + scheduled time.
-    let args = cellar::engine_api::RpcData::Json(
+    let args = cellule::engine_api::RpcData::Json(
         serde_json::json!({ "key": format!("{}:{}", event.cron, event.scheduled_ms) })
             .to_string(),
     );

@@ -1,16 +1,16 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Python packaging and measurement tools
 
 Ship an embedded Python application with its interpreter, supervise it, and measure
 the adapter.
 
-[Crate guide](../../crates/cellar-python/README.md) · [FastAPI example](../../examples/python-fastapi/README.md) · [Packaging guide](../../docs/12-packaging-deployment.md)
+[Crate guide](../../crates/cellule-python/README.md) · [FastAPI example](../../examples/python-fastapi/README.md) · [Packaging guide](../../docs/12-packaging-deployment.md)
 
 | To | Use |
 | --- | --- |
 | Ship CPython and its packages with your executable | [`environment.py`](environment.py), as [below](#package-an-environment) |
-| Restart a host that stops answering | [`cellar supervise`](#process-supervision) |
+| Restart a host that stops answering | [`cellule supervise`](#process-supervision) |
 | Compare Python with native Rust, or two builds | [The measurement scripts](#measure-the-adapter) |
 | Check recovery and rolling restarts against S3 | [`fleet_smoke.py`](#exercise-a-fleet) |
 
@@ -31,7 +31,7 @@ $PY_ROOT/env-v1/            the prefix: absolute, private, never edited
 ├── inventory.json          every file's digest, and the system libraries it needs
 ├── environment.tar.gz      the same files, ready to upload
 └── project.json            your project, with a python_environment field
-$PY_ROOT/package-v1/        what cellar deploy publishes
+$PY_ROOT/package-v1/        what cellule deploy publishes
 ```
 
 The [FastAPI](../../examples/python-fastapi/package.py) and
@@ -39,7 +39,7 @@ The [FastAPI](../../examples/python-fastapi/package.py) and
 command, which needs [`uv`](https://docs.astral.sh/uv/):
 
 ```sh
-export PY_ROOT="$HOME/Workspace/cellar-python"
+export PY_ROOT="$HOME/Workspace/cellule-python"
 mkdir -p "$PY_ROOT"
 python3 examples/python-fastapi/package.py --profile release \
   --prefix "$PY_ROOT/env-v1" --output "$PY_ROOT/package-v1"
@@ -53,7 +53,7 @@ them with your lock file, host and source:
 | 1 | `environment.py capture` | `inventory.json`. Pass the built host, `app.py` and its descriptor. |
 | 2 | `environment.py bundle` | `environment.tar.gz` |
 | 3 | `environment.py project` | A project file that points at both |
-| 4 | `cellar build` | A package whose executable accepts only this environment |
+| 4 | `cellule build` | A package whose executable accepts only this environment |
 | Any time | `environment.py verify` | An error if a file changed |
 
 The descriptor lists the same handlers and package versions that your Rust `Source`
@@ -63,8 +63,8 @@ the two differ.
 Publish the package, then install it on each server:
 
 ```sh
-cellar deploy "$PY_ROOT/package-v1" --bucket s3://your_bucket
-cellar install "$PY_ROOT/package-v1" --bucket s3://your_bucket \
+cellule deploy "$PY_ROOT/package-v1" --bucket s3://your_bucket
+cellule install "$PY_ROOT/package-v1" --bucket s3://your_bucket \
   --python-root "$PY_ROOT/env-v1" --output "$PY_ROOT/host-v1"
 ```
 
@@ -91,11 +91,11 @@ wheels load, and the exact operating system build. A server must match both.
 
 ## Process supervision
 
-Rust cannot interrupt a Python handler that never returns. `cellar supervise` runs the
+Rust cannot interrupt a Python handler that never returns. `cellule supervise` runs the
 host as a child, probes it through Python, and replaces it when it stops answering:
 
 ```sh
-cellar supervise --json --health-url http://127.0.0.1:8080/health \
+cellule supervise --json --health-url http://127.0.0.1:8080/health \
   --startup-ms 30000 --failures 3 --shutdown-ms 35000 --max-restarts 3 -- \
   "$PY_ROOT/host-v1" --bucket s3://your_bucket --listen 127.0.0.1:8080
 ```
@@ -104,8 +104,8 @@ The health handler must run in Python and echo the value that the supervisor giv
 each child, so that an old process cannot answer for a new one:
 
 ```python
-if instance := os.environ.get("CELLAR_SUPERVISOR_INSTANCE"):
-    response.headers.append(("x-cellar-supervisor-instance", instance))
+if instance := os.environ.get("CELLULE_SUPERVISOR_INSTANCE"):
+    response.headers.append(("x-cellule-supervisor-instance", instance))
 ```
 
 Python sees only the variables in `Options::environment`, so the host must pass this
@@ -118,11 +118,11 @@ one on, as [the example](../../examples/python/main.rs) does.
 | More than `--max-restarts` in the supervisor's lifetime | Stops with an error |
 | You send TERM or INT | Sends TERM to the child. A second signal kills it. |
 
-Keep `CELLAR_SHUTDOWN_TOTAL_MS` below `--shutdown-ms`, or the supervisor kills the host
+Keep `CELLULE_SHUTDOWN_TOTAL_MS` below `--shutdown-ms`, or the supervisor kills the host
 in the middle of a drain. An exit status does not prove that work drained. Read the
 `embedded_python_shutdown` line, which the example hosts print when you set
-`CELLAR_SHUTDOWN_REPORT_JSON=1`. For systemd, start from
-[`cellar-python.service`](cellar-python.service).
+`CELLULE_SHUTDOWN_REPORT_JSON=1`. For systemd, start from
+[`cellule-python.service`](cellule-python.service).
 
 ## Measure the adapter
 
@@ -141,12 +141,12 @@ Build the native and the Python host, and copy each one, because the next build
 replaces it. Then measure them together:
 
 ```sh
-export BENCH="$HOME/Workspace/cellar-python-bench"
+export BENCH="$HOME/Workspace/cellule-python-bench"
 mkdir -p "$BENCH"
-cargo build --locked -p cellar-python --example python-baseline \
+cargo build --locked -p cellule-python --example python-baseline \
   --profile lab --no-default-features
 cp target/lab/examples/python-baseline "$BENCH/native"
-PYO3_PYTHON="$(command -v python3.14)" cargo build --locked -p cellar-python \
+PYO3_PYTHON="$(command -v python3.14)" cargo build --locked -p cellule-python \
   --example python-baseline --profile lab --features embed
 cp target/lab/examples/python-baseline "$BENCH/python"
 
@@ -182,12 +182,12 @@ take the same options, except:
 against a private S3 store. It needs Docker, and deletes only what it creates.
 
 ```sh
-cargo build --locked -p cellar-main --bin cellar-perf-load
-cargo build --locked -p cellar-python --example python-fleet --features embed
+cargo build --locked -p cellule --bin cellule-perf-load
+cargo build --locked -p cellule-python --example python-fleet --features embed
 docker pull rustfs/rustfs:1.0.0-beta.8-glibc
 python3 tools/python/fleet_smoke.py --runtime python \
-  --host target/debug/examples/python-fleet --load target/debug/cellar-perf-load \
-  --rustfs-image rustfs/rustfs:1.0.0-beta.8-glibc --output .cellar/python-fleet
+  --host target/debug/examples/python-fleet --load target/debug/cellule-perf-load \
+  --rustfs-image rustfs/rustfs:1.0.0-beta.8-glibc --output .cellule/python-fleet
 # PASS functional S3 recovery, rolling replacement and joined shutdown
 ```
 
@@ -201,7 +201,7 @@ still be there, and every stopped host must report a complete shutdown.
 
 | To | Do this |
 | --- | --- |
-| Run the native control | Build `cellar-perf-cells`, then pass `--runtime native` and its path as `--host` |
+| Run the native control | Build `cellule-perf-cells`, then pass `--runtime native` and its path as `--host` |
 | Run both on Linux in CI | Start the [SDK workflow](../../.github/workflows/native-sdk.yml) with `mode=python-fleet` |
 | Compare timings on isolated nodes | Build [`fleet.Dockerfile`](fleet.Dockerfile), then use [`tools/perf/run.py`](../perf/README.md#measure-a-fleet) with `--runtime python` |
 
@@ -215,4 +215,4 @@ still be there, and every stopped host must report a complete shutdown.
 | [`qualify_inventory.py`](qualify_inventory.py) | A changed or missing file stops startup |
 | [`qualify_prerequisites.py`](qualify_prerequisites.py) | A wrong system library stops startup |
 | [`qualify_loaded_abi.py`](qualify_loaded_abi.py) | A host refuses the other threading build of CPython |
-| [`python-package-qualification`](install_smoke.rs), a Cargo example of `cellar-main` | A published package installs, recovers, and hands over to its next version |
+| [`python-package-qualification`](install_smoke.rs), a Cargo example of `cellule` | A published package installs, recovers, and hands over to its next version |

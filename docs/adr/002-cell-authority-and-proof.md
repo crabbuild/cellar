@@ -1,8 +1,8 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # ADR 002: Preserve single-cell authority and output proof
 
-Status: Accepted · Recorded 2026-10-12 · [Guide](../03-architecture.md) · [Code](../../crates/cellar/actor/mod.rs)
+Status: Accepted · Recorded 2026-10-12 · [Guide](../03-architecture.md) · [Code](../../crates/cellule/actor/mod.rs)
 
 ## Context
 

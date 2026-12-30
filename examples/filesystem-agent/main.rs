@@ -1,10 +1,10 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use anyhow::{Context as _, Result};
-use cellar::sdk::Host;
-use cellar_javascript::{EventKind, NodeOptions, NodeRuntime, Options, Source};
+use cellule::sdk::Host;
+use cellule_javascript::{EventKind, NodeOptions, NodeRuntime, Options, Source};
 
-const APPLICATION_VERSION: &str = match option_env!("CELLAR_APPLICATION_VERSION") {
+const APPLICATION_VERSION: &str = match option_env!("CELLULE_APPLICATION_VERSION") {
     Some(version) => version,
     None => "v1",
 };
@@ -13,11 +13,11 @@ fn main() -> Result<()> {
     let (node, inventory) = match NodeOptions::packaged()? {
         Some((node, sha)) => (node, Some(sha)),
         None => {
-            let entry = std::env::var_os("CELLAR_NODE_ENTRY")
-                .context("set CELLAR_NODE_ENTRY to the absolute application module path")?;
+            let entry = std::env::var_os("CELLULE_NODE_ENTRY")
+                .context("set CELLULE_NODE_ENTRY to the absolute application module path")?;
             let mut node = NodeOptions::new(std::path::PathBuf::from(entry));
             node.working_directory = node.entry.parent().map(|path| path.to_path_buf());
-            if let Some(executable) = std::env::var_os("CELLAR_NODE_EXECUTABLE") {
+            if let Some(executable) = std::env::var_os("CELLULE_NODE_EXECUTABLE") {
                 node.executable = executable.into();
             }
             (node, None)
@@ -34,11 +34,11 @@ fn main() -> Result<()> {
         Source::module()
             .events([EventKind::Fetch])
             .cell_events("AgentSession", [EventKind::Fetch, EventKind::Alarm])
-            .filesystem("AgentSession", cellar::sdk::filesystem::Policy::default())?,
+            .filesystem("AgentSession", cellule::sdk::filesystem::Policy::default())?,
         |application| {
             let stop = application.clone();
             let host = if let Some(sha) = inventory {
-                Host::fleet().runtime_inventory(cellar::protocol::FEATURE_NODE_V1, sha)?
+                Host::fleet().runtime_inventory(cellule::protocol::FEATURE_NODE_V1, sha)?
             } else {
                 Host::local(graph())
             };
@@ -50,8 +50,8 @@ fn main() -> Result<()> {
     )
 }
 
-fn graph() -> cellar::sdk::DeploymentGraph {
-    use cellar::{
+fn graph() -> cellule::sdk::DeploymentGraph {
+    use cellule::{
         engine_api::{Compat, WorkerConfigOptions},
         fleet::LoadedDeployment,
         sdk::DeploymentGraph,

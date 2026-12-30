@@ -1,7 +1,7 @@
 {
   "cargo_manifest": "../../Cargo.toml",
-  "package": "cellar-javascript",
-  "binary": "cellar-streaming-javascript",
+  "package": "cellule-javascript",
+  "binary": "cellule-streaming-javascript",
   "profile": "dev",
   "features": [
     "embed"

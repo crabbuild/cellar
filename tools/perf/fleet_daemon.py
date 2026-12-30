@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Check daemon profile admission and bucket-only witnesses on a fresh local store."""
 
@@ -17,11 +17,11 @@ from fleet_witness import Lab, address, request, require, save, sha, store_reque
 def start(lab, node, mode, policy, stage, rejection=None):
     public, internal = address(), address()
     lab.ports[node] = public, internal
-    env = dict(PATH=os.environ["PATH"], CELLAR_NODE=node, CELLAR_TOKIO_THREADS="2",
-               CELLAR_DURABILITY=mode, CELLAR_REBALANCE_INTERVAL_MS="0", RUST_LOG="warn",
+    env = dict(PATH=os.environ["PATH"], CELLULE_NODE=node, CELLULE_TOKIO_THREADS="2",
+               CELLULE_DURABILITY=mode, CELLULE_REBALANCE_INTERVAL_MS="0", RUST_LOG="warn",
                AWS_ACCESS_KEY_ID=lab.access, AWS_SECRET_ACCESS_KEY=lab.secret)
     if policy is not None:
-        env["CELLAR_FLEET_POLICY"] = json.dumps(policy)
+        env["CELLULE_FLEET_POLICY"] = json.dumps(policy)
     log = lab.root / (stage + ".log")
     with log.open("wb") as out:
         process = subprocess.Popen(
@@ -84,7 +84,7 @@ def exercise(lab):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    parser.add_argument("--binary", type=Path, default=Path("target/debug/cellar-native-counter"))
+    parser.add_argument("--binary", type=Path, default=Path("target/debug/cellule-native-counter"))
     args = parser.parse_args()
     lab = Lab(args.root.resolve(), args.binary.resolve(), "fleet", "http")
     try:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Run mixed-language facet crash and load checks on three loopback voters."""
 import argparse
@@ -26,7 +26,7 @@ CASES = {"rust": ("python", "javascript"), "python": ("javascript", "rust"),
 
 
 def build():
-    command = ["cargo", "test", "--locked", "-p", "cellar-rpc-qualification",
+    command = ["cargo", "test", "--locked", "-p", "cellule-rpc-qualification",
                "--features", "full", "--test", "mixed_facets", "--no-run",
                "--message-format=json-render-diagnostics"]
     run = subprocess.run(command, cwd=ROOT, text=True, stdout=subprocess.PIPE, check=True)
@@ -257,14 +257,14 @@ def exercise(binary, root, backend, parent, rounds, parallel, operation_ms, prof
         store = (cleanup.enter_context(docker_rustfs(lab.secrets))
                  if docker_store else lab.start_rustfs())
         disks = facet_containers.disks(cleanup) if image else None
-        env = {key: os.environ[key] for key in ("PATH", "HOME", "CELLAR_TEST_NODE_EXECUTABLE")
+        env = {key: os.environ[key] for key in ("PATH", "HOME", "CELLULE_TEST_NODE_EXECUTABLE")
                if key in os.environ}
         if trace_archive:
-            env["CELLAR_FACET_TRACE"] = "1"
+            env["CELLULE_FACET_TRACE"] = "1"
         env.update(AWS_ACCESS_KEY_ID=lab.secrets["access"], AWS_SECRET_ACCESS_KEY=lab.secrets["secret"],
-                   AWS_EC2_METADATA_DISABLED="true", CELLAR_CELL_GROUPS_RUSTFS_ENDPOINT=store["endpoint"],
-                   CELLAR_CELL_GROUPS_RUSTFS_BUCKET=store["bucket"],
-                   CELLAR_CELL_GROUPS_RUSTFS_PREFIX=store["prefix"], TMPDIR=str(root))
+                   AWS_EC2_METADATA_DISABLED="true", CELLULE_CELL_GROUPS_RUSTFS_ENDPOINT=store["endpoint"],
+                   CELLULE_CELL_GROUPS_RUSTFS_BUCKET=store["bucket"],
+                   CELLULE_CELL_GROUPS_RUSTFS_PREFIX=store["prefix"], TMPDIR=str(root))
 
         def launch(resume):
             # The private container namespace has only RustFS on port 9000.

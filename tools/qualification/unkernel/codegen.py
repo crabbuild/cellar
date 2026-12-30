@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 """Compare portable kernel compiler profiles across real process restarts."""
 import argparse
 import json
@@ -21,11 +21,11 @@ def measure(binary, kernel, root, profile, rounds, hit):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scratch", required=True, type=Path)
-    parser.add_argument("--cellar", type=Path, default=Path("target/release/examples/unkernel-compare"))
+    parser.add_argument("--cellule", type=Path, default=Path("target/release/examples/unkernel-compare"))
     parser.add_argument("--rounds", type=int, choices=range(1, 101), default=20)
     args = parser.parse_args()
     kernel = HERE / "unkernel.wasm"
-    binary = args.cellar.resolve(strict=True)
+    binary = args.cellule.resolve(strict=True)
     with tempfile.TemporaryDirectory(dir=args.scratch.resolve(strict=True)) as tmp:
         root = Path(tmp)
         profiles = ("portable", "serial", "compute", "compact-compute", "parallel",

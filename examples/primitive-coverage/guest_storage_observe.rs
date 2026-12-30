@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Authenticated physical group observation for the guest storage voter.
 #[path = "guest_alarm_observe.rs"]
@@ -22,10 +22,10 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use cellar::raft::hosting::{
+use cellule::raft::hosting::{
     FleetCapacityAttestation, RaftCellsOperator, RaftNamespaceRegistration, RuntimeError,
 };
-use cellar::sdk::{
+use cellule::sdk::{
     consensus::{CellId, NodeIdentity, RaftCells},
     ExecutionDomain,
 };
@@ -483,7 +483,7 @@ async fn observe_reply_loss(
 struct ChildArchiveRequest {
     #[serde(default)]
     probe: reply_loss::Probe,
-    dropped: cellar::raft::verification::sql_reply_loss_probe::ArchiveWitness,
+    dropped: cellule::raft::verification::sql_reply_loss_probe::ArchiveWitness,
 }
 
 #[cfg(feature = "qualification-sql-reply-loss")]

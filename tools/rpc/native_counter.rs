@@ -1,11 +1,11 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Shared durable Counter used by native and cross-language RPC qualification.
 use super::generated::{
     increment_response, Count, CounterHandler, GetCountRequest, GetCountResponse, IncrementRequest,
     IncrementResponse, OperationConflict, OutOfRange,
 };
-use cellar::sdk::{rpc, Context};
+use cellule::sdk::{rpc, Context};
 use std::sync::Arc;
 
 pub struct Counter;

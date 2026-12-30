@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { useEffect, useRef } from "react"
 import { Link, useParams, useSearchParams } from "react-router-dom"
@@ -106,7 +106,7 @@ function EnrolledNodes({ fleet }: { fleet: string }) {
                 disk_id: newId(),
                 physical_host: newId(),
                 label: "node-4",
-                server_name: "node-4.cellar.internal",
+                server_name: "node-4.cellule.internal",
                 capability_digest: "",
                 storage_instance: null,
               },

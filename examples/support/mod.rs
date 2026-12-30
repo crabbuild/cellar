@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Only HTTP plumbing is shared; each recipe owns its business behavior.
 
 use anyhow::Result;
-use cellar::sdk::{http::Response, Context, Output, Request};
+use cellule::sdk::{http::Response, Context, Output, Request};
 use futures_util::StreamExt;
 use serde_json::Value;
 
@@ -103,19 +103,19 @@ pub async fn route(context: &Context, request: Request, binding: &str) -> Result
 }
 
 pub fn now_ms() -> i64 {
-    cellar::asyncrt::wall_ms()
+    cellule::asyncrt::wall_ms()
 }
 
 /// Preserve user input status codes across a cell's HTTP routing boundary.
 pub struct HttpErrors<T>(pub std::sync::Arc<T>);
 
-impl<T: cellar::sdk::Cell> cellar::sdk::Cell for HttpErrors<T> {
+impl<T: cellule::sdk::Cell> cellule::sdk::Cell for HttpErrors<T> {
     fn invoke(
         self: std::sync::Arc<Self>,
         context: Context,
-        event: cellar::sdk::Invocation,
-    ) -> cellar::sdk::HandlerFuture<Output> {
-        let is_http = matches!(&event, cellar::sdk::Invocation::Fetch(_));
+        event: cellule::sdk::Invocation,
+    ) -> cellule::sdk::HandlerFuture<Output> {
+        let is_http = matches!(&event, cellule::sdk::Invocation::Fetch(_));
         Box::pin(async move {
             match self.0.clone().invoke(context.clone(), event).await {
                 Err(error) if is_http => match error.downcast_ref::<ClientError>() {
@@ -132,6 +132,6 @@ impl<T: cellar::sdk::Cell> cellar::sdk::Cell for HttpErrors<T> {
     }
 }
 
-pub fn cell<T: cellar::sdk::Cell>(value: T) -> std::sync::Arc<dyn cellar::sdk::Cell> {
+pub fn cell<T: cellule::sdk::Cell>(value: T) -> std::sync::Arc<dyn cellule::sdk::Cell> {
     std::sync::Arc::new(HttpErrors(std::sync::Arc::new(value)))
 }

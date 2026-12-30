@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Measure real public SQL/KV/Queue bindings using RF3 and an owned RustFS lab.
 
@@ -25,7 +25,7 @@ from cell_groups import backend
 from store_probe import probe
 from raft_run import source_manifest, input_digest, parse_manifest, require
 
-LABEL = "io.cellar.primitives-perf.run"
+LABEL = "io.cellule.primitives-perf.run"
 SAMPLE_COMMAND = "for f in cpu.stat memory.current memory.peak memory.events memory.stat io.stat; do echo $f; cat /sys/fs/cgroup/$f; done"
 STORE_STATE = '{"running":{{json .State.Running}},"started":{{json .State.StartedAt}},"restarts":{{.RestartCount}},"image":{{json .Image}},"cpus":{{.HostConfig.NanoCpus}},"memory":{{.HostConfig.Memory}},"swap":{{.HostConfig.MemorySwap}}}'
 PREFIX = "PRIMITIVES_PERF "
@@ -74,7 +74,7 @@ def check_rows(rows, primitive, image, seconds, repetitions):
 
 def activity():
     lines = subprocess.check_output(["ps", "-axo", "pid=,state=,comm="], text=True).splitlines()
-    return [line.strip() for line in lines if re.search(r"/(rustc|clippy-driver|cellar-xtask)$", line)]
+    return [line.strip() for line in lines if re.search(r"/(rustc|clippy-driver|cellule-xtask)$", line)]
 
 
 def run(arguments):
@@ -98,14 +98,14 @@ def run(arguments):
     isolated = ("run", "--rm", "--network", "none", "--entrypoint")
     require(parse_manifest(docker(*isolated, "cat", arguments.image, "/usr/local/bin/raft-source.sha256")) == inputs,
             "image compiler inputs differ")
-    executable = docker(*isolated, "sha256sum", arguments.image, "/usr/local/bin/cellar-perf-primitives").split()[0]
+    executable = docker(*isolated, "sha256sum", arguments.image, "/usr/local/bin/cellule-perf-primitives").split()[0]
     compiler = docker(*isolated, "cat", arguments.image, "/usr/local/bin/compiler.txt")
     require("release: 1.98.1" in compiler, "unexpected measuring compiler")
     inventory = docker("run", "--rm", "--network", "none", arguments.image, "--list")
     require(all(f"rustfs_perf_{name}: test" in inventory for name in ("sql", "kv", "queue")), "measuring cases absent")
     arguments.output.mkdir(parents=True, mode=0o700)
     run_id = uuid.uuid4().hex
-    bucket = "cellar-perf-" + run_id
+    bucket = "cellule-perf-" + run_id
     result = {"format": 1, "run_id": run_id, "status": "RUNNING", "source_revision": revision,
               "source_manifest_sha256": input_digest(inputs), "image": arguments.image,
               "executable_sha256": executable, "compiler": compiler, "profile": "lab",
@@ -124,18 +124,18 @@ def run(arguments):
             for primitive in ("sql", "kv", "queue"):
                 require(source_manifest() == inputs, "source changed during measurements")
                 stem = f"{primitive}-{image}"
-                volume = "cellar-primitives-" + run_id + "-" + stem
+                volume = "cellule-primitives-" + run_id + "-" + stem
                 docker("volume", "create", "--label", f"{LABEL}={run_id}", volume)
                 settings = {
-                    "CELLAR_CELL_GROUPS_RUSTFS_ENDPOINT": record["endpoint"],
-                    "CELLAR_CELL_GROUPS_RUSTFS_BUCKET": bucket,
-                    "CELLAR_CELL_GROUPS_RUSTFS_PREFIX": run_id + "/" + stem,
-                    "CELLAR_PRIMITIVES_PERF_IMAGE": image,
-                    "CELLAR_PRIMITIVES_PERF_SECONDS": str(arguments.seconds),
-                    "CELLAR_PRIMITIVES_PERF_REPETITIONS": str(arguments.repetitions),
+                    "CELLULE_CELL_GROUPS_RUSTFS_ENDPOINT": record["endpoint"],
+                    "CELLULE_CELL_GROUPS_RUSTFS_BUCKET": bucket,
+                    "CELLULE_CELL_GROUPS_RUSTFS_PREFIX": run_id + "/" + stem,
+                    "CELLULE_PRIMITIVES_PERF_IMAGE": image,
+                    "CELLULE_PRIMITIVES_PERF_SECONDS": str(arguments.seconds),
+                    "CELLULE_PRIMITIVES_PERF_REPETITIONS": str(arguments.repetitions),
                     "TMPDIR": "/data",
                 }
-                options = ["create", "--name", "cellar-primitives-" + run_id + "-" + stem,
+                options = ["create", "--name", "cellule-primitives-" + run_id + "-" + stem,
                            "--label", f"{LABEL}={run_id}", "--network", "host", "--cpus", "3",
                            "--memory", "9g", "--memory-swap", "9g", "--pids-limit", "512",
                            "--mount", "type=volume,source=" + volume + ",target=/data",
@@ -175,7 +175,7 @@ def run(arguments):
                         docker("stop", "--time", "30", container)
                         child.wait()
                         raise
-                state = json.loads(docker("inspect", "--format", '{"running":{{json .State.Running}},"exit_code":{{.State.ExitCode}},"oom":{{json .State.OOMKilled}},"image":{{json .Image}},"owner":{{json (index .Config.Labels "io.cellar.primitives-perf.run")}},"cpus":{{.HostConfig.NanoCpus}},"memory":{{.HostConfig.Memory}},"swap":{{.HostConfig.MemorySwap}}}', container))
+                state = json.loads(docker("inspect", "--format", '{"running":{{json .State.Running}},"exit_code":{{.State.ExitCode}},"oom":{{json .State.OOMKilled}},"image":{{json .Image}},"owner":{{json (index .Config.Labels "io.cellule.primitives-perf.run")}},"cpus":{{.HostConfig.NanoCpus}},"memory":{{.HostConfig.Memory}},"swap":{{.HostConfig.MemorySwap}}}', container))
                 require(not state["running"] and state["image"] == arguments.image and state["owner"] == run_id
                         and (state["cpus"], state["memory"], state["swap"]) == (3 * 10**9, 9 * 1024**3, 9 * 1024**3), "runtime identity or resource limit changed")
                 case["rustfs_state_end"] = json.loads(docker("inspect", "--format", STORE_STATE, record["container"]))

@@ -4,7 +4,7 @@ Choose a host and a topology, then roll out a verified executable against the in
 
 ## Inspect a candidate locally
 
-From the repository root, check the counter project before building. This command reads the configured binary and version without starting Cellar or contacting a bucket.
+From the repository root, check the counter project before building. This command reads the configured binary and version without starting Cellule or contacting a bucket.
 
 ```sh
 python3 - <<'PY'
@@ -19,7 +19,7 @@ print(config["primary"]["script_name"], config["primary"]["application_version"]
 PY
 ```
 
-Expect `cellar-native-counter`, `dev`, `native-counter` and `v1`. Record the profile and target explicitly when preparing a release. Check that the executable registers the selected version and can read the data written by the previous deployment.
+Expect `cellule-native-counter`, `dev`, `native-counter` and `v1`. Record the profile and target explicitly when preparing a release. Check that the executable registers the selected version and can read the data written by the previous deployment.
 
 ## Choose a rollout path
 

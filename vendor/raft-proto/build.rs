@@ -1,15 +1,15 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 // Copyright 2019 PingCAP, Inc. Licensed under Apache-2.0.
-// Modified for Cellar: use a pinned pure Rust parser instead of system protoc.
+// Modified for Cellule: use a pinned pure Rust parser instead of system protoc.
 // Strict enum decoding retains protobuf-build 0.14.1's upstream rewrite.
 
 use std::path::PathBuf;
 
 fn main() {
     assert!(std::env::var_os("CARGO_FEATURE_PROTOBUF_CODEC").is_some(),
-        "Cellar's raft-proto integration supports protobuf-codec only");
+        "Cellule's raft-proto integration supports protobuf-codec only");
     assert!(std::env::var_os("CARGO_FEATURE_PROST_CODEC").is_none(),
-        "prost-codec is not supported by Cellar's selected engine integration");
+        "prost-codec is not supported by Cellule's selected engine integration");
     let base = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("protos");
     std::fs::create_dir_all(&out).unwrap();

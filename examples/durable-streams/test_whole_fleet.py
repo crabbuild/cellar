@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Whole-fleet evidence must prove loss and recovered state before replay."""
 import copy
@@ -69,8 +69,8 @@ class WholeFleetOracleTests(unittest.TestCase):
 
     def test_network_store_must_survive_until_complete_replacement_shutdown(self):
         rows=fixture()
-        rows.insert(1,dict(event="network_store_started",backend="s3",container="cellar-stream-store-private",image_id="sha256:"+"a"*64))
-        rows.append(dict(event="network_store_removed",container="cellar-stream-store-private"))
+        rows.insert(1,dict(event="network_store_started",backend="s3",container="cellule-stream-store-private",image_id="sha256:"+"a"*64))
+        rows.append(dict(event="network_store_removed",container="cellule-stream-store-private"))
         self.assertEqual(self.audit(rows)["backend"],"s3")
         with self.assertRaises(AuditError):self.audit(rows[:-1])
         row=rows.pop();rows.insert(3,row)

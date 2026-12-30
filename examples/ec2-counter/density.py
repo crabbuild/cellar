@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 """Five-node, 50,000-counter qualification. Each invocation owns one phase."""
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path

@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use super::trace::{Role, Trace};
 use crate::application::Composite;
 use anyhow::Result;
-use cellar::sdk::*;
+use cellule::sdk::*;
 use std::sync::{atomic::Ordering, Arc};
 
 pub(super) struct Fixture {
@@ -88,7 +88,7 @@ impl Application for Fixture {
 
     fn validate_configuration(
         &self,
-        options: &cellar::engine_api::WorkerConfigOptions,
+        options: &cellule::engine_api::WorkerConfigOptions,
     ) -> Result<()> {
         self.base.validate_configuration(options)?;
         let mut selected = options.clone();

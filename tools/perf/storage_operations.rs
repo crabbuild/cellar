@@ -1,10 +1,10 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Local SQLite operation costs; excludes routing, replication and output proofs.
 #![allow(clippy::disallowed_methods)]
 
 use anyhow::Result;
-use cellar::storage;
+use cellule::storage;
 use serde_json::json;
 use std::hint::black_box;
 use std::time::Instant;
@@ -13,7 +13,7 @@ fn main() -> Result<()> {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
     anyhow::ensure!(
         arguments.len() <= 2,
-        "usage: cellar-perf-storage [iterations] [repetitions]"
+        "usage: cellule-perf-storage [iterations] [repetitions]"
     );
     let iterations = arguments
         .first()
@@ -109,7 +109,7 @@ fn main() -> Result<()> {
                 storage::transaction_control(scope, "rollback", false, "")
                     .map_err(anyhow::Error::msg)?;
             }
-            cellar::cli_output::Output::new(cellar::cli_output::Format::Text).line(format_args!("{}", json!({"case":case,"repetition":repetition,"iterations":iterations,"elapsed_ns":elapsed.as_nanos(),"ns_per_operation":elapsed.as_nanos() as f64 / iterations as f64})))?;
+            cellule::cli_output::Output::new(cellule::cli_output::Format::Text).line(format_args!("{}", json!({"case":case,"repetition":repetition,"iterations":iterations,"elapsed_ns":elapsed.as_nanos(),"ns_per_operation":elapsed.as_nanos() as f64 / iterations as f64})))?;
         }
     }
     storage::close(scope);

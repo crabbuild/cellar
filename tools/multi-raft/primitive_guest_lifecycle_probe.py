@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Packaged guest checkpoints, alarms, shutdown and managed voter recovery."""
 
@@ -91,7 +91,7 @@ def exercise_guest_admission(platform, process, slot):
     token = secrets.token_hex(16)
     settings = {
         "directory": f"{platform.root}/admission-{token}",
-        "marker": f"X-Cellar-Qualification-Hold: {token}",
+        "marker": f"X-Cellule-Qualification-Hold: {token}",
         "observer": f"http://{platform.address(slot, 'ingress')}/observe/guest-admission",
         "authorization": f"Authorization: Bearer {platform.secrets['token']}",
         "public": f"http://{platform.address(slot, 'public')}/lifecycle",
@@ -167,7 +167,7 @@ left=$((deadline - $(monotonic_ms)))
 [ "$left" -gt 0 ]
 timeout=$(awk -v ms="$left" 'BEGIN {printf "%.3f", ms / 1000}')
 refusal=$(curl --noproxy '*' --silent --show-error --max-time "$timeout" \
-    --output "$directory/refusal" --write-out '%{http_code} %header{x-cellar-overload}' \
+    --output "$directory/refusal" --write-out '%{http_code} %header{x-cellule-overload}' \
     "$public/admission-ready")
 [ "$refusal" = '503 application' ]
 disconnect "$1"

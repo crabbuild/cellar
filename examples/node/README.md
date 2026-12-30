@@ -1,10 +1,10 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # TypeScript cells on Node.js
 
-Use npm packages, native addons and Node APIs in a Cellar application.
+Use npm packages, native addons and Node APIs in a Cellule application.
 
-[TypeScript SDK](../../packages/cellar-sdk/README.md) · [Host setup](../../crates/cellar-javascript/README.md) · [Embedded V8 version](../javascript/README.md)
+[TypeScript SDK](../../packages/cellule-sdk/README.md) · [Host setup](../../crates/cellule-javascript/README.md) · [Embedded V8 version](../javascript/README.md)
 
 ```mermaid
 flowchart LR
@@ -13,7 +13,7 @@ flowchart LR
 ```
 
 The Rust host starts Node as a child process and stops it on exit. Your handlers keep
-their npm packages, and their state stays in Cellar.
+their npm packages, and their state stays in Cellule.
 
 ## Run it
 
@@ -23,8 +23,8 @@ You need Node 24 or later, on macOS or Linux:
 npm ci --prefix tools/javascript --ignore-scripts
 npm ci --prefix examples/node --ignore-scripts
 npm run --prefix examples/node build
-node tools/javascript/node-package.mjs --runtime examples/node/runtime.json .cellar/node-runtime
-cargo run --locked -p cellar-main --bin cellar -- dev examples/node/project.json --no-watch
+node tools/javascript/node-package.mjs --runtime examples/node/runtime.json .cellule/node-runtime
+cargo run --locked -p cellule --bin cellule -- dev examples/node/project.json --no-watch
 ```
 
 The fourth command copies Node, the compiled modules and `node_modules` into one
@@ -42,7 +42,7 @@ curl http://127.0.0.1:9876/alice
 # {"count":3}
 
 curl http://127.0.0.1:9876/compatibility
-# {"node":"24.11.1","esm":"app.ts","cjs":"cellarNode","nativeAddon":true, ...}
+# {"node":"24.11.1","esm":"app.ts","cjs":"celluleNode","nativeAddon":true, ...}
 ```
 
 `/compatibility` uses a timer, a file, a dynamic import, CommonJS Lodash, a native
@@ -55,11 +55,11 @@ to start from zero.
 
 - [app.ts](app.ts) imports Node modules and packages as usual. Nothing is bundled.
 - [main.rs](main.rs) calls `NodeOptions::packaged()`, which checks the runtime files
-  before Node starts. Without a packaged runtime, it reads `CELLAR_NODE_ENTRY` and
-  `CELLAR_NODE_EXECUTABLE`.
+  before Node starts. Without a packaged runtime, it reads `CELLULE_NODE_ENTRY` and
+  `CELLULE_NODE_EXECUTABLE`.
 - [runtime.json](runtime.json) lists what to copy, and `node_environment` in
   [project.json](project.json) says where it is.
-- After a change to `app.ts`, build it, delete `.cellar/node-runtime`, and package it
+- After a change to `app.ts`, build it, delete `.cellule/node-runtime`, and package it
   again. The [bindings example](../bindings/README.md) runs Node straight from the
   source tree, which is quicker while you edit.
 
@@ -69,16 +69,16 @@ Build on the operating system and CPU that will serve the application, because N
 and native addons are platform specific:
 
 ```sh
-cellar build examples/node/project.json --output .cellar/node-package
-cellar deploy .cellar/node-package --bucket s3://cells/production
+cellule build examples/node/project.json --output .cellule/node-package
+cellule deploy .cellule/node-package --bucket s3://cells/production
 ```
 
 Then install it on each node. `--node-root` is the runtime directory's absolute path on
 the build machine, because the host only accepts the path it was compiled with:
 
 ```sh
-cellar install .cellar/node-package --bucket s3://cells/production \
-  --output /opt/cellar/node-example --node-root "$PWD/.cellar/node-runtime"
+cellule install .cellule/node-package --bucket s3://cells/production \
+  --output /opt/cellule/node-example --node-root "$PWD/.cellule/node-runtime"
 ```
 
 For a real release, package the runtime into a path that is the same on every machine,
@@ -87,8 +87,8 @@ with different content. Keep uploads and caches elsewhere.
 
 ## Limits
 
-- Files that you write and requests that you send with Node APIs are outside Cellar's
-  transactions. After a lost response, Cellar cannot tell you whether they happened.
+- Files that you write and requests that you send with Node APIs are outside Cellule's
+  transactions. After a lost response, Cellule cannot tell you whether they happened.
 - A blocked event loop or a crash stops the whole application. Run the host under a
   supervisor that restarts it.
 - Do not detach child processes. The host ends the process group that it started.

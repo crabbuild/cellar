@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Independent cold-source recovery under bounded residency and required retention."""
 import argparse
@@ -20,7 +20,7 @@ from many_sources_audit import audit
 
 
 def replacement_ready(process,live,peers,ledger):
-    if not os.environ.get("CELLAR_STREAM_FIXTURE_TRACE"):return process.ready()
+    if not os.environ.get("CELLULE_STREAM_FIXTURE_TRACE"):return process.ready()
     # Diagnostic host snapshots never invoke a source. The existing readiness
     # deadline remains in Process.ready and is not refreshed by observations.
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
@@ -182,4 +182,4 @@ if __name__=="__main__":
     parser.add_argument("--soak-seconds",type=float,default=30);parser.add_argument("--consumer-delay",type=float,default=.1);parser.add_argument("--rustfs-image")
     args=parser.parse_args()
     if args.audit:print(json.dumps(audit(args.audit.resolve())))
-    else:exercise(args.binary.resolve(),(args.output or Path(tempfile.mkdtemp(prefix="cellar-many-parent-"))/"evidence").resolve(),args.count,args.stream_rows,args.soak_seconds,args.consumer_delay,args.rustfs_image)
+    else:exercise(args.binary.resolve(),(args.output or Path(tempfile.mkdtemp(prefix="cellule-many-parent-"))/"evidence").resolve(),args.count,args.stream_rows,args.soak_seconds,args.consumer_delay,args.rustfs_image)

@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import {
   activateDurableObject,
   durableObjectContainer,
-} from "../../../../packages/cellar-cloudflare/index.js";
+} from "../../../../packages/cellule-cloudflare/index.js";
 let saved;
 let generations = 0;
 export const check = (value, message) => {

@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Withhold real durability I/O; verify output gates and original owner fencing.
 mod evidence;
@@ -11,7 +11,7 @@ mod wait_evidence;
 
 // Reuse the owning actor fixtures' bounded, in-memory renewal observations.
 #[allow(dead_code)]
-#[path = "../../../../crates/cellar/tests/support/actor_lease_trace.rs"]
+#[path = "../../../../crates/cellule/tests/support/actor_lease_trace.rs"]
 mod lease_trace;
 pub use native_live::Live;
 use recovery::read;
@@ -31,17 +31,17 @@ where
 // Reuse the owning SDK harness's real peer/object-store faults. Its lost-ack
 // variant is outside this suite; no runtime hooks or fake proof tickets exist.
 #[allow(dead_code)]
-#[path = "../../../../crates/cellar/tests/support/proof_fault_gates.rs"]
+#[path = "../../../../crates/cellule/tests/support/proof_fault_gates.rs"]
 mod faults;
 
 // The SDK bridge executable uses harness=false. Run the shared fault adapter's
 // unit contracts here, under an actual Rust test harness.
 #[cfg(test)]
-#[path = "../../../../crates/cellar-python/tests/support/fault_gates_tests.rs"]
+#[path = "../../../../crates/cellule-python/tests/support/fault_gates_tests.rs"]
 mod fault_tests;
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::*;
+use cellule::sdk::*;
 use faults::{Gate, Peer, Release, Store};
 use futures_util::FutureExt as _;
 use serde_json::{json, Value};
@@ -611,7 +611,7 @@ mod diagnostics_tests {
         std::thread::Builder::new()
             .name(thread.into())
             .spawn(|| {
-                tracing::info!(target: "cellar::actor::effects",
+                tracing::info!(target: "cellule::actor::effects",
                     event = "node_lease_attempt", attempt = "renew", outcome = "applied");
             })
             .unwrap()

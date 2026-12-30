@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use crate::support;
 use anyhow::{bail, Result};
-use cellar::sdk::{
+use cellule::sdk::{
     websocket::{Message, SocketEvent},
     Cell, Context, HandlerFuture, Invocation, Output, Request,
 };

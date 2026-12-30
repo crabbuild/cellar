@@ -1,11 +1,11 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Test application: atomic operation receipts distinguish ambiguous commits.
 //! Idempotency is application policy, not a framework delivery guarantee.
 
 use anyhow::{ensure, Result};
-use cellar::sdk::http::{Response, Url};
-use cellar::sdk::{Application, Cell, Context, HandlerFuture, Invocation, Output, Registry};
+use cellule::sdk::http::{Response, Url};
+use cellule::sdk::{Application, Cell, Context, HandlerFuture, Invocation, Output, Registry};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -127,14 +127,14 @@ impl Cell for Entity {
                     if write.hold_ms > 0 {
                         // This is diagnostic evidence of a local transaction,
                         // deliberately NOT an output-gate acknowledgement.
-                        cellar::cli_output::Output::new(cellar::cli_output::Format::Text).line(
+                        cellule::cli_output::Output::new(cellule::cli_output::Format::Text).line(
                             format_args!("{}", serde_json::json!({
                                 "event": "fault_write_applied", "operation_id": write.operation_id,
                                 "node": self.node.as_ref(), "inserted": inserted,
                                 "hold_ms": write.hold_ms,
                             })),
                         )?;
-                        cellar::asyncrt::sleep(Duration::from_millis(write.hold_ms)).await;
+                        cellule::asyncrt::sleep(Duration::from_millis(write.hold_ms)).await;
                     }
                     serde_json::json!({"operation_id": write.operation_id, "receipt": receipt,
                                       "node": self.node.as_ref()})
@@ -182,7 +182,7 @@ fn application(node: Arc<str>) -> Result<Arc<dyn Application>> {
 }
 
 fn main() -> Result<()> {
-    cellar::cli_output::Output::new(cellar::cli_output::Format::Text).line(format_args!(
+    cellule::cli_output::Output::new(cellule::cli_output::Format::Text).line(format_args!(
         "{}",
         serde_json::json!({"event": "fault_receipt_protocol", "version": 1})
     ))?;

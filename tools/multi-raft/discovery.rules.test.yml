@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 rule_files: [discovery.rules.yml]
 evaluation_interval: 15s
 tests:
@@ -6,239 +6,239 @@ tests:
   # Brief recovery resets the timer. Stale or inactive observers have separate alerts.
   - interval: 15s
     input_series:
-      - series: 'cellar_raft_discovery_eligible_peers{instance="partial"}'
+      - series: 'cellule_raft_discovery_eligible_peers{instance="partial"}'
         values: '125x40'
-      - series: 'cellar_raft_discovery_observed_peers{instance="partial"}'
+      - series: 'cellule_raft_discovery_observed_peers{instance="partial"}'
         values: '122x10 125 122x12 125 122x14'
-      - series: 'cellar_raft_discovery_trust_fresh{instance="partial"}'
+      - series: 'cellule_raft_discovery_trust_fresh{instance="partial"}'
         values: '1x37 0 1x1'
-      - series: 'cellar_raft_discovery_active{instance="partial"}'
+      - series: 'cellule_raft_discovery_active{instance="partial"}'
         values: '1x39 0'
-      - series: 'cellar_raft_discovery_recent_exchange{instance="partial"}'
+      - series: 'cellule_raft_discovery_recent_exchange{instance="partial"}'
         values: '1x38 0 1'
-      - series: 'cellar_raft_discovery_eligible_peers{instance="paused"}'
+      - series: 'cellule_raft_discovery_eligible_peers{instance="paused"}'
         values: '125x38'
-      - series: 'cellar_raft_discovery_observed_peers{instance="paused"}'
+      - series: 'cellule_raft_discovery_observed_peers{instance="paused"}'
         values: '0x38'
-      - series: 'cellar_raft_discovery_trust_fresh{instance="paused"}'
+      - series: 'cellule_raft_discovery_trust_fresh{instance="paused"}'
         values: '1x38'
-      - series: 'cellar_raft_discovery_active{instance="paused"}'
+      - series: 'cellule_raft_discovery_active{instance="paused"}'
         values: '1x38'
-      - series: 'cellar_raft_discovery_recent_exchange{instance="paused"}'
+      - series: 'cellule_raft_discovery_recent_exchange{instance="paused"}'
         values: '1x38'
-      - series: 'cellar_raft_discovery_targeted_only{instance="paused"}'
+      - series: 'cellule_raft_discovery_targeted_only{instance="paused"}'
         values: '1x38'
     alert_rule_test:
-      - alertname: CellarDiscoveryCoverageGap
+      - alertname: CelluleDiscoveryCoverageGap
         eval_time: 5m45s
         exp_alerts: []
-      - alertname: CellarDiscoveryCoverageGap
+      - alertname: CelluleDiscoveryCoverageGap
         eval_time: 6m
         exp_alerts:
           - exp_labels: {instance: partial, severity: warning}
             exp_annotations:
               summary: 3 local peers unobserved. Check published generations and verify endpoints directly.
-      - alertname: CellarDiscoveryCoverageGap
+      - alertname: CelluleDiscoveryCoverageGap
         eval_time: 6m15s
         exp_alerts: []
-      - alertname: CellarDiscoveryCoverageGap
+      - alertname: CelluleDiscoveryCoverageGap
         eval_time: 9m15s
         exp_alerts: []
-      - alertname: CellarDiscoveryCoverageGap
+      - alertname: CelluleDiscoveryCoverageGap
         eval_time: 9m30s
         exp_alerts: []
     promql_expr_test:
-      - expr: ALERTS{alertname="CellarDiscoveryCoverageGap"}
+      - expr: ALERTS{alertname="CelluleDiscoveryCoverageGap"}
         eval_time: 9m45s
         exp_samples: []
-      - expr: ALERTS{alertname="CellarDiscoveryCoverageGap"}
+      - expr: ALERTS{alertname="CelluleDiscoveryCoverageGap"}
         eval_time: 10m
         exp_samples: []
   - interval: 15s
     input_series:
-      - series: 'cellar_raft_discovery_targeted_only{instance="paused"}'
+      - series: 'cellule_raft_discovery_targeted_only{instance="paused"}'
         values: '1x10'
-      - series: 'cellar_raft_discovery_trust_fresh{instance="paused"}'
+      - series: 'cellule_raft_discovery_trust_fresh{instance="paused"}'
         values: '1x5 0x4'
-      - series: 'cellar_raft_discovery_active{instance="paused"}'
+      - series: 'cellule_raft_discovery_active{instance="paused"}'
         values: '0x10'
-      - series: 'cellar_raft_discovery_eligible_peers{instance="paused"}'
+      - series: 'cellule_raft_discovery_eligible_peers{instance="paused"}'
         values: '999x10'
     alert_rule_test:
-      - alertname: CellarDiscoveryFallback
+      - alertname: CelluleDiscoveryFallback
         eval_time: 1m
         exp_alerts: []
-      - alertname: CellarDiscoveryTrustStale
+      - alertname: CelluleDiscoveryTrustStale
         eval_time: 2m
         exp_alerts:
           - exp_labels: {instance: paused, severity: critical}
             exp_annotations: {summary: Check catalog access and local boot authorization.}
   - interval: 15s
     input_series:
-      - series: 'up{job="cellar-raft-discovery",instance="a"}'
+      - series: 'up{job="cellule-raft-discovery",instance="a"}'
         values: '1x10'
-      - series: 'cellar_raft_discovery_trust_fresh{job="cellar-raft-discovery",instance="a"}'
+      - series: 'cellule_raft_discovery_trust_fresh{job="cellule-raft-discovery",instance="a"}'
         values: '1x4 0 1x4'
-      - series: 'cellar_raft_discovery_active{job="cellar-raft-discovery",instance="a"}'
+      - series: 'cellule_raft_discovery_active{job="cellule-raft-discovery",instance="a"}'
         values: '0x5 1x4'
-      - series: 'cellar_raft_discovery_eligible_peers{job="cellar-raft-discovery",instance="a"}'
+      - series: 'cellule_raft_discovery_eligible_peers{job="cellule-raft-discovery",instance="a"}'
         values: '999x10'
-      - series: 'cellar_raft_discovery_recent_exchange{job="cellar-raft-discovery",instance="a"}'
+      - series: 'cellule_raft_discovery_recent_exchange{job="cellule-raft-discovery",instance="a"}'
         values: '0x5 1x4'
-      - series: 'cellar_raft_discovery_renewals_total{job="cellar-raft-discovery",instance="a"}'
+      - series: 'cellule_raft_discovery_renewals_total{job="cellule-raft-discovery",instance="a"}'
         values: '0 1 2 3 3x6'
     alert_rule_test:
-      - alertname: CellarDiscoveryFallback
+      - alertname: CelluleDiscoveryFallback
         eval_time: 45s
         exp_alerts: []
-      - alertname: CellarDiscoveryFallback
+      - alertname: CelluleDiscoveryFallback
         eval_time: 1m
         exp_alerts:
-          - exp_labels: {job: cellar-raft-discovery, instance: a, severity: warning}
+          - exp_labels: {job: cellule-raft-discovery, instance: a, severity: warning}
             exp_annotations: {summary: Check credentials and listener reachability. Verify each quorum separately.}
-      - alertname: CellarDiscoveryTrustStale
+      - alertname: CelluleDiscoveryTrustStale
         eval_time: 1m15s
         exp_alerts:
-          - exp_labels: {job: cellar-raft-discovery, instance: a, severity: critical}
+          - exp_labels: {job: cellule-raft-discovery, instance: a, severity: critical}
             exp_annotations: {summary: Check catalog access and local boot authorization.}
-      - alertname: CellarDiscoveryTrustStale
+      - alertname: CelluleDiscoveryTrustStale
         eval_time: 1m45s
         exp_alerts: []
-      - alertname: CellarDiscoveryFallback
+      - alertname: CelluleDiscoveryFallback
         eval_time: 1m45s
         exp_alerts: []
-      - alertname: CellarDiscoveryMissing
+      - alertname: CelluleDiscoveryMissing
         eval_time: 1m45s
         exp_alerts: []
-      - alertname: CellarDiscoveryRenewalPressure
+      - alertname: CelluleDiscoveryRenewalPressure
         eval_time: 1m
         exp_alerts:
-          - exp_labels: {job: cellar-raft-discovery, instance: a, severity: warning}
+          - exp_labels: {job: cellule-raft-discovery, instance: a, severity: warning}
             exp_annotations: {summary: Inspect certificate rollout and repeated discovery restarts.}
   - interval: 15s
     input_series:
-      - series: 'up{job="cellar-raft-discovery",instance="missing"}'
+      - series: 'up{job="cellule-raft-discovery",instance="missing"}'
         values: '1x6'
-      - series: 'up{job="cellar-raft-discovery",instance="offline"}'
+      - series: 'up{job="cellule-raft-discovery",instance="offline"}'
         values: '0x6'
-      - series: 'cellar_raft_discovery_eligible_peers{instance="solo"}'
+      - series: 'cellule_raft_discovery_eligible_peers{instance="solo"}'
         values: '0x6'
-      - series: 'cellar_raft_discovery_active{instance="solo"}'
+      - series: 'cellule_raft_discovery_active{instance="solo"}'
         values: '0x6'
-      - series: 'cellar_raft_discovery_trust_fresh{instance="solo"}'
+      - series: 'cellule_raft_discovery_trust_fresh{instance="solo"}'
         values: '1x6'
     alert_rule_test:
-      - alertname: CellarDiscoveryMissing
+      - alertname: CelluleDiscoveryMissing
         eval_time: 1m
         exp_alerts:
-          - exp_labels: {job: cellar-raft-discovery, instance: missing, severity: warning}
+          - exp_labels: {job: cellule-raft-discovery, instance: missing, severity: warning}
             exp_annotations: {summary: Check the observer endpoint and metadata read grant.}
-          - exp_labels: {job: cellar-raft-discovery, instance: offline, severity: warning}
+          - exp_labels: {job: cellule-raft-discovery, instance: offline, severity: warning}
             exp_annotations: {summary: Check the observer endpoint and metadata read grant.}
-      - alertname: CellarDiscoveryFallback
+      - alertname: CelluleDiscoveryFallback
         eval_time: 1m
         exp_alerts: []
   - interval: 15s
     input_series:
-      - series: 'up{job="cellar-raft-status"}'
+      - series: 'up{job="cellule-raft-status"}'
         values: '1x45 0x6'
-      - series: 'cellar_raft_automation_held{job="cellar-raft-status"}'
+      - series: 'cellule_raft_automation_held{job="cellule-raft-status"}'
         values: '1x43 0x8'
-      - series: 'cellar_raft_automation_review_pending{job="cellar-raft-status"}'
+      - series: 'cellule_raft_automation_review_pending{job="cellule-raft-status"}'
         values: '1x1 0x50'
     alert_rule_test:
-      - alertname: CellarAutomationReviewRequired
+      - alertname: CelluleAutomationReviewRequired
         eval_time: 15s
         exp_alerts:
-          - exp_labels: {job: cellar-raft-status, severity: critical}
+          - exp_labels: {job: cellule-raft-status, severity: critical}
             exp_annotations: {summary: Investigate overlapping failures and check each affected quorum before review.}
-      - alertname: CellarAutomationReviewRequired
+      - alertname: CelluleAutomationReviewRequired
         eval_time: 30s
         exp_alerts: []
-      - alertname: CellarAutomationStillHeld
+      - alertname: CelluleAutomationStillHeld
         eval_time: 10m15s
         exp_alerts: []
-      - alertname: CellarAutomationStillHeld
+      - alertname: CelluleAutomationStillHeld
         eval_time: 10m30s
         exp_alerts:
-          - exp_labels: {job: cellar-raft-status, severity: warning}
+          - exp_labels: {job: cellule-raft-status, severity: warning}
             exp_annotations: {summary: Check outstanding disruptions and direct peer coverage after review.}
-      - alertname: CellarAutomationStillHeld
+      - alertname: CelluleAutomationStillHeld
         eval_time: 11m
         exp_alerts: []
-      - alertname: CellarAutomationStatusMissing
+      - alertname: CelluleAutomationStatusMissing
         eval_time: 12m30s
         exp_alerts:
-          - exp_labels: {job: cellar-raft-status, severity: warning}
+          - exp_labels: {job: cellule-raft-status, severity: warning}
             exp_annotations: {summary: Check management access and catalog availability.}
   - interval: 15s
     input_series:
-      - series: 'cellar_raft_discovery_trust_fresh{instance="a"}'
+      - series: 'cellule_raft_discovery_trust_fresh{instance="a"}'
         values: '1x50'
-      - series: 'cellar_raft_discovery_rollout_participants{instance="a"}'
+      - series: 'cellule_raft_discovery_rollout_participants{instance="a"}'
         values: '1000x50'
-      - series: 'cellar_raft_discovery_rollout_overlap_ready{instance="a"}'
+      - series: 'cellule_raft_discovery_rollout_overlap_ready{instance="a"}'
         values: '1000x50'
-      - series: 'cellar_raft_discovery_rollout_leaves_ready{instance="a"}'
+      - series: 'cellule_raft_discovery_rollout_leaves_ready{instance="a"}'
         values: '999x43 1000x6'
-      - series: 'cellar_raft_discovery_rollout_retired{instance="a"}'
+      - series: 'cellule_raft_discovery_rollout_retired{instance="a"}'
         values: '0x44 1000x5'
-      - series: 'cellar_raft_discovery_renewals_total{instance="a"}'
+      - series: 'cellule_raft_discovery_renewals_total{instance="a"}'
         values: '0 1 2 3x47'
-      - series: 'cellar_raft_discovery_rollout_steps_total{instance="a"}'
+      - series: 'cellule_raft_discovery_rollout_steps_total{instance="a"}'
         values: '0 1 2 3x47'
-      - series: 'cellar_raft_discovery_renewals_total{instance="manual"}'
+      - series: 'cellule_raft_discovery_renewals_total{instance="manual"}'
         values: '0 1 2 3x47'
-      - series: 'cellar_raft_discovery_automatic_renewals_total{instance="manual"}'
+      - series: 'cellule_raft_discovery_automatic_renewals_total{instance="manual"}'
         values: '0x50'
-      - series: 'cellar_raft_discovery_automatic_renewals_total{instance="fault"}'
+      - series: 'cellule_raft_discovery_automatic_renewals_total{instance="fault"}'
         values: '0x4 1 2 3x43'
     alert_rule_test:
-      - alertname: CellarDiscoveryRenewalPressure
+      - alertname: CelluleDiscoveryRenewalPressure
         eval_time: 1m
         exp_alerts: []
-      - alertname: CellarDiscoveryRenewalPressure
+      - alertname: CelluleDiscoveryRenewalPressure
         eval_time: 2m
         exp_alerts:
           - exp_labels: {instance: fault, severity: warning}
             exp_annotations: {summary: Inspect certificate rollout and repeated discovery restarts.}
-      - alertname: CellarDiscoveryRolloutStalled
+      - alertname: CelluleDiscoveryRolloutStalled
         eval_time: 10m30s
         exp_alerts:
           - exp_labels: {instance: a, severity: warning}
             exp_annotations: {summary: "Check lagging boots, renewal limits and active disruptions before retiring roots."}
-      - alertname: CellarDiscoveryRolloutStalled
+      - alertname: CelluleDiscoveryRolloutStalled
         eval_time: 11m
         exp_alerts: []
   - interval: 15s
     input_series:
-      - series: 'cellar_raft_discovery_revoked{instance="a"}'
+      - series: 'cellule_raft_discovery_revoked{instance="a"}'
         values: '0 1 0'
     alert_rule_test:
-      - alertname: CellarDiscoveryCertificateRevoked
+      - alertname: CelluleDiscoveryCertificateRevoked
         eval_time: 15s
         exp_alerts:
           - exp_labels: {severity: warning, instance: a}
             exp_annotations:
               summary: Replace the denied discovery leaf and verify peer traffic.
-      - alertname: CellarDiscoveryCertificateRevoked
+      - alertname: CelluleDiscoveryCertificateRevoked
         eval_time: 30s
         exp_alerts: []
   - interval: 15s
     input_series:
-      - series: 'cellar_raft_discovery_dropped_frames_total{instance="startup"}'
+      - series: 'cellule_raft_discovery_dropped_frames_total{instance="startup"}'
         values: '0 5000x15'
-      - series: 'cellar_raft_discovery_dropped_frames_total{instance="full"}'
+      - series: 'cellule_raft_discovery_dropped_frames_total{instance="full"}'
         values: '0+30x10 300x6'
-      - series: 'cellar_raft_discovery_failed_connections_total{instance="offline"}'
+      - series: 'cellule_raft_discovery_failed_connections_total{instance="offline"}'
         values: '0+30x10 300x6'
-      - series: 'cellar_raft_discovery_rejected_frames_total{instance="invalid"}'
+      - series: 'cellule_raft_discovery_rejected_frames_total{instance="invalid"}'
         values: '0+30x10 300x6'
     alert_rule_test:
-      - alertname: CellarDiscoveryTransportPressure
+      - alertname: CelluleDiscoveryTransportPressure
         eval_time: 2m
         exp_alerts: []
-      - alertname: CellarDiscoveryTransportPressure
+      - alertname: CelluleDiscoveryTransportPressure
         eval_time: 2m30s
         exp_alerts:
           - exp_labels: {instance: full, severity: warning}
@@ -248,6 +248,6 @@ tests:
             exp_annotations: *pressure
           - exp_labels: {instance: invalid, severity: warning}
             exp_annotations: *pressure
-      - alertname: CellarDiscoveryTransportPressure
+      - alertname: CelluleDiscoveryTransportPressure
         eval_time: 4m
         exp_alerts: []

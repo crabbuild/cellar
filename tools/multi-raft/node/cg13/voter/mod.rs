@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! One voter slot hosting every group whose roster names it, behind an
 //! authenticated `/control` endpoint. Generation 0 hosts source groups;
@@ -12,8 +12,8 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use cellar::peer_auth::PeerAuth;
-use cellar_logic::consensus::ReplicaIdentity;
+use cellule::peer_auth::PeerAuth;
+use cellule_logic::consensus::ReplicaIdentity;
 use raft::Storage as _;
 use serde::Deserialize;
 use std::sync::{atomic::Ordering, Mutex, RwLock};
@@ -326,9 +326,9 @@ fn route(
     generation: usize,
     hosted: &Hosted,
     schema: [u8; 32],
-) -> Result<cellar::raft::verification::GroupRoute<GroupHistory>> {
+) -> Result<cellule::raft::verification::GroupRoute<GroupHistory>> {
     let index = index_of(config, &hosted.history).context("unplanned hosted group")?;
-    Ok(cellar::raft::verification::GroupRoute {
+    Ok(cellule::raft::verification::GroupRoute {
         scope: hosted.history,
         schema_digest: schema,
         revision: 1,
@@ -741,17 +741,17 @@ fn digest16(domain: &[u8], value: &[u8]) -> [u8; 16] {
 fn tls() -> Result<RaftTls> {
     Ok(RaftTls::new(
         vec![
-            include_bytes!("../../../../../crates/cellar/transport/tcp/fixtures/ca.der")
+            include_bytes!("../../../../../crates/cellule/transport/tcp/fixtures/ca.der")
                 .to_vec()
                 .into(),
         ],
         vec![
-            include_bytes!("../../../../../crates/cellar/transport/tcp/fixtures/server.der")
+            include_bytes!("../../../../../crates/cellule/transport/tcp/fixtures/server.der")
                 .to_vec()
                 .into(),
         ],
         rustls::pki_types::PrivatePkcs8KeyDer::from(
-            include_bytes!("../../../../../crates/cellar/transport/tcp/fixtures/key.der").to_vec(),
+            include_bytes!("../../../../../crates/cellule/transport/tcp/fixtures/key.der").to_vec(),
         )
         .into(),
     )?)

@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! One Rust HTTP process per business cell, controlled by the Rust SDK.
 
 use anyhow::{bail, Result};
-use cellar::sdk::{
+use cellule::sdk::{
     containers::{ExecOptions, StartOptions},
     http::{OutboundRequest, Redirect, Response},
     Application, Cell, Context, HandlerFuture, Host, Invocation, Output, Registry,

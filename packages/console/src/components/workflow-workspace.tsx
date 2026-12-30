@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import {
   useEffect,
@@ -154,7 +154,7 @@ const controls: Record<
     icon: RotateCcw,
     fits: () => true,
     description:
-      "The instance starts again from its first step, with the same parameters. Steps that already ran will run again, with their effects outside Cellar.",
+      "The instance starts again from its first step, with the same parameters. Steps that already ran will run again, with their effects outside Cellule.",
     done: "The instance started again",
   },
   terminate: {
@@ -616,7 +616,7 @@ function Instances({
       <CardHeader>
         <CardTitle>Instances</CardTitle>
         <CardDescription>
-          The instances that Cellar still keeps. Each step of the list asks up
+          The instances that Cellule still keeps. Each step of the list asks up
           to 20 workflow cells of this application, and starts the ones that are
           not running.
         </CardDescription>
@@ -742,7 +742,7 @@ function Instances({
                 description={
                   list.hasNextPage
                     ? "The cells asked so far belong to other workflows of this application. Load more to go on."
-                    : "This workflow has no instance that Cellar still keeps."
+                    : "This workflow has no instance that Cellule still keeps."
                 }
                 unread={warnings}
               />

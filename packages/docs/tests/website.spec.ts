@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 import { readFileSync } from "node:fs";
 import { test, expect, type Page } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
@@ -60,7 +60,7 @@ test("the quickstart keeps the theme selected on the homepage", async ({
   );
 });
 
-test("homepage links the Cellar runtime to its guides and routing demo", async ({
+test("homepage links the Cellule runtime to its guides and routing demo", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
@@ -68,7 +68,7 @@ test("homepage links the Cellar runtime to its guides and routing demo", async (
   const search = page.getByRole("button", { name: "Search docs" });
   await expect(search).toBeEnabled();
   const network = page.getByRole("navigation", {
-    name: "Explore Cellar architecture",
+    name: "Explore Cellule architecture",
   });
   const hub = network.getByRole("link", { name: "Try routing requests" });
   const center = await hub.boundingBox();
@@ -114,7 +114,7 @@ test("hero guides mirror each other around the stack on both layouts", async ({
 }) => {
   await page.goto("/");
   const network = page.getByRole("navigation", {
-    name: "Explore Cellar architecture",
+    name: "Explore Cellule architecture",
   });
   for (const width of [390, 840, 841, 1440]) {
     await page.setViewportSize({ width, height: 900 });
@@ -149,7 +149,7 @@ test("hero guides highlight one wire and explain the focused primitive", async (
   const tab = tabKey(browserName);
   await page.goto("/");
   const map = page.getByRole("navigation", {
-    name: "Explore Cellar architecture",
+    name: "Explore Cellule architecture",
   });
   const link = map.getByRole("link", { name: "HTTP", exact: true });
   const hubLink = map.getByRole("link", { name: "Try routing requests" });
@@ -323,13 +323,18 @@ test("jump between homepage sections from the phone menu", async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 800 });
   await page.goto("/#handlers");
   await expect(page.locator("#handlers h2")).toBeInViewport();
-  await page.getByRole("button", { name: "Navigation" }).click();
+  // Retrying a click during hydration can scroll the sticky button to the
+  // bottom of the viewport and change the position saved for Back.
+  const menu = page.getByRole("button", { name: "Navigation" });
+  await expect(menu).toBeInViewport();
+  await menu.click({ scroll: "none" });
   const index = page.getByRole("navigation", { name: "On this page" });
   await index.getByRole("link", { name: "Durability" }).click();
   await expect(page.getByRole("dialog")).toBeHidden();
   await expect(page).toHaveURL(/\/#durability$/);
   await expect(page.locator("#durability h2")).toBeInViewport();
   await page.goBack();
+  await expect(page).toHaveURL(/\/#handlers$/);
   await expect(page.locator("#handlers h2")).toBeInViewport();
 });
 
@@ -561,7 +566,7 @@ test("flow failure branches and direct step links", async ({ page }) => {
   await expect(page.locator("#step-2")).toHaveAttribute("aria-pressed", "true");
   await page.getByText("Failure path", { exact: true }).click();
   await expect(page.locator(".step-description")).toContainText(
-    "Cellar does not report success without proof",
+    "Cellule does not report success without proof",
   );
   await page.getByText("Normal path").click();
   await page.getByRole("button", { name: "Next", exact: true }).click();
@@ -871,7 +876,7 @@ test("mobile navigation and search fallback", async ({ page }) => {
   await page.getByRole("button", { name: "Search docs" }).click();
   await page.getByText("Browse the directory").click();
   await expect(page.getByRole("dialog")).toBeHidden();
-  await expect(page.locator("h1")).toHaveText("Cellar documentation");
+  await expect(page.locator("h1")).toHaveText("Cellule documentation");
   await expect(page.locator(".directory")).toBeVisible();
   await expect(page).toHaveURL(/\/docs\/#all-pages$/);
 });
@@ -1108,7 +1113,7 @@ test("find a command inside a reference section and follow the result", async ({
   );
   await search.press("Escape");
   await expect(links.nth(1)).toBeVisible();
-  await search.fill("CELLAR SQL EXECUTE");
+  await search.fill("CELLULE SQL EXECUTE");
   await expect(links).toHaveCount(1);
   await expect(links).toHaveAttribute(
     "href",
@@ -1163,7 +1168,7 @@ test("filter the SDK index and expand a long reference table", async ({
   await expect(group.locator("li:visible").first()).toContainText(
     "container_provider_authority",
   );
-  await group.getByRole("searchbox").fill("no_matching_cellar_symbol");
+  await group.getByRole("searchbox").fill("no_matching_cellule_symbol");
   await expect(group.locator("output")).toHaveText("0 matches");
   await group.getByRole("searchbox").clear();
   await expect(group.locator("li:visible").first()).toBeVisible();
@@ -1551,7 +1556,7 @@ test("keep the current reference in view without scrolling the article", async (
   await expect(current).toBeInViewport({ ratio: 1 });
   await expect(page.locator("h1")).toBeInViewport();
   await expect(page.locator(".primary [aria-current]")).toHaveText("Reference");
-  const group = sidebar.locator("summary").filter({ hasText: "cellar-admin" });
+  const group = sidebar.locator("summary").filter({ hasText: "cellule-admin" });
   await group.click();
   await expect(sidebar.locator("details[open]")).toHaveCount(2);
   await expect(current).toBeVisible();
@@ -1615,7 +1620,7 @@ test("trace independent groups, leadership and publication on a phone", async ({
   await expect(path).toContainText("Server A");
   await expect(map.getByRole("link", { name: "Receipt" })).toHaveAttribute(
     "href",
-    /\/blob\/[a-f0-9]{40}\/crates\/cellar-logic\/raft_command.rs#L\d+-L\d+$/,
+    /\/blob\/[a-f0-9]{40}\/crates\/cellule-logic\/raft_command.rs#L\d+-L\d+$/,
   );
 });
 
@@ -1812,7 +1817,7 @@ test("the language choice follows the cart, primitives and restart commands", as
   await start.getByRole("combobox", { name: "Language Rust" }).click();
   await page.getByRole("option", { name: "JavaScript", exact: true }).click();
   await expect(start.locator("code").first()).toContainText(
-    "CELLAR_NODE_ENTRY",
+    "CELLULE_NODE_ENTRY",
   );
   await tasks.getByRole("button", { name: "Streaming" }).click();
   await page.reload();
@@ -1859,7 +1864,7 @@ test("the code language preference follows navigation, reloads and deep links", 
   await expect(preference).toHaveText("JavaScript");
   await page.reload();
   await expect(page.locator("#quickstart-counter code").first()).toContainText(
-    "CELLAR_NODE_ENTRY",
+    "CELLULE_NODE_ENTRY",
   );
   await page.goto("/docs/primitives/cells/#example-code-2");
   await expect(first).toHaveAttribute("id", "example-code-4");
@@ -1943,7 +1948,7 @@ test("language selection works when browser storage is unavailable", async ({
         name: string,
         value?: string,
       ) {
-        if (name === "cellar.code-language")
+        if (name === "cellule.code-language")
           throw new Error("Storage is disabled");
         return Reflect.apply(original, this, [name, value]);
       };
@@ -2071,7 +2076,7 @@ test("a reference drawing can step, switch to text and open the implementation",
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto("/docs/reference/crates/cellar-guest/");
+  await page.goto("/docs/reference/crates/cellule-guest/");
   const drawing = page.locator("#walkthrough .diagram");
   await expect(drawing.locator("img")).toBeVisible();
   await drawing.locator("[data-hop]").last().click();

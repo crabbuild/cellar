@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use crate::support;
 use anyhow::Result;
-use cellar::sdk::{
+use cellule::sdk::{
     blob::{GetOptions, GetResult, WriteOptions},
     Context, Output, Request,
 };

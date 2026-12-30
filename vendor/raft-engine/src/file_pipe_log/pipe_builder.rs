@@ -1,5 +1,5 @@
 // Copyright (c) 2017-present, PingCAP, Inc. Licensed under Apache-2.0.
-// Modified for Cellar: inject directory scans and exclusive lock ownership.
+// Modified for Cellule: inject directory scans and exclusive lock ownership.
 
 //! Helper types to recover in-memory states from log files.
 
@@ -410,7 +410,7 @@ impl<F: FileSystem> DualPipesBuilder<F> {
                 let file_count = chunk.len();
                 for (i, f) in chunk.iter_mut().enumerate() {
                     let is_last_file = index == chunk_count - 1 && i == file_count - 1;
-                    // Cellar patch: only the newest file can still hold
+                    // Cellule patch: only the newest file can still hold
                     // preallocated zeros; older files were truncated to their
                     // records before the next one was created.
                     let preallocated = is_last_file
@@ -422,7 +422,7 @@ impl<F: FileSystem> DualPipesBuilder<F> {
                             if preallocated
                                 && is_zero_from(file_system.as_ref(), &f.handle, 0)? =>
                         {
-                            // Cellar patch: created from zeros and never
+                            // Cellule patch: created from zeros and never
                             // written. Start it again, durably, before any
                             // later open can find it half written.
                             f.format = LogFileFormat::new(format_version, 0);
@@ -507,7 +507,7 @@ impl<F: FileSystem> DualPipesBuilder<F> {
                                         reader.valid_offset(),
                                     )? =>
                             {
-                                // Cellar patch: the rest of the preallocated
+                                // Cellule patch: the rest of the preallocated
                                 // file was never written.
                                 f.handle.truncate(reader.valid_offset())?;
                                 f.handle.sync()?;
@@ -660,7 +660,7 @@ impl<F: FileSystem> DualPipesBuilder<F> {
     }
 }
 
-/// Whether every byte of the file from `offset` to its end is zero (Cellar
+/// Whether every byte of the file from `offset` to its end is zero (Cellule
 /// patch).
 fn is_zero_from<F: FileSystem>(
     system: &F,

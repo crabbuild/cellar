@@ -1,6 +1,6 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-"""CG-13 unmanaged scenario drivers over the cellar-perf-cell-group `cg13` roles.
+"""CG-13 unmanaged scenario drivers over the cellule-perf-cell-group `cg13` roles.
 
 A platform launches voters and one-shot operators and erases disks; the same
 flow runs on Docker for campaign evidence and on native processes for
@@ -244,7 +244,7 @@ class Scenario:
         self.key, public = fence_key(self.private)
         self.config = {
             'rooted': self.cohort['image_mode'] == 'extents', 'endpoint': platform.endpoint,
-            'bucket': 'cellar-cg13', 'prefix': 'cellar-cg13-' + self.scenario['owner'],
+            'bucket': 'cellule-cg13', 'prefix': 'cellule-cg13-' + self.scenario['owner'],
             'access': secrets.token_hex(10), 'secret': secrets.token_hex(32), 'token': secrets.token_hex(32),
             'peers': [[{'host': platform.host(generation, slot), 'disk': list(secrets.token_bytes(16)),
                         'process': list(secrets.token_bytes(16))} for slot in range(self.cohort['nodes'])]

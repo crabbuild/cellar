@@ -6,7 +6,7 @@ The exact replica policy and disk placement determine what failures the deployme
 
 ## Follow a write
 
-SQLite commits locally. Cellar captures the changes in LTX and tracks the required log position.
+SQLite commits locally. Cellule captures the changes in LTX and tracks the required log position.
 
 ```diagram
 fleet-proof
@@ -45,10 +45,10 @@ The [fencing check](https://cellule.dev/docs/durability/fleet/#example-code-1) s
 
 ## Compare both paths on one machine
 
-The [public process acceptance test](../../../../crates/cellar/tests/native_cell_groups_public.rs) runs the same native counter contract once with Bucket and once with Fleet. Use cargo-nextest and the checked-in Rust toolchain.
+The [public process acceptance test](../../../../crates/cellule/tests/native_cell_groups_public.rs) runs the same native counter contract once with Bucket and once with Fleet. Use cargo-nextest and the checked-in Rust toolchain.
 
 ```sh
-cargo nextest run --locked -p cellar-main \
+cargo nextest run --locked -p cellule \
   --test native_cell_groups_public \
   -E 'test(=feature_off_fleet_contract_unchanged)' \
   --test-threads=1
@@ -60,7 +60,7 @@ For a larger test, follow the setup for [the distributed fleet](../../../../exam
 import json
 from pathlib import Path
 
-root = Path(".cellar/fleet-example")
+root = Path(".cellule/fleet-example")
 report = json.loads((root / "results.json").read_text())
 assert report["completed"], "run did not complete"
 assert not report["failures"], report["failures"]

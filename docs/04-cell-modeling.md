@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Model your cells
 
@@ -67,7 +67,7 @@ let cell = context.namespace("ACCOUNTS")?.get_by_name(&entity);
 You can rename a binding at any time. `COUNTERS` is only what your code calls the
 namespace.
 
-When no natural name exists, let Cellar create an ID and store it:
+When no natural name exists, let Cellule create an ID and store it:
 
 ```rust
 let carts = context.namespace("CARTS")?;
@@ -80,7 +80,7 @@ let cart = carts.get(&carts.id_from_string(&id)?)?;
 ## Split a hot cell
 
 A cell has one owner, so more nodes do not make a busy cell faster. When too many
-requests wait, its callers get a 503 reply with `x-cellar-overload: cell`. Change the
+requests wait, its callers get a 503 reply with `x-cellule-overload: cell`. Change the
 model instead:
 
 | The cell is busy because | Split it like this | What you give up |
@@ -125,7 +125,7 @@ sequenceDiagram
 - **A timeout is not a "no".** Ask again with the same ID before you compensate.
 - **Others see the steps in between.** Give them a name in your model, such as
   `reserved`, instead of hiding them.
-- **Cellar does not publish your changes.** If a search index or a report needs them,
+- **Cellule does not publish your changes.** If a search index or a report needs them,
   emit an event in the same transaction as the change.
 
 Next: [write a cell and learn what outlives a call](05-sdk-and-lifetimes.md).

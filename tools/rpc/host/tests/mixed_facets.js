@@ -1,10 +1,10 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 function reply(ctx, value) {
   return { status: 200, headers: [], body: ctx._encode(JSON.stringify(value)) };
 }
 
-var CellarApp = {
+var CelluleApp = {
   async fetch(request, ctx) {
     try {
       const name = request.url.split("/").pop() || "alice";

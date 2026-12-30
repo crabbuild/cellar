@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Release checklist template
 
@@ -25,7 +25,7 @@ or **open**, and link the proof. A green build is not proof that data survives a
 | Business rules, repeated commands and permissions | Open | |
 | The package in production is the one that you tested | Open | |
 | Old and new versions work together, and rollback works | Open | |
-| `cellar diagnose` passes with the production credentials | Open | |
+| `cellule diagnose` passes with the production credentials | Open | |
 | Expected load, overload, and one node missing | Open | |
 | A node, a zone and the object store fail during writes | Open | |
 | Every acknowledged command is found after the failures | Open | |

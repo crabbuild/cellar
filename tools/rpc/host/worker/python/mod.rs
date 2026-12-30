@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Python handlers may suppress cancellation without retaining native authority.
 mod case;
@@ -10,7 +10,7 @@ pub use process::{child, finish, run as supervision, smoke as supervision_smoke}
 
 use crate::application::Composite;
 use anyhow::{ensure, Result};
-use cellar_python::PythonApplication;
+use cellule_python::PythonApplication;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;

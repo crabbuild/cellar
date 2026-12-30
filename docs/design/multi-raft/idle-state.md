@@ -1,10 +1,10 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Idle cells and groups
 
 Purpose: See what unused cells and groups cost, and park a quiet group until its next request.
 
-Status: **Experimental** · [Usage](../../23-cli-reference.md#manage-a-raft-fleet) · [Example](../../../crates/cellar/tests/native_cell_groups_hibernate.rs) · [Code](../../../crates/cellar/durability/raft/cell_groups/hibernate.rs)
+Status: **Experimental** · [Usage](../../23-cli-reference.md#manage-a-raft-fleet) · [Example](../../../crates/cellule/tests/native_cell_groups_hibernate.rs) · [Code](../../../crates/cellule/durability/raft/cell_groups/hibernate.rs)
 
 An idle cell costs only disk space. An idle [group](cell-groups.md) also keeps its three
 voters in touch, so that they notice a lost leader. You can **park** a quiet group: its
@@ -18,7 +18,7 @@ voters stop talking, keep all data on disk, and wake on the next request.
 | Disk | One image on every voter | Images and log on every voter | The same |
 | Next request | Opens the files | Opens the files | Elects a leader first |
 
-Parking is the only step that needs you. Cellar does not look for idle groups, and it
+Parking is the only step that needs you. Cellule does not look for idle groups, and it
 does not park one by itself.
 
 ## How a group parks and wakes
@@ -74,8 +74,8 @@ and keep it, because every later command needs the same values:
 
 ```sh
 openssl rand -hex 16    # a new ID
-export CELLAR_ADMIN_URL=https://console.internal.example CELLAR_ADMIN_TOKEN=...
-group() { cellar raft fleet group "$1" "$NAMESPACE" --plan park.json --fleet production --catalog-id "$CATALOG"; }
+export CELLULE_ADMIN_URL=https://console.internal.example CELLULE_ADMIN_TOKEN=...
+group() { cellule raft fleet group "$1" "$NAMESPACE" --plan park.json --fleet production --catalog-id "$CATALOG"; }
 group park
 group park-status
 group wake
@@ -143,8 +143,8 @@ These two ideas are proposals. No option turns them on.
 
 | Concern | Source |
 | --- | --- |
-| Park entry, certificate and per-voter record | [hibernate.rs](../../../crates/cellar/durability/raft/cell_groups/hibernate.rs), [park_certificate.rs](../../../crates/cellar/durability/raft/cell_groups/park_certificate.rs) |
-| Stopping timers, and what wakes a voter | [worker.rs](../../../crates/cellar/durability/raft/cell_groups/runtime/worker.rs), [deadlines.rs](../../../crates/cellar/durability/raft/cell_groups/runtime/deadlines.rs) |
-| Disruption slot | [managed_park.rs](../../../crates/cellar/durability/raft/fleet_catalog/managed_park.rs) |
-| Request, API route and command | [hibernation.rs](../../../crates/cellar/fleet/management/raft/hibernation.rs), [raft_park.rs](../../../crates/cellar-admin/raft_park.rs), [raft_cli](../../../crates/cellar/cli/raft_cli/options.rs) |
-| Closing idle SQLite files | [warm_writers.rs](../../../crates/cellar/durability/raft/host_sql/cell_groups/warm_writers.rs) |
+| Park entry, certificate and per-voter record | [hibernate.rs](../../../crates/cellule/durability/raft/cell_groups/hibernate.rs), [park_certificate.rs](../../../crates/cellule/durability/raft/cell_groups/park_certificate.rs) |
+| Stopping timers, and what wakes a voter | [worker.rs](../../../crates/cellule/durability/raft/cell_groups/runtime/worker.rs), [deadlines.rs](../../../crates/cellule/durability/raft/cell_groups/runtime/deadlines.rs) |
+| Disruption slot | [managed_park.rs](../../../crates/cellule/durability/raft/fleet_catalog/managed_park.rs) |
+| Request, API route and command | [hibernation.rs](../../../crates/cellule/fleet/management/raft/hibernation.rs), [raft_park.rs](../../../crates/cellule-admin/raft_park.rs), [raft_cli](../../../crates/cellule/cli/raft_cli/options.rs) |
+| Closing idle SQLite files | [warm_writers.rs](../../../crates/cellule/durability/raft/host_sql/cell_groups/warm_writers.rs) |

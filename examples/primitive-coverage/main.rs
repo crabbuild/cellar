@@ -1,13 +1,13 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! The representative application for CG-17 primitive coverage: an ordinary
 //! compiled daemon that serves the selected binding on every public path.
 //!
-//! Usage, with `CELLAR_PRIMITIVE_COVERAGE` naming the runner's configuration:
+//! Usage, with `CELLULE_PRIMITIVE_COVERAGE` naming the runner's configuration:
 //!
 //! ```text
-//! cellar-primitive-coverage provision PRIVATE_DIRECTORY
-//! cellar-primitive-coverage --data-dir DIR --listen ADDR --bucket s3://... [NODE OPTIONS]
+//! cellule-primitive-coverage provision PRIVATE_DIRECTORY
+//! cellule-primitive-coverage --data-dir DIR --listen ADDR --bucket s3://... [NODE OPTIONS]
 //! ```
 // The runner's configuration and private files live on the host filesystem.
 #![allow(clippy::disallowed_methods)]
@@ -30,12 +30,12 @@ mod storage_retry;
 mod streams;
 
 use anyhow::{Context as _, Result};
-use cellar::raft::hosting::{CatalogError, FleetCatalogError, HostRaft};
-use cellar::sdk::{
+use cellule::raft::hosting::{CatalogError, FleetCatalogError, HostRaft};
+use cellule::sdk::{
     containers::{ContainerAdapter, ContainerOutboundProtocol},
     ExecutionDomain, Host,
 };
-use cellar_primitive_coverage::{configuration, managed, queue, replacement, unmanaged};
+use cellule_primitive_coverage::{configuration, managed, queue, replacement, unmanaged};
 use configuration::{Config, Mode, Target, SCRIPT, VERSION};
 use std::{
     path::PathBuf,
@@ -64,7 +64,7 @@ fn main() -> Result<ExitCode> {
             let domain = ExecutionDomain::new(runtime.handle().clone());
             let result = domain
                 .run(Box::pin(
-                    cellar_primitive_coverage::queue_disaster::restore(
+                    cellule_primitive_coverage::queue_disaster::restore(
                         &config,
                         &domain,
                         &path.join("node"),
@@ -276,7 +276,7 @@ fn serve(config: Config) -> Result<()> {
     let bind = {
         let (config, domain, servers) = (config.clone(), domain.clone(), servers.clone());
         let handle = runtime.handle().clone();
-        move |service: cellar::sdk::consensus::RaftCells| async move {
+        move |service: cellule::sdk::consensus::RaftCells| async move {
             if let Some(effects) = &effects {
                 effects.install(&service)?;
             }
@@ -375,7 +375,7 @@ fn serve(config: Config) -> Result<()> {
         .filter(|d| d.replacement && config.mode == Mode::Unmanaged)
     {
         host = host.with_recovery_authority(Arc::new(
-            cellar::raft::hosting::CellGroupPermanentFenceAuthority::new(setup.public)?,
+            cellule::raft::hosting::CellGroupPermanentFenceAuthority::new(setup.public)?,
         ));
     }
     let result = host

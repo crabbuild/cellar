@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 // Independent closed-loop client. Abort on any ambiguous response, never
 // replay a write, and verify every counter transition after the phase.
@@ -75,14 +75,14 @@ func call(key, via int, write, audit bool, dataIn []byte) (int, time.Duration) {
 		panic(err)
 	}
 	if audit {
-		req.Header.Set("x-cellar-verify-payload", "sha256")
+		req.Header.Set("x-cellule-verify-payload", "sha256")
 	}
 	if primitive == "sql" {
 		mode := "sql"
 		if write && counts[key] == 0 {
 			mode = "sql-init"
 		}
-		req.Header.Set("x-cellar-primitive", mode)
+		req.Header.Set("x-cellule-primitive", mode)
 	}
 	t := time.Now()
 	res, err := client.Do(req)
@@ -98,7 +98,7 @@ func call(key, via int, write, audit bool, dataIn []byte) (int, time.Duration) {
 	var val Response
 	if res.StatusCode != 200 || json.Unmarshal(data, &val) != nil || val.PayloadBytes != 256 ||
 		(primitive == "sql" && val.Primitive != "sql") || (primitive == "kv" && val.Primitive != "") ||
-		val.Node != fmt.Sprintf("n%d", owner[key]+1) || val.Node != res.Header.Get("x-cellar-owner") ||
+		val.Node != fmt.Sprintf("n%d", owner[key]+1) || val.Node != res.Header.Get("x-cellule-owner") ||
 		(!write && val.Writes != counts[key]) ||
 		(audit && val.PayloadSHA256 != fmt.Sprintf("%x", sha256.Sum256(payloads[key]))) {
 		panic(fmt.Sprintf("key=%d expected n%d count %d via n%d status=%d body=%.300s", key, owner[key]+1, counts[key], via+1, res.StatusCode, data))

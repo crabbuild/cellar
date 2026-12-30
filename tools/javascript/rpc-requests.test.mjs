@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -10,7 +10,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 
 async function factory(name) {
   return (0, eval)(
-    `(${await readFile(new URL(`../../crates/cellar-javascript/runtime/${name}.js`, import.meta.url), "utf8")})`,
+    `(${await readFile(new URL(`../../crates/cellule-javascript/runtime/${name}.js`, import.meta.url), "utf8")})`,
   );
 }
 const [makeMessages, makeReadables, makeRequests] = await Promise.all(

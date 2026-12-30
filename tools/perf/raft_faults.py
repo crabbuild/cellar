@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Owned process-pause experiments and independent slow-follower evidence checks.
 
@@ -19,7 +19,7 @@ from raft_groups import profile_layout
 from raft_workload import Ledger, input_digest
 from raft_probe_http import ProbeTrace
 
-LABEL = 'io.cellar.mr14.run'
+LABEL = 'io.cellule.mr14.run'
 
 
 def owned_state(docker, node, run_id, *, allow_stopped=False):
@@ -34,7 +34,7 @@ def preflight_pause(docker, image, control_factory=None):
     """Prove freezer support before creating the workload network/store/nodes."""
     require(docker('info', '--format', '{{.OSType}}') == 'linux', 'process pause requires a Linux Docker engine')
     run_id = secrets.token_hex(12)
-    node = 'cellar-mr14-preflight-' + run_id
+    node = 'cellule-mr14-preflight-' + run_id
     control = control_factory(node, run_id) if control_factory else docker
     observed = {}
     created = False
