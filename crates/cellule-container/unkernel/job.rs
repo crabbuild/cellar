@@ -1,9 +1,8 @@
 // Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use super::{Run, Unkernel, MAX_BYTES};
-use crate::{values::field, Adapter, Cancelled, Limits, Operation, Validation};
+use crate::{Adapter, Cancelled, Limits, Operation, Validation};
 use anyhow::{ensure, Context as _, Result};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellule::sdk::web::AbortSignal;
 use cellule::sdk::{
     containers::{ExecOutput, FilePath},
@@ -691,10 +690,25 @@ impl Unkernel {
                     .await
                     .context("write job input")?;
             }
-            #[cfg(feature = "unkernel-wasmtime")]
-            let execute = job.io.execute(&session, context, command);
-            #[cfg(not(feature = "unkernel-wasmtime"))]
-            let execute = call(Operation::ExecOutput, command);
+            let execute = async {
+                match &self.host.config.runtime {
+                    #[cfg(feature = "unkernel-wasmtime")]
+                    super::Runtime::Wasmtime(_) => {
+                        job.io.execute(&session, context, &guest, command).await
+                    }
+                    #[cfg(feature = "unkernel")]
+                    super::Runtime::Node { .. } => {
+                        use crate::values::field;
+                        use base64::{engine::general_purpose::STANDARD, Engine as _};
+                        let out = call(Operation::ExecOutput, command).await?;
+                        Ok::<_, anyhow::Error>(ExecOutput {
+                            exit_code: out["exit_code"].as_i64().context("missing exit code")?,
+                            stdout: STANDARD.decode(field(&out, "stdout")?)?,
+                            stderr: STANDARD.decode(field(&out, "stderr")?)?,
+                        })
+                    }
+                }
+            };
             #[cfg(feature = "unkernel-wasmtime")]
             let out = if let Mode::Wasi(program) = &mode {
                 guest
@@ -718,7 +732,7 @@ impl Unkernel {
             #[cfg(not(feature = "unkernel-wasmtime"))]
             let out = execute.await?;
             #[cfg(feature = "unkernel-wasmtime")]
-            if mounted_disk && out["exit_code"] == 0 {
+            if mounted_disk && out.exit_code == 0 {
                 let flushed = call(
                     Operation::ExecOutput,
                     json!({"options":{"cmd":["sh","-ec","sync; umount /data"]},"max_bytes":4096}),
@@ -727,7 +741,7 @@ impl Unkernel {
                 ensure!(flushed["exit_code"] == 0, "kwdata sync or unmount failed");
             }
             #[cfg(feature = "unkernel-wasmtime")]
-            if job.input.as_ref().is_some_and(|i| i.writable) && out["exit_code"] == 0 {
+            if job.input.as_ref().is_some_and(|i| i.writable) && out.exit_code == 0 {
                 let flushed = call(
                     Operation::ExecOutput,
                     json!({"options":{"cmd":["sh","-ec","sync; umount /mnt/input"]},"max_bytes":4096}),
@@ -735,11 +749,7 @@ impl Unkernel {
                 .await?;
                 ensure!(flushed["exit_code"] == 0, "9P flush or detach failed");
             }
-            Ok::<_, anyhow::Error>(ExecOutput {
-                exit_code: out["exit_code"].as_i64().context("missing exit code")?,
-                stdout: STANDARD.decode(field(&out, "stdout")?)?,
-                stderr: STANDARD.decode(field(&out, "stderr")?)?,
-            })
+            Ok::<_, anyhow::Error>(out)
         };
         #[cfg(feature = "unkernel-wasmtime")]
         let execute = async {

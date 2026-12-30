@@ -2,9 +2,8 @@
 
 //! A group has a single owning cell, VM, execution attempt and commit.
 use super::{Job, JobGuest, Sandbox};
-use crate::{unkernel::MAX_BYTES, values::field, Session, Validation};
+use crate::{unkernel::MAX_BYTES, Session, Validation};
 use anyhow::{ensure, Context as _, Result};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellule::sdk::{containers::ExecOutput, Context};
 use futures_util::future::{try_join, try_join_all};
 
@@ -68,12 +67,7 @@ impl Batch {
                         .then(|| crate::Adapter::new(session.provider.clone()).session());
                     let session = sibling.as_ref().unwrap_or(session);
                     let command = job.prepare()?;
-                    let value = job.io.execute(session, ctx, command).await?;
-                    Ok::<_, anyhow::Error>(ExecOutput {
-                        exit_code: value["exit_code"].as_i64().context("missing exit code")?,
-                        stdout: STANDARD.decode(field(&value, "stdout")?)?,
-                        stderr: STANDARD.decode(field(&value, "stderr")?)?,
-                    })
+                    job.io.execute(session, ctx, guest, command).await
                 }),
         );
         let exchange = async {

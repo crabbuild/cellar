@@ -502,6 +502,70 @@ pub(super) async fn invoke(provider: &Unkernel, ctx: &Context, phase: &str) -> R
             drop(session);
             new_owner.delete(ctx).await?;
         }
+        "sdk-duplex" => {
+            // Fill the guest's output before it reads any input. Serializing
+            // stdin with the drains would deadlock once both windows fill.
+            let mut file = provider.sandbox(ctx, "duplex").await?;
+            let input: Vec<u8> = (0..393_233).map(|n| (n % 251) as u8).collect();
+            let prefix = 256 * 1024;
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let send = async {
+                for chunk in input.chunks(65_537) {
+                    tx.send(chunk.to_vec()).await?;
+                }
+                drop(tx);
+                Ok::<_, anyhow::Error>(())
+            };
+            let job = shell(
+                "dd if=/dev/zero bs=4096 count=64 2>/dev/null; cat >&2; echo saved >/tmp/mark",
+            )
+            .stdin_stream(input.len(), rx)?
+            .max_output_bytes(prefix + input.len())
+            .timeout(Duration::from_secs(15));
+            let (out, ()) = futures_util::future::try_join(file.run(job), send).await?;
+            ensure!(out.exit_code == 0 && out.stderr == input);
+            ensure!(out.stdout.len() == prefix && out.stdout.iter().all(|b| *b == 0));
+            ensure!(file.generation() == 1);
+
+            // Cancel a blocked input producer after the guest has started.
+            // The failed attempt must not commit changes or retain a pipe.
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let job = shell("rm /tmp/mark; cat >/dev/null")
+                .stdin_stream(1, rx)?
+                .timeout(Duration::from_millis(100));
+            let error = file.run(job).await.unwrap_err();
+            ensure!(error.is::<CommandTimeout>(), "{error:#}");
+            ensure!(tx.is_closed() && file.generation() == 1);
+            ensure!(file.read_file("/tmp/mark", 6).await? == b"saved\n");
+
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            drop(rx);
+            ensure!(file.read_file_stream("/tmp/mark", 6, tx).await.is_err());
+            ensure!(file.generation() == 1);
+
+            // A new claim retires the VM even if the command already exited
+            // and only the caller's open stdin channel keeps the job pending.
+            let (input, source) = tokio::sync::mpsc::channel(1);
+            let (output, mut sink) = tokio::sync::mpsc::channel(1);
+            let job = shell("rm /tmp/mark; printf ready")
+                .stdin_stream(1, source)?
+                .stream_to(output)
+                .timeout(Duration::from_secs(5));
+            let reclaim = async {
+                ensure!(sink.recv().await == Some(OutputChunk::Stdout(b"ready".to_vec())));
+                provider.sandbox(ctx, "duplex").await
+            };
+            let (result, owner) = futures_util::future::join(file.run(job), reclaim).await;
+            let mut owner = owner?;
+            let error = result.unwrap_err();
+            let cancelled = error
+                .downcast_ref::<cellule_container::Cancelled>()
+                .context("retired guest left stdin blocked")?;
+            ensure!(!cancelled.before_dispatch());
+            ensure!(input.is_closed() && owner.generation() == 1);
+            ensure!(owner.read_file("/tmp/mark", 6).await? == b"saved\n");
+            owner.delete().await?;
+        }
         "sdk-file" => {
             let mut file = provider.sandbox(ctx, "transfer").await?;
             let path = "/tmp/binary file";
@@ -622,6 +686,7 @@ async fn sandbox_sdk_end_to_end() -> Result<()> {
         &[
             "sdk-stream",
             "sdk-errors",
+            "sdk-duplex",
             "sdk-file",
             "sdk-bytes",
             "sdk-live-fork",
