@@ -1291,14 +1291,40 @@ async fn jit_workload(provider: &Unkernel, ctx: &Context, recover: bool) -> Resu
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the pinned unkernel kernel"]
 async fn guest_jit_survives_budget_exhaustion_restart_and_fork() -> Result<()> {
+    exercise_jit_recovery(None).await
+}
+
+#[cfg(feature = "unkernel-wasmtime")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned unkernel kernel"]
+async fn guest_jit_rebuilds_private_blocks_on_a_kernel_cache_hit() -> Result<()> {
+    let cache = tempfile::tempdir()?;
+    exercise_jit_recovery(Some(cache.path())).await
+}
+
+#[cfg(feature = "unkernel-wasmtime")]
+async fn exercise_jit_recovery(cache: Option<&std::path::Path>) -> Result<()> {
     use cellar_container::unkernel::Image;
     let kernel = std::fs::read(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tools/qualification/unkernel/unkernel.wasm"),
     )?;
-    let image = Arc::new(Image::compile_jit(&kernel, 8)?);
+    let image = Arc::new(match cache {
+        Some(path) => Image::compile_cached_jit(&kernel, path, 8)?,
+        None => Image::compile_jit(&kernel, 8)?,
+    });
+    ensure!(!image.cache_hit() && !image.rewrite_cache_hit());
     let directory = tempfile::tempdir()?;
     for phase in ["jit-seed", "jit-recover"] {
+        let image = match cache {
+            Some(path) if phase == "jit-recover" => {
+                let fresh = Image::compile_cached_jit(&kernel, path, 8)?;
+                ensure!(fresh.cache_hit() && fresh.rewrite_cache_hit());
+                ensure!(fresh.guest_jit_stats() == Some(Default::default()));
+                Arc::new(fresh)
+            }
+            _ => image.clone(),
+        };
         let config = Config::wasmtime("Counter", image.clone(), Ownership::LocalChecksAndExpiry)?
             .checkpoint_key([42; 32]);
         let before = image.guest_jit_stats().unwrap();
@@ -1307,6 +1333,9 @@ async fn guest_jit_survives_budget_exhaustion_restart_and_fork() -> Result<()> {
         ensure!(
             after.installed > before.installed
                 && after.exhausted > before.exhausted
+                && after.compile_ns > before.compile_ns
+                && after.native_bytes > before.native_bytes
+                && (1..=16 << 20).contains(&after.peak_vm_bytes)
                 && after.rejected == 0,
             "{phase}: {after:?}"
         );

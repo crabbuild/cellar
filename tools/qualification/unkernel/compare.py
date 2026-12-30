@@ -93,12 +93,15 @@ def validate(data, rounds, profile, hit):
           or type(data.get("compile_us")) is not int or data["compile_us"] <= 0):
         raise ValueError("unexpected profile, compilation time or cache reuse")
     rows = data.get("samples")
-    if profile == "jit":
+    if profile in ("jit", "cached-jit"):
         stats = data.get("jit")
         if (not isinstance(stats, dict)
                 or any(type(stats.get(k)) is not int or stats[k] < 0
-                       for k in ("installed", "exhausted", "rejected", "source_bytes"))
-                or not stats["installed"] or stats["rejected"] or not stats["source_bytes"]):
+                       for k in ("installed", "exhausted", "rejected", "source_bytes",
+                                 "native_bytes", "peak_vm_bytes", "compile_ns", "backoffs"))
+                or not stats["installed"] or stats["rejected"] or not stats["source_bytes"]
+                or not stats["compile_ns"] or stats["backoffs"] > stats["installed"]
+                or not 0 < stats["peak_vm_bytes"] <= min(stats["native_bytes"], 16 << 20)):
             raise ValueError("missing or failed guest JIT activity")
     if (not isinstance(rows, list) or len(rows) != rounds or
             any(not isinstance(row, list) or len(row) != len(METRICS)

@@ -341,11 +341,16 @@ jobs:
           cargo test --release --locked -j2 -p cellar-container --features unkernel-wasmtime \
             --test unkernel -- --ignored --exact --test-threads=1 \
             guest_jit_survives_budget_exhaustion_restart_and_fork \
+            guest_jit_rebuilds_private_blocks_on_a_kernel_cache_hit \
             workspaces::sandbox::sandbox_sdk_end_to_end 2>&1 | tee "$RUNNER_TEMP/guest-recovery.log"
-          grep -F 'test result: ok. 2 passed;' "$RUNNER_TEMP/guest-recovery.log"
-      - name: Compare portable, serial and compute kernel compilation across process restarts
+          grep -F 'test result: ok. 3 passed;' "$RUNNER_TEMP/guest-recovery.log"
+      - name: Compare portable, serial, compute and JIT kernel compilation across process restarts
         run: |
           python3 tools/qualification/unkernel/codegen.py --scratch "$(mktemp -d)" > "$RUNNER_TEMP/codegen.json"
+          jq -e '[.runs[] | select(.profile == "cached-jit")] |
+            map(.cache_hit) == [false,true] and map(.rewrite_hit) == [false,true] and
+            all(.[]; .jit.installed > 0 and .jit.rejected == 0 and .jit.compile_ns > 0 and
+                .jit.peak_vm_bytes > 0 and .jit.peak_vm_bytes <= 16777216)' "$RUNNER_TEMP/codegen.json"
           jq '.runs[] | del(.samples)' "$RUNNER_TEMP/codegen.json"
       - uses: actions/upload-artifact@v6
         with:

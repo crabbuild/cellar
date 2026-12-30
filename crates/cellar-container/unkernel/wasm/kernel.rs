@@ -132,8 +132,28 @@ impl Image {
     /// The engine has no disk cache so guest code cannot populate it.
     /// A checkpoint scans RAM and never includes compiled code.
     pub fn compile_jit(bytes: &[u8], max_blocks: u32) -> Result<Self> {
+        Self::load_jit(bytes, None, max_blocks)
+    }
+
+    /// Reuse a trusted kernel cache across restarts with guest JIT enabled.
+    /// Shares the single-CPU compute profile's kernel and rewrite. Only the
+    /// verified kernel uses the private directory. Generated guest blocks
+    /// live in memory and are compiled again on a restored VM.
+    pub fn compile_cached_jit(
+        bytes: &[u8],
+        directory: &std::path::Path,
+        max_blocks: u32,
+    ) -> Result<Self> {
+        Self::load_jit(bytes, Some(directory), max_blocks)
+    }
+
+    fn load_jit(
+        bytes: &[u8],
+        directory: Option<&std::path::Path>,
+        max_blocks: u32,
+    ) -> Result<Self> {
         let settings = jit::Settings::new(max_blocks)?;
-        let mut image = Self::load(bytes, None, 1, Profile::Compute)?;
+        let mut image = Self::load(bytes, directory, 1, Profile::Compute)?;
         image.jit = Some(Arc::new(settings));
         Ok(image)
     }
@@ -972,12 +992,13 @@ pub(super) struct Shared {
 }
 
 impl Shared {
-    pub(super) fn check_execution(&self) -> wasmtime::Result<()> {
+    /// Check cancellation and the shared CPU meter at both ends of compilation.
+    pub(super) fn checked_guest_time_ns(&self) -> wasmtime::Result<u64> {
         let mut state = self.lock().unwrap();
         if state.host.stop.is_cancelled() || state.host.check_cpu().is_err() {
             return Err(wasmtime::format_err!("guest execution stopped"));
         }
-        Ok(())
+        Ok(state.host.now(1))
     }
 
     fn new(cpu: Arc<Mutex<State>>) -> Self {

@@ -79,12 +79,18 @@ class Paired(unittest.TestCase):
                 paired("host", "kernel", ("peer", "set"), Path("test"), 20, 2, extended=True)
         data = dict(profile="jit", compile_us=1, cache_hit=False, rewrite_hit=False,
                     samples=[[1] * len(METRICS)])
-        stats = dict(installed=1, rejected=0, exhausted=2, source_bytes=2048)
-        validate(dict(data, jit=stats), 1, "jit", False)
-        for bad in (None, dict(stats, rejected=1), dict(stats, installed=0),
-                    dict(stats, exhausted=-1), dict(stats, source_bytes=True)):
-            with self.assertRaisesRegex(ValueError, "guest JIT"):
-                validate(dict(data, jit=bad), 1, "jit", False)
+        stats = dict(installed=1, rejected=0, exhausted=2, source_bytes=2048,
+                     native_bytes=16384, peak_vm_bytes=16384, compile_ns=10000, backoffs=1)
+        for profile, hit in [("jit", False), ("cached-jit", False), ("cached-jit", True)]:
+            report = dict(data, profile=profile, cache_hit=hit, rewrite_hit=hit)
+            validate(dict(report, jit=stats), 1, profile, hit)
+            for bad in (None, dict(stats, rejected=1), dict(stats, installed=0),
+                        dict(stats, exhausted=-1), dict(stats, source_bytes=True),
+                        dict(stats, compile_ns=0), dict(stats, backoffs=2),
+                        dict(stats, native_bytes=1), dict(stats, peak_vm_bytes=0),
+                        dict(stats, native_bytes=1 << 26, peak_vm_bytes=(16 << 20) + 1)):
+                with self.assertRaisesRegex(ValueError, "guest JIT"):
+                    validate(dict(report, jit=bad), 1, profile, hit)
 
     def test_short_smoke_cannot_pass_reference_gate(self):
         def single(n):
