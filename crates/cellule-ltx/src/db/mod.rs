@@ -1263,12 +1263,21 @@ impl Db {
     /// WAL fields name the start of the WAL as it stands, so the first
     /// capture begins at the WAL header. The WAL must exist: an activation
     /// writes the control tables before this runs. Returns the baseline's
-    /// bytes: the caller uploads the same object as the epoch's marker, so
-    /// the epoch is never empty (CellulePersistencePaged.tla, `BreakNoMarker`).
+    /// bytes.
+    pub fn seed_continuation(&mut self, txid: TXID, commit: u32) -> Result<Vec<u8>> {
+        self.seed_epoch(0, txid, commit)
+    }
+
+    /// Continues the chain that ends in the earlier epoch `continued`, as
+    /// [`Self::seed_continuation`] does. The caller uploads the returned bytes
+    /// as the new epoch's marker, so the epoch is never empty
+    /// (CellulePersistencePaged.tla, `BreakNoMarker`). The marker names
+    /// `continued`, which is how a restore finds it, see
+    /// [`crate::client::epochs`].
     /// A whole-database opener is what a paged cell cannot afford: on the
     /// 2 GB fleet whale it took minutes through the fault path, the
     /// durability gate timed out, and every re-activation started it over.
-    pub fn seed_continuation(&mut self, txid: TXID, commit: u32) -> Result<Vec<u8>> {
+    pub fn seed_epoch(&mut self, continued: u64, txid: TXID, commit: u32) -> Result<Vec<u8>> {
         let wal = self.wal_header_bytes()?;
         let header = ltx::Header {
             version: ltx::VERSION,
@@ -1283,7 +1292,7 @@ impl Db {
             wal_size: 0,
             wal_salt1: be_u32(&wal[16..]),
             wal_salt2: be_u32(&wal[20..]),
-            node_id: 0,
+            node_id: continued,
         };
         let baseline = ltx::encode_file(&header, &[], 0)?;
         if self.cuts_in_memory {

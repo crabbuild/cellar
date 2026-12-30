@@ -1295,9 +1295,9 @@ pub struct EpochScan {
 /// Scan one stream's epochs the way a restore sees them: build the restore
 /// chain over every listed epoch with the restore code, require its restore
 /// plan to resolve, and summarize each epoch below its base. `None` when the
-/// stream has no epoch or no complete chain. The owner's pass and
-/// `cellule cell gc --dry-run` share this, so the dry run reports what the
-/// owner would decide.
+/// stream has no epoch or no complete plan. An epoch that does not find the one
+/// that it continues is an error. The owner's pass and `cellule cell gc
+/// --dry-run` share this, so the dry run reports what the owner would decide.
 pub async fn scan_epochs(
     store: &dyn ObjectStore,
     prefix: &str,
@@ -2673,9 +2673,9 @@ impl LtxRepl {
         let mut remote_restore = None;
         let mut paged_vfs_name: Option<String> = None;
         let mut registration: Option<PagedRegistration> = None;
-        // A paged activation continues its chain from the cut: (last txid of
-        // the chain, page count at the cut).
-        let mut continuation: Option<(TXID, u32)> = None;
+        // A paged activation continues its chain from the cut: (last epoch of
+        // the chain, txid after the cut, page count at the cut).
+        let mut continuation: Option<(u64, TXID, u32)> = None;
         // The files of earlier epochs that a restore of this one reads.
         let mut earlier = Vec::new();
         if resume_local {
@@ -2742,7 +2742,7 @@ impl LtxRepl {
                 // the page map from the plan, then open the db through a
                 // fault-in VFS over an empty local file. The first request
                 // reads only the pages it touches. The epoch then continues
-                // the chain it paged in (`seed_continuation`) rather than
+                // the chain it paged in (`seed_epoch`) rather than
                 // opening with a whole-database snapshot. A smaller chain is
                 // cloned: the plan is over the chain's cached listings, so
                 // deciding costs no request.
@@ -2805,8 +2805,11 @@ impl LtxRepl {
                     // before the cell serves: an empty epoch could not pass
                     // the eviction barrier, and a fenced owner's late
                     // snapshot in a lower epoch would outrank its chain
-                    // (CellulePersistencePaged.tla, `BreakNoMarker`).
-                    continuation = Some((TXID(chain.max_txid().0 + 1), source.commit()));
+                    // (CellulePersistencePaged.tla, `BreakNoMarker`). It
+                    // names the chain's last epoch, so that no object that
+                    // lands later changes what this one continues.
+                    let after = TXID(chain.max_txid().0 + 1);
+                    continuation = Some((from, after, source.commit()));
                     let name = cellule_ltx::paged_vfs::next_registration_name();
                     cellule_ltx::paged_vfs::register_paged_vfs(
                         &name,
@@ -2917,7 +2920,7 @@ impl LtxRepl {
                 db.truncate_page_n = pages;
             }
             let marker = match continuation {
-                Some((txid, commit)) => Some((txid, db.seed_continuation(txid, commit)?)),
+                Some((from, txid, commit)) => Some((txid, db.seed_epoch(from, txid, commit)?)),
                 None => None,
             };
             let seed = match remote_seed {
@@ -3055,7 +3058,7 @@ impl LtxRepl {
                     local_path: Db::meta_path_for_path(&dst),
                     host: self.ltx_host.clone(),
                     queue: queue.clone(),
-                    base_txid: continuation.map_or(1, |(txid, _)| txid.0),
+                    base_txid: continuation.map_or(1, |(_, txid, _)| txid.0),
                     min_txids: self.compaction_min_txids,
                     min_bytes: self.compaction_min_bytes,
                     pending_bytes: AtomicU64::new(0),
@@ -4505,8 +4508,8 @@ impl LtxRepl {
         );
         let mut attempts_left = RESTORE_SNAPSHOT_ATTEMPTS;
         loop {
-            // GC can delete a listed epoch while the chain lists its levels,
-            // which leaves a continuation without its base; list again.
+            // GC can delete a listed epoch before the chain lists its levels.
+            // A continuation is then refused without its base; list again.
             let chain = match self.epoch_chain(cell, u64::MAX).await {
                 Ok(Some(chain)) => chain,
                 Ok(None) => return Ok(None),
@@ -4516,13 +4519,6 @@ impl LtxRepl {
                 }
                 Err(error) => return Err(error),
             };
-            // A base deleted between the epoch listing and its level listing
-            // does not fail the build: the walk skips the empty epoch and
-            // returns a continuation whose oldest span starts past TXID 1.
-            if chain.spans().first().is_none_or(|(_, lo)| *lo != TXID(1)) && attempts_left > 1 {
-                attempts_left -= 1;
-                continue;
-            }
             let epoch = chain.spans().last().map_or(0, |(e, _)| *e);
             let directory = self.watch.join(format!(".restore-{cell}"));
             let _ = self.ltx_host.remove_dir_all(&directory);

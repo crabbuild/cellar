@@ -139,13 +139,27 @@ async fn one_scan_per_epoch_preserves_snapshots_overlays_and_cutoffs() {
     let store = Arc::new(Counted::default());
     let first = client(store.clone(), 1);
     let second = client(store.clone(), 2);
-    // The inventory reads metadata only, including for bundled rows.
-    for (epoch, level, txid) in [(1, 9, 1), (1, 1, 2), (2, 0, 3)] {
+    // The marker that names the epoch before.
+    let marker = ltx::Header {
+        version: ltx::VERSION,
+        flags: ltx::HEADER_FLAG_NO_CHECKSUM,
+        page_size: 4096,
+        commit: 1,
+        min_txid: TXID(3),
+        max_txid: TXID(3),
+        node_id: 1,
+        ..Default::default()
+    };
+    let marker = ltx::encode_file(&marker, &[], 0).unwrap();
+    let marker_size = marker.len() as i64;
+    // The inventory reads metadata only, including for bundled rows. A chain also
+    // reads markers.
+    for (epoch, level, txid, body) in [(1, 9, 1, vec![0]), (1, 1, 2, vec![0]), (2, 0, 3, marker)] {
         let key = format!(
             "restore/e{epoch}/{level:04x}/{}",
             ltx::format_filename(TXID(txid), TXID(txid))
         );
-        store.put(&Path::from(key), vec![0].into()).await.unwrap();
+        store.put(&Path::from(key), body.into()).await.unwrap();
     }
     for key in [
         "e2/0000/extra",
@@ -168,7 +182,7 @@ async fn one_scan_per_epoch_preserves_snapshots_overlays_and_cutoffs() {
             .iter()
             .map(|file| (file.min_txid.0, file.size))
             .collect::<Vec<_>>(),
-        vec![(3, 1), (4, 99)]
+        vec![(3, marker_size), (4, 99)]
     );
     assert_eq!(inventory.iter().flatten().count(), 2);
     assert_eq!(slots.available_permits(), 1);
