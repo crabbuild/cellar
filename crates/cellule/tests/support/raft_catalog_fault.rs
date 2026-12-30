@@ -318,14 +318,44 @@ impl NamespaceReadGate {
     }
 }
 
+// A fixed timer can split an individual PUT from its receipt GET. Keep
+// counting traffic until we can take a cut between complete pairs. Missing
+// versions and cancelled operations cannot be masked by unrelated GETs.
+#[derive(Debug, Default)]
+pub struct AvailabilityTraffic {
+    pub writes: usize,
+    pub reads: usize,
+    pub history: usize,
+    pub outstanding: usize,
+    versions: std::collections::HashMap<Path, String>,
+}
+
+impl AvailabilityTraffic {
+    pub fn begin_write(&mut self, individual: bool) {
+        self.writes += 1;
+        self.outstanding += usize::from(individual);
+    }
+
+    pub fn written(&mut self, path: &Path, version: Option<&str>) {
+        if let Some(version) = version.filter(|v| !v.is_empty() && *v != "null") {
+            self.versions.insert(path.clone(), version.to_owned());
+        }
+    }
+
+    pub fn fetched(&mut self, path: &Path, version: Option<&str>) {
+        if version.is_some() && self.versions.get(path).map(String::as_str) == version {
+            self.versions.remove(path);
+            self.outstanding -= 1;
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Store {
     pub binding_namespace_reads: std::sync::Mutex<Option<std::sync::Arc<NamespaceReadGate>>>,
     external: Option<std::sync::Arc<dyn ObjectStore>>,
     pub availability_store: Option<std::sync::Arc<dyn ObjectStore>>,
-    pub availability_writes: AtomicUsize,
-    pub availability_reads: AtomicUsize,
-    pub availability_history_reads: AtomicUsize,
+    pub availability: std::sync::Mutex<AvailabilityTraffic>,
     pub lose_batch_reply: AtomicBool,
     gate_identity: std::sync::Arc<()>,
     pub deny_routing_metadata_reads: AtomicBool,
@@ -606,9 +636,17 @@ impl ObjectStore for Store {
         if path.as_ref().contains("/fleet/availability-batches/")
             || path.as_ref().contains("/fleet/availability/")
         {
-            self.availability_writes.fetch_add(1, Ordering::Relaxed);
+            let individual =
+                self.availability_store.is_some() && path.as_ref().contains("/fleet/availability/");
+            self.availability.lock().unwrap().begin_write(individual);
             if let Some(store) = &self.availability_store {
                 let put = store.put_opts(path, payload, options).await?;
+                if individual {
+                    self.availability
+                        .lock()
+                        .unwrap()
+                        .written(path, put.version.as_deref());
+                }
                 if self.lose_batch_reply.swap(false, Ordering::AcqRel) {
                     return Err(failure());
                 }
@@ -1114,13 +1152,23 @@ impl ObjectStore for Store {
         if path.as_ref().contains("/fleet/availability-batches/")
             || path.as_ref().contains("/fleet/availability/")
         {
-            self.availability_reads.fetch_add(1, Ordering::Relaxed);
-            if options.version.is_some() {
-                self.availability_history_reads
-                    .fetch_add(1, Ordering::Relaxed);
+            {
+                let mut traffic = self.availability.lock().unwrap();
+                traffic.reads += 1;
+                traffic.history += usize::from(options.version.is_some());
             }
             if let Some(store) = &self.availability_store {
-                return store.get_opts(path, options).await;
+                let current = !options.head
+                    && options.version.is_none()
+                    && path.as_ref().contains("/fleet/availability/");
+                let result = store.get_opts(path, options).await?;
+                if current {
+                    self.availability
+                        .lock()
+                        .unwrap()
+                        .fetched(path, result.meta.version.as_deref());
+                }
+                return Ok(result);
             }
         }
         let gate = GATED_READ

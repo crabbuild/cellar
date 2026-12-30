@@ -269,12 +269,13 @@ impl ServiceHeartbeat {
         // Retain the same body and predecessor token across ambiguous writes.
         // The read-back must prove this sequence, even after a successful PUT.
         let (receipt, deadline) = asyncrt::timeout_at(self.deadline, async {
+            let mut retry = false;
             loop {
                 let start = sample();
                 if start.mono >= self.deadline {
                     return Err(FleetCatalogError::Unconfirmed);
                 }
-                match self.catalog.run(TURN, self.attempt(&bytes)).await {
+                match self.catalog.run(TURN, self.attempt(&bytes, retry)).await {
                     Ok(r) => {
                         let end = sample();
                         let deadline = self
@@ -290,6 +291,7 @@ impl ServiceHeartbeat {
                         | FleetCatalogError::Storage(_)
                         | FleetCatalogError::Overloaded,
                     ) => {
+                        retry = true;
                         let delay = asyncrt::rng("service-heartbeat-retry").gen_range(150..=350);
                         asyncrt::sleep(Duration::from_millis(delay)).await;
                     }
@@ -312,13 +314,17 @@ impl ServiceHeartbeat {
         Ok(())
     }
 
-    async fn attempt(&self, bytes: &[u8]) -> Result<Receipt> {
+    async fn attempt(&self, bytes: &[u8], retry: bool) -> Result<Receipt> {
         let catalog = &self.catalog;
         if let Some(key) = &self.signer {
             return catalog
                 .submit_heartbeat(&self.body, self.token.as_deref(), key, self.deadline)
                 .await;
         }
+        // A cancelled PUT or failed read-back can hide a committed sequence.
+        // Reconcile before spending another conditional write. Recheck current
+        // authority even when we already have the exact receipt.
+        let recovered = if retry { self.confirm().await? } else { None };
         let Some(endpoint) = catalog.service_endpoint(self.node).await? else {
             return Err(FleetCatalogError::Conflict);
         };
@@ -327,6 +333,9 @@ impl ServiceHeartbeat {
             || asyncrt::mono_ms() >= self.deadline
         {
             return Err(FleetCatalogError::Conflict);
+        }
+        if let Some(receipt) = recovered {
+            return Ok(receipt);
         }
         let put = catalog
             .inner
@@ -337,20 +346,26 @@ impl ServiceHeartbeat {
                 self.token.as_deref(),
             )
             .await;
-        let receipt = catalog.heartbeat(self.node).await?;
-        if let Some(r) = receipt {
-            if r.body == self.body {
-                return Ok(r);
-            }
-            if self.token.as_deref() != Some(r.token.as_str()) {
-                return Err(FleetCatalogError::Conflict);
-            }
-        } else if self.token.is_some() {
-            return Err(FleetCatalogError::Corrupt("missing service heartbeat"));
+        if let Some(receipt) = self.confirm().await? {
+            return Ok(receipt);
         }
         match put {
             Err(e) => Err(FleetCatalogError::Storage(e)),
             Ok(_) => Err(FleetCatalogError::Conflict),
+        }
+    }
+
+    // None means the original CAS precondition still holds. Never adopt
+    // another sequence's token to make a retry succeed.
+    async fn confirm(&self) -> Result<Option<Receipt>> {
+        match self.catalog.heartbeat(self.node).await? {
+            Some(r) if r.body == self.body => Ok(Some(r)),
+            Some(r) if self.token.as_deref() == Some(r.token.as_str()) => Ok(None),
+            Some(_) => Err(FleetCatalogError::Conflict),
+            None if self.token.is_some() => {
+                Err(FleetCatalogError::Corrupt("missing service heartbeat"))
+            }
+            None => Ok(None),
         }
     }
 }

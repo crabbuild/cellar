@@ -536,6 +536,52 @@ impl Prepared {
     }
 }
 
+// Sample counters and time together. Do not stop writers or omit traffic
+// while waiting for the individual profile to finish its pending read-backs.
+async fn heartbeat_cut(store: &super::fixture::fault::Store) -> Result<(u64, usize, usize, usize)> {
+    let start = mono_ms();
+    loop {
+        {
+            let traffic = store.availability.lock().unwrap();
+            let now = mono_ms();
+            ensure!(
+                now - start < 1_000,
+                "heartbeat sample boundary timed out with {} outstanding writes",
+                traffic.outstanding
+            );
+            if traffic.outstanding == 0 {
+                return Ok((now, traffic.writes, traffic.reads, traffic.history));
+            }
+        }
+        sleep(Duration::from_millis(1)).await;
+    }
+}
+
+#[test]
+fn heartbeat_sample_requires_the_current_version_of_each_written_key() {
+    use super::fixture::fault::AvailabilityTraffic;
+    use object_store::path::Path;
+    let mut traffic = AvailabilityTraffic::default();
+    let a = Path::from("a");
+    let b = Path::from("b");
+    traffic.begin_write(true);
+    traffic.written(&a, Some("one"));
+    traffic.begin_write(true);
+    traffic.written(&b, Some("two"));
+    traffic.fetched(&a, Some("two"));
+    traffic.fetched(&b, None);
+    assert_eq!(traffic.outstanding, 2);
+    traffic.fetched(&a, Some("one"));
+    traffic.fetched(&a, Some("one"));
+    assert_eq!(traffic.outstanding, 1);
+    traffic.fetched(&b, Some("two"));
+    assert_eq!(traffic.outstanding, 0);
+    traffic.begin_write(true);
+    traffic.written(&a, Some("null"));
+    traffic.fetched(&a, Some("null"));
+    assert_eq!(traffic.outstanding, 1);
+}
+
 // Exercise exactly one application in both profiles. The lookup has no
 // gossip dependency and keeps the same client and address across restart.
 struct ApplicationProbe {
@@ -632,16 +678,11 @@ impl ApplicationProbe {
         eprintln!("verified 20 concurrent fresh mTLS assignments, direct and shared client reads {reads:?}");
         // Observe two full slots after every initial publication. Compare
         // like-for-like with the individual profile in the same backend.
-        let start = mono_ms();
-        let puts = store.availability_writes.load(Acquire);
-        let gets = store.availability_reads.load(Acquire);
-        let history = store.availability_history_reads.load(Acquire);
+        let (start, puts, gets, history) = heartbeat_cut(store).await?;
         sleep(Duration::from_secs(10)).await;
-        let elapsed = mono_ms() - start;
-        let writes = store.availability_writes.load(Acquire) - puts;
-        let reads = store.availability_reads.load(Acquire) - gets;
-        let originals = store.availability_history_reads.load(Acquire) - history;
-        eprintln!("verified heartbeat sample owners={owners} batch={batch} elapsed_ms={elapsed} puts={writes} gets={reads} historical_gets={originals}");
+        let (end, writes, reads, originals) = heartbeat_cut(store).await?;
+        let elapsed = end - start;
+        let (writes, reads, originals) = (writes - puts, reads - gets, originals - history);
         ensure!(writes > 0 && reads >= writes);
         if batch && owners == 996 {
             ensure!(
@@ -649,6 +690,7 @@ impl ApplicationProbe {
                 "heartbeat write budget"
             );
         }
+        eprintln!("verified heartbeat sample owners={owners} batch={batch} elapsed_ms={elapsed} puts={writes} gets={reads} historical_gets={originals}");
         Ok(())
     }
 

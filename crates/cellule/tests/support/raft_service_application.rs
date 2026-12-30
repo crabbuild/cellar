@@ -261,11 +261,16 @@ async fn lost_reply(f: Fixture) -> Result<()> {
         initial.availability,
         Availability::Live { sequence: 1, .. }
     ));
-    // This listener is the only writer. Drop a successful response and the
-    // first subsequent read. Confirmation must use the exact sequence.
+    // First fail before applying sequence two. On the retry, lose both the
+    // successful PUT response and the first confirmation read.
+    ensure!(f.store.availability.lock().unwrap().writes == 1);
+    f.store.fail_before.store(true, Ordering::Release);
+    f.store.fail_after.store(true, Ordering::Release);
     f.store.fail_confirmation.store(true, Ordering::Release);
     wait(&f, || {
-        Ok(!f.store.fail_confirmation.load(Ordering::Acquire)
+        Ok(!f.store.fail_before.load(Ordering::Acquire)
+            && !f.store.fail_after.load(Ordering::Acquire)
+            && !f.store.fail_confirmation.load(Ordering::Acquire)
             && !f.store.fail_read.load(Ordering::Acquire))
     })
     .await?;
@@ -282,6 +287,9 @@ async fn lost_reply(f: Fixture) -> Result<()> {
                 let next = f.catalog.service_status(node, TIMEOUT).await?.unwrap();
                 ensure!(next.endpoint == initial.endpoint);
                 if matches!(next.availability, Availability::Live { sequence: 3, .. }) {
+                    // Three committed sequences plus the rejected attempt.
+                    // A redundant CAS after the lost read would make five.
+                    ensure!(f.store.availability.lock().unwrap().writes == 4);
                     break Ok::<_, anyhow::Error>(());
                 }
                 asyncrt::sleep(Duration::from_millis(50)).await;
