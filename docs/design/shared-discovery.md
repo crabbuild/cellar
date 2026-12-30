@@ -12,6 +12,11 @@ Fleet reads node leases independently. This proposal gives both paths a
 shared resolver and embeds Foca in the host. Each durability mode retains
 its own authority.
 
+Use the [discovery contracts](discovery-contracts.md) for the record keys,
+state transitions, errors and adapter boundaries. The
+[implementation plan](https://github.com/crabbuild/cellar/issues/607)
+lists dependencies, test fixtures and release criteria.
+
 ## How a caller finds a service
 
 ```mermaid
@@ -160,6 +165,24 @@ predecessor. Preserve the original verification time. Give lease renewal,
 revocation and Raft control independent budgets. Shed elective joins and
 hint work first. A cache hit cannot extend trust or lease deadlines.
 
+### Protect admission during churn
+
+Keep frequent availability updates on separate conditional records or
+bounded partition batches. Never rewrite a storage control root for each heartbeat.
+A partition writer cannot grant a storage role or clear a denial.
+
+If admission itself saturates, assign each unique claim a canonical owner.
+Reserve claims in deterministic order against one durable intent. Prepared
+claims exclude competitors. Activate only after every reservation is
+confirmed. Reconcile incomplete intents by receipt. Release unused claims
+only after an irreversible abort.
+
+Share a verified authority reader within each compatible host scope. At
+50,000 independent listeners, a 500 ms interval schedules about 100,000
+polls per second before latency and retries. A change feed can reduce reads
+but cannot extend proof validity. On gaps, read authority directly or
+refuse new routes.
+
 ### Move a partition safely
 
 Copy an immutable snapshot and replay deltas. Verify counts and digests.
@@ -175,6 +198,11 @@ reads only its active peers. Validate reverse placement indexes against the
 authoritative group inventory. Block removal on missing or stale evidence.
 Preserve fencing, learner catch-up, committed membership changes and final
 archive checks through a controller handoff.
+
+Before raising storage capacity, check authorization, transport, inspection,
+placement, recovery and management for fixed roster assumptions. Budget
+spare capacity and learner copies by node and zone. Test a second failure
+during movement and refuse unsafe transitions after loss of quorum.
 
 ## Limits and operations
 
@@ -192,6 +220,19 @@ gossip and targeted operation under identical failures and writes.
 Keep the [existing rotation procedure](multi-raft/service-listeners.md#replace-or-withdraw-a-boot)
 until both roles support overlapping trust anchors and verified adoption.
 A revoked credential must stop working even during rotation.
+
+## Verify the boundaries
+
+Compare active gossip with targeted reads under the same writes and faults.
+Vary participants, instances per participant, storage hosts and group count
+independently. Keep failed starters in the denominator. A partition of
+size N needs N × (N − 1) directed observations for full local coverage.
+Verify remote connections separately.
+
+Require the same durability guarantees, rejection of stale identities and
+bounded shutdown. Combine service churn with voter loss and controller
+replacement. Test real isolation and archive recovery across independent
+machines before advertising a combined capacity.
 
 ## Code map
 

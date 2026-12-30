@@ -75,6 +75,8 @@ export const introductions: Record<string, string> = {
     "Trace an event from the source transaction to a consumer receipt and a durable checkpoint.",
   "design/filesystem":
     "Follow a file change through the same transaction as a business update.",
+  "design/discovery-contracts":
+    "See which records authorize a connection, how to recover an interrupted registration and when a cached endpoint expires.",
   "design/fleet-durability":
     "See which follower writes must finish before a reply and which uploads can finish afterward.",
   "design/http-hosting":
