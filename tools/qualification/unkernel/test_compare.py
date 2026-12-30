@@ -126,11 +126,21 @@ class Paired(unittest.TestCase):
         for profile, hit in [("jit", False), ("cached-jit", False), ("cached-jit", True),
                              ("jit-chained", False), ("cached-jit-chained", False), ("cached-jit-chained", True)]:
             links = int(profile.endswith("-chained"))
-            stats = dict(installed=1, chained=links, dispatch_tables=links, rejected=0, exhausted=2,
+            stats = dict(installed=1, rebound=0, binding_limit=0, chained=links, dispatch_tables=links,
+                         rejected=0, exhausted=2,
                          source_bytes=2048, native_bytes=16384, peak_vm_bytes=16384, compile_ns=10000, backoffs=1)
             report = dict(data, profile=profile, cache_hit=hit, rewrite_hit=hit)
             validate(dict(report, jit=stats), 1, profile, hit)
+            long_run = dict(report, samples=report["samples"] * 20, publications=report["publications"] * 20)
+            with self.assertRaisesRegex(ValueError, "guest JIT"):
+                validate(dict(long_run, jit=stats), 20, profile, hit)
+            reused = dict(stats, rebound=3, dispatch_tables=4 * links)
+            validate(dict(long_run, jit=reused), 20, profile, hit)
             for bad in (None, dict(stats, rejected=1), dict(stats, installed=0),
+                        dict(stats, rebound=True), dict(stats, rebound=-1), dict(stats, binding_limit=1),
+                        dict(reused, dispatch_tables=5), dict(reused, chained=2),
+                        {k: v for k, v in stats.items() if k != "rebound"},
+                        {k: v for k, v in stats.items() if k != "binding_limit"},
                         dict(stats, chained=1-links), dict(stats, chained=2), dict(stats, chained=True),
                         dict(stats, dispatch_tables=1-links), dict(stats, dispatch_tables=2),
                         {k: v for k, v in stats.items() if k != "chained"},

@@ -408,7 +408,7 @@ impl Image {
             .wasm_threads(true)
             .epoch_interruption(true);
         let compact = profile == Profile::Compact;
-        if compact {
+        if compact || compute {
             config.wasm_tail_call(true);
         }
         if profile == Profile::Serial || compute || compact {
@@ -459,7 +459,8 @@ impl Image {
                 let key = hex::encode(Sha256::digest(include_bytes!("compact.rs")));
                 path.with_extension(format!("compact-{key}.wasm"))
             } else if compute {
-                path.with_extension("compute.wasm")
+                let key = hex::encode(Sha256::digest(include_bytes!("jit_stubs.rs")));
+                path.with_extension(format!("compute-{key}.wasm"))
             } else {
                 path
             }
@@ -585,6 +586,9 @@ impl Image {
         let bytes = smp.as_deref().unwrap_or(bytes);
         use super::rewrite::{Bodies, Module as Rewrite};
         let mut module = Rewrite::new();
+        let stubs = (marks == Some(super::dirty::Marks::FullScan))
+            .then(|| super::jit_stubs::Plan::read(bytes))
+            .transpose()?;
         let mut exports = ExportSection::new();
         let mut arities = Vec::new();
         let mut params = Vec::new();
@@ -650,7 +654,15 @@ impl Image {
                 Payload::CodeSectionEntry(body) => {
                     // The first function initializes the shared memory before
                     // any secondary CPU starts.
-                    if let Some(marks) = marks.filter(|_| !shared_init || module.written() != 0) {
+                    let stub = match &stubs {
+                        Some(plan) => plan.rewrite(module.written(), body.as_bytes())?,
+                        None => None,
+                    };
+                    if let Some(bytes) = stub {
+                        module.raw(&bytes);
+                    } else if let Some(marks) =
+                        marks.filter(|_| !shared_init || module.written() != 0)
+                    {
                         super::dirty::instrument(
                             body,
                             params[module.written() as usize],
@@ -1118,6 +1130,18 @@ pub(super) struct Shared {
 }
 
 impl Shared {
+    #[cfg(test)]
+    pub(super) fn test_task(stop: CancellationToken) -> Self {
+        let (_client, bus) = Bus::new();
+        Self::new(Arc::new(Mutex::new(State {
+            host: Host::new(bus, stop, Arc::from([])),
+            regs: [Val::I64(0); 4],
+            dropped: Vec::new(),
+            prev: 0,
+            switch: None,
+        })))
+    }
+
     /// Check cancellation and the shared CPU meter at both ends of compilation.
     pub(super) fn checked_guest_time_ns(&self) -> wasmtime::Result<u64> {
         let mut state = self.lock().unwrap();

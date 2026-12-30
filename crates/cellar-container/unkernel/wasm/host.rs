@@ -242,6 +242,13 @@ impl Host {
         let flags = self.dirty.clone();
         let put = |at, bytes: &[u8]| ram.write(flags.as_ref(), at, bytes);
         match op {
+            // The compute kernel shares its rewrite with optional guest JIT.
+            // With translation disabled every stub takes the interpreter path.
+            "kw_host_jit_compile"
+                if p(0) == 0 && p(1) == 0 && args[3].unwrap_i32() == super::jit_stubs::BIND =>
+            {
+                return Ok(0)
+            }
             "kw_host_jit_caps"
             | "kw_host_jit_free"
             | "wasm_driver_virtio_init"

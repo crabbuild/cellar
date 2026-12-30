@@ -318,8 +318,10 @@ jobs:
             all(.repeatability[]; (.passes | length) == 2 and
               ((.latency_gaps | length) + (.faster_in_both_orders | length)) == 11) and
             all(.runs.jit[]; .profile == "jit" and .jit.installed > 0 and .jit.rejected == 0 and
+                .jit.rebound > 0 and .jit.binding_limit == 0 and
                 .jit.chained == 0 and .jit.dispatch_tables == 0) and
             all(.runs.chained[]; .profile == "jit-chained" and .jit.installed > 0 and .jit.rejected == 0 and
+                .jit.rebound > 0 and .jit.binding_limit == 0 and
                 .jit.chained > 0 and .jit.chained <= .jit.installed and .jit.dispatch_tables > 0) and
             all(.runs.native[]; .profile == "native" and .cache_hit == false) and
             all(.runs.parallel[]; .profile == "parallel" and .compiler_threads == 4 and
@@ -449,6 +451,7 @@ jobs:
             . as $profile | [$runs[] | select(.profile == $profile)] |
             map(.cache_hit) == [false,true] and map(.rewrite_hit) == [false,true] and
             all(.[]; .jit.installed > 0 and .jit.rejected == 0 and .jit.compile_ns > 0 and
+                .jit.rebound >= 0 and .jit.binding_limit == 0 and
                 ((.jit.chained > 0) == ($profile == "cached-jit-chained")) and
                 ((.jit.dispatch_tables > 0) == ($profile == "cached-jit-chained")) and
                 .jit.peak_vm_bytes > 0 and .jit.peak_vm_bytes <= 16777216))' "$RUNNER_TEMP/codegen.json"
