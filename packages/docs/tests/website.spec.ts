@@ -323,13 +323,18 @@ test("jump between homepage sections from the phone menu", async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 800 });
   await page.goto("/#handlers");
   await expect(page.locator("#handlers h2")).toBeInViewport();
-  await page.getByRole("button", { name: "Navigation" }).click();
+  // Retrying a click during hydration can scroll the sticky button to the
+  // bottom of the viewport and change the position saved for Back.
+  const menu = page.getByRole("button", { name: "Navigation" });
+  await expect(menu).toBeInViewport();
+  await menu.click({ scroll: "none" });
   const index = page.getByRole("navigation", { name: "On this page" });
   await index.getByRole("link", { name: "Durability" }).click();
   await expect(page.getByRole("dialog")).toBeHidden();
   await expect(page).toHaveURL(/\/#durability$/);
   await expect(page.locator("#durability h2")).toBeInViewport();
   await page.goBack();
+  await expect(page).toHaveURL(/\/#handlers$/);
   await expect(page.locator("#handlers h2")).toBeInViewport();
 });
 
