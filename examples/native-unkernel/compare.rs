@@ -10,7 +10,7 @@ use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellule::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
 use cellule_container::{
-    unkernel::{CheckpointPublication, Config, Image, Job, Unkernel},
+    unkernel::{CheckpointPublication, Config, Image, Job, OutputChunk, Unkernel},
     Adapter, Limits, Operation, Ownership,
 };
 use host::{Host, CLASS};
@@ -59,9 +59,59 @@ enum TransferMode {
     Adapter,
     Native,
     Shared,
+    Pipe,
 }
 
 impl Comparison {
+    // Measure from a fresh prepared guest to first output and through
+    // teardown. Verify a different binary payload every round, including
+    // one untimed warmup. Keep this separate from filesystem operations.
+    async fn pipes(&self, ctx: &Context, mut report: serde_json::Value) -> Result<Output> {
+        self.progress.lock().unwrap().enter(0, "prepare pipe guest");
+        let template = self.runtime.prepare(ctx, Job::new(["true"])).await?;
+        let mut samples = Vec::new();
+        for round in 0..=self.rounds {
+            self.progress.lock().unwrap().enter(round, "echo and close");
+            let expected = payload(self.transfer_bytes, round);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            let job = Job::new(["/bin/sh", "-c", "exec cat"])
+                .stdin(expected.clone())
+                .max_output_bytes(expected.len())
+                .stream_to(tx);
+            let mut received = Vec::with_capacity(expected.len());
+            let start = cellule::asyncrt::instant();
+            let drain = async {
+                let mut first = None;
+                while let Some(chunk) = rx.recv().await {
+                    let OutputChunk::Stdout(bytes) = chunk else {
+                        anyhow::bail!("unexpected stderr from cat");
+                    };
+                    ensure!(!bytes.is_empty() && bytes.len() <= expected.len() - received.len());
+                    first.get_or_insert_with(|| start.elapsed().as_micros());
+                    received.extend_from_slice(&bytes);
+                }
+                first.context("missing pipe output")
+            };
+            let (exit, first) = futures_util::future::try_join(
+                self.runtime.run_prepared(ctx, &template, job),
+                drain,
+            )
+            .await?;
+            let total = start.elapsed().as_micros();
+            ensure!(exit.exit_code == 0 && exit.stdout.is_empty() && exit.stderr.is_empty());
+            ensure!(received == expected, "pipe content mismatch");
+            ensure!(
+                self.runtime.active_guests() == 0,
+                "pipe guest still running"
+            );
+            if round != 0 {
+                samples.push([first, total]);
+            }
+        }
+        report["samples"] = json!(samples);
+        Ok(Output::Http(Response::from_json(&report)?.into_http(ctx)?))
+    }
+
     // Dedicated device measurement. Each call includes opening the name,
     // checking the mapping and releasing the kernel's export. Neither
     // creating the file nor the first verified round contributes samples.
@@ -181,6 +231,10 @@ impl Cell for Comparison {
                 report["guest"] = json!(String::from_utf8(
                     STANDARD.decode(result["stdout"].as_str().context("missing Alpine probe")?)?
                 )?);
+            }
+            if self.mode == TransferMode::Pipe {
+                call(Operation::Destroy, json!({})).await?;
+                return Box::pin(self.pipes(&ctx, report)).await;
             }
             let command = json!({"options":{"cmd":["uname","-s"]},"max_bytes":64});
             let arithmetic = json!({
@@ -380,7 +434,7 @@ fn main() -> Result<()> {
     let cpus = args.next().context("cpus")?.parse()?;
     ensure!((1..=100).contains(&rounds));
     let profile = args.next();
-    let matched = profile.as_deref() == Some("matched");
+    let matched = matches!(profile.as_deref(), Some("matched" | "pipe"));
     let kernel = std::fs::read(if matched {
         input.join("smp.wasm")
     } else {
@@ -393,8 +447,8 @@ fn main() -> Result<()> {
     let transfer_bytes = match args.next() {
         Some(value) => {
             ensure!(
-                matches!(profile.as_deref(), Some("native" | "kwshm")),
-                "native or shared transfers only"
+                matches!(profile.as_deref(), Some("native" | "kwshm" | "pipe")),
+                "native, shared or pipe transfers only"
             );
             value.parse::<usize>()?
         }
@@ -412,7 +466,7 @@ fn main() -> Result<()> {
         Some("kwshm") if cpus == 1 => {
             Image::compile_cached(&kernel, &cache)?.with_shared_files()?
         }
-        Some("compute" | "native" | "matched") if cpus == 1 => {
+        Some("compute" | "native" | "matched" | "pipe") if cpus == 1 => {
             Image::compile_cached_compute(&kernel, &cache)?
         }
         Some("jit") if cpus == 1 => Image::compile_jit(&kernel, 256)?,
@@ -457,6 +511,7 @@ fn main() -> Result<()> {
     let image = Arc::new(image);
     let mode = match profile.as_deref() {
         Some("native" | "matched") => TransferMode::Native,
+        Some("pipe") => TransferMode::Pipe,
         Some("kwshm") => TransferMode::Shared,
         _ => TransferMode::Adapter,
     };

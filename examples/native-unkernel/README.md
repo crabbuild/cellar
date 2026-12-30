@@ -426,7 +426,6 @@ RSS includes runtime overhead and allocator retention after template invalidatio
 Samples depend on host pressure and do not establish a peak or guest RAM limit.
 
 Latencies use nearest-rank percentiles in microseconds. Throughput counts completed commands over timed batches.
-
 The [paired harness](../../tools/qualification/unkernel/compare.py) uses fresh caches and reverses process order. Ratios below one in `relative_to_wasmkernel` favor Cellule. Peak RSS and CPU include startup. Compare through save to include lazy restoration.
 
 At one vCPU, `--extended` adds native transfers, parallel compilation, static dispatch and guest translation (256 blocks per VM). Compare `fast` with `jit` for block optimization and `chained` for tail calls. `jit_cost` includes startup and recovery. `jit_activity` tracks installs, reuse and compilation nanoseconds per operation.
@@ -437,6 +436,7 @@ At one vCPU, `--extended` adds native transfers, parallel compilation, static di
 cargo build --release --locked -j1 -p cellule-container --features unkernel-wasmtime --example unkernel-compare
 python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellule-comparison" --rounds 20 --extended
 python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellule-comparison" --rounds 20 --matched-alpine
+python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellule-comparison" --rounds 20 --pipe-bytes 1048576
 python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellule-comparison" --rounds 20 --native-transfer-bytes 1048576
 python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellule-comparison" --rounds 20 --shared-file-bytes 1048576
 python3 tools/qualification/unkernel/codegen.py --scratch "$HOME/Workspace/cellule-comparison" --rounds 20
@@ -444,7 +444,7 @@ python3 tools/qualification/unkernel/codegen.py --scratch "$HOME/Workspace/cellu
 
 - The [compiler comparison](../../tools/qualification/unkernel/codegen.py) restarts the host with only the kernel cache. For `cached-jit`, compare kernel preparation (`compile_us`) with guest translation (`jit.compile_ns`) and the highest per-VM compiled image charge (`jit.peak_vm_bytes`).
 - Each round verifies a distinct 65,553-byte transfer by default. `--native-transfer-bytes` compares only native I/O and WasmKernel at 1–1,048,576 bytes on one vCPU. `file_us` measures a separate 64 KiB guest write and length check.
-
 - The default uses different kernels. `--matched-alpine` uses the upstream kernel and set R Alpine on both hosts (one CPU, 256 MiB, guest root). Each checks the Linux release, Alpine version, UID and BusyBox digest. JIT and shell behavior remain host-specific.
+- `--pipe-bytes` runs `exec cat` on fresh prepared guests with the same Alpine inputs. Both timers start before restore. `first_stdout_us` ends at the first nonempty stdout chunk and `echo_close_us` after teardown. Each host checks the changing binary payload, empty stderr and successful exit, including one untimed warmup per process.
 - The separate kwshm test uses the same base kernel. Both hosts reopen, copy, check and close each time. File creation and one warmup round are outside the latency samples.
 - WasmKernel's `save_admission_waits` counts waits for an exited command to leave its job table. Measured saves include up to five waits each.

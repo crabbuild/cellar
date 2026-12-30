@@ -83,6 +83,47 @@ class Paired(unittest.TestCase):
         self.data = dict(cellule=measurements(4), optimized=measurements(1),
                          compute=measurements(3), wasmkernel=measurements(2))
 
+    def test_pipe_pair_times_only_echo_on_fresh_matched_guests(self):
+        sample = dict(samples=[[3, 8], [7, 9]], profile="pipe", transfer_bytes=1 << 20,
+                      guest=compare.ALPINE_PROBE, seconds=3, cpu_seconds=2, peak_rss_bytes=2**20)
+        host = dict(sample, cache_hit=False, rewrite_hit=False, compile_us=100)
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(compare, "matched_fixture", return_value="verified") as fixture,
+              patch.object(compare, "digest", return_value=BASE_KERNEL),
+              patch.object(compare, "execute", side_effect=[host, sample, sample, host]) as run):
+            root = Path(tmp)
+            report = compare.pipes("host", ("peer", "set"), "kernel", root, 2, 1 << 20)
+            fixture.assert_called_once_with("kernel", "set", root / "matched")
+        args = [call.args[1] for call in run.call_args_list]
+        self.assertEqual([a[0] for a in args], ["host", "peer", "peer", "host"])
+        self.assertEqual(len({a[2] for a in args}), 4)
+        for binary, kernel, path, rounds, cpus, *tail in args:
+            self.assertEqual((kernel, rounds, cpus), ("verified", "2", "1"))
+            self.assertEqual(tail, ["1048576", "pipe"] if binary == "peer" else
+                             ["pipe", path / "cache", "1048576"])
+        for summary in report["summary"].values():
+            self.assertEqual(summary["observations"], 4)
+            self.assertEqual(summary["first_stdout_us"]["p50"], 3)
+            self.assertEqual(summary["echo_close_us"]["p95"], 9)
+            self.assertNotIn("warm_us", summary)
+
+    def test_pipe_pair_rejects_invalid_pass_on_either_host(self):
+        peer = dict(samples=[[3, 8]], profile="pipe", transfer_bytes=101, guest=compare.ALPINE_PROBE,
+                    seconds=3, cpu_seconds=2, peak_rss_bytes=2**20)
+        host = dict(peer, cache_hit=False, rewrite_hit=False, compile_us=100)
+        for index in range(4):
+            for bad in [dict(samples=[]), dict(samples=[[3, 8], [3, 8]]), dict(samples=[[9, 8]]),
+                        dict(samples=[[0, 3]]), dict(samples=[[True, 3]]), dict(samples=[[3]]),
+                        dict(guest="wrong"), dict(transfer_bytes=100), dict(profile="kwshm")]:
+                reports = [host, peer, peer, host]
+                reports[index] = reports[index] | bad
+                with (self.subTest(index=index, bad=bad), tempfile.TemporaryDirectory() as tmp,
+                      patch.object(compare, "matched_fixture", return_value="verified"),
+                      patch.object(compare, "digest", return_value=BASE_KERNEL),
+                      patch.object(compare, "execute", side_effect=reports),
+                      self.assertRaises(ValueError)):
+                    compare.pipes("host", ("peer", "set"), "kernel", Path(tmp), 1, 101)
+
     def test_shared_file_pair_uses_the_same_kernel_and_fresh_caches(self):
         sample = dict(samples=[[3, 8], [7, 6]], profile="kwshm", transfer_bytes=101,
                       seconds=3, cpu_seconds=2, peak_rss_bytes=2**20)

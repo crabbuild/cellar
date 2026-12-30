@@ -31,6 +31,7 @@ METRICS = ("warm_us", "prepared_uname_close_us", "fork_handle_us",
 PHASES = ("capture_us", "seal_us", "publish_us", "sync_us")
 SIZES = ("sealed_bytes", "read_bytes", "reused_bytes")
 SHARED_METRICS = ("write_us", "read_us")
+PIPE_METRICS = ("first_stdout_us", "echo_close_us")
 JIT_OPERATIONS = ("uname", "shell", "file", "sha256", "gzip", "upload", "download")
 JIT_COUNTERS = ("installed", "rebound", "compile_ns")
 BASE_KERNEL = "462be42ae29e3b0797dbb49fd55bf1a092d8b7f31c4dcd781c42038edd52d61b"
@@ -130,6 +131,21 @@ def shared_files(cellule, peer, kernel, scratch, rounds, size):
     """Measure kwshm separately. Both runtimes boot the same base kernel."""
     if not 1 <= size <= 1 << 20 or not 1 <= rounds <= 100 or digest(kernel) != BASE_KERNEL:
         raise ValueError("invalid shared file parameters or kernel")
+    return transfer_pair(cellule, peer, kernel, scratch, rounds, size, "kwshm", SHARED_METRICS)
+
+
+def pipes(cellule, reference_host, kernel, scratch, rounds, size):
+    """Compare fresh prepared guests, including command startup and teardown."""
+    if not 1 <= size <= 1 << 20 or not 1 <= rounds <= 100:
+        raise ValueError("invalid pipe parameters")
+    peer, fixture = reference_host
+    image = matched_fixture(kernel, fixture, scratch / "matched")
+    report = transfer_pair(cellule, peer, image, scratch, rounds, size, "pipe", PIPE_METRICS)
+    report.update(rootfs_set=SET, rootfs_sha256=DIGESTS["alpine.erofs"], guest_uid=0)
+    return report
+
+
+def transfer_pair(cellule, peer, kernel, scratch, rounds, size, profile, metrics):
     binaries = {"cellule": cellule, "wasmkernel": peer}
     runs = {name: [] for name in binaries}
     order = [*binaries, *reversed(binaries)]
@@ -138,23 +154,28 @@ def shared_files(cellule, peer, kernel, scratch, rounds, size):
         directory.mkdir()
         args = [binaries[name], kernel, directory, str(rounds), "1"]
         if name == "cellule":
-            args.extend(["kwshm", directory / "cache", str(size)])
+            args.extend([profile, directory / "cache", str(size)])
         else:
-            args.extend([str(size), "kwshm"])
+            args.extend([str(size), profile])
         report = execute(directory, args)
         if name == "cellule" and (report.get("cache_hit") is not False
                                   or report.get("rewrite_hit") is not False):
-            raise ValueError("expected a fresh shared file benchmark cache")
+            raise ValueError(f"expected a fresh {profile} benchmark cache")
         rows = report.get("samples")
-        if (report.get("profile") != "kwshm" or type(report.get("transfer_bytes")) is not int
+        if (report.get("profile") != profile or type(report.get("transfer_bytes")) is not int
                 or report["transfer_bytes"] != size or not isinstance(rows, list) or len(rows) != rounds
-                or any(not isinstance(row, list) or len(row) != len(SHARED_METRICS)
+                or any(not isinstance(row, list) or len(row) != len(metrics)
                        or any(type(us) is not int or us <= 0 for us in row) for row in rows)):
-            raise ValueError("invalid shared file samples")
+            raise ValueError(f"invalid {profile} samples")
+        if profile == "pipe":
+            if report.get("guest") != ALPINE_PROBE:
+                raise ValueError("unexpected kernel, Alpine release, UID or BusyBox digest")
+            if any(first > total for first, total in rows):
+                raise ValueError("first stdout arrived after teardown")
         runs[name].append(report)
-    summary = {k: summarize(v, SHARED_METRICS) for k, v in runs.items()}
+    summary = {k: summarize(v, metrics) for k, v in runs.items()}
     return dict(host=platform.platform(), cpus=1, memory_mib=256, reference=REVISION,
-                kernel_sha256=BASE_KERNEL, transfer_bytes=size, order=order, metrics=SHARED_METRICS,
+                kernel_sha256=BASE_KERNEL, transfer_bytes=size, order=order, metrics=metrics,
                 binaries={k: digest(v) for k, v in binaries.items()}, runs=runs, summary=summary)
 
 
@@ -402,11 +423,16 @@ def main():
                         help="boot both one-vCPU hosts with the same kernel, Alpine root and guest UID")
     choice.add_argument("--native-transfer-bytes", type=int,
                         help="compare the native file API and WasmKernel on a single vCPU, up to 1 MiB")
+    choice.add_argument("--pipe-bytes", type=int,
+                        help="echo binary stdin on fresh matched Alpine guests, up to 1 MiB")
     choice.add_argument("--shared-file-bytes", type=int,
                         help="compare named kwshm transfers on one vCPU, up to 1 MiB")
     args = parser.parse_args()
     if args.matched_alpine and args.cpus != 1:
         parser.error("--matched-alpine requires one vCPU")
+    if args.pipe_bytes is not None and (
+            args.cpus != 1 or not 1 <= args.pipe_bytes <= 1 << 20 or args.partial):
+        parser.error("--pipe-bytes requires one vCPU, 1–1048576 bytes and no partial report")
     if args.shared_file_bytes is not None and (
             args.cpus != 1 or not 1 <= args.shared_file_bytes <= 1 << 20 or args.partial):
         parser.error("--shared-file-bytes requires one vCPU, 1–1048576 bytes and no partial report")
@@ -419,6 +445,9 @@ def main():
     cellule = args.cellule.resolve(strict=True)
     host = reference(root / "wk")
     with tempfile.TemporaryDirectory(dir=root) as tmp:
+        if args.pipe_bytes is not None:
+            print(json.dumps(pipes(cellule, host, kernel, Path(tmp), args.rounds, args.pipe_bytes), indent=2))
+            return
         if args.shared_file_bytes is not None:
             print(json.dumps(shared_files(cellule, host[0], kernel, Path(tmp), args.rounds,
                                           args.shared_file_bytes), indent=2))

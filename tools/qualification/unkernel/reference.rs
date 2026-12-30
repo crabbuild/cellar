@@ -3,7 +3,9 @@
 //! Built only in the independent, pinned WasmKernel checkout by compare.py.
 use serde_json::json;
 use std::{error::Error, path::PathBuf, time::Instant};
-use wasmkernel_sandbox::{Cmd, Config, Exit, KernelSet, Kernels, Limits, Sandbox, Sandboxes, Who};
+use wasmkernel_sandbox::{
+    Cmd, Config, Exit, KernelSet, Kernels, Limits, Sandbox, Sandboxes, Stream, Who,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -86,6 +88,39 @@ fn shared_files(kernel: PathBuf, cache: PathBuf, rounds: usize, size: usize) -> 
     Ok(())
 }
 
+// Match run_prepared: start before restoring a fresh guest and stop after
+// closing it. The probe and one fully verified warmup precede the samples.
+fn pipes(runtime: &Sandboxes, rounds: usize, size: usize) -> Result<Vec<[u128; 2]>> {
+    let mut samples = Vec::with_capacity(rounds);
+    for round in 0..=rounds {
+        let expected = payload(size, round);
+        let command = Cmd::new("exec cat").root().stdin(expected.clone());
+        let mut received = Vec::with_capacity(size);
+        let mut first = None;
+        let mut invalid = false;
+        let start = Instant::now();
+        let fresh = runtime.open("fresh")?;
+        let result = fresh.run_with(command, Limits::default(), |stream, bytes| {
+            if stream != Stream::Stdout || bytes.is_empty() || bytes.len() > size - received.len() {
+                invalid = true;
+                return;
+            }
+            first.get_or_insert_with(|| start.elapsed().as_micros());
+            received.extend_from_slice(bytes);
+        });
+        fresh.close()?;
+        let total = start.elapsed().as_micros();
+        if result? != Exit::Status(0) || invalid || received != expected {
+            return Err(format!("invalid pipe echo in round {round}").into());
+        }
+        let first = first.ok_or("missing pipe output")?;
+        if round != 0 {
+            samples.push([first, total]);
+        }
+    }
+    Ok(samples)
+}
+
 fn payload(size: usize, round: usize) -> Vec<u8> {
     (0..size)
         .map(|i| {
@@ -151,7 +186,7 @@ fn main() -> Result<()> {
         Some("kwshm") if cpus == 1 => {
             return shared_files(set, directory.join("cache"), rounds, transfer_bytes);
         }
-        Some("matched") if cpus == 1 => true,
+        Some("matched" | "pipe") if cpus == 1 => true,
         None => false,
         _ => return Err("invalid comparison mode".into()),
     };
@@ -172,6 +207,15 @@ fn main() -> Result<()> {
     if matched {
         let probe = "uname -r && cat /etc/alpine-release && id -u && sha256sum /bin/busybox";
         report["guest"] = json!(String::from_utf8(run(&session, probe, true)?)?);
+    }
+    if mode.as_deref() == Some("pipe") {
+        session.close()?;
+        let samples = pipes(&runtime, rounds, transfer_bytes);
+        runtime.shutdown();
+        report["samples"] = json!(samples?);
+        report["profile"] = json!("pipe");
+        println!("{report}");
+        return Ok(());
     }
     let check = |machine: &Sandbox, command: &str, expected: &[u8]| -> Result<()> {
         if run(machine, command, matched)? != expected {
