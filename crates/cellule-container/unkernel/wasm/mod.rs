@@ -62,7 +62,7 @@ use tokio::sync::{oneshot, watch, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tty::Env;
 pub(super) use tty::Process;
-pub(super) use vsock::Stream as TcpStream;
+pub(super) use vsock::{Stream as TcpStream, MAX_VSOCK_PAYLOAD, VSOCK_HEADER};
 
 #[derive(Clone, Default)]
 pub(super) struct Boot {

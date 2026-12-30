@@ -1,6 +1,7 @@
 // Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Uncompressed KWSNAP1 interchange for a quiescent, single-CPU base image.
+use crate::unkernel::wasm::{MAX_VSOCK_PAYLOAD, VSOCK_HEADER};
 use anyhow::{ensure, Context as _, Result};
 use serde::{Deserialize, Serialize};
 
@@ -73,7 +74,7 @@ impl State {
         reserve: impl FnOnce(usize) -> Result<()>,
     ) -> Result<Vec<u8>> {
         ensure!(
-            self.size.is_multiple_of(PAGE) && (1..=4096).contains(&self.max),
+            self.size.is_multiple_of(PAGE) && (1..=MAX_VSOCK_PAYLOAD).contains(&self.max),
             "invalid machine"
         );
         let mut previous = None;
@@ -105,7 +106,7 @@ impl State {
             devices: Devices {
                 vsock: Socket {
                     guest_cid: self.cid,
-                    rx_max: self.max as u32 + 44,
+                    rx_max: (self.max + VSOCK_HEADER) as u32,
                 },
             },
         })?;
@@ -166,10 +167,11 @@ impl State {
             "incompatible KWSNAP1 guest"
         );
         let socket = h.devices.vsock;
+        let max = (socket.rx_max as usize).saturating_sub(VSOCK_HEADER);
         let nanos = h.monotonic_ms * 1e6;
         ensure!(
             socket.guest_cid == 3
-                && (45..=65536).contains(&socket.rx_max)
+                && (1..=MAX_VSOCK_PAYLOAD).contains(&max)
                 && (0.0..u64::MAX as f64).contains(&nanos),
             "invalid KWSNAP1 device state"
         );
@@ -190,7 +192,7 @@ impl State {
                 size,
                 monotonic: nanos.round() as u64,
                 cid: socket.guest_cid,
-                max: (socket.rx_max as usize - 44).min(4096),
+                max,
             },
             pages,
         ))

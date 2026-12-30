@@ -6,7 +6,7 @@ use super::{stream::Spec, Reply, Request, FRAME};
 use crate::{
     unkernel::{
         governor::Account,
-        wasm::{Checkpoint, Memory},
+        wasm::{Checkpoint, Memory, MAX_VSOCK_PAYLOAD},
     },
     Validation,
 };
@@ -115,7 +115,10 @@ pub(super) fn decode<T: serde::de::DeserializeOwned>(
     let monotonic = u64::from_le_bytes(meta[..8].try_into()?);
     let cid = u32::from_le_bytes(meta[8..12].try_into()?);
     let max = u32::from_le_bytes(meta[12..].try_into()?) as usize;
-    ensure!((1..=4096).contains(&max), "invalid worker socket limit");
+    ensure!(
+        (1..=MAX_VSOCK_PAYLOAD).contains(&max),
+        "invalid worker socket limit"
+    );
     let start = data;
     let memory = Memory::decode_base(&mut data, profile.ram(), account, || Ok(start))?;
     ensure!(data.is_empty(), "trailing worker state");
@@ -154,8 +157,16 @@ mod tests {
         let mut extra = frame;
         extra.extend_from_slice(&[0; 20]);
         assert!(decode::<u32>(Profile::BASE, &extra, None).is_err());
-        extra[4 + 2 + 12] = 1;
-        assert!(decode::<u32>(Profile::BASE, &extra, None)?.1.is_some());
+        let offset = extra.len() - 8;
+        for max in [MAX_VSOCK_PAYLOAD + 1, 32404, MAX_VSOCK_PAYLOAD, 1] {
+            extra[offset..offset + 4].copy_from_slice(&(max as u32).to_le_bytes());
+            let result = decode::<u32>(Profile::BASE, &extra, None);
+            if max <= MAX_VSOCK_PAYLOAD {
+                assert_eq!(result?.1.unwrap().max, max);
+            } else {
+                assert!(result.is_err());
+            }
+        }
         extra.push(1);
         assert!(decode::<u32>(Profile::BASE, &extra, None).is_err());
         assert!(decode::<u32>(Profile::BASE, &u32::MAX.to_le_bytes(), None).is_err());
