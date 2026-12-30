@@ -8,8 +8,7 @@ use crate::container::{image_reference, ContainerSpec, EngineOptions};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{UnixListener, UnixStream};
 
-#[path = "../tests/support/html.rs"]
-mod fixture;
+use crate::test_deployment as fixture;
 
 const CELL: &str = "Sandbox:kept";
 const SCRIPT: &str = "container-stop";
