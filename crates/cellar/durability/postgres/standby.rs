@@ -7,6 +7,7 @@
 use super::{
     asyncrt,
     collection::{Delta, Snapshot},
+    journal::Group,
     operations::{Control, Metrics},
     physical::{self, Verified},
     Journal, Working,
@@ -92,38 +93,56 @@ impl Replica {
         .await?
     }
 
-    fn copy(
-        &mut self,
-        data: &Path,
-        timeline: u32,
-        end: Position,
-        expected: Option<&Wal>,
-    ) -> Result<()> {
+    fn copy_checkpoint(&mut self, data: &Path, timeline: u32, end: Position) -> Result<()> {
         let mut cursor = self.worker.published.flushed;
-        let mut index = 0;
         while cursor < end.flushed {
             let bytes = archive::read_wal(data, timeline, cursor, end.flushed)?;
-            let piece = match expected {
-                Some(wal) => wal
-                    .pieces
-                    .get(index)
-                    .context("missing confirmed standby WAL")?
-                    .clone(),
-                None => Piece::of(&bytes)?,
-            };
-            self.worker.write(&piece, &bytes)?;
+            self.worker.write(&Piece::of(&bytes)?, &bytes)?;
             cursor.0 += bytes.len() as u64;
-            index += 1;
         }
+        self.worker.publish(end)
+    }
+
+    pub(super) fn deliver(&mut self, data: &Path, timeline: u32, groups: &[Group]) -> Result<()> {
+        // Standby::write checks every piece against its archive digest.
+        // The receiver sees only the final contiguous end, even if a file
+        // read or digest check fails halfway through a batch.
+        let end = write_confirmed(
+            data,
+            timeline,
+            self.worker.published,
+            groups,
+            |piece, bytes| self.worker.write(piece, bytes),
+        )?;
         self.worker.publish(end)
     }
 }
 
-impl Replica {
-    pub(super) fn deliver(&mut self, data: &Path, timeline: u32, wal: &Wal) -> Result<()> {
-        wal.validate(self.worker.published)?;
-        self.copy(data, timeline, wal.end, Some(wal))
+fn write_confirmed(
+    data: &Path,
+    timeline: u32,
+    mut previous: Position,
+    groups: &[Group],
+    mut write: impl FnMut(&Piece, &[u8]) -> Result<()>,
+) -> Result<Position> {
+    ensure!(!groups.is_empty(), "empty PostgreSQL standby batch");
+    for group in groups {
+        let wal = &group.wal;
+        wal.validate(previous)?;
+        if group.inline.is_empty() {
+            let mut at = wal.start;
+            for piece in &wal.pieces {
+                let bytes = archive::read_wal(data, timeline, at, wal.end.flushed)?;
+                write(piece, &bytes)?;
+                at.0 += bytes.len() as u64;
+            }
+        } else {
+            ensure!(wal.pieces.len() == 1, "invalid captured standby group");
+            write(&wal.pieces[0], &group.inline)?;
+        }
+        previous = wal.end;
     }
+    Ok(previous)
 }
 
 impl Working {
@@ -148,7 +167,7 @@ impl Working {
                 end.ticket == replica.worker.published.ticket,
                 "standby ticket changed during backup"
             );
-            replica.copy(&self.data(), self.db.cluster().timeline, end, None)?;
+            replica.copy_checkpoint(&self.data(), self.db.cluster().timeline, end)?;
             anyhow::Ok((self, replica))
         })
         .await??;
@@ -430,4 +449,48 @@ async fn store_wal(
     }
 
     Ok(replica)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_captures_use_only_confirmed_bytes_and_reject_gaps() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let at = |n: u64| Position {
+            ticket: n,
+            flushed: Lsn(100 + 3 * n),
+        };
+        let group = |n: u64| -> Result<Group> {
+            let inline = vec![n as u8; 3];
+            Ok(Group {
+                wal: Wal {
+                    start: at(n - 1).flushed,
+                    end: at(n),
+                    pieces: vec![Piece::of(&inline)?],
+                },
+                inline,
+            })
+        };
+        // No pg_wal exists here. An inline capture must not reopen it.
+        let mut batch = [group(1)?, group(2)?];
+        let mut received = Vec::new();
+        let end = write_confirmed(root.path(), 1, at(0), &batch, |piece, bytes| {
+            piece.check(bytes)?;
+            received.extend_from_slice(bytes);
+            Ok(())
+        })?;
+        assert_eq!(received, [1, 1, 1, 2, 2, 2]);
+        assert_eq!(end, at(2));
+        let deliver =
+            |groups: &[Group]| write_confirmed(root.path(), 1, at(0), groups, Piece::check);
+        assert!(deliver(&[]).is_err());
+        assert!(deliver(&batch[1..]).is_err());
+        batch[1].inline[0] ^= 1;
+        assert!(deliver(&batch).is_err());
+        batch[1].inline.clear();
+        assert!(deliver(&batch).is_err());
+        Ok(())
+    }
 }

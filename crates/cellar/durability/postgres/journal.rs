@@ -18,7 +18,10 @@ use object_store::{path::Path, Error, ObjectStore, PutMode, UpdateVersion};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-const WINDOW_LIMIT: usize = 64 * 1024;
+// Every CAS serializes and durably replaces the active window. Roll small
+// windows sooner to bound repeated writes of previously proven WAL. This is
+// a writer policy only. Recovery accepts older, larger windows unchanged.
+const WINDOW_LIMIT: usize = 16 * 1024;
 const MAX_HEAD: usize = 1024 * 1024;
 pub(super) const INLINE_LIMIT: u64 = 8192;
 
@@ -503,19 +506,30 @@ impl Journal {
         group.wal.validate(previous)?;
         if !group.inline.is_empty() {
             ensure!(group.wal.pieces.len() == 1, "invalid inline WAL group");
-            let piece = &group.wal.pieces[0];
-            piece.check(&group.inline)?;
+            group.wal.pieces[0].check(&group.inline)?;
+        }
+        // Both objects are immutable. Stage them together on a rollover,
+        // then wait for both results before constructing the conditional head.
+        let spill = self.published_bytes >= WINDOW_LIMIT && !self.head.window.groups.is_empty();
+        let window = async {
+            if spill {
+                let bytes = serde_json::to_vec(&self.head.window)?;
+                return anyhow::Ok(Some(self.put(bytes).await?));
+            }
+            Ok(None)
+        };
+        let payload = async {
             if group.inline.len() as u64 > INLINE_LIMIT {
-                self.put_checked(piece, std::mem::take(&mut group.inline))
+                self.put_checked(&group.wal.pieces[0], std::mem::take(&mut group.inline))
                     .await?;
             }
-        }
-        // Use the prior publication length to avoid serializing the entire
-        // active window twice for every transaction.
-        if self.published_bytes >= WINDOW_LIMIT && !self.head.window.groups.is_empty() {
-            let window = serde_json::to_vec(&self.head.window)?;
+            anyhow::Ok(())
+        };
+        let (previous, stored) = futures_util::future::join(window, payload).await;
+        stored?;
+        if let Some(piece) = previous? {
             self.head.window = Window {
-                previous: Some(self.put(window).await?),
+                previous: Some(piece),
                 groups: Vec::new(),
             };
         }

@@ -132,6 +132,9 @@ impl Backend {
             "fsync=on",
             "synchronous_commit=on",
             "full_page_writes=on",
+            // Compress full-page images before they enter the slot, archive
+            // and standby stream. Recovery uses PostgreSQL's built-in decoder.
+            "wal_compression=pglz",
             "shared_buffers=16MB",
             "timezone=UTC",
             "datestyle=ISO, YMD",

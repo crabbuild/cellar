@@ -21,7 +21,7 @@ const MAX_BACKLOG_MS: u64 = 20;
 const SYNC_PRESSURE_MS: u64 = 8;
 
 pub(super) struct Admission {
-    slots: Mutex<[Option<u64>; CAPACITY]>,
+    slots: Mutex<[Option<Slot>; CAPACITY]>,
     generation: AtomicU64,
     waiting: Semaphore,
     turn: Semaphore,
@@ -48,6 +48,11 @@ impl Default for Admission {
     }
 }
 
+struct Slot {
+    start: u64,
+    claimed: bool,
+}
+
 pub(super) struct Permit {
     index: usize,
     generation: u64,
@@ -55,6 +60,19 @@ pub(super) struct Permit {
 }
 
 impl Permit {
+    /// A claimed job still occupies its slot through proof. Its age
+    /// should pace maintenance, but it is no longer an unserved backlog.
+    pub fn claimed(&self) {
+        let mut slots = self.queue.slots.lock().expect("PGlite admission poisoned");
+        let slot = slots[self.index].as_mut().expect("live PGlite permit");
+        slot.claimed = true;
+        let available = slots.iter().any(Option::is_none);
+        drop(slots);
+        if available {
+            self.queue.released.notify_one();
+        }
+    }
+
     pub fn current(&self) -> bool {
         self.generation == self.queue.generation()
     }
@@ -116,7 +134,7 @@ impl Admission {
         if slots
             .iter()
             .flatten()
-            .any(|&start| now.saturating_sub(start) >= MAX_BACKLOG_MS)
+            .any(|slot| !slot.claimed && now.saturating_sub(slot.start) >= MAX_BACKLOG_MS)
         {
             self.delayed.fetch_add(1, Relaxed);
             return None;
@@ -125,7 +143,10 @@ impl Admission {
             self.saturated.fetch_add(1, Relaxed);
             return None;
         };
-        slots[index] = Some(now);
+        slots[index] = Some(Slot {
+            start: now,
+            claimed: false,
+        });
         Some(Permit {
             index,
             generation: self.generation(),
@@ -139,8 +160,9 @@ impl Admission {
             .expect("PGlite admission poisoned")
             .iter()
             .flatten()
+            .map(|slot| slot.start)
             .min()
-            .map(|at| now.saturating_sub(*at))
+            .map(|at| now.saturating_sub(at))
     }
 
     pub fn may_sync(&self, now: u64) -> bool {
@@ -149,7 +171,7 @@ impl Admission {
             .expect("PGlite admission poisoned")
             .iter()
             .flatten()
-            .all(|&start| now.saturating_sub(start) < SYNC_PRESSURE_MS)
+            .all(|slot| now.saturating_sub(slot.start) < SYNC_PRESSURE_MS)
     }
 }
 
@@ -198,6 +220,25 @@ mod tests {
         domain.shutdown().await;
         check?;
         Ok(())
+    }
+
+    #[test]
+    fn a_slow_proof_does_not_block_filling_free_slots() {
+        let queue = Arc::new(Admission::default());
+        let active = queue.reserve(0).unwrap();
+        let pending = queue.reserve(5).unwrap();
+        assert!(queue.reserve(25).is_none());
+        active.claimed();
+        assert!(queue.reserve(25).is_none());
+        pending.claimed();
+        let held: Vec<_> = (2..CAPACITY).map(|_| queue.reserve(25).unwrap()).collect();
+        assert!(queue.reserve(25).is_none());
+        assert!(!queue.may_sync(25));
+        assert_eq!(queue.oldest_ms(25), Some(25));
+        drop(held);
+        assert!(queue.reserve(26).is_some());
+        queue.fence();
+        assert!(!active.current());
     }
 
     #[test]

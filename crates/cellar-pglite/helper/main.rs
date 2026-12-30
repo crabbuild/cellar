@@ -48,6 +48,7 @@ fn identify(db: &mut Backend) -> Result<Cluster> {
         ("server_version_num", "170005"),
         ("fsync", "on"),
         ("full_page_writes", "on"),
+        ("wal_compression", "pglz"),
         ("synchronous_commit", "on"),
         ("wal_level", "replica"),
         ("block_size", "8192"),

@@ -126,6 +126,7 @@ impl Job {
                 .send(Err(crate::engine_api::CellOverloaded.into()));
             return None;
         }
+        self.permit.claimed();
         self.issued = true;
         Some(self)
     }
@@ -505,9 +506,11 @@ async fn serve(
                 .await
                 .context("PGlite capture timeout, outcome unknown")??;
             stages.capture.finish(start);
-            let wal = group.wal.clone();
-            let wal_bytes = wal.end.flushed.0 - wal.start.0;
+            let wal_bytes = group.wal.end.flushed.0 - group.wal.start.0;
             let standby = work.replica.is_some() || delivery.active();
+            // Keep the bounded capture until publication succeeds. Large
+            // groups contain only piece references and stay pinned on disk.
+            let captured = standby.then(|| group.clone());
             let threshold =
                 work.limits.recovery_wal_bytes - if standby { work.limits.wal_bytes } else { 0 };
             // Never execute across a lifecycle barrier, frozen snapshot,
@@ -576,8 +579,8 @@ async fn serve(
                 };
                 grouping.sample(elapsed, total, duration, wal_bytes);
             }
-            if standby {
-                delivery.enqueue(&mut work, &proof.metrics, wal).await?;
+            if let Some(group) = captured {
+                delivery.enqueue(&mut work, &proof.metrics, group).await?;
             }
             if rebuild {
                 bail!("discarding PostgreSQL working files after quota rollback");

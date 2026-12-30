@@ -231,3 +231,47 @@ async fn grouped_wal_round_trips_at_the_inline_boundary() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn rollover_and_external_payload_publish_one_contiguous_head() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let mut journal = Journal::claim(store.clone(), "", "rollover", 1, true).await?;
+    journal.begin_snapshot()?;
+    journal
+        .replace(journal.put(vec![7]).await?, position(0))
+        .await?;
+    let mut ticket = 0;
+    while journal.published_bytes < WINDOW_LIMIT {
+        ticket += 1;
+        journal.append(transaction(ticket)?).await?;
+    }
+    let older = journal.end().unwrap();
+    let inline = vec![33; INLINE_LIMIT as usize + 1];
+    let piece = Piece::of(&inline)?;
+    let end = Position {
+        flushed: Lsn(older.flushed.0 + inline.len() as u64),
+        ticket: ticket + 1,
+    };
+    let next = Group {
+        wal: Wal {
+            start: older.flushed,
+            end,
+            pieces: vec![piece.clone()],
+        },
+        inline: inline.clone(),
+    };
+    journal.append(next).await?;
+    let restored = Journal::load(store, "", "rollover").await?;
+    let history = restored.history().await?;
+    assert_eq!(history.len(), 1);
+    assert_eq!(
+        restored.groups(&history[0]).await?.last().unwrap().wal.end,
+        older
+    );
+    assert_eq!(restored.tail().len(), 1);
+    restored.tail()[0].wal.validate(older)?;
+    assert!(restored.tail()[0].inline.is_empty());
+    assert_eq!(restored.get(&piece).await?.as_ref(), inline);
+    assert_eq!(restored.end(), Some(end));
+    Ok(())
+}

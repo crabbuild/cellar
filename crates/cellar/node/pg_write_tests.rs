@@ -533,6 +533,7 @@ async fn compare(mode: Mode, pages: usize) -> Result<()> {
         size == rows,
         "unexpected size or row count {size} vs {rows}"
     );
+    let mut baseline_ticket = 0;
     if pg {
         eprintln!("SOURCE pg_heap_bytes={}", size * 8192);
         let status = control(&node, "snapshot").await?;
@@ -542,6 +543,9 @@ async fn compare(mode: Mode, pages: usize) -> Result<()> {
                 && status["restarts"] == 0,
             "expected one full backup of the loaded database {status}"
         );
+        baseline_ticket = status["archive_ticket"]
+            .as_u64()
+            .context("missing initial ticket")?;
         eprintln!("BASELINE {status}");
     } else {
         let bytes = sqlite_size(&node.info().data_dir)?;
@@ -588,6 +592,16 @@ async fn compare(mode: Mode, pages: usize) -> Result<()> {
             eprintln!("DELTA {status}");
         }
     }
+    // One ticket per successful update, including warmup. A lost reply
+    // cannot be hidden by counting an unverified mutation as a refusal.
+    let confirmed = baseline_ticket + expected.applied.len() as u64;
+    if pg {
+        let status = control(&node, "status").await?;
+        ensure!(
+            status["archive_ticket"] == confirmed && status["restarts"] == 0,
+            "live owner ticket mismatch or restart: {status}"
+        );
+    }
     let expires = close(node).await?;
     // Discard both local copies inside our temporary directory. A new
     // owner must reconstruct every observed write from the bucket alone.
@@ -604,7 +618,11 @@ async fn compare(mode: Mode, pages: usize) -> Result<()> {
     expected.verify(&client, &next).await?;
     if pg {
         let status = control(&next, "status").await?;
-        ensure!(status["restarts"] == 0, "unexpected restart");
+        ensure!(
+            status["archive_ticket"] == confirmed && status["restarts"] == 0,
+            "restored owner ticket mismatch or restart: {status}"
+        );
+        eprintln!("VERIFIED archive_ticket={confirmed} baseline_ticket={baseline_ticket}");
     }
     close(next).await?;
     eprintln!(

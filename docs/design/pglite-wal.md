@@ -83,16 +83,15 @@ Use separate migration directories for the two SQL dialects.
    The owner completes or fences issued writes even after the caller disconnects.
 2. The [helper](../../crates/cellar-pglite/helper/sql.rs) updates a protected
    ticket inside the write transaction, commits synchronously and samples
-   the flushed WAL position. An LSN measures bytes. It cannot establish
-   whether a particular transaction committed.
+   the flushed WAL position. PostgreSQL compresses full-page images with
+   PGLZ. A ticket identifies a commit. An LSN identifies a byte offset.
 3. A physical slot protects the exact interval from the last proven end
    through the flushed end. [Capture](../../crates/cellar/durability/postgres/physical.rs)
    crosses segment boundaries and includes intervening PostgreSQL records.
-4. The [journal](../../crates/cellar/durability/postgres/journal.rs) stores
-   immutable pieces, then conditionally advances one head for the SQL scope.
-   The head embeds up to 8 KiB per group and links older windows.
-   Each new activation claims a new head version, fencing stale publishers.
-   Standalone hosts use the local object store.
+4. The [journal](../../crates/cellar/durability/postgres/journal.rs)
+   embeds up to 8 KiB per group. At 16 KiB it stages the window alongside
+   external WAL before conditionally replacing the head. Each activation
+   claims a new head version to fence stale publishers.
 5. For groups up to 128 KiB, the [fleet path](../../crates/cellar/durability/postgres/fleet.rs)
    can prove writes through an eligible log epoch. The
    output gate rechecks that grant. A lost grant requires archive proof.
@@ -108,8 +107,11 @@ Use separate migration directories for the two SQL dialects.
 The owner estimates group size from SQL execution time and WAL volume.
 Under pressure, the estimated SQL budget rises from 4 to 8 ms as publication
 slows. A completed proof ends gathering. The fleet checks actual WAL bytes.
-Each transaction keeps its own result and ticket. Failed publication fences
-the speculative suffix, including reads.
+
+Slow proofs retain their slots without aging the unclaimed backlog. Each
+transaction keeps its own ticket. Failed publication fences subsequent results,
+including reads. The standby reuses captured bytes up to 128 KiB per group,
+checks every digest and publishes the contiguous end of each queued batch.
 
 Archive cleanup yields to SQL traffic and file synchronization between
 objects. Shutdown waits for the current operation. A later sweep can
