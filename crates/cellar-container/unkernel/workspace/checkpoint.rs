@@ -6,11 +6,11 @@ use super::{
     store::{self, Head},
     Codec, Config,
 };
-use crate::unkernel::wasm::Checkpoint;
-use anyhow::{ensure, Result};
+use crate::unkernel::{wasm::Checkpoint, Unkernel};
+use anyhow::{ensure, Context as _, Result};
 use cellar::{
     asyncrt,
-    sdk::{Context, Storage},
+    sdk::{CellIdentity, Context, Storage},
 };
 use rand::RngCore;
 use ring::digest::{digest, Digest, SHA256};
@@ -21,16 +21,23 @@ use std::{
 
 pub(in crate::unkernel) struct Base {
     pub(super) id: String,
+    cell: CellIdentity,
     state: Arc<Checkpoint>,
     digest: Digest,
     bytes: usize,
 }
 
 impl Base {
-    fn new(id: String, mut state: Checkpoint, bytes: &[u8]) -> Result<Arc<Self>> {
+    fn new(
+        id: String,
+        cell: CellIdentity,
+        mut state: Checkpoint,
+        bytes: &[u8],
+    ) -> Result<Arc<Self>> {
         state.memory.freeze()?;
         Ok(Arc::new(Self {
             id,
+            cell,
             state: Arc::new(state),
             digest: digest(&SHA256, bytes),
             bytes: bytes.len(),
@@ -50,6 +57,31 @@ impl Base {
 
     pub(super) fn cacheable(&self) -> bool {
         self.state.memory.retained() <= 64 * 1024 * 1024
+    }
+
+    // A freshly claimed child has no handle hint. Look only among the
+    // provider's bounded resident slots. Never pin a base between calls.
+    fn resident(provider: &Unkernel, cell: &CellIdentity, id: &str) -> Option<Arc<Self>> {
+        let domain = Arc::as_ptr(&asyncrt::services()) as usize;
+        let candidates: Vec<_> = provider
+            .host
+            .slots
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(key, slot)| {
+                key.domain == domain
+                    && key.epoch == cell.epoch
+                    && key.scope == cell.scope
+                    && slot.workspace.is_some()
+            })
+            .filter_map(|(_, slot)| slot.current())
+            .collect();
+        candidates
+            .into_iter()
+            .filter(|run| run.running())
+            .filter_map(|run| run.wasm().ok()?.resident_base())
+            .find(|base| base.id == id && &base.cell == cell)
     }
 }
 
@@ -82,7 +114,7 @@ impl Commit {
 }
 
 pub(super) async fn load(
-    config: &Config,
+    provider: &Unkernel,
     context: &Context,
     db: &Storage,
     artifact: &str,
@@ -90,20 +122,27 @@ pub(super) async fn load(
 ) -> Result<(Arc<Checkpoint>, Arc<Base>)> {
     let delta = Head::delta(db, artifact)?;
     let id = delta.as_ref().map_or(artifact, |(id, _)| id).to_owned();
+    let config = &provider.host.config;
+    let cell = context.identity().context("missing workspace cell")?;
     let codec = Codec::workspace(config, context, &id)?;
-    // Hints come exclusively from this handle or its parent in the same
-    // activation. Match the exact authenticated bytes before sharing RAM.
-    let base = if let Some(base) = hint.filter(|base| base.id == id) {
+    // Sharing RAM never replaces checking all durable bytes. The delta
+    // still requires independent authentication against this exact base.
+    let resident = hint
+        .filter(|base| base.id == id && &base.cell == cell)
+        .or_else(|| Base::resident(provider, cell, &id));
+    let base = if let Some(base) = resident {
         base.verify(db)?;
         base
     } else {
         let bytes = Head::read(db, &id, codec.max_bytes())?;
+        let cell = cell.clone();
         asyncrt::try_blocking(move || {
             let digest = digest(&SHA256, &bytes);
             let len = bytes.len();
             let state = Arc::new(codec.open_base(bytes)?);
             Ok::<_, anyhow::Error>(Arc::new(Base {
                 id,
+                cell,
                 digest,
                 bytes: len,
                 state,
@@ -132,6 +171,10 @@ pub(super) async fn seal(
     base: Option<Arc<Base>>,
 ) -> Result<Commit> {
     let artifact = store::id()?;
+    let cell = context
+        .identity()
+        .context("missing workspace cell")?
+        .clone();
     let codec = Codec::workspace(config, context, &artifact)?;
     let mut nonces = [0; 24];
     asyncrt::rng("unkernel.workspace.checkpoint").try_fill_bytes(&mut nonces)?;
@@ -162,7 +205,7 @@ pub(super) async fn seal(
         // Rebase high churn with an independent nonce even if we already
         // encrypted a candidate delta.
         let bytes = codec.seal(&state, nonces[12..].try_into()?)?;
-        let base = Base::new(artifact.clone(), state, &bytes)?;
+        let base = Base::new(artifact.clone(), cell, state, &bytes)?;
         Ok(Commit {
             seal: start.elapsed(),
             stats,

@@ -298,6 +298,10 @@ impl Guest {
         self.idle.park(timeout);
     }
 
+    pub(super) fn resident_base(&self) -> Option<Arc<Base>> {
+        self.base.upgrade()?.lock().unwrap().clone()
+    }
+
     pub(super) fn acquire(&self) -> bool {
         self.idle.acquire()
     }

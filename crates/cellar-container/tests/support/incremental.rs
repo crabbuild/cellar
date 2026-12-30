@@ -167,6 +167,36 @@ pub(super) async fn invoke(context: &Context, provider: &Unkernel, stage: &str) 
                 child.hibernate(context).await?;
                 let script=format!("test $(cat /tmp/name) = {id}; test $(tail -c 2 /tmp/blob) = {id}; cat /tmp/second");
                 ensure!(command(&mut child, context, &script).await? == b"warm\n");
+                // A fresh claim has no inherited Weak pointer. Even the
+                // first read must fit beside the resident parent's base.
+                let generation = child.generation();
+                child.hibernate(context).await?;
+                let mut reopened = provider
+                    .workspace(context, ["red", "green", "blue"][id])
+                    .await?;
+                ensure!(reopened.generation() == generation && !reopened.resident());
+                ensure!(command(&mut reopened, context, &script).await? == b"warm\n");
+                ensure!(reopened.generation() == generation + 1);
+                ensure!(child.run(context, shell("true")).await.is_err());
+                reopened.delete(context).await?;
+            }
+            if compute {
+                // A resident base may accelerate a restore, but corrupting
+                // the authenticated bytes in SQLite must still prevent boot.
+                drop(source.fork(context, "damaged").await?);
+                let mut child = provider.workspace(context, "damaged").await?;
+                let (_, _, changed) = db.sql(
+                    "UPDATE unkernel_workspace_parts SET data=zeroblob(length(data)) WHERE part=0",
+                    &[],
+                )?;
+                ensure!(changed == 1 && source.resident());
+                let before = child.generation();
+                let err = child.run(context, shell("true")).await.unwrap_err();
+                ensure!(
+                    err.to_string().contains("workspace base changed"),
+                    "{err:#}"
+                );
+                ensure!(child.generation() == before && !child.resident());
                 child.delete(context).await?;
             }
             source.delete(context).await?;

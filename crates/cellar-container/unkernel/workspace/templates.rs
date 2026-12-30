@@ -53,7 +53,7 @@ impl Unkernel {
         let authority = context.container_provider_authority()?;
         let db = context.storage()?;
         let artifact = lookup(&db, name)?;
-        let (saved, _) = checkpoint::load(&self.host.config, context, &db, &artifact, None).await?;
+        let (saved, _) = checkpoint::load(self, context, &db, &artifact, None).await?;
         authority.check(context)?;
         ensure!(lookup(&db, name)? == artifact, "workspace template changed");
         Template::from_snapshot(self, Snapshot::bind(self, context, saved)?, false)
