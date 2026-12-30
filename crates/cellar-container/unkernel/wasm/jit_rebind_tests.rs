@@ -1,6 +1,6 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
-use super::super::jit_stubs::Plan;
+use super::super::jit_stubs::{Plan, WARMUP};
 use super::*;
 use tokio_util::sync::CancellationToken;
 use wasm_encoder::{
@@ -54,7 +54,12 @@ fn kernel(engine: &Engine) -> Result<Module> {
     let mut tables = TableSection::new();
     tables.table(table_type(END.into(), Some(END.into())));
     m.section(&tables);
+    let plan = Plan::single();
+    let mut globals = wasm_encoder::GlobalSection::new();
+    plan.append_countdown(&mut globals)?;
+    m.section(&globals);
     let mut exports = ExportSection::new();
+    exports.export("remaining", ExportKind::Global, 0);
     exports.export("__indirect_function_table", ExportKind::Table, 0);
     for (i, name) in ["call", "compile", "free", "refresh"]
         .into_iter()
@@ -71,7 +76,7 @@ fn kernel(engine: &Engine) -> Result<Module> {
     );
     m.section(&elements);
     let mut code = CodeSection::new();
-    code.raw(&Plan::single().rewrite(0, &[0, 0x42, 0x7f, 0x0b])?.unwrap());
+    code.raw(&plan.rewrite(0, &[0, 0x42, 0x7f, 0x0b])?.unwrap());
     body(
         &mut code,
         &[
@@ -173,7 +178,12 @@ async fn exercise() -> Result<()> {
     let refresh = task.get_typed_func::<(), ()>(&mut second, "refresh")?;
     let call = task.get_typed_func::<BlockArgs, i64>(&mut second, "call")?;
     let args = (1, 2, 3, 4);
+    let remaining = task.get_global(&mut second, "remaining").unwrap();
+    let owner_count = owner.get_global(&mut first, "remaining").unwrap();
+    assert_eq!(remaining.get(&mut second).unwrap_i32(), WARMUP);
     assert_eq!(call.call_async(&mut second, args).await?, -1);
+    assert_eq!(remaining.get(&mut second).unwrap_i32(), WARMUP - 1);
+    assert_eq!(owner_count.get(&mut first).unwrap_i32(), WARMUP);
     for n in [2, 5] {
         let bytes = block(n);
         host::put(&ram, 128, &bytes)?;
@@ -181,6 +191,11 @@ async fn exercise() -> Result<()> {
         assert!(compile.call_async(&mut first, input).await? >= 0);
         refresh.call_async(&mut second, ()).await?;
         if n == 2 {
+            // Exercise the exact transition while a valid translation exists.
+            remaining.set(&mut second, wasmtime::Val::I32(1))?;
+            assert_eq!(call.call_async(&mut second, args).await?, -1);
+            assert_eq!(remaining.get(&mut second).unwrap_i32(), 0);
+            assert_eq!(settings.stats().rebound, 0);
             let held = vm
                 .bindings
                 .clone()
@@ -206,6 +221,9 @@ async fn exercise() -> Result<()> {
         let mut store = Store::new(&engine, Shared::test_task(CancellationToken::new()));
         let boot = sibling.instantiate_async(&mut store, &image).await?;
         let dispatch = boot.get_typed_func::<BlockArgs, i64>(&mut store, "call")?;
+        let cold = boot.get_global(&mut store, "remaining").unwrap();
+        assert_eq!(cold.get(&mut store).unwrap_i32(), WARMUP);
+        cold.set(&mut store, wasmtime::Val::I32(0))?;
         assert_eq!(dispatch.call_async(&mut store, args).await?, -1);
         assert_eq!(call.call_async(&mut second, args).await?, 15);
     }

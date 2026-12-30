@@ -9,7 +9,8 @@ import unittest
 from unittest.mock import patch
 
 from tools.qualification.unkernel.compare import (
-    BASE_KERNEL, METRICS, paired, relative_to_reference, repeatability, shared_files, summarize, validate,
+    BASE_KERNEL, JIT_OPERATIONS, METRICS, paired, relative_to_reference, repeatability, shared_files,
+    summarize, validate,
 )
 
 
@@ -129,13 +130,27 @@ class Paired(unittest.TestCase):
             stats = dict(installed=1, rebound=0, binding_limit=0, chained=links, dispatch_tables=links,
                          rejected=0, exhausted=2,
                          source_bytes=2048, native_bytes=16384, peak_vm_bytes=16384, compile_ns=10000, backoffs=1)
-            report = dict(data, profile=profile, cache_hit=hit, rewrite_hit=hit)
+            activity = {k: [[0, 0, 0]] for k in JIT_OPERATIONS}
+            report = dict(data, profile=profile, cache_hit=hit, rewrite_hit=hit, jit_activity=activity)
             validate(dict(report, jit=stats), 1, profile, hit)
-            long_run = dict(report, samples=report["samples"] * 20, publications=report["publications"] * 20)
+            for invalid in (None, {}, dict(activity, shell=[]), dict(activity, shell=[[1, 2]]),
+                            dict(activity, shell=[[True, 0, 0]]), dict(activity, uname=[[0, -1, 0]]),
+                            dict(activity, shell=[[1, 0, 9000]], file=[[0, 0, 1001]])):
+                with self.assertRaisesRegex(ValueError, "guest JIT"):
+                    validate(dict(report, jit=stats, jit_activity=invalid), 1, profile, hit)
+            long_run = dict(report, samples=report["samples"] * 20, publications=report["publications"] * 20,
+                            jit_activity={k: v * 20 for k, v in activity.items()})
+            reused = dict(stats, rebound=3, dispatch_tables=4 * links)
+            with self.assertRaisesRegex(ValueError, "guest JIT"):
+                validate(dict(long_run, jit=reused), 20, profile, hit)
+            long_run["jit_activity"]["shell"][0] = [1, 3, 10000]
             with self.assertRaisesRegex(ValueError, "guest JIT"):
                 validate(dict(long_run, jit=stats), 20, profile, hit)
-            reused = dict(stats, rebound=3, dispatch_tables=4 * links)
             validate(dict(long_run, jit=reused), 20, profile, hit)
+            sample = dict(long_run, peak_rss_bytes=1, seconds=1, cpu_seconds=1)
+            by_op = summarize([sample, sample])["jit_activity"]
+            self.assertEqual(by_op["shell"], dict(installed=2, rebound=6, compile_ns=20000, rounds_compiling=2))
+            self.assertEqual(by_op["uname"], dict(installed=0, rebound=0, compile_ns=0, rounds_compiling=0))
             for bad in (None, dict(stats, rejected=1), dict(stats, installed=0),
                         dict(stats, rebound=True), dict(stats, rebound=-1), dict(stats, binding_limit=1),
                         dict(reused, dispatch_tables=5), dict(reused, chained=2),
@@ -151,6 +166,14 @@ class Paired(unittest.TestCase):
                         dict(stats, native_bytes=1 << 26, peak_vm_bytes=(16 << 20) + 1)):
                 with self.assertRaisesRegex(ValueError, "guest JIT"):
                     validate(dict(report, jit=bad), 1, profile, hit)
+
+    def test_jit_counters_cannot_leak_into_control_profiles(self):
+        data = dict(profile="compute", transfer_bytes=65553, compile_us=1, cache_hit=True,
+                    rewrite_hit=True, samples=[[1] * len(METRICS)], publications=publications())
+        validate(data, 1, "compute", True)
+        for field in ("jit", "jit_activity"):
+            with self.assertRaisesRegex(ValueError, "unexpected guest JIT"):
+                validate(dict(data, **{field: {}}), 1, "compute", True)
 
     def test_parallel_compiler_cannot_report_a_serial_control(self):
         data = dict(profile="parallel", transfer_bytes=65553, compile_us=1, compiler_threads=4,

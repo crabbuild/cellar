@@ -16,6 +16,7 @@ use cellar_container::{
 use host::{Host, CLASS};
 use serde_json::json;
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -24,6 +25,7 @@ use std::{
 const WORKLOADS: [&str; 3] = ["head -c 65536 /dev/zero >/tmp/bench && [ \"$(wc -c </tmp/bench)\" -eq 65536 ] && echo ok", "sha256sum /tmp/bench | grep -q ^de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc31 && echo ok", "gzip -c /tmp/bench >/tmp/bench.gz && gzip -dc /tmp/bench.gz >/tmp/unpacked && cmp /tmp/bench /tmp/unpacked && echo ok"];
 
 struct Comparison {
+    image: Arc<Image>,
     runtime: Arc<Unkernel>,
     adapter: Adapter,
     rounds: usize,
@@ -142,16 +144,33 @@ impl Cell for Comparison {
             });
             let mut warm = Vec::new();
             let mut transfers = Vec::new();
+            // The warm guest runs one operation at a time. Read cumulative
+            // counters between commands, outside their timers. Startup and
+            // later workspace boots contribute only to the process totals.
+            let mut activity = BTreeMap::<&'static str, Vec<[u64; 3]>>::new();
+            let mut previous = self.image.guest_jit_stats();
+            let mut record = |name| {
+                if let (Some(before), Some(after)) = (previous, self.image.guest_jit_stats()) {
+                    activity.entry(name).or_default().push([
+                        after.installed - before.installed,
+                        after.rebound - before.rebound,
+                        after.compile_ns - before.compile_ns,
+                    ]);
+                    previous = Some(after);
+                }
+            };
             for round in 1..=self.rounds {
                 progress(round, "warm uname");
                 let start = cellar::asyncrt::instant();
                 let result = call(Operation::ExecOutput, command.clone()).await?;
                 let uname = start.elapsed().as_micros();
+                record("uname");
                 ensure!(result == json!({"stdout":"TGludXgK","stderr":"","exit_code":0}));
                 progress(round, "shell loop");
                 let start = cellar::asyncrt::instant();
                 let result = call(Operation::ExecOutput, arithmetic.clone()).await?;
                 let shell = start.elapsed().as_micros();
+                record("shell");
                 ensure!(result == json!({"stdout":"MTAwMAo=","stderr":"","exit_code":0}));
                 let mut times = [0; 3];
                 for ((time, script), name) in times
@@ -164,6 +183,7 @@ impl Cell for Comparison {
                     let start = cellar::asyncrt::instant();
                     let out = call(Operation::ExecOutput, command).await?;
                     *time = start.elapsed().as_micros();
+                    record(name);
                     ensure!(
                         out == json!({"stdout":"b2sK","stderr":"","exit_code":0}),
                         "failed {script}: {out}"
@@ -182,6 +202,7 @@ impl Cell for Comparison {
                     json!({"path":"/tmp/transfer","mode":384,"data":STANDARD.encode(&payload)});
                 let result = call(Operation::WriteFile, input).await?;
                 let upload = start.elapsed().as_micros();
+                record("upload");
                 ensure!(result.is_null(), "unexpected upload response");
                 progress(round, "download");
                 let start = cellar::asyncrt::instant();
@@ -189,6 +210,7 @@ impl Cell for Comparison {
                 let result = call(Operation::ReadFile, input).await?;
                 let data = STANDARD.decode(result.as_str().context("missing downloaded file")?)?;
                 let download = start.elapsed().as_micros();
+                record("download");
                 ensure!(data == payload, "binary transfer mismatch");
                 transfers.push((upload, download));
             }
@@ -291,10 +313,11 @@ impl Cell for Comparison {
             ensure!(
                 self.runtime.active_guests() == 0 && self.runtime.retained_template_bytes() == 0
             );
-            Ok(Output::Http(
-                Response::from_json(&json!({"samples":samples, "publications":publications}))?
-                    .into_http(&ctx)?,
-            ))
+            let mut report = json!({"samples":samples, "publications":publications});
+            if !activity.is_empty() {
+                report["jit_activity"] = json!(activity);
+            }
+            Ok(Output::Http(Response::from_json(&report)?.into_http(&ctx)?))
         })
     }
 }
@@ -372,8 +395,10 @@ fn main() -> Result<()> {
         .build()?
         .block_on(async {
             let current = progress.clone();
+            let current_image = image.clone();
             let host = Host::start(directory.join("cell"), 1, 300, move || {
                 Arc::new(Comparison {
+                    image: current_image.clone(),
                     runtime: runtime.clone(),
                     adapter: Adapter::new(runtime.clone()),
                     rounds,

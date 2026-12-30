@@ -30,6 +30,8 @@ METRICS = ("warm_us", "prepared_uname_close_us", "fork_handle_us",
 PHASES = ("capture_us", "seal_us", "publish_us", "sync_us")
 SIZES = ("sealed_bytes", "read_bytes", "reused_bytes")
 SHARED_METRICS = ("write_us", "read_us")
+JIT_OPERATIONS = ("uname", "shell", "file", "sha256", "gzip", "upload", "download")
+JIT_COUNTERS = ("installed", "rebound", "compile_ns")
 BASE_KERNEL = "462be42ae29e3b0797dbb49fd55bf1a092d8b7f31c4dcd781c42038edd52d61b"
 
 
@@ -163,6 +165,9 @@ def validate(data, rounds, profile, hit, transfer_bytes=DEFAULT_TRANSFER_BYTES):
                 or not stats["compile_ns"] or stats["backoffs"] > stats["installed"]
                 or not 0 < stats["peak_vm_bytes"] <= min(stats["native_bytes"], 16 << 20)):
             raise ValueError("missing or failed guest JIT activity")
+        validate_jit_activity(data.get("jit_activity"), rounds, stats)
+    elif "jit_activity" in data or "jit" in data:
+        raise ValueError("unexpected guest JIT activity")
     if (not isinstance(rows, list) or len(rows) != rounds or
             any(not isinstance(row, list) or len(row) != len(METRICS)
                 or any(type(v) is not int or v < 0 for v in row) or row[2] > row[3]
@@ -172,6 +177,24 @@ def validate(data, rounds, profile, hit, transfer_bytes=DEFAULT_TRANSFER_BYTES):
     if profile is not None:
         validate_publications(data.get("publications"), rows)
     return data
+
+
+def validate_jit_activity(activity, rounds, totals):
+    """Per-operation deltas exclude boot and workspace activity in the process totals."""
+    if not isinstance(activity, dict) or set(activity) != set(JIT_OPERATIONS):
+        raise ValueError("missing guest JIT operation")
+    sums = [0] * len(JIT_COUNTERS)
+    for rows in activity.values():
+        if not isinstance(rows, list) or len(rows) != rounds:
+            raise ValueError("missing guest JIT rounds")
+        for row in rows:
+            if (not isinstance(row, list) or len(row) != len(JIT_COUNTERS)
+                    or any(type(n) is not int or n < 0 for n in row)):
+                raise ValueError("invalid guest JIT sample")
+            sums = [a + b for a, b in zip(sums, row)]
+    if (any(n > totals[k] for k, n in zip(JIT_COUNTERS, sums))
+            or (rounds >= 20 and not all(sums))):
+        raise ValueError("inconsistent guest JIT counters")
 
 
 def validate_publications(publications, rows):
@@ -234,6 +257,13 @@ def summarize(runs, metrics=METRICS):
     rows = [row for run in runs for row in run["samples"]]
     latencies = {name: {f"p{p}": sorted(values)[math.ceil(len(rows) * p / 100) - 1]
                    for p in (50, 95, 99)} for name, values in zip(metrics, zip(*rows))}
+    if all("jit_activity" in run for run in runs):
+        activity = {}
+        for op in JIT_OPERATIONS:
+            samples = [sample for run in runs for sample in run["jit_activity"][op]]
+            activity[op] = {key: sum(values) for key, values in zip(JIT_COUNTERS, zip(*samples))}
+            activity[op]["rounds_compiling"] = sum(row[2] > 0 for row in samples)
+        latencies["jit_activity"] = activity
     if all("publications" in run for run in runs):
         publications = {}
         for name in ("fork", "reopen"):

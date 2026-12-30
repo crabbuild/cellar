@@ -1,8 +1,8 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! Lazy kwemu block binding for the pinned single-CPU kernel. A Store
-//! starts with the kernel's own stubs. On first use, ask whether this VM
-//! still owns a translation for that slot. A miss executes the original
+//! starts with the kernel's own stubs. Once the task is warm, ask whether
+//! this VM still owns a translation for the slot. A miss executes the original
 //! stub, including its last_stub write and interpreter handoff.
 //!
 //! The zero-length request with a negative flag is private to this rewrite.
@@ -14,9 +14,15 @@ use wasmparser::{ElementItems, ElementKind, Operator, Parser, Payload, TypeRef, 
 
 pub(super) const BIND: i32 = -1;
 
+// Short-lived tasks can spend more time instantiating other tasks' blocks
+// than they save running them. Count stub calls in Wasm without entering
+// the host. Direct installs and already-bound calls bypass this counter.
+pub(super) const WARMUP: i32 = 16 * 1024;
+
 pub(super) struct Plan {
     compile: u32,
     block: u32,
+    countdown: u32,
     // Indexed by defined function, excluding imports. Zero is not a JIT slot.
     slots: Vec<u32>,
 }
@@ -27,6 +33,7 @@ impl Plan {
         Self {
             compile: 0,
             block: 0,
+            countdown: 0,
             slots: vec![FIRST],
         }
     }
@@ -37,6 +44,7 @@ impl Plan {
         let mut imports = 0;
         let mut compile = None;
         let mut block = None;
+        let mut countdown = None;
         for item in Parser::new(0).parse_all(bytes) {
             match item? {
                 Payload::TypeSection(section) => {
@@ -51,6 +59,10 @@ impl Plan {
                 Payload::ImportSection(section) => {
                     for item in section.into_imports() {
                         let import = item?;
+                        ensure!(
+                            !matches!(import.ty, TypeRef::Global(_)),
+                            "unexpected imported kwemu global"
+                        );
                         if let TypeRef::Func(i) = import.ty {
                             if import.module == "unkernel" && import.name == "kw_host_jit_compile" {
                                 use ValType::{I32, I64};
@@ -69,6 +81,7 @@ impl Plan {
                 Payload::FunctionSection(section) => {
                     defined = section.into_iter().collect::<Result<Vec<_>, _>>()?;
                 }
+                Payload::GlobalSection(section) => countdown = Some(section.count()),
                 Payload::ElementSection(section) => {
                     ensure!(
                         section.count() == 1,
@@ -117,6 +130,7 @@ impl Plan {
                     return Ok(Self {
                         compile: compile.context("missing kwemu compiler")?,
                         block,
+                        countdown: countdown.context("missing kwemu globals")?,
                         slots,
                     });
                 }
@@ -124,6 +138,24 @@ impl Plan {
             }
         }
         anyhow::bail!("missing kwemu dispatch table")
+    }
+
+    // Each task instantiates the kernel in a fresh Store. The counter is
+    // private to that instance and excluded from saved guest registers.
+    pub(super) fn append_countdown(&self, globals: &mut wasm_encoder::GlobalSection) -> Result<()> {
+        ensure!(
+            globals.len() == self.countdown,
+            "unexpected kwemu global index"
+        );
+        globals.global(
+            wasm_encoder::GlobalType {
+                val_type: wasm_encoder::ValType::I32,
+                mutable: true,
+                shared: false,
+            },
+            &wasm_encoder::ConstExpr::i32_const(WARMUP),
+        );
+        Ok(())
     }
 
     pub(super) fn rewrite(&self, defined: u32, body: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -137,6 +169,13 @@ impl Plan {
         ensure!(body.first() == Some(&0), "unexpected kwemu stub locals");
         let mut code = vec![0];
         for op in [
+            GlobalGet(self.countdown),
+            If(BlockType::Empty),
+            GlobalGet(self.countdown),
+            I32Const(1),
+            I32Sub,
+            GlobalSet(self.countdown),
+            Else,
             I64Const(0),
             I64Const(0),
             I32Const(slot as i32),
@@ -154,6 +193,7 @@ impl Plan {
                 type_index: self.block,
                 table_index: 0,
             },
+            End,
             End,
         ] {
             op.encode(&mut code);

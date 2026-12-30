@@ -430,7 +430,7 @@ Compare the first batch with later requests to decide where to compile the image
 
 The [paired harness](../../tools/qualification/unkernel/compare.py) uses fresh caches and reverses process order. Ratios below one in `relative_to_wasmkernel` favor Cellar.
 
-At one vCPU, `--extended` adds raw file transfers (`native`, one extra boot) and uncached guest translation (`jit`, 256 blocks per VM) alongside full-scan `compute`.
+At one vCPU, `--extended` adds native transfers, parallel compilation and translation (`jit` and `jit-chained`, 256 blocks per VM). Each `jit_activity` row lists installed blocks, reused blocks and compilation nanoseconds per operation. The summary combines both passes.
 
 `repeatability` requires 20+ samples per pass, faster p50 and p95 on every workload in both orders and no increase in peak RSS, CPU or wall time.
 

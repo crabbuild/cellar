@@ -644,6 +644,15 @@ impl Image {
                         data: &bytes[range.start as usize..range.end as usize],
                     });
                 }
+                Payload::GlobalSection(section) if stubs.is_some() => {
+                    let mut globals = wasm_encoder::GlobalSection::new();
+                    RoundtripReencoder.parse_global_section(&mut globals, section)?;
+                    stubs
+                        .as_ref()
+                        .context("missing kwemu plan")?
+                        .append_countdown(&mut globals)?;
+                    module.section(&globals);
+                }
                 Payload::CodeSectionStart { count, size, .. } => {
                     module.start_code(count, size);
                     functions = count;

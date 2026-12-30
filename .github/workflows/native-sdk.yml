@@ -317,6 +317,9 @@ jobs:
             (.repeatability | keys) == $profiles and
             all(.repeatability[]; (.passes | length) == 2 and
               ((.latency_gaps | length) + (.faster_in_both_orders | length)) == 11) and
+            all(.summary.jit, .summary.chained;
+                (.jit_activity | length) == 7 and
+                .jit_activity.shell.rebound > 0 and .jit_activity.shell.compile_ns > 0) and
             all(.runs.jit[]; .profile == "jit" and .jit.installed > 0 and .jit.rejected == 0 and
                 .jit.rebound > 0 and .jit.binding_limit == 0 and
                 .jit.chained == 0 and .jit.dispatch_tables == 0) and
@@ -455,7 +458,7 @@ jobs:
                 ((.jit.chained > 0) == ($profile == "cached-jit-chained")) and
                 ((.jit.dispatch_tables > 0) == ($profile == "cached-jit-chained")) and
                 .jit.peak_vm_bytes > 0 and .jit.peak_vm_bytes <= 16777216))' "$RUNNER_TEMP/codegen.json"
-          jq '.runs[] | del(.samples,.publications)' "$RUNNER_TEMP/codegen.json"
+          jq '.runs[] | del(.samples,.publications,.jit_activity)' "$RUNNER_TEMP/codegen.json"
       - uses: actions/upload-artifact@v6
         with:
           name: unkernel-codegen-release

@@ -44,7 +44,7 @@ const CHAIN_CAPS: i32 = 16 | 128 | 512;
 pub struct GuestJitStats {
     /// Successfully installed blocks, including later replacements.
     pub installed: u64,
-    /// Existing translations bound on first use by another task in the VM.
+    /// Existing translations reused by another warmed task in the VM.
     pub rebound: u64,
     /// Interpreter fallbacks because the live task binding cap was reached.
     pub binding_limit: u64,
