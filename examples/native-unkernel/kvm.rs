@@ -136,6 +136,7 @@ fn main() -> Result<()> {
     );
     drop(cold);
     let image = Arc::new(Image::compile_kvm_loops_cached(&kernel, cache.path())?);
+    drop(kernel);
     ensure!(
         image.cache_hit() && !image.rewrite_cache_hit() && image.kvm_iterations() == 0,
         "expected a native module hit with fresh KVM state"

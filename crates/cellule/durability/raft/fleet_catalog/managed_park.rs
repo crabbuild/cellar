@@ -197,6 +197,20 @@ impl ManagedParkPermit {
         self.0.group.matches_scope(&history) && &self.0.request == request
     }
 
+    /// The group that this reservation parks.
+    pub(crate) fn scope(&self) -> Result<GroupHistory> {
+        self.0
+            .group
+            .scope()
+            .map_err(|_| FleetCatalogError::Corrupt("park group binding"))
+    }
+
+    /// The request that admitted this reservation. Only an equal request can
+    /// wake the group.
+    pub(crate) fn request(&self) -> &FleetRequestIdentity {
+        &self.0.request
+    }
+
     pub(crate) fn same_reservation(&self, other: &Self) -> bool {
         self.0 == other.0
     }
@@ -388,6 +402,23 @@ impl FleetCatalog {
                 }
                 _ => Ok(None),
             }
+        })
+        .await
+    }
+
+    /// The park that holds the disruption slot, if one does. A park keeps the
+    /// slot from its admission until it settles.
+    pub(crate) async fn pending_managed_park(
+        &self,
+        snapshot: &FleetSnapshot,
+        timeout: Duration,
+    ) -> Result<Option<ManagedParkPermit>> {
+        self.check_snapshot(snapshot)?;
+        self.run(timeout, async {
+            Ok(match self.active_disruption(snapshot).await? {
+                Some(Disruption::Park(record)) => Some(ManagedParkPermit(record)),
+                _ => None,
+            })
         })
         .await
     }

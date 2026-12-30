@@ -45,6 +45,8 @@ pub struct FleetNodeView {
     /// Process generation of the admitted boot, if any.
     pub process: Option<[u8; 16]>,
     pub isolated: bool,
+    /// The capacity attestation still speaks for this boot.
+    pub qualified: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,12 +85,14 @@ impl FleetCatalog {
         }
         self.run(timeout, async {
             let namespaces = self.namespace_views(snapshot).await?;
-            let nodes = self
-                .node_records(snapshot)
-                .await?
-                .iter()
-                .map(|record| record.view())
-                .collect();
+            let records = self.node_records(snapshot).await?;
+            // One lookup for each node, together: the console reads this often.
+            let nodes = futures_util::future::try_join_all(
+                records
+                    .iter()
+                    .map(|record| self.node_view(snapshot, record)),
+            )
+            .await?;
             let index = snapshot.head.tables[FleetTable::Histories.slot()];
             let mut histories = Vec::new();
             let mut cursor = None;
@@ -129,5 +133,15 @@ impl FleetCatalog {
             })
         })
         .await
+    }
+
+    async fn node_view(
+        &self,
+        snapshot: &FleetSnapshot,
+        record: &super::nodes::NodeRecord,
+    ) -> Result<FleetNodeView> {
+        let view = record.view();
+        let qualified = view.process.is_some() && self.capacity_current(snapshot, record).await?;
+        Ok(FleetNodeView { qualified, ..view })
     }
 }

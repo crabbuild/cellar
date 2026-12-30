@@ -118,7 +118,7 @@ impl Unkernel {
             domain: Arc::downgrade(&asyncrt::services()) as Weak<dyn Send + Sync>,
             head,
             warm: None,
-            stats: None,
+            publication: None,
             base: Weak::new(),
         })
     }

@@ -9,8 +9,9 @@ use crate::fleet::management::{
     RaftFleetNodeCancel, RaftFleetNodeCapacity, RaftFleetNodeDescriptor, RaftFleetNodeOperation,
     RaftFleetNodeRemove, RaftFleetNodeStop, RaftFleetParkRequest, RaftFleetRegisterNode,
     RaftFleetTransitionActivationRequest, RaftFleetTransitionAdmissionRequest,
-    RaftFleetTransitionChildSetupRequest, RaftFleetTransitionPrepareRequest,
-    RaftFleetTransitionPublishRequest, RaftFleetTransitionResume, RaftFleetTransitionSealRequest,
+    RaftFleetTransitionCancel, RaftFleetTransitionChildSetupRequest,
+    RaftFleetTransitionPrepareRequest, RaftFleetTransitionPublishRequest,
+    RaftFleetTransitionResume, RaftFleetTransitionSealRequest,
     RaftFleetTransitionSourceSealRequest,
 };
 use std::io::Read;
@@ -54,6 +55,7 @@ cellule raft fleet transition verify-child-archives NAMESPACE_HEX --plan REQUEST
 cellule raft fleet transition publish NAMESPACE_HEX --plan REQUEST.json
 cellule raft fleet transition activate NAMESPACE_HEX --plan REQUEST.json
 cellule raft fleet transition resume NAMESPACE_HEX --plan REQUEST.json
+cellule raft fleet transition cancel NAMESPACE_HEX --plan REQUEST.json
 cellule raft fleet group park|park-status|wake NAMESPACE_HEX --plan REQUEST.json
 cellule raft fleet operation status OP_HEX
 cellule raft fleet operation progress OP_HEX [--cursor TOKEN] [--limit 64]
@@ -103,6 +105,7 @@ pub(super) enum Action {
     Park(ParkAction, Box<RaftFleetParkRequest>),
     TransitionStatus(String, String),
     TransitionResume(Box<RaftFleetTransitionResume>),
+    TransitionCancel(Box<RaftFleetTransitionCancel>),
     TransitionActivate(Box<RaftFleetTransitionActivationRequest>),
     TransitionBasis(String),
     TransitionAdmit(Box<RaftFleetTransitionAdmissionRequest>),
@@ -458,6 +461,18 @@ pub(super) fn parse(arguments: Vec<String>) -> Result<Options> {
                 .ok_or_else(|| invalid("--catalog-id from fleet status is required"))?;
             check_catalog(Some(catalog), &plan.catalog_id)?;
             Action::TransitionResume(Box::new(plan))
+        }
+        ("transition_cancel", Some(namespace)) if !wait && cursor.is_none() => {
+            let path = first_group_plan
+                .take()
+                .ok_or_else(|| invalid("--plan is required"))?;
+            let plan = json_file::<RaftFleetTransitionCancel>(&path)?;
+            plan.validate(&namespace, &plan.operation_id)?;
+            let catalog = catalog_id
+                .as_deref()
+                .ok_or_else(|| invalid("--catalog-id from fleet status is required"))?;
+            check_catalog(Some(catalog), &plan.catalog_id)?;
+            Action::TransitionCancel(Box::new(plan))
         }
         ("first_group_standby", Some(namespace)) if !wait && cursor.is_none() => {
             validate_id(&namespace)?;

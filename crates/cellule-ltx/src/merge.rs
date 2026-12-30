@@ -66,8 +66,9 @@ impl<C: ReplicaClient> FileMerge<'_, C> {
     /// Publishes the merged file in `destination`, or nothing on an error. The
     /// sources stay as they are.
     ///
-    /// Once `stopped` ends, the merge ends early with an error. It first aborts
-    /// an upload that began, which dropping this future cannot do.
+    /// Once `stopped` ends, the merge ends early with an error, unless the store
+    /// completes the upload already. It first aborts an upload that began, which
+    /// dropping this future cannot do.
     pub async fn run(
         self,
         destination: &impl ReplicaClient,

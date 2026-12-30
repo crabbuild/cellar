@@ -90,6 +90,7 @@ pub(super) async fn serve(grants: Option<PathBuf>) -> Result<()> {
         Some(path) => Image::compile_cached(&kernel, &path)?,
         None => Image::compile(&kernel)?,
     };
+    drop(kernel);
     let limits = RuntimeLimits::default()
         .total_memory_mib(768)
         .checkpoint_memory_mib(384)

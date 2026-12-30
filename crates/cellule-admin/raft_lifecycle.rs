@@ -37,11 +37,7 @@ pub(crate) async fn evacuate(
     principal.require(&fleet, Permission::FleetEvacuate)?;
     let request = match body {
         Ok(Json(request)) => request,
-        Err(_) => {
-            return Ok(failure(RaftFleetFailure::invalid(
-                "invalid evacuation request",
-            )))
-        }
+        Err(rejected) => return Ok(failure(unreadable("invalid evacuation request", rejected))),
     };
     if let Err(error) = request.validate() {
         return Ok(failure(error));
@@ -77,11 +73,7 @@ pub(crate) async fn prepare(
     principal.require(&fleet, Permission::FleetRemove)?;
     let request = match body {
         Ok(Json(request)) => request,
-        Err(_) => {
-            return Ok(failure(RaftFleetFailure::invalid(
-                "invalid removal preparation",
-            )))
-        }
+        Err(rejected) => return Ok(failure(unreadable("invalid removal preparation", rejected))),
     };
     if let Err(error) = request.validate() {
         return Ok(failure(error));
@@ -117,9 +109,10 @@ pub(crate) async fn stop(
     principal.require(&fleet, Permission::FleetStop)?;
     let request = match body {
         Ok(Json(request)) => request,
-        Err(_) => {
-            return Ok(failure(RaftFleetFailure::invalid(
+        Err(rejected) => {
+            return Ok(failure(unreadable(
                 "invalid guarded stop request",
+                rejected,
             )))
         }
     };
@@ -157,11 +150,7 @@ pub(crate) async fn remove(
     principal.require(&fleet, Permission::FleetRemove)?;
     let request = match body {
         Ok(Json(request)) => request,
-        Err(_) => {
-            return Ok(failure(RaftFleetFailure::invalid(
-                "invalid removal request",
-            )))
-        }
+        Err(rejected) => return Ok(failure(unreadable("invalid removal request", rejected))),
     };
     if let Err(error) = request.validate() {
         return Ok(failure(error));
@@ -194,9 +183,10 @@ pub(crate) async fn cancel(
     principal.require(&fleet, Permission::FleetCancel)?;
     let request = match body {
         Ok(Json(request)) => request,
-        Err(_) => {
-            return Ok(failure(RaftFleetFailure::invalid(
+        Err(rejected) => {
+            return Ok(failure(unreadable(
                 "invalid evacuation cancellation",
+                rejected,
             )))
         }
     };

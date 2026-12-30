@@ -62,6 +62,25 @@ pub struct CheckpointStats {
     pub reused_bytes: usize,
 }
 
+/// Local measurements for one acknowledged workspace publication. Timings
+/// are disjoint. Command execution and recovery are measured separately.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct CheckpointPublication {
+    /// Guest capture and page accounting for this command.
+    pub pages: CheckpointStats,
+    /// Time spent choosing a base, encoding and sealing the new object.
+    pub seal: Duration,
+    /// Time in the SQLite transaction, including retention and reclamation.
+    pub publish: Duration,
+    /// Time waiting for the cell storage sync after publication.
+    pub sync: Duration,
+    /// Size of the new sealed object, excluding SQLite and shared base pages.
+    pub sealed_bytes: usize,
+    /// Whether recovery requires a separate immutable base.
+    pub incremental: bool,
+}
+
 /// One exclusive claim on a named Linux workspace. Retain the handle on the
 /// owning cell for warm reuse. Dropping it releases the VM, keeping SQLite.
 #[doc = include_str!("../../workspaces.md")]
@@ -71,7 +90,7 @@ pub struct Workspace {
     domain: Weak<dyn Send + Sync>,
     head: Head,
     warm: Option<Arc<JobGuest>>,
-    stats: Option<CheckpointStats>,
+    publication: Option<CheckpointPublication>,
     base: Weak<Base>,
 }
 
@@ -129,7 +148,7 @@ impl Unkernel {
             domain: Arc::downgrade(&asyncrt::services()) as Weak<dyn Send + Sync>,
             head,
             warm: None,
-            stats: None,
+            publication: None,
             base: Weak::new(),
         })
     }
@@ -144,7 +163,13 @@ impl Workspace {
     /// Last checkpoint acknowledged through this handle. Opening an existing
     /// head or copying a committed head does not perform a new capture.
     pub fn last_checkpoint(&self) -> Option<CheckpointStats> {
-        self.stats
+        self.publication.map(|p| p.pages)
+    }
+
+    /// Details of the last checkpoint acknowledged through this handle.
+    /// Opening a workspace does not recover previous performance counters.
+    pub fn last_publication(&self) -> Option<CheckpointPublication> {
+        self.publication
     }
 
     /// Local observation only. A running guest may expire immediately.
@@ -240,15 +265,16 @@ impl Workspace {
         };
         let (output, commit) = commit;
         authority.check(context)?;
+        let start = asyncrt::instant();
         if let Err(error) = self.head.publish(&db, &commit) {
             if let Err(cleanup) = Self::stop(&guest).await {
                 return Err(error.context(format!("workspace cleanup also failed: {cleanup}")));
             }
             return Err(error);
         }
-        db.sync().await?;
+        let publication = commit.sync(&db, start).await?;
         authority.check(context)?;
-        self.acknowledge(&commit);
+        self.acknowledge(&commit, publication);
         if online {
             Self::stop(&guest).await?;
             self.storage(context)?;
@@ -259,9 +285,9 @@ impl Workspace {
         Ok(output)
     }
 
-    fn acknowledge(&mut self, commit: &checkpoint::Commit) {
+    fn acknowledge(&mut self, commit: &checkpoint::Commit, publication: CheckpointPublication) {
         self.head.artifact = commit.artifact.clone();
-        self.stats = Some(commit.stats);
+        self.publication = Some(publication);
         if let Some(g) = &self.provider.host.config.governor {
             let mut m = g.metrics.lock().unwrap();
             m.commits = m.commits.saturating_add(1);
@@ -325,10 +351,11 @@ impl Workspace {
                 checkpoint::seal(&self.provider.host.config, context, saved, stats, base).await?;
             authority.before_effect(context).await?;
             self.head.check(&db)?;
+            let start = asyncrt::instant();
             self.head.publish(&db, &commit)?;
-            db.sync().await?;
+            let publication = commit.sync(&db, start).await?;
             authority.check(context)?;
-            self.acknowledge(&commit);
+            self.acknowledge(&commit, publication);
         }
         self.storage(context)?;
         Ok(output)
@@ -390,7 +417,7 @@ impl Workspace {
                 identity: self.identity.clone(),
                 head,
                 warm: None,
-                stats: None,
+                publication: None,
                 base: self.base.clone(),
             });
         }

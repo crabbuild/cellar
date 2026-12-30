@@ -1023,6 +1023,21 @@ async fn exercise_park_admission(
         .await?
         .context("missing-voter park reservation")?;
     ensure!(pending.phase == RaftFleetParkPhase::Negotiating);
+    // The inventory reports what only the request held, so that its principal can
+    // wake the group after losing the plan.
+    let held = control
+        .inventory(64, TIMEOUT)
+        .await?
+        .pending_park
+        .context("the inventory omits the unsettled park")?;
+    ensure!(
+        held.principal == principal
+            && held.namespace_id == selection.namespace_id
+            && held.group == selection.group
+            && held.operation_id == selection.operation_id
+            && held.request_id == selection.request_id
+            && held.expected_revision == selection.expected_revision
+    );
     let handle = cluster.hosts[leader_index].cell(seed.cells[0].clone())?;
     let committed = handle
         .command(
@@ -1036,7 +1051,27 @@ async fn exercise_park_admission(
             && committed.durability == Durability::Quorum
             && committed.witness.position.index.get() > pending.generation
     );
-    control.wake_group(&principal, &selection, TIMEOUT).await?;
+    // The write moved the group past the park, so no retry can finish it.
+    let retried = control
+        .park_group(&principal, &selection, TIMEOUT)
+        .await
+        .err()
+        .context("a park passed by a write was delivered")?;
+    ensure!(
+        retried.message.contains("Waking the group releases it"),
+        "{retried}"
+    );
+    let rebuilt = RaftFleetParkRequest {
+        catalog_id: selection.catalog_id,
+        namespace_id: held.namespace_id,
+        group: held.group,
+        operation_id: held.operation_id,
+        request_id: held.request_id,
+        settlement_request_id: hex::encode([254; 16]),
+        expected_revision: held.expected_revision,
+    };
+    control.wake_group(&principal, &rebuilt, TIMEOUT).await?;
+    ensure!(control.inventory(64, TIMEOUT).await?.pending_park.is_none());
     Ok(())
 }
 

@@ -135,6 +135,27 @@ guest file imports, sockets or threads are available. Programs are limited to
 512 KiB of code, 16 MiB of memory, 50 million fuel units and 64 KiB of output.
 Linux CPU time governors are incompatible with this mode.
 
+Use `WasiProgram::compile_with_inputs` for a command that needs immutable
+files. Each invocation supplies a fresh grant. Linux opens exact relative
+names beneath the virtual preopen `/mnt/input`. The grant permits up to
+128 entries including directories, 64 MiB total and 64 open files or directories.
+
+```rust
+use cellule::sdk::{containers::ExecOutput, Context};
+use cellule_container::unkernel::{Unkernel, WasiProgram};
+
+async fn read(compute: &Unkernel, ctx: &Context, program: &WasiProgram) -> anyhow::Result<ExecOutput> {
+    let files = [("data/report".to_owned(), b"hello".to_vec().into())];
+    compute.run_wasi_with_inputs(ctx, program, ["data/report"], vec![], files).await
+}
+```
+
+The [file imports](unkernel/wasm/wasi/files.rs) cover preopen discovery,
+directory enumeration, nested read-only opens, read, path and descriptor metadata,
+seek, tell and close. Directory cookies refer to the immutable grant. A subdirectory
+can only pass down its inherited rights. Writes, arbitrary Linux paths and sockets
+are unavailable.
+
 For compute commands, `WasiProgram::compile_threaded` links `wasi.thread-spawn`
 and Preview 1 `proc_exit`. Up to three children share at most 4 MiB of fresh
 `env.memory` with the main instance. The caller schedules the four fibers
@@ -149,8 +170,28 @@ start sections, argument imports and descriptors. The
 
 `Job::read_only_inputs` supplies immutable files at `/mnt/input`.
 Use relative paths for nested files. For a writable tree use `Unkernel::run_shared(context, name, job)`.
-The cell publishes at most 128 entries and 8 MiB after a successful command
-and unmount.
+After a successful command and unmount the cell publishes changed rows and
+a new generation. The default limit is 128 entries and 8 MiB.
+
+For a larger private tree, use `run_shared_with_limits`. An existing tree
+must fit the limits on every run. The maximum is 4,096 entries and 64 MiB,
+with up to 8 MiB per file.
+
+```rust,no_run
+use cellule::sdk::{containers::ExecOutput, Context};
+use cellule_container::unkernel::{Job, ShareLimits, Unkernel};
+
+async fn list(compute: &Unkernel, ctx: &Context) -> anyhow::Result<ExecOutput> {
+    let limits = ShareLimits::new(1024, 16)?;
+    let job = Job::new(["ls", "-R", "/mnt/input"]);
+    compute.run_shared_with_limits(ctx, "build", job, limits).await
+}
+```
+
+Files above 1 MiB use [checksummed chunks](unkernel/share_rows.rs). Unchanged
+chunks stay in SQLite. Size each worker for the full tree, metadata and guest RAM.
+The [restart test](tests/support/shared_tree.rs) checks rollback, link promotion
+and preservation of unchanged files.
 
 Paths allow 32 components. Empty directories persist. Removed entries count
 until unmount. Concurrent generation changes prevent publication.
@@ -263,6 +304,11 @@ the committed checkpoint until they diverge. Each guest gets private RAM.
 | Retention | `Config::workspace_retention(names, bytes)` caps workspace and template names together and sealed bytes per cell. Shared bases count once. Exceeding either limit rolls back publication. Remote effects may survive. Recovery and deletion remain available. |
 | Deletion | The last reference releases the stored data. Loaded templates remain valid until invalidated or dropped. |
 
+Sparse workspace and fork payloads of at least 1 MiB use a single Zstandard
+frame with a 256 KiB window. Smaller changes and portable tickets use DEFLATE.
+The authenticated envelope selects the decoder. Upgrade every reader before
+publishing Zstandard checkpoints to other hosts.
+
 On Linux and macOS all CPUs and devices mark writes to 4 KiB pages.
 The boot CPU reads the shared map after the kernel parks its peers.
 
@@ -271,9 +317,20 @@ delta. With a resident base, capture reuses clean pages. Unavailable
 backing storage and expired bases can require a full scan. The serialized
 format stays independent of host memory mappings.
 
+- For 2–16 vCPUs, try `Image::compile_cached_compact(&kernel, &cache, cpus)`
+  with a private absolute cache path. This experimental [dispatch profile](unkernel/wasm/compact.rs)
+  retains separate task Stores and shares one 64 KiB dispatch page across
+  tasks in each VM. Restores rebuild that page from the verified kernel.
+  This profile excludes guest JIT blocks.
+- Same-account saves reuse charged pages and record explicit clears. Changing
+  more than half the retained RAM triggers a full checkpoint.
+
 Use `last_checkpoint()` on a workspace or sandbox for the most recent
 acknowledged capture time, bytes read and nonzero bytes reused. Capture time
-excludes encoding and storage sync. See the [load test](tests/support/incremental.rs).
+excludes encoding and storage sync. `last_publication()` also reports
+sealing, SQLite publication and sync times, sealed bytes and whether the
+write was incremental. Both observations are local to the handle. See the
+[load test](tests/support/incremental.rs).
 
 Each explicit template load counts toward the provider’s [template RAM limits](unkernel.md#prepared-linux-templates).
 A refused load leaves the durable template intact.

@@ -30,7 +30,8 @@ def main():
         root = Path(tmp)
         reports = [measure(binary, kernel, root, profile, args.rounds, hit)
                    for profile, hit in [("portable", False), ("serial", False),
-                                        ("compute", False), ("compute", True),
+                                        ("compute", False), ("cached-jit", False),
+                                        ("cached-jit", True), ("compute", True),
                                         ("serial", True), ("portable", True)]]
     print(json.dumps(dict(host=platform.platform(), cpus=1, memory_mib=256,
                           kernel_sha256=digest(kernel), binary_sha256=digest(binary),

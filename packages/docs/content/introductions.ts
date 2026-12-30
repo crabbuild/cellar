@@ -75,6 +75,8 @@ export const introductions: Record<string, string> = {
     "Trace an event from the source transaction to a consumer receipt and a durable checkpoint.",
   "design/filesystem":
     "Follow a file change through the same transaction as a business update.",
+  "design/discovery-contracts":
+    "See which records authorize a connection, how to recover an interrupted registration and when a cached endpoint expires.",
   "design/fleet-durability":
     "See which follower writes must finish before a reply and which uploads can finish afterward.",
   "design/http-hosting":
@@ -111,6 +113,8 @@ export const introductions: Record<string, string> = {
     "Distinguish a repair the remaining voters can complete from a restore after permanent loss of a majority.",
   "design/multi-raft/service-listeners":
     "Discover other applications through Foca without joining the fleet as a storage host.",
+  "design/shared-discovery":
+    "Trace how the proposed resolver would verify a service after it restarts at the same address.",
   "design/typed-rpc":
     "Define a method in Protobuf and follow a call from a generated client to a named cell.",
   examples:

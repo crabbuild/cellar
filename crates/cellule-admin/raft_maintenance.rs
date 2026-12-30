@@ -38,9 +38,10 @@ pub(crate) async fn prepare(
     principal.require(&fleet, Permission::FleetMaintenance)?;
     let request = match body {
         Ok(Json(request)) => request,
-        Err(_) => {
-            return Ok(failure(RaftFleetFailure::invalid(
+        Err(rejected) => {
+            return Ok(failure(unreadable(
                 "invalid maintenance preparation",
+                rejected,
             )))
         }
     };
@@ -81,9 +82,10 @@ pub(crate) async fn cancel(
     principal.require(&fleet, Permission::FleetCancel)?;
     let request = match body {
         Ok(Json(request)) => request,
-        Err(_) => {
-            return Ok(failure(RaftFleetFailure::invalid(
+        Err(rejected) => {
+            return Ok(failure(unreadable(
                 "invalid maintenance cancellation",
+                rejected,
             )))
         }
     };
@@ -123,11 +125,7 @@ pub(crate) async fn action(
 ) -> Result<Response, ApiError> {
     let request = match body {
         Ok(Json(request)) => request,
-        Err(_) => {
-            return Ok(failure(RaftFleetFailure::invalid(
-                "invalid maintenance action",
-            )))
-        }
+        Err(rejected) => return Ok(failure(unreadable("invalid maintenance action", rejected))),
     };
     let name = match &request {
         RaftFleetMaintenanceAction::Stop { .. } => {

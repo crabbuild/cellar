@@ -1756,12 +1756,17 @@ impl FleetCatalog {
                 {
                     return Err(FleetCatalogError::Conflict);
                 }
-                let Some(Disruption::Transition(active)) = self.active_disruption(snapshot).await?
-                else {
-                    return Err(FleetCatalogError::Conflict);
-                };
-                if active != permit.0 {
-                    return Err(FleetCatalogError::Conflict);
+                // The record exists, so its split took the slot once and has given
+                // it up. This request was not applied: the check above found no
+                // record of it.
+                let holds = matches!(
+                    self.active_disruption(snapshot).await?,
+                    Some(Disruption::Transition(active)) if active == permit.0
+                );
+                if !holds {
+                    return Err(FleetCatalogError::Refused(
+                        "This split or merge no longer holds the fleet's disruption slot, so there is nothing to cancel.",
+                    ));
                 }
                 let release = snapshot
                     .head

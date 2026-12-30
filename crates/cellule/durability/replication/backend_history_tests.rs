@@ -273,7 +273,15 @@ impl Owner {
         paged: bool,
         adapt: impl FnOnce(&mut ReplicationOptions),
     ) -> anyhow::Result<Self> {
-        let (node, traffic, directory) = node(bucket, adapt)?;
+        Self::claim_on(node(bucket, adapt)?, epoch, paged).await
+    }
+
+    async fn claim_on(
+        node: (LtxRepl, Arc<Traffic>, tempfile::TempDir),
+        epoch: u64,
+        paged: bool,
+    ) -> anyhow::Result<Self> {
+        let (node, traffic, directory) = node;
         node.set_paged_fleet(paged);
         let active = node.activate(activation(CELL, epoch)).await?;
         assert_eq!(active.vfs.is_some(), paged && epoch > 1);
@@ -431,6 +439,8 @@ impl Busy {
                 ))
             })
             .await?;
+        // The first file holds the whole database, and each later one a write.
+        owner.write(0).await?;
         let mut changes = Vec::new();
         for n in 1..=3 {
             owner.write(n).await?;
@@ -771,7 +781,7 @@ async fn a_merge_whose_answer_got_lost_still_counts() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn a_late_upload_stops_merges_only_until_it_is_deleted() -> anyhow::Result<()> {
+async fn a_late_upload_fails_only_one_merge() -> anyhow::Result<()> {
     in_domain(async {
         let mut cell = Busy::start(false, 64 << 10).await?;
         cell.merge().await?;
@@ -795,8 +805,12 @@ async fn a_late_upload_stops_merges_only_until_it_is_deleted() -> anyhow::Result
 
         cell.append().await?;
         assert_eq!(cell.owner.compact().await, CompactionOutcome::Failed);
-        cell.owner.delete_replaced(&AtomicBool::new(false)).await;
         assert_eq!(cell.owner.compact().await, CompactionOutcome::Advanced);
+        // The late file goes with the others that a restore does not need.
+        let merged = cell.files().await?[1].len();
+        cell.owner.delete_replaced(&AtomicBool::new(false)).await;
+        assert_eq!(cell.files().await?[1].len(), merged - 1);
+        cell.merge().await?;
         let next = Owner::claim(&cell.bucket, 2, false).await?;
         assert_eq!(next.read().await?, cell.n);
         Ok(())
@@ -861,11 +875,13 @@ async fn nothing_arrives_after_a_deletion() -> anyhow::Result<()> {
     in_domain(async {
         let mut cell = Busy::start(false, 64 << 10).await?;
         hold_a_merged_file(&mut cell).await?;
+        // The store takes long to complete the upload. A handoff cannot wait
+        // for all of that, but a deletion does.
         let node = &cell.owner.node;
-        node.delete_local(CELL, 1);
+        node.evict(CELL, 1, false, None).await?;
         assert!(!node.is_resident(CELL, 1));
+        assert!(cell.owner.merges());
         assert!(node.ensure_erasure_idle(CELL).is_err());
-        // The upload began before the deletion, and arrives while it runs.
         let arrival = async {
             asyncrt::sleep(A_MOMENT).await;
             cell.owner.traffic.resume.notify_one();
@@ -974,6 +990,64 @@ async fn a_long_history_of_an_earlier_owner_becomes_short() -> anyhow::Result<()
     .await
 }
 
+/// Continues the cell on a node whose first merge of the history fails.
+async fn claim_without_a_merge(bucket: &Arc<InMemory>, epoch: u64) -> anyhow::Result<Owner> {
+    let node = node(bucket, |_| ())?;
+    node.1.decide("/0002/", Fate::Panics);
+    let owner = Owner::claim_on(node, epoch, true).await?;
+    owner.settle().await;
+    Ok(owner)
+}
+
+#[tokio::test]
+async fn an_owner_that_lost_the_cell_hides_no_earlier_epoch() -> anyhow::Result<()> {
+    in_domain(async {
+        let mut cell = Busy::start(false, 64 << 10).await?;
+        let (bucket, changes) = (cell.bucket.clone(), cell.changes.clone());
+        // Each file of the first epoch also holds a page of the padding. A merge
+        // prefers small files, so the first one of the next owner takes its own
+        // file, and the second one would not take the merged one.
+        let client = direct(&bucket, 1);
+        let mut database = std::collections::BTreeMap::new();
+        for file in client.ltx_files(0, TXID(0)).await? {
+            let bytes = client.open_ltx_file(0, file.min_txid, file.max_txid);
+            database.extend(decode_file_pages(&bytes.await?)?);
+        }
+        let change = changes[0].clone();
+        for (number, _) in &change.pages {
+            database.remove(number);
+        }
+        cell.changes = database
+            .into_iter()
+            .map(|page| {
+                let mut change = change.clone();
+                change.pages.push(page);
+                change.pages.sort_unstable_by_key(|(number, _)| *number);
+                change
+            })
+            .collect();
+        // One merge reads 32 files. These and one more would need two.
+        while cell.restore_plan().await?.len() < 63 {
+            cell.upload(1).await?;
+        }
+
+        let former = claim_without_a_merge(&bucket, 2).await?;
+        let mut former = Busy::of(bucket.clone(), former, changes, cell.n).await?;
+        let next = claim_without_a_merge(&bucket, 3).await?;
+        next.write(-1).await?;
+        // The former owner does not know yet. Its first merge holds what it
+        // wrote since, so a restore ignores that file.
+        former.merge().await?;
+        let files = former.files().await?;
+        assert_eq!(files[MERGED_LEVEL as usize].len(), 2);
+        assert!(files[IMAGE_LEVEL as usize].is_empty());
+        let last = Owner::claim(&bucket, 4, false).await?;
+        assert_eq!(last.read().await?, -1);
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn a_merge_can_outlive_the_epoch_that_it_read() -> anyhow::Result<()> {
     in_domain(async {
@@ -1006,15 +1080,16 @@ async fn a_merge_can_outlive_the_epoch_that_it_read() -> anyhow::Result<()> {
         direct(&bucket, 2)
             .write_ltx_file(level, min, max, &late)
             .await?;
-        within_limit("the first epoch goes", async {
+        let deleted = within_limit("the first epoch goes", async {
             loop {
                 match next.owner.delete_epochs(&AtomicBool::new(false)).await? {
-                    Some(deleted) => break anyhow::Ok(assert_eq!(deleted, [1])),
+                    Some(deleted) => break anyhow::Ok(deleted),
                     None => asyncrt::sleep(Duration::from_millis(1)).await,
                 }
             }
         })
         .await?;
+        assert_eq!(deleted, [1]);
         next.owner.traffic.resume.notify_one();
         next.owner.settle().await;
         let merged = |file: &FileInfo| file.level == MERGED_LEVEL && file.min_txid < max;

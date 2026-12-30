@@ -190,7 +190,7 @@ impl Head {
         let Some(row) = cursor.next_raw()? else {
             return Ok(None);
         };
-        let [SqlValue::Text(id), SqlValue::Blob(data)] = row.as_slice() else {
+        let Ok([SqlValue::Text(id), SqlValue::Blob(data)]) = <[_; 2]>::try_from(row) else {
             anyhow::bail!("invalid workspace delta");
         };
         ensure!(
@@ -200,7 +200,7 @@ impl Head {
                 && (1..=CHUNK).contains(&data.len()),
             "invalid workspace delta"
         );
-        Ok(Some((id.clone(), data.clone())))
+        Ok(Some((id, data)))
     }
 
     pub fn fork_many(&self, db: &Storage, names: &[&str]) -> Result<Vec<Self>> {

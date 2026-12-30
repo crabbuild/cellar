@@ -294,8 +294,9 @@ impl ManagedSession {
         let authority = ctx.container_provider_authority()?;
         authority.before_effect(ctx).await?;
         let db = source.storage(ctx)?;
+        let start = asyncrt::instant();
         let head = source.head.fork_capture(&db, name, &commit)?;
-        db.sync().await?;
+        let publication = commit.sync(&db, start).await?;
         authority.check(ctx)?;
         head.check(&db)?;
         if let Some(g) = &source.provider.host.config.governor {
@@ -308,7 +309,7 @@ impl ManagedSession {
             domain: source.domain.clone(),
             head,
             warm: None,
-            stats: Some(commit.stats),
+            publication: Some(publication),
             base: Arc::downgrade(&commit.base),
         })
     }
@@ -336,10 +337,11 @@ impl ManagedSession {
         Workspace::stop(&guest).await?;
         let commit = captured.context(CommandTimeout)??;
         let db = workspace.storage(ctx)?;
+        let start = asyncrt::instant();
         workspace.head.publish(&db, &commit)?;
-        db.sync().await?;
+        let publication = commit.sync(&db, start).await?;
         authority.check(ctx)?;
-        workspace.acknowledge(&commit);
+        workspace.acknowledge(&commit, publication);
         workspace.storage(ctx)?;
         Ok(workspace)
     }

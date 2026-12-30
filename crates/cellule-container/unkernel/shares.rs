@@ -2,10 +2,45 @@
 
 //! A private 9P working copy per disposable job. SQLite generations fence
 //! concurrent writers. Live descriptor grants deliberately bypass this path.
-use super::{wasm::Input, Job, Unkernel};
+use super::{share_rows, wasm::Input, Job, Unkernel};
 use crate::Validation;
 use anyhow::{ensure, Context as _, Result};
 use cellule::sdk::{containers::ExecOutput, storage::SqlValue, Context, Storage};
+
+pub(super) const MAX_FILE: usize = 8 << 20;
+
+/// Bounds for one cell-owned 9P tree. Detached files and removed names
+/// remain charged until the guest unmounts. Host grants have fixed limits.
+#[derive(Clone, Copy, Debug)]
+pub struct ShareLimits {
+    pub(super) entries: usize,
+    pub(super) bytes: usize,
+}
+
+impl Default for ShareLimits {
+    fn default() -> Self {
+        Self {
+            entries: 128,
+            bytes: 8 << 20,
+        }
+    }
+}
+
+impl ShareLimits {
+    /// Permit 1–4,096 names and 1–64 MiB of combined payloads.
+    /// Individual files remain limited to 8 MiB. Reserve additional
+    /// memory for paths, file handles, SQLite and the guest itself.
+    pub fn new(entries: usize, mib: usize) -> Result<Self> {
+        ensure!(
+            (1..=4096).contains(&entries) && (1..=64).contains(&mib),
+            Validation
+        );
+        Ok(Self {
+            entries,
+            bytes: mib << 20,
+        })
+    }
+}
 
 fn generation(db: &Storage, name: &str) -> Result<i64> {
     let (_, rows, _) = db.sql(
@@ -27,7 +62,21 @@ impl Unkernel {
     /// up to 128 entries and 8 MiB. Symbolic links resolve inside Linux and
     /// count toward both limits. Hard links share one payload and each
     /// consume a directory entry. Failed calls discard their copies.
-    pub async fn run_shared(&self, ctx: &Context, name: &str, mut job: Job) -> Result<ExecOutput> {
+    pub async fn run_shared(&self, ctx: &Context, name: &str, job: Job) -> Result<ExecOutput> {
+        self.run_shared_with_limits(ctx, name, job, ShareLimits::default())
+            .await
+    }
+
+    /// Mount a private working tree under explicit admission limits.
+    /// A smaller grant refuses an existing oversized tree before guest boot.
+    /// A successful unmount publishes only changed rows and a new generation.
+    pub async fn run_shared_with_limits(
+        &self,
+        ctx: &Context,
+        name: &str,
+        mut job: Job,
+        limits: ShareLimits,
+    ) -> Result<ExecOutput> {
         super::volume::validate(name)?;
         ensure!(job.input.is_none() && job.volume.is_none(), Validation);
         let authority = ctx.container_provider_authority()?;
@@ -36,35 +85,39 @@ impl Unkernel {
         db.sql("CREATE TABLE IF NOT EXISTS unkernel_shares(name TEXT PRIMARY KEY,generation INTEGER NOT NULL)",&[])?;
         db.sql("CREATE TABLE IF NOT EXISTS unkernel_share_files(
             share TEXT NOT NULL,name TEXT NOT NULL,data BLOB NOT NULL,PRIMARY KEY(share,name)) WITHOUT ROWID",&[])?;
-        let (version, working) = db.transaction_sync(|tx| {
+        let (version, working, mut original) = db.transaction_sync(|tx| {
             let db = tx.storage();
             let version = generation(db, name)?;
             let mut cursor = db.sql_cursor(
                 "SELECT name,data FROM unkernel_share_files WHERE share=? ORDER BY name",
                 &[name.into()],
             )?;
-            let mut files = Vec::new();
-            let mut remaining = 8usize << 20;
-            while let Some(row) = cursor.next_raw()? {
+            let (files, original) = share_rows::load(limits, || {
+                let Some(row) = cursor.next_raw()? else {
+                    return Ok(None);
+                };
                 let Ok([SqlValue::Text(file), SqlValue::Blob(bytes)]) = <[_; 2]>::try_from(row)
                 else {
                     anyhow::bail!("invalid share entry");
                 };
-                ensure!(version > 0 && files.len() < 128, Validation);
-                remaining = remaining
-                    .checked_sub(bytes.len())
-                    .context("oversized share")?;
-                files.push((file, bytes));
-            }
-            Ok((version, Input::private(files)?))
+                ensure!(version > 0, Validation);
+                Ok(Some((file, bytes)))
+            })?;
+            Ok((
+                version,
+                Input::private_with_limits(files, limits)?,
+                original,
+            ))
         })?;
         job.input = Some(working.clone());
         let output = self.run(ctx, job).await?;
         if output.exit_code != 0 {
             return Ok(output);
         }
+        // Keep only fixed-size digests of the original payloads. A rename
+        // or mode change also changes the encoded record name.
+        let files = share_rows::changes(working.contents()?, &mut original)?;
         authority.before_effect(ctx).await?;
-        let files = working.contents()?;
         db.transaction_sync(|tx| {
             let db = tx.storage();
             ensure!(
@@ -79,13 +132,20 @@ impl Unkernel {
                     ON CONFLICT(name) DO UPDATE SET generation=excluded.generation",
                 &[name.into(), next.into()],
             )?;
-            db.sql(
-                "DELETE FROM unkernel_share_files WHERE share=?",
-                &[name.into()],
-            )?;
+            for removed in original.into_keys() {
+                let mut delete = db.sql_cursor(
+                    "DELETE FROM unkernel_share_files WHERE share=? AND name=?",
+                    &[name.into(), removed.into()],
+                )?;
+                ensure!(
+                    delete.next_raw()?.is_none() && delete.rows_written() == 1,
+                    "share delete failed"
+                );
+            }
             for (file, bytes) in files {
                 let mut insert = db.sql_cursor(
-                    "INSERT INTO unkernel_share_files(share,name,data) VALUES(?,?,?)",
+                    "INSERT INTO unkernel_share_files(share,name,data) VALUES(?,?,?)
+                     ON CONFLICT(share,name) DO UPDATE SET data=excluded.data",
                     &[name.into(), file.into(), SqlValue::Blob(bytes)],
                 )?;
                 ensure!(

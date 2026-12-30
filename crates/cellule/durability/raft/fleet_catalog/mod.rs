@@ -228,10 +228,16 @@ pub enum FleetCatalogError {
     Corrupt(&'static str),
     Conflict,
     PayloadConflict,
+    /// A precondition that refused the request before anything was written.
+    Refused(&'static str),
     MissingRoot,
     InventoryIncomplete,
-    DisruptionInProgress { operation: [u8; 16] },
-    SettlementInProgress { admission: [u8; 16] },
+    DisruptionInProgress {
+        operation: [u8; 16],
+    },
+    SettlementInProgress {
+        admission: [u8; 16],
+    },
     Limit,
     Overloaded,
     Unconfirmed,

@@ -73,21 +73,35 @@ impl FleetRestartOperatorAction {
         }
     }
 
+    /// Why this request cannot name this maintenance. It is checked before any
+    /// write, so the caller learns that nothing changed.
+    fn refusal(&self, record: &Record) -> Option<&'static str> {
+        match self {
+            Self::Stop { process, .. } => (*process != record.boot.process).then_some(
+                "A stop names the process that this maintenance was prepared for, and this request names another.",
+            ),
+            Self::Return { process } => (*process == record.boot.process).then_some(
+                "The node's next process must differ from the one that this maintenance stopped.",
+            ),
+            Self::Resume { attestation, .. } => (attestation.boot.catalog != record.boot.catalog
+                || attestation.boot.fleet != record.boot.fleet
+                || attestation.boot.node != record.boot.node
+                || attestation.boot.disk != record.boot.disk
+                || attestation.boot.engine != record.boot.engine
+                || attestation.boot.process == record.boot.process)
+                .then_some("The attestation is not for a new boot of this maintenance's node."),
+        }
+    }
+
     fn validate(&self, record: &Record) -> Result<()> {
         match self {
-            Self::Stop { process, stop } => {
-                if *process != record.boot.process {
-                    return Err(FleetCatalogError::PayloadConflict);
-                }
+            Self::Stop { stop, .. } => {
                 ProposalId::new(*stop)
                     .map_err(|_| FleetCatalogError::Invalid("operator stop child"))?;
             }
             Self::Return { process } => {
                 ProcessGeneration::new(*process)
                     .map_err(|_| FleetCatalogError::Invalid("operator return process"))?;
-                if *process == record.boot.process {
-                    return Err(FleetCatalogError::PayloadConflict);
-                }
             }
             Self::Resume {
                 attestation,
@@ -96,16 +110,11 @@ impl FleetRestartOperatorAction {
                 attestation.validate()?;
                 ProposalId::new(*resume)
                     .map_err(|_| FleetCatalogError::Invalid("operator resume child"))?;
-                if attestation.boot.catalog != record.boot.catalog
-                    || attestation.boot.fleet != record.boot.fleet
-                    || attestation.boot.node != record.boot.node
-                    || attestation.boot.disk != record.boot.disk
-                    || attestation.boot.engine != record.boot.engine
-                    || attestation.boot.process == record.boot.process
-                {
-                    return Err(FleetCatalogError::PayloadConflict);
-                }
             }
+        }
+        // A stored grant that names something else is not this request's.
+        if self.refusal(record).is_some() {
+            return Err(FleetCatalogError::PayloadConflict);
         }
         Ok(())
     }
@@ -169,10 +178,17 @@ impl FleetCatalog {
                             .map_err(|_| FleetCatalogError::Invalid("operator operation"))?,
                     )
                     .await?
-                    .ok_or(FleetCatalogError::Conflict)?
+                    .ok_or(FleetCatalogError::Refused(
+                        "No maintenance has this operation ID.",
+                    ))?
                     .record;
                 if record.boot.node != request.node.bytes() {
-                    return Err(FleetCatalogError::PayloadConflict);
+                    return Err(FleetCatalogError::Refused(
+                        "This maintenance was prepared for another node.",
+                    ));
+                }
+                if let Some(reason) = request.action.refusal(&record) {
+                    return Err(FleetCatalogError::Refused(reason));
                 }
                 request.action.validate(&record)?;
                 if let Some(grant) = self
@@ -201,18 +217,27 @@ impl FleetCatalog {
                     .active_restart_operator_inner(snapshot)
                     .await?
                     .is_none_or(|a| a.record != record)
-                    || request.action.name() != "resume"
-                        && self
-                            .operator_action(snapshot, &record, request.action.name())
-                            .await?
-                            .is_some()
                 {
-                    return Err(FleetCatalogError::Conflict);
+                    return Err(FleetCatalogError::Refused(
+                        "That maintenance is no longer open.",
+                    ));
+                }
+                if request.action.name() != "resume"
+                    && self
+                        .operator_action(snapshot, &record, request.action.name())
+                        .await?
+                        .is_some()
+                {
+                    return Err(FleetCatalogError::Refused(
+                        "This maintenance already accepted that step.",
+                    ));
                 }
                 let attempt = self
                     .restart_operator_attempt(snapshot, &record)
                     .await?
-                    .ok_or(FleetCatalogError::Conflict)?;
+                    .ok_or(FleetCatalogError::Refused(
+                        "Nothing has run this maintenance yet, so it takes no step.",
+                    ))?;
                 match &request.action {
                     FleetRestartOperatorAction::Stop { .. }
                         if matches!(attempt.stage, Stage::AwaitStop { .. }) =>
@@ -222,7 +247,9 @@ impl FleetCatalog {
                             .await?
                             .is_some()
                         {
-                            return Err(FleetCatalogError::Conflict);
+                            return Err(FleetCatalogError::Refused(
+                                "A cancellation of this maintenance was already requested.",
+                            ));
                         }
                     }
                     FleetRestartOperatorAction::Return { .. }
@@ -254,16 +281,32 @@ impl FleetCatalog {
                             .await?
                             .is_some()
                         {
-                            return Err(FleetCatalogError::PayloadConflict);
+                            return Err(FleetCatalogError::Refused(
+                                "This maintenance already accepted that step.",
+                            ));
                         }
                         let cut = self
                             .checked_returned_cut(snapshot, attempt.request.operation)
                             .await?;
                         if attestation.boot != cut.quiescence.boot {
-                            return Err(FleetCatalogError::Conflict);
+                            return Err(FleetCatalogError::Refused(
+                                "The attestation is for another boot than the one that returned.",
+                            ));
                         }
                     }
-                    _ => return Err(FleetCatalogError::Conflict),
+                    action => {
+                        return Err(FleetCatalogError::Refused(match action {
+                            FleetRestartOperatorAction::Stop { .. } => {
+                                "This maintenance is not ready to stop the node. It takes a stop once it reports ready."
+                            }
+                            FleetRestartOperatorAction::Return { .. } => {
+                                "This maintenance is not waiting for the node to return. It takes a return once it reports offline."
+                            }
+                            FleetRestartOperatorAction::Resume { .. } => {
+                                "This maintenance is not waiting to resume the node. It takes a resume once the node has returned."
+                            }
+                        }))
+                    }
                 }
                 let grant = Grant {
                     format: 1,

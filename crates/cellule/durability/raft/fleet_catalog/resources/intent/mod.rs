@@ -139,16 +139,18 @@ impl FleetCatalog {
         node: NodeId,
     ) -> Result<()> {
         self.require_topology_idle(snapshot).await?;
-        let policy = self
-            .placement_policy(snapshot)
-            .await?
-            .ok_or(FleetCatalogError::InventoryIncomplete)?;
+
+        const NONE_COMPLETED: &str = "No completed topology operation leaves this node out. \
+             Run one whose keep set omits it, then evacuate it.";
+        let Some(policy) = self.placement_policy(snapshot).await? else {
+            return Err(FleetCatalogError::Refused(NONE_COMPLETED));
+        };
         let record = self.intent_record(snapshot, policy.operation).await?;
         let view = self.intent_observation(snapshot, &record).await?;
-        if view.phase != FleetTopologyPhase::Complete
-            || view.keep.contains(&node)
-            || Definition::new(&view.keep.iter().copied().collect(), &view.policy)?
-                != policy.definition
+        if view.phase != FleetTopologyPhase::Complete || view.keep.contains(&node) {
+            return Err(FleetCatalogError::Refused(NONE_COMPLETED));
+        }
+        if Definition::new(&view.keep.iter().copied().collect(), &view.policy)? != policy.definition
         {
             return Err(FleetCatalogError::Conflict);
         }

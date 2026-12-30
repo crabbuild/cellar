@@ -15,8 +15,9 @@ use crate::fleet::management::{
     RaftFleetMovements, RaftFleetOperation, RaftFleetOutcome, RaftFleetStatus,
     RaftFleetTransitionActivation, RaftFleetTransitionAdmission,
     RaftFleetTransitionArchiveVerification, RaftFleetTransitionBasis,
-    RaftFleetTransitionChildSetup, RaftFleetTransitionChildSetupResult,
-    RaftFleetTransitionChildStep, RaftFleetTransitionPreparation, RaftFleetTransitionPublication,
+    RaftFleetTransitionCancellation, RaftFleetTransitionChildSetup,
+    RaftFleetTransitionChildSetupResult, RaftFleetTransitionChildStep,
+    RaftFleetTransitionPreparation, RaftFleetTransitionPublication,
     RaftFleetTransitionResumeAcceptance, RaftFleetTransitionSealAuthorization,
     RaftFleetTransitionSourceArchive, RaftFleetTransitionSourceRetirement,
     RaftFleetTransitionSourceSeal, RaftFleetTransitionStatus,
@@ -579,6 +580,22 @@ async fn execute(options: &options::Options) -> Result<Value> {
                 return Err(unavailable());
             }
             serde_json::to_value(accepted).map_err(|_| unavailable())
+        }
+        Action::TransitionCancel(request) => {
+            let path = format!(
+                "namespaces/{}/transitions/{}/cancel",
+                request.namespace_id, request.operation_id,
+            );
+            let cancelled = client
+                .post::<RaftFleetTransitionCancellation>(&path, request.as_ref())
+                .await?;
+            if cancelled.request != **request
+                || cancelled.applied_revision <= request.expected_revision
+                || cancelled.observed_fleet_revision < cancelled.applied_revision
+            {
+                return Err(unavailable());
+            }
+            serde_json::to_value(cancelled).map_err(|_| unavailable())
         }
         Action::Operation(id) => {
             let view = client

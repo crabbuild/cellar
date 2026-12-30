@@ -439,6 +439,90 @@ fn trees_validate_parents_and_directory_budgets() -> Result<()> {
 }
 
 #[test]
+fn expanded_private_tree_paginates_by_stable_slot_after_a_move() -> Result<()> {
+    use crate::unkernel::ShareLimits;
+    assert!(ShareLimits::new(0, 1).is_err());
+    assert!(ShareLimits::new(4097, 1).is_err());
+    assert!(ShareLimits::new(1, 0).is_err());
+    assert!(ShareLimits::new(1, 65).is_err());
+    let limits = ShareLimits::new(4096, 64)?;
+    let mut entries = vec![("a/".into(), vec![]), ("b/".into(), vec![])];
+    for i in 0..4094 {
+        entries.push((format!("a/f{i:04}"), vec![i as u8]));
+    }
+    assert!(Input::private(entries.clone()).is_err());
+    let input = Input::private_with_limits(entries, limits)?;
+    let mut server = Server::new(input.clone());
+    server.bind(1, 1).unwrap();
+    let page = |server: &mut Server, after: u64| -> Result<_> {
+        let mut request = 1u32.to_le_bytes().to_vec();
+        request.extend(after.to_le_bytes());
+        request.extend(29u32.to_le_bytes());
+        let result = exchange(server, 40, &request)?;
+        assert_eq!(result[4], 41);
+        Ok(result)
+    };
+    let first = page(&mut server, 0)?;
+    assert!(first.ends_with(b"f0000"));
+    let cookie = u64::from_le_bytes(first[24..32].try_into()?);
+    {
+        let mut files = input.files.lock().unwrap();
+        assert_eq!(
+            tree::create(&mut files, ROOT, "extra", File::Directory(0o700)),
+            Err(28)
+        );
+        tree::unlink(&mut files, 3, false).unwrap();
+        tree::rename(&mut files, 1, 2, "renamed").unwrap();
+        assert_eq!(tree::walk(&files, 1, ".."), Ok(2));
+        assert_eq!(tree::walk(&files, 1, "f4093"), Ok(4096));
+        assert_eq!(tree::links(&files, ROOT), 3);
+        assert_eq!(tree::links(&files, 2), 3);
+        assert_eq!(tree::links(&files, 3), 0);
+        assert_eq!(files.used, 4094);
+    }
+    assert!(page(&mut server, cookie)?.ends_with(b"f0001"));
+    assert!(page(&mut server, 4095)?.ends_with(b"f4093"));
+    assert_eq!(page(&mut server, 4096)?, frame(41, &[0; 4]));
+    let restored = Input::private_with_limits(input.contents()?, limits)?;
+    assert_eq!(restored.files.lock().unwrap().used, 4093);
+    Ok(())
+}
+
+#[test]
+fn larger_shares_charge_each_private_inode_once_and_require_an_explicit_grant() -> Result<()> {
+    use crate::unkernel::ShareLimits;
+    let limits = ShareLimits::new(8, 9)?;
+    let input = Input::private_with_limits(
+        vec![
+            ("a".into(), vec![42; share::MAX]),
+            ("b".into(), vec![]),
+            ("//c//a".into(), vec![]),
+        ],
+        limits,
+    )?;
+    {
+        let mut files = input.files.lock().unwrap();
+        assert_eq!(files.used, share::MAX);
+        assert!(share::change(&mut files, 0, share::MAX, Some(b"x")).is_err());
+        share::change(&mut files, 1, 1 << 20, None)?;
+        assert!(share::change(&mut files, 1, 1 << 20, Some(b"x")).is_err());
+        assert_eq!(
+            tree::create(&mut files, ROOT, "l", File::Symlink("a".into())),
+            Err(28)
+        );
+        tree::unlink(&mut files, 1, false).unwrap();
+        assert_eq!(tree::links(&files, 1), 1);
+        assert_eq!(files.used, 9 << 20);
+        share::change(&mut files, 0, 0, None)?;
+        assert_eq!(files.used, 1 << 20);
+        tree::create(&mut files, ROOT, "l", File::Symlink("c".into())).unwrap();
+        assert_eq!(files.used, (1 << 20) + 1);
+    }
+    assert!(Input::private_with_limits(input.contents()?, ShareLimits::new(8, 1)?).is_err());
+    Ok(())
+}
+
+#[test]
 fn directory_mutations_preserve_qids_and_committed_tree() -> Result<()> {
     let input = Input::private(vec![])?;
     let mut server = Server::new(input.clone());
@@ -720,7 +804,10 @@ fn truncating_large_files_releases_storage_and_preserves_link_identity() -> Resu
 
 #[test]
 fn private_write_handles_overlap_sparse_gaps_and_rejected_growth() -> Result<()> {
-    let mut files = vec![("f".into(), File::Private(b"abcdef".to_vec(), 0o640))];
+    let mut files = tree::build(
+        vec![("f".into(), File::Private(b"abcdef".to_vec(), 0o640))],
+        false,
+    )?;
     share::change(&mut files, 0, 2, Some(b"XY"))?;
     share::change(&mut files, 0, 5, Some(b"123"))?;
     share::change(&mut files, 0, 10, Some(b"!"))?;

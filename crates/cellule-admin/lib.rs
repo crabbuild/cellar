@@ -146,6 +146,10 @@ pub fn router(console: Console) -> Result<Router> {
             post(raft::resume_transition).layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
+            "/fleets/{fleet}/raft/namespaces/{namespace}/transitions/{operation}/cancel",
+            post(raft::cancel_transition).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
             "/fleets/{fleet}/raft/namespaces/{namespace}/transition-basis",
             get(raft::transition_basis),
         )

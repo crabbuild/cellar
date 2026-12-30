@@ -208,7 +208,7 @@ pub struct RaftFleetTransitionResume {
 impl RaftFleetTransitionResume {
     pub fn validate(&self, namespace: &str, operation: &str) -> Result<()> {
         records::catalog_id(&self.catalog_id)?;
-        records::catalog_id(&self.plan_digest)?;
+        records::digest("plan_digest", &self.plan_digest)?;
         records::id(namespace)?;
         records::id(operation)?;
         records::id(&self.request_id)?;
@@ -229,7 +229,124 @@ pub struct RaftFleetTransitionResumeAcceptance {
     pub observed_fleet_revision: u64,
 }
 
+/// Give up an admitted split or merge before its seal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RaftFleetTransitionCancel {
+    pub catalog_id: String,
+    pub namespace_id: String,
+    pub operation_id: String,
+    pub request_id: String,
+    pub expected_revision: u64,
+    pub plan_digest: String,
+}
+
+impl RaftFleetTransitionCancel {
+    pub fn validate(&self, namespace: &str, operation: &str) -> Result<()> {
+        records::catalog_id(&self.catalog_id)?;
+        records::digest("plan_digest", &self.plan_digest)?;
+        records::id(namespace)?;
+        records::id(operation)?;
+        records::id(&self.request_id)?;
+        records::revision(self.expected_revision)?;
+        if self.namespace_id != namespace || self.operation_id != operation {
+            return Err(RaftFleetFailure::invalid("transition selector mismatch"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RaftFleetTransitionCancellation {
+    pub request: RaftFleetTransitionCancel,
+    /// Revision that applied this request, including on exact replay.
+    pub applied_revision: u64,
+    pub observed_fleet_revision: u64,
+}
+
 impl RaftFleetControl {
+    /// Give up the exact admitted split or merge before its seal, and release
+    /// the fleet's disruption slot. The child groups that it reserved stay in the
+    /// inventory. A later split or merge of the namespace needs new IDs.
+    pub async fn cancel_transition(
+        &self,
+        principal: &str,
+        namespace: &str,
+        operation: &str,
+        request: &RaftFleetTransitionCancel,
+        timeout: Duration,
+    ) -> Result<RaftFleetTransitionCancellation> {
+        request.validate(namespace, operation)?;
+        self.check_catalog(&request.catalog_id)?;
+        let directory = self.managed_namespace(namespace)?;
+        let operation = ProposalId::new(records::id(operation)?)
+            .map_err(|_| RaftFleetFailure::invalid("operation ID"))?;
+        let turn = Turn::new(&self.domain, timeout)?;
+        let transition = self
+            .authorize_transition_operator(
+                directory,
+                operation,
+                principal,
+                &request.plan_digest,
+                turn.remaining()?,
+            )
+            .await?;
+        // A journal only moves forward, so this holds however late it is read.
+        if !matches!(
+            transition.journal.as_ref().map(|journal| journal.phase()),
+            None | Some(
+                TransitionPhase::Planned | TransitionPhase::Prepared | TransitionPhase::Cancelled
+            )
+        ) {
+            return Err(FleetCatalogError::Refused(
+                "This split or merge is past its seal, so it cannot be cancelled.",
+            )
+            .into());
+        }
+        let identity = FleetRequestIdentity {
+            id: records::id(&request.request_id)?,
+            operation: operation.bytes(),
+            principal: principal.into(),
+            expected_revision: request.expected_revision,
+        };
+        // The catalog writes nothing for an older revision, but it reports every
+        // invalid identity with an unknown outcome.
+        if identity.expected_revision <= transition.request.expected_revision {
+            return Err(FleetCatalogError::Refused(
+                "The expected revision is older than this split or merge. Read the fleet status again.",
+            )
+            .into());
+        }
+        let snapshot = self.catalog.read(turn.remaining()?).await?;
+        let commit = self
+            .catalog
+            .cancel_managed_transition(
+                &snapshot,
+                &identity,
+                directory,
+                &transition.plan,
+                turn.remaining()?,
+            )
+            .await?;
+        // A preparation can own archive holds, which never expire. The catalog
+        // answers a repeated request again, so a retry also finishes this.
+        self.catalog
+            .release_cancelled_preparation_holds(
+                directory,
+                operation,
+                &self.archive_pool,
+                turn.remaining()?,
+            )
+            .await
+            .map_err(|error| RaftFleetFailure::from(error).after_write())?;
+        Ok(RaftFleetTransitionCancellation {
+            request: request.clone(),
+            applied_revision: commit.applied_revision,
+            observed_fleet_revision: commit.snapshot.revision(),
+        })
+    }
+
     /// Resume one terminal step of the exact admitted split or merge.
     pub async fn resume_transition(
         &self,
@@ -314,7 +431,7 @@ pub struct RaftFleetTransitionPrepareRequest {
 impl RaftFleetTransitionPrepareRequest {
     pub fn validate(&self, namespace: &str, operation: &str) -> Result<()> {
         records::catalog_id(&self.catalog_id)?;
-        records::catalog_id(&self.plan_digest)?;
+        records::digest("plan_digest", &self.plan_digest)?;
         for id in [namespace, operation, &self.request_id] {
             records::id(id)?;
         }
@@ -440,13 +557,9 @@ pub struct RaftFleetTransitionSealRequest {
 
 impl RaftFleetTransitionSealRequest {
     pub fn validate(&self, namespace: &str, operation: &str) -> Result<()> {
-        for digest in [
-            &self.catalog_id,
-            &self.plan_digest,
-            &self.preparation_digest,
-        ] {
-            records::catalog_id(digest)?;
-        }
+        records::catalog_id(&self.catalog_id)?;
+        records::digest("plan_digest", &self.plan_digest)?;
+        records::digest("preparation_digest", &self.preparation_digest)?;
         for id in [namespace, operation, &self.request_id] {
             records::id(id)?;
         }
@@ -556,9 +669,9 @@ pub struct RaftFleetTransitionPublishRequest {
 
 impl RaftFleetTransitionPublishRequest {
     pub fn validate(&self, namespace: &str, operation: &str) -> Result<()> {
-        for digest in [&self.catalog_id, &self.plan_digest, &self.archive_digest] {
-            records::catalog_id(digest)?;
-        }
+        records::catalog_id(&self.catalog_id)?;
+        records::digest("plan_digest", &self.plan_digest)?;
+        records::digest("archive_digest", &self.archive_digest)?;
         for id in [namespace, operation, &self.request_id] {
             records::id(id)?;
         }
@@ -675,7 +788,7 @@ pub struct RaftFleetTransitionActivationRequest {
 impl RaftFleetTransitionActivationRequest {
     pub fn validate(&self, namespace: &str, operation: &str) -> Result<()> {
         records::catalog_id(&self.catalog_id)?;
-        records::catalog_id(&self.plan_digest)?;
+        records::digest("plan_digest", &self.plan_digest)?;
         for id in [
             namespace,
             operation,

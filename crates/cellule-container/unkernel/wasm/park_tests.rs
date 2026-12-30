@@ -14,7 +14,7 @@ fn answer(host: &mut Host, ram: &SharedMemory, status: i32, invalid_map: bool) -
         0
     };
     let args = [Val::I32(status), Val::I64(0), Val::I64(map), Val::I64(1)];
-    let result = host.call("wasm_snapshot_point", ram, &args)?;
+    let result = host.call("wasm_snapshot_point", ram.into(), &args)?;
     assert_eq!(result, if status == 0 && invalid_map { -16 } else { 0 });
     Ok(())
 }

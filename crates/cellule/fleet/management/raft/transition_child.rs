@@ -37,7 +37,7 @@ pub struct RaftFleetTransitionChildSetupRequest {
 impl RaftFleetTransitionChildSetupRequest {
     pub fn validate(&self, namespace: &str, operation: &str) -> Result<()> {
         records::catalog_id(&self.catalog_id)?;
-        records::catalog_id(&self.plan_digest)?;
+        records::digest("plan_digest", &self.plan_digest)?;
         for id in [
             namespace,
             operation,

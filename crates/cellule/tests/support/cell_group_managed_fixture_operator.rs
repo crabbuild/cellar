@@ -8,9 +8,10 @@ use cellule::fleet::management::{
     RaftFleetFirstGroupStandby, RaftFleetOutcome, RaftFleetTransitionActivation,
     RaftFleetTransitionActivationRequest, RaftFleetTransitionAdmission,
     RaftFleetTransitionAdmissionRequest, RaftFleetTransitionArchiveVerification,
-    RaftFleetTransitionBasis, RaftFleetTransitionChildSetup, RaftFleetTransitionChildSetupRequest,
-    RaftFleetTransitionPreparation, RaftFleetTransitionPrepareRequest,
-    RaftFleetTransitionPublication, RaftFleetTransitionPublishRequest, RaftFleetTransitionResume,
+    RaftFleetTransitionBasis, RaftFleetTransitionCancel, RaftFleetTransitionChildSetup,
+    RaftFleetTransitionChildSetupRequest, RaftFleetTransitionPreparation,
+    RaftFleetTransitionPrepareRequest, RaftFleetTransitionPublication,
+    RaftFleetTransitionPublishRequest, RaftFleetTransitionResume,
     RaftFleetTransitionResumeAcceptance, RaftFleetTransitionSealAuthorization,
     RaftFleetTransitionSealRequest, RaftFleetTransitionSourceArchive, RaftFleetTransitionSourceCut,
     RaftFleetTransitionSourceRetirement, RaftFleetTransitionSourceSeal,
@@ -24,6 +25,7 @@ use futures_util::TryStreamExt as _;
 use object_store::ObjectStore as _;
 #[path = "raft_first_group_operator_cli.rs"]
 mod cli;
+pub use cli::CliReply;
 use cli::{first_group_plan, OperatorCli, FLEET, OWNER, READER};
 
 impl OperatorCli {
@@ -32,7 +34,7 @@ impl OperatorCli {
     // Authorized transition work can use the admin handler's 25 s budget.
     // Let the CLI's 30 s HTTP deadline report an unknown outcome before
     // reaping it. Permission probes and outer operation limits stay short.
-    async fn transition(&self, args: &[&str], token: &str) -> Result<cli::CliReply> {
+    async fn transition(&self, args: &[&str], token: &str) -> Result<CliReply> {
         self.call_with_timeout(args, token, Self::TRANSITION_WATCHDOG)
             .await
     }
@@ -374,6 +376,37 @@ pub async fn admit_transition(
         Ok::<_, anyhow::Error>(serde_json::from_value(
             cli.transition(&command, OWNER).await?.success()?,
         )?)
+    }
+    .await;
+    cli.close().await?;
+    result
+}
+
+/// Give up an admitted split or merge through the real CLI and console. The
+/// reply also holds a refusal, for the caller to check.
+pub async fn cancel_transition(
+    fixture: &Fixture,
+    directory: &RangeDirectory,
+    principal: &str,
+    request: &RaftFleetTransitionCancel,
+) -> Result<CliReply> {
+    let root = operator_root()?;
+    let cli = open_cli(fixture, directory, root.path(), principal, None).await?;
+    let plan = root.path().join("transition-cancel.json");
+    std::fs::write(&plan, serde_json::to_vec(request)?)?;
+    let path = plan
+        .to_str()
+        .context("UTF-8 transition cancellation plan path")?;
+    let command = [
+        "transition",
+        "cancel",
+        &request.namespace_id,
+        "--plan",
+        path,
+    ];
+    let result = async {
+        ensure!(cli.call(&command, READER).await?.code == 4);
+        cli.transition(&command, OWNER).await
     }
     .await;
     cli.close().await?;
@@ -789,6 +822,17 @@ async fn exercise(
     ensure!(!f.store.fail_fleet_confirmation.load(Ordering::Acquire));
     let selected = cli.call(&publish, OWNER).await?.success()?;
     ensure!(selected["stage"] == "published");
+    // A reader who asks for a standby now is told why there is none.
+    let taken = cli
+        .call(&["first-group", "standby", namespace], READER)
+        .await?;
+    ensure!(
+        taken.code == 3
+            && taken.value["error"]["message"]
+                == "This namespace already has groups, so no first group can be planned for it.",
+        "standby of a published namespace: {}",
+        taken.value
+    );
     let cut = f.catalog.read(TIMEOUT).await?;
     ensure!(cut.revision() == confirmation_revision + 1);
 

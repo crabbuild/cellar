@@ -81,7 +81,9 @@ impl FleetCatalog {
                             .map_err(|_| FleetCatalogError::Invalid("operator operation"))?,
                     )
                     .await?
-                    .ok_or(FleetCatalogError::Conflict)?;
+                    .ok_or(FleetCatalogError::Refused(
+                        "No maintenance has this operation ID.",
+                    ))?;
                 if let Some(command) = self
                     .operator_cancel_candidate(request.identity.id, &intent.record)
                     .await?
@@ -106,19 +108,23 @@ impl FleetCatalog {
                 {
                     return Err(FleetCatalogError::Conflict);
                 }
-                let active = self
+                if self
                     .active_restart_operator_inner(snapshot)
                     .await?
-                    .ok_or(FleetCatalogError::Conflict)?;
-                if active.record != intent.record {
-                    return Err(FleetCatalogError::Conflict);
+                    .is_none_or(|active| active.record != intent.record)
+                {
+                    return Err(FleetCatalogError::Refused(
+                        "That maintenance is no longer open.",
+                    ));
                 }
                 if self
                     .operator_cancel_command(snapshot, &intent.record)
                     .await?
                     .is_some()
                 {
-                    return Err(FleetCatalogError::PayloadConflict);
+                    return Err(FleetCatalogError::Refused(
+                        "A cancellation of this maintenance was already requested.",
+                    ));
                 }
                 let attempt = self
                     .restart_operator_attempt(snapshot, &intent.record)

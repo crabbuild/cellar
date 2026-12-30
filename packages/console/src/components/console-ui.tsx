@@ -289,6 +289,15 @@ const intervalLabels: Record<RefreshInterval, string> = {
 
 /** Reads the page again. Set `live` where the page's own reads are safe to repeat;
  * it then also offers auto-refresh. */
+/** A card header whose action is a selector. On a phone it takes its own row,
+ * or the heading beside it wraps to a word or two a line. */
+export const selectorHeader = {
+  header: "max-sm:has-data-[slot=card-action]:grid-cols-1",
+  action:
+    "max-sm:col-span-full max-sm:col-start-1 max-sm:row-span-1 max-sm:row-start-3 max-sm:justify-self-stretch",
+  trigger: "max-sm:w-full",
+}
+
 export function Refresh({
   onClick,
   busy,

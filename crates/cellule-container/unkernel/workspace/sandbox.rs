@@ -56,6 +56,11 @@ impl<'a> Sandbox<'a> {
         self.workspace.last_checkpoint()
     }
 
+    /// Timing, size and storage mode of the last acknowledged checkpoint.
+    pub fn last_publication(&self) -> Option<super::CheckpointPublication> {
+        self.workspace.last_publication()
+    }
+
     /// Last acknowledged generation. Zero means no successful command yet.
     pub fn generation(&self) -> i64 {
         self.workspace.generation()

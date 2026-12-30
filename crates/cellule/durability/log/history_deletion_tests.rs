@@ -39,7 +39,7 @@ fn ownership(bucket: &Bucket, node: &str) -> BucketOwnership {
     BucketOwnership::new(bucket.clone(), bucket.clone(), node.into(), generation)
 }
 
-/// Writes to a cell until merges have replaced files of level 0.
+/// Writes to a cell. Two transactions are enough for a merge of level 0.
 async fn keep_busy(manager: &NodeLogManager, cell: &str, path: &Path) -> anyhow::Result<()> {
     for _ in 0..4 {
         let path = path.to_owned();
@@ -52,11 +52,11 @@ async fn keep_busy(manager: &NodeLogManager, cell: &str, path: &Path) -> anyhow:
         let synced = manager.ltx.sync_wait(cell, 1, LIMIT).await;
         anyhow::ensure!(matches!(synced, SyncWait::Durable));
     }
-    eventually(async || Ok(uploads(manager, cell).await? >= 3 && is_due(manager, cell))).await
+    Ok(())
 }
 
 /// Waits for merges, which run in the background.
-async fn eventually(ready: impl AsyncFn() -> anyhow::Result<bool>) -> anyhow::Result<()> {
+async fn eventually(mut ready: impl AsyncFnMut() -> anyhow::Result<bool>) -> anyhow::Result<()> {
     crate::asyncrt::timeout(LIMIT, async {
         while !ready().await? {
             crate::asyncrt::sleep(Duration::from_millis(1)).await;
@@ -66,20 +66,31 @@ async fn eventually(ready: impl AsyncFn() -> anyhow::Result<bool>) -> anyhow::Re
     .await?
 }
 
-/// A minute from now.
-fn later() -> u64 {
-    mono_ms() + KEEP_REPLACED_MS
-}
-
+/// Whether a merge has replaced files that may go a minute from now.
 fn is_due(manager: &NodeLogManager, cell: &str) -> bool {
-    let due = manager.ltx.replaced_history_due(later());
+    let due = manager
+        .ltx
+        .replaced_history_due(mono_ms() + KEEP_REPLACED_MS);
     due.iter().any(|history| history.cell() == cell)
 }
 
-/// The files of level 0.
-async fn uploads(manager: &NodeLogManager, cell: &str) -> anyhow::Result<usize> {
-    let level_zero = format!("cells/{cell}/ltx/e1/0000/");
-    Ok(manager.bucket.list(&level_zero).await?.len())
+/// The files of level 0 that the root and its facet have.
+async fn uploads(manager: &NodeLogManager) -> anyhow::Result<Vec<String>> {
+    let mut uploads = Vec::new();
+    for cell in [ROOT, FACET] {
+        let level_zero = format!("cells/{cell}/ltx/e1/0000/");
+        let files = manager.bucket.list(&level_zero).await?;
+        uploads.extend(files.into_iter().map(|file| file.location.to_string()));
+    }
+    Ok(uploads)
+}
+
+/// Makes this node the recorded owner of the root.
+async fn take_over(node: &BucketOwnership, epoch: u64) -> anyhow::Result<()> {
+    let record = node.read_owner(ROOT).await?.unwrap();
+    let guard = CasGuard::Match(record.etag);
+    anyhow::ensure!(node.cas_owner(ROOT, guard, epoch).await? == CasOutcome::Applied);
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -149,33 +160,34 @@ async fn check(manager: &NodeLogManager, owner: &BucketOwnership) -> anyhow::Res
 
     for (cell, path) in &cells {
         keep_busy(manager, cell, path).await?;
+        eventually(async || Ok(is_due(manager, cell))).await?;
     }
+    let uploaded = uploads(manager).await?;
+
     // Nothing goes before its minute is over.
     manager.delete_replaced_history(mono_ms()).await;
-    for (cell, _) in &cells {
-        anyhow::ensure!(uploads(manager, cell).await? >= 3, "{cell}: too early");
-    }
-    for (cell, _) in &cells {
-        // The newest one can wait for a merge that the next write starts.
-        eventually(async || {
-            manager.delete_replaced_history(later()).await;
-            Ok(uploads(manager, cell).await? <= 1)
-        })
-        .await?;
-    }
+    anyhow::ensure!(uploads(manager).await? == uploaded, "too early");
 
-    // From here on another node owns the root, and this one does not know it.
-    for (cell, path) in &cells {
-        keep_busy(manager, cell, path).await?;
-    }
+    // Another node owns the root now, and this one does not know it.
     let next = ownership(&manager.bucket, "next");
     next.prepare_lineage().await?;
-    let record = next.read_owner(ROOT).await?.unwrap();
-    let guard = CasGuard::Match(record.etag);
-    anyhow::ensure!(next.cas_owner(ROOT, guard, 2).await? == CasOutcome::Applied);
-    manager.delete_replaced_history(later()).await;
-    for (cell, _) in &cells {
-        anyhow::ensure!(uploads(manager, cell).await? >= 3, "{cell}: not its own");
-    }
-    Ok(())
+    take_over(&next, 2).await?;
+    let mut now_ms = mono_ms() + KEEP_REPLACED_MS;
+    manager.delete_replaced_history(now_ms).await;
+    anyhow::ensure!(uploads(manager).await? == uploaded, "not its own");
+
+    // Once the record names this node again, the same files go. Only a merge
+    // makes a deletion due. One that ends during a deletion does not count here,
+    // because this clock is ahead of the merges' own. So the writes go on.
+    take_over(owner, 1).await?;
+    eventually(async || {
+        for (cell, path) in &cells {
+            keep_busy(manager, cell, path).await?;
+        }
+        now_ms += KEEP_REPLACED_MS;
+        manager.delete_replaced_history(now_ms).await;
+        let left = uploads(manager).await?;
+        Ok(uploaded.iter().all(|file| !left.contains(file)))
+    })
+    .await
 }

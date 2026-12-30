@@ -43,6 +43,12 @@ export const operationStatuses = {
     meaning:
       "The fleet never took this change. It was refused first, or no node could be reached. Nothing changed.",
   },
+  superseded: {
+    label: "Superseded",
+    tone: "neutral",
+    meaning:
+      "A later change ended this one before it was carried out. It did not take effect.",
+  },
   succeeded: {
     label: "Succeeded",
     tone: "good",

@@ -82,6 +82,45 @@ fn simultaneous_reservations_and_last_worker_release() -> Result<()> {
 }
 
 #[test]
+fn workspace_sealing_reuses_captured_pages_only_within_one_budget() -> Result<()> {
+    let a = account(RuntimeLimits::default().checkpoint_memory_mib(1))?;
+    let used = || a.host.state.lock().unwrap().usage.checkpoint_bytes;
+    // Two captures leave no room to copy the changed pages. A high churn
+    // candidate must also return the rebase decision without a reservation.
+    let size = 480 << 10;
+    let mut data = vec![1; size];
+    let base = Memory::decode(&mut data.as_slice(), size, Some(a.clone()))?;
+    data[..size / 2].fill(2);
+    let current = Memory::decode(&mut data.as_slice(), size, Some(a.clone()))?;
+    let delta = base.workspace_delta(&current)?.unwrap();
+    assert_eq!(delta.retained(), size / 2);
+    assert_eq!(used(), 2 * size);
+    drop((current, delta));
+    assert_eq!(used(), size);
+    data.fill(3);
+    let rebase = Memory::decode(&mut data.as_slice(), size, Some(a.clone()))?;
+    assert!(base.workspace_delta(&rebase)?.is_none());
+    drop(rebase);
+    let b = Account {
+        host: a.host.clone(),
+        scope: "other".into(),
+    };
+    data.fill(1);
+    data[1] = 3;
+    let foreign = Memory::decode(&mut data.as_slice(), size, Some(b.clone()))?;
+    let patch = base.workspace_delta(&foreign)?.unwrap();
+    drop(foreign);
+    assert_eq!(used(), size + 4096);
+    assert_eq!(
+        a.host.state.lock().unwrap().cells[&a.scope].bytes,
+        size + 4096
+    );
+    drop((base, patch));
+    assert_eq!(used(), 0);
+    Ok(())
+}
+
+#[test]
 fn pages_follow_copies_across_decode_difference_and_apply() -> Result<()> {
     let a = account(
         RuntimeLimits::default()

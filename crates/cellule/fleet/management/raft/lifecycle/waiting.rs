@@ -91,7 +91,7 @@ impl RaftFleetVerificationBlocker {
                     .history
                     .as_deref()
                     .ok_or_else(|| RaftFleetFailure::invalid("waiting history key"))?;
-                super::super::records::catalog_id(history)?;
+                super::super::records::digest("history", history)?;
                 if progress.checked_histories >= progress.total_histories {
                     return Err(RaftFleetFailure::invalid("waiting history was consumed"));
                 }

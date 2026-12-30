@@ -122,3 +122,233 @@ async fn managed_first_group_cli_admin_and_cold_quorum() -> Result<()> {
     joined?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_nodes_refuse_requalification_and_name_open_maintenance() -> Result<()> {
+    use cellule::fleet::management::{
+        RaftFleetBegin, RaftFleetBirthResolution, RaftFleetControl, RaftFleetFailure,
+        RaftFleetFailureCode, RaftFleetMaintenanceAction, RaftFleetMaintenancePhase,
+        RaftFleetMaintenancePrepare, RaftFleetNodeCapacity, RaftFleetNodeDescriptor,
+        RaftFleetNodeOperation, RaftFleetOutcome, RaftFleetRegisterNode,
+    };
+    use cellule::raft::hosting::FleetTopologyPolicy;
+    let first = Fixture::with_class(false, counter_class()?).await?;
+    let cluster = Box::pin(ManagedCluster::start_with_applications(
+        first,
+        &[],
+        ArchiveSetup::Initialized,
+        true,
+        None,
+        FirstGroupSetup::Operator,
+    ))
+    .await?;
+    let work = async {
+        let f = &cluster.fixtures[0];
+        let catalog = Fixture::open_catalog(
+            &f.domain,
+            f.store.clone(),
+            cluster.directory.namespace_config().cluster,
+        )?;
+        let control = RaftFleetControl::new(&f.domain, catalog, vec![cluster.directory.clone()])?
+            .with_node_observer(cluster.hosts[0].clone());
+        let before = control.inventory(64, TIMEOUT).await?;
+        ensure!(before.pending_maintenance.is_none());
+        let (node, process) = before
+            .nodes
+            .iter()
+            .find_map(|node| Some((node.node.clone(), node.process.clone()?)))
+            .context("a booted node")?;
+        // Every node is active and qualified for its running process, so there
+        // is nothing to qualify: a refusal that wrote nothing.
+        let status = control.node(&node, TIMEOUT).await?;
+        let refused = control
+            .activate_node(
+                "operator",
+                &node,
+                RaftFleetNodeCapacity {
+                    catalog_id: status.catalog_id,
+                    request_id: hex::encode([230; 16]),
+                    expected_revision: status.observed_revision,
+                    attestation: status.capacity.context("admitted capacity")?,
+                },
+                TIMEOUT,
+            )
+            .await
+            .err()
+            .context("an active node was activated again")?;
+        ensure!(
+            matches!(
+                refused,
+                RaftFleetFailure {
+                    code: RaftFleetFailureCode::Conflict,
+                    outcome: RaftFleetOutcome::NotSubmitted,
+                    ..
+                }
+            ) && refused.message.contains("already qualified"),
+            "{refused:?}"
+        );
+        // A label that a node has is as plain a refusal.
+        let taken = control
+            .register_node(
+                "operator",
+                RaftFleetRegisterNode {
+                    catalog_id: before.catalog_id.clone(),
+                    request_id: hex::encode([229; 16]),
+                    expected_revision: before.observed_revision,
+                    descriptor: RaftFleetNodeDescriptor {
+                        node_id: hex::encode([228; 16]),
+                        disk_id: hex::encode([227; 16]),
+                        physical_host: hex::encode([226; 16]),
+                        label: before.nodes[0].label.clone(),
+                        server_name: "taken.cellule.internal".into(),
+                        capability_digest: hex::encode([225; 32]),
+                        storage_instance: None,
+                    },
+                },
+                TIMEOUT,
+            )
+            .await
+            .err()
+            .context("a second node took the label")?;
+        ensure!(
+            taken.outcome == RaftFleetOutcome::NotSubmitted && taken.message.contains("label"),
+            "{taken:?}"
+        );
+        // No topology operation has left a node out, so none may be evacuated
+        // yet: a refusal that wrote nothing.
+        let early = control
+            .evacuate_node(
+                "operator",
+                &node,
+                RaftFleetNodeOperation {
+                    catalog_id: before.catalog_id.clone(),
+                    operation_id: hex::encode([222; 16]),
+                    request_id: hex::encode([221; 16]),
+                    expected_revision: before.observed_revision,
+                },
+                TIMEOUT,
+            )
+            .await
+            .err()
+            .context("a node was evacuated before any topology operation")?;
+        ensure!(
+            matches!(
+                early,
+                RaftFleetFailure {
+                    code: RaftFleetFailureCode::Conflict,
+                    outcome: RaftFleetOutcome::NotSubmitted,
+                    ..
+                }
+            ) && early.message.contains("topology operation"),
+            "{early:?}"
+        );
+        ensure!(control.status(TIMEOUT).await?.observed_revision == before.observed_revision);
+        let operation = hex::encode([231; 16]);
+        control
+            .prepare_node_maintenance(
+                "operator",
+                &node,
+                RaftFleetMaintenancePrepare {
+                    operation: RaftFleetNodeOperation {
+                        catalog_id: before.catalog_id.clone(),
+                        operation_id: operation.clone(),
+                        request_id: hex::encode([232; 16]),
+                        expected_revision: before.observed_revision,
+                    },
+                    expected_process: process.clone(),
+                    grace_seconds: 30,
+                    birth_resolution: RaftFleetBirthResolution::Finish,
+                },
+                TIMEOUT,
+            )
+            .await?;
+        // No service runs it here, so the node is still unchanged. Only the
+        // inventory says that maintenance is open, and under which ID.
+        let after = control.inventory(64, TIMEOUT).await?;
+        let open = after.pending_maintenance.context("open maintenance")?;
+        ensure!(
+            open.node_id == node
+                && open.operation_id == operation
+                && open.principal == "operator"
+                && open.process == process
+                && open.phase == RaftFleetMaintenancePhase::Requested,
+            "{open:?}"
+        );
+        // A topology operation cannot start over the open maintenance, and the
+        // refusal names the operation that holds the slot.
+        let status = control.status(TIMEOUT).await?;
+        let mut keep = before
+            .nodes
+            .iter()
+            .map(|node| node.node.clone())
+            .collect::<Vec<_>>();
+        keep.push(hex::encode([224; 16]));
+        let blocked = control
+            .begin(
+                "operator",
+                RaftFleetBegin {
+                    catalog_id: status.catalog_id,
+                    operation_id: hex::encode([223; 16]),
+                    expected_revision: status.observed_revision,
+                    keep,
+                    policy: FleetTopologyPolicy {
+                        revision: 1,
+                        distinct_zones: false,
+                        distinct_regions: false,
+                        max_work: 1_000,
+                    },
+                },
+                TIMEOUT,
+            )
+            .await
+            .err()
+            .context("a topology operation began over a maintenance")?;
+        ensure!(
+            blocked.code == RaftFleetFailureCode::Blocked && blocked.message.contains(&operation),
+            "{blocked:?}"
+        );
+        // A step that the maintenance does not take is refused before any
+        // write, and the refusal says why.
+        for (request, names, reason) in [
+            (233, process.clone(), "Nothing has run this maintenance yet"),
+            (234, hex::encode([235; 16]), "this request names another"),
+        ] {
+            let refused = control
+                .admit_node_maintenance_action(
+                    "operator",
+                    &node,
+                    RaftFleetMaintenanceAction::Stop {
+                        operation: RaftFleetNodeOperation {
+                            catalog_id: before.catalog_id.clone(),
+                            operation_id: operation.clone(),
+                            request_id: hex::encode([request; 16]),
+                            expected_revision: after.observed_revision,
+                        },
+                        expected_process: names,
+                        stop_id: hex::encode([236; 16]),
+                    },
+                    TIMEOUT,
+                )
+                .await
+                .err()
+                .context("a step that nothing waits for was accepted")?;
+            ensure!(
+                refused.code == RaftFleetFailureCode::Conflict
+                    && refused.outcome == RaftFleetOutcome::NotSubmitted
+                    && refused.message.contains(reason),
+                "{refused:?}"
+            );
+        }
+        ensure!(after
+            .nodes
+            .iter()
+            .any(|row| row.node == node && row.operation.is_none()));
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    let joined = close_group_nodes(cluster.nodes, &cluster.hosts).await;
+    cluster.fixtures[0].domain.shutdown().await;
+    work?;
+    joined?;
+    Ok(())
+}

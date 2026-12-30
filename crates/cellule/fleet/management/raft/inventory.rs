@@ -27,6 +27,38 @@ pub struct RaftFleetInventory {
     pub truncated: bool,
     /// Whether this server can sample its locally hosted replicas.
     pub live_samples: bool,
+    /// The park that holds the fleet's disruption slot. Until it settles, the
+    /// fleet refuses other disruptive operations.
+    pub pending_park: Option<RaftFleetPendingPark>,
+    /// Planned maintenance that has neither completed nor been cancelled.
+    pub pending_maintenance: Option<RaftFleetPendingMaintenance>,
+}
+
+/// Open maintenance. Its steps and its cancellation take this operation ID; a
+/// node's `operation` names the controller's run of it instead. A stop names
+/// this process, which the node may no longer run. It stays `requested` until a
+/// maintenance service picks it up.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RaftFleetPendingMaintenance {
+    pub node_id: String,
+    pub operation_id: String,
+    pub principal: String,
+    pub process: String,
+    pub phase: RaftFleetMaintenancePhase,
+}
+
+/// A park that has not settled, with the fields that only its request held.
+/// Waking the group takes them unchanged, from the same principal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RaftFleetPendingPark {
+    pub namespace_id: String,
+    pub group: RaftFleetTransitionGroup,
+    pub operation_id: String,
+    pub request_id: String,
+    pub expected_revision: u64,
+    pub principal: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -52,6 +84,10 @@ pub struct RaftFleetNodeRow {
     pub operation: Option<String>,
     pub process: Option<String>,
     pub isolated: bool,
+    /// Whether the capacity attestation still speaks for this boot. A node
+    /// that restarted keeps its state and takes no replica until it is
+    /// qualified again.
+    pub qualified: bool,
     /// Catalog voter memberships in live or reserved histories.
     pub voters: u32,
 }
@@ -469,6 +505,7 @@ impl RaftFleetControl {
                 operation: node.operation.map(hex::encode),
                 process: node.process.map(hex::encode),
                 isolated: node.isolated,
+                qualified: node.qualified,
                 voters: view
                     .histories
                     .iter()
@@ -493,6 +530,51 @@ impl RaftFleetControl {
             }
             groups.push(row);
         }
+        let pending_park = match self
+            .catalog
+            .pending_managed_park(&snapshot, turn.remaining()?)
+            .await?
+        {
+            Some(park) => {
+                let scope = park.scope()?;
+                let request = park.request();
+                Some(RaftFleetPendingPark {
+                    namespace_id: hex::encode(scope.namespace.bytes()),
+                    group: RaftFleetTransitionGroup {
+                        group_id: hex::encode(scope.group.bytes()),
+                        incarnation_id: hex::encode(scope.incarnation.bytes()),
+                    },
+                    operation_id: hex::encode(request.operation),
+                    request_id: hex::encode(request.id),
+                    expected_revision: request.expected_revision,
+                    principal: request.principal.clone(),
+                })
+            }
+            None => None,
+        };
+        let pending_maintenance = match self
+            .catalog
+            .active_restart_operator(&snapshot, turn.remaining()?)
+            .await?
+        {
+            Some(open) => {
+                let operation = ProposalId::new(open.identity().operation)
+                    .map_err(|_| FleetCatalogError::Corrupt("operator operation"))?;
+                let status = self
+                    .catalog
+                    .restart_operator_status(&snapshot, operation, turn.remaining()?)
+                    .await?
+                    .ok_or(FleetCatalogError::Corrupt("missing operator restart"))?;
+                Some(RaftFleetPendingMaintenance {
+                    node_id: hex::encode(open.boot().node),
+                    operation_id: hex::encode(operation.bytes()),
+                    principal: open.identity().principal.clone(),
+                    process: hex::encode(open.boot().process),
+                    phase: status.phase,
+                })
+            }
+            None => None,
+        };
         Ok(RaftFleetInventory {
             catalog_id: self.catalog_id.clone(),
             observed_revision: view.revision,
@@ -506,6 +588,8 @@ impl RaftFleetControl {
             groups,
             truncated: view.truncated,
             live_samples: self.node_observer.is_some(),
+            pending_park,
+            pending_maintenance,
         })
     }
 

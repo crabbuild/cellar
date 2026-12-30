@@ -109,6 +109,7 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         Some(path) => Image::compile_cached_with_cpus(&kernel, &PathBuf::from(path), cpus)?,
         None => Image::compile_with_cpus(&kernel, cpus)?,
     });
+    drop(kernel);
     let config = Config::wasmtime(CLASS, image, Ownership::LocalChecksAndExpiry)?
         .checkpoint_key(key)
         .template_memory_limits(128 << 20, 64 << 20)?

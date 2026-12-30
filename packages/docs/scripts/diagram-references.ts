@@ -158,6 +158,10 @@ const references: Record<string, Reference> = {
     "pub enum OperationKind",
   ],
   "design/multi-raft/recovery": [group + "recovery/mod.rs"],
+  "design/shared-discovery": [
+    "crates/cellule/durability/raft/fleet_catalog/discovery_services.rs",
+    "pub async fn resolve_service(",
+  ],
   "design/typed-rpc": [app + "rpc/client.rs", "pub fn call<Request, Response>"],
   "examples/axum-counter": host,
   "examples/bindings": [

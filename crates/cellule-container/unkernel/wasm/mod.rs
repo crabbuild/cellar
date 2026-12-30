@@ -3,6 +3,7 @@
 mod block;
 mod bundle;
 mod cache;
+mod compact;
 mod console;
 pub(super) use console::Subscription;
 mod cow;
@@ -26,8 +27,10 @@ mod kvm;
 mod memory;
 pub(super) use memory::Memory;
 mod port;
+mod ram;
 mod rewrite;
 mod share;
+mod share_index;
 mod tree;
 mod tty;
 mod vsock;

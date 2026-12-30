@@ -21,11 +21,23 @@ impl RaftFleetBegin {
         catalog_id(&self.catalog_id)?;
         id(&self.operation_id)?;
         revision(self.expected_revision)?;
-        if !(4..=cellule_logic::raft_fleet::MAX_FLEET_NODES).contains(&self.keep.len())
-            || self.policy.revision == 0
-            || !(1..=50_000_000).contains(&self.policy.max_work)
-        {
-            return Err(RaftFleetFailure::invalid("invalid topology bounds"));
+        let nodes = 4..=cellule_logic::raft_fleet::MAX_FLEET_NODES;
+        if !nodes.contains(&self.keep.len()) {
+            return Err(RaftFleetFailure::invalid(&format!(
+                "a topology operation keeps {} to {} nodes",
+                nodes.start(),
+                nodes.end()
+            )));
+        }
+        if self.policy.revision == 0 {
+            return Err(RaftFleetFailure::invalid(
+                "the policy revision must be nonzero",
+            ));
+        }
+        if !(1..=50_000_000).contains(&self.policy.max_work) {
+            return Err(RaftFleetFailure::invalid(
+                "max_work must be from 1 to 50000000",
+            ));
         }
         for node in &self.keep {
             id(node)?;
@@ -201,15 +213,21 @@ pub(super) fn id(value: &str) -> Result<[u8; 16]> {
 }
 
 pub(super) fn catalog_id(value: &str) -> Result<()> {
+    digest("catalog ID", value)
+}
+
+/// A digest that a request carries. The refusal names the field, since a
+/// request carries several of them.
+pub(super) fn digest(field: &str, value: &str) -> Result<()> {
     let mut digest = [0; 32];
     if value.len() != 64
         || hex::decode_to_slice(value, &mut digest).is_err()
         || hex::encode(digest) != value
         || digest == [0; 32]
     {
-        return Err(RaftFleetFailure::invalid(
-            "catalog ID requires a nonzero 64-digit lowercase hexadecimal digest",
-        ));
+        return Err(RaftFleetFailure::invalid(&format!(
+            "{field} requires a nonzero 64-digit lowercase hexadecimal digest"
+        )));
     }
     Ok(())
 }
@@ -270,4 +288,41 @@ impl RaftFleetAutomationReview {
 pub struct RaftFleetAutomationReceipt {
     pub request: RaftFleetAutomationReview,
     pub applied_revision: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_topology_names_the_bound_it_broke() {
+        let id = |n: u8| hex::encode([n; 16]);
+        let valid = RaftFleetBegin {
+            catalog_id: hex::encode([1; 32]),
+            operation_id: id(1),
+            expected_revision: 1,
+            keep: (1..=4).map(id).collect(),
+            policy: FleetTopologyPolicy {
+                revision: 1,
+                distinct_zones: false,
+                distinct_regions: false,
+                max_work: 1,
+            },
+        };
+        assert!(valid.clone().canonicalize().is_ok());
+        let mut too_few = valid.clone();
+        too_few.keep.pop();
+        let mut unversioned = valid.clone();
+        unversioned.policy.revision = 0;
+        let mut idle = valid;
+        idle.policy.max_work = 0;
+        for (request, bound) in [
+            (too_few, "keeps 4 to 1024 nodes"),
+            (unversioned, "policy revision"),
+            (idle, "max_work"),
+        ] {
+            let refused = request.canonicalize().unwrap_err();
+            assert!(refused.message.contains(bound), "{}", refused.message);
+        }
+    }
 }
