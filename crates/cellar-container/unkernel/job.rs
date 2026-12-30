@@ -16,12 +16,6 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-pub(super) fn file_input(path: &str, bytes: impl AsRef<[u8]>) -> Value {
-    let mut input = json!({"path":path, "mode":0o600});
-    input["data"] = Value::String(STANDARD.encode(bytes));
-    input
-}
-
 /// A command and its input files for one fresh Linux guest.
 #[derive(Clone)]
 #[must_use]
@@ -689,7 +683,11 @@ impl Unkernel {
                 ensure!(mounted["exit_code"] == 0, "kwdata is not mounted at /data");
             }
             for (path, data) in job.files {
-                call(Operation::WriteFile, file_input(&path, data))
+                guest
+                    .run
+                    .get()
+                    .context("missing job guest")?
+                    .stage_file(&session, context, &path, &data)
                     .await
                     .context("write job input")?;
             }

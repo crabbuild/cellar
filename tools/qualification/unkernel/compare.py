@@ -93,6 +93,13 @@ def validate(data, rounds, profile, hit):
           or type(data.get("compile_us")) is not int or data["compile_us"] <= 0):
         raise ValueError("unexpected profile, compilation time or cache reuse")
     rows = data.get("samples")
+    if profile == "jit":
+        stats = data.get("jit")
+        if (not isinstance(stats, dict)
+                or any(type(stats.get(k)) is not int or stats[k] < 0
+                       for k in ("installed", "exhausted", "rejected", "source_bytes"))
+                or not stats["installed"] or stats["rejected"] or not stats["source_bytes"]):
+            raise ValueError("missing or failed guest JIT activity")
     if (not isinstance(rows, list) or len(rows) != rounds or
             any(not isinstance(row, list) or len(row) != len(METRICS)
                 or any(type(v) is not int or v < 0 for v in row) or row[2] > row[3]
@@ -102,17 +109,21 @@ def validate(data, rounds, profile, hit):
     return data
 
 
-def profiles(cpus):
+def profiles(cpus, extended=False):
     # Full-scan capture requires a single CPU. Preserve the same tracked
     # profiles and workload order for the entire SMP matrix.
     order = {"cellar": "portable", "wasmkernel": None, "optimized": "serial"}
     if cpus == 1:
         order["compute"] = "compute"
+        if extended:
+            order.update(native="native", jit="jit")
+    elif extended:
+        raise ValueError("native file and JIT comparisons require one vCPU")
     return order
 
 
-def paired(cellar, kernel, reference_host, scratch, rounds, cpus, partial=None):
-    order = profiles(cpus)
+def paired(cellar, kernel, reference_host, scratch, rounds, cpus, partial=None, *, extended=False):
+    order = profiles(cpus, extended)
     runs = {name: [] for name in order}
     for i, name in enumerate([*order, *reversed(order)]):
         binary, image = reference_host if name == "wasmkernel" else (cellar, kernel)
@@ -165,7 +176,7 @@ def relative_to_reference(summary):
             for percentile in ("p50", "p95", "p99"):
                 value = candidate[metric][percentile]
                 denominator = reference[metric][percentile]
-                if min(value, denominator) <= 0:
+                if not all(math.isfinite(n) and n > 0 for n in (value, denominator)):
                     raise ValueError(f"invalid timing for {metric}")
                 ratios[metric][percentile] = value / denominator
         for metric in ("mean_peak_mib", "mean_cpu_seconds", "mean_wall_seconds"):
@@ -176,6 +187,31 @@ def relative_to_reference(summary):
     return report
 
 
+def repeatability(runs):
+    """Compare each profile with its peer in both execution orders."""
+    if "wasmkernel" not in runs or len(runs) < 2 or any(len(pair) != 2 for pair in runs.values()):
+        raise ValueError("expected two passes for every profile and the reference")
+    counts = {len(run["samples"]) for pair in runs.values() for run in pair}
+    if len(counts) != 1 or 0 in counts:
+        raise ValueError("unequal or empty passes")
+    passes = [relative_to_reference({k: summarize([v[i]]) for k, v in runs.items()})
+              for i in range(2)]
+    result = {}
+    for name in passes[0]:
+        pair = [p[name] for p in passes]
+        slower_or_tied = {
+            metric: [p for p in ("p50", "p95") if any(r[metric][p] >= 1 for r in pair)]
+            for metric in METRICS
+        }
+        resources = [m for m in ("mean_peak_mib", "mean_cpu_seconds", "mean_wall_seconds")
+                     if any(r[m] > 1 for r in pair)]
+        gaps = {m: p for m, p in slower_or_tied.items() if p}
+        result[name] = dict(passes=pair, latency_gaps=gaps, resource_regressions=resources,
+                            faster_in_both_orders=[m for m in METRICS if m not in gaps],
+                            meets_reference_gate=not gaps and not resources and min(counts) >= 20)
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scratch", type=Path, required=True, help="private benchmark directory")
@@ -184,6 +220,8 @@ def main():
                         help="write completed runs separately on a process failure")
     parser.add_argument("--cpus", type=int, choices=range(1, 17), default=1)
     parser.add_argument("--rounds", type=int, choices=range(1, 101), default=10)
+    parser.add_argument("--extended", action="store_true",
+                        help="include native file operations and guest JIT as separate one-vCPU profiles")
     args = parser.parse_args()
     root = args.scratch.resolve()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -191,7 +229,8 @@ def main():
     cellar = args.cellar.resolve(strict=True)
     host = reference(root / "wk")
     with tempfile.TemporaryDirectory(dir=root) as tmp:
-        runs = paired(cellar, kernel, host, Path(tmp), args.rounds, args.cpus, args.partial)
+        runs = paired(cellar, kernel, host, Path(tmp), args.rounds, args.cpus, args.partial,
+                      extended=args.extended)
     cellar_digest = digest(cellar)
     binaries = {name: cellar_digest for name in runs}
     binaries["wasmkernel"] = digest(host[0])
@@ -203,7 +242,8 @@ def main():
                           binaries=binaries,
                           metrics=METRICS, runs=runs,
                           summary=summary, optimized_over_baseline=ratios,
-                          relative_to_wasmkernel=relative_to_reference(summary)),
+                          relative_to_wasmkernel=relative_to_reference(summary),
+                          repeatability=repeatability(runs)),
                      indent=2))
 
 

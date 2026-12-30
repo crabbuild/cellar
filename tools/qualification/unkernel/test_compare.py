@@ -8,7 +8,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from tools.qualification.unkernel.compare import METRICS, paired, relative_to_reference, summarize, validate
+from tools.qualification.unkernel.compare import (
+    METRICS, paired, relative_to_reference, repeatability, summarize, validate,
+)
 
 
 def measurements(scale):
@@ -44,6 +46,51 @@ class Paired(unittest.TestCase):
                                      else ("reference", "images"))
                 self.assertEqual("compute" in reports, cpus == 1)
                 self.assertTrue(all(len(runs) == 2 for runs in reports.values()))
+
+    def test_reference_gate_requires_both_orders_and_all_resources(self):
+        def process(n):
+            return dict(samples=[[n] * len(METRICS) for _ in range(20)],
+                        peak_rss_bytes=1 << 20, seconds=n, cpu_seconds=n)
+
+        runs = dict(compute=[process(1), process(1)], wasmkernel=[process(2), process(2)])
+        self.assertTrue(repeatability(runs)["compute"]["meets_reference_gate"])
+        # Pooled medians and p95s can mask a regression in one order.
+        runs["compute"][1]["samples"][-1][-1] = 3
+        runs["compute"][1]["samples"][-2][-1] = 3
+        runs["compute"][0]["peak_rss_bytes"] += 1
+        result = repeatability(runs)["compute"]
+        self.assertFalse(result["meets_reference_gate"])
+        self.assertEqual(result["latency_gaps"], {"download_us": ["p95"]})
+        self.assertEqual(result["resource_regressions"], ["mean_peak_mib"])
+        self.assertEqual(result["faster_in_both_orders"], list(METRICS[:-1]))
+        runs["compute"][1]["samples"].pop()
+        with self.assertRaisesRegex(ValueError, "unequal"):
+            repeatability(runs)
+        runs["compute"].pop()
+        with self.assertRaisesRegex(ValueError, "two passes"):
+            repeatability(runs)
+
+    def test_extended_comparison_requires_real_guest_compilation(self):
+        with patch("tools.qualification.unkernel.compare.measure") as run:
+            expected = ["portable", None, "serial", "compute", "native", "jit"]
+            paired("host", "kernel", ("peer", "set"), Path("test"), 20, 1, extended=True)
+            self.assertEqual([c.args[-1] for c in run.call_args_list], expected + expected[::-1])
+            with self.assertRaisesRegex(ValueError, "one vCPU"):
+                paired("host", "kernel", ("peer", "set"), Path("test"), 20, 2, extended=True)
+        data = dict(profile="jit", compile_us=1, cache_hit=False, rewrite_hit=False,
+                    samples=[[1] * len(METRICS)])
+        stats = dict(installed=1, rejected=0, exhausted=2, source_bytes=2048)
+        validate(dict(data, jit=stats), 1, "jit", False)
+        for bad in (None, dict(stats, rejected=1), dict(stats, installed=0),
+                    dict(stats, exhausted=-1), dict(stats, source_bytes=True)):
+            with self.assertRaisesRegex(ValueError, "guest JIT"):
+                validate(dict(data, jit=bad), 1, "jit", False)
+
+    def test_short_smoke_cannot_pass_reference_gate(self):
+        def single(n):
+            return dict(samples=[[n] * len(METRICS)], peak_rss_bytes=n, seconds=n, cpu_seconds=n)
+        runs = dict(compute=[single(1), single(1)], wasmkernel=[single(2), single(2)])
+        self.assertFalse(repeatability(runs)["compute"]["meets_reference_gate"])
 
     def test_abort_keeps_only_complete_processes_and_raises(self):
         with tempfile.TemporaryDirectory() as work:
