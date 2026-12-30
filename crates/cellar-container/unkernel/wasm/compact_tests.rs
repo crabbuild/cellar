@@ -2,7 +2,8 @@
 
 use super::*;
 use wasm_encoder::{
-    CodeSection, ElementSection, Elements, ExportKind, RefType, TableSection, TableType,
+    CodeSection, ConstExpr, DataCountSection, DataSection, ElementSection, Elements, ExportKind,
+    RefType, TableSection, TableType,
 };
 use wasmtime::{Engine, Instance, Store};
 
@@ -18,6 +19,7 @@ fn fixture(entries: u32, observes_table: bool) -> Vec<u8> {
         .ty()
         .function([ValType::I32, ValType::I32], [ValType::I32]);
     module.section(&types);
+    module.section(&ImportSection::new());
     let mut functions = FunctionSection::new();
     for _ in 0..entries {
         functions.function(0);
@@ -85,7 +87,12 @@ fn fixture(entries: u32, observes_table: bool) -> Vec<u8> {
 
 #[test]
 fn static_dispatch_preserves_targets_arguments_and_indirect_traps() -> Result<()> {
-    let engine = Engine::new(wasmtime::Config::new().wasm_tail_call(true))?;
+    let engine = Engine::new(
+        wasmtime::Config::new()
+            .wasm_tail_call(true)
+            .shared_memory(true)
+            .wasm_threads(true),
+    )?;
     for count in [1, 64, 65, 130] {
         let original = fixture(count, false);
         let compact = rewrite(&original)?;
@@ -97,7 +104,12 @@ fn static_dispatch_preserves_targets_arguments_and_indirect_traps() -> Result<()
                 module.get_export("__indirect_function_table").is_some(),
                 has_table
             );
-            let instance = Instance::new(&mut store, &module, &[])?;
+            let imports = if has_table {
+                Vec::new()
+            } else {
+                vec![Ranks::read(wasm)?.allocate(&engine)?.into()]
+            };
+            let instance = Instance::new(&mut store, &module, &imports)?;
             instances.push((
                 instance.get_typed_func::<(i64, u32), i64>(&mut store, "wide")?,
                 instance.get_typed_func::<(i32, u32), i32>(&mut store, "narrow")?,
@@ -120,6 +132,41 @@ fn static_dispatch_preserves_targets_arguments_and_indirect_traps() -> Result<()
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn ranks_are_shared_by_tasks_but_not_by_boots() -> Result<()> {
+    let engine = Engine::new(
+        wasmtime::Config::new()
+            .wasm_tail_call(true)
+            .shared_memory(true)
+            .wasm_threads(true),
+    )?;
+    let original = fixture(65, false);
+    assert!(Ranks::read(&original).is_err());
+    let wasm = rewrite(&original)?;
+    let ranks = Ranks::read(&wasm)?;
+    let module = wasmtime::Module::from_binary(&engine, &wasm)?;
+    let mut imports = module.imports();
+    let import = imports.next().unwrap();
+    assert_eq!((import.module(), import.name()), ("cellar", "ranks"));
+    assert!(imports.next().is_none());
+    let first = ranks.allocate(&engine)?;
+    let second = ranks.allocate(&engine)?;
+    let run = |page: &wasmtime::SharedMemory| -> Result<i64> {
+        let mut store = Store::new(&engine, ());
+        let task = Instance::new(&mut store, &module, &[page.clone().into()])?;
+        let wide = task.get_typed_func::<(i64, u32), i64>(&mut store, "wide")?;
+        Ok(wide.call(&mut store, (0, 1))?)
+    };
+    assert_eq!(run(&first)?, 64);
+    // Simulate a bad index before a new task starts. Instantiation must
+    // neither reinitialize a running VM's index nor affect another VM.
+    super::super::host::put(&first, 2, &[0, 0])?;
+    assert!(run(&first).is_err());
+    assert_eq!(run(&second)?, 64);
+    assert_eq!(run(&ranks.allocate(&engine)?)?, 64);
     Ok(())
 }
 

@@ -237,6 +237,7 @@ fn main() -> Result<()> {
         _ => anyhow::bail!("unknown compiler profile"),
     };
     let compile_us = start.elapsed().as_micros();
+    drop(kernel);
     let cache_hit = image.cache_hit();
     let rewrite_hit = image.rewrite_cache_hit();
     let image = Arc::new(image);

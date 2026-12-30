@@ -49,6 +49,7 @@ pub struct Image {
     iterations: Option<Arc<std::sync::atomic::AtomicU64>>,
     engine: Engine,
     kernel: Module,
+    ranks: Option<super::compact::Ranks>,
     initrd: Arc<[u8]>,
     template: Arc<super::disk::Template>,
     // Bytes adopts the verified Vec's allocation. Converting a large root
@@ -427,6 +428,9 @@ impl Image {
                 }
             }
         };
+        let ranks = compact
+            .then(|| super::compact::Ranks::read(&wasm))
+            .transpose()?;
         let kernel = Module::from_binary(&engine, &wasm)?;
         ensure!(
             !compact || kernel.get_export("__indirect_function_table").is_none(),
@@ -485,6 +489,7 @@ impl Image {
         }
         Ok(Self {
             cpus,
+            ranks,
             paired_flags,
             hardware,
             #[cfg(feature = "unkernel-hvf")]
@@ -687,6 +692,9 @@ impl Image {
         ensure!(meter.sample(), "CPU budget exhausted");
         let memory = SharedMemory::new(&self.engine, MemoryType::shared(mib * 16, mib * 16)?)?;
         let mut host = Host::new(bus, stop.clone(), self.initrd.clone());
+        if let Some(ranks) = &self.ranks {
+            host.ranks = Some(ranks.allocate(&self.engine)?);
+        }
         if self.profile == Profile::Compute {
             host.tracker = super::memory::Tracker::compute();
         } else {
@@ -732,6 +740,7 @@ impl Image {
         } else {
             host.dirty.clone()
         };
+        let ranks = host.ranks.clone();
         let state = Arc::new(Mutex::new(State {
             host,
             regs: [Val::I64(0); 4],
@@ -744,6 +753,9 @@ impl Image {
         linker.define(&store, "env", "memory", memory.clone())?;
         if let Some(flags) = dirty {
             linker.define(&store, "cellar", "dirty", flags)?;
+        }
+        if let Some(ranks) = ranks {
+            linker.define(&store, "cellar", "ranks", ranks)?;
         }
         #[cfg(feature = "unkernel-hvf")]
         let _native = if self.hardware && !self.is_kvm() {
@@ -875,6 +887,7 @@ impl Image {
                 "wasm_switch_to"
                     | "memory"
                     | "dirty"
+                    | "ranks"
                     | "wasm_stack_drop"
                     | "wasm_cpu_start"
                     | "wasm_cpu_count"

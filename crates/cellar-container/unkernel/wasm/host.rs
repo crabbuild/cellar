@@ -26,6 +26,7 @@ pub(super) struct Host {
     pub data: Option<super::disk::Data>,
     pub disk: Option<bytes::Bytes>,
     pub dirty: Option<SharedMemory>,
+    pub ranks: Option<SharedMemory>,
     pub(super) tracker: super::memory::Tracker,
     pub irq: usize,
     pub stop: CancellationToken,
@@ -123,6 +124,7 @@ impl Host {
             frame: None,
             data: None,
             dirty: None,
+            ranks: None,
             tracker: Default::default(),
             irq: 0,
             start: asyncrt::instant(),
@@ -139,6 +141,7 @@ impl Host {
         let mut host = Self::new(bus, self.stop.clone(), self.initrd.clone());
         host.bus.console = self.bus.console.clone();
         host.dirty = self.dirty.clone();
+        host.ranks = self.ranks.clone();
         host.disk = self.disk.clone();
         host.tasks = self.tasks.clone();
         host.meter = self.meter.secondary();

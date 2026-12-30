@@ -3,17 +3,16 @@
 //! Static dispatch for the digest-pinned SMP kernel. Each parked Linux task
 //! owns a Store. Wasmtime otherwise reserves a table and thousands of native
 //! function references in every Store. This opt-in rewrite keeps the dispatch
-//! code in the shared Module and a read-only index in private Wasm memory.
+//! code in the shared Module and one lookup page per VM, across all CPUs.
 //! A guest-generated JIT block requires a mutable table and cannot use this.
 use super::rewrite::{Bodies, Module};
 use anyhow::{ensure, Context as _, Result};
 use std::borrow::Cow;
 use wasm_encoder::{
     reencode::{Reencode, RoundtripReencoder},
-    BlockType, ConstExpr, DataCountSection, DataSection, Encode, ExportSection, Function,
-    FunctionSection,
+    BlockType, CustomSection, Encode, ExportSection, Function, FunctionSection, ImportSection,
     Instruction::*,
-    MemArg, MemArgTarget, MemorySection, MemoryType, RawSection, TypeSection, ValType,
+    MemArg, MemArgTarget, MemoryType, RawSection, TypeSection, ValType,
 };
 use wasmparser::{
     ElementItems, ElementKind, ExternalKind, FuncType, Operator, Parser, Payload, TypeRef,
@@ -22,6 +21,40 @@ use wasmparser::{
 // One dispatch level handles up to 64 targets. The second level keeps
 // nesting bounded even for the kernel's largest signature groups.
 const WIDTH: usize = 64;
+const SECTION: &str = "cellar.ranks";
+
+/// The lookup page is independent of guest RAM and dirty tracking. Construct
+/// it once on each boot or restore, before starting the first CPU. Only the
+/// generated helpers address this extra memory, and they only issue loads.
+pub(super) struct Ranks(Box<[u8]>);
+
+impl Ranks {
+    pub(super) fn read(wasm: &[u8]) -> Result<Self> {
+        let mut items = Parser::new(0).parse_all(wasm);
+        ensure!(
+            matches!(items.next().transpose()?, Some(Payload::Version { .. })),
+            "missing compact kernel"
+        );
+        let Some(Payload::CustomSection(section)) = items.next().transpose()? else {
+            anyhow::bail!("missing compact dispatch index")
+        };
+        let data = section.data();
+        ensure!(
+            section.name() == SECTION
+                && (2..=65536).contains(&data.len())
+                && data.len().is_multiple_of(2)
+                && data.starts_with(&[0, 0]),
+            "invalid compact dispatch index"
+        );
+        Ok(Self(data.into()))
+    }
+
+    pub(super) fn allocate(&self, engine: &wasmtime::Engine) -> Result<wasmtime::SharedMemory> {
+        let memory = wasmtime::SharedMemory::new(engine, wasmtime::MemoryType::shared(1, 1)?)?;
+        super::host::put(&memory, 0, &self.0)?;
+        Ok(memory)
+    }
+}
 
 struct Plan {
     types: Vec<FuncType>,
@@ -314,22 +347,36 @@ fn dispatch(f: &mut Function, idx: u32, targets: impl ExactSizeIterator<Item = u
 pub(super) fn rewrite(wasm: &[u8]) -> Result<Vec<u8>> {
     let plan = Plan::read(wasm)?;
     let mut out = Module::new();
-    let mut done = false;
+    // A private linear memory reserves a large address range for *every*
+    // parked task. Store the index beside the cached code instead of adding
+    // an active segment that would overwrite the page on each instantiation.
+    out.section(&CustomSection {
+        name: Cow::Borrowed(SECTION),
+        data: Cow::Borrowed(&plan.ranks),
+    });
+    let mut imported = false;
     for item in Parser::new(0).parse_all(wasm) {
         match item? {
             Payload::TypeSection(_) => out.section(&plan.signatures()?),
-            Payload::FunctionSection(_) => out.section(&plan.functions()),
-            Payload::TableSection(_) => {
-                let mut memory = MemorySection::new();
-                memory.memory(MemoryType {
-                    minimum: 1,
-                    maximum: Some(1),
-                    memory64: false,
-                    shared: false,
-                    page_size_log2: None,
-                });
-                out.section(&memory);
+            Payload::ImportSection(s) => {
+                let mut imports = ImportSection::new();
+                RoundtripReencoder.parse_import_section(&mut imports, s)?;
+                imports.import(
+                    "cellar",
+                    "ranks",
+                    MemoryType {
+                        minimum: 1,
+                        maximum: Some(1),
+                        memory64: false,
+                        shared: true,
+                        page_size_log2: None,
+                    },
+                );
+                out.section(&imports);
+                imported = true;
             }
+            Payload::FunctionSection(_) => out.section(&plan.functions()),
+            Payload::TableSection(_) | Payload::ElementSection(_) => {}
             Payload::ExportSection(s) => {
                 let mut exports = ExportSection::new();
                 for e in s {
@@ -339,10 +386,6 @@ pub(super) fn rewrite(wasm: &[u8]) -> Result<Vec<u8>> {
                     }
                 }
                 out.section(&exports);
-            }
-            Payload::ElementSection(_) => {}
-            Payload::DataCountSection { count, .. } => {
-                out.section(&DataCountSection { count: count + 1 })
             }
             Payload::CodeSectionStart { count, size, .. } => {
                 let n = plan.functions().len();
@@ -363,17 +406,6 @@ pub(super) fn rewrite(wasm: &[u8]) -> Result<Vec<u8>> {
                     out.end_code()?;
                 }
             }
-            Payload::DataSection(s) => {
-                let mut data = DataSection::new();
-                RoundtripReencoder.parse_data_section(&mut data, s)?;
-                data.active(
-                    plan.memory,
-                    &ConstExpr::i32_const(0),
-                    plan.ranks.iter().copied(),
-                );
-                out.section(&data);
-                done = true;
-            }
             other => {
                 if let Some((id, r)) = other.as_section() {
                     out.section(&RawSection {
@@ -384,7 +416,7 @@ pub(super) fn rewrite(wasm: &[u8]) -> Result<Vec<u8>> {
             }
         }
     }
-    ensure!(done, "missing kernel data section");
+    ensure!(imported, "missing kernel import section");
     out.finish()
 }
 

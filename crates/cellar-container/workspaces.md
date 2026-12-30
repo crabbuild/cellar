@@ -312,7 +312,9 @@ format stays independent of host memory mappings.
 
 - For 2–16 vCPUs, try `Image::compile_cached_compact(&kernel, &cache, cpus)`
   with a private absolute cache path. This experimental [dispatch profile](unkernel/wasm/compact.rs)
-  retains separate task Stores and excludes guest JIT blocks.
+  retains separate task Stores and shares one 64 KiB dispatch page across
+  tasks in each VM. Restores rebuild that page from the verified kernel.
+  This profile excludes guest JIT blocks.
 - Same-account saves reuse charged pages and record explicit clears. Changing
   more than half the retained RAM triggers a full checkpoint.
 
