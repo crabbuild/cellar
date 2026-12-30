@@ -985,19 +985,28 @@ impl FleetCatalog {
                 let nodes = self.node_records(snapshot).await?;
                 let mut hosts = BTreeSet::new();
                 let mut voters = Vec::with_capacity(history.voters.len());
+                // These come from the rooted node records at the revision that
+                // the request names, so each refusal comes before any write.
                 for member in &history.voters {
-                    let node = nodes
-                        .iter()
-                        .find(|node| node.node == member.node)
-                        .ok_or(FleetCatalogError::Conflict)?;
-                    if !node.state.eligibility().receive_replicas
-                        || node.storage_instance.is_none()
-                        || !hosts.insert(match snapshot.replica_separation() {
-                            FleetReplicaSeparation::Nodes => node.node,
-                            FleetReplicaSeparation::PhysicalHosts => node.physical_host,
-                        })
+                    let node = nodes.iter().find(|node| node.node == member.node).ok_or(
+                        FleetCatalogError::Refused(
+                            "A voter of this group is not a node of this fleet.",
+                        ),
+                    )?;
+                    // Listing one node twice was refused already, as invalid.
+                    if !hosts.insert(match snapshot.replica_separation() {
+                        FleetReplicaSeparation::Nodes => node.node,
+                        FleetReplicaSeparation::PhysicalHosts => node.physical_host,
+                    }) {
+                        return Err(FleetCatalogError::Refused(
+                            "Two voters of this group share a physical host. Choose voters on separate hosts.",
+                        ));
+                    }
+                    if !node.state.eligibility().receive_replicas || node.storage_instance.is_none()
                     {
-                        return Err(FleetCatalogError::Conflict);
+                        return Err(FleetCatalogError::Refused(
+                            "A voter of this group is not an active node. Choose active, qualified voters.",
+                        ));
                     }
                     voters.push(
                         NodeId::new(member.node)
@@ -1008,6 +1017,11 @@ impl FleetCatalog {
                 // from the same immutable fleet root before any mutation.
                 tracing::debug!(target: "cellar::raft::first_group_admission", phase = "proving-voter-capacity", request = ?request.id);
                 futures_util::future::try_join_all(voters.into_iter().map(|voter| async move {
+                    if !self.attested(snapshot, voter).await? {
+                        return Err(FleetCatalogError::Refused(
+                            "A voter of this group has no capacity attestation for its current boot. Qualify and activate it first.",
+                        ));
+                    }
                     if !self
                         .capacity_from(snapshot, voter)
                         .await?

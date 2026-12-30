@@ -295,7 +295,23 @@ function advise(draft: Draft) {
   if (draft.text === draft.sent) return null
   // The one that the log of the console knows the request by.
   const id = draft.text.includes('"request_id"') ? "request_id" : "operation_id"
+  const given = valueOf(draft.text, id)
+  if (given !== undefined && given !== valueOf(draft.sent, id)) return null
   return `You changed the request after you sent it, so it also needs a new ${id}.`
+}
+
+/** The value of a key at any depth of a JSON text, if it can be read. */
+function valueOf(text: string, key: string) {
+  let found: unknown
+  try {
+    JSON.parse(text, (name, value) => {
+      if (name === key) found = value
+      return value
+    })
+  } catch {
+    return undefined
+  }
+  return found
 }
 
 function sending(draft: Draft) {

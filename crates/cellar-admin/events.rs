@@ -308,7 +308,7 @@ fn event_reply(
     match result {
         Ok(result) => Ok(Json(json!({"result":result,"operation":operation}))),
         Err(error) if operation.is_some() => Ok(Json(
-            json!({"failure":error.to_string(),"operation":operation}),
+            json!({"failure":crate::api::failure_message(&error),"operation":operation}),
         )),
         Err(error) => Err(error.into()),
     }

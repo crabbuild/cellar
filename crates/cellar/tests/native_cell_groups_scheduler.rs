@@ -463,6 +463,28 @@ async fn scheduler_hysteresis_and_hot_isolation() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_topology_changes_write_nothing() -> Result<()> {
+    let cluster = Box::pin(ManagedCluster::start(false, &[7])).await?;
+    let result = Box::pin(topology::exercise_refusals(&cluster)).await;
+    let joined = movement::close(cluster.nodes, &cluster.hosts).await;
+    cluster.fixtures[0].domain.shutdown().await;
+    result?;
+    joined?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_birth_names_the_voter_that_it_cannot_use() -> Result<()> {
+    let cluster = Box::pin(ManagedCluster::start(false, &[])).await?;
+    let result = Box::pin(topology::exercise_birth_refusals(&cluster)).await;
+    let joined = movement::close(cluster.nodes, &cluster.hosts).await;
+    cluster.fixtures[0].domain.shutdown().await;
+    result?;
+    joined?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scheduler_cannot_grant_authority() -> Result<()> {
     for rooted in [false, true] {
         let mut cluster = Box::pin(ManagedCluster::start(rooted, &[7, 8, 9])).await?;

@@ -25,7 +25,7 @@ impl RaftFleetFirstGroupStandby {
     pub fn validate(&self) -> Result<()> {
         records::catalog_id(&self.catalog_id)?;
         records::id(&self.namespace_id)?;
-        records::catalog_id(&self.standby)
+        records::digest("standby", &self.standby)
     }
 }
 
@@ -57,7 +57,7 @@ pub struct RaftFleetFirstGroupPlan {
 impl RaftFleetFirstGroupPlan {
     pub fn validate(&self, namespace: &str) -> Result<()> {
         records::catalog_id(&self.catalog_id)?;
-        records::catalog_id(&self.standby)?;
+        records::digest("standby", &self.standby)?;
         records::id(namespace)?;
         if namespace != self.namespace_id {
             return Err(RaftFleetFailure::invalid("first group namespace binding"));
@@ -243,7 +243,8 @@ impl RaftFleetControl {
         let standby = self
             .catalog
             .observe_managed_standby_at(directory, timeout)
-            .await?;
+            .await
+            .map_err(standby_failure)?;
         Ok(RaftFleetFirstGroupStandby {
             catalog_id: self.catalog_id.clone(),
             namespace_id: namespace.into(),
@@ -335,5 +336,19 @@ impl RaftFleetControl {
             request.expected_revision,
             RaftFleetFirstGroupStage::ArchiveInitialized,
         ))
+    }
+}
+
+/// A standby read conflicts only when the namespace is no longer empty. It sent
+/// nothing, so there is no request to reconcile.
+fn standby_failure(error: FleetCatalogError) -> RaftFleetFailure {
+    match error {
+        FleetCatalogError::Conflict => RaftFleetFailure {
+            code: RaftFleetFailureCode::Conflict,
+            outcome: RaftFleetOutcome::NotSubmitted,
+            message: "This namespace already has groups, so no first group can be planned for it."
+                .into(),
+        },
+        error => error.into(),
     }
 }

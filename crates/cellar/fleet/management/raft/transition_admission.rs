@@ -100,7 +100,7 @@ pub struct RaftFleetTransitionAdmissionRequest {
 impl RaftFleetTransitionAdmissionRequest {
     pub fn validate(&self, namespace: &str, operation: &str) -> Result<()> {
         records::catalog_id(&self.catalog_id)?;
-        records::catalog_id(&self.expected_directory_digest)?;
+        records::digest("expected_directory_digest", &self.expected_directory_digest)?;
         records::revision(self.expected_fleet_revision)?;
         records::id(namespace)?;
         records::id(operation)?;
@@ -458,6 +458,9 @@ impl RaftFleetControl {
                 .map_err(|_| FleetCatalogError::Closed)?
                 .map_err(|_| FleetCatalogError::Unconfirmed)?
                 .map_err(directory_failure)?;
+            // The children are reserved one at a time. Once one is, a refusal
+            // cannot say that this request changed nothing.
+            let mut reserved_one = false;
             for ((child, proposal), route) in request.children.iter().zip(proposals).zip(children) {
                 let child_step = TransitionOperatorStep {
                     operation,
@@ -476,6 +479,7 @@ impl RaftFleetControl {
                     )
                     .await?
                 {
+                    reserved_one = true;
                     continue;
                 }
                 let identity = child_step.identity(snapshot.revision());
@@ -489,12 +493,21 @@ impl RaftFleetControl {
                         &request.class,
                         turn.remaining()?,
                     )
-                    .await?;
+                    .await
+                    .map_err(|error| {
+                        let failure = RaftFleetFailure::from(error);
+                        if reserved_one {
+                            failure.after_write()
+                        } else {
+                            failure
+                        }
+                    })?;
                 if reserved.authorization.route() != &route {
                     return Err(
                         FleetCatalogError::Corrupt("operator child reservation route").into(),
                     );
                 }
+                reserved_one = true;
                 snapshot = reserved.commit.snapshot;
             }
             step.identity(snapshot.revision())

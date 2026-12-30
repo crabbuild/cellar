@@ -24,7 +24,7 @@ pub struct RaftFleetNodeDescriptor {
 
 impl RaftFleetNodeDescriptor {
     fn spec(&self) -> Result<FleetNodeSpec> {
-        records::catalog_id(&self.capability_digest)?;
+        records::digest("capability_digest", &self.capability_digest)?;
         let mut capability_digest = [0; 32];
         hex::decode_to_slice(&self.capability_digest, &mut capability_digest)
             .map_err(|_| RaftFleetFailure::invalid("capability digest"))?;
@@ -378,5 +378,37 @@ impl RaftFleetControl {
             applied_revision: admitted.applied_revision(),
             observed_revision: admitted.observed_revision(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The console's template leaves the digest empty, and the request's other
+    /// digest, the catalog ID, is right.
+    #[test]
+    fn a_refused_registration_names_the_digest_that_is_missing() {
+        let id = |n: u8| hex::encode([n; 16]);
+        let request = RaftFleetRegisterNode {
+            catalog_id: hex::encode([1; 32]),
+            request_id: id(1),
+            expected_revision: 1,
+            descriptor: RaftFleetNodeDescriptor {
+                node_id: id(2),
+                disk_id: id(3),
+                physical_host: id(4),
+                label: "node-4".into(),
+                server_name: "node-4.cellar.internal".into(),
+                capability_digest: String::new(),
+                storage_instance: None,
+            },
+        };
+        let refused = request.validate().unwrap_err();
+        assert!(
+            refused.message.starts_with("capability_digest "),
+            "{}",
+            refused.message
+        );
     }
 }

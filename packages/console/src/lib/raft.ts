@@ -1,7 +1,15 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 import { useQuery } from "@tanstack/react-query"
-import { ApiError, fleetPath, send, useLive, type ReadOptions } from "@/lib/api"
+import {
+  ApiError,
+  fleetPath,
+  send,
+  useLive,
+  type Node,
+  type Page,
+  type ReadOptions,
+} from "@/lib/api"
 import { useSession } from "@/lib/session"
 
 export type RaftNodeState =
@@ -66,6 +74,8 @@ export type RaftNode = {
   operation: string | null
   process: string | null
   isolated: boolean
+  /** A capacity attestation speaks for this boot. */
+  qualified: boolean
   voters: number
 }
 export type RaftReplica = {
@@ -116,6 +126,28 @@ export type RaftInventory = {
   groups: RaftGroup[]
   truncated: boolean
   live_samples: boolean
+  pending_park: RaftPendingPark | null
+  pending_maintenance: RaftPendingMaintenance | null
+}
+/** Open maintenance. Its steps and its cancellation take this operation ID; a
+ * node's `operation` names the controller's run of it instead. A stop names
+ * this process, which the node may no longer run. */
+export type RaftPendingMaintenance = {
+  node_id: string
+  operation_id: string
+  principal: string
+  process: string
+  phase: string
+}
+/** A park that has not settled. The fleet refuses other disruptive operations
+ * until its group is woken with these fields, by the same user. */
+export type RaftPendingPark = {
+  namespace_id: string
+  group: { group_id: string; incarnation_id: string }
+  operation_id: string
+  request_id: string
+  expected_revision: number
+  principal: string
 }
 export type RaftCellRow = {
   cell: string
@@ -213,6 +245,43 @@ export function useRaftAvailable(fleet: string) {
   }
 }
 
+/** A total over the replica samples of some groups, or null where the console
+ * node samples none of them: it reads only replicas that it hosts and can
+ * observe, so a total over none is unknown rather than zero. */
+export function sampledTotal(
+  inventory: RaftInventory,
+  groups: RaftGroup[],
+  value: (sample: RaftSample) => number
+) {
+  if (!inventory.live_samples) return null
+  const samples = groups.flatMap((g) => (g.local ? [g.local] : []))
+  if (groups.length && !samples.length) return null
+  return samples.reduce((sum, sample) => sum + value(sample), 0)
+}
+
+/** The fewest nodes that a topology operation can keep. */
+export const smallestKeepSet = 4
+
+/** A node that restarted keeps its state, and takes no new replica until it is
+ * qualified again. */
+export function unqualified({ state, process, qualified }: RaftNode) {
+  return (
+    (state === "Ready" || state === "Active") && process !== null && !qualified
+  )
+}
+
+/** Says which nodes stopped renewing their lease: down, or cut off from the
+ * bucket. A node's name in its lease is its catalog label, and the catalog,
+ * which does not watch leases, keeps the node's state. A removed or evacuated
+ * node is meant to be off. */
+export function lostLease(leases: Page<Node> | undefined) {
+  const expired = new Set(
+    leases?.items.filter((node) => !node.lease_current).map((node) => node.id)
+  )
+  return ({ label, state }: RaftNode) =>
+    state !== "Removed" && state !== "Evacuated" && expired.has(label)
+}
+
 /** The node hosting a group's leader, known only where the console node's
  * replica sample names one. */
 export function leaderOf(group: RaftGroup) {
@@ -233,6 +302,15 @@ export function catalogFact({
 
 export function short(id: string | null | undefined) {
   return id ? `${id.slice(0, 8)}…` : "—"
+}
+
+/** Nodes in the order an operator reads them: the catalog lists them by ID. */
+export function byLabel(nodes: RaftNode[]) {
+  return nodes.toSorted(
+    (a, b) =>
+      a.label.localeCompare(b.label, undefined, { numeric: true }) ||
+      a.node.localeCompare(b.node)
+  )
 }
 
 export function nodeTone(state: RaftNodeState) {

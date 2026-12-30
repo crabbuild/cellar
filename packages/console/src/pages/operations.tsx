@@ -368,10 +368,12 @@ function Row({
       <TableCell>
         <Status label={label} tone={tone} title={meaning} />
       </TableCell>
-      <TableCell>
+      {/* The names of Raft changes are long, and would push the last columns
+          out of view. */}
+      <TableCell className="whitespace-normal">
         <Button
           variant="link"
-          className="h-auto p-0"
+          className="h-auto p-0 text-left whitespace-normal"
           aria-label={`Details of ${words(item.action)} on ${item.target}`}
           onClick={onOpen}
         >

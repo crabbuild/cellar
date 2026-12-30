@@ -1208,6 +1208,8 @@ kbd {
   gap: var(--space-2);
 }
 .confirm-dialog {
+  /* A grid column of its own width would let a long request clip the dialog. */
+  grid-template-columns: minmax(0, 1fr);
   max-width: min(32rem, calc(100% - 2rem));
   max-height: calc(100dvh - 2rem);
   overflow-y: auto;
@@ -2088,8 +2090,10 @@ kbd {
     gap: var(--space-2);
     flex-wrap: wrap;
   }
+  /* Room for the fleet and its environment, or the theme takes a line of its
+     own: the badge does not shrink, so it would otherwise run under it. */
   .console-breadcrumb {
-    flex: 1;
+    flex: 1 1 14rem;
   }
   .topbar-fleet {
     flex-direction: column;

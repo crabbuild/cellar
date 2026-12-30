@@ -140,6 +140,15 @@ impl Record {
         }
         Ok(())
     }
+
+    /// Whether the node is still as this attestation admitted it: the same
+    /// state, boot and record.
+    fn speaks_for(&self, node: &super::nodes::NodeRecord, catalog: [u8; 32]) -> Result<bool> {
+        Ok(node.state == self.request.action.state()
+            && node.epoch == self.epoch
+            && node.boot_binding(catalog)? == self.request.attestation.boot
+            && hash(&encode(NODE_KIND, node, 4096)?) == self.node_digest)
+    }
 }
 
 fn key(node: [u8; 16]) -> String {
@@ -304,7 +313,9 @@ impl FleetCatalog {
                         && previous.epoch == target.epoch()
                         && old.boot == request.attestation.boot
                     {
-                        return Err(FleetCatalogError::Conflict);
+                        return Err(FleetCatalogError::Refused(
+                            "This node's running process is already qualified. Prepare maintenance to change its limits.",
+                        ));
                     }
                 }
                 Ok(Ok(target))
@@ -418,11 +429,7 @@ impl FleetCatalog {
             .await?
             .ok_or(FleetCatalogError::Conflict)?;
         let target = self.host_from(snapshot, node).await?;
-        if target.state() != record.request.action.state()
-            || target.epoch() != record.epoch
-            || target.boot_binding()? != record.request.attestation.boot
-            || hash(&encode(NODE_KIND, target.record.as_ref(), 4096)?) != record.node_digest
-        {
+        if !record.speaks_for(&target.record, self.birth_owner()?.catalog)? {
             return Err(FleetCatalogError::Conflict);
         }
         self.confirm_boot(snapshot, &target.record).await?;
@@ -430,6 +437,41 @@ impl FleetCatalog {
             record,
             revision: snapshot.revision(),
         })
+    }
+
+    /// For the inventory: whether the rooted attestation of a booted node still
+    /// speaks for it. A node that restarted keeps its state, and takes no
+    /// replica until it is qualified again. A decision uses `capacity_from`,
+    /// which also verifies the admission and the live boot.
+    pub(super) async fn capacity_current(
+        &self,
+        snapshot: &FleetSnapshot,
+        node: &super::nodes::NodeRecord,
+    ) -> Result<bool> {
+        let Some(bytes) = self
+            .inner
+            .lookup(
+                snapshot.head.tables[FleetTable::Operations.slot()],
+                &key(node.node),
+            )
+            .await?
+        else {
+            return Ok(false);
+        };
+        let record: Record = decode(KIND, &bytes, 4096)?;
+        record.validate(self)?;
+        record.speaks_for(node, self.birth_owner()?.catalog)
+    }
+
+    /// Whether the rooted attestation speaks for the node's current record.
+    /// Admissions refuse on this before they write: the answer comes from the
+    /// snapshot alone, so an older attempt that can still commit gets the same.
+    pub(super) async fn attested(&self, snapshot: &FleetSnapshot, node: NodeId) -> Result<bool> {
+        let records = self.node_records(snapshot).await?;
+        match records.iter().find(|record| record.node == node.bytes()) {
+            Some(record) => self.capacity_current(snapshot, record).await,
+            None => Ok(false),
+        }
     }
 
     async fn capacity_applied(

@@ -33,13 +33,9 @@ impl RaftFleetTransitionRecoverySelection {
         records::catalog_id(&self.catalog_id)?;
         records::id(&self.namespace_id)?;
         records::id(&self.operation_id)?;
-        for digest in [
-            &self.intent_digest,
-            &self.directory_digest,
-            &self.fence_digest,
-        ] {
-            records::catalog_id(digest)?;
-        }
+        records::digest("intent_digest", &self.intent_digest)?;
+        records::digest("directory_digest", &self.directory_digest)?;
+        records::digest("fence_digest", &self.fence_digest)?;
         Ok(())
     }
 
