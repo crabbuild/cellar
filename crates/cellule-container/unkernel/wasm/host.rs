@@ -3,7 +3,7 @@
 //! The pinned unkernel ABI. Only the bundled initramfs is visible to WASI.
 use super::{
     ram::Ram,
-    vsock::{Bus, Park},
+    vsock::{Blocker, Bus, Park},
 };
 use anyhow::{ensure, Context as _, Result};
 use cellule::asyncrt;
@@ -64,6 +64,39 @@ fn put_packet(
     let header = n.min(packet.header.len());
     ram.put_pair(at, &packet.header[..header], &packet.payload[..n - header])?;
     super::dirty::mark(dirty, at, n)
+}
+
+// kw_park_blocker is TASK_COMM_LEN + 16 in the pinned Linux kernel.
+// The name is guest-controlled. Keep only the category and never log it
+// or let a malformed diagnostic replace the original refusal.
+fn park_blocker(memory: &SharedMemory, address: i64) -> Blocker {
+    let Ok(at) = usize::try_from(address) else {
+        return Blocker::Unknown;
+    };
+    if at == 0 {
+        return Blocker::Unknown;
+    }
+    let Ok(bytes) = get::<32>(memory, at) else {
+        return Blocker::Unknown;
+    };
+    let Some(end) = bytes.iter().position(|&byte| byte == 0) else {
+        return Blocker::Unknown;
+    };
+    let label = &bytes[..end];
+    if let Some(number) = label.strip_prefix(b"cpu") {
+        if !number.is_empty() && number.iter().all(u8::is_ascii_digit) {
+            return Blocker::Cpu;
+        }
+    }
+    if let [name_and_pid @ .., b']', b':', _] = label {
+        if let Some(open) = name_and_pid.iter().rposition(|&b| b == b'[') {
+            let pid = &name_and_pid[open + 1..];
+            if !pid.is_empty() && pid.iter().all(u8::is_ascii_digit) {
+                return Blocker::Task;
+            }
+        }
+    }
+    Blocker::Unknown
 }
 
 impl Host {
@@ -274,7 +307,8 @@ impl Host {
                 // No consistent memory exists and no save has begun. Keep
                 // this distinct from device, capture and publication errors.
                 if status == -16 {
-                    let _ = reply.send(Ok(Park::Busy));
+                    let blocker = park_blocker(m, args[1].unwrap_i64());
+                    let _ = reply.send(Ok(Park::Busy(blocker)));
                     return Ok(0);
                 }
                 // Once IRQ 8 is raised, consume its callback even if the

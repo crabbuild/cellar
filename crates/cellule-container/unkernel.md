@@ -30,7 +30,7 @@ Compile once and share the image. Native execution needs neither Node.js nor Doc
 | `Image::compile_jit(&bytes, 256)` | Experimental single-CPU acceleration for trusted jobs. No disk cache. |
 | `Image::compile_cached_jit(&bytes, directory, 256)` | Reuse the compute kernel cache. Each VM compiles its own guest blocks in memory, including after recovery. |
 
-Each VM allows 1–512 attempts, 2 MiB of Wasm and 16 MiB of compiled images. Costly compilation raises the hotness threshold. Tasks reuse translations after 2,048 stub calls. Stores retain up to 1,024 extra bindings per VM until teardown. Exhaustion falls back to interpretation. Budget separately for compiler scratch, stores and kernel.
+Each VM allows 1–512 attempts, 2 MiB of Wasm and 16 MiB of compiled images. Costly compilation raises the hotness threshold. Tasks reuse translations after 1,280 stub calls. Stores retain up to 1,024 extra bindings per VM until teardown. Exhaustion falls back to interpretation. Budget separately for compiler scratch, stores and kernel.
 
 JIT optimization cutoffs are 4 KiB for standalone blocks, 3 KiB for growing regions and 12 KiB for full 16-member regions. Larger translations and `with_fast_jit_compilation()?` skip optional passes. `with_jit_chaining()?` enables private tables. In `guest_jit_stats()`, `chained` counts tail-call translations, `rebound` counts reuse and `binding_limit` counts capacity fallbacks. ARM64 Linux can save RAM with sealed sparse files, retaining one descriptor per image.
 
@@ -225,8 +225,8 @@ The native backend can preserve guest RAM, running Linux processes and the
 disposable root overlay between jobs. Linux parks its tasks at a consistent
 point. Cellule retires the original guest before returning the checkpoint.
 
-If Linux reports a busy multi-CPU guest, Cellule retries parking once within
-the existing deadline. It never replays the command.
+On a busy multi-CPU guest, Cellule waits up to 500 ms for the reported blocker
+then retries parking once within the original deadline. It never replays the command.
 
 ```rust,no_run
 use cellule::sdk::{containers::ExecOutput, Context};

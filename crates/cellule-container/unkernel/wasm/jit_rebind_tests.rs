@@ -261,6 +261,11 @@ async fn exercise(fast: bool, linked: bool) -> Result<()> {
     assert_eq!(settings.stats().rebound, 2);
     assert_eq!(settings.stats().dispatch_tables, if linked { 2 } else { 0 });
     assert_eq!(vm.bindings.available_permits(), VM_REBINDINGS - 2);
+    assert!(first.data().slots.bindings.is_none());
+    assert_eq!(
+        second.data().slots.bindings.as_ref().unwrap().num_permits(),
+        2
+    );
     stop.cancel();
     assert!(call.call_async(&mut second, args).await.is_err());
     drop(second);

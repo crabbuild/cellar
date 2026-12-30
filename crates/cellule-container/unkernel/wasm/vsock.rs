@@ -41,8 +41,29 @@ const CREDIT_REQUEST: u16 = 7;
 
 type Ack = oneshot::Sender<()>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Blocker {
+    Cpu,
+    Task,
+    Unknown,
+}
+
+impl Blocker {
+    pub(super) fn settle(self) -> Duration {
+        // The pinned SMP kernel gives its workqueues HZ/2 to drain before
+        // parking kernel threads. After a failed cycle, let a blocked worker
+        // run with its dependencies awake for that interval. A missing CPU
+        // needs only another scheduling opportunity after the idle rendezvous.
+        Duration::from_millis(match self {
+            Self::Task => 500,
+            Self::Cpu => 100,
+            Self::Unknown => 10,
+        })
+    }
+}
+
 pub(super) enum Park {
-    Busy,
+    Busy(Blocker),
     Saved(super::Checkpoint),
 }
 
@@ -165,14 +186,16 @@ impl Client {
                 .map_err(|_| anyhow::anyhow!("kernel stopped"))?;
             match rx.await.context("kernel stopped during checkpoint")?? {
                 Park::Saved(saved) => return Ok(saved),
-                Park::Busy if retry => {
+                Park::Busy(blocker) if retry => {
                     // A secondary CPU can miss Linux's park deadline under
                     // load. Give the resumed tasks a turn, then raise IRQ 8
                     // once more inside the same cancellable operation.
                     retry = false;
-                    asyncrt::sleep(Duration::from_millis(10)).await;
+                    asyncrt::sleep(blocker.settle()).await;
                 }
-                Park::Busy => anyhow::bail!("kernel refused checkpoint (-16) on {cpus} vCPUs"),
+                Park::Busy(blocker) => anyhow::bail!(
+                    "kernel refused checkpoint (-16) on {cpus} vCPUs (blocker {blocker:?})"
+                ),
             }
         }
     }

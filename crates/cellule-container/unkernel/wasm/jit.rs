@@ -20,8 +20,8 @@ use std::{
 };
 use wasmparser::Payload;
 use wasmtime::{
-    Caller, Engine, Extern, ExternType, Func, Instance, InstancePre, Linker, Module, Ref,
-    SharedMemory, Table,
+    Caller, Engine, Extern, ExternType, Func, Instance, InstancePre, Linker, Module, ModuleExport,
+    Ref, SharedMemory, Table,
 };
 
 const BLOCK_BYTES: usize = 32 * 1024;
@@ -204,6 +204,7 @@ pub(super) struct Machine {
 #[derive(Clone)]
 struct Translation {
     code: Code,
+    entry: ModuleExport,
     version: u64,
 }
 
@@ -220,16 +221,24 @@ enum Code {
 #[derive(Default)]
 pub(super) struct Slots {
     entries: HashMap<u32, (Func, u64)>,
-    bindings: Vec<tokio::sync::OwnedSemaphorePermit>,
+    bindings: Option<tokio::sync::OwnedSemaphorePermit>,
+    kernel: Option<Table>,
     links: Option<Table>,
     observed: u64,
 }
 
 fn table(caller: &mut Caller<'_, Shared>) -> wasmtime::Result<Table> {
-    caller
+    // Each task has exactly one kernel instance. A handle must never
+    // cross to the next task, even when both bind the same translation.
+    if let Some(table) = caller.data().slots.kernel {
+        return Ok(table);
+    }
+    let table = caller
         .get_export("__indirect_function_table")
         .and_then(Extern::into_table)
-        .ok_or_else(|| wasmtime::format_err!("missing kwemu function table"))
+        .ok_or_else(|| wasmtime::format_err!("missing kwemu function table"))?;
+    caller.data_mut().slots.kernel = Some(table);
+    Ok(table)
 }
 
 impl Machine {
@@ -454,6 +463,9 @@ async fn install(
     // This scheduler runs one guest continuation at a time. Installation
     // has no Wasm start function, host callbacks or guest task switches.
     let version = vm.version(index).load(Relaxed) + 1;
+    let entry = module
+        .get_export_index("f")
+        .context("missing guest entry")?;
     let code = if linked {
         Code::WithTable(module)
     } else {
@@ -461,7 +473,11 @@ async fn install(
         linker.define(&*c, "env", "memory", ram.clone())?;
         Code::Memory(linker.instantiate_pre(&module)?)
     };
-    let translation = Translation { code, version };
+    let translation = Translation {
+        code,
+        entry,
+        version,
+    };
     bind(c, ram, vm, index, &translation).await?;
     vm.translations.lock().unwrap().insert(index, translation);
     vm.version(index).store(version, Relaxed);
@@ -501,7 +517,11 @@ async fn bind(
             Instance::new_async(&mut *c, module, &[memory, Extern::Table(view)]).await?
         }
     };
-    let compiled = instance.get_typed_func::<BlockArgs, i64>(&mut *c, "f")?;
+    let compiled = instance
+        .get_module_export(&mut *c, &translation.entry)
+        .and_then(Extern::into_func)
+        .context("missing guest function")?
+        .typed::<BlockArgs, i64>(&*c)?;
     let links = c.data().slots.links;
     jit_dispatch::publish(&mut *c, table, links, index, *compiled.func())?;
     let version = translation.version;
@@ -536,7 +556,12 @@ async fn rebind(
         vm.settings.binding_limit.fetch_add(1, Relaxed);
         return Ok(0);
     };
-    c.data_mut().slots.bindings.push(permit);
+    // A task only binds translations from this VM. Keep their entire
+    // charge until Store teardown, with one release for all its binds.
+    match &mut c.data_mut().slots.bindings {
+        Some(held) => held.merge(permit),
+        slot @ None => *slot = Some(permit),
+    }
     bind(c, ram, vm, index, &translation)
         .await
         .map_err(|e| wasmtime::format_err!("kwemu task binding failed: {e:#}"))?;
