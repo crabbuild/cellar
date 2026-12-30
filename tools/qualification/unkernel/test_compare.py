@@ -44,9 +44,21 @@ class Paired(unittest.TestCase):
         # a timed failed attempt must not enter the no-compilation group.
         first = process([(70, [1, 1, 100]), (30, [0, 3, 0]), (10, [0, 0, 0])])
         second = process([(90, [1, 0, 0]), (80, [0, 0, 100])])
+        first["samples"][1][METRICS.index("file_us")] = 42
+        first["jit_activity"]["file"][1] = [1, 0, 12]
+        second["samples"][0][METRICS.index("gzip_roundtrip_us")] = 63
+        second["jit_activity"]["gzip"][0] = [1, 0, 24]
         summary = summarize([first, second])
+        self.assertEqual(summary["jit_file"]["with_compilation_us"], dict(observations=1, p50=42, p95=42, p99=42))
+        self.assertEqual(summary["jit_gzip"]["with_compilation_us"], dict(observations=1, p50=63, p95=63, p99=63))
+        self.assertEqual(summary["jit_gzip"]["compile_ns_when_active"]["p95"], 24)
+        self.assertEqual(summary["jit_file"]["without_compilation_us"]["observations"], 4)
         self.assertEqual(summary["shell_loop_us"], dict(p50=70, p95=90, p99=90))
         self.assertAlmostEqual(summary["shell_calls_per_second"], 5_000_000 / 280)
+        self.assertEqual(summary["sustained_shell"], dict(
+            observations=2, calls_per_second=2_000_000 / 90, p50=10, p95=80, p99=80))
+        self.assertEqual(summarize([process([(0, [0, 0, 0])])])["sustained_shell"], dict(observations=0))
+        self.assertEqual(summarize([second, first])["sustained_shell"], summary["sustained_shell"])
         self.assertAlmostEqual(measurements(1)["shell_calls_per_second"], 40_000_000 / 820)
         self.assertEqual(summary["jit_shell"]["without_compilation_us"],
                          dict(observations=2, p50=10, p95=30, p99=30))

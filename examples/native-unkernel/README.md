@@ -428,7 +428,7 @@ Latencies use nearest-rank percentiles in microseconds. Throughput counts comple
 
 - Single-vCPU `--extended` adds native transfers, parallel compilation, static dispatch and guest translation (256 blocks per VM). Compare `fast` with `jit` for optimization and `chained` for tail calls.
 - `jit_cost` includes startup and recovery. `jit_activity` tracks installs, reuse and compilation per operation.
-- `jit_shell` splits calls by compilation activity. `shell_calls_per_second` uses all timed shell calls and their combined duration.
+- `jit_shell`, `jit_file` and `jit_gzip` split calls by compilation activity. `shell_calls_per_second` uses all calls. `sustained_shell` uses the last half of each process, including compilation stalls. Both rates use combined shell time.
 
 `repeatability` requires 20+ samples per pass, faster p50 and p95 on every workload in both orders and no increase in peak RSS, CPU or wall time.
 

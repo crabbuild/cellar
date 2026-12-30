@@ -20,7 +20,8 @@ use std::{
 };
 use wasmparser::Payload;
 use wasmtime::{
-    Caller, Engine, Extern, ExternType, Func, Instance, Linker, Module, Ref, SharedMemory, Table,
+    Caller, Engine, Extern, ExternType, Func, Instance, InstancePre, Linker, Module, Ref,
+    SharedMemory, Table,
 };
 
 const BLOCK_BYTES: usize = 32 * 1024;
@@ -189,9 +190,16 @@ pub(super) struct Machine {
 
 #[derive(Clone)]
 struct Translation {
-    module: Module,
-    linked: bool,
+    code: Code,
     version: u64,
+}
+
+// Resolve the common RAM-only imports once for the lifetime of this slot.
+// A private table, unlike shared memory, belongs to a specific task's Store.
+#[derive(Clone)]
+enum Code {
+    Memory(InstancePre<Shared>),
+    WithTable(Module),
 }
 
 // Func handles cannot cross Stores. Each entry holds the original stub
@@ -433,11 +441,14 @@ async fn install(
     // This scheduler runs one guest continuation at a time. Installation
     // has no Wasm start function, host callbacks or guest task switches.
     let version = vm.version(index).load(Relaxed) + 1;
-    let translation = Translation {
-        module,
-        linked,
-        version,
+    let code = if linked {
+        Code::WithTable(module)
+    } else {
+        let mut linker = Linker::<Shared>::new(c.engine());
+        linker.define(&*c, "env", "memory", ram.clone())?;
+        Code::Memory(linker.instantiate_pre(&module)?)
     };
+    let translation = Translation { code, version };
     bind(c, ram, vm, index, &translation).await?;
     vm.translations.lock().unwrap().insert(index, translation);
     vm.version(index).store(version, Relaxed);
@@ -461,20 +472,21 @@ async fn bind(
         anyhow::bail!("missing kwemu stub");
     };
     previous.typed::<BlockArgs, i64>(&*c)?;
-    let memory = Extern::SharedMemory(ram.clone());
-    let instance = if translation.linked {
-        let view = match c.data().slots.links {
-            Some(view) => view,
-            None => {
-                let view = jit_dispatch::view(&mut *c, table)?;
-                c.data_mut().slots.links = Some(view);
-                vm.settings.dispatch_tables.fetch_add(1, Relaxed);
-                view
-            }
-        };
-        Instance::new_async(&mut *c, &translation.module, &[memory, Extern::Table(view)]).await?
-    } else {
-        Instance::new_async(&mut *c, &translation.module, &[memory]).await?
+    let instance = match &translation.code {
+        Code::Memory(pre) => pre.instantiate_async(&mut *c).await?,
+        Code::WithTable(module) => {
+            let view = match c.data().slots.links {
+                Some(view) => view,
+                None => {
+                    let view = jit_dispatch::view(&mut *c, table)?;
+                    c.data_mut().slots.links = Some(view);
+                    vm.settings.dispatch_tables.fetch_add(1, Relaxed);
+                    view
+                }
+            };
+            let memory = Extern::SharedMemory(ram.clone());
+            Instance::new_async(&mut *c, module, &[memory, Extern::Table(view)]).await?
+        }
     };
     let compiled = instance.get_typed_func::<BlockArgs, i64>(&mut *c, "f")?;
     let links = c.data().slots.links;

@@ -326,19 +326,31 @@ def compiled_during_call(counters):
     return installed > 0 or compile_ns > 0
 
 
-def shell_activity(runs, shell):
+def compilation_activity(runs, operation, column):
     # Use actual calls rather than subtracting timers or assuming a fixed warmup.
     active, inactive, compilation = [], [], []
     for run in runs:
-        for row, counters in zip(run["samples"], run["jit_activity"]["shell"], strict=True):
+        for row, counters in zip(run["samples"], run["jit_activity"][operation], strict=True):
             if compiled_during_call(counters):
-                active.append(row[shell])
+                active.append(row[column])
                 compilation.append(counters[2])
             else:
-                inactive.append(row[shell])
+                inactive.append(row[column])
     return dict(with_compilation_us=dict(observations=len(active), **percentiles(active)),
                 without_compilation_us=dict(observations=len(inactive), **percentiles(inactive)),
                 compile_ns_when_active=percentiles(compilation))
+
+
+def sustained_shell(runs, shell):
+    # Each process starts cold. Take its last half before pooling, so
+    # reversing process order cannot turn a cold start into a warm sample.
+    durations = [row[shell] for run in runs
+                 for row in run["samples"][(len(run["samples"]) + 1) // 2:]]
+    report = dict(observations=len(durations), **percentiles(durations))
+    elapsed = sum(durations)
+    if elapsed:
+        report["calls_per_second"] = len(durations) * 1_000_000 / elapsed
+    return report
 
 
 def summarize(runs, metrics=METRICS):
@@ -356,11 +368,13 @@ def summarize(runs, metrics=METRICS):
         elapsed_us = sum(row[shell] for row in rows)
         if elapsed_us:
             latencies["shell_calls_per_second"] = len(rows) * 1_000_000 / elapsed_us
-        if all("jit_activity" in run for run in runs):
-            latencies["jit_shell"] = shell_activity(runs, shell)
+        latencies["sustained_shell"] = sustained_shell(runs, shell)
     if all("save_admission_waits" in run for run in runs):
         latencies["save_admission_waits"] = sum(run["save_admission_waits"] for run in runs)
     if all("jit_activity" in run for run in runs):
+        for op, metric in (("shell", "shell_loop_us"), ("file", "file_us"), ("gzip", "gzip_roundtrip_us")):
+            if metric in metrics:
+                latencies[f"jit_{op}"] = compilation_activity(runs, op, metrics.index(metric))
         # Hotness feedback can change how much code each process translates.
         # Include startup and recovery here. The operation deltas below exclude them.
         compiled = sum(run["jit"]["source_bytes"] for run in runs)

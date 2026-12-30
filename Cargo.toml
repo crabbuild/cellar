@@ -17,6 +17,30 @@ opt-level = "s"
 panic = "abort"
 strip = true
 
+# Unkernel compiles guest blocks synchronously. Optimize the optional Wasm
+# compiler and runtime for speed while retaining the workspace size profile
+# for the native host. This does not change guest code generation settings.
+[profile.release.package.cranelift-codegen]
+opt-level = 3
+
+[profile.release.package.cranelift-frontend]
+opt-level = 3
+
+[profile.release.package.regalloc2]
+opt-level = 3
+
+[profile.release.package.wasmparser]
+opt-level = 3
+
+[profile.release.package.wasmtime]
+opt-level = 3
+
+[profile.release.package.wasmtime-environ]
+opt-level = 3
+
+[profile.release.package.wasmtime-internal-cranelift]
+opt-level = 3
+
 # The lab fast loop: release optimization minus the fat-LTO relink that
 # dominates rebuild time, plus incremental compilation. Shipped artifacts
 # stay on `release`.
