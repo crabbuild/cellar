@@ -30,6 +30,10 @@ mod governor;
 #[path = "support/wasi_command.rs"]
 mod wasi_command;
 
+#[cfg(feature = "unkernel-wasmtime")]
+#[path = "support/shared_tree.rs"]
+mod shared_tree;
+
 #[path = "../../cellar-javascript/tests/support/native.rs"]
 mod native;
 
@@ -419,6 +423,11 @@ impl Cell for Root {
                         request.url.ends_with("jit-recover"),
                     ))
                     .await?;
+                }
+                #[cfg(feature = "unkernel-wasmtime")]
+                phase @ ("share-create" | "share-small" | "share-update" | "share-fail"
+                | "share-reopen") => {
+                    Box::pin(shared_tree::step(&self.0, &context, phase)).await?;
                 }
                 #[cfg(feature = "unkernel-wasmtime")]
                 "mount-input" => {

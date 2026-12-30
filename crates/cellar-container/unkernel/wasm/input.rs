@@ -66,10 +66,18 @@ impl Input {
         })
     }
 
-    pub(in crate::unkernel) fn private(files: Vec<(String, Vec<u8>)>) -> Result<Self> {
-        ensure!(files.len() <= share::MAX_ENTRIES, Validation);
+    #[cfg(test)]
+    fn private(files: Vec<(String, Vec<u8>)>) -> Result<Self> {
+        Self::private_with_limits(files, Default::default())
+    }
+
+    pub(in crate::unkernel) fn private_with_limits(
+        files: Vec<(String, Vec<u8>)>,
+        limits: crate::unkernel::ShareLimits,
+    ) -> Result<Self> {
+        ensure!(files.len() <= limits.entries, Validation);
         let mut aliases = Vec::new();
-        let mut budget = share::MAX;
+        let mut budget = limits.bytes;
         let mut entries = Vec::new();
         for (name, bytes) in files {
             budget = budget.checked_sub(bytes.len()).ok_or(Validation)?;
@@ -89,7 +97,7 @@ impl Input {
             }
         }
         Ok(Self {
-            files: Arc::new(Mutex::new(tree::reload(entries, aliases)?)),
+            files: Arc::new(Mutex::new(tree::reload(entries, aliases, limits)?)),
             writable: true,
             create: true,
             live: false,
@@ -564,7 +572,7 @@ impl Server {
                     .map_err(|_| 28u32)?;
                 }
                 if let Some(mode) = new_mode {
-                    match &mut files[node - 1].1 {
+                    match files.file_mut(node - 1) {
                         File::Directory(bits) | File::Private(_, bits) => *bits = mode,
                         _ => return Err(READ_ONLY),
                     }
@@ -579,16 +587,17 @@ impl Server {
                 let (offset, count) = input.range(self.limit)?;
                 let start = out.len();
                 out.extend(0u32.to_le_bytes());
-                for i in offset..files.len() {
-                    let Some(name) = tree::entry(&files, id, i)? else {
-                        continue;
-                    };
+                if id != ROOT && files[id - 1].0.is_empty() {
+                    return Err(NOT_FOUND);
+                }
+                for child in files.children(id, offset) {
+                    let name = files[child - 1].0.rsplit('/').next().ok_or(INVALID)?;
                     if out.len() - start - 4 + 24 + name.len() > count {
                         break;
                     }
-                    let ty = qtype(&files, i + 1);
-                    qid(out, tree::inode(&files, i + 1), ty);
-                    out.extend((i as u64 + 1).to_le_bytes());
+                    let ty = qtype(&files, child);
+                    qid(out, tree::inode(&files, child), ty);
+                    out.extend((child as u64).to_le_bytes());
                     out.push(match ty {
                         QT_DIR => 4,
                         QT_SYMLINK => 10,
@@ -615,9 +624,9 @@ impl Server {
                 // Names and unlinked inodes remain charged until unmount.
                 // The synthetic root never consumes a guest entry.
                 let (total, free, entries, remaining) = if self.input.create {
-                    let capacity = share::MAX as u64;
+                    let capacity = files.limits.bytes as u64;
                     let free = capacity.checked_sub(used).ok_or(5u32)? / 4096;
-                    let slots = share::MAX_ENTRIES as u64;
+                    let slots = files.limits.entries as u64;
                     (capacity / 4096, free, slots + 1, slots - files.len() as u64)
                 } else {
                     (blocks, 0, files.len() as u64 + 1, 0)

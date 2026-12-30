@@ -19,19 +19,12 @@ pub(super) fn valid(path: &str) -> bool {
     path.len() <= 4095 && path.split('/').all(share::valid) && path.split('/').count() <= 32
 }
 
-fn parent(path: &str) -> &str {
+pub(super) fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |p| p.0)
 }
 
 fn resolve(files: &Files, path: &str) -> Reply<usize> {
-    if path.is_empty() {
-        return Ok(0);
-    }
-    files
-        .iter()
-        .position(|(name, _)| name == path)
-        .map(|n| n + 1)
-        .ok_or(ENOENT)
+    files.resolve(path).ok_or(ENOENT)
 }
 
 // Fids name directory entries. Reads, writes and QIDs name inodes.
@@ -47,22 +40,16 @@ pub(super) fn inode(files: &Files, id: usize) -> usize {
 
 pub(super) fn links(files: &Files, node: usize) -> u64 {
     if is_dir(files, node) {
-        let Ok(path) = directory(files, node) else {
+        if directory(files, node).is_err() {
             return 0;
-        };
+        }
         // "." plus the parent entry, and ".." in each direct subdirectory.
         return 2 + files
-            .iter()
-            .filter(|(name, entry)| {
-                !name.is_empty() && matches!(entry, File::Directory(_)) && parent(name) == path
-            })
+            .children(node, 0)
+            .filter(|&child| is_dir(files, child))
             .count() as u64;
     }
-    files
-        .iter()
-        .enumerate()
-        .filter(|(i, (name, _))| !name.is_empty() && inode(files, i + 1) == node)
-        .count() as u64
+    files.links(node)
 }
 
 fn linkable(files: &Files, node: usize) -> bool {
@@ -128,38 +115,31 @@ pub(super) fn walk(files: &Files, dir: usize, name: &str) -> Reply<usize> {
 
 // Frozen and live exports infer parents. SQLite stores directories explicitly,
 // including empty directories, with a trailing slash on its record key.
-pub(super) fn build(mut files: Files, infer: bool) -> Result<Files> {
-    ensure!(files.len() <= share::MAX_ENTRIES, Validation);
-    for i in 0..files.len() {
-        let path = files[i].0.clone();
-        ensure!(
-            valid(&path) && !files[..i].iter().any(|(p, _)| p == &path),
-            Validation
-        );
-        let mut dir = parent(&path);
-        while !dir.is_empty() {
-            match resolve(&files, dir) {
-                Ok(id) => ensure!(is_dir(&files, id), Validation),
-                Err(_) if infer && files.len() < share::MAX_ENTRIES => {
-                    files.push((dir.into(), File::Directory(0o555)))
-                }
-                _ => anyhow::bail!(Validation),
-            }
-            dir = parent(dir);
-        }
-    }
-    Ok(files)
+pub(super) fn build(files: Vec<(String, File)>, infer: bool) -> Result<Files> {
+    Files::build(files, Default::default(), infer)
 }
 
 // SQLite keys for aliases are //name//target. Empty components cannot
 // occur in guest paths. Metadata occupies a bounded key and no file bytes.
-pub(super) fn reload(mut files: Files, aliases: Vec<(String, String)>) -> Result<Files> {
+pub(super) fn reload(
+    entries: Vec<(String, File)>,
+    aliases: Vec<(String, String)>,
+    limits: crate::unkernel::ShareLimits,
+) -> Result<Files> {
+    let mut files = Files::build(entries, limits, false)?;
     for (name, target) in aliases {
         let node = resolve(&files, &target).map_err(|_| Validation)?;
-        ensure!(linkable(&files, node), Validation);
-        files.push((name, File::HardLink(node)));
+        let dir = resolve(&files, parent(&name)).map_err(|_| Validation)?;
+        ensure!(
+            files.len() < limits.entries
+                && files.resolve(&name).is_none()
+                && is_dir(&files, dir)
+                && linkable(&files, node),
+            Validation
+        );
+        files.append(dir, name, File::HardLink(node));
     }
-    build(files, false)
+    Ok(files)
 }
 
 // Empty path components are reserved for record metadata. The compact
@@ -217,7 +197,7 @@ pub(super) fn records(files: Files) -> Result<Vec<(String, Vec<u8>)>> {
             *key = Some(name.clone());
         }
     }
-    for ((_, file), name) in files.into_iter().zip(primary) {
+    for ((_, file), name) in files.into_entries().into_iter().zip(primary) {
         let Some(name) = name else { continue };
         entries.push(match file {
             File::Directory(mode) => (record_name(format!("{name}/"), mode, 0o700), Vec::new()),
@@ -244,19 +224,18 @@ pub(super) fn create(files: &mut Files, dir: usize, name: &str, entry: File) -> 
     if resolve(files, &path).is_ok() {
         return Err(17);
     }
-    if files.len() >= share::MAX_ENTRIES {
+    if files.len() >= files.limits.entries {
         return Err(28);
     }
-    if let File::Symlink(target) = &entry {
-        let mut remaining = share::MAX.checked_sub(target.len()).ok_or(28u32)?;
-        for (_, file) in files.iter() {
-            remaining = remaining
-                .checked_sub(file.len().map_err(|_| 5u32)?)
-                .ok_or(28u32)?;
+    if matches!(entry, File::Private(..) | File::Symlink(_)) {
+        let len = entry.len().map_err(|_| 5u32)?;
+        let used = files.used.checked_add(len).ok_or(28u32)?;
+        if used > files.limits.bytes || len > share::MAX {
+            return Err(28);
         }
+        files.used = used;
     }
-    files.push((path, entry));
-    Ok(files.len())
+    Ok(files.append(dir, path, entry))
 }
 
 fn removable(files: &Files, id: usize, dir: bool) -> Reply<()> {
@@ -266,11 +245,7 @@ fn removable(files: &Files, id: usize, dir: bool) -> Reply<()> {
     if dir != is_dir(files, id) {
         return Err(if dir { ENOTDIR } else { EISDIR });
     }
-    if dir
-        && files
-            .iter()
-            .any(|(name, _)| parent(name) == files[id - 1].0)
-    {
+    if dir && files.children(id, 0).next().is_some() {
         return Err(ENOTEMPTY);
     }
     Ok(())
@@ -278,7 +253,8 @@ fn removable(files: &Files, id: usize, dir: bool) -> Reply<()> {
 
 pub(super) fn unlink(files: &mut Files, id: usize, dir: bool) -> Reply<()> {
     removable(files, id, dir)?;
-    files[id - 1].0.clear();
+    let base = resolve(files, parent(&files[id - 1].0))?;
+    files.detach(id, base);
     Ok(())
 }
 
@@ -303,30 +279,18 @@ pub(super) fn rename(files: &mut Files, source: usize, dir: usize, name: &str) -
         removable(files, id, is_dir(files, source))?;
     }
     // Check every descendant before publishing any part of the rename.
-    let mut updates = vec![(source - 1, dest.clone())];
-    for (i, (path, _)) in files.iter().enumerate() {
-        if let Some(tail) = path.strip_prefix(&prefix) {
-            let next = format!("{dest}/{tail}");
-            if !valid(&next) {
-                return Err(36);
-            }
-            updates.push((i, next));
+    let from = resolve(files, parent(old))?;
+    let mut updates = vec![(source, dest.clone())];
+    for (id, tail) in files.descendants(&prefix) {
+        let next = format!("{dest}/{tail}");
+        if !valid(&next) {
+            return Err(36);
         }
+        updates.push((id, next));
     }
     if let Some(id) = replaced {
-        files[id - 1].0.clear();
+        files.detach(id, dir);
     }
-    for (i, next) in updates {
-        files[i].0 = next;
-    }
+    files.move_paths(source, from, dir, updates);
     Ok(())
-}
-
-pub(super) fn entry(files: &Files, dir: usize, slot: usize) -> Reply<Option<&str>> {
-    let path = &files[slot].0;
-    let base = directory(files, dir)?;
-    if path.is_empty() || parent(path) != base {
-        return Ok(None);
-    }
-    Ok(path.rsplit('/').next())
 }

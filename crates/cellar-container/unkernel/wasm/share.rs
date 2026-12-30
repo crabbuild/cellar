@@ -23,7 +23,7 @@ pub(super) enum File {
 pub(super) const MAX_ENTRIES: usize = 128;
 pub(super) const MAX: usize = 8 << 20;
 
-pub(super) type Files = Vec<(String, File)>;
+pub(super) use super::share_index::Files;
 
 pub(super) fn valid(name: &str) -> bool {
     (1..=255).contains(&name.len()) && !matches!(name, "." | "..") && !name.contains(['/', '\0'])
@@ -108,13 +108,24 @@ pub(super) fn change(
         Some(bytes) => old.max(offset.checked_add(bytes.len()).ok_or(Validation)?),
         None => offset,
     };
-    let mut budget = MAX;
-    for (i, (_, file)) in files.iter().enumerate() {
-        budget = budget
-            .checked_sub(if i == index { new } else { file.len()? })
+    ensure!(new <= MAX, Validation);
+    let mut charged = files.used;
+    if matches!(files[index].1, File::Private(..)) {
+        charged = charged
+            .checked_sub(old)
+            .and_then(|n| n.checked_add(new))
             .ok_or(Validation)?;
+        ensure!(charged <= files.limits.bytes, Validation);
+    } else {
+        // A live host descriptor can change outside this mount.
+        let mut budget = MAX;
+        for (i, (_, file)) in files.iter().enumerate() {
+            budget = budget
+                .checked_sub(if i == index { new } else { file.len()? })
+                .ok_or(Validation)?;
+        }
     }
-    match &mut files[index].1 {
+    match files.file_mut(index) {
         File::Private(data, _) => {
             if new > old {
                 data.try_reserve(new - old)?;
@@ -151,6 +162,7 @@ pub(super) fn change(
             anyhow::bail!(Validation)
         }
     }
+    files.used = charged;
     Ok(())
 }
 
@@ -170,7 +182,7 @@ pub(super) fn grant(root: &std::fs::File, names: &[String], writable: bool) -> R
     // checked directory and consumes exactly one validated path component.
     // Only the leaf descriptors survive setup, under synthetic 9P directories.
     let mut parents = std::collections::BTreeMap::new();
-    let mut files = Files::new();
+    let mut files = Vec::new();
     let mut remaining = MAX;
     for name in names {
         ensure!(
@@ -256,7 +268,7 @@ pub(super) fn directory(root: &std::fs::File, writable: bool) -> Result<Files> {
     use std::os::unix::fs::MetadataExt;
     let device = root.metadata()?.dev();
     let mut remaining = MAX;
-    let mut files = Files::new();
+    let mut files = Vec::new();
     let mut pending = vec![(String::new(), root.try_clone()?)];
     let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
     while let Some((prefix, parent)) = pending.pop() {

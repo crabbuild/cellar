@@ -149,8 +149,27 @@ start sections, argument imports and descriptors. The
 
 `Job::read_only_inputs` supplies immutable files at `/mnt/input`.
 Use relative paths for nested files. For a writable tree use `Unkernel::run_shared(context, name, job)`.
-The cell publishes at most 128 entries and 8 MiB after a successful command
-and unmount.
+After a successful command and unmount the cell publishes changed rows and
+a new generation. The default limit is 128 entries and 8 MiB.
+
+For a larger private tree, use `run_shared_with_limits`. An existing tree
+must fit the limits on every run. The maximum is 4,096 entries and 64 MiB,
+with up to 8 MiB per file.
+
+```rust,no_run
+use cellar::sdk::{containers::ExecOutput, Context};
+use cellar_container::unkernel::{Job, ShareLimits, Unkernel};
+
+async fn list(compute: &Unkernel, ctx: &Context) -> anyhow::Result<ExecOutput> {
+    let limits = ShareLimits::new(1024, 16)?;
+    let job = Job::new(["ls", "-R", "/mnt/input"]);
+    compute.run_shared_with_limits(ctx, "build", job, limits).await
+}
+```
+
+Size each worker for the entire tree in memory, plus metadata and guest RAM.
+The [restart test](tests/support/shared_tree.rs) checks rollback, link promotion
+and preservation of large unchanged files.
 
 Paths allow 32 components. Empty directories persist. Removed entries count
 until unmount. Concurrent generation changes prevent publication.
