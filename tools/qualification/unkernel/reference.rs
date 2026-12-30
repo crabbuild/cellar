@@ -106,6 +106,29 @@ fn run(machine: &Sandbox, command: &str, root: bool) -> Result<Vec<u8>> {
     Ok(result.stdout)
 }
 
+// In the pinned peer, running.rs publishes the exit before dismissing the
+// job. save.rs::begin_op can still see it and refuses admission before any
+// snapshot or write. Wait only for that refusal, inside the measured save.
+// Never replay a command, a fork, or an admitted save with an uncertain result.
+fn save_after_exit(
+    mut save: impl FnMut() -> std::result::Result<u64, wasmkernel_sandbox::Error>,
+    waits: &mut u32,
+) -> Result<()> {
+    let mut delay_ms = 1;
+    loop {
+        match save() {
+            Err(wasmkernel_sandbox::Error::Busy(reason))
+                if reason == "a command is running" && delay_ms <= 16 =>
+            {
+                *waits += 1;
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                delay_ms *= 2;
+            }
+            result => return result.map(|_| ()).map_err(Into::into),
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let set = PathBuf::from(args.next().ok_or("kernel set")?);
@@ -190,7 +213,8 @@ fn main() -> Result<()> {
     session.close()?;
     let parent = runtime.open("parent")?;
     check(&parent, "echo parent >/tmp/id", b"")?;
-    parent.save()?;
+    let mut save_waits = 0;
+    save_after_exit(|| parent.save(), &mut save_waits)?;
     let mut samples = Vec::new();
     for (warm, shell_us, [file, hash, compression], upload, download) in timings {
         let start = Instant::now();
@@ -202,13 +226,13 @@ fn main() -> Result<()> {
         let child = parent.fork("child")?;
         let handle = start.elapsed().as_micros();
         check(&child, "cat /tmp/id && echo child >/tmp/id", b"parent\n")?;
-        child.save()?;
+        save_after_exit(|| child.save(), &mut save_waits)?;
         let fork_commit = start.elapsed().as_micros();
         child.close()?;
         let start = Instant::now();
         let saved = runtime.open("child")?;
         check(&saved, "cat /tmp/id", b"child\n")?;
-        saved.save()?;
+        save_after_exit(|| saved.save(), &mut save_waits)?;
         let restore_commit = start.elapsed().as_micros();
         saved.close()?;
         runtime.delete_saved("child")?;
@@ -230,6 +254,40 @@ fn main() -> Result<()> {
     parent.close()?;
     runtime.shutdown();
     report["samples"] = json!(samples);
+    report["save_admission_waits"] = json!(save_waits);
     println!("{report}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasmkernel_sandbox::Error as PeerError;
+
+    #[test]
+    fn wait_for_job_dismissal_only_before_save_admission() {
+        let busy = || PeerError::Busy("a command is running".into());
+        let mut waits = 0;
+        let mut replies = [Err(busy()), Ok(100)].into_iter();
+        save_after_exit(|| replies.next().unwrap(), &mut waits).unwrap();
+        assert_eq!(waits, 1);
+        for err in [
+            PeerError::Busy("slot occupied".into()),
+            PeerError::Other("lost reply".into()),
+        ] {
+            let mut reply = Some(err);
+            assert!(save_after_exit(|| Err(reply.take().unwrap()), &mut waits).is_err());
+            assert_eq!(waits, 1);
+        }
+        let mut calls = 0;
+        assert!(save_after_exit(
+            || {
+                calls += 1;
+                Err(busy())
+            },
+            &mut waits
+        )
+        .is_err());
+        assert_eq!((calls, waits), (6, 6));
+    }
 }

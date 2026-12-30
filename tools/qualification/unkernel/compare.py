@@ -199,6 +199,11 @@ def validate(data, rounds, profile, hit, transfer_bytes=DEFAULT_TRANSFER_BYTES):
         raise ValueError("invalid benchmark samples")
     if profile is not None:
         validate_publications(data.get("publications"), rows)
+    else:
+        # One parent setup save, then a fork and a reopen save per round.
+        waits = data.get("save_admission_waits")
+        if type(waits) is not int or not 0 <= waits <= 5 * (1 + 2 * rounds):
+            raise ValueError("invalid reference save admission waits")
     return data
 
 
@@ -287,6 +292,8 @@ def summarize(runs, metrics=METRICS):
     rows = [row for run in runs for row in run["samples"]]
     latencies = {name: {f"p{p}": sorted(values)[math.ceil(len(rows) * p / 100) - 1]
                    for p in (50, 95, 99)} for name, values in zip(metrics, zip(*rows))}
+    if all("save_admission_waits" in run for run in runs):
+        latencies["save_admission_waits"] = sum(run["save_admission_waits"] for run in runs)
     if all("jit_activity" in run for run in runs):
         activity = {}
         for op in JIT_OPERATIONS:

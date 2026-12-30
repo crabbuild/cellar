@@ -267,7 +267,7 @@ jobs:
               failed=1
               continue
             fi
-            jq '{host,cpus,relative_to_wasmkernel,
+            jq '{host,cpus,relative_to_wasmkernel,save_admission_waits:.summary.wasmkernel.save_admission_waits,
                  publications:(.summary | del(.wasmkernel) | map_values(.publications))}' "$report"
             mv "$report" "$RUNNER_TEMP/paired-$count.json"
           done
@@ -426,6 +426,10 @@ jobs:
           name: unkernel-paired-shared-1mib
           path: ${{ runner.temp }}/paired-shared.json
           if-no-files-found: error
+      - name: Verify bounded save admission in the pinned comparison adapter
+        run: |
+          cd "$RUNNER_TEMP/paired-workload/wk"
+          cargo +1.98.1 test --locked --release -j1 -p wasmkernel-sandbox --example cellar_reference
       - name: Resume live processes in WasmKernel and Cellar
         run: |
           set -euo pipefail

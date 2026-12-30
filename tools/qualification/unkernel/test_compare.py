@@ -49,6 +49,7 @@ class Paired(unittest.TestCase):
                                 compile_us=100, publications=publications())
                 else:
                     self.assertEqual(args[5:], ["65553", "matched"])
+                    data["save_admission_waits"] = 0
                 return data
 
             with (patch.object(compare, "BASE_KERNEL", kernel_hash),
@@ -278,8 +279,17 @@ class Paired(unittest.TestCase):
                 validate({**data, **changes}, 1, "compute", False)
         with self.assertRaises(ValueError):
             validate(data, 1, "compute", True)
-        peer = dict(transfer_bytes=65553, samples=data["samples"])
+        peer = dict(transfer_bytes=65553, samples=data["samples"], save_admission_waits=0)
         self.assertEqual(validate(peer, 1, None, False)["samples"], data["samples"])
+
+    def test_reference_counts_only_bounded_save_admission_waits(self):
+        peer = dict(transfer_bytes=65553, samples=[[1] * len(METRICS)],
+                    seconds=1, cpu_seconds=1, peak_rss_bytes=10)
+        for count in (None, True, -1, 16, 1.0):
+            with self.assertRaisesRegex(ValueError, "save admission"):
+                validate(dict(peer, save_admission_waits=count), 1, None, False)
+        reports = [validate(dict(peer, save_admission_waits=n), 1, None, False) for n in (0, 15)]
+        self.assertEqual(summarize(reports)["save_admission_waits"], 15)
 
     def test_native_pair_alternates_matching_payloads_and_checks_each_driver(self):
         size = 1 << 20
@@ -300,6 +310,8 @@ class Paired(unittest.TestCase):
             if profile:
                 data.update(profile=profile, cache_hit=False, rewrite_hit=False,
                             compile_us=1, publications=publications())
+            else:
+                data["save_admission_waits"] = 0
             with self.assertRaisesRegex(ValueError, "transfer size"):
                 validate(data, 1, profile, False, size)
             for bad in (65553, True, float(size)):
