@@ -291,6 +291,43 @@ async fn wait_running(domain: &ExecutionDomain, owner: &FleetDiscoveryListener) 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn convergence_waits_for_the_last_boot_revision_even_in_reverse_order() -> Result<()> {
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let (catalog, mut cut) = setup(&domain, 2).await?;
+    let ca = issuer()?;
+    let mut peers = Vec::new();
+    let mut cuts = Vec::new();
+    for n in [1, 2] {
+        let socket = TcpListener::bind("127.0.0.1:0").await?;
+        let tls = options(&ca, socket.local_addr()?)?;
+        let (service, boot) = publish(&catalog, &mut cut, n, &tls).await?;
+        peers.push(Peer {
+            node: service.reservation.spec.node,
+            service_only: true,
+            process: service.process,
+            boot,
+            epoch: cut.revision(),
+            generation: std::num::NonZeroU64::MIN,
+        });
+        cuts.push(catalog.base_trust(None, TIMEOUT).await?);
+    }
+    peers.reverse();
+    let (tx, rx) = watch::channel((0, cuts[0].clone()));
+    let mut barrier = Box::pin(partition_tests::wait_for_publications(&rx, &peers));
+    ensure!(futures_util::poll!(barrier.as_mut()).is_pending());
+    tx.send_replace((0, cuts[1].clone()));
+    barrier.await?;
+    ensure!(rx.borrow().1.service_count == 2);
+    let (tx, stale) = watch::channel((0, cuts[0].clone()));
+    drop(tx);
+    ensure!(partition_tests::wait_for_publications(&stale, &peers)
+        .await
+        .is_err());
+    domain.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn staged_reservations_size_probes_without_publishing_members() -> Result<()> {
     let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
     let (catalog, mut cut) = setup(&domain, 2).await?;

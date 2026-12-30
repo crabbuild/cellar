@@ -165,6 +165,25 @@ impl Challenge {
     }
 }
 
+// Service epochs are the revisions that first published each boot. The
+// independent managed reader may still precede the final registration even
+// when every listener has verified its own publication. Never compare that
+// older cut with the final roster, or wait for a particular member count.
+pub(super) async fn wait_for_publications(
+    rx: &watch::Receiver<Trust>,
+    services: &[Peer],
+) -> Result<()> {
+    if let Some(revision) = services.iter().map(|peer| peer.epoch).max() {
+        let mut updates = rx.clone();
+        updates
+            .wait_for(|(_, cut)| cut.revision() >= revision)
+            .await
+            .map(drop)
+            .context("managed trust reader stopped before service publication")?;
+    }
+    Ok(())
+}
+
 pub(super) async fn converge(
     rx: &watch::Receiver<Trust>,
     observers: &[Monitor],
@@ -173,6 +192,12 @@ pub(super) async fn converge(
     services: &[Peer],
 ) -> Result<()> {
     let start = asyncrt::mono_ms();
+    asyncrt::timeout(
+        Duration::from_secs(180),
+        wait_for_publications(rx, services),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("managed reader missed service publication deadline"))??;
     loop {
         let (at, cut) = rx.borrow().clone();
         let count = cut.discovery_partitions.get();

@@ -24,6 +24,7 @@ PARTITION_POLICY = (
     "service_registration::invalid_startup_never_publishes_a_binding",
 )
 LIBRARY = (
+    "raft::discovery::service_owner_tests::convergence_waits_for_the_last_boot_revision_even_in_reverse_order",
     "raft::discovery::service_owner_tests::staged_reservations_size_probes_without_publishing_members",
     "raft::discovery::service_owner_tests::registered_service_gives_peers_one_poll_before_announcing",
     "raft::discovery::service_owner_tests::service_defunct_renews_the_exact_boot_and_rejects_stale_replay",
