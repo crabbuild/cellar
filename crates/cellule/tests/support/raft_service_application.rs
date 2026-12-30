@@ -249,7 +249,7 @@ async fn lost_heartbeat_reply_recovers_without_a_catalog_revision() -> Result<()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires explicit owned RustFS endpoint, bucket and isolated prefix"]
 async fn rustfs_lost_heartbeat_reply_recovers_without_a_catalog_revision() -> Result<()> {
-    let store = fault::Store::around(rustfs::outage_store("service-heartbeat", false)?);
+    let store = fault::Store::around(rustfs::outage_store("service-heartbeat-lost-reply", false)?);
     lost_reply(Fixture::with_store(store).await?).await
 }
 
@@ -352,7 +352,10 @@ async fn crashed_service_expires_and_a_late_commit_cannot_revive_it() -> Result<
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires explicit owned RustFS endpoint, bucket and isolated prefix"]
 async fn rustfs_crashed_service_expires_and_a_late_commit_cannot_revive_it() -> Result<()> {
-    let store = fault::Store::around(rustfs::outage_store("service-heartbeat", false)?);
+    let store = fault::Store::around(rustfs::outage_store(
+        "service-heartbeat-late-commit",
+        false,
+    )?);
     late_commit(Fixture::with_store(store).await?).await
 }
 
@@ -397,7 +400,10 @@ async fn replacement_rejects_the_interrupted_process_heartbeat() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires explicit owned RustFS endpoint, bucket and isolated prefix"]
 async fn rustfs_replacement_rejects_the_interrupted_process_heartbeat() -> Result<()> {
-    let store = fault::Store::around(rustfs::outage_store("service-heartbeat", false)?);
+    let store = fault::Store::around(rustfs::outage_store(
+        "service-heartbeat-replacement",
+        false,
+    )?);
     late_predecessor(Fixture::with_store(store).await?).await
 }
 
