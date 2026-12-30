@@ -415,7 +415,7 @@ jobs:
             workspaces::transfer::workspace_handoff \
             workspaces::sandbox::sandbox_sdk_end_to_end 2>&1 | tee "$RUNNER_TEMP/guest-recovery.log"
           grep -F 'test result: ok. 8 passed;' "$RUNNER_TEMP/guest-recovery.log"
-      - name: Read an immutable input directory with a Rust Preview 1 command
+      - name: Exercise read-only inputs and disposable scratch with Rust Preview 1 commands
         shell: bash
         run: |
           set -euo pipefail
@@ -426,6 +426,12 @@ jobs:
             --example unkernel-wasi -- tools/qualification/unkernel/unkernel.wasm \
             --inputs "$RUNNER_TEMP/inputs.wasm" | tee "$RUNNER_TEMP/wasi-inputs.json"
           jq -e '. == {"exit":0,"stderr":"","stdout":"b25lAHR3bwo="}' "$RUNNER_TEMP/wasi-inputs.json"
+          rustc --edition 2021 --target wasm32-wasip1 -O -C strip=symbols \
+            examples/native-unkernel/wasi_scratch.rs -o "$RUNNER_TEMP/scratch.wasm"
+          cargo run --release --locked -j2 -p cellar-container --features unkernel-wasmtime \
+            --example unkernel-wasi -- tools/qualification/unkernel/unkernel.wasm \
+            --scratch "$RUNNER_TEMP/scratch.wasm" | tee "$RUNNER_TEMP/wasi-scratch.json"
+          jq -e '. == {"exit":0,"stderr":"","stdout":"b25lAHR3bwo="}' "$RUNNER_TEMP/wasi-scratch.json"
       - name: Compare portable, serial, compute and JIT kernel compilation across process restarts
         run: |
           python3 tools/qualification/unkernel/codegen.py --scratch "$(mktemp -d)" > "$RUNNER_TEMP/codegen.json"

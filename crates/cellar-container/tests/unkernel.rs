@@ -861,6 +861,50 @@ impl Cell for Root {
                     ensure!(session.running_snapshot(&context)?);
                 }
                 #[cfg(feature = "unkernel-wasmtime")]
+                "wasi-scratch" => {
+                    use cellar_container::unkernel::WasiProgram;
+                    let approved = cellar::asyncrt::try_blocking(|| {
+                        WasiProgram::compile_with_scratch(&wasi_command::scratch())
+                    })?
+                    .await??;
+                    ensure!(self
+                        .0
+                        .run_wasi(&context, &approved, ["test"], vec![])
+                        .await
+                        .is_err());
+                    ensure!(self
+                        .0
+                        .run_wasi_with_inputs(
+                            &context,
+                            &approved,
+                            ["test"],
+                            vec![],
+                            [("a".into(), bytes::Bytes::new())]
+                        )
+                        .await
+                        .is_err());
+                    for limit in [0, (8 << 20) + 1] {
+                        ensure!(self
+                            .0
+                            .run_wasi_with_scratch(&context, &approved, ["test"], vec![], [], limit)
+                            .await
+                            .is_err());
+                    }
+                    for _ in 0..2 {
+                        let out = self
+                            .0
+                            .run_wasi_with_scratch(&context, &approved, ["test"], vec![], [], 4)
+                            .await?;
+                        ensure!(
+                            out.exit_code == 0
+                                && out.stdout == [1, 0, 255, 10]
+                                && out.stderr.is_empty(),
+                            "{out:?}"
+                        );
+                        ensure!(self.0.active_guests() == 0);
+                    }
+                }
+                #[cfg(feature = "unkernel-wasmtime")]
                 "wasi-input" => {
                     use cellar_container::unkernel::WasiProgram;
                     let approved = cellar::asyncrt::try_blocking(|| {
@@ -1471,7 +1515,14 @@ async fn wasi_reads_only_explicit_inputs_through_linux() -> Result<()> {
     )?;
     let image = Arc::new(cellar_container::unkernel::Image::compile(&kernel)?);
     let config = Config::wasmtime("Counter", image, Ownership::LocalChecksAndExpiry)?;
-    exercise(&tempfile::tempdir()?, config, 1, 120, &[("wasi-input", 0)]).await
+    exercise(
+        &tempfile::tempdir()?,
+        config,
+        1,
+        120,
+        &[("wasi-input", 0), ("wasi-scratch", 0)],
+    )
+    .await
 }
 
 async fn exercise(

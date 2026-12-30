@@ -7,6 +7,7 @@ mod directory;
 mod files;
 mod protocol;
 mod runtime;
+mod scratch;
 mod threads;
 pub use runtime::WasiProgram;
 
@@ -39,11 +40,42 @@ impl Unkernel {
         inputs: impl IntoIterator<Item = (String, bytes::Bytes)>,
     ) -> Result<ExecOutput> {
         ensure!(
-            program.allows_inputs,
+            program.access == runtime::Access::Inputs,
             "WASI command was not approved for inputs"
         );
         let mut invocation = program.clone();
         invocation.inputs = Some(super::Input::new(inputs)?);
+        self.run_wasi(context, &invocation, args, stdin).await
+    }
+
+    /// Run a program approved with `WasiProgram::compile_with_scratch` in a
+    /// fresh Linux guest. Grant a private writable /tmp with a logical size
+    /// budget of 1 byte to 8 MiB and up to 128 live entries. Open files keep
+    /// their charge after removal. An empty input list omits /mnt/input.
+    /// Nothing under /tmp survives this call. Return results through stdout.
+    pub async fn run_wasi_with_scratch(
+        &self,
+        context: &Context,
+        program: &WasiProgram,
+        args: impl IntoIterator<Item = impl Into<String>>,
+        stdin: impl Into<Vec<u8>>,
+        inputs: impl IntoIterator<Item = (String, bytes::Bytes)>,
+        scratch_bytes: usize,
+    ) -> Result<ExecOutput> {
+        ensure!(
+            program.access == runtime::Access::Scratch,
+            "WASI command was not approved for scratch"
+        );
+        ensure!(
+            (1..=8 << 20).contains(&scratch_bytes),
+            "invalid WASI scratch budget"
+        );
+        let mut invocation = program.clone();
+        let mut inputs = inputs.into_iter().peekable();
+        if inputs.peek().is_some() {
+            invocation.inputs = Some(super::Input::new(inputs)?);
+        }
+        invocation.scratch_bytes = Some(scratch_bytes as u64);
         self.run_wasi(context, &invocation, args, stdin).await
     }
 
@@ -59,10 +91,7 @@ impl Unkernel {
         args: impl IntoIterator<Item = impl Into<String>>,
         stdin: impl Into<Vec<u8>>,
     ) -> Result<ExecOutput> {
-        ensure!(
-            program.allows_inputs == program.inputs.is_some(),
-            "WASI input commands require a per-run grant"
-        );
+        program.check_grant()?;
         let image = self
             .host
             .config

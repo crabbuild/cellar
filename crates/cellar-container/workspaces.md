@@ -155,11 +155,11 @@ async fn read(compute: &Unkernel, ctx: &Context, program: &WasiProgram) -> anyho
 }
 ```
 
-The [file imports](unkernel/wasm/wasi/files.rs) cover preopen discovery,
-directory enumeration, nested read-only opens, read, path and descriptor metadata,
-seek, tell and close. Directory cookies refer to the immutable grant. A subdirectory
-can only pass down its inherited rights. Writes, arbitrary Linux paths and sockets
-are unavailable.
+The [file imports](unkernel/wasm/wasi/files/mod.rs) allow directory listing,
+metadata, read, seek, tell and close. Subdirectories inherit bounded rights.
+For a fresh writable `/tmp`, use [compile_with_scratch and run_wasi_with_scratch](../../examples/native-unkernel/wasi.md).
+Each run can grant up to 8 MiB and 128 scratch entries. Inputs stay immutable.
+Neither profile grants arbitrary Linux paths, host files or sockets.
 
 For compute commands, `WasiProgram::compile_threaded` links `wasi.thread-spawn`
 and Preview 1 `proc_exit`. Up to three children share at most 4 MiB of fresh

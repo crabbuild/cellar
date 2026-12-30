@@ -54,6 +54,51 @@ async fn offer_with_root(
 }
 
 #[tokio::test]
+async fn scratch_opens_only_the_validated_name_and_checks_quota_before_dispatch() -> Result<()> {
+    let wasm = fixture::scratch();
+    assert!(WasiProgram::compile(&wasm).is_err());
+    assert!(WasiProgram::compile_with_inputs(&wasm).is_err());
+    let mut program = WasiProgram::compile_with_scratch(&wasm)?;
+    assert!(program.check_grant().is_err());
+    program.scratch_bytes = Some(4);
+    let (host, mut guest) = tokio::io::duplex(128);
+    let peer = async {
+        offer_with_root(&mut guest, &wasm, false, true).await?;
+        assert_eq!(read(&mut guest, 28).await?, b"\x03\0\0\0/tmp/kw-work");
+        send(&mut guest, 2, &[0; 4]).await?;
+        assert_eq!(
+            read(&mut guest, 25).await?,
+            b"\x03\0\0\0\xc2\0\x02\0/tmp/kw-work/x"
+        );
+        send(&mut guest, 2, &[0, 0, 0, 0, 4, 0, 0, 0]).await?;
+        for offset in [1u64 << 30, 0] {
+            let req = read(&mut guest, 20).await?;
+            assert_eq!(&req[..8], &[4, 0, 0, 0, 0, 0, 0, 0]);
+            assert_eq!(req[8..], offset.to_le_bytes());
+            let mut response = vec![0; 4];
+            response.extend(offset.to_le_bytes());
+            send(&mut guest, 2, &response).await?;
+        }
+        assert_eq!(read(&mut guest, 18).await?, [4, 0, 0, 0, 1, 0, 255, 10]);
+        send(&mut guest, 2, &[0, 0, 0, 0, 4, 0, 0, 0]).await?;
+        assert_eq!(
+            read(&mut guest, 20).await?,
+            [4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        send(&mut guest, 2, &[0; 12]).await?;
+        assert_eq!(read(&mut guest, 16).await?, [4, 0, 0, 0, 4, 0, 0, 0]);
+        send(&mut guest, 2, &[0, 0, 0, 0, 1, 0, 255, 10]).await?;
+        assert_eq!(read(&mut guest, 18).await?, [1, 0, 0, 0, 1, 0, 255, 10]);
+        send(&mut guest, 2, &[0, 0, 0, 0, 4, 0, 0, 0]).await?;
+        assert_eq!(read(&mut guest, 3).await?, [0; 4]);
+        Ok::<_, anyhow::Error>(())
+    };
+    let (status, ()) = futures_util::future::try_join(program.serve(host), peer).await?;
+    assert_eq!(status, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn wasi_input_requests_use_only_approved_linux_descriptors() -> Result<()> {
     let bytes = fixture::input();
     assert!(WasiProgram::compile(&bytes).is_err());
