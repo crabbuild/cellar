@@ -1,6 +1,7 @@
 // Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Send one public, non-sensitive HTTP request through a cell's private gateway.
+#![recursion_limit = "256"]
 
 mod host;
 

@@ -2,6 +2,8 @@
 
 //! Hold each admitted Linux guest until its entire wave has attempted boot.
 //! This makes the number of refusals independent of request scheduling.
+#![recursion_limit = "256"]
+
 mod host;
 
 use anyhow::{ensure, Context as _, Result};

@@ -2,7 +2,9 @@
 
 //! Opt-in Linux namespace launcher for IsolatedWorker. Install next to
 //! the trusted unkernel-worker binary. The parent still owns supervision.
+#![recursion_limit = "256"]
 #![allow(clippy::disallowed_methods)] // CLI process setup and namespace checks.
+
 mod host;
 
 use anyhow::{ensure, Context as _, Result};
