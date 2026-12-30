@@ -83,6 +83,45 @@ impl Run {
         self.ready.load(Ordering::Acquire) && !self.stop.is_cancelled() && self.live()
     }
 
+    // Only private jobs and workspaces can use this path. Job::prepare has
+    // validated all destinations and the aggregate input size before boot.
+    // Bind the event and serialize writes just as Session::execute does.
+    pub(super) async fn stage_file(
+        &self,
+        session: &crate::Session,
+        context: &cellar::sdk::Context,
+        path: &str,
+        bytes: &[u8],
+    ) -> Result<()> {
+        match &self.driver {
+            #[cfg(feature = "unkernel")]
+            Driver::Node(_) => {
+                use base64::{engine::general_purpose::STANDARD, Engine as _};
+                let mut input = serde_json::json!({"path":path, "mode":0o600});
+                input["data"] = Value::String(STANDARD.encode(bytes));
+                session
+                    .execute(context, Operation::WriteFile, input, &super::job::LIMITS)
+                    .await?;
+            }
+            #[cfg(feature = "unkernel-wasmtime")]
+            Driver::Wasmtime(vm) => {
+                let candidate = context.container_provider_authority()?;
+                let authority = session.authority.get_or_init(|| candidate);
+                authority.check(context)?;
+                let _control = session.control.lock().await;
+                authority.before_effect(context).await?;
+                anyhow::ensure!(self.running(), crate::Validation);
+                vm.check_cpu()?;
+                let guard = self.stop.clone().drop_guard();
+                vm.write_file(path, bytes).await?;
+                vm.check_cpu()?;
+                authority.check(context)?;
+                guard.disarm();
+            }
+        }
+        Ok(())
+    }
+
     pub async fn start(&self, input: Value) -> Result<()> {
         let guard = self.stop.clone().drop_guard();
         self.call(Operation::Start, 0, input, 0).await?;

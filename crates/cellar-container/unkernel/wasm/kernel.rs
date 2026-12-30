@@ -2,7 +2,7 @@
 
 //! Each parked Linux task owns a Wasmtime async call and its own Store.
 //! Each virtual CPU polls one Linux task at a time on its own domain worker.
-use super::{host::Host, vsock::Bus};
+use super::{host::Host, jit, vsock::Bus};
 use anyhow::{ensure, Context as _, Result};
 use sha2::{Digest, Sha256};
 use std::{
@@ -59,6 +59,7 @@ pub struct Image {
     digest: &'static str,
     hardware_checkpoints: bool,
     profile: Profile,
+    jit: Option<Arc<jit::Settings>>,
 }
 
 impl Image {
@@ -123,6 +124,23 @@ impl Image {
     /// the same reduced debug metadata as [`Self::compile_cached_serial`].
     pub fn compile_cached_compute(bytes: &[u8], directory: &std::path::Path) -> Result<Self> {
         Self::load(bytes, Some(directory), 1, Profile::Compute)
+    }
+
+    /// Experimental kwemu acceleration for trusted single-CPU computations.
+    /// Each VM can request 1–512 block compilations in total. Remaining
+    /// blocks run in the interpreter. Budget host memory for generated code.
+    /// The engine has no disk cache so guest code cannot populate it.
+    /// A checkpoint scans RAM and never includes compiled code.
+    pub fn compile_jit(bytes: &[u8], max_blocks: u32) -> Result<Self> {
+        let settings = jit::Settings::new(max_blocks)?;
+        let mut image = Self::load(bytes, None, 1, Profile::Compute)?;
+        image.jit = Some(Arc::new(settings));
+        Ok(image)
+    }
+
+    /// Cumulative block activity across all guests using this image.
+    pub fn guest_jit_stats(&self) -> Option<jit::GuestJitStats> {
+        self.jit.as_ref().map(|settings| settings.stats())
     }
 
     /// Number of virtual CPUs required by this image.
@@ -428,6 +446,7 @@ impl Image {
             digest: expected,
             hardware_checkpoints: false,
             profile,
+            jit: None,
             cache_hit: cache.is_some_and(|c| c.cache_hits() > 0),
         })
     }
@@ -735,10 +754,17 @@ impl Image {
                 c.data().lock().unwrap().dropped.push(task);
             },
         )?;
+        let jit = self
+            .jit
+            .as_ref()
+            .map(|settings| jit::link(&mut linker, memory.clone(), settings.clone()))
+            .transpose()?;
+        let resume_jit = jit.clone();
         linker.func_wrap_async(
             "unkernel",
             "wasm_switch_to",
             move |mut c: Caller<'_, Shared>, (prev, next, new, dead): (i64, i64, i32, i32)| {
+                let resume_jit = resume_jit.clone();
                 Box::new(async move {
                     let globals = c.data().registers;
                     let mut regs = [Val::I64(0); 4];
@@ -772,12 +798,23 @@ impl Image {
                     for (global, value) in globals.iter().flatten().zip(regs) {
                         global.set(&mut c, value)?;
                     }
+                    if let Some(vm) = resume_jit {
+                        vm.refresh(&mut c)?;
+                    }
                     Ok::<_, wasmtime::Error>(prev)
                 })
             },
         )?;
         for imp in self.kernel.imports() {
             let name = imp.name();
+            if jit.is_some()
+                && matches!(
+                    name,
+                    "kw_host_jit_caps" | "kw_host_jit_compile" | "kw_host_jit_free"
+                )
+            {
+                continue;
+            }
             if matches!(
                 name,
                 "wasm_switch_to"
@@ -928,16 +965,26 @@ struct State {
 
 // Global handles belong to their Store. Only the CPU state and register
 // values cross a Linux task switch, never handles from a different task.
-struct Shared {
+pub(super) struct Shared {
     cpu: Arc<Mutex<State>>,
     registers: [Option<wasmtime::Global>; 4],
+    pub(super) slots: jit::Slots,
 }
 
 impl Shared {
+    pub(super) fn check_execution(&self) -> wasmtime::Result<()> {
+        let mut state = self.lock().unwrap();
+        if state.host.stop.is_cancelled() || state.host.check_cpu().is_err() {
+            return Err(wasmtime::format_err!("guest execution stopped"));
+        }
+        Ok(())
+    }
+
     fn new(cpu: Arc<Mutex<State>>) -> Self {
         Self {
             cpu,
             registers: [None; 4],
+            slots: jit::Slots::default(),
         }
     }
 

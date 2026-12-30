@@ -27,6 +27,7 @@ struct Comparison {
     runtime: Arc<Unkernel>,
     adapter: Adapter,
     rounds: usize,
+    native_files: bool,
     progress: Arc<Mutex<(usize, &'static str)>>,
 }
 
@@ -62,6 +63,7 @@ impl Cell for Comparison {
                 "max_bytes":64
             });
             let mut warm = Vec::new();
+            let mut transfers = Vec::new();
             for round in 1..=self.rounds {
                 progress(round, "warm uname");
                 let start = cellar::asyncrt::instant();
@@ -89,6 +91,10 @@ impl Cell for Comparison {
                         "failed {script}: {out}"
                     );
                 }
+                warm.push((uname, shell, times));
+                if self.native_files {
+                    continue;
+                }
                 // One byte pattern per round catches stale files, truncation
                 // and text conversion. Include the public adapter's codec.
                 let payload: Vec<u8> = (0..65553).map(|i| (i ^ round) as u8).collect();
@@ -106,10 +112,35 @@ impl Cell for Comparison {
                 let data = STANDARD.decode(result.as_str().context("missing downloaded file")?)?;
                 let download = start.elapsed().as_micros();
                 ensure!(data == payload, "binary transfer mismatch");
-                warm.push((uname, shell, times, upload, download));
+                transfers.push((upload, download));
             }
             progress(0, "destroy warm guest");
             call(Operation::Destroy, json!({})).await?;
+            if self.native_files {
+                // Use a private session only for the byte API. Keep one VM
+                // resident at a time. The extra boot counts in process totals.
+                let live = self
+                    .runtime
+                    .sandbox(&ctx, "transfer")
+                    .await?
+                    .session(Duration::from_secs(10))
+                    .await?;
+                for round in 1..=self.rounds {
+                    let payload: Vec<u8> = (0..65553).map(|i| (i ^ round) as u8).collect();
+                    progress(round, "native upload");
+                    let start = cellar::asyncrt::instant();
+                    live.write_file(&ctx, "/tmp/transfer", &payload).await?;
+                    let upload = start.elapsed().as_micros();
+                    progress(round, "native download");
+                    let start = cellar::asyncrt::instant();
+                    let data = live.read_file(&ctx, "/tmp/transfer", payload.len()).await?;
+                    let download = start.elapsed().as_micros();
+                    ensure!(data == payload, "native transfer mismatch");
+                    transfers.push((upload, download));
+                }
+                live.abort().await?;
+            }
+            ensure!(transfers.len() == warm.len());
             progress(0, "prepare template");
             let template = self.runtime.prepare(&ctx, Job::new(["true"])).await?;
             let shell = |script| Job::new(["sh", "-ec", script]);
@@ -118,7 +149,9 @@ impl Cell for Comparison {
             progress(0, "initialize parent");
             check(parent.run(&ctx, shell("echo parent >/tmp/id")).await?, b"")?;
             let mut samples = Vec::new();
-            for (warm_us, shell_us, [file, hash, compression], upload, download) in warm {
+            for ((warm_us, shell_us, [file, hash, compression]), (upload, download)) in
+                warm.into_iter().zip(transfers)
+            {
                 let round = samples.len() + 1;
                 progress(round, "restore prepared guest");
                 let start = cellar::asyncrt::instant();
@@ -195,7 +228,8 @@ fn main() -> Result<()> {
     ensure!(args.next().is_none(), "unexpected arguments");
     let start = std::time::Instant::now();
     let image = match profile.as_deref() {
-        Some("compute") if cpus == 1 => Image::compile_cached_compute(&kernel, &cache)?,
+        Some("compute" | "native") if cpus == 1 => Image::compile_cached_compute(&kernel, &cache)?,
+        Some("jit") if cpus == 1 => Image::compile_jit(&kernel, 256)?,
         Some("serial") => Image::compile_cached_serial(&kernel, &cache, cpus)?,
         None | Some("portable") => Image::compile_cached_with_cpus(&kernel, &cache, cpus)?,
         _ => anyhow::bail!("unknown compiler profile"),
@@ -203,7 +237,9 @@ fn main() -> Result<()> {
     let compile_us = start.elapsed().as_micros();
     let cache_hit = image.cache_hit();
     let rewrite_hit = image.rewrite_cache_hit();
-    let config = Config::wasmtime(CLASS, Arc::new(image), Ownership::LocalChecksAndExpiry)?
+    let image = Arc::new(image);
+    let native_files = profile.as_deref() == Some("native");
+    let config = Config::wasmtime(CLASS, image.clone(), Ownership::LocalChecksAndExpiry)?
         .limits(2, 256, Duration::from_secs(300))?
         .checkpoint_key([42; 32]);
     let runtime = Arc::new(Unkernel::new(config));
@@ -219,6 +255,7 @@ fn main() -> Result<()> {
                     runtime: runtime.clone(),
                     adapter: Adapter::new(runtime.clone()),
                     rounds,
+                    native_files,
                     progress: current.clone(),
                 })
             })
@@ -232,8 +269,17 @@ fn main() -> Result<()> {
             })
         })?;
     let result = if let Some(profile) = profile {
-        json!({"profile":profile, "compile_us":compile_us, "cache_hit":cache_hit,
-               "rewrite_hit":rewrite_hit, "samples":result})
+        let mut report = json!({"profile":profile, "compile_us":compile_us, "cache_hit":cache_hit,
+               "rewrite_hit":rewrite_hit, "samples":result});
+        if let Some(stats) = image.guest_jit_stats() {
+            ensure!(
+                stats.installed > 0 && stats.rejected == 0,
+                "guest JIT: {stats:?}"
+            );
+            report["jit"] = json!({"installed":stats.installed, "exhausted":stats.exhausted,
+                "rejected":stats.rejected, "source_bytes":stats.source_bytes});
+        }
+        report
     } else {
         result
     };
