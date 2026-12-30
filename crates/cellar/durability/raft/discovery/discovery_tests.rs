@@ -496,8 +496,10 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
                         timeout,
                     )
                     .await,
-                Err(crate::raft::fleet_catalog::FleetCatalogError::Conflict)
+                Err(crate::raft::fleet_catalog::FleetCatalogError::Refused(reason))
+                    if reason.contains("Another node already has")
             ));
+            assert_eq!(other.read(timeout).await?.revision(), cut.revision());
         }
         auth = Some(
             host.bind_boot(

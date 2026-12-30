@@ -948,7 +948,7 @@ async fn replace_after_removal(
         ));
         ensure!(matches!(
             catalog.register_node(&cut, &req, &duplicate, TIMEOUT).await,
-            Err(FleetCatalogError::Conflict)
+            Err(FleetCatalogError::Refused(reason)) if reason.contains("Another node already has")
         ));
     }
     ensure!(catalog.read(TIMEOUT).await?.revision() == cut.revision());
