@@ -193,6 +193,10 @@ pub(crate) async fn discovery_metrics(
     );
     metric("rejected_frames_total", "counter", page.rejected_frames);
     metric("dropped_frames_total", "counter", page.dropped_frames);
+    metric("feed_requests_total", "counter", page.feed_requests);
+    metric("feed_replies_total", "counter", page.feed_replies);
+    metric("renewal_samples_total", "counter", page.renewal_samples);
+    metric("backoff", "gauge", u64::from(page.backoff_reason.is_some()));
     Ok((
         [(
             axum::http::header::CONTENT_TYPE,

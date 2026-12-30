@@ -737,6 +737,18 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
     assert!(probe.propose_refresh());
     let page = probe.page(None, 1)?.unwrap();
     assert_eq!((page.proposed_refreshes, page.suppressed_refreshes), (2, 1));
+    probe.feed_request(false);
+    probe.feed_request(true);
+    probe.feed_reply();
+    probe.backoff(Some("dial_timeout"));
+    let page = probe.page(None, 1)?.unwrap();
+    assert_eq!(page.backoff_reason.as_deref(), Some("dial_timeout"));
+    assert_eq!(page.renewal_samples, 1);
+    assert_eq!((page.feed_requests, page.feed_replies), (2, 1));
+    probe.phase("renewing");
+    let page = probe.page(None, 1)?.unwrap();
+    assert_eq!(page.backoff_reason, None);
+    assert_eq!((page.feed_requests, page.feed_replies), (2, 1));
     assert!(probe
         .set_mode(RaftDiscoveryMode::TargetedOnly)
         .await
@@ -1535,6 +1547,15 @@ pub(super) async fn converge(
             "loopback: min peers {minimum}, directed observations {edges}, recent inbound {recent}, current trust {current}, failed {failed}, dropped {dropped}, rejected {rejected}, renewals {renewals}"
         );
         if renewals > 0 {
+            if let Some(i) = samples.iter().position(|s| s.0 == minimum && s.5 > 0) {
+                if let Some(page) = observers[i].page(None, 1)? {
+                    eprintln!(
+                        "renewed observer: generation {}, trust {} ms, backoff {:?}, feed requests {}, supplemental {}, replies {}, dropped {}",
+                        page.generation, page.trust_age_ms, page.backoff_reason, page.feed_requests,
+                        page.renewal_samples, page.feed_replies, page.dropped_frames
+                    );
+                }
+            }
             let mut causes = std::collections::BTreeMap::new();
             for monitor in observers {
                 let (count, cause) = monitor.loopback_renewals();
@@ -1866,11 +1887,15 @@ fn local_pressure_slows_gossip_without_extending_probe_deadlines() {
     pressure.slow_transfer(0, 249);
     assert!(!pressure.shedding(999, 0, Some(875)));
     assert!(pressure.shedding(1000, 0, None));
+    assert_eq!(pressure.reason(), Some("trust_age"));
     assert!(pressure.shedding(5999, 5999, None));
     assert!(!pressure.shedding(6000, 6000, None));
+    assert_eq!(pressure.reason(), None);
     pressure.slow_transfer(6000, 6250);
     assert!(pressure.shedding(6250, 6250, None));
+    assert_eq!(pressure.reason(), Some("slow_transfer"));
     assert!(pressure.shedding(11000, 11000, Some(10875)));
+    assert_eq!(pressure.reason(), Some("timer_lag"));
     assert!(pressure.shedding(11250, 11250, None));
     assert!(!pressure.shedding(16000, 16000, None));
 

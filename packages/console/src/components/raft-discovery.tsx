@@ -137,6 +137,17 @@ export function RaftDiscoveryPanel({ fleet }: { fleet: string }) {
               failed connections · {page.rejected_frames} rejected frames ·{" "}
               {page.dropped_frames} dropped frames
             </p>
+            <p className="text-sm text-muted-foreground">
+              Roster since startup · {page.feed_requests} requests (
+              {page.renewal_samples} supplemental) · {page.feed_replies}{" "}
+              accepted replies
+            </p>
+            {page.backoff_reason && page.fresh && !expired && (
+              <p className="text-sm">
+                Local gossip backoff ·{" "}
+                {page.backoff_reason.replaceAll("_", " ")}
+              </p>
+            )}
             {page.last_renewal && (
               <p className="text-sm">
                 Last renewal · {page.last_renewal.replaceAll("_", " ")}

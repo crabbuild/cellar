@@ -70,6 +70,14 @@ pub struct RaftDiscoveryPage {
     pub failed_connections: u64,
     pub connection_failures: RaftDiscoveryConnectionFailures,
     pub dropped_frames: u64,
+    /// Announcements admitted to the dial pool, including supplemental samples.
+    pub feed_requests: u64,
+    /// Subset of feed_requests sent by a renewed owner during catch-up.
+    pub renewal_samples: u64,
+    /// Matched, authenticated Feed replies accepted by Foca on the original dial.
+    pub feed_replies: u64,
+    /// Current local traffic backoff. No peer or credential identifiers.
+    pub backoff_reason: Option<String>,
     pub renewals: u64,
     /// Successful automatic replacements, excluding operator resumes and credential changes.
     pub automatic_renewals: u64,
@@ -165,6 +173,10 @@ struct State {
     rejected: u64,
     failures: RaftDiscoveryConnectionFailures,
     dropped: u64,
+    feed_requests: u64,
+    renewal_samples: u64,
+    feed_replies: u64,
+    backoff_reason: Option<&'static str>,
     renewals: u64,
     automatic_renewals: u64,
     last_renewal: Option<Renewal>,
@@ -331,6 +343,7 @@ impl Monitor {
         let mut s = self.0.lock();
         s.phase = phase;
         if matches!(phase, "renewing" | "stopped" | "revoked" | "suspended") {
+            s.backoff_reason = None;
             s.observed.clear();
             s.suspects.clear();
             s.last = None;
@@ -433,6 +446,23 @@ impl Monitor {
         s.dropped = s.dropped.saturating_add(1);
     }
 
+    pub(super) fn feed_request(&self, supplemental: bool) {
+        let mut s = self.0.lock();
+        s.feed_requests = s.feed_requests.saturating_add(1);
+        if supplemental {
+            s.renewal_samples = s.renewal_samples.saturating_add(1);
+        }
+    }
+
+    pub(super) fn feed_reply(&self) {
+        let mut s = self.0.lock();
+        s.feed_replies = s.feed_replies.saturating_add(1);
+    }
+
+    pub(super) fn backoff(&self, reason: Option<&'static str>) {
+        self.0.lock().backoff_reason = reason;
+    }
+
     pub(crate) fn page(
         &self,
         cursor: Option<&str>,
@@ -486,6 +516,10 @@ impl Monitor {
             failed_connections: s.failures.total(),
             connection_failures: s.failures,
             dropped_frames: s.dropped,
+            feed_requests: s.feed_requests,
+            renewal_samples: s.renewal_samples,
+            feed_replies: s.feed_replies,
+            backoff_reason: s.backoff_reason.map(str::to_owned),
             renewals: s.renewals,
             automatic_renewals: s.automatic_renewals,
             last_renewal: s.last_renewal.map(|cause| cause.to_string()),

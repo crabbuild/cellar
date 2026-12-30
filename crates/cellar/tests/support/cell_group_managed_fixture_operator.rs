@@ -962,6 +962,7 @@ pub async fn discovery(
             "eligible_peers 3",
             "renewals_total 1",
             "automatic_renewals_total 0",
+            "renewal_samples_total 0",
             "recent_exchange 1",
         ] {
             ensure!(metrics
@@ -977,6 +978,11 @@ pub async fn discovery(
                 .parse()?)
         };
         ensure!(count("proposed_refreshes")? > 0);
+        ensure!(count("feed_requests")? >= count("feed_replies")?);
+        ensure!(metrics.lines().any(|row| matches!(
+            row,
+            "cellar_raft_discovery_backoff 0" | "cellar_raft_discovery_backoff 1"
+        )));
         let mut sample_total = 0u64;
         let mut scrape_total = 0u64;
         for key in [

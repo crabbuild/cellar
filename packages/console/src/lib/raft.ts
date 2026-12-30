@@ -367,6 +367,10 @@ export type RaftDiscovery = {
     outbound_timeouts: number
   }
   dropped_frames: number
+  feed_requests: number
+  renewal_samples: number
+  feed_replies: number
+  backoff_reason: string | null
   renewals: number
   automatic_renewals: number
   last_renewal: string | null

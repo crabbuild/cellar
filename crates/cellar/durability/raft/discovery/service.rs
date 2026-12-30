@@ -258,26 +258,34 @@ impl Rejoin {
 #[derive(Default)]
 pub(super) struct Pressure {
     until: u64,
+    reason: Option<&'static str>,
 }
 
 impl Pressure {
-    pub(super) fn congested(&mut self, now: u64) {
+    fn congested(&mut self, now: u64, reason: &'static str) {
         self.until = self.until.max(now.saturating_add(5000));
+        self.reason = Some(reason);
     }
 
     pub(super) fn slow_transfer(&mut self, started: u64, finished: u64) {
         if finished.saturating_sub(started) >= 250 {
-            self.congested(finished);
+            self.congested(finished, "slow_transfer");
         }
     }
 
     pub(super) fn shedding(&mut self, now: u64, checked: u64, due: Option<u64>) -> bool {
-        if now.saturating_sub(checked) >= 1000
-            || due.is_some_and(|at| now.saturating_sub(at) >= 125)
-        {
-            self.congested(now);
+        if now.saturating_sub(checked) >= 1000 {
+            self.congested(now, "trust_age");
+        } else if due.is_some_and(|at| now.saturating_sub(at) >= 125) {
+            self.congested(now, "timer_lag");
+        } else if now >= self.until {
+            self.reason = None;
         }
-        now < self.until
+        self.reason.is_some()
+    }
+
+    pub(super) fn reason(&self) -> Option<&'static str> {
+        self.reason
     }
 }
 
@@ -372,6 +380,7 @@ impl Service {
         let started_large = large;
         let mut pressure = Pressure::default();
         let mut shedding = false;
+        let mut reported = None;
         let config = discovery_config(large, started_large, shedding)?;
         let mut owner = Foca::with_custom_broadcast(
             own,
@@ -517,6 +526,10 @@ impl Service {
             anyhow::ensure!(now.saturating_sub(checked) < 5000, Renewal::TrustExpired);
             let next_large = destinations.len() > 64;
             let next_shedding = pressure.shedding(now, checked, timers.peek().map(|t| t.0 .0));
+            if pressure.reason() != reported {
+                reported = pressure.reason();
+                self.monitor.backoff(reported);
+            }
             if (large, shedding) != (next_large, next_shedding) {
                 large = next_large;
                 shedding = next_shedding;
@@ -653,7 +666,7 @@ impl Service {
                     || roster.lookup(target.node) != Some(target)
                 {
                     if full {
-                        pressure.congested(now);
+                        pressure.congested(now, "dial_slots");
                     }
                     self.monitor.dropped();
                     continue;
@@ -665,7 +678,12 @@ impl Service {
                     .decode_header(&mut packet.as_ref())
                     .ok()
                     .filter(|h| h.src == own && h.dst == target)
-                    .and_then(|h| Expected::for_request(&h));
+                    .and_then(|h| {
+                        if matches!(h.message, foca::Message::Announce) {
+                            self.monitor.feed_request(sample);
+                        }
+                        Expected::for_request(&h)
+                    });
                 tokens -= bytes;
                 let send = self.options.send(*ad, name.clone(), scope, packet);
                 let (send, cancel) =
@@ -708,7 +726,7 @@ impl Service {
                     let Ok(result) = result else { continue };
                     let Ok(Ok(reply)) = result else {
                         if result.is_err() {
-                            pressure.congested(asyncrt::mono_ms());
+                            pressure.congested(asyncrt::mono_ms(), "dial_timeout");
                         }
                         self.monitor.failed(observation::Direction::Outbound, result.is_err());
                         tracing::debug!("discovery send failed");
@@ -768,6 +786,8 @@ impl Service {
                 if let Err(error) = owner.handle_data(&packet, &mut rt) {
                     self.monitor.rejected();
                     tracing::debug!(%error, "discovery reply refused");
+                } else if matches!(header.message, foca::Message::Feed) {
+                    self.monitor.feed_reply();
                 }
                 continue;
             };

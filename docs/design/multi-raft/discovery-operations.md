@@ -226,8 +226,8 @@ a `MetadataRead` grant. Use the job name `cellar-raft-discovery`, a 15-second
 interval and deployment labels for fleet and zone. Keep each target pinned
 to one observer so its counters have a single source.
 
-The [alerts](../../../tools/multi-raft/discovery.rules.yml) warn after three automatic renewals in ten minutes. Check `last_renewal`.
-Rotations and resumes use slots but do not increase `automatic_renewals`.
+The [alerts](../../../tools/multi-raft/discovery.rules.yml) warn after three automatic renewals in ten minutes. Check `last_renewal`. Rotations and resumes consume slots but do not increase `automatic_renewals`.
+Compare changes in `feed_requests` and `feed_replies` during recovery. Only accepted replies count. Check `renewal_samples` for supplemental requests and `backoff_reason` for local congestion.
 Recent exchange requires an accepted inbound frame within 30 seconds.
 
 `CellarDiscoveryCoverageGap` warns after three minutes of incomplete local coverage despite recent traffic. Compare published generations and verify endpoints directly.

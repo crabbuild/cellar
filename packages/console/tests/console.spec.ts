@@ -2720,6 +2720,10 @@ test("Foca observations page by observer and surface expired trust", async ({
           outbound_timeouts: 5,
         },
         dropped_frames: 0,
+        feed_requests: 64,
+        renewal_samples: 17,
+        feed_replies: 61,
+        backoff_reason: "timer_lag",
         renewals: 2,
         automatic_renewals: 1,
         last_renewal: "trust_expired",
@@ -2753,6 +2757,12 @@ test("Foca observations page by observer and surface expired trust", async ({
   ).toBeVisible()
   await expect(page.getByText(/2 renewals \(1 automatic/)).toBeVisible()
   await expect(page.getByText("Last renewal · trust expired")).toBeVisible()
+  await expect(
+    page.getByText(
+      "Roster since startup · 64 requests (17 supplemental) · 61 accepted replies"
+    )
+  ).toBeVisible()
+  await expect(page.getByText("Local gossip backoff · timer lag")).toBeVisible()
   await page.getByText("Connection failures since startup").click()
   await expect(page.getByText("3 timeouts · 2 other failures")).toBeVisible()
   await expect(page.getByText("5 timeouts · 4 other failures")).toBeVisible()
@@ -2774,6 +2784,7 @@ test("Foca observations page by observer and surface expired trust", async ({
     page.getByText("Restore catalog access and check the local boot.")
   ).toBeVisible()
   await expect(page.getByText("Trust rollout · Last known state")).toBeVisible()
+  await expect(page.getByText(/Local gossip backoff/)).toHaveCount(0)
   const service = page.getByText("Service only", { exact: true })
   if (!(await service.isVisible()))
     await page.getByText("Eligible peers", { exact: true }).click()
