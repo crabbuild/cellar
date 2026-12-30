@@ -21,6 +21,10 @@ use std::time::Duration;
 #[path = "embedded_tests.rs"]
 mod tests;
 
+#[cfg(all(test, feature = "pglite", unix))]
+#[path = "pg_write_tests.rs"]
+mod pg_write_tests;
+
 async fn build_generation(
     backend: Backend,
     id: crate::generation::GenerationId,

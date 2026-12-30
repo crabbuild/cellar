@@ -1010,7 +1010,13 @@ fn peer_prefix_allowed(
 
 /// The actor checks the original permission after its mailbox delay. Keep
 /// the same ticket and deadline for a compulsory bucket fallback.
-pub(crate) struct PendingProof {
+pub(crate) enum PendingProof {
+    Sqlite(SqliteProof),
+    #[cfg(all(feature = "pglite", unix))]
+    Postgres(crate::postgres::PeerProof),
+}
+
+pub(crate) struct SqliteProof {
     handle: CellHandle,
     manager: Arc<crate::node_log::NodeLogManager>,
     ticket: u64,
@@ -1029,6 +1035,24 @@ fn settlement_allowed(
 
 impl PendingProof {
     pub(crate) fn valid(&self) -> bool {
+        match self {
+            Self::Sqlite(proof) => proof.valid(),
+            #[cfg(all(feature = "pglite", unix))]
+            Self::Postgres(proof) => proof.valid(),
+        }
+    }
+
+    pub(crate) async fn bucket(self) -> bool {
+        match self {
+            Self::Sqlite(proof) => proof.bucket().await,
+            #[cfg(all(feature = "pglite", unix))]
+            Self::Postgres(proof) => proof.bucket().await,
+        }
+    }
+}
+
+impl SqliteProof {
+    fn valid(&self) -> bool {
         settlement_allowed(
             self.ticket,
             self.handle.bucket_through.load(Ordering::Acquire),
@@ -1791,6 +1815,11 @@ impl LtxRepl {
 
     pub(crate) fn storage_prefix(&self) -> &str {
         &self.prefix
+    }
+
+    #[cfg(all(feature = "pglite", unix))]
+    pub(crate) fn postgres_manager(&self) -> Option<Arc<crate::node_log::NodeLogManager>> {
+        registered_durability(&self.registration).map(|t| t.manager.clone())
     }
 
     pub(crate) fn retirement_storage(&self) -> (Arc<dyn ObjectStore>, String) {
@@ -3493,13 +3522,13 @@ impl LtxRepl {
             .wait_for_durability_ticket(&handle, cell, epoch, ticket)
             .await?;
         let pending = if source == cellar_logic::ProofSource::Fleet {
-            Some(PendingProof {
+            Some(PendingProof::Sqlite(SqliteProof {
                 handle,
                 manager,
                 ticket,
                 deadline,
                 permission: permission.ok_or_else(|| anyhow!("missing Fleet permission"))?,
-            })
+            }))
         } else {
             None
         };

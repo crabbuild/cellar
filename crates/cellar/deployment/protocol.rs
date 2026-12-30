@@ -105,6 +105,8 @@ pub const SUPPORTED_DEPLOYMENT_FEATURES: &[&str] = &[
     FEATURE_CONTAINER_PORTS_V1,
     FEATURE_CRON_V1,
     FEATURE_SQL_V1,
+    #[cfg(all(feature = "pglite", unix))]
+    FEATURE_PGLITE_V1,
     FEATURE_KV_V1,
     FEATURE_QUEUES_V1,
     FEATURE_SQLITE_VEC_V1,
@@ -128,6 +130,8 @@ pub struct NativeDeployment {
     pub host_protocol: u32,
     pub application_version: String,
     pub artifacts: Vec<NativeArtifact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pglite_databases: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub python: Vec<PythonEnvironmentRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -242,6 +246,38 @@ impl NativeDeployment {
 /// Refuse ambiguous execution formats before reading code or constructing
 /// workers. The feature gate makes older nodes reject native manifests too.
 pub fn validate_execution_manifest(manifest: &Manifest) -> anyhow::Result<()> {
+    let pg = pglite_databases(
+        manifest.raw_metadata["bindings"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default(),
+    )?;
+    let declared = manifest
+        .native
+        .as_ref()
+        .map(|n| n.pglite_databases.as_slice())
+        .unwrap_or_default();
+    let gated_pg = manifest
+        .required_features
+        .iter()
+        .any(|f| f == FEATURE_PGLITE_V1);
+    anyhow::ensure!(
+        pg == declared && gated_pg == !pg.is_empty(),
+        "PGlite bindings require matching native identities and the pglite-v1 gate"
+    );
+    if gated_pg {
+        anyhow::ensure!(
+            manifest
+                .required_features
+                .iter()
+                .any(|f| f == FEATURE_SQL_V1)
+                && manifest
+                    .do_classes
+                    .iter()
+                    .any(|c| c == crate::deploy::SQL_CLASS),
+            "missing PGlite SQL class or gate"
+        );
+    }
     for spec in &manifest.containers {
         crate::container::validate_exposed_ports(&spec.exposed_ports)?;
     }
@@ -396,6 +432,48 @@ pub const FEATURE_CONTAINER_PORTS_V1: &str = "container-ports-v1";
 /// `env.DB` call at request time, on a node the developer is not watching —
 /// the gate moves that failure to the deploy.
 pub const FEATURE_SQL_V1: &str = "sql-v1";
+pub const FEATURE_PGLITE_V1: &str = "pglite-v1";
+
+/// Canonical database identities. Keep an explicit native capability list so
+/// dropping a binding's engine field cannot silently reinterpret its storage.
+pub(crate) fn pglite_databases(bindings: &[serde_json::Value]) -> anyhow::Result<Vec<String>> {
+    let mut engines = BTreeMap::new();
+    for binding in bindings.iter().filter(|b| b["type"] == "sql") {
+        let pg = match binding.get("engine") {
+            None => false,
+            Some(v) if v == "sqlite" => false,
+            Some(v) if v == "pglite" => true,
+            _ => anyhow::bail!("unsupported SQL engine, expected sqlite or pglite"),
+        };
+        let id = binding
+            .get("database_id")
+            .or_else(|| binding.get("database_name"))
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.trim().is_empty());
+        if pg {
+            anyhow::ensure!(
+                cfg!(all(feature = "pglite", unix)),
+                "PostgreSQL bindings require the pglite feature on a supported host"
+            );
+            anyhow::ensure!(
+                id.is_some() && binding.get("database_id").is_some(),
+                "PGlite requires a stable database_id"
+            );
+        }
+        if let Some(id) = id {
+            anyhow::ensure!(
+                engines.insert(id, pg).is_none_or(|old| old == pg),
+                "conflicting SQL engines for database {id}"
+            );
+        }
+    }
+    Ok(engines
+        .into_iter()
+        .filter(|(_, pg)| *pg)
+        .map(|(id, _)| id.to_owned())
+        .collect())
+}
+
 /// A deployment with cron triggers. Required because a build without the
 /// reserved cron cell would load the manifest, ignore `crons`, and silently
 /// never fire — the quiet failure the gate exists to prevent.

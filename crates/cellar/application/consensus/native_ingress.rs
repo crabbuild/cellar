@@ -192,8 +192,8 @@ fn submit(
                 // Deriving a scope hashes its name, so only the binding that the
                 // call names pays for it.
                 || context.sql_bindings.values().any(|database| {
-                    name.as_deref() == Some(database.as_str())
-                        && crate::engine_api::sql_cell_scope(database) == scope
+                    name.as_deref() == Some(database.identity())
+                        && crate::engine_api::sql_cell_scope(database.identity()) == scope
                 })
                 || context.queue_bindings.values().any(|queue| {
                     name.as_deref() == Some(queue.name())

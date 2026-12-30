@@ -42,8 +42,19 @@ fn error(error: impl Into<anyhow::Error>) -> Error {
 #[cfg(test)]
 mod error_tests;
 
+#[cfg(all(feature = "pglite", unix))]
+pub mod postgres;
+
+/// Engine selected by the named database's deployment declaration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Engine {
+    Sqlite,
+    Pglite,
+}
+
 #[derive(Clone, Debug)]
 pub struct Database {
+    pub(crate) engine: Engine,
     identity: Arc<str>,
 }
 
@@ -51,7 +62,26 @@ impl Database {
     pub(crate) fn new(identity: String) -> Self {
         Self {
             identity: identity.into(),
+            engine: Engine::Sqlite,
         }
+    }
+
+    pub fn engine(&self) -> Engine {
+        self.engine
+    }
+
+    pub(crate) fn identity(&self) -> &str {
+        &self.identity
+    }
+
+    fn require_sqlite(&self) -> Result<()> {
+        if self.engine != Engine::Sqlite {
+            return Err(Error::new(
+                "SQL_ERROR",
+                "PostgreSQL binding requires Database::postgres()",
+            ));
+        }
+        Ok(())
     }
 
     pub fn prepare(&self, sql: impl Into<String>) -> PreparedStatement {
@@ -88,6 +118,7 @@ impl Database {
     }
 
     pub fn with_session(&self, constraint_or_bookmark: Option<&str>) -> Result<Session> {
+        self.require_sqlite()?;
         let value = constraint_or_bookmark
             .unwrap_or("first-unconstrained")
             .trim();
@@ -133,6 +164,7 @@ impl Database {
     }
 
     pub async fn dump(&self) -> Result<Vec<u8>> {
+        self.require_sqlite()?;
         Err(Error::new(
             "SQL_ERROR",
             "dump() is not implemented in cellar; the database is a SQLite file in your own bucket",
@@ -140,6 +172,16 @@ impl Database {
     }
 
     async fn call<T: serde::de::DeserializeOwned>(
+        &self,
+        context: &Context,
+        method: &str,
+        args: Value,
+    ) -> Result<T> {
+        self.require_sqlite()?;
+        self.dispatch(context, method, args).await
+    }
+
+    async fn dispatch<T: serde::de::DeserializeOwned>(
         &self,
         context: &Context,
         method: &str,
@@ -216,10 +258,10 @@ impl Target {
         context: &Context,
         statements: &[PreparedStatement],
     ) -> Result<Vec<ResultSet>> {
-        if statements
-            .iter()
-            .any(|statement| statement.target.database.identity != self.database.identity)
-        {
+        if statements.iter().any(|statement| {
+            statement.target.database.identity != self.database.identity
+                || statement.target.database.engine != self.database.engine
+        }) {
             return Err(Error::new(
                 "SQL_TYPE_ERROR",
                 "batch contains a statement prepared for a different database",

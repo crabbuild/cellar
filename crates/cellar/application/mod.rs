@@ -1146,7 +1146,7 @@ pub struct Context {
     pub(crate) facet: Option<Arc<FacetContext>>,
     pub(crate) trace: Option<crate::telemetry::TraceContext>,
     pub(crate) vars: Arc<HashMap<String, String>>,
-    pub(crate) sql_bindings: Arc<HashMap<String, String>>,
+    pub(crate) sql_bindings: Arc<HashMap<String, crate::application::sql::Database>>,
     pub(crate) kv_bindings: Arc<HashMap<String, String>>,
     pub(crate) queue_bindings: Arc<HashMap<String, queue::Producer>>,
     pub(crate) workflow_bindings: Arc<HashMap<String, workflow::Workflow>>,
@@ -1217,7 +1217,6 @@ impl Context {
         self.sql_bindings
             .get(name)
             .cloned()
-            .map(sql::Database::new)
             .ok_or_else(|| anyhow!("no SQL binding named {name}"))
     }
 

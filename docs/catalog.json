@@ -708,6 +708,18 @@
       "category": "Design"
     },
     {
+      "path": "design/pglite-wal.md",
+      "title": "Optional PGlite databases and WAL replication",
+      "summary": "Let a Rust application select PostgreSQL for a named SQL database while keeping SQLite and LTX as the default.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design"
+    },
+    {
       "path": "design/shared-discovery.md",
       "title": "Shared discovery for Fleet and Multi-Raft",
       "summary": "Register workloads automatically and connect callers to verified services as discovery, storage and Raft groups grow independently.",

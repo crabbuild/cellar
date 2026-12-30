@@ -148,7 +148,7 @@ pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
                     .with_context(|| format!("read {}", file.display()))?,
                 (None, None) => unreachable!("parse refuses neither --command nor --file"),
             };
-            let result = database.exec(&source).await?;
+            let result = database.exec(&source, declaration).await?;
             // The rows, not only the count: an operator running a SELECT is
             // asking for its result, and `wrangler sql execute` prints it.
             for (index, set) in result
@@ -211,6 +211,17 @@ pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
             };
             note!("Executed {count} statement(s) in {took}");
         }
+        Action::Postgres(action) => {
+            anyhow::ensure!(
+                declaration.engine == crate::application::sql::Engine::Pglite,
+                "PostgreSQL maintenance requires a PGlite database"
+            );
+            let object = database
+                .call(serde_json::json!({"engine":"pglite", "maintenance":action}))
+                .await?;
+            let text = serde_json::to_string_pretty(&object)?;
+            out.row(&Row { object, text })?;
+        }
         Action::MigrationsList => {
             let pending = database.pending(declaration).await?;
             if pending.is_empty() {
@@ -231,9 +242,7 @@ pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
                 return out.finish();
             }
             for migration in pending {
-                database
-                    .apply(&migration, &declaration.migrations_table)
-                    .await?;
+                database.apply(&migration, declaration).await?;
                 // Applying is an action, not data: its progress belongs on
                 // stderr so a redirect of the listing stays parseable.
                 note!("Applied {}", migration.name);
@@ -251,7 +260,16 @@ struct Migration {
 /// One entrance into the fleet: a node's address and the identity a request
 /// to it must be signed for.
 impl Reachable {
-    async fn exec(&self, source: &str) -> anyhow::Result<Value> {
+    async fn exec(
+        &self,
+        source: &str,
+        declaration: &crate::deploy::SqlDeclaration,
+    ) -> anyhow::Result<Value> {
+        if declaration.engine == crate::application::sql::Engine::Pglite {
+            return self
+                .call(serde_json::json!({"engine":"pglite","exec":{"sql":source}}))
+                .await;
+        }
         // `rows: true` is the CLI's difference from the Worker binding's
         // exec(): the operator asked to see the result, not only the count.
         self.call(serde_json::json!({ "exec": { "sql": source, "rows": true } }))
@@ -267,16 +285,19 @@ impl Reachable {
     ) -> anyhow::Result<Vec<Migration>> {
         let directory = declaration.migrations_dir.as_deref().ok_or_else(|| {
             anyhow!(
-                "this project.json declares several SQL databases and cannot say which \
-                 migrations belong to {:?}; declare them in a wrangler.jsonc with a \
-                 `migrations_dir` for each, and pass that file",
+                "this project.json declares several SQL databases using the same engine. \
+                 Set `migrations_dir` on each binding for {:?}",
                 declaration.database_name
             )
         })?;
         let on_disk = read_migrations(directory)?;
-        let history = self
-            .call(serde_json::json!({"migrations": {"table": declaration.migrations_table}}))
-            .await?;
+        let history = if declaration.engine == crate::application::sql::Engine::Pglite {
+            self.call(serde_json::json!({"engine":"pglite","migrations":{}}))
+                .await?
+        } else {
+            self.call(serde_json::json!({"migrations": {"table": declaration.migrations_table}}))
+                .await?
+        };
         let applied = history
             .get("names")
             .and_then(Value::as_array)
@@ -297,7 +318,17 @@ impl Reachable {
     /// the name reaches the bookkeeping row as a bound parameter, and a file
     /// that ends in a comment or an unterminated statement is refused by the
     /// cell rather than repaired by a guess here.
-    async fn apply(&self, migration: &Migration, table: &str) -> anyhow::Result<()> {
+    async fn apply(
+        &self,
+        migration: &Migration,
+        declaration: &crate::deploy::SqlDeclaration,
+    ) -> anyhow::Result<()> {
+        if declaration.engine == crate::application::sql::Engine::Pglite {
+            self.call(serde_json::json!({"engine":"pglite","migrate":{"name":migration.name,"sql":migration.sql}})).await
+                .with_context(||format!("apply {}",migration.name))?;
+            return Ok(());
+        }
+        let table = &declaration.migrations_table;
         self.call(serde_json::json!({
             "migrate": { "name": migration.name, "sql": migration.sql, "table": table },
         }))
@@ -411,6 +442,7 @@ enum Action {
         command: Option<String>,
         file: Option<PathBuf>,
     },
+    Postgres(String),
     MigrationsList,
     MigrationsApply,
 }
@@ -434,6 +466,13 @@ impl Command {
         let action = match first.as_str() {
             "--help" | "-h" | "help" => return Ok(None),
             "execute" => None,
+            "postgres" => match arguments.next().as_deref() {
+                Some("--help" | "-h" | "help") => return Ok(None),
+                Some(action @ ("status" | "checkpoint" | "snapshot")) => {
+                    Some(Action::Postgres(action.into()))
+                }
+                _ => bail!("expected PostgreSQL status, checkpoint or snapshot"),
+            },
             // An option in the subcommand slot means the subcommand is
             // missing, not that the option names one. Reporting `--bucket` as
             // an unknown subcommand would send an operator looking for a
@@ -514,6 +553,9 @@ impl Command {
                 // Accepting the flag and ignoring it would tell an operator
                 // their SQL ran when nothing read it.
                 if sql.is_some() || file.is_some() {
+                    if matches!(action, Action::Postgres(_)) {
+                        bail!("PostgreSQL maintenance takes no --command or --file");
+                    }
                     bail!(
                         "`cellar sql migrations` takes no --command or --file; \
                          migrations come from the migrations directory"
@@ -550,6 +592,7 @@ USAGE:
   cellar sql execute DATABASE (--command SQL | --file PATH) [PROJECT] --bucket NAME
   cellar sql migrations apply DATABASE [PROJECT] --bucket NAME
   cellar sql migrations list  DATABASE [PROJECT] --bucket NAME
+  cellar sql postgres (status | checkpoint | snapshot) DATABASE [PROJECT] --bucket NAME
 
 DATABASE is the `database_id` of an SQL binding in a native project.json, or a
 `database_name` that `sql_databases` declares in a wrangler.jsonc. PROJECT is
@@ -563,10 +606,17 @@ repeat it for alternate entrances. Each node routes to the database's group.
 Without explicit entrances, cellar discovers live node leases in the bucket.
 Timeouts and unknown mutation outcomes are never retried automatically.
 
-Migration files are `NNNN_description.sql` in `migrations/`. The `sql`
-extension is ASCII case-insensitive. cellar applies the files in the order of
-their numeric prefixes as wrangler applies them. A project.json can hold the
-migrations of one database. In a wrangler.jsonc, `migrations_dir` on the
+Migration files use `NNNN_description.sql` and run in numeric order. The `sql`
+extension is ASCII case-insensitive. A native project defaults to `migrations/`
+for one SQLite database and `migrations-postgres/` for one PGlite database.
+For multiple databases using the same engine, set `migrations_dir` on each
+binding in project.json. All aliases must agree on the directory.
+
+`postgres status` reports the current owner's durability and recovery counters.
+`postgres checkpoint` requests a checkpoint. `postgres snapshot` publishes
+a new recovery point. Both can stall requests.
+
+In a wrangler.jsonc, `migrations_dir` on the
 sql_databases entry moves the directory, and `migrations_table` renames the
 bookkeeping table. cellar records applied migrations in that table
 (`__sys_sql_migrations` by default). Custom names must start with

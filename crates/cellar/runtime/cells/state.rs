@@ -23,6 +23,8 @@ use crate::ltx_replication::Replication;
 use crate::wake::WakeFlusher;
 #[path = "retirement.rs"]
 pub(crate) mod retirement;
+#[path = "sql_engine.rs"]
+pub(crate) mod sql_engine;
 
 /// The generations a node can resolve a call against: the one it serves and
 /// the superseded ones whose isolates are still draining.
@@ -51,6 +53,8 @@ impl Generations {
 
 #[derive(Clone)]
 pub struct CellRuntime {
+    #[cfg(all(feature = "pglite", unix))]
+    pub(crate) postgres: crate::postgres::Registry,
     pub(crate) retirements: Arc<retirement::Store>,
     /// The generations a call can resolve against. A reader takes one
     /// snapshot and never holds the lock across an await.
@@ -77,6 +81,8 @@ impl CellRuntime {
     ) -> anyhow::Result<Self> {
         require_cell_scope_capacity(&data_dir)?;
         Ok(Self {
+            #[cfg(all(feature = "pglite", unix))]
+            postgres: Default::default(),
             retirements: Arc::new(retirement::Store::new(
                 replication
                     .as_ref()
@@ -251,12 +257,40 @@ impl CellRuntime {
         }
     }
 
+    #[cfg(all(feature = "pglite", unix))]
+    pub(crate) fn postgres_proof_client(
+        &self,
+        cell: &str,
+        epoch: u64,
+    ) -> anyhow::Result<Option<crate::postgres::Client>> {
+        if !cell.starts_with(crate::deploy::SQL_CLASS) {
+            return Ok(None);
+        }
+        if let Some(client) = self.postgres.lookup(cell, epoch) {
+            return Ok(Some(client));
+        }
+        // A late barrier must never fall through to SQLite's proof path,
+        // including the immediate local-only proof, after an owner stops.
+        let generations = self.generations.read().expect("generation lock poisoned");
+        anyhow::ensure!(
+            !std::iter::once(&generations.current)
+                .chain(&generations.draining)
+                .any(|generation| generation.pglite_scopes.contains(cell)),
+            "PGlite proof requested outside the active epoch"
+        );
+        Ok(None)
+    }
+
     pub async fn ensure_durable(
         &self,
         cell: &str,
         epoch: u64,
         revocable: bool,
     ) -> anyhow::Result<()> {
+        #[cfg(all(feature = "pglite", unix))]
+        if let Some(pg) = self.postgres_proof_client(cell, epoch)? {
+            return pg.drain().await;
+        }
         let Some(replication) = &self.replication else {
             return Ok(());
         };
@@ -276,6 +310,11 @@ impl CellRuntime {
         epoch: u64,
         position: u64,
     ) -> anyhow::Result<(u64, cellar_logic::ProofSource)> {
+        #[cfg(all(feature = "pglite", unix))]
+        if let Some(pg) = self.postgres_proof_client(cell, epoch)? {
+            let (ticket, source, _) = pg.output(position).await?;
+            return Ok((ticket, source));
+        }
         match &self.replication {
             Some(replication) => replication.await_durable(cell, epoch, position).await,
             None => Ok((position, cellar_logic::ProofSource::Fleet)),

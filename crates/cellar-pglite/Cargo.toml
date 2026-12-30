@@ -1,0 +1,56 @@
+# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+
+[package]
+name = "cellar-pglite"
+repository = "https://github.com/crabbuild/cellar"
+version = "0.4.1"
+edition = "2021"
+rust-version = "1.94.1"
+license = "Apache-2.0"
+readme = "README.crates.io.md"
+description = "Cellar PostgreSQL binding protocol and optional native PGlite database helper"
+
+[lib]
+path = "lib.rs"
+
+[[bin]]
+name = "cellar-pglite"
+path = "helper/main.rs"
+required-features = ["native"]
+test = false
+
+[features]
+default = []
+native = ["dep:cc", "dep:bytes", "dep:postgres-protocol", "dep:fallible-iterator",
+    "dep:sqlparser", "dep:tar", "dep:ruzstd",
+    "dep:pglite-rs-lib-aarch64-apple-darwin", "dep:pglite-rs-lib-x86_64-apple-darwin",
+    "dep:pglite-rs-lib-aarch64-unknown-linux-gnu", "dep:pglite-rs-lib-x86_64-unknown-linux-gnu"]
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+bytes = { workspace = true, optional = true }
+postgres-protocol = { workspace = true, optional = true }
+fallible-iterator = { workspace = true, optional = true }
+sqlparser = { workspace = true, optional = true }
+tar = { workspace = true, optional = true }
+
+[build-dependencies]
+cc = { workspace = true, optional = true }
+ruzstd = { workspace = true, optional = true }
+serde_json.workspace = true
+
+[target.aarch64-apple-darwin.dependencies]
+pglite-rs-lib-aarch64-apple-darwin = { workspace = true, optional = true }
+[target.x86_64-apple-darwin.dependencies]
+pglite-rs-lib-x86_64-apple-darwin = { workspace = true, optional = true }
+[target.aarch64-unknown-linux-gnu.dependencies]
+pglite-rs-lib-aarch64-unknown-linux-gnu = { workspace = true, optional = true }
+[target.x86_64-unknown-linux-gnu.dependencies]
+pglite-rs-lib-x86_64-unknown-linux-gnu = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true

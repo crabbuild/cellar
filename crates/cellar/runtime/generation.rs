@@ -318,6 +318,16 @@ pub struct Generation {
     pub(crate) source_recovery: Arc<WorkerConfig>,
     pub(crate) source_recovery_pool: Arc<crate::pool::Pool>,
     pub(crate) cell_configs: HashMap<String, Arc<WorkerConfig>>,
+    /// Resolved across scripts before the first reserved SQL class wins.
+    pub(crate) pglite_scopes: Arc<BTreeSet<String>>,
+    #[cfg(all(feature = "pglite", unix))]
+    pub(crate) pglite_helper: Option<std::path::PathBuf>,
+    #[cfg(all(feature = "pglite", unix))]
+    pub(crate) pglite_lazy: bool,
+    #[cfg(all(feature = "pglite", unix))]
+    pub(crate) pglite_standby: Option<cellar_pglite::standby::StandbyOptions>,
+    #[cfg(all(feature = "pglite", unix))]
+    pub(crate) pglite_limits: cellar_pglite::limits::StorageLimits,
     /// The isolates a Worker script's cells live in — the same `Pool` the
     /// stateless path admits into, because an isolate is an isolate. Cells
     /// of one script share them, so cells of one class share module scope
@@ -335,6 +345,48 @@ pub struct Generation {
 }
 
 impl Generation {
+    /// Use an explicitly installed native helper. By default the helper
+    /// resides next to the host executable. Never search a tenant's PATH.
+    #[cfg(all(feature = "pglite", unix))]
+    pub fn with_pglite_helper(mut self, path: std::path::PathBuf) -> anyhow::Result<Self> {
+        anyhow::ensure!(path.is_absolute(), "expected absolute PGlite helper path");
+        self.pglite_helper = Some(path);
+        Ok(self)
+    }
+
+    /// Set the per-database storage and WAL budget for new PostgreSQL
+    /// activations in this generation. A smaller budget never trims a history.
+    #[cfg(all(feature = "pglite", unix))]
+    pub fn with_pglite_limits(
+        mut self,
+        limits: cellar_pglite::limits::StorageLimits,
+    ) -> anyhow::Result<Self> {
+        self.pglite_limits = limits.validate()?;
+        Ok(self)
+    }
+
+    /// Defer large, immutable PostgreSQL relation chunks for read-only
+    /// activation. A write first materializes and proves a complete base.
+    /// Standby owners and incremental restores always use eager verification.
+    #[cfg(all(feature = "pglite", unix))]
+    pub fn with_pglite_lazy_restore(mut self, enabled: bool) -> Self {
+        self.pglite_lazy = enabled;
+        self
+    }
+
+    /// Enable same-timeline replay on a private PostgreSQL standby and
+    /// incremental backups. A database using incremental backups needs the
+    /// matching client tools on every eligible recovery host.
+    #[cfg(all(feature = "pglite", unix))]
+    pub fn with_pglite_standby(
+        mut self,
+        options: cellar_pglite::standby::StandbyOptions,
+    ) -> anyhow::Result<Self> {
+        options.validate()?;
+        self.pglite_standby = Some(options);
+        Ok(self)
+    }
+
     pub(crate) fn has_raft_event_resources(&self) -> bool {
         let shared = |script: &str| {
             self.native_applications
@@ -636,8 +688,32 @@ impl Generation {
         let mut event_bindings = Vec::new();
         let mut stream_identities = BTreeSet::new();
         let mut stream_names = BTreeSet::new();
+        let mut sql_engines = BTreeMap::new();
         for deployment in std::iter::once(&graph.primary).chain(&graph.cohosted) {
             let options = &deployment.options;
+            let pg = deployment
+                .native
+                .as_ref()
+                .map(|n| n.pglite_databases.as_slice())
+                .unwrap_or_default();
+            for id in pg {
+                anyhow::ensure!(
+                    cfg!(all(feature = "pglite", unix))
+                        && native_applications.contains_key(&deployment.script_name)
+                        && options.sql_bindings.iter().any(|(_, db)| db == id),
+                    "PGlite requires a bound native application on a compatible host"
+                );
+            }
+            for (_, id) in &options.sql_bindings {
+                let scope = crate::engine_api::sql_cell_scope(id);
+                let engine = pg.contains(id);
+                anyhow::ensure!(
+                    sql_engines
+                        .insert(scope, engine)
+                        .is_none_or(|prior| prior == engine),
+                    "conflicting SQL engines for database {id}"
+                );
+            }
             let mut occupied = options
                 .bindings
                 .iter()
@@ -780,6 +856,24 @@ impl Generation {
         // A workflow class is script-scoped (`deploy::workflow_class`), so two
         // scripts produce two distinct names and never reach this branch. If
         // one ever did, it would be a real collision and must still be refused.
+        let pglite_scopes = Arc::new(
+            sql_engines
+                .into_iter()
+                .filter_map(|(scope, pg)| pg.then_some(scope))
+                .collect::<BTreeSet<_>>(),
+        );
+        if !pglite_scopes.is_empty() {
+            for app in native_applications.values() {
+                use crate::application::consensus::RegistrationError;
+                match app.resolve_raft_class(crate::deploy::SQL_CLASS) {
+                    Err(
+                        RegistrationError::UnknownClass(_)
+                        | RegistrationError::UnsupportedFactory(_),
+                    ) => {}
+                    _ => anyhow::bail!("PGlite databases cannot use the Raft SQL class"),
+                }
+            }
+        }
         let mut cell_configs: HashMap<String, Arc<WorkerConfig>> = HashMap::new();
         let mut service_pools = HashMap::new();
         let mut assets = HashMap::new();
@@ -845,6 +939,7 @@ impl Generation {
             if let Some(application) = applications.remove(&script) {
                 config = config.with_native_application(application);
             }
+            config.pglite_scopes = pglite_scopes.clone();
             config.event_readiness = event_readiness.clone();
             let config = Arc::new(config);
             let pool = crate::runtime::StatelessRuntime::start(
@@ -915,6 +1010,15 @@ impl Generation {
             stateless,
             services: service_pools,
             cell_configs,
+            pglite_scopes,
+            #[cfg(all(feature = "pglite", unix))]
+            pglite_helper: None,
+            #[cfg(all(feature = "pglite", unix))]
+            pglite_limits: Default::default(),
+            #[cfg(all(feature = "pglite", unix))]
+            pglite_standby: None,
+            #[cfg(all(feature = "pglite", unix))]
+            pglite_lazy: false,
             cell_isolates,
             default_do_class,
             assets,

@@ -160,7 +160,7 @@ SHARDS = (
     --test=native_replication --test=native_replication_reload --test=native_rpc_check
     --test=native_rpc_decode_allocation --test=native_rpc_failure_provenance
     --test=native_rpc_reply_allocation --test=native_rpc_response --test=native_runtime
-    --test=native_runtime_policy --test=native_sockets --test=native_sql --test=native_storage
+    --test=native_runtime_policy --test=native_sockets --test=native --test=native_sql --test=native_storage
     --test=native_streams --test=native_transactions --test=native_typed_rpc --test=native_web
     --test=native_websocket --test=native_websocket_opening --test=native_workflow
     --test=native_workflow_cell

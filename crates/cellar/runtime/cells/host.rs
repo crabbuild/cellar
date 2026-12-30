@@ -130,6 +130,42 @@ impl CellHost {
         }
     }
 
+    pub(crate) async fn output_proof(
+        &self,
+        protected: Option<std::sync::Arc<crate::node_log::NodeLogManager>>,
+        cell: &str,
+        epoch: u64,
+        position: u64,
+    ) -> anyhow::Result<(
+        u64,
+        cellar_logic::ProofSource,
+        Option<crate::ltx_repl::PendingProof>,
+    )> {
+        #[cfg(all(feature = "pglite", unix))]
+        {
+            let client = match self {
+                Self::Engine(runtime) => runtime.postgres_proof_client(cell, epoch)?,
+                #[cfg(all(test, cellar_internal_tests))]
+                Self::Scripted(_) => None,
+            };
+            if let Some(client) = client {
+                return client.output(position).await;
+            }
+        }
+        match protected {
+            Some(manager) => {
+                manager
+                    .replication()
+                    .protected_output(manager.clone(), cell, epoch, position)
+                    .await
+            }
+            None => self
+                .await_durable(cell, epoch, position)
+                .await
+                .map(|(value, source)| (value, source, None)),
+        }
+    }
+
     pub(crate) async fn await_durable(
         &self,
         cell: &str,
