@@ -336,6 +336,45 @@ export const articleFlows: Record<string, Flow[]> = {
       ["Active", "Retired", "old groups are removed"],
     ],
   ],
+  "design/multi-raft/discovery-operations": [
+    [
+      ["Start", "Targeted"],
+      ["Targeted", "Joining", "Authorized generation"],
+      ["Joining", "Active", "Foca Active"],
+      ["Active", "Joining", "Idle and seed retry"],
+      ["Active", "Targeted", "Defunct or overload"],
+      ["Joining", "Targeted", "Budget exhausted"],
+      ["Targeted", "Fenced", "Local boot superseded"],
+      ["Joining", "Fenced", "Local boot superseded"],
+      ["Active", "Fenced", "Local boot superseded"],
+      ["Fenced", "End"],
+    ],
+  ],
+  "design/multi-raft/fleet-control": [
+    [
+      ["Foca hints", "Bounded inspection queue"],
+      ["Catalog and range roots", "Compare policy with verified state"],
+      ["Bounded inspection queue", "Fresh group and host observations"],
+      [
+        "Fresh group and host observations",
+        "Compare policy with verified state",
+      ],
+      ["Compare policy with verified state", "Admit one exact action"],
+      ["Admit one exact action", "Raft group or platform owner"],
+      ["Raft group or platform owner", "Journal receipt or unknown result"],
+      ["Journal receipt or unknown result", "Catalog and range roots"],
+    ],
+    [
+      ["Repair", "Blocked", "A second loss breaks quorum"],
+      ["Blocked", "Repair", "Original quorum returns safely"],
+      ["Blocked", "Escalated", "Conditional takeover in the same slot"],
+      ["Escalated", "Held", "Archive and capacity verified"],
+      ["Held", "Fenced", "Permanent platform fence"],
+      ["Fenced", "Restoring", "Seed and publish replacements"],
+      ["Restoring", "Reconciling", "New majority proves activation"],
+      ["Reconciling", "Complete", "Original obligations settled"],
+    ],
+  ],
   "design/multi-raft/fleet-operations": [
     [
       ["Start", "Registered", "nodes add"],
@@ -351,6 +390,20 @@ export const articleFlows: Record<string, Flow[]> = {
       ["Finalizing", "Ready", "cancel"],
     ],
   ],
+  "design/multi-raft/gossip-discovery": [
+    [
+      ["Fleet catalog", "Directory owner", "Authorized boots"],
+      ["Directory owner", "Cellar adapter", "Verified local partition"],
+      ["Foca state machine", "Cellar adapter", undefined, "↔"],
+      ["Cellar adapter", "Private discovery sessions", undefined, "↔"],
+      ["Cellar adapter", "Directory owner", "Refresh hints"],
+      ["Storage pin and process view", "Directory owner"],
+      ["Directory owner", "Raft transport", "Verified endpoint"],
+      ["Range router", "Directory owner", "Resolve voter IDs"],
+      ["Range router", "Raft group", "Verify membership"],
+      ["Raft transport", "Raft group"],
+    ],
+  ],
   "design/multi-raft/idle-state": [
     [
       ["Start", "Serving"],
@@ -359,6 +412,27 @@ export const articleFlows: Record<string, Flow[]> = {
       ["Negotiating", "Serving", "a voter is missing, or work arrives"],
       ["Parked", "Electing", "a request, a due alarm, or a restarted voter"],
       ["Electing", "Serving", "a majority accepts a new term"],
+    ],
+  ],
+  "design/multi-raft/quorum-operations": [
+    [
+      ["Check authoritative evidence", "Trust current?"],
+      [
+        "Trust current?",
+        "Restore catalog access and block new authority",
+        "Unknown",
+      ],
+      ["Trust current?", "Majority verified?", "Yes"],
+      ["Majority verified?", "Discovery impaired?", "Yes"],
+      ["Discovery impaired?", "Use targeted lookup and diagnose Foca", "Yes"],
+      ["Discovery impaired?", "Check placement and archive coverage", "No"],
+      ["Majority verified?", "Inspect owners and network paths", "Unknown"],
+      ["Majority verified?", "Restore an original voter if safe", "Lost"],
+      [
+        "Restore an original voter if safe",
+        "Escalate and review archive loss",
+        "Permanent loss",
+      ],
     ],
   ],
   "design/multi-raft/recovery": [
