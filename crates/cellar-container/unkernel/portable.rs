@@ -16,6 +16,8 @@ use sha2::{Digest, Sha256};
 use std::io::{BufReader, BufWriter, Read, Write};
 
 const MAGIC: &[u8; 8] = b"CLVM\0\0\0\x01";
+const ZSTD_MAGIC: &[u8; 8] = b"CLVZ\0\0\0\x01";
+const WINDOW_LOG: u32 = 18;
 const HEADER: usize = MAGIC.len() + 12;
 const TAG: usize = 16;
 
@@ -127,14 +129,8 @@ impl Codec {
             .map_err(|_| anyhow::anyhow!("checkpoint cipher initialization failed"))
     }
 
-    pub(super) fn seal(self, state: &Checkpoint, nonce: [u8; 12]) -> Result<Vec<u8>> {
-        ensure!(state.memory.len() == self.size, Validation);
-        let mut header = MAGIC.to_vec();
-        header.extend(nonce);
-        let compressor = DeflateEncoder::new(header, Compression::fast());
-        // Sparse pages have two short length fields before each run. Batch
-        // small writes into the compressor without flushing the DEFLATE stream
-        // between records. Propagate the final buffered write failure.
+    fn encode<W: Write>(&self, state: &Checkpoint, compressor: W) -> Result<W> {
+        // Batch the short length fields between sparse page runs.
         let mut encoder = BufWriter::with_capacity(32 * 1024, compressor);
         encoder.write_all(&state.monotonic.to_le_bytes())?;
         encoder.write_all(&state.cid.to_le_bytes())?;
@@ -144,7 +140,25 @@ impl Codec {
         } else {
             state.memory.encode(&mut encoder)?;
         }
-        let mut artifact = encoder.into_inner().map_err(|e| e.into_error())?.finish()?;
+        Ok(encoder.into_inner().map_err(|e| e.into_error())?)
+    }
+
+    pub(super) fn seal(mut self, state: &Checkpoint, nonce: [u8; 12]) -> Result<Vec<u8>> {
+        ensure!(state.memory.len() == self.size, Validation);
+        // Large sparse changes can fit the delta budget with a wider history
+        // window. Keep small changes and portable tickets on DEFLATE.
+        let wide = self.sparse && state.memory.sparse_len() >= 1 << 20;
+        let mut header = if wide { ZSTD_MAGIC } else { MAGIC }.to_vec();
+        header.extend(nonce);
+        let mut artifact = if wide {
+            self.binding.extend_from_slice(ZSTD_MAGIC);
+            let mut compressor = zstd::stream::write::Encoder::new(header, 1)?;
+            compressor.window_log(WINDOW_LOG)?;
+            self.encode(state, compressor)?.finish()?
+        } else {
+            self.encode(state, DeflateEncoder::new(header, Compression::fast()))?
+                .finish()?
+        };
         let tag = self
             .cipher()?
             .seal_in_place_separate_tag(
@@ -159,7 +173,7 @@ impl Codec {
 
     fn validate(&self, artifact: &[u8]) -> Result<()> {
         ensure!(
-            artifact.starts_with(MAGIC)
+            (artifact.starts_with(MAGIC) || self.sparse && artifact.starts_with(ZSTD_MAGIC))
                 && (HEADER + TAG..=self.max_bytes()).contains(&artifact.len()),
             "invalid checkpoint envelope"
         );
@@ -175,9 +189,13 @@ impl Codec {
         self.decode(artifact, true)
     }
 
-    fn decode(self, mut artifact: Vec<u8>, base: bool) -> Result<Checkpoint> {
+    fn decode(mut self, mut artifact: Vec<u8>, base: bool) -> Result<Checkpoint> {
         self.validate(&artifact)?;
         let (header, rest) = artifact.split_at_mut(HEADER);
+        let wide = header.starts_with(ZSTD_MAGIC);
+        if wide {
+            self.binding.extend_from_slice(ZSTD_MAGIC);
+        }
         let payload = self
             .cipher()?
             .open_in_place(
@@ -187,9 +205,33 @@ impl Codec {
                 rest,
             )
             .map_err(|_| anyhow::anyhow!("checkpoint authentication failed"))?;
+        if wide {
+            let (state, stream) = self.restore(base, || {
+                let mut stream =
+                    zstd::stream::read::Decoder::with_buffer(&*payload)?.single_frame();
+                stream.window_log_max(WINDOW_LOG)?;
+                Ok(stream)
+            })?;
+            ensure!(stream.finish().is_empty(), "trailing checkpoint data");
+            Ok(state)
+        } else {
+            let (state, stream) = self.restore(base, || Ok(DeflateDecoder::new(&*payload)))?;
+            ensure!(
+                stream.total_in() == payload.len() as u64,
+                "trailing checkpoint data"
+            );
+            Ok(state)
+        }
+    }
+
+    fn restore<R: Read>(
+        self,
+        base: bool,
+        stream: impl Fn() -> std::io::Result<R>,
+    ) -> Result<(Checkpoint, R)> {
         // Do not allocate from fields inside the compressed stream.
-        let stream = || BufReader::with_capacity(32 * 1024, DeflateDecoder::new(&*payload));
-        let mut decoder = stream();
+        let reader = || stream().map(|input| BufReader::with_capacity(32 * 1024, input));
+        let mut decoder = reader()?;
         let mut meta = [0; 16];
         decoder.read_exact(&mut meta)?;
         let monotonic = u64::from_le_bytes(meta[..8].try_into()?);
@@ -201,7 +243,7 @@ impl Codec {
             Memory::decode_base(&mut decoder, self.size, self.account, || {
                 // Replay the same authenticated plaintext, skipping the device
                 // header we already validated.
-                let mut replay = stream();
+                let mut replay = reader()?;
                 replay.read_exact(&mut [0; 16])?;
                 Ok(replay)
             })?
@@ -210,17 +252,15 @@ impl Codec {
         } else {
             Memory::decode(&mut decoder, self.size, self.account)?
         };
-        ensure!(
-            decoder.read(&mut [0])? == 0 && decoder.get_ref().total_in() == payload.len() as u64,
-            "invalid checkpoint length"
-        );
-        Ok(Checkpoint {
+        ensure!(decoder.read(&mut [0])? == 0, "invalid checkpoint length");
+        let state = Checkpoint {
             template_charge: None,
             memory,
             monotonic,
             cid,
             max,
-        })
+        };
+        Ok((state, decoder.into_inner()))
     }
 }
 
@@ -299,168 +339,5 @@ impl Unkernel {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn checkpoints_interoperate_with_rustcrypto() -> Result<()> {
-        use aes_gcm::{aead::Aead, aead::Payload, Aes256Gcm, KeyInit};
-        for sparse in [false, true] {
-            let codec = || Codec {
-                account: None,
-                key: [3; 32],
-                binding: b"test-cell".to_vec(),
-                size: 8192,
-                sparse,
-            };
-            let snapshot = Checkpoint {
-                template_charge: None,
-                memory: crate::unkernel::wasm::Memory::decode(&mut &[7; 8192][..], 8192, None)?,
-                monotonic: 128,
-                cid: 3,
-                max: 2048,
-            };
-            let nonce = [u8::from(sparse); 12];
-            let artifact = codec().seal(&snapshot, nonce)?;
-            let cipher = Aes256Gcm::new(&codec().key.into());
-            let compressed = cipher
-                .decrypt(
-                    &nonce.into(),
-                    Payload {
-                        msg: &artifact[HEADER..],
-                        aad: &codec().binding,
-                    },
-                )
-                .expect("RustCrypto must authenticate the new envelope");
-            let other = [u8::from(sparse) + 2; 12];
-            let mut reference = MAGIC.to_vec();
-            reference.extend(other);
-            reference.extend(
-                cipher
-                    .encrypt(
-                        &other.into(),
-                        Payload {
-                            msg: &compressed,
-                            aad: &codec().binding,
-                        },
-                    )
-                    .expect("seal reference envelope"),
-            );
-            assert_eq!(codec().open(reference)?.memory, snapshot.memory);
-        }
-        Ok(())
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn fragmented_checkpoint_crosses_multiple_compression_windows() -> Result<()> {
-        let mut raw = vec![0u8; 4096 * 129];
-        for (i, page) in raw.chunks_mut(4096).enumerate().step_by(2) {
-            page.fill(i as u8 + 1);
-        }
-        for sparse in [true, false] {
-            let codec = || Codec {
-                account: None,
-                key: [6; 32],
-                binding: b"fragmented".to_vec(),
-                size: raw.len(),
-                sparse,
-            };
-            let state = Checkpoint {
-                template_charge: None,
-                memory: crate::unkernel::wasm::Memory::decode(&mut &raw[..], raw.len(), None)?,
-                monotonic: 43,
-                cid: 12,
-                max: 4096,
-            };
-            let encoded = codec().seal(&state, [u8::from(sparse); 12])?;
-            let decoded = codec().open(encoded.clone())?;
-            let mut restored = Vec::new();
-            decoded.memory.encode(&mut restored)?;
-            assert_eq!(restored, raw);
-            if sparse {
-                let base = codec().open_base(encoded)?;
-                restored.clear();
-                base.memory.encode(&mut restored)?;
-                assert_eq!(restored, raw);
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn restored_workspace_charges_one_sparse_backing() -> Result<()> {
-        use crate::unkernel::{governor::test_account, wasm::Memory, ResourceLimit, RuntimeLimits};
-        let account = test_account(RuntimeLimits::default().checkpoint_memory_mib(1))?;
-        let codec = || Codec {
-            key: [3; 32],
-            binding: b"restore".to_vec(),
-            account: Some(account.clone()),
-            size: 1 << 20,
-            sparse: true,
-        };
-        let mut payload = vec![17; 1 << 20];
-        payload[256 << 10..512 << 10].fill(0);
-        let state = Checkpoint {
-            memory: Memory::decode(&mut payload.as_slice(), payload.len(), None)?,
-            monotonic: 128,
-            cid: 3,
-            max: 2048,
-            template_charge: None,
-        };
-        let bytes = codec().seal(&state, [4; 12])?;
-        let mut saved = codec().open_base(bytes.clone())?;
-        saved.memory.freeze()?;
-        assert_eq!(saved.memory.retained(), 768 << 10);
-        let mut restored = Vec::new();
-        saved.memory.encode(&mut restored)?;
-        assert_eq!(restored, payload);
-        let error = codec()
-            .open_base(bytes.clone())
-            .err()
-            .expect("two bases cannot fit");
-        assert_eq!(error.downcast_ref(), Some(&ResourceLimit::CheckpointMemory));
-        drop(saved);
-        let mut damaged = bytes.clone();
-        damaged[HEADER] ^= 1;
-        assert!(codec().open_base(damaged).is_err());
-        let mut next = codec().open_base(bytes)?;
-        next.memory.freeze()?;
-        Ok(())
-    }
-
-    #[test]
-    fn sealed_state_is_bounded_and_bound_to_the_host_configuration() -> Result<()> {
-        let codec = || Codec {
-            account: None,
-            key: [3; 32],
-            binding: b"test-cell".to_vec(),
-            size: 4096,
-            sparse: false,
-        };
-        let snapshot = Checkpoint {
-            template_charge: None,
-            memory: crate::unkernel::wasm::Memory::decode(&mut &[4; 4096][..], 4096, None)?,
-            monotonic: 128,
-            cid: 3,
-            max: 2048,
-        };
-        let mut bytes = codec().seal(&snapshot, [9; 12])?;
-        let restored = codec().open(bytes.clone())?;
-        assert_eq!(restored.memory, snapshot.memory);
-        assert_eq!(
-            (restored.monotonic, restored.cid, restored.max),
-            (128, 3, 2048)
-        );
-        let mut other = codec();
-        other.binding.push(1);
-        assert!(other.open(bytes.clone()).is_err());
-        assert!(codec().open(bytes[..HEADER].to_vec()).is_err());
-        bytes[HEADER] ^= 1;
-        assert!(codec().open(bytes).is_err());
-        let mut large = MAGIC.to_vec();
-        large.resize(10000, 0);
-        assert!(codec().open(large).is_err());
-        Ok(())
-    }
-}
+#[path = "portable_tests.rs"]
+mod tests;

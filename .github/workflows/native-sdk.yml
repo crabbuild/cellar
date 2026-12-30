@@ -267,7 +267,8 @@ jobs:
               failed=1
               continue
             fi
-            jq '{host,cpus,relative_to_wasmkernel}' "$report"
+            jq '{host,cpus,relative_to_wasmkernel,
+                 publications:(.summary | del(.wasmkernel) | map_values(.publications))}' "$report"
             mv "$report" "$RUNNER_TEMP/paired-$count.json"
           done
           exit "$failed"
@@ -359,8 +360,10 @@ jobs:
             guest_jit_rebuilds_private_blocks_on_a_kernel_cache_hit \
             shared_tree::expanded_tree_preserves_unchanged_files_and_rolls_back_after_restart \
             wasi_reads_only_explicit_inputs_through_linux \
+            workspaces::incremental::workspace_forks_under_load \
+            workspaces::transfer::workspace_handoff \
             workspaces::sandbox::sandbox_sdk_end_to_end 2>&1 | tee "$RUNNER_TEMP/guest-recovery.log"
-          grep -F 'test result: ok. 5 passed;' "$RUNNER_TEMP/guest-recovery.log"
+          grep -F 'test result: ok. 7 passed;' "$RUNNER_TEMP/guest-recovery.log"
       - name: Read an immutable input directory with a Rust Preview 1 command
         shell: bash
         run: |
@@ -379,7 +382,7 @@ jobs:
             map(.cache_hit) == [false,true] and map(.rewrite_hit) == [false,true] and
             all(.[]; .jit.installed > 0 and .jit.rejected == 0 and .jit.compile_ns > 0 and
                 .jit.peak_vm_bytes > 0 and .jit.peak_vm_bytes <= 16777216)' "$RUNNER_TEMP/codegen.json"
-          jq '.runs[] | del(.samples)' "$RUNNER_TEMP/codegen.json"
+          jq '.runs[] | del(.samples,.publications)' "$RUNNER_TEMP/codegen.json"
       - uses: actions/upload-artifact@v6
         with:
           name: unkernel-codegen-release

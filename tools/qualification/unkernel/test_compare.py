@@ -18,6 +18,12 @@ def measurements(scale):
     return summarize([dict(samples=samples, peak_rss_bytes=scale << 20, cpu_seconds=scale, seconds=scale + 1)])
 
 
+def publications():
+    write = dict(incremental=True, sealed_bytes=100, read_bytes=4096, reused_bytes=8192,
+                 capture_us=0, seal_us=1, publish_us=0, sync_us=0)
+    return [dict(fork=write, reopen=dict(write, incremental=False, sealed_bytes=2 << 20))]
+
+
 class Paired(unittest.TestCase):
     def setUp(self):
         self.data = dict(cellar=measurements(4), optimized=measurements(1),
@@ -79,7 +85,7 @@ class Paired(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "one vCPU"):
                 paired("host", "kernel", ("peer", "set"), Path("test"), 20, 2, extended=True)
         data = dict(profile="jit", compile_us=1, cache_hit=False, rewrite_hit=False,
-                    samples=[[1] * len(METRICS)])
+                    samples=[[1] * len(METRICS)], publications=publications())
         stats = dict(installed=1, rejected=0, exhausted=2, source_bytes=2048,
                      native_bytes=16384, peak_vm_bytes=16384, compile_ns=10000, backoffs=1)
         for profile, hit in [("jit", False), ("cached-jit", False), ("cached-jit", True)]:
@@ -119,7 +125,7 @@ class Paired(unittest.TestCase):
 
     def test_cold_profile_provenance_and_sample_integrity(self):
         data = dict(profile="compute", cache_hit=False, rewrite_hit=False,
-                    compile_us=12, samples=[[1] * len(METRICS)])
+                    compile_us=12, samples=[[1] * len(METRICS)], publications=publications())
         self.assertEqual(validate(data, 1, "compute", False), data)
         for changes in (dict(profile="serial"), dict(cache_hit=True), dict(rewrite_hit=True),
                         dict(compile_us=0), dict(samples=[]), dict(samples=[[1] * 8]),
@@ -132,6 +138,25 @@ class Paired(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate(data, 1, "compute", True)
         self.assertEqual(validate(data["samples"], 1, None, False)["samples"], data["samples"])
+
+    def test_workspace_phases_explain_each_acknowledged_write(self):
+        data = dict(profile="compact", cache_hit=True, rewrite_hit=True, compile_us=2,
+                    samples=[[1] * len(METRICS)], publications=publications(),
+                    seconds=1, peak_rss_bytes=1, cpu_seconds=1)
+        valid = validate(data, 1, "compact", True)
+        report = summarize([valid, valid])["publications"]
+        self.assertEqual(report["fork"]["incremental"], 2)
+        self.assertEqual(report["reopen"]["full"], 2)
+        self.assertEqual(report["reopen"]["median"]["sealed_bytes"], 2 << 20)
+        for bad in (None, [], [None], [{}], publications() * 2):
+            with self.assertRaisesRegex(ValueError, "publication"):
+                validate(dict(data, publications=bad), 1, "compact", True)
+        for key, value in (("sync_us", 1), ("capture_us", -1), ("seal_us", False),
+                           ("incremental", 1), ("sealed_bytes", 0), ("sealed_bytes", (1 << 20) + 1)):
+            bad = publications()
+            bad[0]["fork"][key] = value
+            with self.assertRaisesRegex(ValueError, "fork publication"):
+                validate(dict(data, publications=bad), 1, "compact", True)
 
     def test_transfer_directions_are_distinct_from_guest_file_io(self):
         row = [1] * len(METRICS)

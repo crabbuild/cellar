@@ -39,6 +39,10 @@ pub(super) async fn invoke(context: &Context, provider: &Unkernel, stage: &str) 
             ensure!(initial.read_bytes > 0 && initial.reused_bytes == 0);
             let original = stored_bytes(&db)?;
             ensure!(original > 2_000_000);
+            let full = ws
+                .last_publication()
+                .context("missing initial publication")?;
+            ensure!(!full.incremental && full.sealed_bytes as u64 == original);
             ensure!(ws.fork_many(context, &[]).await.is_err());
             ensure!(ws.fork_many(context, &["one", "one"]).await.is_err());
             ensure!(ws.fork_many(context, &["one", "source"]).await.is_err());
@@ -58,12 +62,19 @@ pub(super) async fn invoke(context: &Context, provider: &Unkernel, stage: &str) 
             ensure!(stored_bytes(&db)? == original);
             let t = now();
             let mut samples = Vec::new();
+            let mut sealed = 0;
             for (id, mut child) in forks.into_iter().enumerate() {
                 ensure!(child.last_checkpoint().is_none());
+                ensure!(child.last_publication().is_none());
                 let script = format!("sha256sum /tmp/data; echo {id} >/tmp/child");
                 ensure!(command(&mut child, context, &script).await? == hash);
                 ensure!(child.generation() == 2);
                 let sample = child.last_checkpoint().context("missing fork capture")?;
+                let published = child
+                    .last_publication()
+                    .context("missing fork publication")?;
+                ensure!(published.incremental && published.pages.capture == sample.capture);
+                sealed += published.sealed_bytes as u64;
                 if cfg!(any(target_os = "linux", target_os = "macos")) {
                     ensure!(
                         sample.reused_bytes >= 2 * 1024 * 1024
@@ -76,6 +87,7 @@ pub(super) async fn invoke(context: &Context, provider: &Unkernel, stage: &str) 
             }
             let run_ms = t.elapsed().as_secs_f64() * 1000.;
             let growth = stored_bytes(&db)? - original;
+            ensure!(growth == sealed, "mismatched stored delta bytes");
             eprintln!("workspace captures initial={initial:?} children={samples:?}");
             eprintln!("workspace load fork_ms={fork_ms:.3} run_ms={run_ms:.3} original={original} added={growth}");
             ensure!(growth < original, "expected bounded checkpoint deltas");
@@ -168,6 +180,8 @@ pub(super) async fn invoke(context: &Context, provider: &Unkernel, stage: &str) 
             .await?;
             let (_, rows, _) = db.sql("SELECT COUNT(DISTINCT artifact), (SELECT COUNT(*) FROM unkernel_workspace_deltas) FROM unkernel_workspace_parts", &[])?;
             ensure!(rows[0] == [json!(1), json!(0)]);
+            let full = ws.last_publication().context("missing replacement base")?;
+            ensure!(!full.incremental && full.sealed_bytes as u64 == stored_bytes(&db)?);
             let mut child = ws.fork(context, "uncached").await?;
             db.sql("DELETE FROM unkernel_workspace_parts WHERE part=0", &[])?;
             ensure!(child.run(context, shell("true")).await.is_err());

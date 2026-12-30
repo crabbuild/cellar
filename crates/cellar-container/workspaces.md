@@ -304,6 +304,11 @@ the committed checkpoint until they diverge. Each guest gets private RAM.
 | Retention | `Config::workspace_retention(names, bytes)` caps workspace and template names together and sealed bytes per cell. Shared bases count once. Exceeding either limit rolls back publication. Remote effects may survive. Recovery and deletion remain available. |
 | Deletion | The last reference releases the stored data. Loaded templates remain valid until invalidated or dropped. |
 
+Sparse workspace and fork payloads of at least 1 MiB use a single Zstandard
+frame with a 256 KiB window. Smaller changes and portable tickets use DEFLATE.
+The authenticated envelope selects the decoder. Upgrade every reader before
+publishing Zstandard checkpoints to other hosts.
+
 On Linux and macOS all CPUs and devices mark writes to 4 KiB pages.
 The boot CPU reads the shared map after the kernel parks its peers.
 
@@ -322,7 +327,10 @@ format stays independent of host memory mappings.
 
 Use `last_checkpoint()` on a workspace or sandbox for the most recent
 acknowledged capture time, bytes read and nonzero bytes reused. Capture time
-excludes encoding and storage sync. See the [load test](tests/support/incremental.rs).
+excludes encoding and storage sync. `last_publication()` also reports
+sealing, SQLite publication and sync times, sealed bytes and whether the
+write was incremental. Both observations are local to the handle. See the
+[load test](tests/support/incremental.rs).
 
 Each explicit template load counts toward the provider’s [template RAM limits](unkernel.md#prepared-linux-templates).
 A refused load leaves the durable template intact.
