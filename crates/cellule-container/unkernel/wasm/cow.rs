@@ -39,7 +39,7 @@ impl Builder {
             size,
             ranges: Vec::new(),
             #[cfg(target_os = "linux")]
-            file: backing(size).ok()?,
+            file: super::memfd::create(c"cellule-ram", size).ok()?,
             #[cfg(target_os = "macos")]
             region: Region::map(size, -1)?,
         })
@@ -69,7 +69,7 @@ impl Builder {
         #[cfg(target_os = "linux")]
         let mut region = {
             use std::os::fd::AsRawFd;
-            seal(&self.file).ok()?;
+            super::memfd::seal(&self.file).ok()?;
             Region::map(self.size, self.file.as_raw_fd())?
         };
         #[cfg(target_os = "macos")]
@@ -215,35 +215,4 @@ impl Drop for Region {
             libc::munmap(self.ptr.cast(), self.size);
         }
     }
-}
-
-#[cfg(target_os = "linux")]
-fn backing(size: usize) -> std::io::Result<std::fs::File> {
-    use std::{fs::File, os::fd::FromRawFd};
-    // SAFETY: a static terminated label and supported flags create an
-    // anonymous RAM file. Ownership transfers to File exactly once.
-    let fd = unsafe {
-        libc::memfd_create(
-            c"cellule-ram".as_ptr(),
-            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
-        )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: fd is fresh and was checked above.
-    let file = unsafe { File::from_raw_fd(fd) };
-    file.set_len(size as u64)?;
-    Ok(file)
-}
-
-#[cfg(target_os = "linux")]
-fn seal(file: &std::fs::File) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
-    // SAFETY: the descriptor is live and the third argument is a seal mask.
-    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
 }

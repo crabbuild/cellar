@@ -27,8 +27,12 @@ fn fixture(ops: &[Instruction<'_>]) -> Vec<u8> {
 }
 
 fn region(body: &[Instruction<'_>], labels: &[u32]) -> Vec<u8> {
+    dispatch(Loop(Empty), body, labels)
+}
+
+fn dispatch(header: Instruction<'_>, body: &[Instruction<'_>], labels: &[u32]) -> Vec<u8> {
     let mut ops = vec![
-        Loop(Empty),
+        header,
         Block(Empty),
         Block(Empty),
         Block(Empty),
@@ -73,7 +77,7 @@ fn execute(wasm: &[u8]) -> Result<Vec<i64>> {
 fn only_a_complete_dispatch_table_receives_the_full_region_cutoff() -> Result<()> {
     for (count, extra, expected) in [
         (32, false, Region::Full),
-        (30, false, Region::Other),
+        (30, false, Region::Growing),
         (32, true, Region::Other),
     ] {
         let labels: Vec<u32> = (0..count).collect();
@@ -105,7 +109,7 @@ fn direct_branches_keep_the_selected_member_and_fallthrough() -> Result<()> {
         let mut bytes = region(&body, &[0, 1, 2]);
         let before = execute(&bytes)?;
         simplify(&mut bytes)?;
-        assert_eq!(bytes, region(&direct, &[0, 1, 2]));
+        assert_eq!(bytes, dispatch(Block(Empty), &direct, &[0, 1, 2]));
         assert_eq!(execute(&bytes)?, before);
     }
     Ok(())
@@ -113,8 +117,9 @@ fn direct_branches_keep_the_selected_member_and_fallthrough() -> Result<()> {
 
 #[test]
 fn preserve_a_self_loop_beside_a_direct_exit() -> Result<()> {
-    let body = |exit| {
-        region(
+    let body = |header, exit| {
+        dispatch(
+            header,
             &[
                 Loop(Empty),
                 LocalGet(1),
@@ -132,10 +137,31 @@ fn preserve_a_self_loop_beside_a_direct_exit() -> Result<()> {
             &[0, 1, 2],
         )
     };
-    let mut bytes = body(Br(3));
+    let mut bytes = body(Loop(Empty), Br(3));
     let before = execute(&bytes)?;
     simplify(&mut bytes)?;
-    assert_eq!(bytes, body(Br(2)));
+    assert_eq!(bytes, body(Block(Empty), Br(2)));
+    assert_eq!(execute(&bytes)?, before);
+    Ok(())
+}
+
+#[test]
+fn retain_dispatch_loop_when_another_branch_still_uses_it() -> Result<()> {
+    let body = |branch| {
+        [
+            I64Const(1),
+            LocalSet(0),
+            LocalGet(1),
+            branch,
+            LocalGet(0),
+            LocalSet(0),
+            Br(2),
+        ]
+    };
+    let mut bytes = region(&body(BrIf(2)), &[0, 1, 2]);
+    let before = execute(&bytes)?;
+    simplify(&mut bytes)?;
+    assert_eq!(bytes, region(&body(BrIf(0)), &[0, 1, 2]));
     assert_eq!(execute(&bytes)?, before);
     Ok(())
 }

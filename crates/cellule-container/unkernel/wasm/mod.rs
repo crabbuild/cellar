@@ -27,6 +27,8 @@ mod jit_stubs;
 mod kernel;
 #[cfg(feature = "unkernel-kvm")]
 mod kvm;
+#[cfg(target_os = "linux")]
+mod memfd;
 mod memory;
 pub(super) use memory::Memory;
 mod port;

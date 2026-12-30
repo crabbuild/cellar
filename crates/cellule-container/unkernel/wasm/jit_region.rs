@@ -13,6 +13,7 @@ const FULL_TABLE: usize = 2 * 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Region {
+    Growing,
     Full,
     Other,
 }
@@ -23,14 +24,12 @@ struct Label {
     unused_loop: bool,
 }
 
-fn mark(stack: &mut [Label], depth: u32) -> Result<usize> {
-    let index = stack
+fn target_index(stack: &[Label], depth: u32) -> Result<usize> {
+    stack
         .len()
         .checked_sub(1)
         .and_then(|top| top.checked_sub(depth as usize))
-        .context("invalid guest branch depth")?;
-    stack[index].unused_loop = false;
-    Ok(index)
+        .context("invalid guest branch depth")
 }
 
 struct Dispatch {
@@ -135,25 +134,34 @@ pub(super) fn simplify(bytes: &mut [u8]) -> Result<Region> {
                     }
                 }
                 Operator::Br { relative_depth } | Operator::BrIf { relative_depth } => {
-                    let target = mark(&mut stack, relative_depth)?;
+                    let mut target = target_index(&stack, relative_depth)?;
                     if let (Some(table), Some(i)) = (&dispatch, destination) {
                         // Preserve the encoded width. The forward depth is
                         // strictly smaller than the original branch depth.
                         if bytes[at + 1] < 128 {
                             if let Some(depth) = table.forward(&stack, target, i) {
                                 patches.push((at + 1, depth));
+                                // Only surviving back edges need a loop header.
+                                target = stack.len() - 1 - usize::from(depth);
                             }
                         }
                     }
+                    stack[target].unused_loop = false;
                 }
                 Operator::BrTable { targets } => {
-                    mark(&mut stack, targets.default())?;
+                    let default = target_index(&stack, targets.default())?;
+                    stack[default].unused_loop = false;
                     for label in targets.targets() {
-                        mark(&mut stack, label?)?;
+                        let target = target_index(&stack, label?)?;
+                        stack[target].unused_loop = false;
                     }
                     dispatch = Dispatch::read(bytes, &stack, at, targets);
-                    if dispatch.as_ref().is_some_and(|d| d.count == FULL_TABLE) {
-                        region = Region::Full;
+                    if let Some(table) = &dispatch {
+                        if table.count == FULL_TABLE {
+                            region = Region::Full;
+                        } else if region != Region::Full {
+                            region = Region::Growing;
+                        }
                     }
                 }
                 Operator::Else | Operator::Unreachable | Operator::Return => {}

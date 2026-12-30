@@ -30,8 +30,10 @@ const VM_BYTES: u32 = 2 * 1024 * 1024;
 // A growing region can be replaced on the next exit. Spend less time
 // optimizing those intermediate versions and more on full dispatch tables.
 // Even full regions must switch to quick compilation to bound stalls.
-const FAST_REGION_BYTES: usize = 4 * 1024;
-const FAST_FULL_REGION_BYTES: usize = 16 * 1024;
+// Preserve the higher standalone cutoff for independent self-loops.
+const FAST_BLOCK_BYTES: usize = 4 * 1024;
+const FAST_GROWING_REGION_BYTES: usize = 3 * 1024;
+const FAST_FULL_REGION_BYTES: usize = 12 * 1024;
 
 // Wasmtime keeps compiled code alive in instantiated Stores. Count the
 // entire compilation image, including metadata, before instantiation.
@@ -134,8 +136,9 @@ impl Settings {
 
     fn compiler<'a>(&'a self, engine: &'a Engine, bytes: usize, region: Region) -> &'a Engine {
         let cutoff = match region {
+            Region::Growing => FAST_GROWING_REGION_BYTES,
             Region::Full => FAST_FULL_REGION_BYTES,
-            Region::Other => FAST_REGION_BYTES,
+            Region::Other => FAST_BLOCK_BYTES,
         };
         if bytes >= cutoff {
             if let Some(quick) = &self.region_compiler {
@@ -150,6 +153,16 @@ impl Settings {
         let region = jit_region::simplify(wasm)?;
         let compiler = self.compiler(engine, wasm.len(), region);
         let compiled = compiler.precompile_module(wasm)?;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(file) = super::memfd::sparse_code(&compiled) {
+            // SAFETY: sparse_code verified every byte against this engine-
+            // compatible compiler's output after sealing against all writes
+            // and size changes. Wasmtime owns the immutable mapping.
+            if let Ok(module) = unsafe { Module::deserialize_open_file(engine, file) } {
+                return Ok(module);
+            }
+            // A host may permit anonymous JIT memory but deny executable files.
+        }
         // SAFETY: Only the exact, unmodified output of this Wasmtime build's
         // precompile_module reaches deserialize. It stays in host memory.
         // Wasmtime checks compatibility with the executing engine on load.
@@ -619,9 +632,17 @@ mod tests {
         isolated.configure_compiler(&engine, false)?;
         let mut fast = Settings::new(8)?;
         fast.configure_compiler(&engine, true)?;
-        let small = isolated.compiler(&engine, FAST_REGION_BYTES - 1, Region::Other);
-        let large = isolated.compiler(&engine, FAST_REGION_BYTES, Region::Other);
+        let small = isolated.compiler(&engine, FAST_BLOCK_BYTES - 1, Region::Other);
+        let large = isolated.compiler(&engine, FAST_BLOCK_BYTES, Region::Other);
         assert!(!Engine::same(small, large));
+        assert!(Engine::same(
+            small,
+            isolated.compiler(&engine, FAST_GROWING_REGION_BYTES - 1, Region::Growing)
+        ));
+        assert!(Engine::same(
+            large,
+            isolated.compiler(&engine, FAST_GROWING_REGION_BYTES, Region::Growing)
+        ));
         assert!(Engine::same(
             small,
             isolated.compiler(&engine, FAST_FULL_REGION_BYTES - 1, Region::Full)
@@ -632,7 +653,7 @@ mod tests {
         ));
         assert!(Engine::same(
             fast.compiler(&engine, 1, Region::Other),
-            fast.compiler(&engine, FAST_REGION_BYTES, Region::Full)
+            fast.compiler(&engine, FAST_BLOCK_BYTES, Region::Full)
         ));
         assert!(!Engine::same(large, &engine));
         assert!(!large.get_parallel_compilation());
@@ -643,7 +664,7 @@ mod tests {
         let mut region = wasm_encoder::Module::new();
         region.section(&wasm_encoder::CustomSection {
             name: "padding".into(),
-            data: vec![0; FAST_REGION_BYTES].into(),
+            data: vec![0; FAST_BLOCK_BYTES].into(),
         });
         let large_module = isolated.transient_module(&engine, &mut region.finish())?;
         assert!(Engine::same(large_module.engine(), &engine));

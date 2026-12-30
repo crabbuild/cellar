@@ -30,9 +30,9 @@ Compile once and share the image. Native execution needs neither Node.js nor Doc
 | `Image::compile_jit(&bytes, 256)` | Experimental single-CPU acceleration for trusted jobs. No disk cache. |
 | `Image::compile_cached_jit(&bytes, directory, 256)` | Reuse the compute kernel cache. Each VM compiles its own guest blocks in memory, including after recovery. |
 
-Each VM gets 1–512 compilation attempts, up to 2 MiB of Wasm source and 16 MiB of compiled guest images. Expensive compilation raises the hotness threshold. Each task waits for 2,048 interpreter stub calls before reusing other tasks’ blocks. Up to 1,024 extra bindings remain charged until their stores exit. Exhaustion returns to the interpreter.
+Each VM allows 1–512 attempts, 2 MiB of Wasm and 16 MiB of compiled images. Costly compilation raises the hotness threshold. Tasks reuse translations after 2,048 stub calls. Stores retain up to 1,024 extra bindings per VM until teardown. Exhaustion falls back to interpretation. Budget separately for compiler scratch, stores and kernel.
 
-Guest JIT optimizes blocks below 4 KiB and full 16-member regions below 16 KiB. Larger blocks and `with_fast_jit_compilation()?` skip optional compiler passes, which can slow loops. `with_jit_chaining()?` enables private task tables. In `guest_jit_stats()`, `chained` counts tail-call translations, `rebound` counts task reuse and `binding_limit` counts fallbacks at capacity. Budget separately for compiler scratch space, Wasmtime stores and the kernel.
+JIT optimization cutoffs are 4 KiB for standalone blocks, 3 KiB for growing regions and 12 KiB for full 16-member regions. Larger translations and `with_fast_jit_compilation()?` skip optional passes. `with_jit_chaining()?` enables private tables. In `guest_jit_stats()`, `chained` counts tail-call translations, `rebound` counts reuse and `binding_limit` counts capacity fallbacks. ARM64 Linux can save RAM with sealed sparse files, retaining one descriptor per image.
 
 This example uses `anyhow` and reads `unkernel.wasm` from the working directory. Share the provider and pass the cell context to each job.
 
