@@ -76,10 +76,22 @@ async fn serve(f: &Fixture, drain: Duration) -> Result<Live> {
     );
     let owner = listener.clone();
     let (stop, stopped) = watch::channel(false);
-    let task = f
+    let mut task = f
         .domain
         .spawn(async move { owner.run_bound(socket, stopped).await })?;
-    wait(f, || Ok(listener.page(None, 1)?.is_some_and(|p| p.fresh))).await?;
+    // Preserve an explicit startup refusal instead of waiting for the page
+    // deadline after the owner has already shut down.
+    f.domain
+        .run(async {
+            asyncrt::select! {
+                joined = &mut task => {
+                    joined??;
+                    anyhow::bail!("service stopped during startup")
+                },
+                ready = wait(f, || Ok(listener.page(None, 1)?.is_some_and(|p| p.fresh))) => ready,
+            }
+        })
+        .await??;
     let resolver = FleetServiceResolver::new(
         &f.catalog,
         id,
@@ -98,6 +110,35 @@ async fn serve(f: &Fixture, drain: Duration) -> Result<Live> {
         task,
         calls,
     })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn untrusted_heartbeat_timestamp_stops_listener_and_withdraws_boot() -> Result<()> {
+    let mut f = Fixture::new().await?;
+    f.domain.shutdown().await;
+    f.domain =
+        ExecutionDomain::with_wall_clock(tokio::runtime::Handle::current(), Arc::new(|| 30_000));
+    f.catalog = Fixture::catalog(&f.domain, f.bucket.clone())?;
+    let Err(error) = serve(&f, TIMEOUT).await else {
+        anyhow::bail!("listener accepted an unrelated store clock")
+    };
+    ensure!(
+        matches!(
+            error.downcast_ref::<FleetCatalogError>(),
+            Some(FleetCatalogError::Refused("expired service heartbeat"))
+        ),
+        "{error:#}"
+    );
+    let cut = f.catalog.read(TIMEOUT).await?;
+    let node = NodeId::new([1; 16])?;
+    ensure!(cut.discovery_service_count() == 0);
+    ensure!(f
+        .catalog
+        .node_reservation(&cut, node, TIMEOUT)
+        .await?
+        .is_some());
+    f.close().await;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
