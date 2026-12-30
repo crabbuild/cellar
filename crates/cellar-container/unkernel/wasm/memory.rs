@@ -19,6 +19,14 @@ static ZERO: [u8; 65536] = [0; 65536];
 
 pub(super) type Run = (usize, Bytes);
 
+fn same_budget(a: &Option<Account>, b: &Option<Account>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.same_budget(b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 // A sliced run or a COW mapping can outlive its originating checkpoint.
 // Keep the reservation on the backing allocation down to its last Bytes view.
 struct Payload {
@@ -63,6 +71,9 @@ pub(in crate::unkernel) struct Memory {
     runs: Vec<Run>,
     image: Option<Arc<cow::Image>>,
     overlay: Vec<Run>,
+    // Only metered compute recaptures need to distinguish the runs they
+    // borrowed from the old mapping when a save becomes a full rebase.
+    borrowed: Option<Vec<usize>>,
     pub(in crate::unkernel) read_bytes: usize,
     pub(in crate::unkernel) reused_bytes: usize,
 }
@@ -90,6 +101,9 @@ impl PartialEq for Memory {
 pub(super) struct Tracker {
     image: Weak<cow::Image>,
     compute: bool,
+    // A compute guest has no dirty map. Its comparison source can never
+    // authorize skipping a read, even if the profile changes on restore.
+    comparison: Option<(Weak<cow::Image>, Option<Account>)>,
 }
 
 impl Tracker {
@@ -104,6 +118,10 @@ impl Tracker {
     // already own a stage-two mapping. Keep untracked RAM pinned by default.
     fn can_remap(&self, flags: Option<&SharedMemory>) -> bool {
         self.compute || flags.is_some()
+    }
+
+    fn remember(&mut self, image: &Arc<cow::Image>, account: &Option<Account>) {
+        self.comparison = Some((Arc::downgrade(image), account.clone()));
     }
 
     fn arm(
@@ -169,7 +187,9 @@ impl Tracker {
                         let bytes = &mut scratch[..end - at];
                         read += bytes.len();
                         ram.read_into(at, bytes)?;
-                        retain_dirty(&mut runs, &account, &image, at, bytes)?;
+                        nonzero(at, bytes, &mut |pos, data| {
+                            retain_compared(&mut runs, &account, &image, pos, data)
+                        })?;
                         at = end;
                     } else {
                         while index < image.ranges.len() && image.ranges[index].end <= at {
@@ -194,6 +214,35 @@ impl Tracker {
             saved.reused_bytes = reused;
             return Ok(saved);
         }
+        if self.compute && flags.is_none() {
+            let hint = self.comparison.as_ref().and_then(|(weak, owner)| {
+                weak.upgrade()
+                    .filter(|base| base.data.len() == size && same_budget(owner, &account))
+            });
+            if let Some(image) = hint {
+                // Compare against the original base on every capture. The
+                // live guest can have diverged from any previous delta.
+                let mut runs = Vec::new();
+                let read = scan(ram, &free, bits, |at, data| {
+                    retain_compared(&mut runs, &account, &image, at, data)
+                })?;
+                let mut saved = Memory::new(size, runs, account);
+                if saved.account.is_some() {
+                    saved.borrowed = Some(
+                        saved
+                            .runs
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, (at, data))| {
+                                std::ptr::eq(data.as_ptr(), image.data[*at..].as_ptr()).then_some(i)
+                            })
+                            .collect(),
+                    );
+                }
+                saved.read_bytes = read;
+                return Ok(saved);
+            }
+        }
         // Building a private mapping does not require write tracking. The
         // compute profile still scans every live page on its next capture.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -201,6 +250,8 @@ impl Tracker {
             if let Some(saved) = Memory::capture_backed(ram, &free, bits, &account)? {
                 if let (Some(image), Some(flags)) = (&saved.image, flags) {
                     self.arm(image, flags, &free, bits)?;
+                } else if let Some(image) = &saved.image {
+                    self.remember(image, &account);
                 }
                 return Ok(saved);
             }
@@ -229,47 +280,46 @@ fn pages(
     })
 }
 
+// Both the compute scan and dirty-page path supply nonzero runs here.
 // Flags record writes, not changes. Several CPUs can touch the same page,
 // restore its original contents, or dirty a neighboring page conservatively.
 // Keep matching pages on the charged, immutable backing. Compare the parked
 // copy only, never live RAM. A zero page remains a hole even over a nonzero
 // base. Group adjacent pages to avoid allocating a payload per page.
-fn retain_dirty(
+fn retain_compared(
     runs: &mut Vec<Run>,
     account: &Option<Account>,
     image: &cow::Image,
-    offset: usize,
-    bytes: &[u8],
+    at: usize,
+    data: &[u8],
 ) -> Result<()> {
-    nonzero(offset, bytes, &mut |at, data| {
-        let mut start = 0;
-        let mut shared = false;
-        let mut index = image.ranges.partition_point(|r| r.end <= at);
-        let mut append = |from, end, reuse| -> Result<()> {
-            let slice = if reuse {
-                image.data.slice(at + from..at + end)
-            } else {
-                Payload::copy(account, &data[from..end])?
-            };
-            runs.push((at + from, slice));
-            Ok(())
+    let mut start = 0;
+    let mut shared = false;
+    let mut index = image.ranges.partition_point(|r| r.end <= at);
+    let mut append = |from, end, reuse| -> Result<()> {
+        let slice = if reuse {
+            image.data.slice(at + from..at + end)
+        } else {
+            Payload::copy(account, &data[from..end])?
         };
-        for (i, page) in data.chunks(PAGE).enumerate() {
-            let pos = at + i * PAGE;
-            while index < image.ranges.len() && image.ranges[index].end <= pos {
-                index += 1;
-            }
-            // Avoid faulting untouched holes into the base mapping.
-            let matches = image.ranges.get(index).is_some_and(|r| r.start <= pos)
-                && page == &image.data[pos..pos + page.len()];
-            if i > 0 && matches != shared {
-                append(start, i * PAGE, shared)?;
-                start = i * PAGE;
-            }
-            shared = matches;
+        runs.push((at + from, slice));
+        Ok(())
+    };
+    for (i, page) in data.chunks(PAGE).enumerate() {
+        let pos = at + i * PAGE;
+        while index < image.ranges.len() && image.ranges[index].end <= pos {
+            index += 1;
         }
-        append(start, data.len(), shared)
-    })
+        // Avoid faulting untouched holes into the base mapping.
+        let matches = image.ranges.get(index).is_some_and(|r| r.start <= pos)
+            && page == &image.data[pos..pos + page.len()];
+        if i > 0 && matches != shared {
+            append(start, i * PAGE, shared)?;
+            start = i * PAGE;
+        }
+        shared = matches;
+    }
+    append(start, data.len(), shared)
 }
 
 // Some allocated pages (notably zero-initialized kernel data) are entirely
@@ -337,6 +387,7 @@ impl Memory {
             runs,
             image: None,
             overlay: Vec::new(),
+            borrowed: None,
             read_bytes: 0,
             reused_bytes: 0,
         }
@@ -346,16 +397,35 @@ impl Memory {
         if self.image.is_some() && self.overlay.is_empty() {
             return Ok(());
         }
+        // A high-churn compute save used to allocate one independent image.
+        // Keep that budget attainable. If a second complete mapping would
+        // exceed it, keep the changed payloads and detach only the borrowed
+        // runs. This sparse base uses the ordinary copy restore path.
+        let retained = self.retained();
+        if let (Some(indices), Some(account)) = (&self.borrowed, &self.account) {
+            if !account.fits_checkpoint(retained) {
+                let mut detached = Vec::with_capacity(indices.len());
+                for &i in indices {
+                    detached.push((i, Payload::copy(&self.account, &self.runs[i].1)?));
+                }
+                for (i, data) in detached {
+                    self.runs[i].1 = data;
+                }
+                self.borrowed = None;
+                return Ok(());
+            }
+        }
         // Building the sparse mapping briefly owns both copies. A failed
         // reservation leaves every original run valid and accounted.
         let mut charge = Pages::new(self.account.clone());
-        charge.grow(self.retained())?;
+        charge.grow(retained)?;
         if let Some(image) = cow::Image::build(self.size, &self.runs, charge) {
             for (at, data) in &mut self.runs {
                 *data = image.data.slice(*at..*at + data.len());
             }
             self.image = Some(image);
             self.overlay.clear();
+            self.borrowed = None;
         }
         Ok(())
     }
@@ -462,14 +532,6 @@ impl Memory {
         })
     }
 
-    fn same_budget(&self, other: &Self) -> bool {
-        match (&self.account, &other.account) {
-            (Some(a), Some(b)) => a.same_budget(b),
-            (None, None) => true,
-            _ => false,
-        }
-    }
-
     // A missing page in a full capture means zero. In a delta it means
     // unchanged, so clearing a previously occupied page needs an explicit run.
     // Report the current backing too, so a short-lived encoder can reference
@@ -520,7 +582,7 @@ impl Memory {
     // existing rebase threshold before building an unpublishable delta.
     pub(in crate::unkernel) fn workspace_delta(&self, current: &Self) -> Result<Option<Self>> {
         let mut remaining = current.retained() / 2;
-        if !self.same_budget(current) {
+        if !same_budget(&self.account, &current.account) {
             // Do not transfer reservations between accounts.
             let owned = self.difference(current)?;
             return Ok((owned.retained() <= remaining).then_some(owned));
@@ -591,7 +653,9 @@ impl Memory {
         // A COW restore already retains the complete delta, including
         // explicit zeroes. Slice that same charged allocation for the
         // nonzero view. Never retain another cell's reservation.
-        let share = self.overlay.is_empty() && self.image.is_some() && self.same_budget(delta);
+        let share = self.overlay.is_empty()
+            && self.image.is_some()
+            && same_budget(&self.account, &delta.account);
         let mut runs = Vec::new();
         let mut cursor = 0;
         let mut base = self.runs.iter().peekable();
@@ -674,6 +738,8 @@ impl Memory {
                 let mut temporary = Pages::new(self.account.clone());
                 temporary.grow(self.size.div_ceil(PAGE))?;
                 tracker.arm(image, flags, &[], 0)?;
+            } else {
+                tracker.remember(image, &self.account);
             }
             for (at, bytes) in &self.overlay {
                 ram.write(flags, *at, bytes)?;

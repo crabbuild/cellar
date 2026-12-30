@@ -354,6 +354,18 @@ impl Account {
         self.host.report(state.usage);
     }
 
+    // Advisory only. Every allocation still reserves its bytes under the lock.
+    pub(super) fn fits_checkpoint(&self, bytes: usize) -> bool {
+        self.check(
+            &self.host.state.lock().unwrap(),
+            Allocation {
+                bytes,
+                ..Default::default()
+            },
+        )
+        .is_ok()
+    }
+
     pub(super) fn pressure(&self, mib: u32, cpus: u32) -> Option<ResourceLimit> {
         self.check(
             &self.host.state.lock().unwrap(),

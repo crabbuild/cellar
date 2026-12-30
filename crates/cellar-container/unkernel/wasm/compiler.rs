@@ -17,11 +17,35 @@ impl CompilerPool {
     }
 
     pub(super) fn compile<T: Send>(self, compile: impl FnOnce() -> T + Send) -> Result<T> {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(self.0)
-            .thread_name(|i| format!("linux-compile-{i}"))
-            .build_scoped(|worker| worker.run(), |pool| pool.install(compile))
-            .context("start Linux kernel compiler workers")
+        // An implicit scope join can finish before thread-local destructors.
+        // Join each OS thread explicitly so its compiler scratch is gone
+        // before returning, including after a partial pool startup failure.
+        std::thread::scope(|scope| {
+            let mut workers = Vec::with_capacity(self.0);
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(self.0)
+                .spawn_handler(|worker| {
+                    let thread = std::thread::Builder::new()
+                        .name(format!("linux-compile-{}", worker.index()))
+                        .spawn_scoped(scope, move || worker.run())?;
+                    workers.push(thread);
+                    Ok(())
+                })
+                .build()
+                .context("start Linux kernel compiler workers");
+            // Drop the pool before joining. A panic resumes only after the
+            // workers have exited, with no further access to compiler state.
+            let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                pool.map(|pool| pool.install(compile))
+            }));
+            let mut failed = false;
+            for worker in workers {
+                failed |= worker.join().is_err();
+            }
+            let result = output.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            ensure!(!failed, "Linux kernel compiler worker panicked");
+            result
+        })
     }
 }
 

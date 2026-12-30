@@ -417,10 +417,11 @@ jobs:
             shared_tree::expanded_tree_preserves_unchanged_files_and_rolls_back_after_restart \
             wasi_reads_only_explicit_inputs_through_linux \
             workspaces::incremental::workspace_forks_under_load \
+            workspaces::incremental::compute_forks_with_one_checkpoint_budget \
             workspaces::shared_files::shared_files_survive_fork_and_restart \
             workspaces::transfer::workspace_handoff \
             workspaces::sandbox::sandbox_sdk_end_to_end 2>&1 | tee "$RUNNER_TEMP/guest-recovery.log"
-          grep -F 'test result: ok. 9 passed;' "$RUNNER_TEMP/guest-recovery.log"
+          grep -F 'test result: ok. 10 passed;' "$RUNNER_TEMP/guest-recovery.log"
       - name: Exercise read-only inputs and disposable scratch with Rust Preview 1 commands
         shell: bash
         run: |

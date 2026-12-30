@@ -313,14 +313,14 @@ frame with a 256 KiB window. Smaller changes and portable tickets use DEFLATE.
 The authenticated envelope selects the decoder. Upgrade every reader before
 publishing Zstandard checkpoints to other hosts.
 
-On Linux and macOS all CPUs and devices mark writes to 4 KiB pages.
-The boot CPU reads the shared map after the kernel parks its peers.
+Forks restore a private copy-on-write mapping and replay any delta when possible.
+The serialized format stays independent of host mappings.
 
-Forks restore a private copy-on-write mapping and replay any
-delta. With a resident base, capture reuses clean pages. Unavailable
-backing storage and expired bases can require a full scan. The serialized
-format stays independent of host memory mappings.
-
+- Tracked profiles mark 4 KiB writes from CPUs and devices. After parking, only
+  clean pages reused without reading count toward `reused_bytes`.
+- Compute scans all live pages (`read_bytes`) and shares equal pages with a
+  resident base under the same budget. A full save can copy borrowed pages
+  into independent sparse storage if a new mapping would exceed that budget.
 - For 2–16 vCPUs, try `Image::compile_cached_compact(&kernel, &cache, cpus)`
   with a private absolute cache path. This experimental [profile](unkernel/wasm/compact.rs)
   shares one 64 KiB dispatch page per VM across separate task Stores.
