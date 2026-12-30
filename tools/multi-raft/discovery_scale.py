@@ -39,6 +39,7 @@ LIBRARY = (
     "raft::discovery::tests::retired_member_cannot_poison_live_probes_or_authorize_relays",
     "raft::discovery::tests::staggered_start_preserves_direct_partition_healing",
     "raft::discovery::tests::partition_rejoin_limits_silent_dials_and_preserves_direct_attempts",
+    "raft::discovery::tests::missing_peer_retries_bound_failed_rounds_without_starving_healing",
     "raft::discovery::tests::retained_generations_trigger_bounded_owner_replacement",
     "raft::discovery::tests::transport_counters_distinguish_local_deadlines_from_remote_failures",
     "raft::fleet_catalog::records::tests::probes_span_only_uninterrupted_discovery_publications",

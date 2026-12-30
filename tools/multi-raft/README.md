@@ -204,12 +204,12 @@ every observer. The in-memory store and local network share one machine.
   Rotate again after convergence with a 300 ms delay on the renewed owner's
   outbound receipts. Require supplemental requests, accepted replies and full coverage.
 
-The runner repeats the two-group case in a fresh process after the
-discovery-only case. Both trials must pass independently. A separate trial
-observes without scheduling hints, closes all listeners before voter loss
-and checks both repairs with targeted resolution alone. Require every
-survivor to observe removal, resume with a signed successor in staggered
-order and converge on the remaining roster.
+Repeat the two-group case in a fresh process after discovery-only testing. Both runs must pass.
+Separately observe without scheduling hints, close all listeners before voter loss
+and verify both repairs through targeted resolution. Require every survivor to
+observe removal, resume with a signed successor in staggered order and converge.
+
+Both large fallback trials must defer direct retries. Separate deferred turns from outbound failures during resume.
 
 ## Partitioned loopback and external storage
 

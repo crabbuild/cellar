@@ -3,7 +3,49 @@
 //! Rank sampling for discovery announcements. The index contains node IDs
 //! only. Every selection resolves a peer through the current verified roster.
 use super::{NodeId, Peer, Roster};
+use rand::Rng;
 use std::collections::BTreeMap;
+
+/// One budget per connected owner. During a staged restart, walking the
+/// missing suffix can hit a different closed listener on *every* turn.
+/// Per-address backoff would therefore allow the entire burst through.
+#[derive(Default)]
+pub(super) struct MissingRetry {
+    retry_at: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Round {
+    Ordinary,
+    Missing,
+    Defer,
+}
+
+impl MissingRetry {
+    pub(super) fn round(&mut self, now: u64, total: usize, connected: usize) -> Round {
+        if total <= 64 || connected == 0 || connected + 1 >= total {
+            self.reset();
+            Round::Ordinary
+        } else if now < self.retry_at {
+            Round::Defer
+        } else {
+            Round::Missing
+        }
+    }
+
+    pub(super) fn failed(&mut self, now: u64, rng: &mut impl Rng) {
+        let delay = if self.retry_at == 0 {
+            rng.gen_range(12_000..=15_000)
+        } else {
+            rng.gen_range(24_000..=30_000)
+        };
+        self.retry_at = now.saturating_add(delay);
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.retry_at = 0;
+    }
+}
 
 /// Keep connected IDs in the prefix and unobserved IDs in the suffix.
 /// Crossing the boundary costs one swap. A cold start keeps catalog order

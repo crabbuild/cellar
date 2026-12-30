@@ -369,6 +369,9 @@ export type RaftDiscovery = {
   dropped_frames: number
   feed_requests: number
   renewal_samples: number
+  missing_requests: number
+  missing_failures: number
+  missing_deferred: number
   feed_replies: number
   backoff_reason: string | null
   renewals: number

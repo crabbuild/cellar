@@ -74,6 +74,12 @@ pub struct RaftDiscoveryPage {
     pub feed_requests: u64,
     /// Subset of feed_requests sent by a renewed owner during catch-up.
     pub renewal_samples: u64,
+    /// Direct announcements to missing peers by connected large-partition owners.
+    pub missing_requests: u64,
+    /// Transport failures among missing_requests, also counted in failed_connections.
+    pub missing_failures: u64,
+    /// Missing-peer rounds skipped before selecting a destination or opening a socket.
+    pub missing_deferred: u64,
     /// Matched, authenticated Feed replies accepted by Foca on the original dial.
     pub feed_replies: u64,
     /// Current local traffic backoff. No peer or credential identifiers.
@@ -139,6 +145,14 @@ impl std::error::Error for Renewal {}
 pub(super) enum Direction {
     Inbound,
     Outbound,
+    OutboundMissing,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Feed {
+    Ordinary,
+    Supplemental,
+    Missing,
 }
 
 // The host and the recovery controller may have different monotonic origins.
@@ -175,6 +189,9 @@ struct State {
     dropped: u64,
     feed_requests: u64,
     renewal_samples: u64,
+    missing_requests: u64,
+    missing_failures: u64,
+    missing_deferred: u64,
     feed_replies: u64,
     backoff_reason: Option<&'static str>,
     renewals: u64,
@@ -427,11 +444,18 @@ impl Monitor {
 
     pub(super) fn failed(&self, direction: Direction, timeout: bool) {
         let mut s = self.0.lock();
+        if matches!(direction, Direction::OutboundMissing) {
+            s.missing_failures = s.missing_failures.saturating_add(1);
+        }
         let count = match (direction, timeout) {
             (Direction::Inbound, false) => &mut s.failures.inbound_errors,
             (Direction::Inbound, true) => &mut s.failures.inbound_timeouts,
-            (Direction::Outbound, false) => &mut s.failures.outbound_errors,
-            (Direction::Outbound, true) => &mut s.failures.outbound_timeouts,
+            (Direction::Outbound | Direction::OutboundMissing, false) => {
+                &mut s.failures.outbound_errors
+            }
+            (Direction::Outbound | Direction::OutboundMissing, true) => {
+                &mut s.failures.outbound_timeouts
+            }
         };
         *count = count.saturating_add(1);
     }
@@ -441,17 +465,30 @@ impl Monitor {
         self.0.lock().failures
     }
 
+    #[cfg(test)]
+    pub(super) fn missing_counts(&self) -> (u64, u64, u64) {
+        let s = self.0.lock();
+        (s.missing_requests, s.missing_failures, s.missing_deferred)
+    }
+
     pub(super) fn dropped(&self) {
         let mut s = self.0.lock();
         s.dropped = s.dropped.saturating_add(1);
     }
 
-    pub(super) fn feed_request(&self, supplemental: bool) {
+    pub(super) fn feed_request(&self, feed: Feed) {
         let mut s = self.0.lock();
         s.feed_requests = s.feed_requests.saturating_add(1);
-        if supplemental {
-            s.renewal_samples = s.renewal_samples.saturating_add(1);
+        match feed {
+            Feed::Ordinary => (),
+            Feed::Supplemental => s.renewal_samples = s.renewal_samples.saturating_add(1),
+            Feed::Missing => s.missing_requests = s.missing_requests.saturating_add(1),
         }
+    }
+
+    pub(super) fn missing_deferred(&self) {
+        let mut s = self.0.lock();
+        s.missing_deferred = s.missing_deferred.saturating_add(1);
     }
 
     pub(super) fn feed_reply(&self) {
@@ -518,6 +555,9 @@ impl Monitor {
             dropped_frames: s.dropped,
             feed_requests: s.feed_requests,
             renewal_samples: s.renewal_samples,
+            missing_requests: s.missing_requests,
+            missing_failures: s.missing_failures,
+            missing_deferred: s.missing_deferred,
             feed_replies: s.feed_replies,
             backoff_reason: s.backoff_reason.map(str::to_owned),
             renewals: s.renewals,

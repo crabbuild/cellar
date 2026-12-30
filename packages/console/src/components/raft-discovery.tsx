@@ -142,6 +142,13 @@ export function RaftDiscoveryPanel({ fleet }: { fleet: string }) {
               {page.renewal_samples} supplemental) · {page.feed_replies}{" "}
               accepted replies
             </p>
+            {page.missing_requests > 0 && (
+              <p className="text-sm text-muted-foreground">
+                Missing peers since startup · {page.missing_requests} direct
+                requests · {page.missing_failures} failed ·{" "}
+                {page.missing_deferred} deferred
+              </p>
+            )}
             {page.backoff_reason && page.fresh && !expired && (
               <p className="text-sm">
                 Local gossip backoff ·{" "}

@@ -2722,6 +2722,9 @@ test("Foca observations page by observer and surface expired trust", async ({
         dropped_frames: 0,
         feed_requests: 64,
         renewal_samples: 17,
+        missing_requests: 10,
+        missing_failures: 2,
+        missing_deferred: 4,
         feed_replies: 61,
         backoff_reason: "timer_lag",
         renewals: 2,
@@ -2760,6 +2763,11 @@ test("Foca observations page by observer and surface expired trust", async ({
   await expect(
     page.getByText(
       "Roster since startup · 64 requests (17 supplemental) · 61 accepted replies"
+    )
+  ).toBeVisible()
+  await expect(
+    page.getByText(
+      "Missing peers since startup · 10 direct requests · 2 failed · 4 deferred"
     )
   ).toBeVisible()
   await expect(page.getByText("Local gossip backoff · timer lag")).toBeVisible()

@@ -89,7 +89,7 @@ the old endpoint. D can probe C over discovery without opening a Raft session.
    Advance one position per cold retry. Above 64 owners in a partition,
    wait 2.1–3.1 seconds between cold attempts. Signed changes preserve the minimum.
 4. Above 64 owners, when 10% of the partition or 64 peers are missing,
-   sample connected peers three times then try a missing peer directly.
+   sample connected peers three times then [try a missing peer](discovery-operations.md#bound-rejoin-storms) when eligible.
    [Renewed owners](discovery-operations.md#bound-rejoin-storms) also sample the roster.
    Only authenticated packets establish membership. Keep polling the catalog.
 

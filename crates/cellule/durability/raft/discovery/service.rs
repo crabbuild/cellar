@@ -2,11 +2,12 @@
 
 //! One event owner per managed host. Futures own their sockets directly, so
 //! retiring this service drops every pending handshake and all its timers.
-use super::observation::Renewal;
+use super::observation::{Feed, Renewal};
 use super::{
     codec::Wire,
     exchange::{Capture, Expected},
     hints::{Hint, Hints},
+    seeds::{MissingRetry, Round},
     *,
 };
 use crate::{asyncrt, raft::fleet_catalog::FleetTrustSnapshot};
@@ -428,6 +429,7 @@ impl Service {
         let mut writing = FuturesUnordered::new();
         let mut receipts = Dials::default();
         let mut catch_up = 0u8;
+        let mut retry = MissingRetry::default();
         let mut announce = 0;
         let mut tokens = 128 * 1024u64;
         let mut last = asyncrt::mono_ms();
@@ -560,6 +562,7 @@ impl Service {
                 shedding = next_shedding;
                 owner.set_config(discovery_config(large, started_large, shedding)?)?;
             }
+            let mut round = Round::Ordinary;
             if now >= announce {
                 // During a staggered start, many published listeners may not
                 // yet be accepting traffic. Sample connected peers for Feeds,
@@ -575,7 +578,15 @@ impl Service {
                             .into_iter()
                             .collect()
                     } else {
-                        seeds.targets(&roster.read(), &mut seed)
+                        round = retry.round(now, destinations.len(), connected.len());
+                        if round == Round::Defer {
+                            // Keep the next missing rank. Never redirect a
+                            // skipped request to a connected listener.
+                            self.monitor.missing_deferred();
+                            Vec::new()
+                        } else {
+                            seeds.targets(&roster.read(), &mut seed)
+                        }
                     };
                 // Cursor advancement is one rank per cold round. A congested
                 // listener can still visit every seed with a single dial.
@@ -694,13 +705,22 @@ impl Service {
                 let Some((ad, name)) = destinations.get(&target.node) else {
                     continue;
                 };
+                let mut missing = false;
                 let expected = Wire(&roster)
                     .decode_header(&mut packet.as_ref())
                     .ok()
                     .filter(|h| h.src == own && h.dst == target)
                     .and_then(|h| {
                         if matches!(h.message, foca::Message::Announce) {
-                            self.monitor.feed_request(sample);
+                            let purpose = if sample {
+                                Feed::Supplemental
+                            } else if round == Round::Missing {
+                                Feed::Missing
+                            } else {
+                                Feed::Ordinary
+                            };
+                            missing = purpose == Feed::Missing;
+                            self.monitor.feed_request(purpose);
                         }
                         Expected::for_request(&h)
                     });
@@ -710,7 +730,8 @@ impl Service {
                     abortable(async move { asyncrt::timeout(TIMEOUT, send).await });
                 let slot = dialing.register(target.node, cancel)?;
                 let leaf = ad.certificate;
-                outgoing.push(async move { (slot, target, leaf, expected, now, send.await) });
+                outgoing
+                    .push(async move { (slot, target, leaf, expected, missing, now, send.await) });
             }
             let mut wake = announce.min(rejoin.next).min(checked.saturating_add(5000));
             if let Some(Reverse((at, _))) = timers.peek() {
@@ -741,18 +762,31 @@ impl Service {
                     }
                     continue;
                 },
-                Some((slot,peer,leaf,expected,started,result)) = outgoing.next(), if !outgoing.is_empty() => {
+                Some((slot,peer,leaf,expected,missing,started,result)) = outgoing.next(), if !outgoing.is_empty() => {
                     dialing.finish(slot);
                     let Ok(result) = result else { continue };
+                    // The dial carries its original purpose through any
+                    // concurrent roster updates. Cancellation isn't a miss.
+                    let finished = asyncrt::mono_ms();
                     let Ok(Ok(reply)) = result else {
                         if result.is_err() {
-                            pressure.congested(asyncrt::mono_ms(), "dial_timeout");
+                            pressure.congested(finished, "dial_timeout");
                         }
-                        self.monitor.failed(observation::Direction::Outbound, result.is_err());
+                        let direction = if missing {
+                            retry.failed(finished, &mut schedule);
+                            observation::Direction::OutboundMissing
+                        } else {
+                            observation::Direction::Outbound
+                        };
+                        self.monitor.failed(direction, result.is_err());
                         tracing::debug!("discovery send failed");
                         continue;
                     };
-                    let finished = asyncrt::mono_ms();
+                    if missing {
+                        // A TLS receipt establishes reachability only. Keep
+                        // verifying any reply before handing it to Foca.
+                        retry.reset();
+                    }
                     pressure.slow_transfer(started, finished);
                     self.monitor.sent(peer,finished);
                     let Some(packet) = reply else { continue };

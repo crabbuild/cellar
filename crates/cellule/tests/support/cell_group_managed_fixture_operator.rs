@@ -963,6 +963,9 @@ pub async fn discovery(
             "renewals_total 1",
             "automatic_renewals_total 0",
             "renewal_samples_total 0",
+            "missing_requests_total 0",
+            "missing_failures_total 0",
+            "missing_deferred_total 0",
             "recent_exchange 1",
         ] {
             ensure!(metrics

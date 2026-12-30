@@ -764,6 +764,7 @@ async fn exercise(
     eprintln!("verified two repaired RF3 groups, four cell receipts and terminal removal");
     monitors.extend(cluster.hosts.iter().map(RaftCells::discovery_monitor));
     let mut required_revision = receipt.applied_revision();
+    let mut baseline = Vec::new();
     if fallback {
         // The safety poll must still invalidate the removed boot on every
         // owner while all Foca transport, timers and hints are absent.
@@ -778,6 +779,7 @@ async fn exercise(
             suspended(monitor, receipt.applied_revision())?;
             let page = monitor.page(None, 1)?.context("post-removal trust")?;
             ensure!(page.eligible_peers + page.remote_participants == total - 2);
+            baseline.push((monitor.missing_counts(), monitor.failures()));
         }
         // Stagger generation changes and require each new publisher to
         // have observed its predecessor before submitting the next CAS.
@@ -844,6 +846,32 @@ async fn exercise(
     converge(&rx, &monitors, total - 1, required_revision, services)
         .await
         .context("after isolated removal")?;
+    if fallback {
+        ensure!(baseline.len() == monitors.len());
+        let (mut admitted, mut failed, mut deferred, mut outbound) = (0, 0, 0, 0);
+        for (monitor, ((requests, failures, skipped), prior)) in monitors.iter().zip(baseline) {
+            let (sent, errors, paused) = monitor.missing_counts();
+            let transport = monitor.failures();
+            let attempts = sent - requests;
+            let misses = errors - failures;
+            let failed_dials = (transport.outbound_errors - prior.outbound_errors)
+                + (transport.outbound_timeouts - prior.outbound_timeouts);
+            ensure!(misses <= attempts && misses <= failed_dials);
+            admitted += attempts;
+            failed += misses;
+            deferred += paused - skipped;
+            outbound += failed_dials;
+        }
+        eprintln!("resume only: {outbound} outbound failures, missing peers: {admitted} admitted, {failed} failed, {deferred} deferred");
+        if total == 1000 {
+            ensure!(
+                failed > 0 && deferred > 0,
+                "staged rejoin did not exercise retry pacing"
+            );
+        } else {
+            ensure!((admitted, failed, deferred) == (0, 0, 0));
+        }
+    }
     for host in &cluster.hosts {
         let op = RaftCellsOperator::new(host);
         let page = op.discovery(None, 1)?.context("survivor discovery")?;

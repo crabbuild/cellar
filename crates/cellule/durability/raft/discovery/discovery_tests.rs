@@ -749,8 +749,8 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
     assert!(probe.propose_refresh());
     let page = probe.page(None, 1)?.unwrap();
     assert_eq!((page.proposed_refreshes, page.suppressed_refreshes), (2, 1));
-    probe.feed_request(false);
-    probe.feed_request(true);
+    probe.feed_request(observation::Feed::Ordinary);
+    probe.feed_request(observation::Feed::Supplemental);
     probe.feed_reply();
     probe.phase("active");
     probe.accepted(target, clock.mono_ms()?);
@@ -759,6 +759,14 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
     assert_eq!(page.backoff_reason.as_deref(), Some("dial_timeout"));
     assert_eq!(page.renewal_samples, 1);
     assert_eq!((page.feed_requests, page.feed_replies), (2, 1));
+    assert_eq!(
+        (
+            page.missing_requests,
+            page.missing_failures,
+            page.missing_deferred
+        ),
+        (0, 0, 0)
+    );
     assert!(page.recommendation().contains("sampling is paused"));
     probe.backoff(Some("slow_transfer"));
     let mut slow = probe.page(None, 1)?.unwrap();
@@ -769,6 +777,26 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
     let page = probe.page(None, 1)?.unwrap();
     assert_eq!(page.backoff_reason, None);
     assert_eq!((page.feed_requests, page.feed_replies), (2, 1));
+    probe.feed_request(observation::Feed::Missing);
+    probe.failed(observation::Direction::OutboundMissing, false);
+    probe.missing_deferred();
+    let page = probe.page(None, 1)?.unwrap();
+    assert_eq!(
+        (
+            page.missing_requests,
+            page.missing_failures,
+            page.missing_deferred
+        ),
+        (1, 1, 1)
+    );
+    assert_eq!((page.feed_requests, page.renewal_samples), (3, 1));
+    assert_eq!(
+        (
+            page.failed_connections,
+            page.connection_failures.outbound_errors
+        ),
+        (1, 1)
+    );
     assert!(probe
         .set_mode(RaftDiscoveryMode::TargetedOnly)
         .await
@@ -1000,6 +1028,50 @@ fn partition_rejoin_limits_silent_dials_and_preserves_direct_attempts() {
             deadline = next;
         }
         assert_eq!(service::changed_deadline(99, 90, total, true, &mut rng), 90);
+    }
+}
+
+#[test]
+fn missing_peer_retries_bound_failed_rounds_without_starving_healing() {
+    use seeds::{MissingRetry, Round};
+    let mut rng = StdRng::seed_from_u64(84);
+    let mut retry = MissingRetry::default();
+    for (total, active) in [(64, 2), (1000, 0), (1000, 999)] {
+        assert_eq!(retry.round(0, 1000, 700), Round::Missing);
+        retry.failed(1, &mut rng);
+        // A changed missing population must not let everyone try again.
+        assert_eq!(retry.round(12_000, 999, 700), Round::Defer);
+        assert_eq!(retry.round(15_001, 999, 700), Round::Missing);
+        retry.failed(15_002, &mut rng);
+        assert_eq!(retry.round(39_001, 999, 997), Round::Defer);
+        assert_eq!(retry.round(45_002, 999, 997), Round::Missing);
+        retry.failed(45_003, &mut rng);
+        assert_eq!(retry.round(45_004, total, active), Round::Ordinary);
+    }
+    for total in [65, 143, 1000] {
+        let mut turn = 0;
+        let mut retry = MissingRetry::default();
+        let mut attempts = Vec::new();
+        let mut samples = 0;
+        for now in (0..180_000).step_by(2500) {
+            if service::sample_connected(total, total / 2, &mut turn) {
+                samples += 1;
+                continue;
+            }
+            if retry.round(now, total, total / 2) == Round::Missing {
+                attempts.push(now);
+                retry.failed(now, &mut rng);
+            }
+        }
+        assert_eq!(samples, 54);
+        assert_eq!(
+            attempts,
+            [7500, 27_500, 57_500, 87_500, 117_500, 147_500, 177_500]
+        );
+        retry.reset();
+        assert_eq!(retry.round(180_000, total, total / 2), Round::Missing);
+        retry.failed(180_000, &mut rng);
+        assert_eq!(retry.round(195_000, total, total / 2), Round::Missing);
     }
 }
 

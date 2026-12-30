@@ -249,6 +249,9 @@ async fn execute(options: &options::Options) -> Result<Value> {
                 || page.observed_peers > page.eligible_peers
                 || page.feed_replies > page.feed_requests
                 || page.renewal_samples > page.feed_requests
+                || page.missing_requests > page.feed_requests - page.renewal_samples
+                || page.missing_failures > page.missing_requests
+                || page.missing_failures > page.failed_connections
             {
                 return Err(unavailable());
             }

@@ -196,6 +196,9 @@ pub(crate) async fn discovery_metrics(
     metric("feed_requests_total", "counter", page.feed_requests);
     metric("feed_replies_total", "counter", page.feed_replies);
     metric("renewal_samples_total", "counter", page.renewal_samples);
+    metric("missing_requests_total", "counter", page.missing_requests);
+    metric("missing_failures_total", "counter", page.missing_failures);
+    metric("missing_deferred_total", "counter", page.missing_deferred);
     metric("backoff", "gauge", u64::from(page.backoff_reason.is_some()));
     Ok((
         [(
