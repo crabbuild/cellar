@@ -30,6 +30,16 @@ pub(in crate::unkernel) struct Input {
 }
 
 impl Input {
+    /// A WASI command may name only immutable leaves staged for this job.
+    pub(super) fn frozen_file(&self, name: &str) -> Option<(usize, usize)> {
+        let files = self.files.lock().ok()?;
+        let node = files.resolve(name)?.checked_sub(1)?;
+        match &files[node].1 {
+            File::Frozen(data) => Some((node + 1, data.len())),
+            _ => None,
+        }
+    }
+
     pub(in crate::unkernel) fn new(
         files: impl IntoIterator<Item = (String, Bytes)>,
     ) -> Result<Self> {

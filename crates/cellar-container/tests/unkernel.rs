@@ -861,6 +861,31 @@ impl Cell for Root {
                     ensure!(session.running_snapshot(&context)?);
                 }
                 #[cfg(feature = "unkernel-wasmtime")]
+                "wasi-input" => {
+                    use cellar_container::unkernel::WasiProgram;
+                    let approved = cellar::asyncrt::try_blocking(|| {
+                        WasiProgram::compile_with_inputs(&wasi_command::input())
+                    })?
+                    .await??;
+                    ensure!(self
+                        .0
+                        .run_wasi(&context, &approved, ["test"], vec![])
+                        .await
+                        .is_err());
+                    for bytes in [vec![1, 0, 255, 10], vec![5, 90, 0]] {
+                        let input = [("a/b".into(), bytes.clone().into())];
+                        let out = self
+                            .0
+                            .run_wasi_with_inputs(&context, &approved, ["test"], vec![], input)
+                            .await?;
+                        ensure!(
+                            out.exit_code == 0 && out.stdout == bytes[1..] && out.stderr.is_empty(),
+                            "{out:?}"
+                        );
+                        ensure!(self.0.active_guests() == 0);
+                    }
+                }
+                #[cfg(feature = "unkernel-wasmtime")]
                 "wasi-stdio" => {
                     use cellar_container::unkernel::WasiProgram;
                     let program = cellar::asyncrt::try_blocking(|| {
@@ -1431,6 +1456,19 @@ fn node_config() -> Result<Config> {
             .join("../../tools/qualification/unkernel/node_modules/unkernel"),
         Ownership::LocalChecksAndExpiry,
     )
+}
+
+#[cfg(feature = "unkernel-wasmtime")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned unkernel kernel"]
+async fn wasi_reads_only_explicit_inputs_through_linux() -> Result<()> {
+    let kernel = std::fs::read(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools/qualification/unkernel/unkernel.wasm"),
+    )?;
+    let image = Arc::new(cellar_container::unkernel::Image::compile(&kernel)?);
+    let config = Config::wasmtime("Counter", image, Ownership::LocalChecksAndExpiry)?;
+    exercise(&tempfile::tempdir()?, config, 1, 120, &[("wasi-input", 0)]).await
 }
 
 async fn exercise(

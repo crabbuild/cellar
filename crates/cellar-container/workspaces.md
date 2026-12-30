@@ -135,6 +135,25 @@ guest file imports, sockets or threads are available. Programs are limited to
 512 KiB of code, 16 MiB of memory, 50 million fuel units and 64 KiB of output.
 Linux CPU time governors are incompatible with this mode.
 
+Use `WasiProgram::compile_with_inputs` for a command that needs immutable
+files. Each invocation supplies a fresh grant. Linux opens exact relative
+names beneath the virtual preopen `/mnt/input`. The grant permits up to
+128 entries including directories, 64 MiB total and 64 open files.
+
+```rust
+use cellar::sdk::{containers::ExecOutput, Context};
+use cellar_container::unkernel::{Unkernel, WasiProgram};
+
+async fn read(compute: &Unkernel, ctx: &Context, program: &WasiProgram) -> anyhow::Result<ExecOutput> {
+    let files = [("data/report".to_owned(), b"hello".to_vec().into())];
+    compute.run_wasi_with_inputs(ctx, program, ["data/report"], vec![], files).await
+}
+```
+
+The [file imports](unkernel/wasm/wasi/files.rs) cover preopen discovery,
+read-only open, read, metadata, seek, tell and close. Writes to inputs,
+directory enumeration, arbitrary Linux paths and sockets are unavailable.
+
 For compute commands, `WasiProgram::compile_threaded` links `wasi.thread-spawn`
 and Preview 1 `proc_exit`. Up to three children share at most 4 MiB of fresh
 `env.memory` with the main instance. The caller schedules the four fibers

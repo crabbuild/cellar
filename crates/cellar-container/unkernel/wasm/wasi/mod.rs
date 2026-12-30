@@ -3,6 +3,7 @@
 //! Single-command WASI Preview 1 guest service. The Linux process is the
 //! only peer for descriptors. The invocation owns both futures, so dropping
 //! it cannot leave a detached program running after the VM is retired.
+mod files;
 mod protocol;
 mod runtime;
 mod threads;
@@ -24,6 +25,27 @@ pub(super) const RESERVED_MIB: u32 = 18;
 const PATH: &str = "/tmp/cellar-guest.wasm";
 
 impl Unkernel {
+    /// Run a command approved by `WasiProgram::compile_with_inputs`.
+    /// Provide immutable relative paths below the guest preopen /mnt/input.
+    /// Up to 128 entries (including directories) and 64 MiB in total.
+    /// Only this invocation receives the file grant.
+    pub async fn run_wasi_with_inputs(
+        &self,
+        context: &Context,
+        program: &WasiProgram,
+        args: impl IntoIterator<Item = impl Into<String>>,
+        stdin: impl Into<Vec<u8>>,
+        inputs: impl IntoIterator<Item = (String, bytes::Bytes)>,
+    ) -> Result<ExecOutput> {
+        ensure!(
+            program.allows_inputs,
+            "WASI command was not approved for inputs"
+        );
+        let mut invocation = program.clone();
+        invocation.inputs = Some(super::Input::new(inputs)?);
+        self.run_wasi(context, &invocation, args, stdin).await
+    }
+
     /// Run a pre-approved WASI command through the base guest's kwwasi.
     /// Arguments follow argv[0]. Binary stdin shares the 1 MiB staging
     /// budget with the module. Output is bounded to 64 KiB. Linux supplies
@@ -36,6 +58,10 @@ impl Unkernel {
         args: impl IntoIterator<Item = impl Into<String>>,
         stdin: impl Into<Vec<u8>>,
     ) -> Result<ExecOutput> {
+        ensure!(
+            program.allows_inputs == program.inputs.is_some(),
+            "WASI input commands require a per-run grant"
+        );
         let image = self
             .host
             .config
@@ -50,10 +76,11 @@ impl Unkernel {
             .into_iter()
             .map(str::to_owned)
             .chain(args.into_iter().map(Into::into));
-        let job = Job::new(argv)
+        let mut job = Job::new(argv)
             .file(PATH, program.bytes.to_vec())
             .stdin(stdin)
             .timeout(Duration::from_secs(30));
+        job.input = program.inputs.clone();
         Ok(
             Box::pin(self.execute_job(context, job, Mode::Wasi(program.clone())))
                 .await?

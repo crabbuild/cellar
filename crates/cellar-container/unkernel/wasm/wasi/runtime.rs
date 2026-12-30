@@ -10,22 +10,23 @@ use wasmtime::{
     StoreLimitsBuilder,
 };
 
-const PREVIEW: &str = "wasi_snapshot_preview1";
-const FAULT: i32 = 21;
-const BADF: i32 = 8;
+pub(super) const PREVIEW: &str = "wasi_snapshot_preview1";
+pub(super) const FAULT: i32 = 21;
+pub(super) const BADF: i32 = 8;
 const MAX_IOVECS: usize = 128;
 const MAX_PROGRAM: usize = 512 << 10;
 const MAX_MEMORY: usize = 16 << 20;
 const FUEL: u64 = 50_000_000;
 
-struct State {
+pub(super) struct State {
     process: Process,
-    socket: Box<dyn Duplex>,
+    pub(super) socket: Box<dyn Duplex>,
+    pub(super) files: super::files::Table,
     limits: StoreLimits,
     status: Option<u32>,
 }
 
-type Call<'a> = Caller<'a, State>;
+pub(super) type Call<'a> = Caller<'a, State>;
 
 /// A trusted wasm32 Preview 1 command approved for Linux kwwasi. Each run
 /// gets fresh linear memory, a fuel budget and the Linux process's standard
@@ -33,6 +34,8 @@ type Call<'a> = Caller<'a, State>;
 #[derive(Clone)]
 pub struct WasiProgram {
     pub(super) bytes: Arc<[u8]>,
+    pub(super) allows_inputs: bool,
+    pub(super) inputs: Option<super::super::Input>,
     plan: Plan,
 }
 
@@ -46,6 +49,18 @@ impl WasiProgram {
     /// Compile at host setup. Accept at most 512 KiB of trusted Wasm binary.
     /// Only arguments, environment, standard I/O and process exit are linked.
     pub fn compile(bytes: &[u8]) -> Result<Self> {
+        Self::compile_command(bytes, false)
+    }
+
+    /// Link read-only Preview 1 file operations in addition to stdio.
+    /// Each run requires an explicit, immutable input grant through
+    /// `Unkernel::run_wasi_with_inputs`. No guest root or host files
+    /// are exposed.
+    pub fn compile_with_inputs(bytes: &[u8]) -> Result<Self> {
+        Self::compile_command(bytes, true)
+    }
+
+    fn compile_command(bytes: &[u8], allows_inputs: bool) -> Result<Self> {
         ensure!(
             (8..=MAX_PROGRAM).contains(&bytes.len()),
             "invalid WASI program length"
@@ -72,6 +87,9 @@ impl WasiProgram {
             "expected a WASI command with exported memory"
         );
         let mut linker = Linker::new(&engine);
+        if allows_inputs {
+            super::files::link(&mut linker)?;
+        }
         for (sizes, get, env) in [
             ("args_sizes_get", "args_get", false),
             ("environ_sizes_get", "environ_get", true),
@@ -107,6 +125,8 @@ impl WasiProgram {
         let prepared = linker.instantiate_pre(&module)?;
         Ok(Self {
             bytes: bytes.into(),
+            allows_inputs,
+            inputs: None,
             plan: Plan::Command(prepared),
         })
     }
@@ -122,12 +142,18 @@ impl WasiProgram {
         );
         Ok(Self {
             bytes: bytes.into(),
+            allows_inputs: false,
+            inputs: None,
             plan: Plan::Threads(super::threads::Program::compile(bytes)?),
         })
     }
 
     pub(super) async fn serve(&self, mut socket: impl Duplex + 'static) -> Result<u32> {
         let process = protocol::handshake(&mut socket, &self.bytes).await?;
+        ensure!(
+            !self.allows_inputs || (self.inputs.is_some() && process.root),
+            "missing Linux WASI input preopen"
+        );
         let prepared = match &self.plan {
             Plan::Command(prepared) => prepared,
             Plan::Threads(program) => {
@@ -148,6 +174,7 @@ impl WasiProgram {
             State {
                 process,
                 socket: Box::new(socket),
+                files: super::files::Table::new(self.inputs.clone()),
                 limits,
                 status: None,
             },
@@ -176,7 +203,7 @@ impl WasiProgram {
     }
 }
 
-fn memory(c: &mut Call<'_>) -> Option<Memory> {
+pub(super) fn memory(c: &mut Call<'_>) -> Option<Memory> {
     c.get_export("memory")?.into_memory()
 }
 
@@ -243,8 +270,13 @@ async fn transfer(
     n: u32,
     out: u32,
 ) -> Result<i32> {
-    if (writing && !matches!(fd, 1 | 2)) || (!writing && fd != 0) {
+    if writing && !matches!(fd, 1 | 2) {
         return Ok(BADF);
+    }
+    if !writing && fd != 0 {
+        if let Err(code) = c.data().files.readable(fd) {
+            return Ok(code);
+        }
     }
     let Some(mem) = memory(&mut c) else {
         return Ok(FAULT);
@@ -269,7 +301,10 @@ async fn transfer(
     } else {
         // No memory borrow survives an await. The program is suspended and
         // has neither shared memory nor another task that could shrink RAM.
-        let bytes = protocol::read(&mut c.data_mut().socket, count).await?;
+        let bytes = protocol::read(&mut c.data_mut().socket, fd, count).await?;
+        if fd != 0 {
+            c.data_mut().files.advance(fd, bytes.len())?;
+        }
         let data = mem.data_mut(&mut c);
         let mut pos = 0;
         for range in ranges {

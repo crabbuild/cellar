@@ -334,7 +334,7 @@ jobs:
             --test unkernel -- --ignored --exact prepared_guests_are_disposable_and_cell_bound \
             2>&1 | tee "$RUNNER_TEMP/prepared-exchange.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/prepared-exchange.log"
-      - name: Check guest code exhaustion, expanded 9P trees, binary transfers and workspace recovery
+      - name: Check guest code exhaustion, 9P publication, WASI inputs and workspace recovery
         shell: bash
         run: |
           set -euo pipefail
@@ -343,8 +343,9 @@ jobs:
             guest_jit_survives_budget_exhaustion_restart_and_fork \
             guest_jit_rebuilds_private_blocks_on_a_kernel_cache_hit \
             shared_tree::expanded_tree_preserves_unchanged_files_and_rolls_back_after_restart \
+            wasi_reads_only_explicit_inputs_through_linux \
             workspaces::sandbox::sandbox_sdk_end_to_end 2>&1 | tee "$RUNNER_TEMP/guest-recovery.log"
-          grep -F 'test result: ok. 4 passed;' "$RUNNER_TEMP/guest-recovery.log"
+          grep -F 'test result: ok. 5 passed;' "$RUNNER_TEMP/guest-recovery.log"
       - name: Compare portable, serial, compute and JIT kernel compilation across process restarts
         run: |
           python3 tools/qualification/unkernel/codegen.py --scratch "$(mktemp -d)" > "$RUNNER_TEMP/codegen.json"

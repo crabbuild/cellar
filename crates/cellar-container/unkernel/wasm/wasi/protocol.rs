@@ -13,6 +13,9 @@ const DATA: u32 = 5;
 const END: u32 = 6;
 const READ: u32 = 16;
 const WRITE: u32 = 18;
+const SEEK: u32 = 20;
+const CLOSE: u32 = 21;
+const OPENAT: u32 = 25;
 pub(super) const IO: usize = 64 << 10;
 
 pub(super) trait Duplex: AsyncRead + AsyncWrite + Send + Unpin {}
@@ -22,6 +25,7 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> Duplex for T {}
 pub(super) struct Process {
     pub args: Vec<Vec<u8>>,
     pub env: Vec<Vec<u8>>,
+    pub root: bool,
 }
 
 fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
@@ -63,12 +67,14 @@ fn start(mut data: &[u8], size: usize) -> Result<(Process, [u8; 40])> {
     let env = (0..envc)
         .map(|_| string(&mut data))
         .collect::<Result<_>>()?;
+    let mut root = false;
     for _ in 0..dirs {
-        word(&mut data)?;
-        string(&mut data)?;
+        let fd = word(&mut data)?;
+        let path = string(&mut data)?;
+        root = dirs == 1 && fd == 3 && path == b"/";
     }
     ensure!(data.is_empty(), "trailing WASI startup data");
-    Ok((Process { args, env }, identity))
+    Ok((Process { args, env, root }, identity))
 }
 
 async fn receive(io: &mut impl Duplex, expected: u32, limit: usize) -> Result<Vec<u8>> {
@@ -128,10 +134,41 @@ async fn call(io: &mut impl Duplex, op: u32, args: &[u8], limit: usize) -> Resul
     Ok(data.split_off(4))
 }
 
-pub(super) async fn read(io: &mut impl Duplex, n: usize) -> Result<Vec<u8>> {
+pub(super) async fn read(io: &mut impl Duplex, fd: u32, n: usize) -> Result<Vec<u8>> {
     let mut request = [0; 8];
+    request[..4].copy_from_slice(&fd.to_le_bytes());
     request[4..].copy_from_slice(&u32::try_from(n)?.to_le_bytes());
     call(io, READ, &request, n).await
+}
+
+// Wire operations follow guest/src/kwwasi.c in the pinned Linux bundle.
+// The caller verifies the exact path against this invocation's frozen tree.
+pub(super) async fn open_input(io: &mut impl Duplex, name: &str) -> Result<u32> {
+    let mut request = 3u32.to_le_bytes().to_vec();
+    request.extend(0x20000u32.to_le_bytes()); // read only, O_NOFOLLOW
+    request.extend_from_slice(b"/mnt/input/");
+    request.extend_from_slice(name.as_bytes());
+    let response = call(io, OPENAT, &request, 4).await?;
+    let fd = u32::from_le_bytes(response.as_slice().try_into()?);
+    ensure!((4..512).contains(&fd), "invalid kwwasi input descriptor");
+    Ok(fd)
+}
+
+pub(super) async fn seek_input(io: &mut impl Duplex, fd: u32, offset: u64) -> Result<()> {
+    let mut request = fd.to_le_bytes().to_vec();
+    request.extend(0u32.to_le_bytes()); // SEEK_SET
+    request.extend(offset.to_le_bytes());
+    let response = call(io, SEEK, &request, 8).await?;
+    ensure!(
+        response == offset.to_le_bytes(),
+        "incorrect kwwasi input offset"
+    );
+    Ok(())
+}
+
+pub(super) async fn close_input(io: &mut impl Duplex, fd: u32) -> Result<()> {
+    call(io, CLOSE, &fd.to_le_bytes(), 0).await?;
+    Ok(())
 }
 
 pub(super) async fn write(io: &mut impl Duplex, fd: u32, bytes: &[u8]) -> Result<usize> {
