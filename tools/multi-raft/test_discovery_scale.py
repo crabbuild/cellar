@@ -32,6 +32,7 @@ class DiscoveryScaleTests(unittest.TestCase):
             "service_registration::a_fresh_listener_cannot_take_over_a_journaled_boot",
             "service_registration::revocation_stops_the_owner_and_retires_its_binding",
             "service_registration::unavailable_catalog_reports_unconfirmed_withdrawal",
+            "service_registration::reissue_requires_an_uncommitted_request_and_unchanged_reservation",
             "service_registration::invalid_startup_never_publishes_a_binding",
         })
         for mode in ("targeted", "active"):

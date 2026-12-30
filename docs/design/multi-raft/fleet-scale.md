@@ -56,12 +56,12 @@ and gossip traffic by the number of local replica seats.
 | Raft transport | Assigned voters, learners, joint configurations and requested routes | Attachment, verified endpoint change or route demand |
 | Placement | Exact group and boot evidence for a proposed change | An authorized planning operation, independent of Foca liveness |
 
-With 1,000 connected hosts starting above the 64-participant threshold,
-the [adapter](../../../crates/cellule/durability/raft/discovery/service.rs)
-schedules about 333 direct probes per second across the fleet. Periodic
-gossip selects up to 1,000 destinations per second with updates pending.
-Owners started at smaller sizes retain their one-second probe period until
-restart. Budget separately for replies, indirect probes, announcements and TLS.
+At startup the [adapter](../../../crates/cellule/durability/raft/discovery/service.rs)
+selects three-second probes above 64 local participants or 64 reservations
+per partition on average. Otherwise probes run every second until restart.
+Reservations influence scheduling only. At 1,000 connected large-profile
+hosts, budget for roughly 333 direct probes and up to 1,000 gossip
+destinations per second, plus replies, indirect probes, announcements and TLS.
 
 Cache discovery addresses by authorized boot. Do not issue an object read
 for every random probe or open a full mesh of Raft pools. Count discovery

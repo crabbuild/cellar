@@ -28,6 +28,56 @@ async fn pause(deadline: &Deadline<'_>, attempt: u32) -> Result<()> {
 }
 
 impl FleetCatalog {
+    /// Prepare a fresh request after an initial registration lost a catalog
+    /// revision race. This reads authority but does not publish anything.
+    /// Persist the returned request and the same registration before use.
+    ///
+    /// An advanced head must exclude the prior request from its journal,
+    /// retain the exact reservation and have no published boot. Replacements
+    /// and committed requests require explicit reconciliation instead.
+    pub async fn reissue_service_registration(
+        &self,
+        original: &FleetRequestIdentity,
+        registration: &FleetServiceRegistration,
+        next_id: [u8; 16],
+        timeout: Duration,
+    ) -> Result<FleetRequestIdentity> {
+        histories::validate_request(original)?;
+        if next_id == [0; 16] || next_id == original.id || registration.replaces.is_some() {
+            return Err(FleetCatalogError::Invalid("service registration retry"));
+        }
+        self.run(timeout, async {
+            let cut = self.inner.current().await?;
+            let node = registration.reservation.spec.node;
+            if cut.revision() <= original.expected_revision {
+                return Err(FleetCatalogError::Conflict);
+            }
+            // A later head fences an outstanding write against the old
+            // revision. Even a since-withdrawn success must not be reissued.
+            for key in [original.id, next_id] {
+                if self
+                    .inner
+                    .lookup(cut.head.journal, &hex::encode(key))
+                    .await?
+                    .is_some()
+                {
+                    return Err(FleetCatalogError::Conflict);
+                }
+            }
+            if self.reservation_at(&cut, node).await?.as_ref() != Some(&registration.reservation)
+                || self.service_at(&cut, node).await?.is_some()
+            {
+                return Err(FleetCatalogError::Conflict);
+            }
+            Ok(FleetRequestIdentity {
+                id: next_id,
+                expected_revision: cut.revision(),
+                ..original.clone()
+            })
+        })
+        .await
+    }
+
     pub(crate) async fn publish_listener(
         &self,
         request: &FleetRequestIdentity,

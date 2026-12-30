@@ -92,7 +92,7 @@ impl FleetNodeState {
 }
 
 /// Trusted deployment identity; registration alone grants no capacity or votes.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FleetNodeSpec {
     pub node: NodeId,
     pub disk: DiskLineage,
@@ -906,6 +906,8 @@ pub(crate) struct FleetTrustSnapshot {
     pub(crate) discovery_partitions: NonZeroU16,
     pub(super) service_root: Option<[u8; 32]>,
     pub(crate) service_count: u32,
+    // A scheduling hint only. These identities cannot be contacted or voted.
+    pub(crate) reservation_count: u64,
     pub(crate) services: Arc<ServicePartition>,
     pub(super) partitions: Arc<super::discovery_index::Partitions>,
     pub(crate) disruption_held: bool,
@@ -1269,6 +1271,7 @@ impl FleetCatalog {
                 refreshed.revision = snapshot.revision();
                 refreshed.service_root = snapshot.head.services;
                 refreshed.service_count = snapshot.head.service_count;
+                refreshed.reservation_count = snapshot.head.reservation_count;
                 refreshed.services = Arc::default();
                 refreshed.replica_separation = snapshot.replica_separation();
                 refreshed.root_digest = root_digest;
@@ -1297,6 +1300,7 @@ impl FleetCatalog {
                 partitions: Arc::default(),
                 service_root: snapshot.head.services,
                 service_count: snapshot.head.service_count,
+                reservation_count: snapshot.head.reservation_count,
                 services: Arc::default(),
                 root_digest,
                 node_root,

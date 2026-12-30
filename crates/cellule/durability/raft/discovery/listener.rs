@@ -22,6 +22,7 @@ use std::time::Duration;
 use tokio::{net::TcpListener, sync::watch};
 
 const READ: Duration = Duration::from_secs(4);
+const POLL_MS: u64 = 500;
 
 /// A single-use listener for the exact published service boot. This has no
 /// Raft peer, group, capacity, recovery or engine registration authority.
@@ -332,7 +333,17 @@ impl FleetDiscoveryListener {
         rx: watch::Receiver<Trust>,
         mut stop: watch::Receiver<bool>,
     ) -> anyhow::Result<()> {
-        let run = owner.run(rx, stop.clone());
+        // Other owners need a poll to learn our freshly published identity.
+        // Accept authenticated traffic immediately. Delay only unsolicited
+        // announcements, once per publication, never on each roster update.
+        let announce_after = if self.registration.is_some() {
+            let delay = asyncrt::rng("service-discovery-announce")
+                .gen_range(POLL_MS..=POLL_MS + POLL_MS / 2);
+            asyncrt::mono_ms().saturating_add(delay)
+        } else {
+            0
+        };
+        let run = owner.run_with_announcement_delay(rx, stop.clone(), announce_after);
         let poll = async {
             loop {
                 if *stop.borrow() {
@@ -340,7 +351,7 @@ impl FleetDiscoveryListener {
                 }
                 asyncrt::select! {
                     _ = stop.changed() => return Ok(()),
-                    _ = asyncrt::sleep(Duration::from_millis(500)) => (),
+                    _ = asyncrt::sleep(Duration::from_millis(POLL_MS)) => (),
                 }
                 let (checked, cut) = match self.read(Some(current)).await {
                     Ok(next) => next,

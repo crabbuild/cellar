@@ -327,6 +327,13 @@ impl Pressure {
     }
 }
 
+// Foca fixes its probe period at construction. During a paced launch
+// the first observers see very few published peers. Use the verified
+// reservation count for sizing only, never as part of the roster.
+pub(super) fn large_at_start(large: bool, trust: &FleetTrustSnapshot) -> bool {
+    large || trust.reservation_count > 64 * u64::from(trust.discovery_partitions.get())
+}
+
 // The four handshake slots are shared by probes and optional gossip.
 // With large rosters a three-way gossip tick can crowd out replies, then
 // trigger indirect probe traffic at every observer. Spread that work over
@@ -358,8 +365,17 @@ pub(super) fn discovery_config(
 impl Service {
     pub(crate) async fn run(
         &self,
+        trust: watch::Receiver<Trust>,
+        stop: watch::Receiver<bool>,
+    ) -> anyhow::Result<()> {
+        self.run_with_announcement_delay(trust, stop, 0).await
+    }
+
+    pub(super) async fn run_with_announcement_delay(
+        &self,
         mut trust: watch::Receiver<Trust>,
         mut stop: watch::Receiver<bool>,
+        announce_after: u64,
     ) -> anyhow::Result<()> {
         let Some(listener) = &self.listener else {
             if !*stop.borrow() {
@@ -415,7 +431,7 @@ impl Service {
         let roster = RwLock::new(peers);
         let pending = Mutex::new(BTreeMap::new());
         let mut large = destinations.len() > 64;
-        let started_large = large;
+        let started_large = large_at_start(large, &roster_cut);
         let mut pressure = Pressure::default();
         let mut shedding = false;
         let mut reported = None;
@@ -442,12 +458,13 @@ impl Service {
         let mut receipts = Dials::default();
         let mut catch_up = 0u8;
         let mut retry = MissingRetry::default();
-        let mut announce = 0;
+        let mut announce = announce_after;
         let mut tokens = 128 * 1024u64;
         let mut last = asyncrt::mono_ms();
         let mut schedule = asyncrt::rng("raft-discovery-seeds");
         let mut seed = schedule.gen_range(0..usize::MAX);
         let mut rejoin = Rejoin::new(own, last, schedule.gen_range(0..usize::MAX));
+        rejoin.next = rejoin.next.max(announce_after);
         let mut samples = AccumulatingRuntime::new();
         loop {
             if *stop.borrow() {
@@ -558,7 +575,8 @@ impl Service {
                         destinations.len(),
                         shedding,
                         &mut schedule,
-                    );
+                    )
+                    .max(announce_after);
                     roster_cut = cut;
                 }
             }

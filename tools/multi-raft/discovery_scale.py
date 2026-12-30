@@ -20,9 +20,12 @@ PARTITION_POLICY = (
     "service_registration::a_fresh_listener_cannot_take_over_a_journaled_boot",
     "service_registration::revocation_stops_the_owner_and_retires_its_binding",
     "service_registration::unavailable_catalog_reports_unconfirmed_withdrawal",
+    "service_registration::reissue_requires_an_uncommitted_request_and_unchanged_reservation",
     "service_registration::invalid_startup_never_publishes_a_binding",
 )
 LIBRARY = (
+    "raft::discovery::service_owner_tests::staged_reservations_size_probes_without_publishing_members",
+    "raft::discovery::service_owner_tests::registered_service_gives_peers_one_poll_before_announcing",
     "raft::discovery::service_owner_tests::service_defunct_renews_the_exact_boot_and_rejects_stale_replay",
     "raft::discovery::service_owner_tests::service_replacement_revocation_and_withdrawal_fence_old_owners",
     "raft::discovery::service_owner_tests::managed_and_service_owners_share_only_partition_local_gossip",

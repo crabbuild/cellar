@@ -291,6 +291,64 @@ async fn wait_running(domain: &ExecutionDomain, owner: &FleetDiscoveryListener) 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn staged_reservations_size_probes_without_publishing_members() -> Result<()> {
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let (catalog, mut cut) = setup(&domain, 2).await?;
+    for n in 1..=128 {
+        reserve(&catalog, &mut cut, n).await?;
+    }
+    let before = catalog.base_trust(None, TIMEOUT).await?;
+    ensure!(!service::large_at_start(false, &before));
+    ensure!(service::large_at_start(true, &before));
+    reserve(&catalog, &mut cut, 129).await?;
+    let updated = catalog.base_trust(Some(&before), TIMEOUT).await?;
+    let cold = catalog.base_trust(None, TIMEOUT).await?;
+    for trust in [updated, cold] {
+        ensure!(service::large_at_start(false, &trust));
+        ensure!(trust.nodes().is_empty() && trust.service_count == 0);
+        ensure!(trust.participants().next().is_none());
+    }
+    domain.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn registered_service_gives_peers_one_poll_before_announcing() -> Result<()> {
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let (catalog, mut cut) = setup(&domain, 1).await?;
+    let ca = issuer()?;
+    // The only possible seed records the first TCP dial. It deliberately
+    // sends nothing, so no probe or reply can trigger an earlier connection.
+    let seed = TcpListener::bind("127.0.0.1:0").await?;
+    let seed_tls = options(&ca, seed.local_addr()?)?;
+    publish(&catalog, &mut cut, 1, &seed_tls).await?;
+    let socket = TcpListener::bind("127.0.0.1:0").await?;
+    let reg = reserve(&catalog, &mut cut, 2).await?;
+    let owner = FleetDiscoveryListener::for_registration(
+        &catalog,
+        request(&cut, 3),
+        reg,
+        options(&ca, socket.local_addr()?)?,
+    )?;
+    let (end, stop) = watch::channel(false);
+    let elapsed = domain
+        .run(async {
+            let start = asyncrt::mono_ms();
+            let task = domain.spawn(async move { owner.run_bound(socket, stop).await })?;
+            let accepted = asyncrt::timeout(Duration::from_secs(5), seed.accept()).await;
+            let elapsed = asyncrt::mono_ms() - start;
+            end.send_replace(true);
+            task.await??;
+            accepted.map_err(|_| anyhow::anyhow!("service failed to announce"))??;
+            Ok::<_, anyhow::Error>(elapsed)
+        })
+        .await??;
+    domain.shutdown().await;
+    ensure!(elapsed >= 500, "announced after only {elapsed} ms");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn service_defunct_renews_the_exact_boot_and_rejects_stale_replay() -> Result<()> {
     use foca::{Codec, Header, Message};
     let domain = ExecutionDomain::new(tokio::runtime::Handle::current());

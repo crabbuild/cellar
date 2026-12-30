@@ -24,6 +24,14 @@ mod tokio_select;
 // the library dependency explicitly when included in an in-crate test.
 #[cfg(any(test, cellule_internal_tests))]
 extern crate self as cellule;
+// Compile shared fixtures only once in the library test target.
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "tests/support/raft_catalog_fault.rs"]
+mod test_catalog_fault;
+#[cfg(test)]
+#[path = "tests/support/html.rs"]
+mod test_deployment;
 #[doc(hidden)]
 pub use tokio_select::__asyncrt_select_support;
 

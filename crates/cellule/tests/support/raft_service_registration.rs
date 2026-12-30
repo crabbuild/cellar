@@ -382,6 +382,90 @@ async fn unavailable_catalog_reports_unconfirmed_withdrawal() -> Result<()> {
 }
 
 #[tokio::test]
+async fn reissue_requires_an_uncommitted_request_and_unchanged_reservation() -> Result<()> {
+    let f = Fixture::new().await?;
+    let (original, service) = reserve(&f).await?;
+    let id = service.reservation.spec.node;
+    let reissue = |reg: FleetServiceRegistration, key| {
+        let catalog = &f.catalog;
+        let prior = original.clone();
+        async move {
+            catalog
+                .reissue_service_registration(&prior, &reg, [key; 16], TIMEOUT)
+                .await
+        }
+    };
+    ensure!(matches!(
+        reissue(service.clone(), 4).await,
+        Err(FleetCatalogError::Conflict)
+    ));
+    let cut = f.catalog.read(TIMEOUT).await?;
+    let competing = mutation(3, cut.revision(), "other-writer", b"ok");
+    let advanced = f.catalog.commit(&cut, &competing, TIMEOUT).await?;
+    ensure!(matches!(
+        reissue(service.clone(), 2).await,
+        Err(FleetCatalogError::Invalid(_))
+    ));
+    ensure!(matches!(
+        reissue(service.clone(), 3).await,
+        Err(FleetCatalogError::Conflict)
+    ));
+    let mut wrong = service.clone();
+    wrong.reservation.id = [8; 16];
+    ensure!(matches!(
+        reissue(wrong, 4).await,
+        Err(FleetCatalogError::Conflict)
+    ));
+    let mut replacing = service.clone();
+    replacing.replaces = Some(ProposalId::new([9; 16])?);
+    ensure!(matches!(
+        reissue(replacing, 4).await,
+        Err(FleetCatalogError::Invalid(_))
+    ));
+    let next = reissue(service.clone(), 4).await?;
+    ensure!(next.expected_revision == advanced.applied_revision && next.id == [4; 16]);
+    ensure!(next.operation == original.operation && next.principal == original.principal);
+    ensure!(f.catalog.read(TIMEOUT).await?.revision() == advanced.applied_revision);
+    let socket = TcpListener::bind("127.0.0.1:0").await?;
+    let owner = Arc::new(FleetDiscoveryListener::for_registration(
+        &f.catalog,
+        next.clone(),
+        service.clone(),
+        options(&socket, "localhost")?,
+    )?);
+    let listener = owner.clone();
+    let (end, stop) = watch::channel(false);
+    let task = f
+        .domain
+        .spawn(async move { listener.run_bound(socket, stop).await })?;
+    wait(&f, || Ok(owner.page(None, 1)?.is_some_and(|p| p.fresh))).await?;
+    ensure!(
+        f.catalog
+            .resolve_service(id, TIMEOUT)
+            .await?
+            .unwrap()
+            .boot
+            .bytes()
+            == next.id
+    );
+    ensure!(matches!(
+        reissue(service.clone(), 5).await,
+        Err(FleetCatalogError::Conflict)
+    ));
+    end.send_replace(true);
+    task.await??;
+    ensure!(f.catalog.resolve_service(id, TIMEOUT).await?.is_none());
+    ensure!(matches!(
+        f.catalog
+            .reissue_service_registration(&next, &service, [5; 16], TIMEOUT)
+            .await,
+        Err(FleetCatalogError::Conflict)
+    ));
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn invalid_startup_never_publishes_a_binding() -> Result<()> {
     let f = Fixture::new().await?;
     let (publish, service) = reserve(&f).await?;

@@ -7,8 +7,10 @@ use super::{
     Fixture, Issuer, TIMEOUT,
 };
 use crate::{
-    asyncrt::{mono_ms, sleep, ExecutionDomain},
-    raft::fleet_catalog::{FleetCatalog, FleetCatalogError, FleetServiceRegistration},
+    asyncrt::{self, mono_ms, sleep, ExecutionDomain, TaskHandle},
+    raft::fleet_catalog::{
+        FleetCatalog, FleetCatalogError, FleetRequestIdentity, FleetServiceRegistration,
+    },
 };
 use anyhow::{ensure, Context, Result};
 use cellule_logic::consensus::{NodeId, ProposalId};
@@ -26,7 +28,7 @@ pub(super) struct Prepared {
     catalog: FleetCatalog,
     domain: Arc<ExecutionDomain>,
     remote: Handle,
-    pending: Vec<(u128, FleetServiceRegistration, RaftFocaOptions, TcpListener)>,
+    pending: Vec<Registration>,
     published: Vec<(Peer, FleetDiscoveryListener, TcpListener)>,
 }
 
@@ -68,7 +70,16 @@ impl Services {
             }
             if challenge || matches!(self, Self::Registered(_)) {
                 let reg = service_owner_tests::reserve(catalog, &mut cut, n).await?;
-                cohort.pending.push((n, reg, tls, socket));
+                // Issue one request before managed startup advances the head.
+                // The challenged owner must reconcile this real stale request.
+                let staged = challenge.then(|| service_owner_tests::request(&cut, (1 << 64) + n));
+                cohort.pending.push(Registration {
+                    n,
+                    reg,
+                    tls,
+                    socket,
+                    staged,
+                });
             } else {
                 let (reg, boot) = service_owner_tests::publish(catalog, &mut cut, n, &tls).await?;
                 let peer = service_peer(&reg, boot, cut.revision());
@@ -104,6 +115,104 @@ async fn wait_for_owners(monitors: &[Monitor]) -> Result<()> {
     Ok(())
 }
 
+struct Registration {
+    n: u128,
+    reg: FleetServiceRegistration,
+    tls: RaftFocaOptions,
+    socket: TcpListener,
+    staged: Option<FleetRequestIdentity>,
+}
+
+struct Running {
+    peer: Peer,
+    monitor: Monitor,
+    shutdown: watch::Sender<bool>,
+    task: TaskHandle<Result<()>>,
+}
+
+impl Registration {
+    async fn start(
+        self,
+        catalog: &FleetCatalog,
+        domain: &ExecutionDomain,
+        remote: &Handle,
+    ) -> Result<Running> {
+        let mut socket = Some(self.socket);
+        let staged = self.staged.is_some();
+        let mut request = match self.staged {
+            Some(early) => early,
+            None => service_owner_tests::request(&catalog.read(TIMEOUT).await?, (1 << 64) + self.n),
+        };
+        let start = mono_ms();
+        'publish: for attempt in 1u128..=4 {
+            let listener = FleetDiscoveryListener::for_registration(
+                catalog,
+                request.clone(),
+                self.reg.clone(),
+                self.tls.clone(),
+            )?;
+            let monitor = listener.monitor();
+            let (shutdown, stop) = watch::channel(false);
+            let bound = socket.take();
+            let mut task = domain.spawn_on(remote, async move {
+                match bound {
+                    Some(socket) => listener.run_bound(socket, stop).await,
+                    None => listener.run(stop).await,
+                }
+            })?;
+            while monitor.loopback_trust().is_none() {
+                if mono_ms() - start >= 15_000 {
+                    shutdown.send_replace(true);
+                    task.await??;
+                    anyhow::bail!("registration startup deadline");
+                }
+                let result = asyncrt::select! {
+                    joined = &mut task => joined?,
+                    _ = sleep(Duration::from_millis(5)) => continue,
+                };
+                let error = result
+                    .err()
+                    .context("service stopped before registration")?;
+                if !matches!(
+                    error.downcast_ref::<FleetCatalogError>(),
+                    Some(FleetCatalogError::Conflict)
+                ) || attempt == 4
+                {
+                    return Err(error);
+                }
+                // The provisioner owns operation identity and retry policy.
+                // Never rebase an ambiguous or previously committed write.
+                sleep(Duration::from_millis(25 * attempt as u64)).await;
+                let next_id = (((attempt + 1) << 64) + self.n).to_be_bytes();
+                request = catalog
+                    .reissue_service_registration(&request, &self.reg, next_id, TIMEOUT)
+                    .await?;
+                continue 'publish;
+            }
+            let peer = service_peer(
+                &self.reg,
+                ProposalId::new(request.id)?,
+                request.expected_revision + 1,
+            );
+            if staged && attempt == 1 {
+                shutdown.send_replace(true);
+                task.await??;
+                anyhow::bail!("provisioner accepted the stale request");
+            }
+            if attempt > 1 {
+                eprintln!("verified registration reissue on attempt {attempt}");
+            }
+            return Ok(Running {
+                peer,
+                monitor,
+                shutdown,
+                task,
+            });
+        }
+        anyhow::bail!("registration retry budget exhausted")
+    }
+}
+
 impl Prepared {
     pub(super) async fn with_services<F, Fut>(
         self,
@@ -128,7 +237,7 @@ impl Prepared {
         }
         let reservations: Vec<_> = pending
             .iter()
-            .map(|(_, reg, _, _)| (reg.reservation.spec.node, reg.reservation.id))
+            .map(|r| (r.reg.reservation.spec.node, r.reg.reservation.id))
             .collect();
         let manual = published.len();
         let total = manual + reservations.len();
@@ -140,34 +249,32 @@ impl Prepared {
             let mut published = published.into_iter();
             for index in 0..total {
                 let turn = mono_ms();
-                let (peer, listener, socket) = if let Some((n, reg, tls, socket)) = pending.next() {
-                    let cut = catalog.read(TIMEOUT).await?;
-                    let request = service_owner_tests::request(&cut, (1 << 64) + n);
-                    let peer = service_peer(&reg, ProposalId::new(request.id)?, cut.revision() + 1);
-                    let listener =
-                        FleetDiscoveryListener::for_registration(&catalog, request, reg, tls)?;
-                    (peer, listener, socket)
+                let Running {
+                    peer,
+                    monitor,
+                    shutdown,
+                    task,
+                } = if let Some(reg) = pending.next() {
+                    reg.start(&catalog, &domain, &remote)
+                        .await
+                        .with_context(|| format!("service registration {index}"))?
                 } else {
-                    published.next().context("missing prepublished boot")?
+                    let (peer, listener, socket) =
+                        published.next().context("missing prepublished boot")?;
+                    let monitor = listener.monitor();
+                    let (shutdown, stop) = watch::channel(false);
+                    let task = domain.spawn_on(&remote, async move {
+                        listener.run_bound(socket, stop).await
+                    })?;
+                    Running {
+                        peer,
+                        monitor,
+                        shutdown,
+                        task,
+                    }
                 };
-                let monitor = listener.monitor();
-                let (shutdown, stop) = watch::channel(false);
-                let task =
-                    domain.spawn_on(
-                        &remote,
-                        async move { listener.run_bound(socket, stop).await },
-                    )?;
                 tasks.push((shutdown, task));
                 if index < reservations.len() {
-                    // Wait for the exact publication before issuing the next
-                    // request against the shared head.
-                    while monitor.loopback_trust().is_none() {
-                        ensure!(
-                            mono_ms() - turn < 15_000,
-                            "service {index} startup deadline"
-                        );
-                        sleep(Duration::from_millis(5)).await;
-                    }
                     let live = catalog
                         .resolve_service(peer.node, TIMEOUT)
                         .await?

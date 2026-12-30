@@ -61,9 +61,14 @@ owns withdrawal. Dropping a running future skips cleanup in either mode.
 
 Startup rechecks an expired catalog read after certificate verification.
 Only a fresh cut with the identical service binding can open traffic.
-Congested listeners retry cold joins one seed at a
-time with randomized delays of five to eight seconds. Probe and trust
-deadlines remain unchanged.
+With `for_registration`, each generation accepts authenticated traffic
+immediately and waits 500–750 ms before announcing itself. This
+gives peers one normal polling interval to learn the binding. Each peer
+still needs its own verified catalog read.
+
+Congested listeners retry cold joins one seed at a time with randomized
+delays of five to eight seconds. The [probe profile](fleet-scale.md)
+accounts for staged reservations. The trust deadline stays at five seconds.
 
 ## Resolve a dependency
 
@@ -86,6 +91,7 @@ the binding in place. There is no service lease or automatic expiry.
 
 | Event | Required action |
 | --- | --- |
+| Initial registration conflicts | Call `reissue_service_registration` with a fresh ID. Persist before retrying. Require an advanced revision, neither ID in the journal, an unchanged reservation and no published boot |
 | Unconfirmed publication | Reconcile through `publish_discovery_service` with the original ID and payload. Check the current boot before attaching or replacing |
 | Unconfirmed withdrawal or crash | Read the current binding. Retry withdrawal only for your boot. A revoked binding can still be withdrawn by its known boot ID |
 | Restart, changed address or new certificate | Set `replaces` to the current boot ID. Publish under a fresh request with a new leaf. The old listener stops on its next verified refresh |
