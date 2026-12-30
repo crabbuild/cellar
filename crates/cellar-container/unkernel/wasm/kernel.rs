@@ -120,7 +120,9 @@ impl Image {
 
     /// Experimental lower-memory task dispatch for the pinned 2–16 CPU
     /// kernel. Replace its fixed indirect table with typed dispatch code.
-    /// Preserves separate task Stores, exact dirty tracking, interruption
+    /// Fresh boots start the first RCU quiescent-state scan without a tick
+    /// delay. Restores preserve guest changes to this setting. The profile
+    /// keeps separate task Stores, exact dirty tracking, interruption
     /// and the Linux checkpoint ABI. Requires a trusted private compiler
     /// cache as for [`Self::compile_cached_serial`].
     pub fn compile_cached_compact(

@@ -16,6 +16,7 @@ import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
+DEFAULT_TRANSFER_BYTES = 65553
 REVISION = "a408422b3b9c9a128c008f52723acf18e94e69fa"
 SET = "kernels-d972500-d7.1-wkcpu.2-vdso.2-fence.1"
 DIGESTS = {
@@ -66,11 +67,16 @@ def reference(root):
     return root / "target/release/examples/cellar_reference", fixture
 
 
-def measure(binary, kernel, directory, rounds, cpus, profile=None, *, cache=None, hit=False):
+def measure(binary, kernel, directory, rounds, cpus, profile=None, *, cache=None, hit=False,
+            transfer_bytes=DEFAULT_TRANSFER_BYTES):
     directory.mkdir()
     args = [binary, kernel, directory, str(rounds), str(cpus)]
     if profile:
         args += [profile, cache or directory / "cache"]
+    if transfer_bytes != DEFAULT_TRANSFER_BYTES:
+        if profile not in (None, "native"):
+            raise ValueError("custom payload requires the native pair")
+        args.append(str(transfer_bytes))
     start = time.monotonic()
     with tempfile.TemporaryFile(dir=directory) as output:
         with subprocess.Popen(args, stdout=output) as process:
@@ -81,18 +87,19 @@ def measure(binary, kernel, directory, rounds, cpus, profile=None, *, cache=None
         elapsed = time.monotonic() - start
         output.seek(0)
         data = json.load(output)
-    report = validate(data, rounds, profile, hit)
+    report = validate(data, rounds, profile, hit, transfer_bytes)
     report.update(seconds=elapsed, cpu_seconds=stats.ru_utime + stats.ru_stime,
                   peak_rss_bytes=stats.ru_maxrss * (1 if sys.platform == "darwin" else 1024))
     return report
 
 
-def validate(data, rounds, profile, hit):
-    if profile is None:
-        data = dict(samples=data)
-    elif (not isinstance(data, dict) or data.get("profile") != profile
-          or data.get("cache_hit") is not hit or data.get("rewrite_hit") is not hit
-          or type(data.get("compile_us")) is not int or data["compile_us"] <= 0):
+def validate(data, rounds, profile, hit, transfer_bytes=DEFAULT_TRANSFER_BYTES):
+    if (not isinstance(data, dict) or type(data.get("transfer_bytes")) is not int
+            or data["transfer_bytes"] != transfer_bytes):
+        raise ValueError("unexpected transfer size")
+    if data.get("profile") != profile or (profile is not None and (
+            data.get("cache_hit") is not hit or data.get("rewrite_hit") is not hit
+            or type(data.get("compile_us")) is not int or data["compile_us"] <= 0)):
         raise ValueError("unexpected profile, compilation time or cache reuse")
     rows = data.get("samples")
     if profile in ("jit", "cached-jit"):
@@ -145,19 +152,28 @@ def profiles(cpus, extended=False):
     return order
 
 
-def paired(cellar, kernel, reference_host, scratch, rounds, cpus, partial=None, *, extended=False):
-    order = profiles(cpus, extended)
+def paired(cellar, kernel, reference_host, scratch, rounds, cpus, partial=None, *, extended=False,
+           native_transfer_bytes=None):
+    if native_transfer_bytes is not None:
+        if (type(native_transfer_bytes) is not int or not 1 <= native_transfer_bytes <= 1 << 20
+                or cpus != 1 or extended):
+            raise ValueError("native pair requires one vCPU and 1–1048576 bytes")
+        order = {"native": "native", "wasmkernel": None}
+    else:
+        order = profiles(cpus, extended)
+    transfer_bytes = native_transfer_bytes or DEFAULT_TRANSFER_BYTES
     runs = {name: [] for name in order}
     for i, name in enumerate([*order, *reversed(order)]):
         binary, image = reference_host if name == "wasmkernel" else (cellar, kernel)
         try:
-            runs[name].append(measure(binary, image, scratch / str(i), rounds, cpus, order[name]))
+            runs[name].append(measure(binary, image, scratch / str(i), rounds, cpus, order[name],
+                                      transfer_bytes=transfer_bytes))
         except (OSError, ValueError, subprocess.CalledProcessError) as exc:
             # A partial run has no ratios. Preserve successful processes for
             # diagnosis without passing them to the comparison or its gates.
             if partial is not None:
                 with partial.open("x") as output:
-                    json.dump(dict(cpus=cpus, rounds=rounds, reference=REVISION,
+                    json.dump(dict(cpus=cpus, rounds=rounds, reference=REVISION, transfer_bytes=transfer_bytes,
                                    failed_profile=name, process=i + 1, runs=runs), output)
             raise RuntimeError(f"{cpus} vCPUs, {name}, process {i + 1} failed") from exc
     return runs
@@ -252,9 +268,15 @@ def main():
                         help="write completed runs separately on a process failure")
     parser.add_argument("--cpus", type=int, choices=range(1, 17), default=1)
     parser.add_argument("--rounds", type=int, choices=range(1, 101), default=10)
-    parser.add_argument("--extended", action="store_true",
+    choice = parser.add_mutually_exclusive_group()
+    choice.add_argument("--extended", action="store_true",
                         help="include native file operations and guest JIT as separate one-vCPU profiles")
+    choice.add_argument("--native-transfer-bytes", type=int,
+                        help="compare the native file API and WasmKernel on a single vCPU, up to 1 MiB")
     args = parser.parse_args()
+    if args.native_transfer_bytes is not None and (
+            args.cpus != 1 or not 1 <= args.native_transfer_bytes <= 1 << 20):
+        parser.error("--native-transfer-bytes requires one vCPU and 1–1048576 bytes")
     root = args.scratch.resolve()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     kernel = HERE / "unkernel.wasm"
@@ -262,15 +284,16 @@ def main():
     host = reference(root / "wk")
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         runs = paired(cellar, kernel, host, Path(tmp), args.rounds, args.cpus, args.partial,
-                      extended=args.extended)
+                      extended=args.extended, native_transfer_bytes=args.native_transfer_bytes)
     cellar_digest = digest(cellar)
     binaries = {name: cellar_digest for name in runs}
     binaries["wasmkernel"] = digest(host[0])
     summary = {name: summarize(data) for name, data in runs.items()}
-    ratios = compare_profiles(summary["cellar"], summary["optimized"])
+    ratios = (compare_profiles(summary["cellar"], summary["optimized"])
+              if args.native_transfer_bytes is None else None)
     print(json.dumps(dict(host=platform.platform(), cpus=args.cpus, memory_mib=256,
                           reference=REVISION, reference_set=SET, kernel_sha256=digest(kernel),
-                          transfer_bytes=65553,
+                          transfer_bytes=args.native_transfer_bytes or DEFAULT_TRANSFER_BYTES,
                           binaries=binaries,
                           metrics=METRICS, runs=runs,
                           summary=summary, optimized_over_baseline=ratios,

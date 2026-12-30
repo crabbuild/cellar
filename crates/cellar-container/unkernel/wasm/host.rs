@@ -16,12 +16,6 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use wasmtime::{SharedMemory, Val};
 
-// Even with kwdata mounted, only /data should persist. Keep the root overlay in RAM.
-const ARGS: [&[u8]; 2] = [
-    b"vmlinux\0",
-    b"console=hvc0 rdinit=/init kw.root=initramfs\0",
-];
-
 pub(super) struct Host {
     pub meter: super::Worker,
     pub port: Option<super::super::EthernetPort>,
@@ -72,6 +66,19 @@ fn put_packet(
 }
 
 impl Host {
+    fn boot_args(&self) -> [&'static [u8]; 2] {
+        // Compact SMP guests can park immediately after a command. Let
+        // Linux start its first RCU quiescent-state scan without waiting
+        // a tick for each grace period. Set this only on boot so a restore
+        // preserves the guest's own tuning. Keep the root overlay in RAM.
+        let command: &[u8] = if self.ranks.is_some() {
+            b"console=hvc0 rdinit=/init kw.root=initramfs rcutree.jiffies_till_first_fqs=0\0"
+        } else {
+            b"console=hvc0 rdinit=/init kw.root=initramfs\0"
+        };
+        [b"vmlinux\0", command]
+    }
+
     pub fn new(bus: Bus, stop: CancellationToken, initrd: Arc<[u8]>) -> Self {
         Self {
             bus,
@@ -340,15 +347,14 @@ impl Host {
                 }
             }
             "args_sizes_get" => {
-                put(a(0), &2u32.to_le_bytes())?;
-                put(
-                    a(1),
-                    &((ARGS[0].len() + ARGS[1].len()) as u32).to_le_bytes(),
-                )?;
+                let argv = self.boot_args();
+                let size: usize = argv.iter().map(|arg| arg.len()).sum();
+                put(a(0), &(argv.len() as u32).to_le_bytes())?;
+                put(a(1), &(size as u32).to_le_bytes())?;
             }
             "args_get" => {
                 let mut buf = a(1);
-                for (i, arg) in ARGS.iter().enumerate() {
+                for (i, arg) in self.boot_args().iter().enumerate() {
                     put(a(0) + 4 * i, &(buf as u32).to_le_bytes())?;
                     put(buf, arg)?;
                     buf += arg.len();

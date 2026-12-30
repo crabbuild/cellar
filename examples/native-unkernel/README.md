@@ -425,9 +425,8 @@ Startup excludes the command and teardown. Every timed run checks Linux output.
 RSS includes runtime overhead and allocator retention after template invalidation.
 Samples depend on host pressure and do not establish a peak or guest RAM limit.
 
-Latencies use nearest-rank percentiles in microseconds. Throughput counts
-completed commands over timed batches. Compare the first batch with later
-requests to decide where to compile the image.
+Latencies use nearest-rank percentiles in microseconds. Throughput counts completed commands over timed batches.
+Compare the first batch with later requests to decide where to compile the image.
 
 The [paired harness](../../tools/qualification/unkernel/compare.py) uses fresh caches and reverses process order in pass two.
 `optimized_over_baseline` compares serial with portable. Ratios below one in `relative_to_wasmkernel` favor Cellar.
@@ -439,12 +438,13 @@ At one vCPU, `--extended` adds raw file transfers (`native`, one extra boot) and
 ```sh
 cargo build --release --locked -j1 -p cellar-container --features unkernel-wasmtime --example unkernel-compare
 python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellar-comparison" --rounds 20 --extended
+python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellar-comparison" --rounds 20 --native-transfer-bytes 1048576
 python3 tools/qualification/unkernel/codegen.py --scratch "$HOME/Workspace/cellar-comparison" --rounds 20
 ```
 
 The [compiler comparison](../../tools/qualification/unkernel/codegen.py) restarts the host with only the kernel cache. For `cached-jit`, compare kernel preparation (`compile_us`) with guest translation (`jit.compile_ns`) and the highest per-VM compiled image charge (`jit.peak_vm_bytes`).
 
-Each round verifies a distinct 65,553-byte upload and download including API codecs. `file_us` times a separate 64 KiB guest write and length check.
+Each round verifies a distinct 65,553-byte transfer by default. `--native-transfer-bytes` compares only native I/O and WasmKernel at 1–1,048,576 bytes on one vCPU. `file_us` measures a separate 64 KiB guest write and length check.
 
 Both hosts use offline 256 MiB guests with one CPU by default. Kernels differ. Compare through a checked command and save to include lazy restoration.
 Cellar saves on success. The reference saves explicitly. Process peak RSS and CPU time include startup.

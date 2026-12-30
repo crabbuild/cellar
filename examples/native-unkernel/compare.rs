@@ -28,7 +28,19 @@ struct Comparison {
     adapter: Adapter,
     rounds: usize,
     native_files: bool,
+    transfer_bytes: usize,
     progress: Arc<Mutex<(usize, &'static str)>>,
+}
+
+fn payload(size: usize, round: usize) -> Vec<u8> {
+    // Preserve the established comparison input. For larger transfers
+    // distinguish 4 KiB pages as well as successive rounds.
+    (0..size)
+        .map(|i| {
+            let page = if size > 65553 { i >> 12 } else { 0 };
+            (i ^ page ^ round) as u8
+        })
+        .collect()
 }
 
 fn publication(p: CheckpointPublication) -> serde_json::Value {
@@ -110,7 +122,7 @@ impl Cell for Comparison {
                 }
                 // One byte pattern per round catches stale files, truncation
                 // and text conversion. Include the public adapter's codec.
-                let payload: Vec<u8> = (0..65553).map(|i| (i ^ round) as u8).collect();
+                let payload = payload(self.transfer_bytes, round);
                 progress(round, "upload");
                 let start = cellar::asyncrt::instant();
                 let input =
@@ -139,7 +151,7 @@ impl Cell for Comparison {
                     .session(Duration::from_secs(10))
                     .await?;
                 for round in 1..=self.rounds {
-                    let payload: Vec<u8> = (0..65553).map(|i| (i ^ round) as u8).collect();
+                    let payload = payload(self.transfer_bytes, round);
                     progress(round, "native upload");
                     let start = cellar::asyncrt::instant();
                     live.write_file(&ctx, "/tmp/transfer", &payload).await?;
@@ -247,6 +259,20 @@ fn main() -> Result<()> {
         None => directory.join("cache"),
         Some(_) => PathBuf::from(args.next().context("private compiler cache")?),
     };
+    let transfer_bytes = match args.next() {
+        Some(value) => {
+            ensure!(
+                profile.as_deref() == Some("native"),
+                "native transfers only"
+            );
+            value.parse::<usize>()?
+        }
+        None => 65553,
+    };
+    ensure!(
+        (1..=1 << 20).contains(&transfer_bytes),
+        "invalid transfer size"
+    );
     ensure!(args.next().is_none(), "unexpected arguments");
     let start = std::time::Instant::now();
     let image = match profile.as_deref() {
@@ -281,6 +307,7 @@ fn main() -> Result<()> {
                     adapter: Adapter::new(runtime.clone()),
                     rounds,
                     native_files,
+                    transfer_bytes,
                     progress: current.clone(),
                 })
             })
@@ -296,6 +323,7 @@ fn main() -> Result<()> {
     let result = if let Some(profile) = profile {
         let mut report = result;
         report["profile"] = json!(profile);
+        report["transfer_bytes"] = json!(transfer_bytes);
         report["compile_us"] = json!(compile_us);
         report["cache_hit"] = json!(cache_hit);
         report["rewrite_hit"] = json!(rewrite_hit);

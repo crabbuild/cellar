@@ -23,6 +23,14 @@ fn main() -> Result<()> {
     let directory = PathBuf::from(args.next().ok_or("scratch")?);
     let rounds: usize = args.next().ok_or("rounds")?.parse()?;
     let cpus: u32 = args.next().ok_or("cpus")?.parse()?;
+    let transfer_bytes = args
+        .next()
+        .map(|s| s.parse::<usize>())
+        .transpose()?
+        .unwrap_or(65553);
+    if !(1..=1 << 20).contains(&transfer_bytes) || args.next().is_some() {
+        return Err("invalid transfer size or extra arguments".into());
+    }
     let runtime = Sandboxes::new(Config {
         kernels: Kernels::Set(KernelSet::from_dir(&set)?),
         memory_mib: 256,
@@ -52,7 +60,12 @@ fn main() -> Result<()> {
             check(&session, &command, b"ok\n")?;
             *time = start.elapsed().as_micros();
         }
-        let payload: Vec<u8> = (0..65553).map(|i| (i ^ round) as u8).collect();
+        let payload: Vec<u8> = (0..transfer_bytes)
+            .map(|i| {
+                let page = if transfer_bytes > 65553 { i >> 12 } else { 0 };
+                (i ^ page ^ round) as u8
+            })
+            .collect();
         let start = Instant::now();
         session.write_file("/tmp/transfer", &payload, Who::Root)?;
         let upload = start.elapsed().as_micros();
@@ -106,6 +119,9 @@ fn main() -> Result<()> {
     }
     parent.close()?;
     runtime.shutdown();
-    println!("{}", json!(samples));
+    println!(
+        "{}",
+        json!({"transfer_bytes": transfer_bytes, "samples": samples})
+    );
     Ok(())
 }

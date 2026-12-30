@@ -84,7 +84,7 @@ class Paired(unittest.TestCase):
             self.assertEqual([c.args[-1] for c in run.call_args_list], expected + expected[::-1])
             with self.assertRaisesRegex(ValueError, "one vCPU"):
                 paired("host", "kernel", ("peer", "set"), Path("test"), 20, 2, extended=True)
-        data = dict(profile="jit", compile_us=1, cache_hit=False, rewrite_hit=False,
+        data = dict(profile="jit", transfer_bytes=65553, compile_us=1, cache_hit=False, rewrite_hit=False,
                     samples=[[1] * len(METRICS)], publications=publications())
         stats = dict(installed=1, rejected=0, exhausted=2, source_bytes=2048,
                      native_bytes=16384, peak_vm_bytes=16384, compile_ns=10000, backoffs=1)
@@ -124,7 +124,7 @@ class Paired(unittest.TestCase):
                 partial.unlink()
 
     def test_cold_profile_provenance_and_sample_integrity(self):
-        data = dict(profile="compute", cache_hit=False, rewrite_hit=False,
+        data = dict(profile="compute", transfer_bytes=65553, cache_hit=False, rewrite_hit=False,
                     compile_us=12, samples=[[1] * len(METRICS)], publications=publications())
         self.assertEqual(validate(data, 1, "compute", False), data)
         for changes in (dict(profile="serial"), dict(cache_hit=True), dict(rewrite_hit=True),
@@ -137,10 +137,38 @@ class Paired(unittest.TestCase):
                 validate({**data, **changes}, 1, "compute", False)
         with self.assertRaises(ValueError):
             validate(data, 1, "compute", True)
-        self.assertEqual(validate(data["samples"], 1, None, False)["samples"], data["samples"])
+        peer = dict(transfer_bytes=65553, samples=data["samples"])
+        self.assertEqual(validate(peer, 1, None, False)["samples"], data["samples"])
+
+    def test_native_pair_alternates_matching_payloads_and_checks_each_driver(self):
+        size = 1 << 20
+        args = ("host", "kernel", ("peer", "set"), Path("work"), 20)
+        with patch("tools.qualification.unkernel.compare.measure") as run:
+            paired(*args, 1, native_transfer_bytes=size)
+            self.assertEqual([c.args[0] for c in run.call_args_list], ["host", "peer", "peer", "host"])
+            self.assertEqual([c.args[-1] for c in run.call_args_list], ["native", None, None, "native"])
+            self.assertEqual([c.kwargs["transfer_bytes"] for c in run.call_args_list], [size] * 4)
+            run.reset_mock()
+            for n, cpus, extended in [(0, 1, False), (True, 1, False), (size + 1, 1, False),
+                                      (size, 2, False), (size, 1, True)]:
+                with self.assertRaisesRegex(ValueError, "native pair"):
+                    paired(*args, cpus, extended=extended, native_transfer_bytes=n)
+            run.assert_not_called()
+        for profile in ("native", None):
+            data = dict(samples=[[1] * len(METRICS)])
+            if profile:
+                data.update(profile=profile, cache_hit=False, rewrite_hit=False,
+                            compile_us=1, publications=publications())
+            with self.assertRaisesRegex(ValueError, "transfer size"):
+                validate(data, 1, profile, False, size)
+            for bad in (65553, True, float(size)):
+                with self.assertRaisesRegex(ValueError, "transfer size"):
+                    validate(dict(data, transfer_bytes=bad), 1, profile, False, size)
+            result = validate(dict(data, transfer_bytes=size), 1, profile, False, size)
+            self.assertEqual(result["transfer_bytes"], size)
 
     def test_workspace_phases_explain_each_acknowledged_write(self):
-        data = dict(profile="compact", cache_hit=True, rewrite_hit=True, compile_us=2,
+        data = dict(profile="compact", transfer_bytes=65553, cache_hit=True, rewrite_hit=True, compile_us=2,
                     samples=[[1] * len(METRICS)], publications=publications(),
                     seconds=1, peak_rss_bytes=1, cpu_seconds=1)
         valid = validate(data, 1, "compact", True)
