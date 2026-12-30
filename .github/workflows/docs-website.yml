@@ -80,6 +80,7 @@ on:
       - crates/cellar/durability/raft/catalog_inventory/mod.rs
       - crates/cellar/durability/raft/cell_groups/directory/mod.rs
       - crates/cellar/durability/raft/cell_groups/read_authority.rs
+      - crates/cellar/durability/raft/fleet_catalog/discovery_services.rs
       - crates/cellar/durability/raft/fleet_catalog/imports/mod.rs
       - crates/cellar/durability/raft/fleet_catalog/mod.rs
       - crates/cellar/durability/raft/fleet_catalog/namespaces/mod.rs

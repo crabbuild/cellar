@@ -463,6 +463,29 @@ export const articleFlows: Record<string, Flow[]> = {
       ],
     ],
   ],
+  "design/shared-discovery": [
+    [
+      ["Embedded Foca", "Bounded refresh queue", "Local hints"],
+      ["Bounded refresh queue", "Resolver"],
+      ["Application or host", "Resolver", "Service name or peer ID"],
+      ["Resolver", "Service publication and readiness"],
+      ["Resolver", "Fleet lease and signed peer proof"],
+      ["Resolver", "Managed boot, storage pin and process"],
+      [
+        "Service publication and readiness",
+        "Verify connection against current authority",
+      ],
+      [
+        "Fleet lease and signed peer proof",
+        "Verify connection against current authority",
+      ],
+      [
+        "Managed boot, storage pin and process",
+        "Verify connection against current authority",
+      ],
+      ["Verify connection against current authority", "Application or host"],
+    ],
+  ],
   "reference/crates/cellar-container": [
     [
       ["Rust", "Ownership and durability checks"],
