@@ -338,7 +338,15 @@ async fn compact_compute_forks_with_one_checkpoint_budget() -> Result<()> {
     ensure!(!cold.cache_hit() && !cold.rewrite_cache_hit());
     ensure!(cold.virtual_cpus() == 1 && cold.guest_jit_stats().is_none());
     drop(cold);
-    let warm = Image::compile_cached_compact_compute(&bytes, cache.path())?;
+    let parallel = Image::compile_cached_parallel_compact_compute(&bytes, cache.path(), 3)?;
+    ensure!(parallel.cache_hit() && parallel.rewrite_cache_hit());
+    ensure!(parallel.virtual_cpus() == 1 && parallel.guest_jit_stats().is_none());
+    drop(parallel);
+    let second = tempfile::tempdir()?;
+    let fresh = Image::compile_cached_parallel_compact_compute(&bytes, second.path(), 3)?;
+    ensure!(!fresh.cache_hit() && !fresh.rewrite_cache_hit());
+    drop(fresh);
+    let warm = Image::compile_cached_compact_compute(&bytes, second.path())?;
     ensure!(warm.cache_hit() && warm.rewrite_cache_hit());
     stages(Arc::new(warm), &["inc-compute"]).await
 }

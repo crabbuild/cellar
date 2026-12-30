@@ -1410,8 +1410,9 @@ async fn exercise_jit_recovery(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tools/qualification/unkernel/unkernel.wasm"),
     )?;
-    let compile = || -> Result<Image> {
+    let compile = |parallel: bool| -> Result<Image> {
         let image = match cache {
+            Some(path) if parallel => Image::compile_cached_parallel_jit(&kernel, path, 8, 3)?,
             Some(path) => Image::compile_cached_jit(&kernel, path, 8)?,
             None => Image::compile_jit(&kernel, 8)?,
         };
@@ -1426,13 +1427,14 @@ async fn exercise_jit_recovery(
             Ok(image)
         }
     };
-    let image = Arc::new(compile()?);
+    let image = Arc::new(compile(chaining)?);
     ensure!(!image.cache_hit() && !image.rewrite_cache_hit());
     let directory = tempfile::tempdir()?;
     for phase in ["jit-seed", "jit-recover"] {
         let image = match cache {
             Some(_) if phase == "jit-recover" => {
-                let fresh = compile()?;
+                // Switch compiler parallelism across recovery in both directions.
+                let fresh = compile(!chaining)?;
                 ensure!(fresh.cache_hit() && fresh.rewrite_cache_hit());
                 ensure!(fresh.guest_jit_stats() == Some(Default::default()));
                 Arc::new(fresh)

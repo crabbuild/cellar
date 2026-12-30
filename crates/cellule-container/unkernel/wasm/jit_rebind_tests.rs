@@ -163,9 +163,7 @@ async fn exercise(fast: bool) -> Result<()> {
     )?;
     let ram = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
     let mut settings = Settings::new(2)?;
-    if fast {
-        settings.enable_fast_compilation(&engine)?;
-    }
+    settings.configure_compiler(&engine, fast)?;
     settings.chaining = true;
     let settings = Arc::new(settings);
     let mut linker = Linker::new(&engine);

@@ -68,11 +68,28 @@ class Paired(unittest.TestCase):
                         compare.matched_fixture(kernel, root, root / ("bad-" + path.name))
                     path.write_bytes(old)
 
+    def test_matched_jit_keeps_alpine_probe_and_peer_control_in_both_orders(self):
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(compare, "matched_fixture", return_value="verified") as fixture,
+              patch.object(compare, "measure", return_value={}) as run):
+            root = Path(tmp)
+            runs = paired("host", "kernel", ("peer", "set"), root, 20, 1, matched_jit=True)
+            fixture.assert_called_once_with("kernel", "set", root / "matched")
+            self.assertEqual(list(runs), ["matched-jit", "wasmkernel"])
+            order = [("host", "matched-jit"), ("peer", None)]
+            self.assertEqual([(c.args[0], c.args[5]) for c in run.call_args_list], order + order[::-1])
+            for i, call in enumerate(run.call_args_list):
+                self.assertEqual(call.args[1:5], ("verified", root / str(i), 20, 1))
+                self.assertEqual(call.kwargs, dict(transfer_bytes=65553, matched=True))
+            for opts in (dict(cpus=2), dict(cpus=1, matched=True), dict(cpus=1, extended=True)):
+                with self.assertRaisesRegex(ValueError, "matched Alpine"):
+                    paired("host", "kernel", ("peer", "set"), root, 1, matched_jit=True, **opts)
+
     def test_matched_alpine_refuses_wrong_uid_or_image_and_mixed_profiles(self):
         for opts in (dict(cpus=2), dict(cpus=1, extended=True), dict(cpus=1, native_transfer_bytes=1)):
             with self.assertRaisesRegex(ValueError, "matched Alpine"):
                 paired("host", "kernel", ("peer", "set"), Path("unused"), 1, matched=True, **opts)
-        for profile in ("matched", None):
+        for profile in ("matched", "matched-jit", None):
             for guest in ("", compare.ALPINE_PROBE.replace("\n0\n", "\n1000\n"), compare.ALPINE_PROBE[:-3]):
                 with (tempfile.TemporaryDirectory() as tmp,
                       patch.object(compare, "execute", return_value={"guest": guest}),
@@ -245,6 +262,7 @@ class Paired(unittest.TestCase):
         data = dict(profile="jit", transfer_bytes=65553, compile_us=1, cache_hit=False, rewrite_hit=False,
                     samples=[[1] * len(METRICS)], publications=publications())
         for profile, hit in [("jit", False), ("cached-jit", False), ("cached-jit", True),
+                             ("parallel-cached-jit", False), ("parallel-cached-jit", True), ("matched-jit", False),
                              ("jit-fast", False), ("cached-jit-fast", False), ("cached-jit-fast", True),
                              ("jit-chained", False), ("cached-jit-chained", False), ("cached-jit-chained", True)]:
             links = int(profile.endswith("-chained"))
@@ -253,6 +271,10 @@ class Paired(unittest.TestCase):
                          source_bytes=2048, native_bytes=16384, peak_vm_bytes=16384, compile_ns=10000, backoffs=1)
             activity = {k: [[0, 0, 0]] for k in JIT_OPERATIONS}
             report = dict(data, profile=profile, cache_hit=hit, rewrite_hit=hit, jit_activity=activity)
+            if profile in ("parallel-cached-jit", "matched-jit"):
+                with self.assertRaisesRegex(ValueError, "compiler threads"):
+                    validate(dict(report, jit=stats), 1, profile, hit)
+                report["compiler_threads"] = 4
             validate(dict(report, jit=stats), 1, profile, hit)
             for invalid in (None, {}, dict(activity, shell=[]), dict(activity, shell=[[1, 2]]),
                             dict(activity, shell=[[True, 0, 0]]), dict(activity, uname=[[0, -1, 0]]),
@@ -305,10 +327,12 @@ class Paired(unittest.TestCase):
                     samples=[[1] * len(METRICS)], publications=publications())
         for hit in (False, True):
             run = dict(data, cache_hit=hit, rewrite_hit=hit)
-            validate(run, 1, "parallel", hit)
-            for threads in (None, True, 1, 4.0, 16):
-                with self.assertRaisesRegex(ValueError, "compiler threads"):
-                    validate(dict(run, compiler_threads=threads), 1, "parallel", hit)
+            for profile in ("parallel", "parallel-compact-compute"):
+                sample = dict(run, profile=profile)
+                validate(sample, 1, profile, hit)
+                for threads in (None, True, 1, 4.0, 16):
+                    with self.assertRaisesRegex(ValueError, "compiler threads"):
+                        validate(dict(sample, compiler_threads=threads), 1, profile, hit)
             with self.assertRaisesRegex(ValueError, "compiler threads"):
                 validate(dict(run, profile="compute"), 1, "compute", hit)
 

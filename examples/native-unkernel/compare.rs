@@ -258,28 +258,29 @@ impl Cell for Comparison {
             // later workspace boots contribute only to the process totals.
             let mut activity = BTreeMap::<&'static str, Vec<[u64; 3]>>::new();
             let mut previous = self.image.guest_jit_stats();
-            let mut record = |name| {
-                if let (Some(before), Some(after)) = (previous, self.image.guest_jit_stats()) {
+            let mut record = |name: Option<&'static str>| {
+                let current = self.image.guest_jit_stats();
+                if let (Some(name), Some(before), Some(after)) = (name, previous, current) {
                     activity.entry(name).or_default().push([
                         after.installed - before.installed,
                         after.rebound - before.rebound,
                         after.compile_ns - before.compile_ns,
                     ]);
-                    previous = Some(after);
                 }
+                previous = current;
             };
             for round in 1..=self.rounds {
                 progress(round, "warm uname");
                 let start = cellule::asyncrt::instant();
                 let result = call(Operation::ExecOutput, command.clone()).await?;
                 let uname = start.elapsed().as_micros();
-                record("uname");
+                record(Some("uname"));
                 ensure!(result == json!({"stdout":"TGludXgK","stderr":"","exit_code":0}));
                 progress(round, "shell loop");
                 let start = cellule::asyncrt::instant();
                 let result = call(Operation::ExecOutput, arithmetic.clone()).await?;
                 let shell = start.elapsed().as_micros();
-                record("shell");
+                record(Some("shell"));
                 ensure!(result == json!({"stdout":"MTAwMAo=","stderr":"","exit_code":0}));
                 let mut times = [0; 3];
                 for ((time, script), name) in times
@@ -292,7 +293,7 @@ impl Cell for Comparison {
                     let start = cellule::asyncrt::instant();
                     let out = call(Operation::ExecOutput, command).await?;
                     *time = start.elapsed().as_micros();
-                    record(name);
+                    record(Some(name));
                     ensure!(
                         out == json!({"stdout":"b2sK","stderr":"","exit_code":0}),
                         "failed {script}: {out}"
@@ -311,7 +312,7 @@ impl Cell for Comparison {
                     json!({"path":"/tmp/transfer","mode":384,"data":STANDARD.encode(&payload)});
                 let result = call(Operation::WriteFile, input).await?;
                 let upload = start.elapsed().as_micros();
-                record("upload");
+                record(Some("upload"));
                 ensure!(result.is_null(), "unexpected upload response");
                 progress(round, "download");
                 let start = cellule::asyncrt::instant();
@@ -319,7 +320,7 @@ impl Cell for Comparison {
                 let result = call(Operation::ReadFile, input).await?;
                 let data = STANDARD.decode(result.as_str().context("missing downloaded file")?)?;
                 let download = start.elapsed().as_micros();
-                record("download");
+                record(Some("download"));
                 ensure!(data == payload, "binary transfer mismatch");
                 transfers.push((upload, download));
             }
@@ -335,16 +336,20 @@ impl Cell for Comparison {
                     .await?
                     .session(Duration::from_secs(10))
                     .await?;
+                // Exclude the second boot from the first upload's counters.
+                record(None);
                 for round in 1..=self.rounds {
                     let payload = payload(self.transfer_bytes, round);
                     progress(round, "native upload");
                     let start = cellule::asyncrt::instant();
                     live.write_file(&ctx, "/tmp/transfer", &payload).await?;
                     let upload = start.elapsed().as_micros();
+                    record(Some("upload"));
                     progress(round, "native download");
                     let start = cellule::asyncrt::instant();
                     let data = live.read_file(&ctx, "/tmp/transfer", payload.len()).await?;
                     let download = start.elapsed().as_micros();
+                    record(Some("download"));
                     ensure!(data == payload, "native transfer mismatch");
                     transfers.push((upload, download));
                 }
@@ -444,7 +449,7 @@ fn main() -> Result<()> {
     let cpus = args.next().context("cpus")?.parse()?;
     ensure!((1..=100).contains(&rounds));
     let profile = args.next();
-    let matched = matches!(profile.as_deref(), Some("matched" | "pipe"));
+    let matched = matches!(profile.as_deref(), Some("matched" | "matched-jit" | "pipe"));
     let kernel = std::fs::read(if matched {
         input.join("smp.wasm")
     } else {
@@ -494,6 +499,12 @@ fn main() -> Result<()> {
             Image::compile_cached_jit(&kernel, &cache, 256)?.with_jit_chaining()?
         }
         Some("serial") => Image::compile_cached_serial(&kernel, &cache, cpus)?,
+        Some("parallel-compact-compute") if cpus == 1 => {
+            Image::compile_cached_parallel_compact_compute(&kernel, &cache, COMPILER_THREADS)?
+        }
+        Some("parallel-cached-jit" | "matched-jit") if cpus == 1 => {
+            Image::compile_cached_parallel_jit(&kernel, &cache, 256, COMPILER_THREADS)?
+        }
         Some("parallel") => {
             Image::compile_cached_parallel(&kernel, &cache, cpus, COMPILER_THREADS)?
         }
@@ -520,7 +531,7 @@ fn main() -> Result<()> {
     let rewrite_hit = image.rewrite_cache_hit();
     let image = Arc::new(image);
     let mode = match profile.as_deref() {
-        Some("native" | "matched") => TransferMode::Native,
+        Some("native" | "matched" | "matched-jit") => TransferMode::Native,
         Some("pipe") => TransferMode::Pipe,
         Some("kwshm") => TransferMode::Shared,
         _ => TransferMode::Adapter,
@@ -572,7 +583,10 @@ fn main() -> Result<()> {
         report["profile"] = json!(profile);
         report["transfer_bytes"] = json!(transfer_bytes);
         report["compile_us"] = json!(compile_us);
-        if profile == "parallel" {
+        if matches!(
+            profile.as_str(),
+            "parallel" | "parallel-compact-compute" | "parallel-cached-jit" | "matched-jit"
+        ) {
             report["compiler_threads"] = json!(COMPILER_THREADS);
         }
         report["cache_hit"] = json!(cache_hit);

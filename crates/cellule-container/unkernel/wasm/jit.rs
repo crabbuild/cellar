@@ -73,7 +73,7 @@ pub struct GuestJitStats {
 pub(super) struct Settings {
     limit: u32,
     pub(super) chaining: bool,
-    fast_compiler: Option<Engine>,
+    block_compiler: Option<Engine>,
     installed: AtomicU64,
     rebound: AtomicU64,
     binding_limit: AtomicU64,
@@ -100,21 +100,26 @@ impl Settings {
         })
     }
 
-    pub(super) fn enable_fast_compilation(&mut self, engine: &Engine) -> Result<()> {
-        // Compile short-lived blocks once per VM. Keep the optimized kernel
-        // engine, including its interruption and memory settings, for execution.
+    pub(super) fn configure_compiler(&mut self, engine: &Engine, fast: bool) -> Result<()> {
+        // After host setup the scoped kernel pool is gone. Compiling on a
+        // parallel engine here could dispatch guest work to global workers.
+        // Keep the original engine for execution and its interruption policy.
+        if !fast && !engine.get_parallel_compilation() {
+            self.block_compiler = None;
+            return Ok(());
+        }
         let mut config = engine.config().clone();
-        config
-            .cache(None)
-            .parallel_compilation(false)
-            .cranelift_opt_level(wasmtime::OptLevel::None);
-        self.fast_compiler = Some(Engine::new(&config)?);
+        config.cache(None).parallel_compilation(false);
+        if fast {
+            config.cranelift_opt_level(wasmtime::OptLevel::None);
+        }
+        self.block_compiler = Some(Engine::new(&config)?);
         Ok(())
     }
 
     fn transient_module(&self, engine: &Engine, wasm: &[u8]) -> Result<Module> {
         // precompile_module bypasses the cache even on the kernel engine.
-        let compiler = self.fast_compiler.as_ref().unwrap_or(engine);
+        let compiler = self.block_compiler.as_ref().unwrap_or(engine);
         let compiled = compiler.precompile_module(wasm)?;
         // SAFETY: Only the exact, unmodified output of this Wasmtime build's
         // precompile_module reaches deserialize. It stays in host memory.
@@ -564,14 +569,22 @@ mod tests {
         cfg.with_directory(directory.path().to_owned());
         let cache = wasmtime::Cache::new(cfg)?;
         let mut settings = wasmtime::Config::new();
-        settings.cache(Some(cache.clone()));
+        settings
+            .cache(Some(cache.clone()))
+            .parallel_compilation(true);
         let engine = Engine::new(&settings)?;
         let wasm = wasm_encoder::Module::new().finish();
         let normal = Settings::new(8)?;
+        let mut isolated = Settings::new(8)?;
+        isolated.configure_compiler(&engine, false)?;
         let mut fast = Settings::new(8)?;
-        fast.enable_fast_compilation(&engine)?;
-        assert!(!Engine::same(fast.fast_compiler.as_ref().unwrap(), &engine));
-        for compiler in [&normal, &fast] {
+        fast.configure_compiler(&engine, true)?;
+        for compiler in [&isolated, &fast] {
+            let blocks = compiler.block_compiler.as_ref().unwrap();
+            assert!(!Engine::same(blocks, &engine));
+            assert!(!blocks.get_parallel_compilation());
+        }
+        for compiler in [&normal, &isolated, &fast] {
             let module = compiler.transient_module(&engine, &wasm)?;
             assert!(Engine::same(module.engine(), &engine));
             assert!(compiler.transient_module(&engine, b"invalid").is_err());
@@ -581,7 +594,7 @@ mod tests {
         Module::from_binary(&engine, &wasm)?;
         assert_eq!((cache.cache_hits(), cache.cache_misses()), (1, 1));
         // A guest must also bypass an existing compiled entry.
-        for compiler in [&normal, &fast] {
+        for compiler in [&normal, &isolated, &fast] {
             compiler.transient_module(&engine, &wasm)?;
         }
         assert_eq!((cache.cache_hits(), cache.cache_misses()), (1, 1));

@@ -166,6 +166,24 @@ impl Image {
         Self::load(bytes, Some(directory), 1, Profile::CompactCompute)
     }
 
+    /// Compile [compact compute](Self::compile_cached_compact_compute) with
+    /// 2–16 temporary kernel compiler threads. Shares the serial profile's
+    /// private cache. Budget for higher peak memory during compilation.
+    pub fn compile_cached_parallel_compact_compute(
+        bytes: &[u8],
+        directory: &std::path::Path,
+        compiler_threads: usize,
+    ) -> Result<Self> {
+        let pool = CompilerPool::new(compiler_threads)?;
+        Self::load_with_pool(
+            bytes,
+            Some(directory),
+            1,
+            Profile::CompactCompute,
+            Some(pool),
+        )
+    }
+
     /// Optimize the kernel using 2–16 temporary compiler threads at host setup.
     /// One vCPU selects [compute](Self::compile_cached_compute), 2–16 select
     /// [compact dispatch](Self::compile_cached_compact). In both cases the
@@ -193,7 +211,7 @@ impl Image {
     /// The engine has no disk cache so guest code cannot populate it.
     /// A checkpoint scans RAM and never includes compiled code.
     pub fn compile_jit(bytes: &[u8], max_blocks: u32) -> Result<Self> {
-        Self::load_jit(bytes, None, max_blocks)
+        Self::load_jit(bytes, None, max_blocks, None)
     }
 
     /// Reuse a trusted kernel cache across restarts with guest JIT enabled.
@@ -205,16 +223,31 @@ impl Image {
         directory: &std::path::Path,
         max_blocks: u32,
     ) -> Result<Self> {
-        Self::load_jit(bytes, Some(directory), max_blocks)
+        Self::load_jit(bytes, Some(directory), max_blocks, None)
+    }
+
+    /// Like [cached JIT](Self::compile_cached_jit), with 2–16 temporary
+    /// compiler threads for the trusted kernel only. Budget extra peak
+    /// memory at setup. Guest block compilation stays serial and private.
+    pub fn compile_cached_parallel_jit(
+        bytes: &[u8],
+        directory: &std::path::Path,
+        max_blocks: u32,
+        compiler_threads: usize,
+    ) -> Result<Self> {
+        let pool = CompilerPool::new(compiler_threads)?;
+        Self::load_jit(bytes, Some(directory), max_blocks, Some(pool))
     }
 
     fn load_jit(
         bytes: &[u8],
         directory: Option<&std::path::Path>,
         max_blocks: u32,
+        pool: Option<CompilerPool>,
     ) -> Result<Self> {
-        let settings = jit::Settings::new(max_blocks)?;
-        let mut image = Self::load(bytes, directory, 1, Profile::Compute)?;
+        let mut settings = jit::Settings::new(max_blocks)?;
+        let mut image = Self::load_with_pool(bytes, directory, 1, Profile::Compute, pool)?;
+        settings.configure_compiler(&image.engine, false)?;
         image.jit = Some(Arc::new(settings));
         Ok(image)
     }
@@ -228,7 +261,7 @@ impl Image {
             .as_mut()
             .and_then(Arc::get_mut)
             .context("fast compilation requires an unused guest JIT image")?
-            .enable_fast_compilation(&self.engine)?;
+            .configure_compiler(&self.engine, true)?;
         Ok(self)
     }
 

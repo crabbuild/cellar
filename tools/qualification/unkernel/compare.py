@@ -190,13 +190,14 @@ def validate(data, rounds, profile, hit, transfer_bytes=DEFAULT_TRANSFER_BYTES):
             data.get("cache_hit") is not hit or data.get("rewrite_hit") is not hit
             or type(data.get("compile_us")) is not int or data["compile_us"] <= 0)):
         raise ValueError("unexpected profile, compilation time or cache reuse")
-    if profile == "parallel":
+    if profile in ("parallel", "parallel-compact-compute", "parallel-cached-jit", "matched-jit"):
         if type(data.get("compiler_threads")) is not int or data["compiler_threads"] != 4:
             raise ValueError("expected four kernel compiler threads")
     elif "compiler_threads" in data:
         raise ValueError("unexpected compiler threads in control")
     rows = data.get("samples")
-    if profile in ("jit", "cached-jit", "jit-fast", "cached-jit-fast", "jit-chained", "cached-jit-chained"):
+    if profile in ("jit", "cached-jit", "parallel-cached-jit", "matched-jit",
+                   "jit-fast", "cached-jit-fast", "jit-chained", "cached-jit-chained"):
         stats = data.get("jit")
         chaining = profile.endswith("-chained")
         if (not isinstance(stats, dict)
@@ -280,13 +281,14 @@ def profiles(cpus, extended=False):
 
 
 def paired(cellule, kernel, reference_host, scratch, rounds, cpus, partial=None, *, extended=False,
-           native_transfer_bytes=None, matched=False):
-    if matched:
-        if cpus != 1 or extended or native_transfer_bytes is not None:
+           native_transfer_bytes=None, matched=False, matched_jit=False):
+    if matched or matched_jit:
+        if cpus != 1 or extended or native_transfer_bytes is not None or (matched and matched_jit):
             raise ValueError("matched Alpine requires the dedicated one-vCPU pair")
         kernel = matched_fixture(kernel, reference_host[1], scratch / "matched")
         reference_host = reference_host[0], kernel
-        order = {"matched": "matched", "wasmkernel": None}
+        profile = "matched-jit" if matched_jit else "matched"
+        order = {profile: profile, "wasmkernel": None}
     elif native_transfer_bytes is not None:
         if (type(native_transfer_bytes) is not int or not 1 <= native_transfer_bytes <= 1 << 20
                 or cpus != 1 or extended):
@@ -300,7 +302,7 @@ def paired(cellule, kernel, reference_host, scratch, rounds, cpus, partial=None,
         binary, image = reference_host if name == "wasmkernel" else (cellule, kernel)
         try:
             runs[name].append(measure(binary, image, scratch / str(i), rounds, cpus, order[name],
-                                      transfer_bytes=transfer_bytes, matched=matched))
+                                      transfer_bytes=transfer_bytes, matched=matched or matched_jit))
         except (OSError, ValueError, subprocess.CalledProcessError) as exc:
             # A partial run has no ratios. Preserve successful processes for
             # diagnosis without passing them to the comparison or its gates.
@@ -429,6 +431,8 @@ def main():
                         help="include native file operations and guest JIT as separate one-vCPU profiles")
     choice.add_argument("--matched-alpine", action="store_true",
                         help="boot both one-vCPU hosts with the same kernel, Alpine root and guest UID")
+    choice.add_argument("--matched-alpine-jit", action="store_true",
+                        help="run the matched Alpine pair with four Cellule kernel compiler threads and guest JIT")
     choice.add_argument("--native-transfer-bytes", type=int,
                         help="compare the native file API and WasmKernel on a single vCPU, up to 1 MiB")
     choice.add_argument("--pipe-bytes", type=int,
@@ -436,8 +440,8 @@ def main():
     choice.add_argument("--shared-file-bytes", type=int,
                         help="compare named kwshm transfers on one vCPU, up to 1 MiB")
     args = parser.parse_args()
-    if args.matched_alpine and args.cpus != 1:
-        parser.error("--matched-alpine requires one vCPU")
+    if (args.matched_alpine or args.matched_alpine_jit) and args.cpus != 1:
+        parser.error("matched Alpine requires one vCPU")
     if args.pipe_bytes is not None and (
             args.cpus != 1 or not 1 <= args.pipe_bytes <= 1 << 20 or args.partial):
         parser.error("--pipe-bytes requires one vCPU, 1–1048576 bytes and no partial report")
@@ -462,7 +466,7 @@ def main():
             return
         runs = paired(cellule, kernel, host, Path(tmp), args.rounds, args.cpus, args.partial,
                       extended=args.extended, native_transfer_bytes=args.native_transfer_bytes,
-                      matched=args.matched_alpine)
+                      matched=args.matched_alpine, matched_jit=args.matched_alpine_jit)
     cellule_digest = digest(cellule)
     binaries = {name: cellule_digest for name in runs}
     binaries["wasmkernel"] = digest(host[0])
@@ -470,9 +474,9 @@ def main():
     ratios = (compare_profiles(summary["cellule"], summary["optimized"])
               if "optimized" in summary else None)
     inputs = dict(reference_set=SET)
-    if args.matched_alpine:
+    if args.matched_alpine or args.matched_alpine_jit:
         inputs = dict(rootfs_set=SET, rootfs_sha256=DIGESTS["alpine.erofs"], guest_uid=0,
-                      order=["matched", "wasmkernel", "wasmkernel", "matched"])
+                      order=[*runs, *reversed(runs)])
     print(json.dumps(dict(host=platform.platform(), cpus=args.cpus, memory_mib=256,
                           reference=REVISION, kernel_sha256=digest(kernel), **inputs,
                           transfer_bytes=args.native_transfer_bytes or DEFAULT_TRANSFER_BYTES,
