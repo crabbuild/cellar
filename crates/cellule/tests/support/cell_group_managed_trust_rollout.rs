@@ -210,7 +210,7 @@ async fn exercise(cluster: &ManagedCluster, expected_peers: [usize; 4]) -> Resul
     };
     let voters = futures_util::future::try_join_all((0..3).map(roll));
     let standby = async {
-        loop {
+        let overlap_revision = loop {
             let page = status(cluster, 3)?;
             if let Some(progress) = page.rollout {
                 ensure!(
@@ -218,18 +218,64 @@ async fn exercise(cluster: &ManagedCluster, expected_peers: [usize; 4]) -> Resul
                 );
                 ensure!(progress.leaves_ready == 0 && progress.retired == 0);
                 if progress.overlap_ready == 3 {
+                    ensure!(page.fresh);
                     ensure!(page.members.len() == expected_peers[3]);
                     ensure!(page
                         .members
                         .iter()
                         .all(|m| m.trust_stage.as_deref() == Some("overlap")));
-                    break;
+                    break page.observed_revision;
                 }
             }
             tokio::time::sleep(Duration::from_millis(40)).await;
-        }
+        };
         let leader_idx = leader(&cluster.hosts[..3], cluster.history).await?;
         verify_cells(&cluster.hosts[leader_idx], &seed, 2).await?;
+        // The standby can read the last voter's publication before that
+        // voter reads back its own change. Hold the spare at generation 1
+        // through the write and until every voter has installed overlap.
+        // Only wait for propagation. A conflicting view at the same or a
+        // later revision must fail immediately, even on a non-leader.
+        let mut reported_lag = [false; 3];
+        let operation = hex::encode(request.operation);
+        loop {
+            let mut ready = 0;
+            for (i, reported) in reported_lag.iter_mut().enumerate() {
+                let voter = status(cluster, i)?;
+                ensure!(voter.fresh && voter.rollout_steps <= 1);
+                if voter.observed_revision >= overlap_revision {
+                    ensure!(voter.trust_bundle == both && voter.generation == 2);
+                    let stage = voter.rollout.context("missing voter rollout")?;
+                    ensure!(
+                        stage.operation_id == operation
+                            && stage.participants == 4
+                            && stage.overlap_ready == 3
+                            && stage.leaves_ready == 0
+                            && stage.retired == 0
+                    );
+                    if voter.rollout_steps == 1 {
+                        ready += 1;
+                        continue;
+                    }
+                } else {
+                    ensure!(
+                        (voter.generation == 1 && voter.trust_bundle == old)
+                            || (voter.generation == 2 && voter.trust_bundle == both)
+                    );
+                }
+                if !*reported {
+                    eprintln!(
+                        "waiting for overlap on voter {i}, leader {leader_idx}, revision {}/{overlap_revision}, generation {}, installed steps {}",
+                        voter.observed_revision, voter.generation, voter.rollout_steps
+                    );
+                    *reported = true;
+                }
+            }
+            if ready == 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
         ensure!(status(cluster, leader_idx)?.trust_bundle == both);
         roll(3).await
     };

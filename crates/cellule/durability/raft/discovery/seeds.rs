@@ -83,7 +83,7 @@ impl MissingRetry {
         } else if now < self.retry_at
             || (now < self.growing_until
                 && connected >= self.at_failure + 3
-                && total - connected - 1 >= total.div_ceil(10).min(64))
+                && total - connected > total.div_ceil(10).min(64))
         {
             Round::Defer
         } else {
