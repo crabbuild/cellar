@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Summarize a run directory and optionally plot using matplotlib.
 
@@ -111,7 +111,7 @@ def summarize(root):
         "source_dirty": metadata["dirty"], "image_labels": metadata.get("image_labels"),
         "completed": False if failures else results.get("completed"), "failures": list(failures.values()),
         "executable_sha256": metadata.get("executable_sha256"),
-        "cellar_image": metadata["image"], "rustfs_image": metadata["rustfs_image"],
+        "cellule_image": metadata["image"], "rustfs_image": metadata["rustfs_image"],
         "environment": {"architecture": metadata["docker"]["Architecture"], "vm_cpus": metadata["docker"]["NCPU"],
             "vm_memory_bytes": metadata["docker"]["MemTotal"], "node_limits": metadata["node_limits"],
             "load_generator_limits": metadata["load_generator_limits"], "rustfs_limits": metadata["rustfs_limits"]},
@@ -177,7 +177,7 @@ def plot(report, prefix):
     axes[1].set_ylabel("Milliseconds")
     axes[1].set_ylim(bottom=0)
     workload = report["workload"]
-    fig.suptitle(f"Cellar · {workload['cells']} cells · {workload['payload_bytes'] // 1024} KiB transactional writes\nEach node: 1 CPU, 2 GiB RAM, 5 GiB data disk · shaded ranges: {workload['repetitions']} × {workload['phase_seconds']} s runs", fontsize=12)
+    fig.suptitle(f"Cellule · {workload['cells']} cells · {workload['payload_bytes'] // 1024} KiB transactional writes\nEach node: 1 CPU, 2 GiB RAM, 5 GiB data disk · shaded ranges: {workload['repetitions']} × {workload['phase_seconds']} s runs", fontsize=12)
     fig.savefig(str(prefix) + ".png", dpi=160)
     fig.savefig(str(prefix) + ".svg")
     svg = pathlib.Path(str(prefix) + ".svg")

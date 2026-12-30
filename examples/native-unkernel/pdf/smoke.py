@@ -1,5 +1,5 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
-"""Exercise the installed CLI, Poppler in unkernel, and durable Cellar receipts."""
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
+"""Exercise the installed CLI, Poppler in unkernel, and durable Cellule receipts."""
 
 import argparse
 import json
@@ -34,7 +34,7 @@ def check(cli, binary, kernel, builder, scratch):
         build = [cli, "image", "build", HERE / "Dockerfile", "--name", "pdf-worker",
                  "--size-mib", "192", "--builder", builder, "--json"]
         image = invoke(*build, build=True)
-        bundle = work / ".cellar/images/pdf-worker"
+        bundle = work / ".cellule/images/pdf-worker"
         disk = bundle / "root.ext4"
         expected = {"format": 1, "platform": "linux/arm64", "filesystem": "ext4",
                     "name": "pdf-worker", "bytes": 192 * 1024 * 1024}
@@ -91,7 +91,7 @@ def check(cli, binary, kernel, builder, scratch):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cli", type=Path, default=ROOT / "target/debug/cellar")
+    parser.add_argument("--cli", type=Path, default=ROOT / "target/debug/cellule")
     parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/examples/native-unkernel")
     parser.add_argument("--kernel", type=Path, default=ROOT / "tools/qualification/unkernel/unkernel.wasm")
     parser.add_argument("--builder", default="debian:bookworm-slim")

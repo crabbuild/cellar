@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! A caller-controlled await between a proven checkpoint and a private
 //! transaction. The control plane can resume or cancel, never write cell state.
 use anyhow::{ensure, Result};
-use cellar::sdk::{cell_queue::Error, Context};
+use cellule::sdk::{cell_queue::Error, Context};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::sync::watch;

@@ -1,10 +1,10 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # TypeScript counter on embedded V8
 
 Bundle TypeScript cells and an npm package into one Rust executable.
 
-[TypeScript SDK](../../packages/cellar-sdk/README.md) · [Host setup](../../crates/cellar-javascript/README.md) · [Node.js version](../node/README.md)
+[TypeScript SDK](../../packages/cellule-sdk/README.md) · [Host setup](../../crates/cellule-javascript/README.md) · [Node.js version](../node/README.md)
 
 ```mermaid
 flowchart LR
@@ -22,7 +22,7 @@ You need Node 24 or later to build the bundle. Serving does not use Node.
 npm ci --prefix tools/javascript --ignore-scripts
 npm ci --prefix examples/javascript --ignore-scripts
 npm run --prefix examples/javascript build
-cargo run --locked -p cellar-main --bin cellar -- dev examples/javascript/project.json --no-watch
+cargo run --locked -p cellule --bin cellule -- dev examples/javascript/project.json --no-watch
 ```
 
 ## Try it

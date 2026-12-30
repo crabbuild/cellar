@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import json
 from pathlib import Path
@@ -18,7 +18,7 @@ class CounterTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        (self.root/'bucket').write_text('cellar-scale-test')
+        (self.root/'bucket').write_text('cellule-scale-test')
         (self.root/'token').write_text('test')
         self.members = []
         for group in range(10):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Real managed SDK RF3 source cohort for the fenced recovery qualification.
 
@@ -120,7 +120,7 @@ class ManagedQualification(Qualification):
         def invoke():
             identifier = self.docker('create', '--label', self.owner, '--network', self.prefix,
                 '--cpus','1','--memory','3g','--memory-swap','3g',
-                '-e','CELLAR_GROUP_ACTION='+mode, self.args.image)
+                '-e','CELLULE_GROUP_ACTION='+mode, self.args.image)
             self.capture_resources(owned_container(self.docker, identifier, self.run_id), 3)
             hashes = copy_managed(self.args.context, identifier, self.run_id,
                 {'config.json':json.dumps(body).encode()})
@@ -155,7 +155,7 @@ class ManagedQualification(Qualification):
     def copy_node(self, row, retained):
         files={'config.json':json.dumps(self.node_config(row, retained)).encode()}
         for name in ('ca.der','server.der','key.der'):
-            files[name]=(ROOT/'crates/cellar/transport/tcp/fixtures'/name).read_bytes()
+            files[name]=(ROOT/'crates/cellule/transport/tcp/fixtures'/name).read_bytes()
         hashes=copy_managed(self.args.context,row['container'],self.run_id,files)
         self.report.setdefault('configuration_copies',[]).append({'container_id':row['container'],'sha256':hashes})
         self.save()
@@ -193,7 +193,7 @@ class ManagedQualification(Qualification):
                 '--name',row['volume'],'--network',self.prefix,'--ip',row['ip'],
                 '--cpus','1','--memory','3g','--memory-swap','3g',
                 '-p',f'127.0.0.1:{port}:8080','-v',row['volume']+':/data',
-                '-e','CELLAR_GROUP_ACTION=managed-node',self.args.image)
+                '-e','CELLULE_GROUP_ACTION=managed-node',self.args.image)
             row['container']=identifier;self.save()
             self.copy_node(row,False)
             self.docker('start',identifier)

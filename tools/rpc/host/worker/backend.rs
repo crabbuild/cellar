@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use crate::application::Composite;
 use anyhow::Result;
-use cellar_javascript::{
+use cellule_javascript::{
     EventKind, JavaScriptApplication, JavaScriptRuntime, NodeOptions, NodeRuntime, Options, Source,
 };
 use std::{path::Path, sync::Arc};

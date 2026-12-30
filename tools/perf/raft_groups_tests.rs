@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use super::*;
 
@@ -6,12 +6,12 @@ use super::*;
 fn public_binding_scopes_partition_without_substituting_counter_names() -> Result<()> {
     let cells = (0..24)
         .map(|ordinal| {
-            CellId::new(cellar::engine_api::sql_cell_scope(&format!(
+            CellId::new(cellule::engine_api::sql_cell_scope(&format!(
                 "primitive/sql/{ordinal}"
             )))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let layout = Layout::from_cells(cells.clone(), 8, cellar::deploy::SQL_CLASS, 0)?;
+    let layout = Layout::from_cells(cells.clone(), 8, cellule::deploy::SQL_CLASS, 0)?;
     assert_eq!(layout.groups.len(), 3);
     for (ordinal, cell) in cells.iter().enumerate() {
         assert_eq!(&layout.history(ordinal)?.cell, cell);
@@ -24,7 +24,7 @@ fn public_binding_scopes_partition_without_substituting_counter_names() -> Resul
     assert!(Layout::from_cells(
         vec![cells[0].clone(), cells[0].clone()],
         8,
-        cellar::deploy::SQL_CLASS,
+        cellule::deploy::SQL_CLASS,
         0
     )
     .is_err());

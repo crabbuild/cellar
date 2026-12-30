@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use crate::support;
 use anyhow::Result;
-use cellar::sdk::{Context, Output, Request};
+use cellule::sdk::{Context, Output, Request};
 
 pub async fn fetch(context: &Context, request: Request) -> Result<Output> {
     support::method(&request, &["GET", "POST"])?;

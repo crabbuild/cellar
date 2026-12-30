@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 const $ = (id) => document.getElementById(id);
 let history;
 try {
-  history = JSON.parse(localStorage.getItem("cellar-pi-tasks") ?? "[]");
+  history = JSON.parse(localStorage.getItem("cellule-pi-tasks") ?? "[]");
 } catch {
   history = [];
 }
@@ -25,7 +25,7 @@ let activity = new Set(),
 function remember() {
   try {
     localStorage.setItem(
-      "cellar-pi-tasks",
+      "cellule-pi-tasks",
       JSON.stringify(history.slice(0, 20)),
     );
   } catch {
@@ -255,7 +255,7 @@ function select(item) {
     `/?task=${encodeURIComponent(item.id)}`,
   );
   renderHistory();
-  // Always reload from Cellar, including a previously completed browser entry.
+  // Always reload from Cellule, including a previously completed browser entry.
   current.status = "pending";
   stream = new EventSource(`/api/tasks/${item.id}/events`);
   stream.addEventListener("open", () => connection("Stream connected"));

@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Run a WASI Preview 1 command
 
@@ -15,13 +15,13 @@ rustup target add wasm32-wasip1
 scratch=$(mktemp -d)
 rustc --edition 2021 --target wasm32-wasip1 -O -C strip=symbols \
   examples/native-unkernel/wasi_inputs.rs -o "$scratch/inputs.wasm"
-cargo run --locked -p cellar-container --features unkernel-wasmtime \
+cargo run --locked -p cellule-container --features unkernel-wasmtime \
   --example unkernel-wasi -- tools/qualification/unkernel/unkernel.wasm \
   --inputs "$scratch/inputs.wasm"
 ```
 
 Expect exit code 0 and base64 stdout `b25lAHR3bwo=` for `one\0two\n`.
-Only trusted core modules with the [supported imports](../../crates/cellar-container/workspaces.md#disposable-wasi-commands)
+Only trusted core modules with the [supported imports](../../crates/cellule-container/workspaces.md#disposable-wasi-commands)
 can use this profile.
 
 ## Combine files in disposable scratch
@@ -34,7 +34,7 @@ the original content through stdout. Run after the setup above.
 ```sh
 rustc --edition 2021 --target wasm32-wasip1 -O -C strip=symbols \
   examples/native-unkernel/wasi_scratch.rs -o "$scratch/scratch.wasm"
-cargo run --locked -p cellar-container --features unkernel-wasmtime \
+cargo run --locked -p cellule-container --features unkernel-wasmtime \
   --example unkernel-wasi -- tools/qualification/unkernel/unkernel.wasm \
   --scratch "$scratch/scratch.wasm"
 ```
@@ -70,7 +70,7 @@ module and verifies stdout including a NUL byte.
 python3 tools/qualification/unkernel/fetch.py
 scratch=$(mktemp -d)
 bash tools/qualification/unkernel/build_iwasm.sh "$scratch/wamr"
-cargo build --locked -p cellar-container --features unkernel-wasmtime --example unkernel-wasi
+cargo build --locked -p cellule-container --features unkernel-wasmtime --example unkernel-wasi
 python3 tools/qualification/unkernel/wasi.py target/debug/examples/unkernel-wasi \
   tools/qualification/unkernel/unkernel.wasm "$scratch/wamr/build/iwasm"
 ```

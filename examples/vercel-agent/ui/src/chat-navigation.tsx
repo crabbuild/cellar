@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { Layers3, MessageSquare, Plus, ShieldCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -34,7 +34,7 @@ export function ChatNavigation({
         }}
       >
         <Layers3 aria-hidden="true" />
-        cellar<span>agent studio</span>
+        cellule<span>agent studio</span>
       </a>
       <Button
         variant="outline"

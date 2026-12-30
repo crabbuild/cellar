@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 export type Proof = { allowed: boolean; title: string; text: string };
 export function majority(total: number) {
   return Math.floor(total / 2) + 1;

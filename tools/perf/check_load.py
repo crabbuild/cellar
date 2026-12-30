@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Exercise the compiled counter load client against a deterministic HTTP peer."""
 import argparse
@@ -42,7 +42,7 @@ def check(binary):
                 mode = state["mode"]
                 value = dict(writes=state["writes"][cell] + (mode == "counter"),
                              payload_bytes=17 if mode == "payload" else 16, node="test-node")
-                if self.headers.get('x-cellar-verify-payload') == 'sha256' and mode != 'missing-digest':
+                if self.headers.get('x-cellule-verify-payload') == 'sha256' and mode != 'missing-digest':
                     stored = b'x' * 16 if mode == 'corrupt-payload' else state['payloads'][cell]
                     value['payload_sha256'] = hashlib.sha256(stored).hexdigest()
             payload = json.dumps(value).encode()
@@ -55,7 +55,7 @@ def check(binary):
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
     try:
-        with tempfile.TemporaryDirectory(prefix="cellar-load-check-") as root:
+        with tempfile.TemporaryDirectory(prefix="cellule-load-check-") as root:
             ledger = Path(root) / "accounting.json"
             url = f"http://127.0.0.1:{server.server_port}"
 

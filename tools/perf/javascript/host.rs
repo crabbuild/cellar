@@ -1,20 +1,20 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Standalone HTTP benchmark host; configuration is resolved at this CLI boundary.
 use anyhow::{Context as _, Result};
-use cellar::sdk::Host;
-use cellar_javascript::{EventKind, JavaScriptRuntime, NodeOptions, NodeRuntime, Options, Source};
+use cellule::sdk::Host;
+use cellule_javascript::{EventKind, JavaScriptRuntime, NodeOptions, NodeRuntime, Options, Source};
 
 const APPLICATION_VERSION: &str = "v1";
 
 // Bootstrap reads the benchmark input before entering the execution domain.
 #[allow(clippy::disallowed_methods)]
 fn main() -> Result<()> {
-    let backend = std::env::var("CELLAR_PERF_BACKEND")?;
+    let backend = std::env::var("CELLULE_PERF_BACKEND")?;
     let entry = std::path::PathBuf::from(
-        std::env::var_os("CELLAR_PERF_ENTRY").context("set CELLAR_PERF_ENTRY")?,
+        std::env::var_os("CELLULE_PERF_ENTRY").context("set CELLULE_PERF_ENTRY")?,
     );
-    let serve = |application: std::sync::Arc<cellar_javascript::JavaScriptApplication>| {
+    let serve = |application: std::sync::Arc<cellule_javascript::JavaScriptApplication>| {
         let stop = application.clone();
         Host::local(graph())
             .register("javascript-perf", APPLICATION_VERSION, move || {
@@ -32,8 +32,8 @@ fn main() -> Result<()> {
         ),
         "node" => {
             let mut node = NodeOptions::new(entry);
-            node.executable = std::env::var_os("CELLAR_NODE_EXECUTABLE")
-                .context("set CELLAR_NODE_EXECUTABLE")?
+            node.executable = std::env::var_os("CELLULE_NODE_EXECUTABLE")
+                .context("set CELLULE_NODE_EXECUTABLE")?
                 .into();
             NodeRuntime::run(
                 Options::default(),
@@ -42,12 +42,12 @@ fn main() -> Result<()> {
                 serve,
             )
         }
-        _ => anyhow::bail!("CELLAR_PERF_BACKEND must be v8 or node"),
+        _ => anyhow::bail!("CELLULE_PERF_BACKEND must be v8 or node"),
     }
 }
 
-fn graph() -> cellar::sdk::DeploymentGraph {
-    use cellar::{
+fn graph() -> cellule::sdk::DeploymentGraph {
+    use cellule::{
         engine_api::{Compat, WorkerConfigOptions},
         fleet::LoadedDeployment,
         sdk::DeploymentGraph,

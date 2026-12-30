@@ -1,15 +1,15 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Explicit development provisioning, separate from retained member startup.
 use super::*;
-use cellar::raft::hosting::{
+use cellule::raft::hosting::{
     CatalogOptions, CellGroupArchiveLimits, CellGroupArchiveTailLimits,
     CellGroupArchiveUploadLimits, CellGroupBirthSpec, CellGroupCheckpointLimits,
     CellGroupControllerLimits, CellGroupHostLimits, CellGroupNodeArchiveOptions,
     CellGroupNodeLimits, CellGroupProvisionLimits, CellRange, CellSqlLimits, DirectoryLimits,
     InitialMember, ManifestLimits, RaftNamespaceConfig, RouteEpoch,
 };
-use cellar::raft::verification::{
+use cellule::raft::verification::{
     cell_groups::{CellGroupArchivePool, RangeDirectory},
     Catalog,
 };
@@ -42,7 +42,7 @@ pub async fn prepare(
     peers: &[RaftPeerNode],
     fresh: bool,
 ) -> Result<()> {
-    let domain = cellar::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let domain = cellule::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
     let result = domain
         .run(async {
             let catalog = Catalog::new(

@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 "use client";
 import { LanguagePicker } from "./language";
 import { Choice } from "./controls";
@@ -107,7 +107,7 @@ function SearchBox({ close }: { close: () => void }) {
         <input
           autoFocus
           aria-label="Search documentation"
-          placeholder="Search Cellar…"
+          placeholder="Search Cellule…"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
@@ -220,11 +220,11 @@ export function Header() {
   return (
     <header className="site-header" data-home={home}>
       <div className="bar">
-        <Link prefetch={false} className="brand" href="/" aria-label="Cellar">
+        <Link prefetch={false} className="brand" href="/" aria-label="Cellule">
           <svg width="32" height="32" aria-hidden>
-            <use href="/cellar.svg#cellar-mark" width="32" height="32" />
+            <use href="/cellule.svg#cellule-mark" width="32" height="32" />
           </svg>
-          <span>Cellar</span>
+          <span>Cellule</span>
         </Link>
         <nav aria-label="Primary" className="primary">
           {links.map(([name, key]) => (
@@ -255,7 +255,7 @@ export function Header() {
             <kbd aria-hidden="true">⌘ K</kbd>
           </InteractiveButton>
           {home && themeToggle}
-          <a className="github icon" href={repo} aria-label="Cellar on GitHub">
+          <a className="github icon" href={repo} aria-label="Cellule on GitHub">
             <svg
               width="20"
               height="20"
@@ -331,7 +331,7 @@ export function Header() {
         </dialog>
         <dialog
           ref={dialog}
-          aria-label="Search Cellar"
+          aria-label="Search Cellule"
           onClose={() => search(false)}
           onClick={(e) => {
             if (e.target === e.currentTarget) dialog.current?.close();

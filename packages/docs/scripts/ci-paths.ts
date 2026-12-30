@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 import { readFileSync, writeFileSync } from "node:fs";
 import { posix } from "node:path";
 import { excerpts } from "../content/excerpts.ts";
@@ -34,7 +34,7 @@ const inputs = new Set([
   ...signatureFiles,
   ...diagramFiles,
   // The read-authority diagram test checks the Rust decision directly.
-  "crates/cellar/durability/raft/cell_groups/read_authority.rs",
+  "crates/cellule/durability/raft/cell_groups/read_authority.rs",
 ]);
 const paths = [...inputs]
   .filter((file) => !matches(file, discovery))

@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
@@ -7,7 +7,7 @@ import test from "node:test";
 
 const launcher = await readFile(
   new URL(
-    "../../crates/cellar-javascript/runtime/node/bootstrap.mjs",
+    "../../crates/cellule-javascript/runtime/node/bootstrap.mjs",
     import.meta.url,
   ),
   "utf8",
@@ -77,6 +77,6 @@ test("runtime error frames stay bounded before native RPC stack stripping", () =
   const error = JSON.parse(result.stdout);
   assert.equal(error.message, "deliberate upload failure");
   assert.ok(error.bytes < 2048);
-  assert.match(error.stack, /cellar:node-bootstrap/);
+  assert.match(error.stack, /cellule:node-bootstrap/);
   assert.doesNotMatch(error.stack, /data:text\/javascript/);
 });

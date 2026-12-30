@@ -1,5 +1,5 @@
 {
-  "name": "cellar-cloudflare-counter",
+  "name": "cellule-cloudflare-counter",
   "private": true,
   "type": "module",
   "scripts": {

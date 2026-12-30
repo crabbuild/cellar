@@ -70,21 +70,21 @@ export async function workerState(directory, { filesystem = false } = {}) {
 // Every scenario owns a new bucket. Leave S3 buckets intact for inspection;
 // only temporary worker files are removed by the process harness.
 export function recoveryBucketName(scenario) {
-  return `cellar-agent-${scenario.slice(0, 12)}-${randomUUID().replaceAll("-", "")}`;
+  return `cellule-agent-${scenario.slice(0, 12)}-${randomUUID().replaceAll("-", "")}`;
 }
 
 export async function recoveryStore(directory, scenario) {
-  const remote = process.env.CELLAR_AI_STORE === "s3";
+  const remote = process.env.CELLULE_AI_STORE === "s3";
   const bucket = recoveryBucketName(scenario);
   const env = storeEnvironment(directory, {
     ...process.env,
-    ...(remote ? { CELLAR_BUCKET: bucket } : {}),
+    ...(remote ? { CELLULE_BUCKET: bucket } : {}),
   });
 
   async function s3(operation, args = []) {
     try {
       const { stdout } = await run(
-        process.env.CELLAR_AI_AWS ?? "aws",
+        process.env.CELLULE_AI_AWS ?? "aws",
         [
           "--endpoint-url",
           env.S3_ENDPOINT,

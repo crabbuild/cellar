@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Foca discovery for managed Raft fleets
 
@@ -22,13 +22,13 @@ host.foca = Some(RaftFocaOptions::new(bind, advertise, roots, chain, key)?);
 ```
 
 Use private addresses, DER roots and a distinct dual-role leaf for each enrolled name.
-[TLS](../../../crates/cellar/durability/raft/discovery/tls.rs) carries one request and at most one reply. A receipt alone proves transport delivery only.
-The [owner](../../../crates/cellar/durability/raft/discovery/service.rs) samples authorized peers. Omit `foca` for targeted reads alone. Reserve control headroom for other services.
+[TLS](../../../crates/cellule/durability/raft/discovery/tls.rs) carries one request and at most one reply. A receipt alone proves transport delivery only.
+The [owner](../../../crates/cellule/durability/raft/discovery/service.rs) samples authorized peers. Omit `foca` for targeted reads alone. Reserve control headroom for other services.
 
 ```mermaid
 flowchart LR
     C["Fleet catalog"] -->|Authorized boots| D["Directory owner"]
-    D -->|Verified local partition| A["Cellar adapter"]
+    D -->|Verified local partition| A["Cellule adapter"]
     F["Foca state machine"] <--> A
     A <--> T["Private discovery sessions"]
     A -->|Refresh hints| D
@@ -118,7 +118,7 @@ Handle [notifications](https://docs.rs/foca/2.0.0/foca/enum.Notification.html)
 as observations. A node may appear under a new identity without changing
 liveness, so handle `Rename` even if no `MemberUp` follows.
 
-| Event | Cellar action |
+| Event | Cellule action |
 | --- | --- |
 | `MemberUp` or `Rename` | Coalesce a refresh for a needed peer. Close obsolete sessions once catalog evidence confirms the change |
 | `MemberDown` | Record suspicion and prioritize verification. Continue Raft traffic. Never evict, isolate, reassign or release capacity |
@@ -134,10 +134,10 @@ supersession fences the host even if Foca reports it active.
 
 ## Host adapter
 
-Keep Foca private to the Raft host in `cellar-main`. Keep `cellar-logic`
+Keep Foca private to the Raft host in `cellule`. Keep `cellule-logic`
 dependency-free. Use a labeled execution-domain random stream through a private
 adapter for Foca's [rand 0.10 dependency](https://docs.rs/crate/foca/2.0.0/source/Cargo.toml.orig).
-Cellar currently exposes rand 0.8. Keep the workspace dependency and lockfile
+Cellule currently exposes rand 0.8. Keep the workspace dependency and lockfile
 explicit and review the MPL-2.0 distribution requirements.
 
 Use one owner to serialize `handle_data`, `handle_timer`, announcements and
@@ -147,7 +147,7 @@ Do not hold locks across awaits.
 
 | Callback | Responsibility |
 | --- | --- |
-| `send_to` | Return a [matching reply](../../../crates/cellar/durability/raft/discovery/exchange.rs) on the caller's connection. Dial other verified peers within budget. Cancel changed destinations |
+| `send_to` | Return a [matching reply](../../../crates/cellule/durability/raft/discovery/exchange.rs) on the caller's connection. Dial other verified peers within budget. Cancel changed destinations |
 | `submit_after` | Schedule every timer against the domain monotonic clock. Retain the instance generation and order overdue events using Foca's timer ordering |
 | `notify` | Copy needed fields into owned observations. Never apply a membership change from this callback |
 
@@ -158,7 +158,7 @@ its events only after retirement. A replacement cannot receive stale timers.
 
 ## Wire and broadcast contract
 
-Use a separate private mutual TLS 1.3 listener with ALPN `cellar-foca-1`.
+Use a separate private mutual TLS 1.3 listener with ALPN `cellule-foca-1`.
 Check the destination name and the boot's catalog leaf pin. Match each
 incoming leaf to its packet source under current trust. Keep gossip off
 Raft control, query and snapshot queues.
@@ -232,7 +232,7 @@ Measure actual memory including TLS separately. Keep IDs out of metric labels.
 
 Start with `RaftFocaOptions::observe_only()` or call
 `operator.set_discovery_mode(RaftDiscoveryMode::ObserveOnly).await?` on a configured owner.
-[Switching](../../../crates/cellar/durability/raft/discovery/mode.rs) between observe-only and active preserves the generation.
+[Switching](../../../crates/cellule/durability/raft/discovery/mode.rs) between observe-only and active preserves the generation.
 Resuming from targeted-only requires a [signed successor](discovery-operations.md).
 
 On shutdown close sessions, join tasks and settle directory work.
@@ -242,9 +242,9 @@ A SWIM leave cannot replace managed removal. Only the majority can commit.
 
 | Concern | Existing source |
 | --- | --- |
-| Boot identity and authorization | [boots.rs](../../../crates/cellar/durability/raft/fleet_catalog/boots.rs), [nodes.rs](../../../crates/cellar/durability/raft/fleet_catalog/nodes.rs) |
-| Randomness, timers and tasks | [domain.rs](../../../crates/cellar/execution/domain.rs) |
-| Publication and verification | [node_directory.rs](../../../crates/cellar/durability/raft/node_directory.rs) |
-| Targeted refresh and shutdown | [directory.rs](../../../crates/cellar/durability/raft/group_host/directory.rs) |
-| Endpoint installation | [transport_directory.rs](../../../crates/cellar/durability/raft/transport_directory.rs) |
-| Group discovery | [router_directory.rs](../../../crates/cellar/durability/raft/group_host/router_directory.rs) |
+| Boot identity and authorization | [boots.rs](../../../crates/cellule/durability/raft/fleet_catalog/boots.rs), [nodes.rs](../../../crates/cellule/durability/raft/fleet_catalog/nodes.rs) |
+| Randomness, timers and tasks | [domain.rs](../../../crates/cellule/execution/domain.rs) |
+| Publication and verification | [node_directory.rs](../../../crates/cellule/durability/raft/node_directory.rs) |
+| Targeted refresh and shutdown | [directory.rs](../../../crates/cellule/durability/raft/group_host/directory.rs) |
+| Endpoint installation | [transport_directory.rs](../../../crates/cellule/durability/raft/transport_directory.rs) |
+| Group discovery | [router_directory.rs](../../../crates/cellule/durability/raft/group_host/router_directory.rs) |

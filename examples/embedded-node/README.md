@@ -1,17 +1,17 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Embedded node
 
-Run a Cellar node inside your own process, with your own runtimes, listeners and
+Run a Cellule node inside your own process, with your own runtimes, listeners and
 shutdown signal.
 
 ## Run it
 
 ```sh
-cargo run -p cellar-main --bin cellar-example-embedded --locked
+cargo run -p cellule --bin cellule-example-embedded --locked
 ```
 
-The program listens on port 9876 and keeps its data in `examples/.cellar/embedded`.
+The program listens on port 9876 and keeps its data in `examples/.cellule/embedded`.
 When it prints `embedded example ready`, open a second terminal.
 [Run an example](../README.md#run-an-example) lists the prerequisites.
 
@@ -44,7 +44,7 @@ let node = Node::start(config, services, graph(), applications).await?;
 let outcome = node
     .run_until(async {
         #[cfg(unix)]
-        cellar::asyncrt::select! {
+        cellule::asyncrt::select! {
             _ = terminate.recv() => {},
             _ = tokio::signal::ctrl_c() => {}
         }
@@ -78,7 +78,7 @@ exits the process for you.
 | --- | --- |
 | Durability | This node has no fleet, so its state exists only on this disk. Set `NodeServices::fleet` to add storage and replication. |
 | Peer identity | The example makes up a peer key at each start. The nodes of a fleet must share one. |
-| Data directory | Give every running node its own. Cellar refuses a directory that is in use. |
+| Data directory | Give every running node its own. Cellule refuses a directory that is in use. |
 | Shutdown | Use `ShutdownMode::Handoff` when the node will not come back. Trust the stop only if every phase in the report drained. |
 
 Next: [embedding](../../docs/10-embedding.md) and

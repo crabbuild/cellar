@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 "use client";
 import { SwitchControl } from "./controls";
 import { InteractiveButton } from "./interactive";

@@ -1,11 +1,11 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! In-process requests through the production embedded node.
 
 use anyhow::{ensure, Result};
 use bytes::Bytes;
-use cellar::sdk::*;
-#[path = "../../crates/cellar-container/sandboxd/deployment.rs"]
+use cellule::sdk::*;
+#[path = "../../crates/cellule-container/sandboxd/deployment.rs"]
 mod deployment;
 pub use deployment::CLASS;
 pub(super) use deployment::NAME;

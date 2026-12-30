@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Private fault requests from a primitive test to its owning runner."""
 
@@ -11,7 +11,7 @@ import subprocess
 import threading
 
 
-CONTROL_ENV = "CELLAR_PRIMITIVE_CONTROL"
+CONTROL_ENV = "CELLULE_PRIMITIVE_CONTROL"
 REQUEST_BYTES = 4096
 CLOCK_OFFSET_LIMIT_MS = 86_400_000
 # Deployments a redeploy may select. Each names definitions the voter

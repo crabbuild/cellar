@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Application-owned cut and observations for the opt-in RF3 diagnostic.
 use crate::configuration::{
@@ -6,10 +6,10 @@ use crate::configuration::{
     PROBE, SCRIPT,
 };
 use anyhow::{ensure, Context as _, Result};
-use cellar::engine_api::RpcData;
-use cellar::raft::verification::cell_groups::cell_image_history_digest;
-use cellar::sdk::{consensus::*, Cell, Context, HandlerFuture, Invocation, Output, Storage};
-use cellar_native::cell_id::Namespace as CellNamespace;
+use cellule::engine_api::RpcData;
+use cellule::raft::verification::cell_groups::cell_image_history_digest;
+use cellule::sdk::{consensus::*, Cell, Context, HandlerFuture, Invocation, Output, Storage};
+use cellule_native::cell_id::Namespace as CellNamespace;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
@@ -101,7 +101,7 @@ pub(crate) fn receipt(
     // sequence. The exact retained receipt read independently authenticates both.
     let source = crate::ingress::probe("p0")?;
     let mut digest = Sha256::new();
-    digest.update(b"cellar-native-binding-client-1");
+    digest.update(b"cellule-native-binding-client-1");
     digest.update(cell_image_history_digest(&source));
     digest.update(0_u64.to_be_bytes());
     let mut client: [u8; 16] = digest.finalize()[..16].try_into()?;

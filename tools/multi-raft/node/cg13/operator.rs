@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! One-shot CG-13 directory, fence and recovery steps. Each step reads its
 //! input from the staged step file and prints one JSON line. Recovery steps

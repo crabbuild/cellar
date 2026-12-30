@@ -1,22 +1,22 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 // Qualification-only entry. Production app.js contains no process fault hooks.
 import { appendFile, writeFile } from "node:fs/promises";
-import { jsonResponse, request, response } from "@cellar/sdk";
+import { jsonResponse, request, response } from "@cellule/sdk";
 import { createFilesystemAgentSession } from "../session.js";
 import { scriptedFilesystemModel } from "../model.js";
 
-const pauseAt = process.env.CELLAR_FS_TEST_PAUSE;
+const pauseAt = process.env.CELLULE_FS_TEST_PAUSE;
 const uncertain = pauseAt?.startsWith("uncertain-");
 const beforeCommit = pauseAt?.startsWith("uncertain-before-");
 const model = {
   configuration: scriptedFilesystemModel.configuration,
   async decide(request, ctx) {
     if (pauseAt === "accepted") await new Promise(() => {});
-    await appendFile(process.env.CELLAR_FS_TEST_CALLS, `${request.step}\n`);
-    await appendFile(process.env.CELLAR_FS_TEST_REQUESTS, `${request.requestId}\n`);
+    await appendFile(process.env.CELLULE_FS_TEST_CALLS, `${request.step}\n`);
+    await appendFile(process.env.CELLULE_FS_TEST_REQUESTS, `${request.requestId}\n`);
     if (pauseAt === "provider") {
-      await writeFile(process.env.CELLAR_FS_TEST_MARKER, JSON.stringify({ point: "provider" }));
+      await writeFile(process.env.CELLULE_FS_TEST_MARKER, JSON.stringify({ point: "provider" }));
       await new Promise(() => {});
     }
     return scriptedFilesystemModel.decide(request, ctx);
@@ -37,7 +37,7 @@ function instrument(ctx) {
           // The caller sees the same unknown outcome, but this request never
           // reached the native transaction. Recovery must inspect its journal
           // rather than assume that an unknown reply implies either result.
-          await writeFile(process.env.CELLAR_FS_TEST_COMMIT_MARKER, JSON.stringify({ point: "not-dispatched" }));
+          await writeFile(process.env.CELLULE_FS_TEST_COMMIT_MARKER, JSON.stringify({ point: "not-dispatched" }));
           throw Object.assign(new Error("Injected unknown before native dispatch"), { code: "InjectedUnknown", outcome: "unknown" });
         }
         // Keep the committed tool/receipt phase unresolved until retry
@@ -45,20 +45,20 @@ function instrument(ctx) {
         if (uncertain && batch.puts?.["filesystem-agent:turn:one:result:0"])
           throw Object.assign(new Error("Injected observation checkpoint failure"), { code: "InjectedUnavailable", outcome: "not_committed" });
         const result = await ctx.storage.apply(batch);
-        if (fileEffect) await appendFile(process.env.CELLAR_FS_TEST_WRITES, `${ctx.identity.scope}/one\n`);
+        if (fileEffect) await appendFile(process.env.CELLULE_FS_TEST_WRITES, `${ctx.identity.scope}/one\n`);
         if (uncertain && fileEffect) {
           // The real native transaction and its durability proof succeeded.
           // Suppress that reply at the guest caller, leaving the agent to
           // reconcile its persistent phase and stable operation receipt.
           await ctx.fs.sync();
           const version = String((await ctx.fs.stat("/notes.txt")).version);
-          await writeFile(process.env.CELLAR_FS_TEST_COMMIT_MARKER, JSON.stringify({ point: "committed-reply-lost", version }));
+          await writeFile(process.env.CELLULE_FS_TEST_COMMIT_MARKER, JSON.stringify({ point: "committed-reply-lost", version }));
           throw Object.assign(new Error("Injected lost tool reply"), { code: "InjectedUnknown", outcome: "unknown" });
         }
         if (uncertain && run?.status === "interrupted") {
           await ctx.storage.sync();
           const version = beforeCommit ? undefined : String((await ctx.fs.stat("/notes.txt")).version);
-          await writeFile(process.env.CELLAR_FS_TEST_MARKER, JSON.stringify({ point: pauseAt, version, attempts: run.attempts }));
+          await writeFile(process.env.CELLULE_FS_TEST_MARKER, JSON.stringify({ point: pauseAt, version, attempts: run.attempts }));
         }
         if (run?.status === "completed") point = "completed";
         else if (run?.status === "pending" && run?.step === 0) point = run.phase === "model" ? "accepted"
@@ -73,11 +73,11 @@ function instrument(ctx) {
         await ctx.fs.sync();
         const saved = point;
         point = undefined;
-        if (saved === "completed") await appendFile(process.env.CELLAR_FS_TEST_COMPLETED, "completed\n");
+        if (saved === "completed") await appendFile(process.env.CELLULE_FS_TEST_COMPLETED, "completed\n");
         if (saved && saved === pauseAt) {
           let version;
           if (saved === "tool" || saved === "completed") version = String((await ctx.fs.stat("/notes.txt")).version);
-          await writeFile(process.env.CELLAR_FS_TEST_MARKER, JSON.stringify({ point: saved, version }));
+          await writeFile(process.env.CELLULE_FS_TEST_MARKER, JSON.stringify({ point: saved, version }));
           await new Promise(() => {});
         }
       },

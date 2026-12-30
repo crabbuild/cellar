@@ -1,14 +1,14 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Native CG-17 case 12 workloads. The returned values are checked by the
 //! runner against its own expectations.
 
 use crate::configuration::Config;
 use anyhow::{bail, ensure, Context as _, Result};
-use cellar::bucket::Bucket;
-use cellar::engine_api::RpcData;
-use cellar::protocol::{asset_blob_key, AssetConfig, AssetEntry, AssetIndex, AssetManifestRef};
-use cellar::sdk::{
+use cellule::bucket::Bucket;
+use cellule::engine_api::RpcData;
+use cellule::protocol::{asset_blob_key, AssetConfig, AssetEntry, AssetIndex, AssetManifestRef};
+use cellule::sdk::{
     cache::MatchOptions,
     clone::StructuredValue,
     consensus::RaftClass,
@@ -93,7 +93,7 @@ pub async fn load_assets(config: &Config) -> Result<AssetResolver> {
     .await
 }
 
-pub fn register(class: RaftClass) -> Result<RaftClass, cellar::sdk::RegistrationError> {
+pub fn register(class: RaftClass) -> Result<RaftClass, cellule::sdk::RegistrationError> {
     class
         .json_cell_rpc(AUXILIARY, Sha256::digest(AUXILIARY).into())?
         .json_cell_rpc(CODECS, Sha256::digest(CODECS).into())?
@@ -300,7 +300,7 @@ async fn facet_session(context: &Context) -> Result<Value> {
     Ok(json!(true))
 }
 
-fn facet_handle(context: &Context) -> Result<cellar::sdk::facets::Facet> {
+fn facet_handle(context: &Context) -> Result<cellule::sdk::facets::Facet> {
     facet_handle_named(context, "counter", false)
 }
 
@@ -308,7 +308,7 @@ fn facet_handle_named(
     context: &Context,
     name: &str,
     alarm: bool,
-) -> Result<cellar::sdk::facets::Facet> {
+) -> Result<cellule::sdk::facets::Facet> {
     context.facets()?.get(context, name, move |context| {
         Box::pin(async move {
             let mut class = context.exported_cell_class(FACET)?;
@@ -402,7 +402,7 @@ async fn cache(context: &Context, key: &str) -> Result<Value> {
     let mut response = Response::new(200, b"cache bytes".to_vec(), vec![]);
     cache.put(context, key.as_str(), &mut response).await?;
     ensure!(response.body_used());
-    // Cellar's Cache adapter discards successful puts.
+    // Cellule's Cache adapter discards successful puts.
     let miss = cache
         .match_request(context, key.as_str(), options)
         .await?

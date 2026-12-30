@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 import {
   mkdirSync,
   readFileSync,
@@ -184,19 +184,19 @@ const brief = (s: string, max = 245) => {
 };
 // Short records with no section headings use an editorial outline instead.
 const topics: Record<string, string[]> = {
-  "reference/crates/cellar-container/resource-governor": [
+  "reference/crates/cellule-container/resource-governor": [
     "Guest reservations",
     "Checkpoint memory",
     "CPU time",
     "Shared CPU budget",
   ],
-  "reference/crates/cellar-container/docker": [
+  "reference/crates/cellule-container/docker": [
     "Backend",
     "Root filesystem",
     "Interactive exec",
     "Port relay",
   ],
-  "reference/crates/cellar-container/modal": [
+  "reference/crates/cellule-container/modal": [
     "Gateway",
     "Host access",
     "Outbound policy",
@@ -822,7 +822,7 @@ async function processPage(e: Entry) {
   });
   if (e.section === "primitives")
     for (const t of tokens)
-      if (t.startsWith("cellar::sdk::")) part.terms += " " + t;
+      if (t.startsWith("cellule::sdk::")) part.terms += " " + t;
   (details[e.section || "start"] ??= []).push(...body);
 }
 for (const e of entries) {

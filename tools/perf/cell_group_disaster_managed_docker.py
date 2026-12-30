@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Run the managed disaster scenarios on two explicitly bound Docker engines."""
 import hashlib
@@ -18,7 +18,7 @@ from raft_run import read_json, require
 from managed_group_configuration import copy as copy_managed  # noqa: E402
 
 GIB = 1024 ** 3
-BINARY = 'cellar-perf-cell-group'
+BINARY = 'cellule-perf-cell-group'
 TLS_FILES = {'ca': 'ca.der', 'certificate': 'server.der', 'key': 'key.der'}
 LOCAL_NETWORKS = tuple(ipaddress.ip_network(cidr) for cidr in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'))
 
@@ -113,9 +113,9 @@ class ManagedDockerPlatform(DockerPlatform):
         self.networks[1] = self.network_id(self.replacement)
         require(self.networks[0] != self.networks[1], 'replacement reused the source Docker network')
         self.relay = self.replacement.invoke(
-            'create', '--label', self.label, '--restart=no', '--name', f'cellar-cg13-{self.owner}-relay',
+            'create', '--label', self.label, '--restart=no', '--name', f'cellule-cg13-{self.owner}-relay',
             '--network', self.network, '--network-alias', 'rustfs', '--cpus', '1', '--memory', '1g',
-            '--memory-swap', '1g', '-e', 'CELLAR_GROUP_ACTION=managed-s3-relay', self.image)
+            '--memory-swap', '1g', '-e', 'CELLULE_GROUP_ACTION=managed-s3-relay', self.image)
         relay = owned_container(self.replacement.invoke, self.relay, self.owner)
         require(not relay['Mounts'] and not relay['HostConfig']['PortBindings'],
                 'managed RustFS relay must keep an isolated network and no disk')
@@ -161,7 +161,7 @@ class ManagedDockerPlatform(DockerPlatform):
         container = engine.invoke('create', '--label', self.label, '--restart=no', '--name', name,
                                   '--network', self.network, '--ip', address['host'], *VOTER,
                                   '-p', f"127.0.0.1:{port}:{address['api_port']}", '-v', volume + ':/data',
-                                  '-e', 'CELLAR_GROUP_ACTION=managed-node', self.image)
+                                  '-e', 'CELLULE_GROUP_ACTION=managed-node', self.image)
         require(container not in self.voters, 'reused managed voter container identity')
         self.voters[container] = {'generation': generation, 'slot': slot, 'volume': volume, 'name': name,
                                   'host': address['host'], 'capacity': []}
@@ -194,7 +194,7 @@ class ManagedDockerPlatform(DockerPlatform):
         engine = self.bound_engine(self.voters[container]['generation'])
         require(not self.inspect(container)['State']['Running'], 'managed voter is already running')
         files = {'config.json': json.dumps(config).encode()}
-        fixtures = ROOT / 'crates/cellar/transport/tcp/fixtures'
+        fixtures = ROOT / 'crates/cellule/transport/tcp/fixtures'
         files.update({name: (fixtures / name).read_bytes() for name in TLS_FILES.values()})
         copy_managed(engine.context, container, self.owner, files)
         engine.invoke('start', container)
@@ -206,7 +206,7 @@ class ManagedDockerPlatform(DockerPlatform):
                 'only the managed store observation runs on the replacement engine')
         engine = self.bound_engine(generation)
         container = engine.invoke('create', '--label', self.label, '--network', self.network, *OPERATOR,
-                                  '-e', f'CELLAR_GROUP_ACTION={mode}', self.image)
+                                  '-e', f'CELLULE_GROUP_ACTION={mode}', self.image)
         try:
             copy_managed(engine.context, container, self.owner, {'config.json': json.dumps(body).encode()})
             result = subprocess.run(['docker', '--context', engine.context, 'start', '--attach', container],

@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Primitive coverage application
 
@@ -21,19 +21,19 @@ the path and not at the test. To learn the SDK, begin with a smaller example, su
 
 ## Run it without Docker
 
-You need the `rustfs` server on your `PATH` and jq. Build the voter, the `cellar`
+You need the `rustfs` server on your `PATH` and jq. Build the voter, the `cellule`
 command and the test, then let the runner start three voters on loopback:
 
 ```sh
-cargo build --locked -p cellar-main -p cellar-primitive-coverage \
-  --bin cellar --bin cellar-primitive-coverage
-test=$(cargo test --locked -p cellar-main --test native_cell_groups_primitives \
+cargo build --locked -p cellule -p cellule-primitive-coverage \
+  --bin cellule --bin cellule-primitive-coverage
+test=$(cargo test --locked -p cellule --test native_cell_groups_primitives \
   --no-run --message-format json |
   jq -r 'select(.executable and .target.name == "native_cell_groups_primitives").executable')
 python3 tools/multi-raft/primitive_runner.py run --platform development \
-  --only sql-binding-retry-mmq1 --cli target/debug/cellar \
-  --voter target/debug/cellar-primitive-coverage --test "$test" \
-  --report "$HOME/cellar-campaigns/dev-1" --private "$HOME/cellar-campaigns/dev-1-private"
+  --only sql-binding-retry-mmq1 --cli target/debug/cellule \
+  --voter target/debug/cellule-primitive-coverage --test "$test" \
+  --report "$HOME/cellule-campaigns/dev-1" --private "$HOME/cellule-campaigns/dev-1-private"
 ```
 
 The runner prints one line for each case and a summary:
@@ -113,9 +113,9 @@ The runner writes one private JSON file for each voter, with its peers, its stor
 the paths of its keys. [`configuration.rs`](configuration.rs) defines every field.
 
 ```sh
-export CELLAR_PRIMITIVE_COVERAGE=/private/slot-0.json
-cellar-primitive-coverage provision /private/provision    # Once, before any voter.
-CELLAR_NODE=primitive-0 cellar-primitive-coverage --data-dir /private/slot-0 \
+export CELLULE_PRIMITIVE_COVERAGE=/private/slot-0.json
+cellule-primitive-coverage provision /private/provision    # Once, before any voter.
+CELLULE_NODE=primitive-0 cellule-primitive-coverage --data-dir /private/slot-0 \
   --listen 127.0.0.1:8080 --internal-listen 127.0.0.1:8081 \
   --bucket s3://my-bucket/run/node --endpoint http://127.0.0.1:9000 --region us-east-1
 ```
@@ -123,13 +123,13 @@ CELLAR_NODE=primitive-0 cellar-primitive-coverage --data-dir /private/slot-0 \
 | `mode` | Who creates the Raft groups |
 | --- | --- |
 | `unmanaged` | `provision`, from the configuration file |
-| `managed` | The `cellar raft fleet` commands, through one voter's operator API |
+| `managed` | The `cellule raft fleet` commands, through one voter's operator API |
 
 ## Add an operation
 
 1. Write it once in the file of its primitive, and add its name to `OPERATIONS`.
 2. Return only values that a caller can predict. Leave out times and node names.
-3. Teach the driver in [`tests/support`](../../crates/cellar/tests/support) what must be
+3. Teach the driver in [`tests/support`](../../crates/cellule/tests/support) what must be
    true after a lost reply, a new leader and a restart.
 
 ## Limits

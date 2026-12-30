@@ -1,14 +1,14 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! The same application declaration is compiled into both host binaries.
 use anyhow::Result;
 use axum::{routing::get, Json, Router};
 #[cfg(feature = "openapi")]
-use cellar_axum::{
+use cellule_axum::{
     utoipa,
     utoipa_axum::{router::OpenApiRouter, routes},
 };
-use cellar_axum::{ApplicationBuilder, ApplicationDefinition, CellContext};
+use cellule_axum::{ApplicationBuilder, ApplicationDefinition, CellContext};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -70,7 +70,7 @@ pub fn definition() -> Result<ApplicationDefinition> {
     let builder = ApplicationBuilder::new(router);
     #[cfg(feature = "openapi")]
     let builder = builder
-        .info(utoipa::openapi::Info::new("Cellar Axum Counter", "v1"))
+        .info(utoipa::openapi::Info::new("Cellule Axum Counter", "v1"))
         .server("/")
         .cell_api(
             "Counter",
@@ -81,7 +81,7 @@ pub fn definition() -> Result<ApplicationDefinition> {
     #[cfg(not(feature = "openapi"))]
     let builder = builder
         .cell("Counter", |_, _| {
-            Ok(std::sync::Arc::new(cellar_axum::AxumCell::new(
+            Ok(std::sync::Arc::new(cellule_axum::AxumCell::new(
                 Router::new().route("/counters/{name}", get(read).post(increment)),
             )))
         })?
@@ -89,8 +89,8 @@ pub fn definition() -> Result<ApplicationDefinition> {
     builder.build()
 }
 
-pub fn graph() -> cellar::sdk::DeploymentGraph {
-    use cellar::{
+pub fn graph() -> cellule::sdk::DeploymentGraph {
+    use cellule::{
         engine_api::{Compat, WorkerConfigOptions},
         fleet::LoadedDeployment,
         sdk::DeploymentGraph,

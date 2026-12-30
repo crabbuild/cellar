@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Repository service
 
@@ -17,7 +17,7 @@ flowchart LR
 ## Run it
 
 ```sh
-cargo run -p cellar-main --bin cellar --locked -- \
+cargo run -p cellule --bin cellule --locked -- \
   dev examples/repository/project.json
 ```
 
@@ -152,10 +152,10 @@ The second script kills the owner, then checks that another node recovers the ac
 and the receipts from the bucket:
 
 ```sh
-cargo build --locked -p cellar-main --bin cellar --bin cellar-native-examples
-python3 examples/focused_smoke.py --cellar target/debug/cellar --example repository
-python3 examples/repository/recovery.py --cellar target/debug/cellar \
-  --binary target/debug/cellar-native-examples
+cargo build --locked -p cellule --bin cellule --bin cellule-native-examples
+python3 examples/focused_smoke.py --cellule target/debug/cellule --example repository
+python3 examples/repository/recovery.py --cellule target/debug/cellule \
+  --binary target/debug/cellule-native-examples
 ```
 
 To measure writes to one busy repository, start the example and run:

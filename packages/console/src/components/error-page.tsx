@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { Component, type ReactNode } from "react"
 import { useLocation, useNavigate, useRouteError } from "react-router-dom"

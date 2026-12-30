@@ -1,14 +1,14 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! A compiled business-cell application using the production node host.
 
 use anyhow::{bail, Result};
-use cellar::engine_api::{Compat, WorkerConfigOptions};
-use cellar::fleet::LoadedDeployment;
-use cellar::generation::DeploymentGraph;
-use cellar::sdk::http::{Response, Url};
-use cellar::sdk::Host as NativeDaemon;
-use cellar::sdk::{Application, Cell, Context, HandlerFuture, Invocation, Output, Registry};
+use cellule::engine_api::{Compat, WorkerConfigOptions};
+use cellule::fleet::LoadedDeployment;
+use cellule::generation::DeploymentGraph;
+use cellule::sdk::http::{Response, Url};
+use cellule::sdk::Host as NativeDaemon;
+use cellule::sdk::{Application, Cell, Context, HandlerFuture, Invocation, Output, Registry};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 

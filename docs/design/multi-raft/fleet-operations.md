@@ -1,10 +1,10 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Raft fleet operations
 
 Purpose: Add, maintain and remove the nodes of a Raft fleet while every group keeps its quorum.
 
-Status: **Experimental** · [Usage](../../23-cli-reference.md#manage-a-raft-fleet) · [Example](../../../tools/perf/raft_fleet.md) · [Code](../../../crates/cellar/durability/raft/fleet_catalog/README.md)
+Status: **Experimental** · [Usage](../../23-cli-reference.md#manage-a-raft-fleet) · [Example](../../../tools/perf/raft_fleet.md) · [Code](../../../crates/cellule/durability/raft/fleet_catalog/README.md)
 
 Each Raft group keeps three voters on three hosts. The **fleet catalog** is a record
 in object storage of which nodes exist, where voters belong, and which node may be
@@ -41,13 +41,13 @@ run of the process, so a restart outside the maintenance steps voids it.
 
 ## Use it
 
-The commands talk to the [management API](../../../crates/cellar-admin/README.md).
+The commands talk to the [management API](../../../crates/cellule-admin/README.md).
 Set the address and token, then define a shortcut:
 
 ```sh
-export CELLAR_ADMIN_URL=https://console.internal.example CELLAR_ADMIN_TOKEN=...
-cellar raft fleet status --fleet production --json    # shows CATALOG and REV
-fleet() { cellar raft fleet "$@" --fleet production --catalog-id "$CATALOG" --json; }
+export CELLULE_ADMIN_URL=https://console.internal.example CELLULE_ADMIN_TOKEN=...
+cellule raft fleet status --fleet production --json    # shows CATALOG and REV
+fleet() { cellule raft fleet "$@" --fleet production --catalog-id "$CATALOG" --json; }
 ```
 
 | Value | Where you get it |
@@ -57,7 +57,7 @@ fleet() { cellar raft fleet "$@" --fleet production --catalog-id "$CATALOG" --js
 | `--operation-id`, `--request-id` | You create them: `openssl rand -hex 16` |
 | `--expected-process` | `nodes status` |
 
-**After a lost reply, repeat the same command with the same values.** Cellar finds the
+**After a lost reply, repeat the same command with the same values.** Cellule finds the
 first request. A new ID would create a second one.
 
 ### Add a node
@@ -77,9 +77,9 @@ fleet rebalance --keep "$OLD_NODES,$NODE" --policy policy.json --operation-id "$
 {"revision": 1, "distinct_zones": true, "distinct_regions": false, "max_work": 1000000}
 ```
 
-[`RaftFleetNodeDescriptor`](../../../crates/cellar/fleet/management/raft/nodes.rs) and
-[`FleetCapacityAttestation`](../../../crates/cellar/durability/raft/fleet_catalog/capacity.rs)
-define the other two files. Cellar does not guess a host's limits: you state them, and
+[`RaftFleetNodeDescriptor`](../../../crates/cellule/fleet/management/raft/nodes.rs) and
+[`FleetCapacityAttestation`](../../../crates/cellule/durability/raft/fleet_catalog/capacity.rs)
+define the other two files. Cellule does not guess a host's limits: you state them, and
 keep the evidence.
 
 ### Remove a node
@@ -196,7 +196,7 @@ moves of a rebalance.
 ## Limits
 
 - A `--keep` set has 4 to 1,024 nodes. Each group has three voters.
-- Above 64 hosts the [planner](../../../crates/cellar-logic/raft_fleet/topology/large.rs)
+- Above 64 hosts the [planner](../../../crates/cellule-logic/raft_fleet/topology/large.rs)
   uses deterministic direct moves. It can refuse a feasible layout that
   needs swaps. The recovery preview lists changed target peaks per loss.
 - The controller retains inspection metadata for the enrolled roster.
@@ -205,13 +205,13 @@ moves of a rebalance.
   hosts. Stale or over-budget plans fail.
 - At 1,000 enrollments, allow at least 44 MiB for the isolated repair
   model and two root buffers, plus room for concurrent work. The
-  [recovery controller](../../../crates/cellar/durability/raft/fleet_catalog/resources/execution/service/recovery.rs)
+  [recovery controller](../../../crates/cellule/durability/raft/fleet_catalog/resources/execution/service/recovery.rs)
   checks this budget before creating an isolation intent. Planning checks again
   after platform confirmation.
-- [Repair](../../../crates/cellar/durability/raft/fleet_catalog/resources/repair/planning.rs)
+- [Repair](../../../crates/cellule/durability/raft/fleet_catalog/resources/repair/planning.rs)
   keeps both survivors and rotates through 32 spares per unsuccessful pass
   above 64 inputs. Every selected target requires fresh guarded admission.
-- Cellar starts and stops no machines. You do, at the marked steps.
+- Cellule starts and stops no machines. You do, at the marked steps.
 - There is no force option. A group that lost two voters needs
   [disaster recovery](recovery.md).
 - Automatic scale-in and repair are SDK services, off by default. Repair also needs your
@@ -234,8 +234,8 @@ moves of a rebalance.
 
 | Concern | Source |
 | --- | --- |
-| Catalog, node states and proofs | [fleet_catalog](../../../crates/cellar/durability/raft/fleet_catalog/README.md) |
-| Commands and exit codes | [raft_cli](../../../crates/cellar/cli/raft_cli/options.rs) |
-| Operations behind the API, and automatic scale-in | [management/raft](../../../crates/cellar/fleet/management/raft/mod.rs) |
-| Placement decisions | [raft_fleet](../../../crates/cellar-logic/raft_fleet/topology/mod.rs) |
+| Catalog, node states and proofs | [fleet_catalog](../../../crates/cellule/durability/raft/fleet_catalog/README.md) |
+| Commands and exit codes | [raft_cli](../../../crates/cellule/cli/raft_cli/options.rs) |
+| Operations behind the API, and automatic scale-in | [management/raft](../../../crates/cellule/fleet/management/raft/mod.rs) |
+| Placement decisions | [raft_fleet](../../../crates/cellule-logic/raft_fleet/topology/mod.rs) |
 | Model of scale-in failures | [tools/multi-raft/models](../../../tools/multi-raft/models) |

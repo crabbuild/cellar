@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import argparse
 import json
@@ -48,7 +48,7 @@ class ManagedOperatorTests(unittest.TestCase):
                 raft_fleet.save_new(path, {'identity': [2] * 16})
 
     def test_shared_or_unrelated_docker_context_is_refused(self):
-        for context in ('default', 'colima', 'colima-cellar-dr-3617'):
+        for context in ('default', 'colima', 'colima-cellule-dr-3617'):
             with self.assertRaises(ValueError):
                 raft_fleet.engine(context)
 

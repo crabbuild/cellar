@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """CPU-controlled fleet runs refuse missing or inconsistent resource evidence."""
 import json
@@ -15,8 +15,8 @@ from unittest.mock import AsyncMock, patch
 from fleet_smoke import LocalFleet, validate_python_path
 from run import Harness
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'crates/cellar-python/python'))
-from cellar import Conflict, Request, Snapshot
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'crates/cellule-python/python'))
+from cellule import Conflict, Request, Snapshot
 
 
 class CellPathTests(unittest.IsolatedAsyncioTestCase):
@@ -80,7 +80,7 @@ class CellPathTests(unittest.IsolatedAsyncioTestCase):
                     storage = SimpleNamespace(read_json=AsyncMock(return_value=snapshot), apply=AsyncMock())
                     context = SimpleNamespace(storage=storage, initial_storage={'state': snapshot})
                     response = await self.application(mode).fetch(
-                        Request('http://fixture/cells/a', headers=[('X-Cellar-Verify-Payload', 'sha256')]), context)
+                        Request('http://fixture/cells/a', headers=[('X-Cellule-Verify-Payload', 'sha256')]), context)
                     value = json.loads(response.body)
                     self.assertEqual(value['payload_sha256'], hashlib.sha256(payload.encode()).hexdigest())
                     self.assertEqual(value['payload_bytes'], len(payload.encode()))

@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -9,7 +9,9 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 test("the packed Cloudflare facade imports and dispatches from its published files", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "cellar-cloudflare-package-"));
+  const directory = await mkdtemp(
+    join(tmpdir(), "cellule-cloudflare-package-"),
+  );
   try {
     const packed = JSON.parse(
       execFileSync(
@@ -25,7 +27,7 @@ test("the packed Cloudflare facade imports and dispatches from its published fil
         ],
         {
           cwd: fileURLToPath(
-            new URL("../../packages/cellar-cloudflare", import.meta.url),
+            new URL("../../packages/cellule-cloudflare", import.meta.url),
           ),
           encoding: "utf8",
         },

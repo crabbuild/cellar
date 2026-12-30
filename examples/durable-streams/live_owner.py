@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Keep a source callback entered through independent-process fenced takeover."""
 import argparse
@@ -44,7 +44,7 @@ def phase(data):
 
 
 def inspect_image(archive, scope):
-    with tempfile.TemporaryDirectory(prefix="cellar-live-owner-read-") as directory:
+    with tempfile.TemporaryDirectory(prefix="cellule-live-owner-read-") as directory:
         working = Path(directory)
         hashes = {}
         for suffix in ("", "-wal", "-shm"):
@@ -96,7 +96,7 @@ def audit_evidence(path, complete=True):
             require(pids is None and store is None and row["status"] == 503, "application error hidden as store startup")
         elif event == "network_store_started":
             require(store is None and pids is None and row["backend"] == "s3" and row["image_id"].startswith("sha256:")
-                    and row["container"].startswith("cellar-stream-store-"), "invalid private store")
+                    and row["container"].startswith("cellule-stream-store-"), "invalid private store")
             store = row
         elif event == "live_owner_started":
             require(pids is None and set(row["pids"]) == ROLES and len(set(row["pids"].values())) == 3
@@ -294,4 +294,4 @@ if __name__ == "__main__":
     parser.add_argument("--cut", choices=("before_tx", "before_commit"), default="before_tx")
     args = parser.parse_args()
     if args.audit: print(json.dumps(audit_evidence(args.audit.resolve())), flush=True)
-    else: exercise(args.binary.resolve(), (args.output or Path(tempfile.mkdtemp(prefix="cellar-live-owner-parent-"))/"evidence").resolve(), args.rustfs_image, args.cut)
+    else: exercise(args.binary.resolve(), (args.output or Path(tempfile.mkdtemp(prefix="cellule-live-owner-parent-"))/"evidence").resolve(), args.rustfs_image, args.cut)

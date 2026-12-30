@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """An unknown outcome can be resolved only with unchanged identity and proof."""
 import copy
@@ -29,7 +29,7 @@ def fixture(root, adapter='raft', *, no_op=False):
     source['read_fraction'] = 0
     profile = source if adapter == 'raft' else effective_profile(source, adapter)
     config = read_json(Path(__file__).with_name('store_recovery_profile.json'))
-    report = {'adapter': adapter, 'scenario': 's3-recovery', 'run_id': 'owned', 'prefix': 'cellar-mr14-owned',
+    report = {'adapter': adapter, 'scenario': 's3-recovery', 'run_id': 'owned', 'prefix': 'cellule-mr14-owned',
               'profile': profile, 'fault_profile': config, 'fault_profile_sha256': input_digest(config),
               'measurement': {'started_monotonic_seconds': 100, 'elapsed_seconds': 20, 'ambiguous': 1, 'blocked_cells': [0]},
               'store_recovery_verified_monotonic_seconds': 122}
@@ -56,7 +56,7 @@ def fixture(root, adapter='raft', *, no_op=False):
     ]
     faults = []
     for kind, stamp, paused in (('begin', 105.005, False), ('held', 105.01, True), ('release', 112.02, True), ('released', 112.03, False)):
-        faults.append({'event': kind, 'cycle': 0, 'monotonic_seconds': stamp, 'container': 'cellar-mr14-owned-store', 'container_id': 'a' * 64,
+        faults.append({'event': kind, 'cycle': 0, 'monotonic_seconds': stamp, 'container': 'cellule-mr14-owned-store', 'container_id': 'a' * 64,
                        'state': {'owner': 'owned', 'running': True, 'paused': paused}})
     faults[0]['scheduled_seconds'] = 5
     write_events(root / 'operations.jsonl', operations)

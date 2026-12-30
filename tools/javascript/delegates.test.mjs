@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
@@ -7,7 +7,7 @@ import test from "node:test";
 
 const source = await readFile(
   new URL(
-    "../../crates/cellar-javascript/runtime/delegates.js",
+    "../../crates/cellule-javascript/runtime/delegates.js",
     import.meta.url,
   ),
   "utf8",
@@ -15,14 +15,14 @@ const source = await readFile(
 const makeDelegates = (0, eval)(`(${source})`);
 const streamSource = await readFile(
   new URL(
-    "../../crates/cellar-javascript/runtime/rpc_streams.js",
+    "../../crates/cellule-javascript/runtime/rpc_streams.js",
     import.meta.url,
   ),
   "utf8",
 );
 const writableSource = await readFile(
   new URL(
-    "../../crates/cellar-javascript/runtime/rpc_writable.js",
+    "../../crates/cellule-javascript/runtime/rpc_writable.js",
     import.meta.url,
   ),
   "utf8",

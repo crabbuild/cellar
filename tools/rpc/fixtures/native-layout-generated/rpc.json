@@ -1,5 +1,5 @@
 {
-  "digest": "f7b0d74b2ffaa272a025fd2d141da521ba22569ad7da8a2d38a28a068c671a08",
+  "digest": "d442c903a3753fd918b0d46eb18c0dcbfc2d111d18a7bb0fe346a9bf3ac06792",
   "limits": {
     "max_decoded_slots": 1000000,
     "max_depth": 64,
@@ -8,18 +8,18 @@
   },
   "methods": [
     {
-      "input": "cellar.rpc.native_layout.v1.Batch",
-      "name": "cellar.rpc.native_layout.v1.Layout/Echo",
-      "output": "cellar.rpc.native_layout.v1.Batch"
+      "input": "cellule.rpc.native_layout.v1.Batch",
+      "name": "cellule.rpc.native_layout.v1.Layout/Echo",
+      "output": "cellule.rpc.native_layout.v1.Batch"
     },
     {
       "input": "google.protobuf.Empty",
-      "name": "cellar.rpc.native_layout.v1.Layout/Read",
-      "output": "cellar.rpc.native_layout.v1.Batch"
+      "name": "cellule.rpc.native_layout.v1.Layout/Read",
+      "output": "cellule.rpc.native_layout.v1.Batch"
     }
   ],
   "types": {
-    "cellar.rpc.native_layout.v1.Batch": [
+    "cellule.rpc.native_layout.v1.Batch": [
       "message",
       [
         [
@@ -30,12 +30,12 @@
           false,
           "",
           false,
-          "cellar.rpc.native_layout.v1.Outer",
+          "cellule.rpc.native_layout.v1.Outer",
           0
         ]
       ]
     ],
-    "cellar.rpc.native_layout.v1.Mapped": [
+    "cellule.rpc.native_layout.v1.Mapped": [
       "message",
       [
         [
@@ -46,12 +46,12 @@
           false,
           "",
           false,
-          "cellar.rpc.native_layout.v1.Outer",
+          "cellule.rpc.native_layout.v1.Outer",
           9
         ]
       ]
     ],
-    "cellar.rpc.native_layout.v1.Outer": [
+    "cellule.rpc.native_layout.v1.Outer": [
       "message",
       [
         [
@@ -62,12 +62,12 @@
           true,
           "",
           false,
-          "cellar.rpc.native_layout.v1.Wide",
+          "cellule.rpc.native_layout.v1.Wide",
           0
         ]
       ]
     ],
-    "cellar.rpc.native_layout.v1.RecursiveBatch": [
+    "cellule.rpc.native_layout.v1.RecursiveBatch": [
       "message",
       [
         [
@@ -78,12 +78,12 @@
           false,
           "",
           false,
-          "cellar.rpc.native_layout.v1.RecursiveWide",
+          "cellule.rpc.native_layout.v1.RecursiveWide",
           0
         ]
       ]
     ],
-    "cellar.rpc.native_layout.v1.RecursiveNext": [
+    "cellule.rpc.native_layout.v1.RecursiveNext": [
       "message",
       [
         [
@@ -94,7 +94,7 @@
           true,
           "",
           false,
-          "cellar.rpc.native_layout.v1.Wide",
+          "cellule.rpc.native_layout.v1.Wide",
           0
         ],
         [
@@ -105,12 +105,12 @@
           false,
           "",
           false,
-          "cellar.rpc.native_layout.v1.RecursiveWide",
+          "cellule.rpc.native_layout.v1.RecursiveWide",
           0
         ]
       ]
     ],
-    "cellar.rpc.native_layout.v1.RecursiveWide": [
+    "cellule.rpc.native_layout.v1.RecursiveWide": [
       "message",
       [
         [
@@ -121,7 +121,7 @@
           true,
           "value",
           false,
-          "cellar.rpc.native_layout.v1.Wide",
+          "cellule.rpc.native_layout.v1.Wide",
           0
         ],
         [
@@ -132,12 +132,12 @@
           true,
           "value",
           false,
-          "cellar.rpc.native_layout.v1.RecursiveNext",
+          "cellule.rpc.native_layout.v1.RecursiveNext",
           0
         ]
       ]
     ],
-    "cellar.rpc.native_layout.v1.Variant": [
+    "cellule.rpc.native_layout.v1.Variant": [
       "message",
       [
         [
@@ -148,7 +148,7 @@
           true,
           "value",
           false,
-          "cellar.rpc.native_layout.v1.Wide",
+          "cellule.rpc.native_layout.v1.Wide",
           0
         ],
         [
@@ -159,12 +159,12 @@
           true,
           "value",
           false,
-          "cellar.rpc.native_layout.v1.Wide",
+          "cellule.rpc.native_layout.v1.Wide",
           0
         ]
       ]
     ],
-    "cellar.rpc.native_layout.v1.Variants": [
+    "cellule.rpc.native_layout.v1.Variants": [
       "message",
       [
         [
@@ -175,12 +175,12 @@
           false,
           "",
           false,
-          "cellar.rpc.native_layout.v1.Variant",
+          "cellule.rpc.native_layout.v1.Variant",
           0
         ]
       ]
     ],
-    "cellar.rpc.native_layout.v1.Wide": [
+    "cellule.rpc.native_layout.v1.Wide": [
       "message",
       [
         [

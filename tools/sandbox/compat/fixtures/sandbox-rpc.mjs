@@ -1,10 +1,10 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { getSandbox, Sandbox } from "@cloudflare/sandbox";
-import { workersApplication } from "../../../../packages/cellar-cloudflare/index.js";
+import { workersApplication } from "../../../../packages/cellule-cloudflare/index.js";
 
 const gates = new Map();
-const path = "/workspace/cellar-upload.bin";
+const path = "/workspace/cellule-upload.bin";
 const app = workersApplication(
   {
     Sandbox,
@@ -25,9 +25,9 @@ const app = workersApplication(
             // The pinned server writes an owned .tmp.<uuid> file and renames
             // only after EOF. Inspect that real prefix in a separate session;
             // commands in the writer's own execution session serialize behind it.
-            const command = `node -e "const fs=require('fs'),root='/workspace',base='cellar-upload.bin';const sizes=fs.readdirSync(root).filter(n=>n.startsWith(base+'.tmp.')).map(n=>fs.statSync(root+'/'+n).size);process.stdout.write(JSON.stringify({size:Math.max(0,...sizes),published:fs.existsSync(root+'/'+base)}))"`;
+            const command = `node -e "const fs=require('fs'),root='/workspace',base='cellule-upload.bin';const sizes=fs.readdirSync(root).filter(n=>n.startsWith(base+'.tmp.')).map(n=>fs.statSync(root+'/'+n).size);process.stdout.write(JSON.stringify({size:Math.max(0,...sizes),published:fs.existsSync(root+'/'+base)}))"`;
             const result = await sandbox.exec(command, {
-              sessionId: "cellar-upload-observer",
+              sessionId: "cellule-upload-observer",
             });
             return Response.json({
               exit: result.exitCode,

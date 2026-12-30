@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Recover an acknowledged pending outbox from followers after leader data loss."""
 import argparse
@@ -176,7 +176,7 @@ def audit_evidence(path, complete=True):
             require(pids is None and store is None and row["status"] == 503, "application failure hidden by startup retry")
         elif event == "network_store_started":
             require(store is None and pids is None and row["backend"] == "s3" and row["image_id"].startswith("sha256:")
-                    and row["container"].startswith("cellar-stream-store-"), "invalid private store identity")
+                    and row["container"].startswith("cellule-stream-store-"), "invalid private store identity")
             store = row
         elif event == "follower_fleet_started":
             require(pids is None and row["proof_mode"] == "fleet" and row["replica_fault_node"] == "producer", "missing fleet-only proof control")
@@ -466,4 +466,4 @@ if __name__ == "__main__":
     if args.audit:
         print(json.dumps(audit_evidence(args.audit.resolve())), flush=True)
     else:
-        exercise(args.binary.resolve(), (args.output or Path(tempfile.mkdtemp(prefix="cellar-follower-parent-")) / "evidence").resolve(), args.rustfs_image, args.restart_followers, args.peer_proof or ("bucket" if args.restart_followers else "fleet"))
+        exercise(args.binary.resolve(), (args.output or Path(tempfile.mkdtemp(prefix="cellule-follower-parent-")) / "evidence").resolve(), args.rustfs_image, args.restart_followers, args.peer_proof or ("bucket" if args.restart_followers else "fleet"))

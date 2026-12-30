@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 // Row order locates components. Only explicit links describe a dependency.
 // The step text also serves as the transcript on small screens.
 export type Part = [id: string, label: string, detail: string, icon: string];
@@ -37,7 +37,7 @@ export const systems: Record<string, SystemMap> = {
         tone: "control",
         rows: [
           [
-            ["core", "Core", "cellar-logic", "code"],
+            ["core", "Core", "cellule-logic", "code"],
             ["actor", "Actor", "Node state", "server"],
             ["runtime", "Runtime", "Host adapters", "layers"],
           ],

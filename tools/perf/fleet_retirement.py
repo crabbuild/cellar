@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Retire a mutual witness through the dashboard and a local supervisor."""
 
@@ -29,9 +29,9 @@ def recover_frozen(lab, policy, daemon, ledger):
     lab.proxy.hold = False
     wait("expired frozen lease", lambda: time.time() * 1000 > original["expires_ms"] + 1000)
     public, internal = lab.ports["node2"]
-    env = dict(PATH=os.environ["PATH"], CELLAR_NODE="node2", CELLAR_TOKIO_THREADS="2",
-               CELLAR_DURABILITY="bucket", CELLAR_REBALANCE_INTERVAL_MS="0",
-               CELLAR_FLEET_POLICY=json.dumps(policy), CELLAR_FLEET_RECOVERY_ONLY="1",
+    env = dict(PATH=os.environ["PATH"], CELLULE_NODE="node2", CELLULE_TOKIO_THREADS="2",
+               CELLULE_DURABILITY="bucket", CELLULE_REBALANCE_INTERVAL_MS="0",
+               CELLULE_FLEET_POLICY=json.dumps(policy), CELLULE_FLEET_RECOVERY_ONLY="1",
                AWS_ACCESS_KEY_ID=lab.access, AWS_SECRET_ACCESS_KEY=lab.secret)
     with (lab.root / "recovery-only.log").open("wb") as log:
         directory = lab.root / "node2"
@@ -98,10 +98,10 @@ def exercise(lab, dashboard, recovery_daemon=None):
     save(config, dict(listen=listen, assets="assets", audit="audit.sqlite", origins=[],
                       fleets=[dict(id="lab", name="lab", environment="local", region="us-east-1",
                                    bucket=lab.bucket, endpoint=lab.endpoint, exclusion_directory=str(directory))],
-                      users=[dict(id="operator", token_env="CELLAR_DASHBOARD_TOKEN",
+                      users=[dict(id="operator", token_env="CELLULE_DASHBOARD_TOKEN",
                                   grants=dict(lab=["metadata_read", "fleet_retire"]))]))
     token = secrets.token_hex(32)
-    env = dict(PATH=os.environ["PATH"], CELLAR_DASHBOARD_TOKEN=token)
+    env = dict(PATH=os.environ["PATH"], CELLULE_DASHBOARD_TOKEN=token)
     controller = None
 
     def launch():
@@ -184,8 +184,8 @@ def exercise(lab, dashboard, recovery_daemon=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    parser.add_argument("--binary", type=Path, default=Path("target/debug/cellar-perf-fault-cells"))
-    parser.add_argument("--dashboard", type=Path, default=Path("target/debug/cellar-dashboard"))
+    parser.add_argument("--binary", type=Path, default=Path("target/debug/cellule-perf-fault-cells"))
+    parser.add_argument("--dashboard", type=Path, default=Path("target/debug/cellule-dashboard"))
     parser.add_argument("--recovery-daemon", type=Path, help="test loss of both processes after freeze")
     args = parser.parse_args()
     instance = Lab(args.root.resolve(), args.binary.resolve(), "fleet", "http")

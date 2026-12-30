@@ -1,7 +1,7 @@
 {
   "pin": "1.20261216.1",
   "version": "workerd 2026-12-16\nv8 16.0.141.12",
-  "digest": "9a6a4f750353f1ba90ee1c2dbbb49f7236d2160449c3b2083e02f3a502031b3d",
+  "digest": "dc05880648f1368af99d9f3cd8916163d8e7c0f0817fc7397e78b500786498a8",
   "cases": {
     "kv-roundtrip": [
       "missing",

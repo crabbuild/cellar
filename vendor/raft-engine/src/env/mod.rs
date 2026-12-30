@@ -36,7 +36,7 @@ pub trait FileSystem: Send + Sync {
     type Reader: Seek + Read + Send;
     type Writer: Seek + Write + Send + WriteExt;
 
-    // Cellar patch: directory operations share the same injectable boundary as
+    // Cellule patch: directory operations share the same injectable boundary as
     // log-file I/O. Defaults preserve the upstream direct-filesystem backend.
     fn directory_metadata(&self, path: &Path) -> Result<Option<DirectoryMetadata>> {
         match std::fs::metadata(path) {

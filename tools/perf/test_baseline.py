@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Native-baseline contract, history and ambiguity refusal regressions."""
 import copy
@@ -41,9 +41,9 @@ class Profiles(unittest.TestCase):
 
     def test_baseline_verifies_its_own_executable(self):
         digest = 'a' * 64
-        docker = Mock(side_effect=['sha256:' + digest, digest + '  crates/new.rs\n', 'b' * 64 + '  /usr/local/bin/cellar-perf-baseline'])
-        verify_image('sha256:' + digest, docker, {'crates/new.rs': digest}, binary_name='cellar-perf-baseline')
-        self.assertEqual(docker.call_args.args[-1], '/usr/local/bin/cellar-perf-baseline')
+        docker = Mock(side_effect=['sha256:' + digest, digest + '  crates/new.rs\n', 'b' * 64 + '  /usr/local/bin/cellule-perf-baseline'])
+        verify_image('sha256:' + digest, docker, {'crates/new.rs': digest}, binary_name='cellule-perf-baseline')
+        self.assertEqual(docker.call_args.args[-1], '/usr/local/bin/cellule-perf-baseline')
 
 
 class History(unittest.TestCase):

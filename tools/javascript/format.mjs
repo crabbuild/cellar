@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { readdir, readFile, writeFile } from "node:fs/promises";
 import { resolve, relative } from "node:path";
@@ -16,9 +16,9 @@ const config = JSON.parse(
   await readFile(new URL(".prettierrc.json", import.meta.url), "utf8"),
 );
 const sources = [
-  "crates/cellar-javascript/runtime",
-  "crates/cellar-javascript/tests/support",
-  "packages/cellar-cloudflare",
+  "crates/cellule-javascript/runtime",
+  "crates/cellule-javascript/tests/support",
+  "packages/cellule-cloudflare",
   "tools/javascript",
   "tools/sandbox",
 ];
@@ -28,16 +28,16 @@ const upstream = new Set([
 ]);
 const factories = new Set(
   [
-    "crates/cellar-javascript/runtime/runner.js",
-    "crates/cellar-javascript/runtime/delegates.js",
-    "crates/cellar-javascript/runtime/rpc_streams.js",
-    "crates/cellar-javascript/runtime/rpc_writable.js",
-    "crates/cellar-javascript/runtime/rpc_inputs.js",
-    "crates/cellar-javascript/runtime/rpc_messages.js",
-    "crates/cellar-javascript/runtime/rpc_requests.js",
-    "crates/cellar-javascript/runtime/encoding.js",
-    "crates/cellar-javascript/runtime/node/budget.js",
-    "crates/cellar-javascript/runtime/node/rejections.js",
+    "crates/cellule-javascript/runtime/runner.js",
+    "crates/cellule-javascript/runtime/delegates.js",
+    "crates/cellule-javascript/runtime/rpc_streams.js",
+    "crates/cellule-javascript/runtime/rpc_writable.js",
+    "crates/cellule-javascript/runtime/rpc_inputs.js",
+    "crates/cellule-javascript/runtime/rpc_messages.js",
+    "crates/cellule-javascript/runtime/rpc_requests.js",
+    "crates/cellule-javascript/runtime/encoding.js",
+    "crates/cellule-javascript/runtime/node/budget.js",
+    "crates/cellule-javascript/runtime/node/rejections.js",
   ].map((path) => resolve(root, path)),
 );
 

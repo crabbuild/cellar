@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Raft disaster recovery drill
 
@@ -39,10 +39,10 @@ Prepare the [Raft VM and image](raft.md#prepare-the-vm-and-the-image). You also
 need OpenSSL 3 first on your `PATH`, because macOS ships LibreSSL.
 
 ```sh
-image=$(docker --context colima-cellar-multi-raft image inspect \
-  cellar-raft-perf:my-checkout --format '{{.Id}}')
-python3 tools/perf/raft_disaster.py --context colima-cellar-multi-raft \
-  --image "$image" --output "$HOME/cellar-drills/disaster-1"
+image=$(docker --context colima-cellule-multi-raft image inspect \
+  cellule-raft-perf:my-checkout --format '{{.Id}}')
+python3 tools/perf/raft_disaster.py --context colima-cellule-multi-raft \
+  --image "$image" --output "$HOME/cellule-drills/disaster-1"
 ```
 
 | Option | Meaning |
@@ -89,13 +89,13 @@ time objective.
 | Bucket and Fleet nodes that lose processes and disks | [`faults.py`](README.md#inject-faults) |
 | A complete application, restored from its bucket | [`fleetcare.py`](fleetcare.md) |
 | Amazon S3 instead of a local store | [EC2 counter](../../examples/ec2-counter/README.md) |
-| Recovery without Docker | [Recovery tests](../cellar-recovery-tests/README.md) |
+| Recovery without Docker | [Recovery tests](../cellule-recovery-tests/README.md) |
 
 ## Clean up
 
 On exit the drill stops its containers. It keeps the new volumes, the store and the
-logs. Their names start with `cellar-dr-<run id>`, and they carry the label
-`io.cellar.dr.run=<run id>`. Delete them with the
+logs. Their names start with `cellule-dr-<run id>`, and they carry the label
+`io.cellule.dr.run=<run id>`. Delete them with the
 [clean-up commands](README.md#clean-up).
 
 The run directory holds `controller-key.pem` and the generated credentials in

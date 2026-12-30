@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Retained, bounded ext4 volumes for the exclusively owned Colima lab.
 
@@ -76,17 +76,17 @@ def loop_binding(value, device, backing):
 
 
 def lab_profile(context):
-    require(re.fullmatch(r'colima-cellar-(?:raft-perf|si[0-9a-f]{4,8})', context),
-            'use a dedicated Cellar Colima profile')
+    require(re.fullmatch(r'colima-cellule-(?:raft-perf|si[0-9a-f]{4,8})', context),
+            'use a dedicated Cellule Colima profile')
     return context.removeprefix('colima-')
 
 
 class Storage:
     def __init__(self, docker, save, root, prefix, label, image, policy, backing_disk,
-                 host_backing=None, *, nodes_on_vm_root=False, context='colima-cellar-raft-perf'):
+                 host_backing=None, *, nodes_on_vm_root=False, context='colima-cellule-raft-perf'):
         self.docker, self.save, self.root = docker, save, root
         self.prefix, self.label, self.image, self.policy = prefix, label, image, policy
-        require(re.fullmatch(r'cellar-fleet-[0-9a-f]{24}', prefix) is not None, 'invalid storage owner')
+        require(re.fullmatch(r'cellule-fleet-[0-9a-f]{24}', prefix) is not None, 'invalid storage owner')
         self.total = validate_storage(policy)
         # The explicit active VM data disk pins which host filesystem supplies
         # thin backing capacity. The caller retains the VM/disk identity evidence.
@@ -132,7 +132,7 @@ class Storage:
                     'insufficient physical VM root backing space')
         return available
 
-    def guest(self, *args, timeout=300, context='colima-cellar-raft-perf'):
+    def guest(self, *args, timeout=300, context='colima-cellule-raft-perf'):
         # Colima preserves argument boundaries. Do not add another shell layer.
         result = subprocess.run(['colima', 'ssh', '--profile',
                                  self.profile if self is not None else lab_profile(context), '--',
@@ -169,7 +169,7 @@ class Storage:
             volume = json.loads(self.docker('volume', 'inspect', self.prefix + '-backing'))[0]
             expected = PurePosixPath(engine['DockerRootDir']) / 'volumes' / (self.prefix + '-backing') / '_data'
             require(volume['Mountpoint'] == str(expected)
-                    and volume.get('Labels', {}).get('io.cellar.fleet.lab') == self.prefix[13:]
+                    and volume.get('Labels', {}).get('io.cellule.fleet.lab') == self.prefix.removeprefix('cellule-fleet-')
                     and volume['Driver'] == 'local' and not volume.get('Options'),
                     'unexpected backing volume identity')
             self.directory = str(expected)
@@ -185,7 +185,7 @@ class Storage:
         self.save(self.root / 'storage-intent.json', intent)
 
     def prepare_vm_root(self):
-        parent = '/var/lib/cellar-fleet-node-disks'
+        parent = '/var/lib/cellule-fleet-node-disks'
         self.guest('sudo', 'mkdir', '-p', parent)
 
         def device(path):

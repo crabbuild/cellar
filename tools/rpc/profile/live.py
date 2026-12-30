@@ -1,11 +1,11 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Real generated Python clients and handlers for the portable profile."""
 from urllib.parse import parse_qsl, urlsplit
 
-from cellar import Response
+from cellule import Response
 from google.protobuf import json_format
-from profile_cellar import ProfileClient, ProfileRegistration
+from profile_cellule import ProfileClient, ProfileRegistration
 from live_profile_vectors import MESSAGES, VECTORS
 
 
@@ -29,7 +29,7 @@ class PythonCounter:
         return request
 
 
-__cellar_rpc__ = {"PythonCounter": ProfileRegistration}
+__cellule_rpc__ = {"PythonCounter": ProfileRegistration}
 METHODS = {"Echo": "echo", "Ping": "ping", "EchoChild": "echo_child",
            "EchoTimestamp": "echo_timestamp", "EchoDuration": "echo_duration",
            "EchoMappings": "echo_mappings"}

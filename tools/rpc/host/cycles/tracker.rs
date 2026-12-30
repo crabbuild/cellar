@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Native observations cannot be substituted by guest-supplied status fields.
 use anyhow::{ensure, Result};
-use cellar::sdk::{rpc, Context, Invocation};
+use cellule::sdk::{rpc, Context, Invocation};
 use rpc::prost::Message;
 use serde_json::{json, Value};
 use std::{

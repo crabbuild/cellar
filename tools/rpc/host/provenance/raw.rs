@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! A deliberately incorrect native cell that bypasses generated reply finishing.
 use anyhow::ensure;
-use cellar::sdk::{rpc, Cell, Context, HandlerFuture, Invocation, Output};
+use cellule::sdk::{rpc, Cell, Context, HandlerFuture, Invocation, Output};
 use serde_json::{json, Value};
 use std::sync::Arc;
 

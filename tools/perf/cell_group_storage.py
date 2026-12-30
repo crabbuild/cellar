@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Per-cohort ext4 disk bounds on an explicitly bound, dedicated Colima Engine.
 
@@ -25,7 +25,7 @@ RUNTIME = ['--read-only', '--tmpfs', '/tmp:rw,noexec,nosuid,size=67108864',
 def validate(policy, context):
     require(isinstance(policy, dict) and set(policy) == {'colima_home', 'profile', 'backing_disk', 'node_bytes', 'object_store_bytes'},
             'explicit owned disk policy required')
-    require(context == 'colima-' + policy['profile'] and re.fullmatch(r'cellar-multi-raft(?:-[a-z0-9-]+)?', policy['profile']),
+    require(context == 'colima-' + policy['profile'] and re.fullmatch(r'cellule-multi-raft(?:-[a-z0-9-]+)?', policy['profile']),
             'disk profile differs from dedicated Engine context')
     home = Path(policy['colima_home'])
     require(home.is_absolute() and home.is_dir(), 'Colima home must exist')
@@ -69,7 +69,7 @@ class Disks:
 
     def prepare(self):
         require(self.root is not None and re.fullmatch(r'[0-9a-f]{24}', self.owner), 'invalid disk owner')
-        prefix = 'cellar-mr14-' + self.owner
+        prefix = 'cellule-mr14-' + self.owner
         backing_volume = prefix + '-backing'
         self.docker('volume', 'create', '--label', LABEL + '=' + self.owner, backing_volume)
         raw = json.loads(self.docker('volume', 'inspect', backing_volume))[0]
@@ -82,7 +82,7 @@ class Disks:
               'backing_volume': backing_volume, 'backing_directory': expected, 'policy': self.policy})
 
     def create(self, name):
-        require(self.backing is not None and re.fullmatch(r'cellar-mr14-' + self.owner + r'-(store|node[1-5])', name),
+        require(self.backing is not None and re.fullmatch(r'cellule-mr14-' + self.owner + r'-(store|node[1-5])', name),
                 'disk name does not belong to cohort')
         require(name not in self.volumes, 'disk allocation cannot be repeated')
         size = self.policy['object_store_bytes' if name.endswith('-store') else 'node_bytes']
@@ -131,7 +131,7 @@ def verify_evidence(root, ownership, policy, nodes):
     from raft_run import read_json
     record = read_json(root / 'disks.json')
     require(record['owner'] == ownership['owner'] and record['engine_id'] == ownership['engine_id'], 'bounded disk owner differs')
-    expected = {f"cellar-mr14-{ownership['owner']}-node{n}" for n in range(1, nodes + 1)} | {f"cellar-mr14-{ownership['owner']}-store"}
+    expected = {f"cellule-mr14-{ownership['owner']}-node{n}" for n in range(1, nodes + 1)} | {f"cellule-mr14-{ownership['owner']}-store"}
     require(set(record['volumes']) == expected, 'incomplete bounded disk inventory')
     observations = read_json(root / 'disk-verification.json')
     require(len(observations) == len(expected) and {row['volume']['Name'] for row in observations} == expected, 'disk verification inventory differs')

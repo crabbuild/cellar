@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Copy a private, immutable configuration snapshot through the Docker API.
 
@@ -40,7 +40,7 @@ def copy_configuration(context, identifier, directory, files=FILES):
     if re.fullmatch('[0-9a-f]{64}', identifier) is None:
         raise ValueError('invalid configuration copy identity')
     contents = {name: (Path(directory)/name).read_bytes() for name in files}
-    with tempfile.TemporaryDirectory(prefix='cellar-config-snapshot-') as temporary:
+    with tempfile.TemporaryDirectory(prefix='cellule-config-snapshot-') as temporary:
         snapshot = Path(temporary)/'config'
         snapshot.mkdir(mode=0o700)
         for name, data in contents.items():

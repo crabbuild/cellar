@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 """Deploy the SQLite counter. Credentials remain in process memory/Worker secrets."""
 import argparse
 import json
@@ -47,8 +47,8 @@ def main():
     env['DOCKER_CONTEXT'] = args.docker_context
     config = json.loads((HERE / 'wrangler.jsonc').read_text())
     revision = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', '--short=8', 'HEAD'], text=True).strip()
-    config['vars']['CELLAR_REVISION'] = revision
-    config['containers'][0]['image_vars']['CELLAR_COMMIT'] = revision
+    config['vars']['CELLULE_REVISION'] = revision
+    config['containers'][0]['image_vars']['CELLULE_COMMIT'] = revision
     (HERE / 'wrangler.jsonc').write_text(json.dumps(config, indent=2) + '\n')
     base = f"https://api.cloudflare.com/client/v4/accounts/{values['CF_ACCOUNT_ID']}"
 

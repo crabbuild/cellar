@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Opt-in Docker regression: historical source must replace cached Rust code."""
 
@@ -12,29 +12,29 @@ import unittest
 import uuid
 
 
-@unittest.skipUnless(os.environ.get("CELLAR_PERF_DOCKER_TEST") == "1",
-                     "set CELLAR_PERF_DOCKER_TEST=1 to build Docker fixtures")
+@unittest.skipUnless(os.environ.get("CELLULE_PERF_DOCKER_TEST") == "1",
+                     "set CELLULE_PERF_DOCKER_TEST=1 to build Docker fixtures")
 class BuildFreshnessTests(unittest.TestCase):
     def test_archived_source_rebuilds_with_a_warm_target_cache(self):
         docker = shutil.which("docker")
         self.assertIsNotNone(docker, "Docker is required for the opted-in test")
         source = pathlib.Path(__file__).resolve().parent
         packages = {
-            "crates/cellar": ["cellar-perf-cells", "cellar-perf-load", "cellar-perf-fault-cells"],
+            "crates/cellule": ["cellule-perf-cells", "cellule-perf-load", "cellule-perf-fault-cells"],
             "examples/fleetcare": ["fleetcare-embedded", "fleetcare-daemon", "fleetcare-load", "fleetcare-publish"],
-            "crates/cellar-admin": ["cellar-dashboard"],
+            "crates/cellule-admin": ["cellule-dashboard"],
         }
         cases = {
-            "Dockerfile": "cellar-perf-cells",
+            "Dockerfile": "cellule-perf-cells",
             "fleetcare.Dockerfile": "fleetcare-embedded",
-            "fleetcare-console.Dockerfile": "cellar-dashboard",
+            "fleetcare-console.Dockerfile": "cellule-dashboard",
         }
         for filename, executable in cases.items():
             with self.subTest(dockerfile=filename), tempfile.TemporaryDirectory(
                     dir=os.environ.get("CARGO_TARGET_DIR")) as directory:
                 context = pathlib.Path(directory)
                 nonce = uuid.uuid4().hex
-                tag = f"cellar-build-freshness:{nonce}"
+                tag = f"cellule-build-freshness:{nonce}"
 
                 def command(*args):
                     result = subprocess.run([docker, *args], capture_output=True, text=True,
@@ -71,7 +71,7 @@ class BuildFreshnessTests(unittest.TestCase):
                         main.write_text(f'fn main() {{ println!("{marker}"); }}\n')
                         os.utime(main, (modified, modified))
                     command("build", "--target", "build", "--build-arg",
-                            f"TARGET_CACHE_ID=cellar-freshness-{nonce}", "-t", tag, str(context))
+                            f"TARGET_CACHE_ID=cellule-freshness-{nonce}", "-t", tag, str(context))
                     return command("run", "--rm", "--entrypoint", f"/out/{executable}", tag)
 
                 try:

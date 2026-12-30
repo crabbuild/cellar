@@ -1,11 +1,11 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use crate::config::*;
-use cellar::engine_api::{Compat, QueueBinding, WorkerConfigOptions, WorkflowBinding};
-use cellar::fleet::LoadedDeployment;
-use cellar::native_deploy::ApplicationConfig;
-use cellar::protocol::Manifest;
-use cellar::sdk::DeploymentGraph;
+use cellule::engine_api::{Compat, QueueBinding, WorkerConfigOptions, WorkflowBinding};
+use cellule::fleet::LoadedDeployment;
+use cellule::native_deploy::ApplicationConfig;
+use cellule::protocol::Manifest;
+use cellule::sdk::DeploymentGraph;
 use serde_json::json;
 
 pub fn graph(config: &AppConfig) -> DeploymentGraph {
@@ -31,7 +31,7 @@ pub fn graph(config: &AppConfig) -> DeploymentGraph {
                 queue: queue.clone(),
                 delivery_delay: 0,
             });
-            consumers.push(cellar::protocol::QueueConsumerConfig {
+            consumers.push(cellule::protocol::QueueConsumerConfig {
                 queue,
                 max_batch_size: 20,
                 max_batch_timeout: 1,
@@ -52,10 +52,10 @@ pub fn graph(config: &AppConfig) -> DeploymentGraph {
                 "Device".into(),
                 "WorkOrderBook".into(),
                 "Inventory".into(),
-                cellar::deploy::SQL_CLASS.into(),
-                cellar::deploy::KV_CLASS.into(),
-                cellar::deploy::QUEUE_CLASS.into(),
-                cellar::deploy::workflow_class(SCRIPT),
+                cellule::deploy::SQL_CLASS.into(),
+                cellule::deploy::KV_CLASS.into(),
+                cellule::deploy::QUEUE_CLASS.into(),
+                cellule::deploy::workflow_class(SCRIPT),
             ],
             bindings: vec![
                 ("DEVICES".into(), "Device".into()),
@@ -92,7 +92,7 @@ pub fn graph(config: &AppConfig) -> DeploymentGraph {
             .container_image
             .as_ref()
             .map(|image| {
-                vec![cellar::container::ContainerSpec {
+                vec![cellule::container::ContainerSpec {
                     class_name: "Device".into(),
                     image: image.to_string(),
                     instance_type: Some("lite".into()),
@@ -155,9 +155,9 @@ pub fn application_config(graph: &DeploymentGraph) -> anyhow::Result<Application
 /// The application manifest a console declares for this process, which
 /// compiles `graph` rather than adopting a published package.
 pub fn declared_manifest(graph: &DeploymentGraph) -> anyhow::Result<Manifest> {
-    let executable = cellar::native_deploy::executable_identity(
+    let executable = cellule::native_deploy::executable_identity(
         &std::env::current_exe()?,
-        cellar::native_deploy::current_target(),
+        cellule::native_deploy::current_target(),
     )?;
     application_config(graph)?.manifest(vec![executable])
 }

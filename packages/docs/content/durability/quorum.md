@@ -36,7 +36,7 @@ Keep the cell and input stable too. Each of the two example cells owns its own r
 
 An S3 minimum requires [archive proof](s3.md). With Quorum, losing every replica before archival can lose an acknowledged update.
 
-[Command contract](../../../../docs/design/multi-raft/README.md) · [Host implementation](../../../../crates/cellar/durability/raft/README.md)
+[Command contract](../../../../docs/design/multi-raft/README.md) · [Host implementation](../../../../crates/cellule/durability/raft/README.md)
 
 ## Verify a lost reply without counting twice
 
@@ -60,7 +60,7 @@ Compare the results as if the first reply had been lost.
 submit_counter() {
   curl -fsS -X POST \
     "http://127.0.0.1:$1/counters/one?delta=$(cat "$work/delta")" \
-    -H "Authorization: Bearer $(cat examples/.cellar/raft-counter/http-token)" \
+    -H "Authorization: Bearer $(cat examples/.cellule/raft-counter/http-token)" \
     -H "x-command-id: $(cat "$work/client"):1" \
     -H "x-retry-until-ms: $(cat "$work/until")" \
     -H "x-write-durability: $2"

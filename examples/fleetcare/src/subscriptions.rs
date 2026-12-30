@@ -1,11 +1,11 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! A credit-based state subscription: at most one compact update is pending
 //! per connection. ACK catches up to the current durable version after a slow
 //! client or reconnect; clients use the HTTP history cursor for every change.
 use crate::state;
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{clone::StructuredValue, websocket::WebSocket, Context, Output, Request};
+use cellule::sdk::{clone::StructuredValue, websocket::WebSocket, Context, Output, Request};
 use serde_json::{json, Value};
 
 fn frame(context: &Context) -> Result<String> {
@@ -88,11 +88,11 @@ pub fn broadcast(context: &Context, ids: &Ordinary) -> Result<()> {
     Ok(())
 }
 
-pub fn message(context: &Context, id: u64, data: cellar::ws_registry::WsIn) -> Result<Output> {
+pub fn message(context: &Context, id: u64, data: cellule::ws_registry::WsIn) -> Result<Output> {
     let socket = context.websocket(id)?;
     let mut value = attachment(context, &socket)?;
     match data {
-        cellar::ws_registry::WsIn::Text(text) => {
+        cellule::ws_registry::WsIn::Text(text) => {
             ensure!(text.len() <= 4096, "subscription control too large");
             if text == "PING" {
                 socket.send_text(context, "PONG")?;
@@ -120,7 +120,7 @@ pub fn message(context: &Context, id: u64, data: cellar::ws_registry::WsIn) -> R
                 value["sent"] = current["version"].clone();
             }
         }
-        cellar::ws_registry::WsIn::Binary(bytes) => {
+        cellule::ws_registry::WsIn::Binary(bytes) => {
             ensure!(
                 bytes.len() <= 65536 && value["binary_pending"] == false,
                 "binary frame has no credit"

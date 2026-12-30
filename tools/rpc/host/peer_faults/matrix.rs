@@ -1,7 +1,7 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use anyhow::{ensure, Context, Result};
-use cellar::sdk::ShutdownMode;
+use cellule::sdk::ShutdownMode;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -54,7 +54,7 @@ fn domain(visits: &[Visit], class: &str, identity: &(String, u64)) -> Result<usi
 
 async fn partial_request_retired(
     relay: &Relay,
-    source: &cellar::host_services::HostServices,
+    source: &cellule::host_services::HostServices,
 ) -> Result<Value> {
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
@@ -84,7 +84,7 @@ async fn cases(
     base: &str,
     relay: &Relay,
     owners: &BTreeMap<String, (String, u64)>,
-    source: &cellar::host_services::HostServices,
+    source: &cellule::host_services::HostServices,
 ) -> Result<Value> {
     let mut cases = Vec::new();
     let mut counts = BTreeMap::<&str, i64>::new();

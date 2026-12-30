@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Keep a private three-voter FleetCare lab on fleet-managed Raft cell groups
 at quorum durability, with the bundled console served by the first voter.
@@ -71,7 +71,7 @@ class Quorum(Lab):
     def __init__(self, args):
         args.durability = None
         super().__init__(args)
-        self.directory = ROOT / ".cellar/fleetcare-quorum"
+        self.directory = ROOT / ".cellule/fleetcare-quorum"
         self.directory.mkdir(parents=True, exist_ok=True)
         self.directory.chmod(0o700)
         self.state_path = self.directory / "lab.json"
@@ -111,14 +111,14 @@ class Quorum(Lab):
         for slot, node in enumerate(NODES):
             config = {"format": 1, "slot": slot, "token": "/config/operator-token",
                       "version_key": "/config/version-key",
-                      "tls": {"ca": "/opt/cellar/tls/ca.der", "certificate": "/opt/cellar/tls/server.der",
-                              "key": "/opt/cellar/tls/key.der"},
+                      "tls": {"ca": "/opt/cellule/tls/ca.der", "certificate": "/opt/cellule/tls/server.der",
+                              "key": "/opt/cellule/tls/key.der"},
                       "store": {"endpoint": f"http://{STORE_IP}:9000", "bucket": BUCKET, "prefix": PREFIX},
                       "operations": f"0.0.0.0:{OPERATIONS}", "voters": voters,
                       "manifest_pages": state["manifest_pages"]}
             if slot == 0:
                 config["console"] = {"listen": f"0.0.0.0:{CONSOLE}", "state": "/data/console",
-                                     "assets": "/opt/cellar/console",
+                                     "assets": "/opt/cellule/console",
                                      "origins": [f"http://127.0.0.1:{state['port']}",
                                                  f"http://localhost:{state['port']}"]}
             private_file(self.config / f"voter-{node}.json", json.dumps(config, indent=2) + "\n")
@@ -173,9 +173,9 @@ class Quorum(Lab):
     def start(self, state, node):
         cpus, memory = state["node_cpus"], state["node_memory_gib"]
         env = self.env_file(f"node{node}", self.application_env(state, {
-            "FLEETCARE_RAFT": f"/config/voter-{node}.json", "CELLAR_NODE": f"quorum-node{node}",
-            "CELLAR_TOKIO_THREADS": str(cpus), "CELLAR_SHUTDOWN_TOTAL_MS": "120000",
-            "CELLAR_SHUTDOWN_REPORT_JSON": "1"}))
+            "FLEETCARE_RAFT": f"/config/voter-{node}.json", "CELLULE_NODE": f"quorum-node{node}",
+            "CELLULE_TOKIO_THREADS": str(cpus), "CELLULE_SHUTDOWN_TOTAL_MS": "120000",
+            "CELLULE_SHUTDOWN_REPORT_JSON": "1"}))
         publish = ["--publish", f"127.0.0.1:{state['port'] + node}:{PUBLIC}",
                    "--publish", f"127.0.0.1:{state['port'] + 3 + node}:{OPERATIONS}"]
         if node == 1:
@@ -212,7 +212,7 @@ class Quorum(Lab):
         Every mutation names its request identity and expected revision, so a
         failed call is replayed exactly and returns the original admission.
         """
-        env = self.env_file("operator", {"CELLAR_ADMIN_TOKEN": state["operator_token"]})
+        env = self.env_file("operator", {"CELLULE_ADMIN_TOKEN": state["operator_token"]})
         argv = ["raft", "fleet", *args, "--fleet", "fleetcare", "--admin-url", f"http://{node_ip(1)}:{CONSOLE}", "--json"]
         if state.get("catalog_id"):
             argv += ["--catalog-id", state["catalog_id"]]
@@ -221,12 +221,12 @@ class Quorum(Lab):
             result = subprocess.run(
                 ["docker", "--context", self.context, "run", "--rm", "--network", NETWORK, "--env-file", env,
                  "--mount", f"type=bind,src={self.operator},dst=/operator,readonly",
-                 "--entrypoint", "cellar", self.image, *argv], text=True, capture_output=True)
+                 "--entrypoint", "cellule", self.image, *argv], text=True, capture_output=True)
             if result.returncode == 0:
                 return json.loads(result.stdout)
             failure = (result.stderr or result.stdout).strip()[-600:]
             time.sleep(min(0.5 * 2 ** attempt, 5))
-        raise RuntimeError(f"cellar raft fleet {' '.join(args[:2])} failed: {failure}")
+        raise RuntimeError(f"cellule raft fleet {' '.join(args[:2])} failed: {failure}")
 
     def put(self, file, value):
         self.operator.mkdir(exist_ok=True)
@@ -422,7 +422,7 @@ def main():
         parser.error("manifest pages must be in 512..262144")
     if not (args.run.isascii() and args.run.isalnum() and len(args.run) <= 12):
         parser.error("run label must be 1–12 ASCII letters or digits")
-    state_path = ROOT / ".cellar/fleetcare-quorum/lab.json"
+    state_path = ROOT / ".cellule/fleetcare-quorum/lab.json"
     if args.backend is None:
         args.backend = json.loads(state_path.read_text()).get("backend", "docker-desktop") \
             if state_path.exists() else "docker-desktop"

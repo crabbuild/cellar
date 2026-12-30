@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Sole-launcher trust boundary for permanent cell-group deployment fences.
 
@@ -19,7 +19,7 @@ import secrets
 from raft_disaster import LABEL, owned_container
 from raft_run import require
 
-PURPOSE = b'cellar-cell-group-permanent-fence-1\0'
+PURPOSE = b'cellule-cell-group-permanent-fence-1\0'
 
 
 def save(path, value):

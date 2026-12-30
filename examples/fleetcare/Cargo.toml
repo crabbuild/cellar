@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 [package]
 name = "fleetcare"
@@ -7,16 +7,16 @@ edition = "2021"
 rust-version = "1.94.1"
 license = "Apache-2.0"
 publish = false
-description = "Field-service application and repeatable Cellar performance workload"
+description = "Field-service application and repeatable Cellule performance workload"
 
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
 base64.workspace = true
 bytes.workspace = true
-cellar.workspace = true
-cellar-admin.workspace = true
-cellar-logic.workspace = true
+cellule.workspace = true
+cellule-admin.workspace = true
+cellule-logic.workspace = true
 futures-util.workspace = true
 fastwebsockets.workspace = true
 hex.workspace = true

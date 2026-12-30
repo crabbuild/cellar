@@ -1,8 +1,8 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Maintain the documentation
 
-The code is the source of truth. Documents explain what Cellar does, show how to
+The code is the source of truth. Documents explain what Cellule does, show how to
 use it, and link to the code for everything else.
 
 ```text
@@ -15,7 +15,7 @@ use it, and link to the code for everything else.
 
 | Document | Location | It answers |
 | --- | --- | --- |
-| Guide | `docs/NN-topic.md` | How do I do this with Cellar? |
+| Guide | `docs/NN-topic.md` | How do I do this with Cellule? |
 | Crate README | `crates/*/README.md` | What is this crate, and how do I call it? |
 | Example README | `examples/*/README.md` | What does this show, and how do I run it? |
 | Tool README | `tools/**/README.md` | How do I run it and read the result? |
@@ -60,9 +60,9 @@ These files are also crate documentation, so CI compiles their Rust blocks:
 
 | Crate | Files |
 | --- | --- |
-| `cellar` | `application/README.md` |
-| `cellar-axum`, `cellar-egress`, `cellar-python` | `README.md` |
-| `cellar-container` | `README.md` and each hosted provider guide |
+| `cellule` | `application/README.md` |
+| `cellule-axum`, `cellule-egress`, `cellule-python` | `README.md` |
+| `cellule-container` | `README.md` and each hosted provider guide |
 
 Mark a block `rust,no_run` when it needs a server, and `rust,ignore` only when it
 is a fragment.

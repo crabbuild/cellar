@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Bounded transparent local-lab bridge to the retained RustFS service.
 use super::*;
@@ -44,7 +44,7 @@ pub(super) async fn run(domain: &ExecutionDomain, options: &Options) -> Result<(
         json!({"managed_relay":"ready","upstream":config.upstream.to_string(),"connections":32}),
     )?;
     loop {
-        let (mut incoming, _) = cellar::asyncrt::select! {
+        let (mut incoming, _) = cellule::asyncrt::select! {
             _=&mut signal=>break,
             accepted=listener.accept()=>accepted?,
         };
@@ -61,7 +61,7 @@ pub(super) async fn run(domain: &ExecutionDomain, options: &Options) -> Result<(
                     tokio::io::copy_bidirectional(&mut incoming, &mut outgoing).await?;
                     Ok::<_, std::io::Error>(())
                 };
-                cellar::asyncrt::select! { _=stopping.changed()=>{}, _=exchange=>{} }
+                cellule::asyncrt::select! { _=stopping.changed()=>{}, _=exchange=>{} }
             })?
             .detach();
     }

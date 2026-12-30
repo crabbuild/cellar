@@ -1,8 +1,8 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # ADR 001: Compile application factories into native executables
 
-Status: Accepted · Recorded 2026-10-12 · [Guide](../12-packaging-deployment.md) · [Code](../../crates/cellar/sdk.rs)
+Status: Accepted · Recorded 2026-10-12 · [Guide](../12-packaging-deployment.md) · [Code](../../crates/cellule/sdk.rs)
 
 ## Context
 
@@ -12,11 +12,11 @@ free to use the SDK without a second runtime in between.
 
 ## Decision
 
-- An application implements the contracts in `cellar::sdk`. Its factories compile into a
+- An application implements the contracts in `cellule::sdk`. Its factories compile into a
   native executable, which is also the node.
 - A package declares the digest of that executable. A node refuses to start on a
   deployment that does not declare it.
-- The `cellar` command builds and publishes packages. It cannot serve an application that
+- The `cellule` command builds and publishes packages. It cannot serve an application that
   is not compiled into an executable.
 - Native builds contain no JavaScript engine, even with every feature of the host enabled.
 - JavaScript source and WebAssembly modules are not application formats.

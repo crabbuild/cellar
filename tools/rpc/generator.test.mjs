@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -6,9 +6,9 @@ import { testBudget } from "./test-budgets.mjs";
 import { readFileSync } from "node:fs";
 import { create, fromBinary } from "@bufbuild/protobuf";
 import { CodeGeneratorRequestSchema, FileDescriptorSetSchema } from "@bufbuild/protobuf/wkt";
-import { plugin } from "./protoc-gen-cellar.mjs";
-import { CounterClient } from "./fixtures/generated/javascript/counter_cellar.js";
-import { CounterRegistration } from "./fixtures/generated/javascript/counter_cellar.js";
+import { plugin } from "./protoc-gen-cellule.mjs";
+import { CounterClient } from "./fixtures/generated/javascript/counter_cellule.js";
+import { CounterRegistration } from "./fixtures/generated/javascript/counter_cellule.js";
 import { GetCountResponseSchema } from "./fixtures/generated/javascript/counter_pb.js";
 
 const bytes = readFileSync(new URL("./fixtures/counter.binpb", import.meta.url));
@@ -26,7 +26,7 @@ test("the service plugin generates concrete TS and JS declaration APIs", () => {
   assert.match(ts[0].content, /MessageInitShape<typeof IncrementRequestSchema>/);
   assert.match(ts[0].content, /Promise<IncrementResponse>/);
   const js = plugin.run(request("js+dts")).file;
-  assert.deepEqual(js.map(file => file.name).sort(), ["counter_cellar.d.ts", "counter_cellar.js"]);
+  assert.deepEqual(js.map(file => file.name).sort(), ["counter_cellule.d.ts", "counter_cellule.js"]);
   const declarations = js.find(file => file.name.endsWith(".d.ts")).content;
   assert.match(declarations, /CounterRegistration: RpcRegistration/);
   assert.doesNotMatch(declarations, /\bany\b/);
@@ -46,7 +46,7 @@ test("unsupported streaming and missing/invalid digest fail generation", () => {
 test("the generated plain-JS client and server registration execute actual codecs", async () => {
   const method = CounterRegistration.methods["example.counter.v1.Counter/GetCount"];
   let calls = 0;
-  const context = {[Symbol.for("cellar.rpc")]: {
+  const context = {[Symbol.for("cellule.rpc")]: {
     check() {},
     budget: () => testBudget(),
     verify(method) { method.verify(JSON.parse(readFileSync(new URL("./fixtures/generated/rpc.json",import.meta.url)))); },

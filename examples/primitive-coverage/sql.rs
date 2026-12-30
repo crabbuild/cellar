@@ -1,14 +1,14 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! The scripted SQL binding operations. The `sdk` cell handler, the native
 //! fetch handler and the Axum handler all call [`execute`], so every public
-//! path exercises the same `cellar::sdk::sql` symbols.
+//! path exercises the same `cellule::sdk::sql` symbols.
 //!
 //! Results keep only values the caller can predict: row contents, change
 //! counts, bookmarks and typed error families. Timing and placement metadata
 //! never appear in a result.
-use cellar::raft::hosting::RuntimeError;
-use cellar::sdk::{
+use cellule::raft::hosting::RuntimeError;
+use cellule::sdk::{
     consensus::{CellCommandError, CellDispatchError, CommandFailure},
     sql::{self, BindValue, Database, ExecResult, ReadMeta, ReadResultSet, ResultSet},
     CellBindingCallError, CellBindingEnrollmentError, Context, SqlResult,
@@ -422,8 +422,8 @@ pub async fn execute(context: &Context, request: &Request) -> Result<Value> {
             }))
         }
         "limits" => {
-            let sql: cellar::sdk::SqlLimits = cellar::sdk::limits::SqlLimits::default();
-            let sqlite: cellar::sdk::SqliteLimits = cellar::sdk::limits::SqliteLimits::default();
+            let sql: cellule::sdk::SqlLimits = cellule::sdk::limits::SqlLimits::default();
+            let sqlite: cellule::sdk::SqliteLimits = cellule::sdk::limits::SqliteLimits::default();
             let raw = database
                 .prepare("SELECT 1 AS one")
                 .raw(context, true)
@@ -555,8 +555,8 @@ fn unresolved(error: &sql::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cellar::raft::verification::cell_groups::{dispatch_error, DispatchFault};
-    use cellar::sdk::consensus::{ClientId, CommandId};
+    use cellule::raft::verification::cell_groups::{dispatch_error, DispatchFault};
+    use cellule::sdk::consensus::{ClientId, CommandId};
 
     /// A binding call that lost its leader after submitting the command, so
     /// the command may have committed, in the shape the host returns it.

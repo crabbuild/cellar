@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 import {parseTimings,resourceTimings,summary} from './stats.mjs';
 const $ = id => document.getElementById(id);
 const ms = value => Number.isFinite(value) ? value.toFixed(value < 10 ? 2 : 1) : '—';
@@ -11,9 +11,9 @@ const nextFrame=()=>new Promise(resolve=>{
 });
 let busy=false, sampling=false, stopSampling=false, lastVersion=-1n;
 let identity;
-try {identity=JSON.parse(sessionStorage.getItem('cellar-counter-client') || 'null');} catch { /* A new client cannot replay an old identity. */ }
+try {identity=JSON.parse(sessionStorage.getItem('cellule-counter-client') || 'null');} catch { /* A new client cannot replay an old identity. */ }
 if (!identity || !/^[\da-f-]{36}$/.test(identity.client) || !Number.isSafeInteger(identity.sequence)) identity={client:crypto.randomUUID(),sequence:0,pending:null};
-function persist(){try{sessionStorage.setItem('cellar-counter-client',JSON.stringify(identity));}catch{ /* The live tab retains the pending identity. */ }}
+function persist(){try{sessionStorage.setItem('cellule-counter-client',JSON.stringify(identity));}catch{ /* The live tab retains the pending identity. */ }}
 function message(text,error=false){$('notice').textContent=text;$('notice').className='notice'+(error?' error':'');$('notice').hidden=!text;}
 function controls(){
   for(const id of ['increment','decrement','reset'])$(id).disabled=busy||Boolean(identity.pending)||sampling;
@@ -25,7 +25,7 @@ function showCounter(body){if(body.count!==undefined&&BigInt(body.version)>=last
 function renderLatest(sample){
   $('latest-total').textContent=ms(sample.timings.total);$('request-kind').textContent=`${sample.label} · ${sample.status || 'network error'}`;
   $('cold').hidden=!sample.cold;
-  const rows=[['Browser fetch','total'],['To first byte','ttfb'],['Cloudflare edge','edge'],['Container ready','readiness'],['Container request','container'],['Cellar dispatch','cellar'],['SQLite work','sqlite'],['R2 durability gate','durability']];
+  const rows=[['Browser fetch','total'],['To first byte','ttfb'],['Cloudflare edge','edge'],['Container ready','readiness'],['Container request','container'],['Cellule dispatch','cellule'],['SQLite work','sqlite'],['R2 durability gate','durability']];
   if(sample.operation==='probe')rows.push(['R2 PUT probe','r2_put'],['R2 GET probe','r2_get'],['R2 DELETE probe','r2_delete']);
   $('trace').replaceChildren(...rows.map(([label,key])=>{
     const row=element('div',undefined,'trace-row'+(key==='durability'?' gate':key==='edge'?' edge':''));
@@ -103,7 +103,7 @@ $('probe').addEventListener('click',()=>void run('probe'));
 $('sample').addEventListener('click',async()=>{sampling=true;stopSampling=false;controls();for(let i=0;i<10&&!stopSampling;i++){if(!await run('read'))break;await new Promise(resolve=>setTimeout(resolve,200));}sampling=false;controls();});
 $('stop').addEventListener('click',()=>{stopSampling=true;});
 $('clear').addEventListener('click',()=>{if(busy)return;samples.length=0;renderHistory();$('request-detail').hidden=true;});
-$('export').addEventListener('click',()=>{const blob=new Blob([JSON.stringify({exportedAt:new Date().toISOString(),revision:$('revision').textContent,limitations:['Browser end-to-end includes all network hops. Server stages overlap. Durability is an R2 proof wait, not bare object API latency. UI-frame measurement estimates a rendering opportunity. Percentiles use the successful retained samples only. Cold starts are included.'],samples},null,2)],{type:'application/json'});const a=element('a');a.href=URL.createObjectURL(blob);a.download='cellar-counter-latency.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);});
+$('export').addEventListener('click',()=>{const blob=new Blob([JSON.stringify({exportedAt:new Date().toISOString(),revision:$('revision').textContent,limitations:['Browser end-to-end includes all network hops. Server stages overlap. Durability is an R2 proof wait, not bare object API latency. UI-frame measurement estimates a rendering opportunity. Percentiles use the successful retained samples only. Cold starts are included.'],samples},null,2)],{type:'application/json'});const a=element('a');a.href=URL.createObjectURL(blob);a.download='cellule-counter-latency.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);});
 for(const id of ['filter','metric','include-cold'])$(id).addEventListener('change',renderHistory);
 renderHistory();controls();
 if(identity.pending)message('An earlier action has an unconfirmed outcome. Retry its original identity before sending another write.');

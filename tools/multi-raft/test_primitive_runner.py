@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Runner planning, plan writing, platforms' identities, CLI provisioning and assembly.
 
@@ -51,15 +51,15 @@ class SourceManifestTests(unittest.TestCase):
             repository = Path(directory)
             subprocess.run(["git", "init", "-q"], cwd=repository, check=True)
             for name in ["Cargo.toml", "Cargo.lock", "crates/source", "vendor/source",
-                         "examples/source", "tools/source", "packages/cellar-sdk/index.d.ts"]:
+                         "examples/source", "tools/source", "packages/cellule-sdk/index.d.ts"]:
                 path = repository / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(name.encode())
             (repository / "examples/link").symlink_to("../crates/source")
             (repository / ".gitignore").write_text("*.bundle.js\n")
             subprocess.run(["git", "add", "."], cwd=repository, check=True)
-            subprocess.run(["git", "-c", "user.name=Cellar Test", "-c",
-                            "user.email=cellar-test@example.invalid", "-c", "commit.gpgsign=false",
+            subprocess.run(["git", "-c", "user.name=Cellule Test", "-c",
+                            "user.email=cellule-test@example.invalid", "-c", "commit.gpgsign=false",
                             "commit", "-qm", "source"], cwd=repository, check=True)
             revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repository, text=True).strip()
             (repository / "crates/source").write_bytes(b"local change")
@@ -68,8 +68,8 @@ class SourceManifestTests(unittest.TestCase):
             manifest = runner.source_manifest(repository, revision)
             self.assertEqual(manifest["crates/source"], coverage.sha(b"crates/source"))
             self.assertEqual(manifest["examples/link"], manifest["crates/source"])
-            self.assertEqual(manifest["packages/cellar-sdk/index.d.ts"],
-                             coverage.sha(b"packages/cellar-sdk/index.d.ts"))
+            self.assertEqual(manifest["packages/cellule-sdk/index.d.ts"],
+                             coverage.sha(b"packages/cellule-sdk/index.d.ts"))
             self.assertNotIn("examples/generated.bundle.js", manifest)
 
 
@@ -87,7 +87,7 @@ class GuestStagingTests(unittest.TestCase):
                 path.write_bytes(source.encode())
                 sources[source] = coverage.sha(source.encode())
             subprocess.run(["git", "add", "."], cwd=repository, check=True)
-            commit = ["git", "-c", "user.name=Cellar Test", "-c", "user.email=cellar-test@example.invalid",
+            commit = ["git", "-c", "user.name=Cellule Test", "-c", "user.email=cellule-test@example.invalid",
                       "-c", "commit.gpgsign=false", "commit", "-qm"]
             subprocess.run([*commit, "storage source"], cwd=repository, check=True)
             revision, _ = runner.source_revision(repository)
@@ -339,8 +339,8 @@ class V8StorageTests(unittest.TestCase):
     def test_v8_build_outputs_are_staged_from_the_checked_image(self):
         paths = set(coverage.V8_STORAGE_INPUTS.values()) | {coverage.V8_STORAGE_LOCK, docker.GUEST_DRIVER}
         sources = {path: coverage.sha(path.encode()) for path in paths}
-        bundle = b"var CellarApp = {};"
-        inventory = {"format": 1, "engine": "v8@152.2.0", "profile": "cellar-buffered-v1",
+        bundle = b"var CelluleApp = {};"
+        inventory = {"format": 1, "engine": "v8@152.2.0", "profile": "cellule-buffered-v1",
                      "package_lock_sha256": sources[coverage.V8_STORAGE_LOCK],
                      "inputs": sorted(coverage.V8_STORAGE_INPUTS), "bundle_sha256": coverage.sha(bundle)}
         package = {"app.bundle.js": bundle, "app.bundle.js.json": json.dumps(inventory).encode(),
@@ -413,7 +413,7 @@ class V8StorageTests(unittest.TestCase):
                 self.assertIn(f"type=bind,src=/guest/v8-1/application,dst={docker.V8_APP},readonly", call.args)
                 self.assertEqual(call.args[call.args.index("--entrypoint") + 1],
                                  f"/usr/local/bin/{docker.V8_BINARIES['voter']}")
-                self.assertEqual(call.kwargs["environment"]["CELLAR_PRIMITIVE_JAVASCRIPT_BUNDLE"], docker.V8_BUNDLE)
+                self.assertEqual(call.kwargs["environment"]["CELLULE_PRIMITIVE_JAVASCRIPT_BUNDLE"], docker.V8_BUNDLE)
             voter_sha = "f" * 64
             instance.docker.side_effect = ["123", f"{voter_sha}  /proc/1/exe", f"{'9' * 64}  {docker.V8_BUNDLE}"]
             with self.assertRaisesRegex(lab.RunnerError, "Running V8 bundle differs"):
@@ -518,7 +518,7 @@ class PythonStorageTests(unittest.TestCase):
                               call.args)
                 self.assertEqual(call.args[call.args.index("--entrypoint") + 1],
                                  f"{docker.PYTHON_BIN}/{docker.PYTHON_BINARIES['voter']}")
-                self.assertEqual(call.kwargs["environment"]["CELLAR_PRIMITIVE_PYTHON_INVENTORY_SHA256"],
+                self.assertEqual(call.kwargs["environment"]["CELLULE_PRIMITIVE_PYTHON_INVENTORY_SHA256"],
                                  coverage.sha(package["python-inventory.json"]))
             voter_sha = "f" * 64
             instance.docker.side_effect = ["123", f"{voter_sha}  /proc/1/exe",
@@ -1082,7 +1082,7 @@ class PlanningTests(unittest.TestCase):
         coverage.exact_test(output, probe["case"], None)
         marker = dict.fromkeys(("cell", "source_revision", "configuration", "observations_sha256", "ledger_sha256"), "test")
         with self.assertRaisesRegex(coverage.CoverageError, "diagnostic must not emit evidence"):
-            coverage.exact_test(f"{output}cellar_primitive_evidence {json.dumps(marker)}\n", probe["case"], None)
+            coverage.exact_test(f"{output}cellule_primitive_evidence {json.dumps(marker)}\n", probe["case"], None)
 
     def test_kv_lease_expiry_probe_uses_a_separate_clock_deployment(self):
         execution = runner.plan(self.inventory, ["kv-binding"], ["clock"])[0]
@@ -1349,7 +1349,7 @@ class PlanWriterTests(unittest.TestCase):
                         "events": [{"sequence": 1, "kind": "commit-reply-lost", "subjects": ["op"]},
                                    {"sequence": 2, "kind": "same-id-reconciled", "subjects": ["op"]}]}
         outcome = {"outcome": "observed", "result_sha256": "1" * 64, "state_sha256": "2" * 64, "error_code": None}
-        replay_symbol = "cellar::sdk::sql::Database::batch"
+        replay_symbol = "cellule::sdk::sql::Database::batch"
         records = []
         for number, symbol in enumerate(entry["symbols"]):
             row = dict(outcome)
@@ -1370,7 +1370,7 @@ class PlanWriterTests(unittest.TestCase):
                   "configuration": context["configuration"], "observations_sha256": coverage.sha(observed),
                   "ledger_sha256": coverage.sha(recorded)}
         output = self.report / "output.log"
-        output.write_text(f"running 1 test\ncellar_primitive_evidence {json.dumps(marker)}\n")
+        output.write_text(f"running 1 test\ncellule_primitive_evidence {json.dumps(marker)}\n")
         result = coverage.check_run(self.report, self.report / path, output, development=True)
         self.assertEqual((result["platform"], result["records"]), ("development", len(entry["symbols"])))
         with self.assertRaisesRegex(coverage.CoverageError, "not primitive evidence"):
@@ -1512,7 +1512,7 @@ class OperatorTests(unittest.TestCase):
         self.provision()
         for argv, environment in self.calls:
             self.assertNotIn("t" * 64, " ".join(argv))
-            self.assertEqual(environment, {"CELLAR_ADMIN_TOKEN": "t" * 64})
+            self.assertEqual(environment, {"CELLULE_ADMIN_TOKEN": "t" * 64})
             self.assertTrue(argv[:2] == ["raft", "fleet"] and "--json" in argv and "--admin-url" in argv)
 
 
@@ -1554,7 +1554,7 @@ class FaultControlTests(unittest.TestCase):
                     ready = platform.poll_voter(voter, ready=True, restart_exits=False)
                     self.assertEqual(ready, response[1] is not None and response[1]["ok"] is True)
                     self.assertEqual([call.args[0] for call in request.call_args_list],
-                                     ["http://127.0.0.1:9000/observe", "http://127.0.0.1:8000/.well-known/cellar/health"])
+                                     ["http://127.0.0.1:9000/observe", "http://127.0.0.1:8000/.well-known/cellule/health"])
 
     def test_events_standby_grants_each_boot_before_activation(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1982,7 +1982,7 @@ class DockerContractTests(unittest.TestCase):
 curl() {{
   case "$*" in
     *:8090/observe) echo {observe} ;;
-    *:8080/.well-known/cellar/health) echo {public} ;;
+    *:8080/.well-known/cellule/health) echo {public} ;;
     *) exit 1 ;;
   esac
 }}
@@ -1991,9 +1991,9 @@ curl() {{
                 self.assertEqual(result.strip(), expected)
 
     def test_guest_binding_readiness_preserves_the_unenrolled_source(self):
-        flags = {"guest_sql_binding": "CELLAR_PRIMITIVE_GUEST_SQL_BINDING",
-                 "guest_queue_binding": "CELLAR_PRIMITIVE_GUEST_QUEUE_BINDING",
-                 "guest_named_binding": "CELLAR_PRIMITIVE_GUEST_NAMED_BINDING"}
+        flags = {"guest_sql_binding": "CELLULE_PRIMITIVE_GUEST_SQL_BINDING",
+                 "guest_queue_binding": "CELLULE_PRIMITIVE_GUEST_QUEUE_BINDING",
+                 "guest_named_binding": "CELLULE_PRIMITIVE_GUEST_NAMED_BINDING"}
         for runtime, feature in docker.GUEST_FEATURES.items():
             for probe in (None, *flags):
                 with self.subTest(runtime=runtime, probe=probe), tempfile.TemporaryDirectory() as temporary:
@@ -2483,14 +2483,14 @@ curl() {{
         self.assertNotIn("LD_PRELOAD", ordinary_env)
         self.assertIn(f"type=bind,src={clock},dst={docker.CLOCK_DIRECTORY},readonly", clocked)
         self.assertEqual(clocked_env["LD_PRELOAD"], docker.CLOCK_SHIM)
-        self.assertEqual(clocked_env["CELLAR_PRIMITIVE_CLOCK_FILE"], f"{docker.CLOCK_DIRECTORY}/offset-ms")
+        self.assertEqual(clocked_env["CELLULE_PRIMITIVE_CLOCK_FILE"], f"{docker.CLOCK_DIRECTORY}/offset-ms")
         self.assertNotIn(docker.CLOCK_SHIM, ordinary)
 
     def test_voter_containers_are_constrained_and_keep_secrets_out_of_arguments(self):
         commands = []
 
         class Lab:
-            context = "colima-cellar-multi-raft-test"
+            context = "colima-cellule-multi-raft-test"
 
             def docker(self, *args, environment=None, timeout=600):
                 commands.append((args, environment))
@@ -2520,7 +2520,7 @@ curl() {{
                          ["name=n,ip=10.231.7.11", "name=n-objects,ip=10.231.8.11"])
         self.assertEqual(value("--listen"), "10.231.7.11:8080")
         self.assertEqual(value("--endpoint"), "http://10.231.8.2:9000")
-        self.assertIn("io.cellar.primitive.run=sql-binding-retry-mms1-1", options)
+        self.assertIn("io.cellule.primitive.run=sql-binding-retry-mms1-1", options)
         for secret in platform.secret_values():
             self.assertNotIn(secret, " ".join(options))
         self.assertEqual(environment["AWS_SECRET_ACCESS_KEY"], platform.secrets["secret"])

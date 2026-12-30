@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 # Use the same interpreters as the primitive lab.
 FROM node:24.13.1-bookworm-slim@sha256:a81a03dd965b4052269a57fac857004022b522a4bf06e7a739e25e18bce45af2 AS node
@@ -15,11 +15,11 @@ COPY crates ./crates
 COPY vendor ./vendor
 COPY examples ./examples
 COPY tools ./tools
-COPY packages/cellar-sdk ./packages/cellar-sdk
+COPY packages/cellule-sdk ./packages/cellule-sdk
 RUN --mount=type=cache,id=facet-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=facet-target,target=/src/target \
     find crates vendor examples tools packages -type f -exec touch {} + && \
-    cargo test -j "${BUILD_JOBS}" --locked -p cellar-rpc-qualification --features full \
+    cargo test -j "${BUILD_JOBS}" --locked -p cellule-rpc-qualification --features full \
       --test mixed_facets --no-run --message-format=json-render-diagnostics >/build.jsonl && \
     python3 -c 'import json, shutil; exe, = [r["executable"] for r in map(json.loads,open("/build.jsonl")) if r["reason"]=="compiler-artifact" and r["target"]["name"]=="mixed_facets" and r.get("executable")]; shutil.copy(exe, "/mixed_facets")'
 

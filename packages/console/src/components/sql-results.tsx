@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { useDeferredValue, useMemo, useState } from "react"
 import {
@@ -159,7 +159,7 @@ function ResultGrid({ result }: { result: ResultSet }) {
           size="sm"
           onClick={() =>
             download(
-              "cellar-query-results.csv",
+              "cellule-query-results.csv",
               csv(selected),
               "text/csv;charset=utf-8"
             )
@@ -173,7 +173,7 @@ function ResultGrid({ result }: { result: ResultSet }) {
           size="sm"
           onClick={() =>
             download(
-              "cellar-query-results.json",
+              "cellule-query-results.json",
               JSON.stringify(selected, null, 2),
               "application/json"
             )

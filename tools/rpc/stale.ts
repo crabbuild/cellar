@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 // Keep the copied type name and contract digest, but corrupt the actual codec.
 // The native bootstrap must refuse readiness before invoking the host callback.

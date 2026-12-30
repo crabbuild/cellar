@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Capacity and scaling
 
@@ -25,16 +25,16 @@ one owner at a time.
 
 | Limit | Option | What happens at the limit |
 | --- | --- | --- |
-| Application requests | `CELLAR_MAX_REQUESTS`, unlimited when unset | 503, `Worker refused: node is at its stateless request limit` |
-| Requests in one cell | `CELLAR_MAX_CELL_REQUESTS` | 503 with `Retry-After` and `x-cellar-overload: cell` |
-| Calls to cells, SQL and KV | `CELLAR_MAX_OUTBOUND_RPC_REQUESTS`, `CELLAR_MAX_INBOUND_RPC_REQUESTS` and their byte budgets | The call fails with `ResourceExhausted` |
-| Cold starts at once | `CELLAR_ACTIVATIONS` | Cold cells queue |
-| Cells in memory | `CELLAR_MAX_RESIDENT_CELLS`, unlimited when unset | A new cell starts on a node with room, or waits until an idle cell leaves |
-| Memory | `CELLAR_MAX_RSS_MB`, 80% of memory when unset | The node takes no new cells and gives up idle ones |
-| Local copies of idle cells | `CELLAR_LOCAL_CACHE_MAX_BYTES` | Old copies are deleted. The next start restores from the bucket |
+| Application requests | `CELLULE_MAX_REQUESTS`, unlimited when unset | 503, `Worker refused: node is at its stateless request limit` |
+| Requests in one cell | `CELLULE_MAX_CELL_REQUESTS` | 503 with `Retry-After` and `x-cellule-overload: cell` |
+| Calls to cells, SQL and KV | `CELLULE_MAX_OUTBOUND_RPC_REQUESTS`, `CELLULE_MAX_INBOUND_RPC_REQUESTS` and their byte budgets | The call fails with `ResourceExhausted` |
+| Cold starts at once | `CELLULE_ACTIVATIONS` | Cold cells queue |
+| Cells in memory | `CELLULE_MAX_RESIDENT_CELLS`, unlimited when unset | A new cell starts on a node with room, or waits until an idle cell leaves |
+| Memory | `CELLULE_MAX_RSS_MB`, 80% of memory when unset | The node takes no new cells and gives up idle ones |
+| Local copies of idle cells | `CELLULE_LOCAL_CACHE_MAX_BYTES` | Old copies are deleted. The next start restores from the bucket |
 | Open files | Your operating system | The log shows `file_limit_bounds_residency` |
 
-- **Set `CELLAR_MAX_REQUESTS` in production.** An unlimited node accepts work that
+- **Set `CELLULE_MAX_REQUESTS` in production.** An unlimited node accepts work that
   it cannot finish.
 - A slot stays taken until background work ends, not only until the reply leaves.
 - An embedded host sets the same limits with `RuntimePolicy` and `ActorPolicy`. See
@@ -63,21 +63,21 @@ curl -s http://10.0.1.11:8081/state | jq '{
 
 | Signal | The limit is | Change this first |
 | --- | --- | --- |
-| `activation_waiting` stays above zero | Cold starts | Keep cells in memory longer, then raise `CELLAR_ACTIVATIONS` |
-| `capacity_waiting` stays above zero | Cells in memory, or memory itself | Add a node, or raise `CELLAR_MAX_RESIDENT_CELLS` if memory allows |
+| `activation_waiting` stays above zero | Cold starts | Keep cells in memory longer, then raise `CELLULE_ACTIVATIONS` |
+| `capacity_waiting` stays above zero | Cells in memory, or memory itself | Add a node, or raise `CELLULE_MAX_RESIDENT_CELLS` if memory allows |
 | `shedding` is `"memory"` or `"rss-hard"` | Memory | Add memory or a node, and count what your containers reserve |
 | `output_proofs.elapsed_us` grows faster than `started` | Durability proofs | Check followers and the object store. See [fleet durability](design/fleet-durability.md) |
-| Clients get 503 with `Worker refused` | Application requests | Shorten handlers, then raise `CELLAR_MAX_REQUESTS` |
-| Clients get `x-cellar-overload: cell` | One busy cell | [Split the cell](#relieve-a-hot-cell) |
+| Clients get 503 with `Worker refused` | Application requests | Shorten handlers, then raise `CELLULE_MAX_REQUESTS` |
+| Clients get `x-cellule-overload: cell` | One busy cell | [Split the cell](#relieve-a-hot-cell) |
 | Calls fail with `ResourceExhausted` | [Calls in flight](11-configuration.md#runtime), or their bytes. `rpc` shows both | Add a node, or raise the count and the byte budget together |
-| Clients get `x-cellar-overload: application` | The [Python or JavaScript runtime](design/language-runtimes.md) | Raise that runtime's own limits |
+| Clients get `x-cellule-overload: application` | The [Python or JavaScript runtime](design/language-runtimes.md) | Raise that runtime's own limits |
 
 `output_proofs` counts waits since the node started. Read it twice and compare the
 two samples to get the average wait between them.
 
 ## Relieve a hot cell
 
-In the [console](../crates/cellar-admin/README.md), open a node and choose **Inspect
+In the [console](../crates/cellule-admin/README.md), open a node and choose **Inspect
 owned cells**. The **Active requests** column shows which cells are busy.
 
 No setting makes one cell use two nodes. Change the model instead:
@@ -124,17 +124,17 @@ reach a limit in the first table.
 | --- | --- | --- |
 | Add a node | Balanced nodes hand idle cells to it, a few at a time | `owned_cells` on each node, and `rebalanced` |
 | Remove a node | Its cells move to the others. Follow the [drain steps](17-operations.md#stop-a-node) | `activation_waiting` on the survivors |
-| Use nodes of different sizes | Each node gets a share set by `CELLAR_PLACEMENT_WEIGHT`, its CPU count when unset | Memory on the smallest node |
+| Use nodes of different sizes | Each node gets a share set by `CELLULE_PLACEMENT_WEIGHT`, its CPU count when unset | Memory on the smallest node |
 | Pause movement | `POST /rebalance/pause` on the internal listener of each node | Resume with `POST /rebalance/resume` |
 
 - Balancing moves idle cells only. A busy cell stays where it is.
 - Every cold start and every move costs object-store requests, so a fleet that keeps
   evicting cells can slow the store for everyone.
-- `CELLAR_PRESSURE_OWNERSHIP=sticky` keeps ownership on a node under memory pressure.
+- `CELLULE_PRESSURE_OWNERSHIP=sticky` keeps ownership on a node under memory pressure.
   Its cells restart faster there, but the load does not move away.
 
 ## Limits
 
-- Cellar does not add or remove machines. Your platform does.
+- Cellule does not add or remove machines. Your platform does.
 - Cells in a [Raft cell group](design/multi-raft/README.md) are placed by the
   [fleet catalog](design/multi-raft/fleet-operations.md), not by this balancer.

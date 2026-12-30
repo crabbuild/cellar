@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! The voter process: FleetCare's public listener, the runner's operations
 //! listener and, on the console slot, the fleet operator API.
@@ -18,8 +18,8 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use cellar::raft::hosting::{HostRaft, RaftCellsOperator};
-use cellar::sdk::{consensus::*, ExecutionDomain, Host};
+use cellule::raft::hosting::{HostRaft, RaftCellsOperator};
+use cellule::sdk::{consensus::*, ExecutionDomain, Host};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use subtle::ConstantTimeEq as _;

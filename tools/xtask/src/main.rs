@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Repository tooling owns process and filesystem operations outside node execution.
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
@@ -30,7 +30,7 @@ fn main() -> Result<()> {
         ["fmt", "--check"] => true,
         ["layout"] => return check_layout(root),
         ["fmt", "--help"] | ["layout", "--help"] | ["--help"] | [] => {
-            println!("cargo format          Apply rustfmt and Cellar declaration spacing\ncargo format --check  Check formatting without changing source files\ncargo check-layout    Check Rust component and test file placement");
+            println!("cargo format          Apply rustfmt and Cellule declaration spacing\ncargo format --check  Check formatting without changing source files\ncargo check-layout    Check Rust component and test file placement");
             return Ok(());
         }
         _ => bail!("usage: cargo xtask {{fmt [--check]|layout}}"),
@@ -66,7 +66,7 @@ fn rust_sources(root: &Path) -> Result<Vec<String>> {
     let mut paths: Vec<_> = inventory
         .split('\0')
         // Third-party sources retain their upstream formatting and module
-        // layout. Their Cellar integration is checked through host tests.
+        // layout. Their Cellule integration is checked through host tests.
         .filter(|path| !path.is_empty() && !path.starts_with("vendor/"))
         .map(str::to_owned)
         .collect();

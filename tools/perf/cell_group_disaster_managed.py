@@ -1,6 +1,6 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-"""CG-13 managed scenario drivers over cellar-perf-cell-group's managed roles.
+"""CG-13 managed scenario drivers over cellule-perf-cell-group's managed roles.
 
 A managed namespace starts with one full-range RF3 group. Every scenario
 reaches the frozen four-group layout through three real managed splits, which
@@ -188,9 +188,9 @@ class ManagedScenario:
         self.cells = [cell for row in self.groups for cell in row['cells']]
         self.launcher = ManagedLauncher(self.private, self.scenario['owner'])
         self.key, public = fence_key(self.private)
-        self.credentials = {'endpoint': platform.endpoint, 'bucket': 'cellar-cg13',
+        self.credentials = {'endpoint': platform.endpoint, 'bucket': 'cellule-cg13',
                             # The managed store accepts only isolated qualification prefixes.
-                            'prefix': 'cellar-cg-dr-cg13-' + self.scenario['owner'],
+                            'prefix': 'cellule-cg-dr-cg13-' + self.scenario['owner'],
                             'access': secrets.token_hex(10),
                             'secret': secrets.token_hex(32)}
         self.token, self.fence_public = secrets.token_hex(32), public

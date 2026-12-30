@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Streaming and WebSockets in four languages
 
@@ -20,7 +20,7 @@ flowchart LR
 Start with Rust, which needs no other runtime:
 
 ```sh
-cargo run --locked -p cellar-main --bin cellar -- dev examples/streaming/project-rust.json --no-watch
+cargo run --locked -p cellule --bin cellule -- dev examples/streaming/project-rust.json --no-watch
 ```
 
 ## Try it
@@ -74,9 +74,9 @@ Stop the first server, or add `--port` to use both.
 
 ```sh
 npm ci --prefix examples/streaming --ignore-scripts
-export CELLAR_NODE_ENTRY="$PWD/examples/streaming/app.js"
-export CELLAR_NODE_EXECUTABLE="$(command -v node)"
-cargo run --locked -p cellar-main --bin cellar -- dev examples/streaming/project-node.json --no-watch
+export CELLULE_NODE_ENTRY="$PWD/examples/streaming/app.js"
+export CELLULE_NODE_EXECUTABLE="$(command -v node)"
+cargo run --locked -p cellule --bin cellule -- dev examples/streaming/project-node.json --no-watch
 ```
 
 ### TypeScript on embedded V8
@@ -85,10 +85,10 @@ cargo run --locked -p cellar-main --bin cellar -- dev examples/streaming/project
 npm ci --prefix tools/javascript --ignore-scripts
 npm ci --prefix examples/streaming --ignore-scripts
 npm run --prefix examples/streaming build
-cargo run --locked -p cellar-main --bin cellar -- dev examples/streaming/project-javascript.json --no-watch
+cargo run --locked -p cellule --bin cellule -- dev examples/streaming/project-javascript.json --no-watch
 ```
 
-The same build writes `dist/app.js`. Set `CELLAR_NODE_ENTRY` to it and use
+The same build writes `dist/app.js`. Set `CELLULE_NODE_ENTRY` to it and use
 `project-node.json` to run TypeScript on Node.js.
 
 ### Python
@@ -97,7 +97,7 @@ You need the [CPython 3.14 setup](../python/README.md):
 
 ```sh
 export PYO3_PYTHON="$(command -v python3.14)"
-cargo run --locked -p cellar-main --bin cellar -- dev examples/streaming/project-python.json --no-watch
+cargo run --locked -p cellule --bin cellule -- dev examples/streaming/project-python.json --no-watch
 ```
 
 ## Test it
@@ -106,8 +106,8 @@ This starts a server on private storage, runs the check, restarts the server and
 count again:
 
 ```sh
-cargo build --locked -p cellar-main --bin cellar
-python3 examples/streaming/smoke.py --cellar target/debug/cellar --backend rust
+cargo build --locked -p cellule --bin cellule
+python3 examples/streaming/smoke.py --cellule target/debug/cellule --backend rust
 # PASS rust: network streams, socket frames, restart and shutdown
 ```
 

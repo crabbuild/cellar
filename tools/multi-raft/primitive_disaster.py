@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Closed inventory for one primitive deployment's cold restore."""
 import json
@@ -104,7 +104,7 @@ class Recovery:
         disk = voter["disk"]
         config = shlex.quote(disk + "/config.json")
         code, out, err = owner.lab.guest(
-            f"export CELLAR_PRIMITIVE_COVERAGE={config} AWS_ACCESS_KEY_ID={owner.secrets['access']} "
+            f"export CELLULE_PRIMITIVE_COVERAGE={config} AWS_ACCESS_KEY_ID={owner.secrets['access']} "
             f"AWS_SECRET_ACCESS_KEY={owner.secrets['secret']} AWS_REGION=us-east-1 "
             "AWS_EC2_METADATA_DISABLED=true RUST_LOG=warn\n"
             f"exec {shlex.quote(owner.binary_dir + '/voter')} {action} {shlex.quote(disk)}\n", timeout=120)

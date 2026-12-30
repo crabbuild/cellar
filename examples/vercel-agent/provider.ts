@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { createOpenAI } from "@ai-sdk/openai";
 import type { wrapLanguageModel } from "ai";
@@ -12,7 +12,7 @@ export function fixtureModel(): Model {
   const model: Model = {
     specificationVersion: "v4",
     supportedUrls: {},
-    provider: "cellar-fixture",
+    provider: "cellule-fixture",
     modelId: "increment-three-v1",
     doGenerate: async ({ prompt }) => {
       const result = prompt.findLast((message) => message.role === "tool");
@@ -80,12 +80,12 @@ export function fixtureModel(): Model {
 }
 
 export function configuredModel(): Model {
-  const provider = process.env.CELLAR_AI_PROVIDER ?? "fixture";
+  const provider = process.env.CELLULE_AI_PROVIDER ?? "fixture";
   if (provider === "fixture") return fixtureModel();
   if (provider !== "openai")
-    throw new Error("CELLAR_AI_PROVIDER must be fixture or openai");
-  const id = process.env.CELLAR_AI_MODEL;
+    throw new Error("CELLULE_AI_PROVIDER must be fixture or openai");
+  const id = process.env.CELLULE_AI_MODEL;
   if (!id || !process.env.OPENAI_API_KEY)
-    throw new Error("set CELLAR_AI_MODEL and OPENAI_API_KEY");
+    throw new Error("set CELLULE_AI_MODEL and OPENAI_API_KEY");
   return createOpenAI({ baseURL: process.env.OPENAI_BASE_URL })(id);
 }

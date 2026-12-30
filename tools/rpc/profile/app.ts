@@ -1,10 +1,10 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-import { jsonResponse, type Context, type Request } from "@cellar/sdk";
+import { jsonResponse, type Context, type Request } from "@cellule/sdk";
 import { fromJson, toJson, type JsonValue } from "@bufbuild/protobuf";
 import { DurationSchema, EmptySchema, TimestampSchema, type Duration, type Empty, type Timestamp } from "@bufbuild/protobuf/wkt";
 import { AllTypesSchema, AllTypes_ChildSchema, RuntimeMappingsSchema, type AllTypes, type AllTypes_Child, type RuntimeMappings } from "../fixtures/profile-generated/typescript/profile_pb.js";
-import type { ProfileClient, ProfileHandler } from "../fixtures/profile-generated/typescript/profile_cellar.js";
+import type { ProfileClient, ProfileHandler } from "../fixtures/profile-generated/typescript/profile_cellule.js";
 import { vectors } from "./corpus.js";
 
 /** Business methods receive and return generated messages through the real SDK. */

@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 
-// An independent downstream service, deliberately outside Cellar transactions.
+// An independent downstream service, deliberately outside Cellule transactions.
 // Its idempotency record and effect live in the same SQLite write transaction.
 export function ticketStore(path) {
   const db = new DatabaseSync(path);

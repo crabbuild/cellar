@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Generate the documentation catalog, explorer, diagrams and crates.io READMEs.
 
@@ -17,11 +17,11 @@ from illustrations import illustrations, visual_catalog
 ROOT = Path(__file__).resolve().parents[2]
 DOCS = ROOT / "docs"
 REPOSITORY = 'crabbuild/cellar'
-COPYRIGHT = '<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->\n\n'
+COPYRIGHT = '<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->\n\n'
 
 # (file name, summary, readers). Titles come from each document's heading.
 GUIDES = [
-    ("overview", "What a cell is, when Cellar fits, and what it provides.", "builder platform team"),
+    ("overview", "What a cell is, when Cellule fits, and what it provides.", "builder platform team"),
     ("quickstart", "Run a counter, restart it to see durability, then package it.", "builder"),
     ("architecture", "SDK, host, decision core and durability, and one write from request to reply.", "builder platform"),
     ("cell-modeling", "Choose identities and boundaries, avoid hot cells, coordinate across cells.", "builder team"),
@@ -55,7 +55,7 @@ GUIDES = [
 FLOWS = [
     dict(id="routing", title="Request routing", guide="07-routing-rpc.md", kind="From a cell's name to its owner and back",
          steps=[
-             ("Authenticate and name", "Application", "Authenticate the caller, authorize the operation, and derive the cell's name from a stable business identity. Cellar does not decide who may call."),
+             ("Authenticate and name", "Application", "Authenticate the caller, authorize the operation, and derive the cell's name from a stable business identity. Cellule does not decide who may call."),
              ("Resolve the route", "Actor", "A namespace stub asks the actor which node owns the cell. A cached route is a hint, never proof of ownership."),
              ("Establish authority", "Owner or peer", "Forward to the live owner, or take ownership here and finish recovery first. Epochs keep a former owner's work from counting as the new owner's."),
              ("Admit the invocation", "Runtime", "The owner applies its node and cell limits, then creates a context that is bound to this activation."),
@@ -70,7 +70,7 @@ FLOWS = [
              ("Prove durability", "Bucket, peers or quorum", "Bucket mode waits for the object-store upload. Fleet mode waits for follower disks, or for the bucket instead. A Raft cell waits for a majority of voters, or for its archive."),
              ("Check authority", "Output gate", "Confirm that this node still owns the cell in this epoch, and that the proof covers the write. A fenced node cannot answer."),
              ("Release the reply", "Client", "The client receives the result. If the reply is lost, the write may still have survived: retry the same command ID to read its receipt.")],
-         fail_at=3, failure=("No proof", "No success reply", "Cellar does not report success without proof. The local change may still exist, so the caller resolves the outcome through the command's receipt.")),
+         fail_at=3, failure=("No proof", "No success reply", "Cellule does not report success without proof. The local change may still exist, so the caller resolves the outcome through the command's receipt.")),
     dict(id="recovery", title="Recovery and startup", guide="18-recovery-backup.md", kind="How a node starts after a crash",
          steps=[
              ("Validate and lock", "Node", "Check the configuration and lock the data directory, so that no second process can use it."),
@@ -82,11 +82,11 @@ FLOWS = [
          fail_at=2, failure=("Recovery incomplete", "Keep the predecessor", "A node never replaces a generation that it could not recover. Keep traffic away, keep the logs, and fix the store, peer, credential or disk problem.")),
     dict(id="deployment", title="Native deployment", guide="12-packaging-deployment.md", kind="From source code to running nodes",
          steps=[
-             ("Build the executable", "cellar build", "Compile the application's registered cells for one target with locked dependencies. A JavaScript engine in the dependency graph fails the build unless the project opts in."),
+             ("Build the executable", "cellule build", "Compile the application's registered cells for one target with locked dependencies. A JavaScript engine in the dependency graph fails the build unless the project opts in."),
              ("Verify the package", "Package manifest", "Check the format, host protocol, target, executable digest and size, assets and configuration."),
-             ("Publish the package", "cellar deploy", "Upload the package, then move the deployment pointer. A running node adopts it only if the package names that node's exact executable."),
-             ("Install the executable", "cellar install", "Download and verify the executable for one target into a new path. An existing file is never overwritten."),
-             ("Roll out gradually", "Your supervisor", "Start the new executable on a few nodes, check compatibility and failure handling, then continue. Cellar leaves process supervision to you."),
+             ("Publish the package", "cellule deploy", "Upload the package, then move the deployment pointer. A running node adopts it only if the package names that node's exact executable."),
+             ("Install the executable", "cellule install", "Download and verify the executable for one target into a new path. An existing file is never overwritten."),
+             ("Roll out gradually", "Your supervisor", "Start the new executable on a few nodes, check compatibility and failure handling, then continue. Cellule leaves process supervision to you."),
              ("Observe and keep", "Operator", "Watch readiness, business probes and shutdown reports. Keep the previous package until the new one has proved itself.")],
          fail_at=4, failure=("A check fails", "Stop the rollout", "Halt, and keep the failed package for diagnosis. Roll back only if the older version can read the current data and talk to its peers. Otherwise fix forward.")),
     dict(id="async", title="Event delivery", guide="26-event-delivery.md", kind="From a transaction to an acknowledged batch",
@@ -255,7 +255,7 @@ def flow_svg(flow):
 
 def static_diagrams():
     diagrams = {}
-    s = svg_start("Cellar: durable business cells", "Conceptual component responsibilities and main request, decision and durability relationships.", height=820)
+    s = svg_start("Cellule: durable business cells", "Conceptual component responsibilities and main request, decision and durability relationships.", height=820)
     s += '<rect x="30" y="195" width="1140" height="340" rx="12" fill="none" stroke="#fbbf24" stroke-dasharray="8 4"/><text class="label" x="55" y="224">NODE EXECUTION DOMAIN · captured policy and owned tasks</text>'
     s += edge('M250 145H400', 'ingress', 320, 127) + edge('M650 145H800', 'invoke', 725, 127)
     s += edge('M525 180V260') + edge('M950 180V260') + edge('M650 295H800', 'dispatch', 725, 278)
@@ -266,13 +266,13 @@ def static_diagrams():
     s += box(800,110,300,'HTTP / RPC bindings','Context and event authority','green')
     s += box(400,260,250,'Serial actor','Effects + completion events','green')
     s += box(800,260,300,'Runtime / cells','Generations and input gates','green')
-    s += box(400,410,250,'cellar-logic','Pure decisions, no I/O','amber')
-    s += box(800,410,300,'SQLite + cellar-ltx','Commit capture and restore','violet')
+    s += box(400,410,250,'cellule-logic','Pure decisions, no I/O','amber')
+    s += box(800,410,300,'SQLite + cellule-ltx','Commit capture and restore','violet')
     s += box(50,590,200,'Object store','Ownership / LTX / logs','violet')
     s += box(400,590,250,'Fleet / durability','Leases and peer proofs','violet')
     s += box(800,590,300,'Output gate','Proof before visible success','rose')
-    s += '<text class="title" x="40" y="45">Cellar: durable business cells</text><text class="subtitle" x="40" y="77">Conceptual relationships, not an exhaustive import graph or timing sequence</text>'
-    s += lines('SDK: application-facing contracts · cellar-native: engine-independent owned values',40,727,width=110,size=14,gap=24)
+    s += '<text class="title" x="40" y="45">Cellule: durable business cells</text><text class="subtitle" x="40" y="77">Conceptual relationships, not an exhaustive import graph or timing sequence</text>'
+    s += lines('SDK: application-facing contracts · cellule-native: engine-independent owned values',40,727,width=110,size=14,gap=24)
     s += '<text class="label" x="40" y="778">Cyan: callers · Green: execution · Violet: persistence · Amber: policy · Rose: output safety</text></svg>'
     diagrams['architecture'] = s
 
@@ -285,7 +285,7 @@ def static_diagrams():
     s += box(90,390,310,'Order SQLite','State + command receipts','violet')
     s += box(800,390,310,'Inventory SQLite','Stock invariant + receipts','violet')
     s += box(450,580,300,'Workflow / outbox','Intent, retry, compensation','amber')
-    s += '<text class="title" x="40" y="45">Cells: local atomicity, explicit coordination</text><text class="subtitle" x="40" y="77">An order and its stock · Cellar has no transaction across cells</text>'
+    s += '<text class="title" x="40" y="45">Cells: local atomicity, explicit coordination</text><text class="subtitle" x="40" y="77">An order and its stock · Cellule has no transaction across cells</text>'
     s += '<text class="label" x="55" y="178">TRANSACTION BOUNDARY A</text><text class="label" x="765" y="178">TRANSACTION BOUNDARY B</text><text class="label" x="40" y="685">State invariants stay local. Cross-cell and external effects require an application protocol.</text></svg>'
     diagrams['cell-boundaries'] = s
 

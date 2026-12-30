@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Audit a proven, unacknowledged source commit after SIGKILL before first send."""
 
@@ -85,7 +85,7 @@ def capture_crash_image(root, phase):
 def inspect_crash_image(archive, scope):
     # Even a read-only WAL connection can create empty WAL/SHM sidecars. Query
     # a disposable family and leave the measured archive's bytes untouched.
-    with tempfile.TemporaryDirectory(prefix="cellar-source-image-read-") as directory:
+    with tempfile.TemporaryDirectory(prefix="cellule-source-image-read-") as directory:
         working = Path(directory)
         for name in ("db.sqlite", "db.sqlite-wal", "db.sqlite-shm"):
             source = archive/name
@@ -294,5 +294,5 @@ if __name__ == "__main__":
         require(args.output is None, "--output requires --binary")
         print(json.dumps(audit_evidence(args.audit.resolve())), flush=True)
     else:
-        root = args.output or Path(tempfile.mkdtemp(prefix="cellar-before-send-parent-"))/"evidence"
+        root = args.output or Path(tempfile.mkdtemp(prefix="cellule-before-send-parent-"))/"evidence"
         exercise(args.binary.resolve(), root.resolve())

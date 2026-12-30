@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 // What someone on call relies on: seeing what is wrong, knowing what became of a
 // change, and not losing work to an expired token or a wrong click.

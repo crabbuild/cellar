@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Explicit small-voter profiles retain a bounded VM and object-store reserve."""
 
@@ -39,7 +39,7 @@ class LocalResourceTests(unittest.TestCase):
                     raise HTTPError(url, 503, "storage initializing", {}, None)
                 return ready
 
-            args = SimpleNamespace(profile="cellar-multi-raft", nodes=3, node_memory_gib=2,
+            args = SimpleNamespace(profile="cellule-multi-raft", nodes=3, node_memory_gib=2,
                                    rustfs_image=RUSTFS_IMAGE, output=output)
             docker_results = ["", "", "", "", '[{"HostIp":"127.0.0.1","HostPort":"9001"}]',
                               "sha256:test", json.dumps({"NanoCpus": 10**9, "Memory": 2 * GIB, "MemorySwap": 2 * GIB})]

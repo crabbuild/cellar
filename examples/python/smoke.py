@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-"""Exercise the packaged Python application through the real Cellar dev host."""
+"""Exercise the packaged Python application through the real Cellule dev host."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import http.client
@@ -22,7 +22,7 @@ from smoke import Host, eventually, private_project, request
 def check_report(log):
     reports = []
     for line in log.read_text(errors="replace").splitlines():
-        # `cellar dev --logs` forwards each child stdout line with a host prefix.
+        # `cellule dev --logs` forwards each child stdout line with a host prefix.
         if '"event":"embedded_python_shutdown"' in line:
             reports.append(json.loads(line[line.index('{'):]))
     assert reports, "missing combined native/Python shutdown report"
@@ -50,7 +50,7 @@ def check_report(log):
 def receipt_headers(response):
     # Transport-generated fields such as Date are not application receipt data.
     return [(name.lower(), value) for name, value in response.headers.items()
-            if name.lower() in ("content-type", "x-cellar-code-revision")]
+            if name.lower() in ("content-type", "x-cellule-code-revision")]
 
 
 def receipt_request(origin, amount, key, status=200, *, wire=False, path="/counters/receipt"):
@@ -129,17 +129,17 @@ def lose_committed_response(origin, path="/counters/receipt"):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cellar", required=True, type=Path)
+    parser.add_argument("--cellule", required=True, type=Path)
     parser.add_argument("--with-cron", action="store_true")
     parser.add_argument("--expect-free-threaded", action="store_true")
     parser.add_argument("--project", type=Path, default=Path(__file__).with_name("project.json"))
     args = parser.parse_args()
-    cellar = args.cellar.resolve()
+    cellule = args.cellule.resolve()
     project = args.project.resolve()
-    with tempfile.TemporaryDirectory(prefix="cellar-python-smoke-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="cellule-python-smoke-") as temporary:
         root = Path(temporary)
         staged = private_project(project, root)
-        host = Host(cellar, staged, root, extra_env={"CELLAR_SHUTDOWN_REPORT_JSON": "1"})
+        host = Host(cellule, staged, root, extra_env={"CELLULE_SHUTDOWN_REPORT_JSON": "1"})
         try:
             origin = host.ready()
             call = lambda path, **kwargs: request(origin, path, **kwargs)
@@ -187,7 +187,7 @@ def main():
         finally:
             host.stop()
             check_report(host.log)
-        restarted = Host(cellar, staged, root, extra_env={"CELLAR_SHUTDOWN_REPORT_JSON": "1"})
+        restarted = Host(cellule, staged, root, extra_env={"CELLULE_SHUTDOWN_REPORT_JSON": "1"})
         try:
             origin = restarted.ready()
             assert request(origin, "/counters/a") == {"count": 7, "alarms": 1}

@@ -1,11 +1,11 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import * as module from "./celld/sandbox/index.js";
 import { parseSSEStream } from "@cloudflare/sandbox";
 import {
   durableObjectNamespace,
   workersApplication,
-} from "../../../../packages/cellar-cloudflare/index.js";
+} from "../../../../packages/cellule-cloudflare/index.js";
 
 function gatedCommand(gate) {
   return (
@@ -13,13 +13,13 @@ function gatedCommand(gate) {
     JSON.stringify(
       `
       const fs = require('fs');
-      process.stdout.write('cellar-first\\n');
+      process.stdout.write('cellule-first\\n');
       let attempts = 0;
       const timer = setInterval(() => {
         if (fs.existsSync('${gate}')) {
           clearInterval(timer);
-          process.stderr.write('cellar-stderr\\n');
-          process.stdout.write('cellar-last\\n');
+          process.stderr.write('cellule-stderr\\n');
+          process.stdout.write('cellule-last\\n');
           process.exitCode = 7;
         } else if (++attempts === 150) {
           clearInterval(timer);
@@ -33,15 +33,15 @@ function gatedCommand(gate) {
 
 // Extend the published class only to observe its actual streaming method. The
 // unchanged upstream routes below continue to use the same SDK implementation.
-const RPC_GATE = "/workspace/cellar-rpc-stream-release";
-const HTTP_GATE = "/workspace/cellar-http-stream-release";
+const RPC_GATE = "/workspace/cellule-rpc-stream-release";
+const HTTP_GATE = "/workspace/cellule-http-stream-release";
 class StreamingProbe extends module.Sandbox {
   async releaseHttpStream() {
     await this.exec(`touch ${HTTP_GATE}`);
   }
 
   async fetch(request) {
-    if (new URL(request.url).pathname === "/cellar-http-stream") {
+    if (new URL(request.url).pathname === "/cellule-http-stream") {
       await this.exec(`rm -f ${HTTP_GATE}`);
       return new Response(await this.execStream(gatedCommand(HTTP_GATE)), {
         headers: { "content-type": "text/event-stream" },
@@ -50,7 +50,7 @@ class StreamingProbe extends module.Sandbox {
     return super.fetch(request);
   }
   async qualifyStream() {
-    const gate = "/workspace/cellar-stream-release";
+    const gate = "/workspace/cellule-stream-release";
     await this.exec(`rm -f ${gate}`);
     const command = gatedCommand(gate);
     let released = false;
@@ -62,7 +62,7 @@ class StreamingProbe extends module.Sandbox {
         if (
           !released &&
           event.type === "stdout" &&
-          event.data?.includes("cellar-first")
+          event.data?.includes("cellule-first")
         ) {
           // The command cannot finish until the reader observes its first
           // stdout event. A buffered port fetch cannot pass this handshake.
@@ -98,7 +98,7 @@ const app = workersApplication(
           return new Response(null, { status: 204 });
         }
         if (url.pathname === "/__stream_http")
-          return stub.fetch("http://sandbox/cellar-http-stream");
+          return stub.fetch("http://sandbox/cellule-http-stream");
         if (url.pathname === "/__stream_release") {
           await stub.releaseHttpStream();
           return new Response(null, { status: 204 });

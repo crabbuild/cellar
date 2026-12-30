@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Shared business operations and HTTP normalization for both example hosts.
 use anyhow::{ensure, Result};
-use cellar::raft::hosting::RaftCellsOperator;
-use cellar::sdk::{consensus::*, Application, Invocation, Output, RaftClass, Registry};
+use cellule::raft::hosting::RaftCellsOperator;
+use cellule::sdk::{consensus::*, Application, Invocation, Output, RaftClass, Registry};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -280,7 +280,7 @@ impl CounterApi {
             })
             .map_err(|_| anyhow::anyhow!("query identity exhausted"))?;
         let mut hash = Sha256::new();
-        hash.update(b"cellar-counter-query-1\0");
+        hash.update(b"cellule-counter-query-1\0");
         hash.update(RaftCellsOperator::new(owner).identity().process.bytes());
         hash.update(sequence.to_be_bytes());
         ProposalId::new(hash.finalize()[..16].try_into()?).map_err(Into::into)
@@ -489,7 +489,7 @@ pub fn application(api: Arc<CounterApi>, class: RaftClass) -> Result<Arc<dyn App
                     .request(&request.method, &request.url, &request.headers)
                     .await;
                 Ok(Output::Http(
-                    cellar::sdk::http::Response::new(
+                    cellule::sdk::http::Response::new(
                         reply.status,
                         reply.body,
                         vec![("content-type".into(), "application/json".into())],

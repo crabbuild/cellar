@@ -1,7 +1,7 @@
 {
   "cargo_manifest": "../../Cargo.toml",
-  "package": "cellar-main",
-  "binary": "cellar-native-examples",
+  "package": "cellule",
+  "binary": "cellule-native-examples",
   "profile": "dev",
   "primary": {
     "script_name": "native-cron",

@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 // This program runs in the pinned image, across real nft/TLS interception.
 // One agent retains its authenticated TLS connection as handlers change.

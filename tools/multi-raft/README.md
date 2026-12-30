@@ -1,11 +1,11 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Raft campaign tools
 
 Check that cells in shared Raft groups keep their promises when processes, disks,
 leaders and the object store fail.
 
-[Multi-Raft design](../../docs/design/multi-raft/README.md) · [Performance tools](../perf/README.md) · [Recovery tests](../cellar-recovery-tests/README.md) · [Release gates](release/README.md)
+[Multi-Raft design](../../docs/design/multi-raft/README.md) · [Performance tools](../perf/README.md) · [Recovery tests](../cellule-recovery-tests/README.md) · [Release gates](release/README.md)
 
 ```text
  your machine                        dedicated VM (Colima)
@@ -39,8 +39,8 @@ Add `--help` to any tool for its complete list of options.
 ## Prepare the VM and the store
 
 ```sh
-colima start cellar-multi-raft --cpu 8 --memory 24 --disk 100 --activate=false
-backend=$HOME/cellar-campaigns/backend
+colima start cellule-multi-raft --cpu 8 --memory 24 --disk 100 --activate=false
+backend=$HOME/cellule-campaigns/backend
 python3 tools/multi-raft/local.py prepare --output "$backend"
 python3 tools/multi-raft/local.py probe --output "$backend"
 ```
@@ -49,7 +49,7 @@ python3 tools/multi-raft/local.py probe --output "$backend"
 | --- | --- |
 | `preflight` | Checks the size of the VM and creates nothing |
 | `prepare` | Starts RustFS on loopback, with generated credentials in a new private directory |
-| `probe` | Checks the conditional writes that Cellar needs to decide ownership |
+| `probe` | Checks the conditional writes that Cellule needs to decide ownership |
 | `stop` | Stops RustFS and keeps its data and credentials |
 
 `cell_groups.py` and `daemon.py` take this directory as `--backend`. Every other
@@ -61,12 +61,12 @@ Build from a commit, so that the image holds exactly what Git has:
 
 ```sh
 revision=$(git rev-parse HEAD)
-git archive "$revision" | docker --context colima-cellar-multi-raft build \
+git archive "$revision" | docker --context colima-cellule-multi-raft build \
   --build-arg SOURCE_REVISION="$revision" \
-  --build-arg TARGET_CACHE_ID=cellar-my-checkout-daemon \
-  -f tools/multi-raft/daemon.Dockerfile -t cellar-raft-daemon:my-checkout -
-image=$(docker --context colima-cellar-multi-raft image inspect \
-  cellar-raft-daemon:my-checkout --format '{{.Id}}')
+  --build-arg TARGET_CACHE_ID=cellule-my-checkout-daemon \
+  -f tools/multi-raft/daemon.Dockerfile -t cellule-raft-daemon:my-checkout -
+image=$(docker --context colima-cellule-multi-raft image inspect \
+  cellule-raft-daemon:my-checkout --format '{{.Id}}')
 ```
 
 | Recipe | Used by | Arguments of its own |
@@ -87,7 +87,7 @@ starts three voters inside one native process.
 
 ```sh
 python3 tools/multi-raft/cell_groups.py --suite archive \
-  --backend "$backend" --output "$HOME/cellar-campaigns/archive-1"
+  --backend "$backend" --output "$HOME/cellule-campaigns/archive-1"
 ```
 
 | Suites | What they check |
@@ -228,9 +228,9 @@ The `native-docker*` suites also need the Docker socket of the same VM, and an i
 with BusyBox that the VM already holds:
 
 ```sh
-docker --context colima-cellar-multi-raft pull busybox
-export CELLAR_DOCKER_BACKEND_SOCKET="$HOME/.colima/cellar-multi-raft/docker.sock"
-export CELLAR_DOCKER_BACKEND_IMAGE="$(docker --context colima-cellar-multi-raft \
+docker --context colima-cellule-multi-raft pull busybox
+export CELLULE_DOCKER_BACKEND_SOCKET="$HOME/.colima/cellule-multi-raft/docker.sock"
+export CELLULE_DOCKER_BACKEND_IMAGE="$(docker --context colima-cellule-multi-raft \
   image inspect busybox --format '{{.Id}}')"
 ```
 
@@ -238,7 +238,7 @@ export CELLAR_DOCKER_BACKEND_IMAGE="$(docker --context colima-cellar-multi-raft 
 
 ```sh
 python3 tools/multi-raft/daemon.py --image "$image" \
-  --backend "$backend" --output "$HOME/cellar-campaigns/daemon-1"
+  --backend "$backend" --output "$HOME/cellule-campaigns/daemon-1"
 ```
 
 | Option | What the run covers |
@@ -268,16 +268,16 @@ two cells in a group. Build the image, run the case, then collect the report:
 
 ```sh
 revision=$(git rev-parse HEAD)
-git archive "$revision" | docker --context colima-cellar-multi-raft build \
+git archive "$revision" | docker --context colima-cellule-multi-raft build \
   --build-arg SOURCE_REVISION="$revision" \
-  -f tools/multi-raft/primitive.Dockerfile -t cellar-primitives:my-checkout -
-image=$(docker --context colima-cellar-multi-raft image inspect \
-  cellar-primitives:my-checkout --format '{{.Id}}')
-report=$HOME/cellar-campaigns/primitives
+  -f tools/multi-raft/primitive.Dockerfile -t cellule-primitives:my-checkout -
+image=$(docker --context colima-cellule-multi-raft image inspect \
+  cellule-primitives:my-checkout --format '{{.Id}}')
+report=$HOME/cellule-campaigns/primitives
 python3 tools/multi-raft/primitive_runner.py run --platform docker \
   --only sql-binding-retry-mmq1 --image "$image" \
-  --colima-profile cellar-multi-raft --colima-home "$HOME/.colima" \
-  --report "$report" --private "$HOME/cellar-campaigns/private"
+  --colima-profile cellule-multi-raft --colima-home "$HOME/.colima" \
+  --report "$report" --private "$HOME/cellule-campaigns/private"
 python3 tools/multi-raft/primitive_runner.py assemble --report "$report"
 ```
 
@@ -295,7 +295,7 @@ shows the command.
 
 For CellQueue, run `python3 tools/multi-raft/cell_queue_rustfs.py` with
 `rustfs` on your path to test Fleet and Bucket separately from Raft. Each
-[restart test](../../crates/cellar/tests/support/node_cell_queue.rs) uses a
+[restart test](../../crates/cellule/tests/support/node_cell_queue.rs) uses a
 fresh store and the ten-second Fleet node lease.
 
 Fleet checks cold cell readiness with a read-only request before submitting the
@@ -320,7 +320,7 @@ or `cell-queue-javascript` target from the same source revision.
 for language in python javascript; do
   git archive HEAD | docker build --target "cell-queue-$language" \
     --build-arg SOURCE_REVISION="$(git rev-parse HEAD)" \
-    -f tools/multi-raft/primitive.Dockerfile -t "cellar-cell-queue:$language" -
+    -f tools/multi-raft/primitive.Dockerfile -t "cellule-cell-queue:$language" -
 done
 ```
 
@@ -351,13 +351,13 @@ created, and check each ID and label first. Use a disposable VM.
 | [`managed_group_drill.py`](managed_group_drill.py) | Nothing. It only checks the source side of a managed group. |
 
 ```sh
-docker --context colima-cellar-multi-raft build -f tools/multi-raft/Dockerfile \
-  --build-arg TARGET_CACHE_ID=cellar-my-checkout-drill \
-  --build-arg SOURCE_REVISION="$(git rev-parse HEAD)" -t cellar-group:my-checkout .
-image=$(docker --context colima-cellar-multi-raft image inspect \
-  cellar-group:my-checkout --format '{{.Id}}')
-python3 tools/multi-raft/group_disaster.py --context colima-cellar-multi-raft \
-  --image "$image" --mode materialized --output "$HOME/cellar-campaigns/disaster-1"
+docker --context colima-cellule-multi-raft build -f tools/multi-raft/Dockerfile \
+  --build-arg TARGET_CACHE_ID=cellule-my-checkout-drill \
+  --build-arg SOURCE_REVISION="$(git rev-parse HEAD)" -t cellule-group:my-checkout .
+image=$(docker --context colima-cellule-multi-raft image inspect \
+  cellule-group:my-checkout --format '{{.Id}}')
+python3 tools/multi-raft/group_disaster.py --context colima-cellule-multi-raft \
+  --image "$image" --mode materialized --output "$HOME/cellule-campaigns/disaster-1"
 ```
 
 Run it again with `--mode extents`. Trust a run only when `report.json` has both
@@ -365,7 +365,7 @@ Run it again with `--mode extents`. Trust a run only when `report.json` has both
 the drill signs a permanent fence for the old voters.
 
 `managed_group_transition.py` needs a second VM for the new voters, with the same image
-loaded. Name both profiles `cellar-multi-raft-<name>` and leave them empty. **It stops,
+loaded. Name both profiles `cellule-multi-raft-<name>` and leave them empty. **It stops,
 resizes and restarts both VMs**, to at most 8 CPUs and 24 GiB, and leaves them at the
 new size.
 
@@ -376,16 +376,16 @@ with their parent. Both drills use loopback, need `rustfs` on your `PATH`, and d
 their own data.
 
 ```sh
-cargo build --locked -p cellar-main --bin cellar-perf-cell-group
-python3 tools/multi-raft/facet_process.py --scratch "$HOME/cellar-campaigns"
-python3 tools/multi-raft/facet_voters.py --scratch "$HOME/cellar-campaigns" \
+cargo build --locked -p cellule --bin cellule-perf-cell-group
+python3 tools/multi-raft/facet_process.py --scratch "$HOME/cellule-campaigns"
+python3 tools/multi-raft/facet_voters.py --scratch "$HOME/cellule-campaigns" \
   --parent rust --backend node --rounds 2 --parallel 2
 ```
 
 `facet_process.py` kills native voters. `facet_voters.py` mixes Rust, Python and
 JavaScript parents and children, so it needs the toolchains of both
-[language](../../crates/cellar-python/README.md)
-[adapters](../../crates/cellar-javascript/README.md). With `--voter-image`, every voter
+[language](../../crates/cellule-python/README.md)
+[adapters](../../crates/cellule-javascript/README.md). With `--voter-image`, every voter
 runs in a container instead.
 
 ## Check the models
@@ -421,7 +421,7 @@ TLC to find the fault.
 | --- | --- |
 | Name an image by its `sha256:` ID | A tag can move between two runs |
 | Commit your changes, then build | Each image embeds digests of its sources. The tools compare them with your checkout. |
-| Use a VM named `cellar-multi-raft` or `cellar-multi-raft-<name>`, and nothing else in it | Other work changes timing, and the tools refuse other names |
+| Use a VM named `cellule-multi-raft` or `cellule-multi-raft-<name>`, and nothing else in it | Other work changes timing, and the tools refuse other names |
 | Use a new output directory for each run | A failed run is evidence too. Never edit or reuse it. |
 | Never count a `development` or `--probe` run as evidence | Nothing limits a native process to the resources of a node |
 | Keep `--private`, `config/`, `rustfs.env` and signing keys to yourself | They hold generated credentials, and a key can sign fences |
@@ -436,10 +436,10 @@ the [clean-up commands](../perf/README.md#clean-up):
 
 | Tool | Label | Also remove |
 | --- | --- | --- |
-| `local.py` | `cellar.multi-raft.run=<owner>`, from `environment.json` | The backend directory |
-| `daemon.py` | `io.cellar.daemon.run=<run>` and `io.cellar.daemon.artifact=<run>` | `/tmp/cellar-daemon-<run>` in the VM |
-| Disaster drills | `io.cellar.dr.run=<run id>` | Nothing |
-| `primitive_runner.py` and the probes | None left. They remove their containers. | Volumes that start with `cprim-`, and `~/cellar-primitive` in the VM |
+| `local.py` | `cellule.multi-raft.run=<owner>`, from `environment.json` | The backend directory |
+| `daemon.py` | `io.cellule.daemon.run=<run>` and `io.cellule.daemon.artifact=<run>` | `/tmp/cellule-daemon-<run>` in the VM |
+| Disaster drills | `io.cellule.dr.run=<run id>` | Nothing |
+| `primitive_runner.py` and the probes | None left. They remove their containers. | Volumes that start with `cprim-`, and `~/cellule-primitive` in the VM |
 
 The other Python files here are modules of these tools. The
 [unit tests](test_cell_groups.py) beside them need no VM:

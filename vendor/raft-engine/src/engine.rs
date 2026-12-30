@@ -172,7 +172,7 @@ where
                 }
                 perf_context!(log_write_duration).observe_since(now);
                 if sync {
-                    // Cellar patch: none of the grouped writers may succeed
+                    // Cellule patch: none of the grouped writers may succeed
                     // after a failed sync. The host permanently quarantines
                     // this engine before admitting another write.
                     if let Err(error) = self.pipe_log.sync(LogQueue::Append) {

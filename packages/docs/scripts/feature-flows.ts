@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 import type { Flow } from "../content/diagrams.ts";
 import { picture } from "./system-map.ts";
 import { stamp, paper, lightEndpoints, tracePaint } from "./diagram-art.ts";

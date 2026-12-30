@@ -1,6 +1,6 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-// The same module runs on workerd and through Cellar's Workers facade.
+// The same module runs on workerd and through Cellule's Workers facade.
 import { DurableObject } from "cloudflare:workers";
 
 export class Counter extends DurableObject {

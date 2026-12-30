@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Native counter
 
@@ -8,7 +8,7 @@ A complete application in one file: a cell, its routes, its assets and its own
 ## Run it
 
 ```sh
-cargo run -p cellar-main --bin cellar --locked -- \
+cargo run -p cellule --bin cellule --locked -- \
   dev examples/native-counter/project.json
 ```
 
@@ -27,7 +27,7 @@ curl -sS http://127.0.0.1:9876/counters/beta
 
 # The page is a packaged asset.
 curl -sS http://127.0.0.1:9876/ | grep '<h1>'
-# <h1>Native Cellar counter</h1>
+# <h1>Native Cellule counter</h1>
 ```
 
 Stop the server with Ctrl-C, start it again, and read `alpha`: the count is still
@@ -46,7 +46,7 @@ fn main() -> Result<()> {
 }
 ```
 
-`NativeDaemon` is this file's name for `cellar::sdk::Host`.
+`NativeDaemon` is this file's name for `cellule::sdk::Host`.
 
 ## How it works
 
@@ -69,7 +69,7 @@ executable, a node can finish old requests while new ones use the new code.
 | Your own package | Rename the script, the class and the binding, in `main.rs` and in the project file. |
 | Retries | A POST has no command ID, so retrying a lost reply can count twice. [Save a receipt](../../docs/06-storage-transactions.md#make-a-command-safe-to-retry) with the change. |
 | Access | Anyone who knows a name can change its count. See [multi-tenant accounts](../multi-tenant/README.md). |
-| Release | Set `"profile": "release"`, then run `cellar build` with `--output counter-package`. |
+| Release | Set `"profile": "release"`, then run `cellule build` with `--output counter-package`. |
 
 Next: the [quickstart](../../docs/02-quickstart.md), then
 [packaging and deployment](../../docs/12-packaging-deployment.md).

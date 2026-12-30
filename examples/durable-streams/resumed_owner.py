@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Resume a SIGSTOPed source after a successor claims and settles its obligation."""
 import argparse
@@ -108,7 +108,7 @@ def audit_evidence(path, complete=True):
             startup += 1
         elif event == "network_store_started":
             require(store is None and pids is None and row["backend"] == "s3" and row["image_id"].startswith("sha256:")
-                    and row["container"].startswith("cellar-stream-store-"), "invalid private store")
+                    and row["container"].startswith("cellule-stream-store-"), "invalid private store")
             store = row
         elif event == "resumed_fleet_started":
             require(pids is None and set(row["pids"]) == {"destination", "producer", "consumer"}
@@ -312,4 +312,4 @@ if __name__ == "__main__":
     if args.audit:
         print(json.dumps(audit_evidence(args.audit.resolve())), flush=True)
     else:
-        exercise(args.binary.resolve(), (args.output or Path(tempfile.mkdtemp(prefix="cellar-resumed-owner-parent-")) / "evidence").resolve(), args.rustfs_image)
+        exercise(args.binary.resolve(), (args.output or Path(tempfile.mkdtemp(prefix="cellule-resumed-owner-parent-")) / "evidence").resolve(), args.rustfs_image)

@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 export class Entity {
   constructor(ctx, env) {
@@ -7,7 +7,7 @@ export class Entity {
   }
   async fetch(request) {
     let state;
-    const primitive = request.headers.get("x-cellar-primitive");
+    const primitive = request.headers.get("x-cellule-primitive");
     if (primitive === "sql" || primitive === "sql-init") {
       const sql = this.storage.sql;
       if (request.method === "POST") {
@@ -37,11 +37,11 @@ export class Entity {
     } else return new Response(null, {status:405});
     const result = {writes: state.writes, payload_bytes: new TextEncoder().encode(state.payload).length, node: this.node};
     if (primitive !== null) result.primitive = "sql";
-    if (request.headers.get("x-cellar-verify-payload") === "sha256") {
+    if (request.headers.get("x-cellule-verify-payload") === "sha256") {
       const digest = await crypto.subtle.digest("SHA-256",new TextEncoder().encode(state.payload));
       result.payload_sha256 = Array.from(new Uint8Array(digest), x => x.toString(16).padStart(2,"0")).join("");
     }
-    return Response.json(result, {headers: {"x-cellar-owner":this.node}});
+    return Response.json(result, {headers: {"x-cellule-owner":this.node}});
   }
 }
 export default {

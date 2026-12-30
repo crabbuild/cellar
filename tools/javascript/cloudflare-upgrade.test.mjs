@@ -1,10 +1,10 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { encodeStreamResponse } from "../../packages/cellar-cloudflare/output.js";
-import { installSocketGlobals } from "../../packages/cellar-cloudflare/websocket-pair.js";
-import { forwardedWebSocket } from "../../packages/cellar-cloudflare/websocket-forward.js";
+import { encodeStreamResponse } from "../../packages/cellule-cloudflare/output.js";
+import { installSocketGlobals } from "../../packages/cellule-cloudflare/websocket-pair.js";
+import { forwardedWebSocket } from "../../packages/cellule-cloudflare/websocket-forward.js";
 
 let activeOwner;
 installSocketGlobals(() => activeOwner);

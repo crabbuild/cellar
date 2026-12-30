@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Prove prerequisite refusal before Python source or its Rust host can run.
 
@@ -23,7 +23,7 @@ import native_prerequisites
 
 RUST = r'''
 use anyhow::{Context as _, Result, ensure};
-use cellar_python::{Options, PythonRuntime, Source};
+use cellule_python::{Options, PythonRuntime, Source};
 use std::{path::Path, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 fn main() -> Result<()> {
     let marker = std::env::args().nth(1).context("fixture marker argument")?;
@@ -69,15 +69,15 @@ def main():
     manifest = output / "Cargo.toml"
     manifest.write_text('''[workspace]
 [package]
-name = "cellar-python-prerequisite-fixture"
+name = "cellule-python-prerequisite-fixture"
 version = "0.0.0"
 edition = "2021"
 [[bin]]
-name = "cellar-python-prerequisite-fixture"
+name = "cellule-python-prerequisite-fixture"
 path = "main.rs"
 [dependencies]
 anyhow = "1"
-cellar-python = { path = ''' + json.dumps(str(repository / "crates/cellar-python")) + ''', features = ["embed"] }
+cellule-python = { path = ''' + json.dumps(str(repository / "crates/cellule-python")) + ''', features = ["embed"] }
 [profile.dev.package.sha2]
 opt-level = 3
 [profile.dev.package.rsa]
@@ -87,10 +87,10 @@ opt-level = 3
     subprocess.run(["cargo", "metadata", "--offline", "--manifest-path", str(manifest), "--format-version", "1"],
                    stdout=subprocess.DEVNULL, check=True)
     packages = lambda lock: {(p["name"], p["version"], p.get("source")) for p in tomllib.loads(lock.read_text())["package"]}
-    if packages(output / "Cargo.lock") - packages(repository / "Cargo.lock") != {("cellar-python-prerequisite-fixture", "0.0.0", None)}:
+    if packages(output / "Cargo.lock") - packages(repository / "Cargo.lock") != {("cellule-python-prerequisite-fixture", "0.0.0", None)}:
         raise ValueError("Prerequisite fixture changed locked dependencies")
     c_source = output / "extra.c"
-    c_source.write_text("int cellar_extra_prerequisite(void) { return 7; }\n")
+    c_source.write_text("int cellule_extra_prerequisite(void) { return 7; }\n")
     extra = output / ("extra.dylib" if sys.platform == "darwin" else "extra.so")
     subprocess.run(["cc", "-dynamiclib" if sys.platform == "darwin" else "-shared", "-fPIC", str(c_source), "-o", str(extra)], check=True)
     inventory = copy.deepcopy(original)
@@ -119,10 +119,10 @@ opt-level = 3
         file.write_text(json.dumps(value, sort_keys=True, indent=2) + "\n")
         with (output / (name + "-build.log")).open("w") as log:
             subprocess.run(["cargo", "rustc", "--locked", "--manifest-path", str(manifest), "--target-dir", str(target_dir),
-                            "--bin", "cellar-python-prerequisite-fixture", "--", *linker],
-                           env=dict(environment, CELLAR_PYTHON_INVENTORY=str(file)), stdout=log, stderr=subprocess.STDOUT, check=True)
+                            "--bin", "cellule-python-prerequisite-fixture", "--", *linker],
+                           env=dict(environment, CELLULE_PYTHON_INVENTORY=str(file)), stdout=log, stderr=subprocess.STDOUT, check=True)
         executable = output / name
-        shutil.copy2(binaries / "debug/cellar-python-prerequisite-fixture", executable)
+        shutil.copy2(binaries / "debug/cellule-python-prerequisite-fixture", executable)
         return executable
 
     def run(executable, refuse):

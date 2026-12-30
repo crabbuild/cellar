@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import type { Page } from "@playwright/test"
 import { expect, test } from "./fixtures"
@@ -173,13 +173,13 @@ async function setup(
           inflight_dispatches: "2",
           counters: [
             {
-              name: "cellar_event_appended_records_total",
+              name: "cellule_event_appended_records_total",
               value: "18446744073709551615",
             },
           ],
           histograms: [
             {
-              name: "cellar_event_ack_duration_seconds",
+              name: "cellule_event_ack_duration_seconds",
               count: "5",
               sum_ms: "42",
               buckets: [
@@ -404,7 +404,7 @@ test("outbox retry pins the inspected revision and can reconcile an unknown resu
   ).toBeVisible()
   await expect(page.getByRole("button", { name: "Retry lane" })).toBeVisible()
   await page.screenshot({
-    path: "../../.cellar/event-console-outbox.png",
+    path: "../../.cellule/event-console-outbox.png",
     fullPage: true,
   })
   await page.getByRole("button", { name: "Retry lane" }).click()
@@ -500,7 +500,7 @@ test("subscription reset validates exact offsets and pins generation", async ({
     page.getByRole("combobox", { name: "Manage projection" })
   ).toBeVisible()
   await page.screenshot({
-    path: "../../.cellar/event-console-subscriptions.png",
+    path: "../../.cellule/event-console-subscriptions.png",
     fullPage: true,
   })
   await page.getByRole("combobox", { name: "Manage projection" }).click()
@@ -577,7 +577,7 @@ test("outbox pages stay bounded and mobile layouts do not overflow", async ({
   ).toBeTruthy()
   await expect(page.getByRole("button", { name: "Retry lane" })).toBeVisible()
   await page.screenshot({
-    path: "../../.cellar/event-console-mobile.png",
+    path: "../../.cellule/event-console-mobile.png",
     fullPage: true,
   })
   const overflow = await page.evaluate(
@@ -601,7 +601,7 @@ test("stream workspace remains usable in dark mode on narrow screens", async ({
     await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)
   ).toBeFalsy()
   await page.screenshot({
-    path: "../../.cellar/event-console-dark-mobile.png",
+    path: "../../.cellule/event-console-dark-mobile.png",
     fullPage: true,
   })
 })

@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Invoke Linux from a real component with no WASI or ambient network imports.
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::linux_sandbox::{Client, Command, Request};
-use cellar_container::unkernel::component::{Commands, LinuxCommands};
+use cellule::sdk::linux_sandbox::{Client, Command, Request};
+use cellule_container::unkernel::component::{Commands, LinuxCommands};
 use wasmtime::{
     component::{Component, HasSelf, Linker},
     Engine, Store,
@@ -16,7 +16,7 @@ async fn main() -> Result<()> {
         .nth(1)
         .context("expected endpoint")?
         .parse()?;
-    let client = Client::new(url, Some(&std::env::var("CELLAR_SANDBOX_TOKEN")?))?;
+    let client = Client::new(url, Some(&std::env::var("CELLULE_SANDBOX_TOKEN")?))?;
     let name = "component".to_owned();
     let head = client
         .execute(&Request {

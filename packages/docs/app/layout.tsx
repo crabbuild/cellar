@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 import Link from "next/link";
 import { RootProvider } from "fumadocs-ui/provider/next";
 import type { Metadata } from "next";
@@ -17,12 +17,12 @@ import "./controls.css";
 export const metadata: Metadata = {
   metadataBase: new URL(origin),
   title: {
-    default: "Cellar — Build apps with stateful cells",
-    template: "%s · Cellar",
+    default: "Cellule — Build apps with stateful cells",
+    template: "%s · Cellule",
   },
   description:
-    "Build stateful applications in Rust, Python, TypeScript or JavaScript. Cellar routes requests to named cells, each with its own SQLite database.",
-  icons: { icon: "/cellar.svg" },
+    "Build stateful applications in Rust, Python, TypeScript or JavaScript. Cellule routes requests to named cells, each with its own SQLite database.",
+  icons: { icon: "/cellule.svg" },
 };
 export default function Layout({ children }: { children: React.ReactNode }) {
   return (
@@ -41,7 +41,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
           </LanguageProvider>
           <footer className="site-footer">
             <span>
-              Cellar <span aria-hidden> / </span> Apache 2.0
+              Cellule <span aria-hidden> / </span> Apache 2.0
             </span>
             <div>
               <Link prefetch={false} href="/docs/contribute/">

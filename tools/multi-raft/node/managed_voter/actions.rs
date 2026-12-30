@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Bounded authenticated process protocol. Wire IDs never replace SDK proofs.
 use super::*;
@@ -8,12 +8,12 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use cellar::fleet::management::{
+use cellule::fleet::management::{
     RaftFleetNodeCapacity, RaftFleetTransitionActivationRequest,
     RaftFleetTransitionChildSetupRequest, RaftFleetTransitionSealRequest,
     RaftFleetTransitionSourceSealRequest,
 };
-use cellar::raft::hosting::{
+use cellule::raft::hosting::{
     fleet_capacity_profile_digest, FleetRecoveryAttachRequest, RaftCellsOperator, RaftPeerNode,
 };
 use subtle::ConstantTimeEq;
@@ -160,9 +160,9 @@ async fn control(
         );
     }
     let target = [
-        ("x-cellar-node", hex::encode(state.config.node)),
-        ("x-cellar-disk", hex::encode(state.config.disk)),
-        ("x-cellar-process", hex::encode(state.config.process)),
+        ("x-cellule-node", hex::encode(state.config.node)),
+        ("x-cellule-disk", hex::encode(state.config.disk)),
+        ("x-cellule-process", hex::encode(state.config.process)),
     ];
     if target
         .iter()

@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Background work
 
@@ -7,7 +7,7 @@ Answer the client first, then finish a short task in the same cell.
 ## Run it
 
 ```sh
-cargo run -p cellar-main --bin cellar --locked -- \
+cargo run -p cellule --bin cellule --locked -- \
   dev examples/async/project.json
 ```
 
@@ -33,7 +33,7 @@ curl -sS http://127.0.0.1:9876/async/demo
 ```rust
 let background = context.clone();
 context.wait_until(async move {
-    cellar::asyncrt::sleep(Duration::from_millis(100)).await;
+    cellule::asyncrt::sleep(Duration::from_millis(100)).await;
     let storage = background.storage()?;
     let count = storage
         .get_json("completed")?

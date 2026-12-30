@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 """Freeze measurements on one fresh EC2 guest before starting its counter service."""
 import argparse
 import hashlib

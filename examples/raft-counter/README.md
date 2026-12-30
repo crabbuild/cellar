@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Raft counter
 
@@ -9,7 +9,7 @@ write from another.
 
 ```text
                 node 1        node 2        node 3
- Cellar HTTP    :9901         :9902         :9903
+ Cellule HTTP    :9901         :9902         :9903
  Axum           :9911         :9912         :9913
                   |             |             |
                   +--- one group, three voters ---+
@@ -19,7 +19,7 @@ write from another.
 The example shows how to:
 
 - declare a `RaftClass` with one command and one query
-- send a command to any node, and let Cellar forward it to the group's leader
+- send a command to any node, and let Cellule forward it to the group's leader
 - retry a command without applying it twice
 - pick a consistency level for each read
 
@@ -31,14 +31,14 @@ API, not to judge availability or speed.
 You need the Rust toolchain, OpenSSL, curl and jq. From the repository root:
 
 ```sh
-mkdir -p examples/.cellar/raft-counter
-openssl rand -hex 32 > examples/.cellar/raft-counter/http-token
-cargo run -p cellar-main --bin cellar-raft-counter --locked -- \
-  examples/.cellar/raft-counter \
-  crates/cellar/transport/tcp/fixtures/ca.der \
-  crates/cellar/transport/tcp/fixtures/server.der \
-  crates/cellar/transport/tcp/fixtures/key.der \
-  examples/.cellar/raft-counter/http-token
+mkdir -p examples/.cellule/raft-counter
+openssl rand -hex 32 > examples/.cellule/raft-counter/http-token
+cargo run -p cellule --bin cellule-raft-counter --locked -- \
+  examples/.cellule/raft-counter \
+  crates/cellule/transport/tcp/fixtures/ca.der \
+  crates/cellule/transport/tcp/fixtures/server.der \
+  crates/cellule/transport/tcp/fixtures/key.der \
+  examples/.cellule/raft-counter/http-token
 ```
 
 Wait for the line that starts with `Raft counter: native ports 9901`. The TLS files
@@ -49,7 +49,7 @@ and the signing keys are public development values. Never use them elsewhere.
 Add 7 through node 1, then read that version from node 2:
 
 ```sh
-token=$(cat examples/.cellar/raft-counter/http-token)
+token=$(cat examples/.cellule/raft-counter/http-token)
 command_id="$(openssl rand -hex 16):1"
 retry_until_ms=$(python3 -c 'import time; print(int(time.time() * 1000) + 60000)')
 add() {
@@ -135,7 +135,7 @@ when `catalog.sqlite` is missing but the replica directories remain.
 The drill checks all of this, including a restart, in a new directory:
 
 ```sh
-cargo build -p cellar-main --bin cellar-raft-counter --locked
-python3 examples/raft-counter/smoke.py target/debug/cellar-raft-counter \
-  examples/.cellar/raft-counter-drill
+cargo build -p cellule --bin cellule-raft-counter --locked
+python3 examples/raft-counter/smoke.py target/debug/cellule-raft-counter \
+  examples/.cellule/raft-counter-drill
 ```

@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 // The routes, tables, statements and transactions of `cell_primitives.rs`.
 import {WorkflowEntrypoint} from "cloudflare:workers";
@@ -32,7 +32,7 @@ export class Entity {
       });
     } else state = (await this.storage.get("state")) ?? {writes: 0, payload: ""};
     const result = {writes: state.writes, payload_bytes: new TextEncoder().encode(state.payload).length, node: this.node};
-    return Response.json(result, {headers: {"x-cellar-owner": this.node}});
+    return Response.json(result, {headers: {"x-cellule-owner": this.node}});
   }
 }
 

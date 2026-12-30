@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 # Cross-build a static guest interpreter. No JIT, AOT or host code loading.
 set -euo pipefail
 dest=${1:?usage: build_iwasm.sh NEW_DIRECTORY}

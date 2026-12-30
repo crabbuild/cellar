@@ -1,8 +1,8 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Examples
 
-Runnable applications that each teach one part of Cellar. Begin with the
+Runnable applications that each teach one part of Cellule. Begin with the
 [counter](counter/README.md), then pick a topic below.
 
 ## Run an example
@@ -11,11 +11,11 @@ You need [rustup](https://rustup.rs), native C/C++ build tools and curl. The che
 pins its own Rust toolchain. From the repository root, name a project file:
 
 ```sh
-cargo run -p cellar-main --bin cellar --locked -- \
+cargo run -p cellule --bin cellule --locked -- \
   dev examples/counter/project.json
 ```
 
-The first build compiles Cellar itself, so it takes a while. When the command prints
+The first build compiles Cellule itself, so it takes a while. When the command prints
 `ready`, call the example from a second terminal:
 
 ```sh
@@ -30,7 +30,7 @@ curl -sS -X POST http://127.0.0.1:9876/counters/alpha
 | `--no-watch` | Stops `dev` from rebuilding when you edit the source |
 | `--clean` | Deletes this example's local state, then starts |
 
-Press Ctrl-C to stop. State lives in `.cellar/` beside the project file, so it survives
+Press Ctrl-C to stop. State lives in `.cellule/` beside the project file, so it survives
 a restart. Local variables go in a `.dev.vars` file in the same place. Git ignores both.
 The [CLI reference](../docs/23-cli-reference.md#develop-and-supervise) has every option.
 
@@ -84,7 +84,7 @@ command, which their README gives. Most accept every caller, to stay short, so r
 | [webapi](webapi/README.md) | URLs, headers and an ordinary Rust crate |
 | [body](body/README.md) | Collecting a body under a limit, or streaming it |
 | [static-assets](static-assets/README.md) | Packaged files, and which requests your code sees first |
-| [axum-counter](axum-counter/README.md) | Axum handlers and OpenAPI, on Cellar's HTTP server or your own |
+| [axum-counter](axum-counter/README.md) | Axum handlers and OpenAPI, on Cellule's HTTP server or your own |
 
 ## Composition
 
@@ -163,6 +163,6 @@ The small Rust examples share one executable, so most of them have no `main`:
 To test one, this script sends its requests, restarts it and checks its state:
 
 ```sh
-cargo build -p cellar-main --bin cellar --locked
-python3 examples/focused_smoke.py --cellar target/debug/cellar --example counter
+cargo build -p cellule --bin cellule --locked
+python3 examples/focused_smoke.py --cellule target/debug/cellule --example counter
 ```

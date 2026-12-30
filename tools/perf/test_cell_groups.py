@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Campaign contracts; synthetic fixtures never count as measured release runs."""
 import copy
@@ -17,7 +17,7 @@ import test_raft_run as existing
 OWNER = 'a' * 24
 IDENTITY = 'b' * 64
 CAMPAIGN = '3c8c75d1-cb6f-448c-a7ec-2fb4e095930b'
-CONTEXT = 'colima-cellar-multi-raft-cg14'
+CONTEXT = 'colima-cellule-multi-raft-cg14'
 ENGINE = 'test-engine-identity'
 
 
@@ -73,8 +73,8 @@ class Ownership(unittest.TestCase):
         return OwnedRun(fake.engine(), root, OWNER, CAMPAIGN)
 
     def launch(self, owned):
-        name = 'cellar-mr14-' + OWNER + '-node1'
-        owned('run', '-d', '--name', name, '--label', 'io.cellar.mr14.run=' + OWNER,
+        name = 'cellule-mr14-' + OWNER + '-node1'
+        owned('run', '-d', '--name', name, '--label', 'io.cellule.mr14.run=' + OWNER,
               'sha256:' + 'c' * 64)
         return name
 
@@ -118,7 +118,7 @@ class Ownership(unittest.TestCase):
             owned = self.owned(root, fake)
             self.launch(owned)
             state = read_json(root / 'resources.json')
-            state['containers']['cellar-mr14-' + OWNER + '-node2'] = {'id': 'd' * 64}
+            state['containers']['cellule-mr14-' + OWNER + '-node2'] = {'id': 'd' * 64}
             save(root / 'resources.json', state)
             fake.calls.clear()
             with self.assertRaises(ValueError):
@@ -143,7 +143,7 @@ class Ownership(unittest.TestCase):
             for extra in [('-v', '/unowned:/data'), ('-v', 'someone-elses-volume:/data'),
                           ('--mount', 'type=bind,src=/unowned,dst=/data'), ('--network', 'someone-elses-network')]:
                 with self.subTest(extra=extra), self.assertRaises(ValueError):
-                    owned('run', '--rm', '--label', 'io.cellar.mr14.run=' + OWNER,
+                    owned('run', '--rm', '--label', 'io.cellule.mr14.run=' + OWNER,
                           *extra, 'sha256:' + 'c' * 64)
             self.assertTrue(all(call[0] == 'info' for call in fake.calls))
 
@@ -166,23 +166,23 @@ class Ownership(unittest.TestCase):
     def test_existing_foreign_volume_cannot_be_adopted_or_mounted(self):
         with tempfile.TemporaryDirectory() as temporary:
             fake = FakeEngine()
-            name = 'cellar-mr14-' + OWNER + '-node1'
+            name = 'cellule-mr14-' + OWNER + '-node1'
             def invoke(*args):
                 if args[:2] == ('volume', 'create'):
                     return name
                 if args[:2] == ('volume', 'inspect'):
                     return json.dumps([{'Name': name, 'Driver': 'local', 'Options': None,
-                                        'Labels': {'io.cellar.mr14.run': 'foreign'}}])
+                                        'Labels': {'io.cellule.mr14.run': 'foreign'}}])
                 return fake.invoke(*args)
             owned = OwnedRun(Engine(CONTEXT, ENGINE, invoke), Path(temporary).resolve(), OWNER, CAMPAIGN)
             with self.assertRaisesRegex(ValueError, 'foreign'):
-                owned('volume', 'create', '--label', 'io.cellar.mr14.run=' + OWNER, name)
+                owned('volume', 'create', '--label', 'io.cellule.mr14.run=' + OWNER, name)
             self.assertEqual(owned.state['volumes'], [])
             with self.assertRaises(ValueError):
-                owned('run', '--rm', '--label', 'io.cellar.mr14.run=' + OWNER, '-v', name + ':/data', 'image')
+                owned('run', '--rm', '--label', 'io.cellule.mr14.run=' + OWNER, '-v', name + ':/data', 'image')
 
     def test_default_context_is_refused_before_external_call(self):
-        for context in ('default', '', 'colima', 'colima-cellar-multi-raft; rm'):
+        for context in ('default', '', 'colima', 'colima-cellule-multi-raft; rm'):
             invoke = Mock()
             with self.subTest(context=context), self.assertRaises(ValueError):
                 Engine(context, ENGINE, invoke)
@@ -237,7 +237,7 @@ class Evidence(existing.IndependentReport, existing.Freshness):
         save(workload / 'replicas.json', replicas)
         for name in ('resources.jsonl', 'probe-timings.jsonl'):
             (workload / name).write_text('{}\n')
-        prefix = 'cellar-mr14-' + plan['owner']
+        prefix = 'cellule-mr14-' + plan['owner']
         containers = {prefix + '-' + suffix: {'id': f'{i:064x}'} for i, suffix in enumerate(
             ['node1', 'node2', 'node3', 'store', 'config-copy'], 1)}
         from cell_group_observations import CLOSE
@@ -269,7 +269,7 @@ class Evidence(existing.IndependentReport, existing.Freshness):
         volumes, raw_disks = {}, []
         for n, name in enumerate(list(containers)[:-1]):
             volumes[name] = {'volume': name, 'device': f'/dev/loop{n}', 'uuid': 'u', 'backing': '/owned/' + name + '.img', 'bytes': 1024**3, 'available_bytes': 1024**3}
-            raw_disks.append({'volume': {'Name': name, 'Labels': {'io.cellar.mr14.run': plan['owner']},
+            raw_disks.append({'volume': {'Name': name, 'Labels': {'io.cellule.mr14.run': plan['owner']},
                 'Options': {'type': 'ext4', 'device': f'/dev/loop{n}', 'o': 'rw,nodiscard'}},
                 'uuid': 'u', 'device_bytes': 1024**3, 'loop_binding': {'loopdevices': [
                     {'name': f'/dev/loop{n}', 'back-file': '/owned/' + name + '.img'}]}})
@@ -360,7 +360,7 @@ class Evidence(existing.IndependentReport, existing.Freshness):
                 elif fault == 'device':
                     rows[0]['volume']['Options']['device'] = '/dev/loop999'
                 else:
-                    rows[0]['volume']['Labels']['io.cellar.mr14.run'] = 'foreign'
+                    rows[0]['volume']['Labels']['io.cellule.mr14.run'] = 'foreign'
                 save(directory / 'disk-verification.json', rows)
                 with self.subTest(fault=fault), self.assertRaises(ValueError):
                     verify_evidence(directory, owner, policy, 3)
@@ -469,7 +469,7 @@ class Profiles(unittest.TestCase):
                         campaign.config(path)
                 for key, value in [('source_revision', 'b' * 40), ('context', 'default'),
                                    ('profiles_sha256', 'b' * 64), ('port_base', True),
-                                   ('image', 'cellar:latest'), ('rustfs_image', 'rustfs:latest'),
+                                   ('image', 'cellule:latest'), ('rustfs_image', 'rustfs:latest'),
                                    ('data_root', '/'), ('profiles_file', 'relative.json')]:
                     save(path, {**settings, key: value})
                     with self.subTest(key=key), self.assertRaises(ValueError):

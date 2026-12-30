@@ -1,10 +1,10 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Fleet counter counterpart to tools/perf/cells.rs; configuration comes from main."""
 import json
 import hashlib
 import sys
-from cellar import Response
+from cellule import Response
 
 print(json.dumps({"event": "embedded_python_started", "version": sys.version,
                   "free_threaded": "t" in sys.abiflags,
@@ -38,11 +38,11 @@ class Entity:
         payload = state["payload"].encode("utf-8")
         result = {"writes": state["writes"], "payload_bytes": len(payload), "node": NODE}
         if request.method == "GET" and any(
-                key.lower() == "x-cellar-verify-payload" and value == "sha256"
+                key.lower() == "x-cellule-verify-payload" and value == "sha256"
                 for key, value in request.headers):
             # Hash the recovered bytes, never a stored or caller-supplied digest.
             # Only recovery audits request this extra work.
             result["payload_sha256"] = hashlib.sha256(payload).hexdigest()
         response = Response.json(result)
-        response.headers.append(("x-cellar-owner", NODE))
+        response.headers.append(("x-cellule-owner", NODE))
         return response

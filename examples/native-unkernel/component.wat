@@ -1,4 +1,4 @@
-;; Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+;; Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 (component
   (import "execute" (func $execute (param "argv" (list string))
     (result (result (tuple s64 (list u8) (list u8)) (error string)))))

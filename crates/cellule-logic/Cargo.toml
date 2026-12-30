@@ -1,0 +1,21 @@
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
+
+# Modified for Cellule from Celld.
+[package]
+repository = "https://github.com/crabbuild/cellar"
+name = "cellule-logic"
+version = "0.5.0"
+edition = "2021"
+rust-version = "1.94.1"
+license = "Apache-2.0"
+readme = "README.crates.io.md"
+description = "Pure decision core and state transitions for Cellule durable cells"
+
+# Pure decision core: no async, I/O, clocks, randomness, locks, or dependencies.
+[lib]
+path = "lib.rs"
+test = false
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+check-cfg = ["cfg(cellule_internal_tests)"]

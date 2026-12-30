@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Recover a proven unacknowledged consumer effect after losing its local disk."""
 import argparse
@@ -233,4 +233,4 @@ if __name__=="__main__":
     parser.add_argument("--trace",action="store_true",help="Capture selected lease/recovery diagnostics in the isolated fixture")
     args=parser.parse_args()
     if args.audit:print(json.dumps(audit_evidence(args.audit.resolve())),flush=True)
-    else:exercise(args.binary.resolve(),(args.output or Path(tempfile.mkdtemp(prefix="cellar-consumer-recovery-parent-"))/"evidence").resolve(),args.rustfs_image,args.restart_followers,args.witness_data,args.trace)
+    else:exercise(args.binary.resolve(),(args.output or Path(tempfile.mkdtemp(prefix="cellule-consumer-recovery-parent-"))/"evidence").resolve(),args.rustfs_image,args.restart_followers,args.witness_data,args.trace)

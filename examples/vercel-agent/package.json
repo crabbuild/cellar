@@ -1,11 +1,11 @@
 {
-  "name": "cellar-vercel-agent-example",
+  "name": "cellule-vercel-agent-example",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "dependencies": {
     "@ai-sdk/openai": "4.0.101",
-    "@cellar/sdk": "file:../../packages/cellar-sdk",
+    "@cellule/sdk": "file:../../packages/cellule-sdk",
     "ai": "7.0.152",
     "zod": "4.6.7"
   },

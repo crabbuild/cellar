@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Exercise the actual remote helper locally; no Vercel VM/account is used."""
 import base64
@@ -11,7 +11,7 @@ import tempfile
 import time
 import unittest
 
-HELPER = Path(__file__).resolve().parents[3] / "crates/cellar-container/vercel/helper.py"
+HELPER = Path(__file__).resolve().parents[3] / "crates/cellule-container/vercel/helper.py"
 
 
 def run(request):
@@ -41,10 +41,10 @@ class HelperTests(unittest.TestCase):
     def test_binary_commands_keep_channels_child_exit_cwd_and_env(self):
         with tempfile.TemporaryDirectory() as directory:
             directory = str(Path(directory).resolve())
-            code = "import os,sys; assert os.getcwd()==sys.argv[1]; assert os.environ['CELLAR_TEST']=='exact'; sys.stdout.buffer.write(bytes([0,255,42])); sys.stderr.buffer.write(bytes([254,128])); sys.exit(7)"
+            code = "import os,sys; assert os.getcwd()==sys.argv[1]; assert os.environ['CELLULE_TEST']=='exact'; sys.stdout.buffer.write(bytes([0,255,42])); sys.stderr.buffer.write(bytes([254,128])); sys.exit(7)"
             status, frames = run({"operation": "exec", "max_bytes": 5, "deadline_ms": 2000,
                                   "options": {"cmd": [sys.executable, "-I", "-c", code, directory],
-                                              "env": {"CELLAR_TEST": "exact"}, "cwd": directory}})
+                                              "env": {"CELLULE_TEST": "exact"}, "cwd": directory}})
             self.assertEqual(status, 0)
             channels = {"stdout": b"", "stderr": b""}
             for frame in frames[:-1]:

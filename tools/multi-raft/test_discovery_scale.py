@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import contextlib
 import io
@@ -98,4 +98,4 @@ class DiscoveryScaleTests(unittest.TestCase):
         failed = subprocess.CompletedProcess([], 1, results(scale.LIBRARY))
         with patch("subprocess.run", return_value=failed), contextlib.redirect_stdout(io.StringIO()), \
                 self.assertRaises(subprocess.CalledProcessError):
-            scale.run(("cellar-main", "--lib"), scale.LIBRARY)
+            scale.run(("cellule", "--lib"), scale.LIBRARY)

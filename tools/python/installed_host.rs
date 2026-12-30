@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Caller-owned installed-host processes and complete shutdown assertions.
 //! Filesystem, timing and process control are outside node execution domains.
@@ -43,17 +43,17 @@ impl InstalledHost {
                 "--internal-listen",
                 "127.0.0.1:0",
             ])
-            .env("CELLAR_NATIVE_FLEET", "1")
-            .env("CELLAR_INTERNAL_DEV_STORE", store)
-            .env("CELLAR_BUCKET", "cellar-dev")
-            .env("CELLAR_NODE", name)
-            .env("CELLAR_TEST_DATA_DIR", work.join(format!("{name}-node")))
-            .env("CELLAR_TOKIO_THREADS", "2")
-            .env("CELLAR_PLACEMENT_WEIGHT", "1")
-            .env("CELLAR_REBALANCE_INTERVAL_MS", "0")
-            .env("CELLAR_DURABILITY", "bucket")
-            .env("CELLAR_SHUTDOWN_TOTAL_MS", "8000")
-            .env("CELLAR_SHUTDOWN_REPORT_JSON", "1")
+            .env("CELLULE_NATIVE_FLEET", "1")
+            .env("CELLULE_INTERNAL_DEV_STORE", store)
+            .env("CELLULE_BUCKET", "cellule-dev")
+            .env("CELLULE_NODE", name)
+            .env("CELLULE_TEST_DATA_DIR", work.join(format!("{name}-node")))
+            .env("CELLULE_TOKIO_THREADS", "2")
+            .env("CELLULE_PLACEMENT_WEIGHT", "1")
+            .env("CELLULE_REBALANCE_INTERVAL_MS", "0")
+            .env("CELLULE_DURABILITY", "bucket")
+            .env("CELLULE_SHUTDOWN_TOTAL_MS", "8000")
+            .env("CELLULE_SHUTDOWN_REPORT_JSON", "1")
             .stdout(Stdio::from(stdout.try_clone()?))
             .stderr(Stdio::from(stdout));
         configure(&mut command);
@@ -70,12 +70,12 @@ impl InstalledHost {
             );
             let text = std::fs::read_to_string(&output)?;
             if let Some(address) = text.lines().find_map(|line| {
-                line.strip_prefix("cellar listening on ")
+                line.strip_prefix("cellule listening on ")
                     .and_then(|rest| rest.split_whitespace().next())
             }) {
                 let origin = format!("http://{address}");
                 let internal = text.lines().find_map(|line| {
-                    line.strip_prefix("cellar internal listening on ")
+                    line.strip_prefix("cellule internal listening on ")
                         .and_then(|rest| rest.split_whitespace().next())
                 });
                 if let Some(internal) = internal {

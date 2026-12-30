@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Measurement evidence must fail closed on reset, loss or impossible samples."""
 import copy
@@ -41,7 +41,7 @@ def rows(stamp, node_count=3):
 
 class Measurements(unittest.TestCase):
     def test_metric_contract_matches_the_native_owner(self):
-        rust = (Path(__file__).resolve().parents[2] / 'crates/cellar/durability/raft/performance.rs').read_text()
+        rust = (Path(__file__).resolve().parents[2] / 'crates/cellule/durability/raft/performance.rs').read_text()
         def native_names(kind):
             names = dict(re.findall(r'Self::(\w+) =>\s*(?:\{\s*)?"([a-z0-9_]+)"',
                                     rust.split(f'impl {kind} {{', 1)[1].split('#[derive', 1)[0]))

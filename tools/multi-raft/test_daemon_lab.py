@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Daemon commands must use the backend's exact Engine and Colima home."""
 import os
@@ -16,8 +16,8 @@ class DaemonLabTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             for profile, context in [
                 ('default', 'colima-default'),
-                ('cellar-multi-raft-owned', 'colima-cellar-multi-raft-other'),
-                ('cellar-multi-raft-owned', 'default'),
+                ('cellule-multi-raft-owned', 'colima-cellule-multi-raft-other'),
+                ('cellule-multi-raft-owned', 'default'),
             ]:
                 with patch('daemon.subprocess.check_output') as docker, patch('daemon.subprocess.run') as guest:
                     with self.assertRaises(ValueError):
@@ -32,12 +32,12 @@ class DaemonLabTests(unittest.TestCase):
             file.write_text('not a directory')
             for home in [Path('relative'), root / 'missing', file]:
                 with self.assertRaises(ValueError):
-                    Lab('cellar-multi-raft-owned', 'colima-cellar-multi-raft-owned', home)
+                    Lab('cellule-multi-raft-owned', 'colima-cellule-multi-raft-owned', home)
 
     def test_docker_ignores_the_active_context_and_guest_binds_the_same_profile(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory).resolve()
-            lab = Lab('cellar-multi-raft-owned', 'colima-cellar-multi-raft-owned', home)
+            lab = Lab('cellule-multi-raft-owned', 'colima-cellule-multi-raft-owned', home)
             with patch.dict(os.environ, {'DOCKER_CONTEXT': 'foreign', 'COLIMA_HOME': '/foreign', 'LIMA_HOME': '/foreign/lima'}):
                 with patch('daemon.subprocess.check_output', return_value='own-engine\n') as docker:
                     self.assertEqual(lab.docker('info', '--format', '{{.ID}}'), 'own-engine')

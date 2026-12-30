@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Exercise a verified host against mutations in a disposable provisioned tree.
 
@@ -31,7 +31,7 @@ def main():
     roots = [Path(root) for root in inventory["roots"]]
     require(roots and all(root.is_relative_to(scratch) for root in roots),
             "inventory roots must be inside the private scratch prefix")
-    environment = dict(os.environ, CELLAR_PYTHON_SITE_PACKAGES=os.pathsep.join(inventory["module_paths"]))
+    environment = dict(os.environ, CELLULE_PYTHON_SITE_PACKAGES=os.pathsep.join(inventory["module_paths"]))
 
     def run(expected_success, *, loader_failure=False):
         result = subprocess.run([str(args.host.resolve(strict=True)), "--help"], env=environment,
@@ -90,7 +90,7 @@ def main():
             finally:
                 if hidden.exists():
                     hidden.rename(missing)
-    added = Path(inventory["module_paths"][0]) / "unlisted_cellar_code.py"
+    added = Path(inventory["module_paths"][0]) / "unlisted_cellule_code.py"
     require(not added.exists(), "unlisted-file fixture already exists")
     try:
         added.write_text('raise RuntimeError("UNAPPROVED-IMPORT-EXECUTED")\n')

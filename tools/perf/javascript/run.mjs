@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 // Closed-loop local HTTP capacity probe. Uses no credentials or live fleet data.
 import {spawn, execFileSync} from 'node:child_process';
@@ -15,14 +15,14 @@ import assert from 'node:assert/strict';
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 // Cargo reports where it puts this checkout's binaries, even when it ignores CARGO_TARGET_DIR.
 const targetDirectory = () => JSON.parse(execFileSync('cargo', ['metadata', '--format-version', '1', '--no-deps', '--locked'], {cwd:root, encoding:'utf8'})).target_directory;
-const host = resolve(process.env.CELLAR_PERF_HOST ?? `${targetDirectory()}/release/cellar-javascript-perf`);
-const application = resolve(process.env.CELLAR_PERF_APP ?? `${root}/.cellar/javascript-perf-app`);
-const output = resolve(process.env.CELLAR_PERF_OUTPUT ?? `${root}/.cellar/javascript-perf-${Date.now()}`);
-const seconds = Number(process.env.CELLAR_PERF_SECONDS ?? 5);
-const warmup = Number(process.env.CELLAR_PERF_WARMUP ?? 1);
-const repeats = Number(process.env.CELLAR_PERF_REPEATS ?? 3);
-const concurrency = (process.env.CELLAR_PERF_CONCURRENCY ?? '1,8,32').split(',').map(Number);
-const backends = (process.env.CELLAR_PERF_BACKENDS ?? 'v8,node').split(',');
+const host = resolve(process.env.CELLULE_PERF_HOST ?? `${targetDirectory()}/release/cellule-javascript-perf`);
+const application = resolve(process.env.CELLULE_PERF_APP ?? `${root}/.cellule/javascript-perf-app`);
+const output = resolve(process.env.CELLULE_PERF_OUTPUT ?? `${root}/.cellule/javascript-perf-${Date.now()}`);
+const seconds = Number(process.env.CELLULE_PERF_SECONDS ?? 5);
+const warmup = Number(process.env.CELLULE_PERF_WARMUP ?? 1);
+const repeats = Number(process.env.CELLULE_PERF_REPEATS ?? 3);
+const concurrency = (process.env.CELLULE_PERF_CONCURRENCY ?? '1,8,32').split(',').map(Number);
+const backends = (process.env.CELLULE_PERF_BACKENDS ?? 'v8,node').split(',');
 assert(seconds > 0 && seconds <= 120 && warmup >= 0 && warmup <= 30);
 assert(Number.isInteger(repeats) && repeats > 0 && repeats <= 10);
 assert(concurrency.every(c => Number.isInteger(c) && c > 0 && c <= 64));
@@ -73,11 +73,11 @@ async function start(backend, generation) {
   // Deliberately do not inherit credentials or fleet configuration.
   const child = spawn(host,['--listen','127.0.0.1:0','--internal-listen','127.0.0.1:0'],{
     env:{PATH:process.env.PATH,HOME:process.env.HOME,
-      CELLAR_PERF_BACKEND:backend,CELLAR_PERF_ENTRY:`${application}/${backend === 'v8' ? 'v8.js' : 'node.mjs'}`,
-      CELLAR_NODE_EXECUTABLE:process.execPath,CELLAR_NODE:`perf-${randomUUID()}`,
-      CELLAR_BUCKET:'cellar-dev',CELLAR_INTERNAL_DEV_STORE:resolve(output,backend,'bucket.sqlite'),
-      CELLAR_TEST_DATA_DIR:resolve(data,'node'),CELLAR_DURABILITY:'bucket',CELLAR_TOKIO_THREADS:'2',
-      CELLAR_REBALANCE_INTERVAL_MS:'0',CELLAR_PLACEMENT_WEIGHT:'1',CELLAR_SHUTDOWN_TOTAL_MS:'8000',RUST_LOG:'warn'},
+      CELLULE_PERF_BACKEND:backend,CELLULE_PERF_ENTRY:`${application}/${backend === 'v8' ? 'v8.js' : 'node.mjs'}`,
+      CELLULE_NODE_EXECUTABLE:process.execPath,CELLULE_NODE:`perf-${randomUUID()}`,
+      CELLULE_BUCKET:'cellule-dev',CELLULE_INTERNAL_DEV_STORE:resolve(output,backend,'bucket.sqlite'),
+      CELLULE_TEST_DATA_DIR:resolve(data,'node'),CELLULE_DURABILITY:'bucket',CELLULE_TOKIO_THREADS:'2',
+      CELLULE_REBALANCE_INTERVAL_MS:'0',CELLULE_PLACEMENT_WEIGHT:'1',CELLULE_SHUTDOWN_TOTAL_MS:'8000',RUST_LOG:'warn'},
     stdio:['ignore','pipe','pipe'],
   });
   let text='',failure;
@@ -89,10 +89,10 @@ async function start(backend, generation) {
   for (let n=0;n<300;n++) {
     if(failure) throw failure;
     if(child.exitCode !== null) throw new Error(`Host exited: ${data}`);
-    const address=/cellar listening on (\S+)/.exec(text)?.[1];
-    const internal=/cellar internal listening on (\S+)/.exec(text)?.[1];
+    const address=/cellule listening on (\S+)/.exec(text)?.[1];
+    const internal=/cellule internal listening on (\S+)/.exec(text)?.[1];
     if(address && internal) {
-      try { if((await http(`http://${address}/.well-known/cellar/health`)).status === 200) return {...active,url:`http://${address}`,internal:`http://${internal}`}; } catch {}
+      try { if((await http(`http://${address}/.well-known/cellule/health`)).status === 200) return {...active,url:`http://${address}`,internal:`http://${internal}`}; } catch {}
     }
     await delay(100);
   }
@@ -123,7 +123,7 @@ const specs = [
   {name:'write-sharded',size:1,method:'POST'},
   {name:'write-hot',size:1,method:'POST',hot:true},
 ];
-const requested=(process.env.CELLAR_PERF_WORKLOADS ?? specs.map(s=>s.name).join(',')).split(',');
+const requested=(process.env.CELLULE_PERF_WORKLOADS ?? specs.map(s=>s.name).join(',')).split(',');
 assert(requested.every(name=>specs.some(s=>s.name===name)));
 report.config.workloads=requested;
 async function phase(server,spec,c,duration,ledger) {

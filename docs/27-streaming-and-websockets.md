@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Streaming responses and WebSockets
 
@@ -10,7 +10,7 @@ durability proof. The rule covers every chunk and frame, not only the first one.
 ```mermaid
 sequenceDiagram
     participant C as Client
-    participant N as Cellar node
+    participant N as Cellule node
     participant H as Your handler
     C->>N: GET /events
     N->>H: Fetch invocation
@@ -38,7 +38,7 @@ sequenceDiagram
 The [streaming example](../examples/streaming/README.md) runs the first four in
 Rust, Python, JavaScript and TypeScript. Axum applications can return an ordinary
 streaming body or `Sse`, as the
-[Axum guide](../crates/cellar-axum/README.md#stream-a-response) shows.
+[Axum guide](../crates/cellule-axum/README.md#stream-a-response) shows.
 
 ## Stream a response
 
@@ -109,7 +109,7 @@ async def progress():
 return StreamingResponse.sse(progress())
 ```
 
-An event ID is only a label. Cellar keeps no event log and does not act on
+An event ID is only a label. Cellule keeps no event log and does not act on
 `Last-Event-ID`. If clients must resume, store the events in the cell or in an
 [event stream](08-asynchronous-work.md), and read from the ID that the client
 sends.
@@ -278,7 +278,7 @@ WebSockets on a cell group must hibernate.
 | Direction | What happens |
 | --- | --- |
 | Response body | Each write waits until the client makes room. Keep one chunk in hand, not the whole result. |
-| Socket input, application handler | Cellar stops reading from the network until `next` catches up. |
+| Socket input, application handler | Cellule stops reading from the network until `next` catches up. |
 | Socket input, cell | Message handlers start in order. A handler that awaits can overlap the next one, so check your storage snapshot. |
 | Socket output | `send` queues the frame and does not wait for the client. Limit your own fan-out. |
 | Socket output, cell group | A client that stops reading is closed with code 1008. |
@@ -289,12 +289,12 @@ Connections never move between nodes. Clients must reconnect and read state agai
 
 | Event | What happens |
 | --- | --- |
-| The client disconnects | Cellar cancels the producer and revokes its context. Committed writes stay. |
+| The client disconnects | Cellule cancels the producer and revokes its context. Committed writes stay. |
 | A write cannot be proven durable | The body ends early, and every socket of that cell closes with 1011. |
 | A message handler fails | Its socket closes with 1011. |
 | The node is fenced, or crashes | Output stops at once. A direct connection drops without a close frame. One that another node forwards closes with 1012. |
 | The node drains, or a cell group changes leader | Sockets close with 1012. Responses can finish within the shutdown budget. |
-| A new deployment starts on the node | Hibernating sockets stay open. After `CELLAR_DEPLOY_MAX_AGE_S`, older requests are cancelled and regular sockets close with 1012. |
+| A new deployment starts on the node | Hibernating sockets stay open. After `CELLULE_DEPLOY_MAX_AGE_S`, older requests are cancelled and regular sockets close with 1012. |
 
 A node is fenced when it can no longer prove that it owns its cells. It sends nothing
 more, so a client never receives output from an owner that was replaced.

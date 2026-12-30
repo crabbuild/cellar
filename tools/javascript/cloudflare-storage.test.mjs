@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { durableStorage } from "../../packages/cellar-cloudflare/storage.js";
+import { durableStorage } from "../../packages/cellule-cloudflare/storage.js";
 
 const checkpoint = () => new Promise(setImmediate);
 

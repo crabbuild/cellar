@@ -1,11 +1,11 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Fleet console
 
-The browser app for inspecting and managing Cellar fleets. It talks only to the
-[`cellar-admin`](../../crates/cellar-admin/README.md) API, never to a node or a bucket.
+The browser app for inspecting and managing Cellule fleets. It talks only to the
+[`cellule-admin`](../../crates/cellule-admin/README.md) API, never to a node or a bucket.
 
-[API and setup](../../crates/cellar-admin/README.md) · [Design](../../docs/design/management-console.md) · [Operate a fleet](../../docs/17-operations.md)
+[API and setup](../../crates/cellule-admin/README.md) · [Design](../../docs/design/management-console.md) · [Operate a fleet](../../docs/17-operations.md)
 
 ## Run it
 
@@ -130,5 +130,5 @@ Use the variants in `components/ui`, and take every value from the tokens in
 
 - Show a status with a label or an icon, not with color alone.
 - Keep mobile controls large enough to tap: use the 44 px size.
-- Use the `cellar-mark` symbol from [`public/cellar.svg`](public/cellar.svg) for the
-  logo, through `CellarMark`.
+- Use the `cellule-mark` symbol from [`public/cellule.svg`](public/cellule.svg) for the
+  logo, through `CelluleMark`.

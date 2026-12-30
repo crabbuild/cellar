@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Compile only in the standalone WasmKernel sandbox checkout.
 use serde_json::json;
@@ -11,7 +11,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let cache = PathBuf::from(args.next().ok_or("cache")?);
     let rounds: usize = args.next().ok_or("rounds")?.to_string_lossy().parse()?;
     let mut elapsed = Vec::new();
-    // The first VM primes WasmKernel's code cache, just as Cellar compiles
+    // The first VM primes WasmKernel's code cache, just as Cellule compiles
     // its image before starting the measured guests.
     for n in 0..=rounds {
         let options = Options {

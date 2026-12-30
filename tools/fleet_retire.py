@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 """Authenticated protected Fleet retirement and isolated local supervisor."""
 
 import argparse
@@ -90,7 +90,7 @@ def call(args):
     try:
         connection.request("POST", f"/api/v1/fleets/{fleet}/nodes/{node}/retirement",
                            json.dumps(body), {"Content-Type": "application/json",
-                           "Authorization": "Bearer " + os.environ["CELLAR_DASHBOARD_TOKEN"]})
+                           "Authorization": "Bearer " + os.environ["CELLULE_DASHBOARD_TOKEN"]})
         response = connection.getresponse()
         data = json.loads(response.read(1 << 20))
         require(response.status == 200 and "error" not in data, data.get("error", response.status))

@@ -140,7 +140,7 @@ impl<F: FileSystem> SinglePipe<F> {
             )?,
             format: f.format,
         };
-        // Cellar patch: both initial queue headers and their directory entries
+        // Cellule patch: both initial queue headers and their directory entries
         // must be durable before a store can publish its first successful batch.
         if no_active_files {
             writable_file.writer.sync()?;
@@ -180,7 +180,7 @@ impl<F: FileSystem> SinglePipe<F> {
     fn sync_dir(&self, path_id: PathId) -> Result<()> {
         debug_assert!(!self.paths.is_empty());
 
-        // Cellar patch: the owning adapter quarantines the shared engine on
+        // Cellule patch: the owning adapter quarantines the shared engine on
         // failure. A sync error can never authorize Ready advancement.
         self.file_system.sync_directory(&self.paths[path_id])?;
         Ok(())
@@ -454,7 +454,7 @@ impl<F: FileSystem> SinglePipe<F> {
                 self.file_system.delete(path)?;
                 changed_directories[path_id] = true;
             }
-            // Cellar patch: complete the directory changes before reporting a
+            // Cellule patch: complete the directory changes before reporting a
             // successful purge. Recycled files retain their directory entries.
             for (path, changed) in self.paths.iter().zip(changed_directories) {
                 if changed {

@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { DirectoryBackup, DirectoryBackupGateway } from "@cloudflare/sandbox";
 import { check, denied, rejects } from "./backup-failures.mjs";

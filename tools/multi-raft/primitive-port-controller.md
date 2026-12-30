@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Test container ports across a leader change
 
@@ -34,11 +34,11 @@ images must come from the same revision as the probe:
 
 ```sh
 revision=$(git rev-parse HEAD)
-context=colima-cellar-multi-raft
+context=colima-cellule-multi-raft
 for target in primitive-port-voter primitive-port-controller primitive-port-curl; do
   git archive "$revision" | docker --context "$context" build \
     --target "$target" --build-arg SOURCE_REVISION="$revision" \
-    -f tools/multi-raft/primitive.Dockerfile -t "cellar-$target:$revision" -
+    -f tools/multi-raft/primitive.Dockerfile -t "cellule-$target:$revision" -
 done
 image_id() { docker --context "$context" image inspect "$1" --format '{{.Id}}'; }
 ```
@@ -48,12 +48,12 @@ image_id() { docker --context "$context" image inspect "$1" --format '{{.Id}}'; 
 ```sh
 docker --context "$context" pull busybox
 python3 tools/multi-raft/primitive_port_probe.py \
-  --colima-profile cellar-multi-raft --colima-home "$HOME/.colima" \
-  --voter-image "$(image_id "cellar-primitive-port-voter:$revision")" \
-  --controller-image "$(image_id "cellar-primitive-port-controller:$revision")" \
+  --colima-profile cellule-multi-raft --colima-home "$HOME/.colima" \
+  --voter-image "$(image_id "cellule-primitive-port-voter:$revision")" \
+  --controller-image "$(image_id "cellule-primitive-port-controller:$revision")" \
   --scaffold-image "$(image_id busybox)" \
-  --report "$HOME/cellar-campaigns/port-1" \
-  --private "$HOME/cellar-campaigns/port-1-private"
+  --report "$HOME/cellule-campaigns/port-1" \
+  --private "$HOME/cellule-campaigns/port-1-private"
 ```
 
 The probe starts an object store, the controller and three voters, runs one case, and
@@ -88,7 +88,7 @@ replies, the Raft state of all voters and the Docker events agree:
 | The term on the surviving voters | A new leader served the second request |
 
 If a case fails, run it again with a log filter, such as
-`--voter-log 'warn,cellar::websocket::shared=debug'`. Each result covers one case, one
+`--voter-log 'warn,cellule::websocket::shared=debug'`. Each result covers one case, one
 image mode and one durability minimum. It is a diagnostic, not release evidence.
 
 ## How the controller is kept apart

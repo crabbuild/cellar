@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use crate::voter::{CLASS, INITIALIZER, PEER_CLASS};
 use anyhow::Result;
-use cellar_javascript::{EventKind, JavaScriptApplication, Options, SharedCell, Source};
-use cellar_primitive_coverage::guest_storage_observe::AdmissionUsage;
+use cellule_javascript::{EventKind, JavaScriptApplication, Options, SharedCell, Source};
+use cellule_primitive_coverage::guest_storage_observe::AdmissionUsage;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 

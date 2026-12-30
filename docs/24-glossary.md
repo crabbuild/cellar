@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Glossary
 
@@ -41,7 +41,7 @@ stateDiagram-v2
 | Fleet | The nodes that share one object store for ownership and durable data. |
 | Owner | The one node that a cell's ownership record names, and the only one that may serve the cell. |
 | Conditional write | A write to the object store that succeeds only if nobody changed the object first. Ownership changes in no other way. |
-| Epoch | The number of an ownership claim. Each new claim takes a higher one, and Cellar refuses work that carries an older one. |
+| Epoch | The number of an ownership claim. Each new claim takes a higher one, and Cellule refuses work that carries an older one. |
 | Activation | One in-memory instance of a cell, built by its factory and bound to one epoch. |
 | Resident, dormant | A resident cell is in memory. A dormant cell is not, but this node still owns it. |
 | Lease | The record that a node renews to prove that it is alive. One node lease covers every cell that the node owns. |
@@ -58,7 +58,7 @@ stateDiagram-v2
 | Durability proof | The evidence that a write survives the loss of its owner: a bucket proof, a fleet proof or a quorum. |
 | Bucket proof | The object store holds the write, and the node still owns the cell. |
 | Fleet proof | Every follower holds the write on disk. See [fleet durability](design/fleet-durability.md). |
-| LTX | The file format that carries committed SQLite pages to replicas and back. See [cellar-ltx](../crates/cellar-ltx/README.md). |
+| LTX | The file format that carries committed SQLite pages to replicas and back. See [cellule-ltx](../crates/cellule-ltx/README.md). |
 | Node log | The ordered stream of every write that one node accepts for its cells. |
 | Follower | A node that stores another node's log. |
 | Follower log | The copy of a node log on a follower's disk. Recovery reads it when the owner is lost. |

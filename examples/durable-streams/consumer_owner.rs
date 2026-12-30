@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Private process fixture for a consumer callback that spans ownership fencing.
 
@@ -144,7 +144,7 @@ pub(super) async fn running(
     )?;
     // Deliberately swallow local refusal. A fenced invocation still cannot
     // expose this success-shaped output through ordinary runtime gates.
-    Ok(Output::Http(cellar::engine_api::HttpResponse {
+    Ok(Output::Http(cellule::engine_api::HttpResponse {
         status: 200,
         body: b"stale_success".to_vec(),
         headers: Vec::new(),

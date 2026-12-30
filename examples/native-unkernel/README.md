@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Disposable Linux jobs in a Rust cell
 
@@ -12,7 +12,7 @@ Rust toolchain. Python is used for downloads, image builds and smoke tests.
 
 ```sh
 python3 tools/qualification/unkernel/fetch.py
-cargo build --locked -p cellar-container --features unkernel-wasmtime --example native-unkernel
+cargo build --locked -p cellule-container --features unkernel-wasmtime --example native-unkernel
 ./target/debug/examples/native-unkernel run
 ```
 
@@ -29,7 +29,7 @@ The first run in a new data directory prints one saved row.
 ]
 ```
 
-Each invocation starts and drains its own Cellar node. Run another job, then read
+Each invocation starts and drains its own Cellule node. Run another job, then read
 the last ten results, newest first. The second job starts with an empty guest
 filesystem. The history command works even if you move the kernel file away.
 
@@ -38,7 +38,7 @@ filesystem. The history command works even if you move the kernel file away.
 ./target/debug/examples/native-unkernel history
 ```
 
-The default data directory is `examples/.cellar/native-unkernel`. To choose paths,
+The default data directory is `examples/.cellule/native-unkernel`. To choose paths,
 use `run DATA_DIR KERNEL` and `history DATA_DIR`. Pass the same directory both times.
 The default kernel is `tools/qualification/unkernel/unkernel.wasm`.
 
@@ -63,7 +63,7 @@ job=./target/debug/examples/native-unkernel
 
 Only the demonstration keeps its key beside its temporary data directory.
 Provision the key separately on trusted production hosts. See the
-[workspace contract](../../crates/cellar-container/workspaces.md).
+[workspace contract](../../crates/cellule-container/workspaces.md).
 
 ## Fetch a public page from Linux
 
@@ -73,11 +73,11 @@ server on the host and pass one IPv4 pin to the program.
 
 ```sh
 ip=$(python3 -c 'import socket; print(socket.gethostbyname("example.com"))')
-cargo run --locked -p cellar-container --features unkernel-wasmtime \
+cargo run --locked -p cellule-container --features unkernel-wasmtime \
   --example unkernel-gateway -- "$ip"
 ```
 
-Only the `reader` cell has a [gateway policy](../../crates/cellar-container/unkernel.md#policy-controlled-internet-gateway).
+Only the `reader` cell has a [gateway policy](../../crates/cellule-container/unkernel.md#policy-controlled-internet-gateway).
 The guest gets DHCP and local DNS. It can reach the selected address on TCP
 port 80. Expect a JSON report with a nonempty response, one lease and zero
 active flows after teardown. Use verified TLS for sensitive traffic.
@@ -86,7 +86,7 @@ active flows after teardown. Use verified TLS for sensitive traffic.
 
 From a fresh data directory, these commands print line counts of 1, 1 and 2.
 The second call reads a receipt. The third boots a new guest and appends to
-the same cell's `/data/runs` on its [workspace volume](../../crates/cellar-container/unkernel.md#persistent-data-in-native-jobs).
+the same cell's `/data/runs` on its [workspace volume](../../crates/cellule-container/unkernel.md#persistent-data-in-native-jobs).
 
 ```sh
 job=./target/debug/examples/native-unkernel
@@ -131,7 +131,7 @@ printf '10\n15\n' | "$job" orders once batch-42
 ```
 
 These commands use a separate receipt table. Changing the input while keeping
-the key fails. An unresolved result requires [reconciliation](../../crates/cellar-container/unkernel.md#durable-receipts).
+the key fails. An unresolved result requires [reconciliation](../../crates/cellule-container/unkernel.md#durable-receipts).
 
 ## Boot a distribution
 
@@ -150,9 +150,9 @@ Build the example and fetch the kernel as in [Run it](#run-it). Use Python
 installs Poppler. Pull the builder for the host platform first.
 
 ```sh
-cargo build --locked -p cellar-main --bin cellar
+cargo build --locked -p cellule --bin cellule
 docker pull debian:bookworm-slim
-cli=./target/debug/cellar
+cli=./target/debug/cellule
 job=./target/debug/examples/native-unkernel
 "$cli" image build examples/native-unkernel/pdf --name pdf-worker --size-mib 192
 "$cli" image inspect pdf-worker --json
@@ -177,7 +177,7 @@ committed and rerunning it appends new rows.
 ```sh
 invoice=examples/native-unkernel/pdf/invoice.pdf
 "$job" pdf batch ./batch-data tools/qualification/unkernel/unkernel.wasm \
-  .cellar/images/pdf-worker "$invoice" "$invoice"
+  .cellule/images/pdf-worker "$invoice" "$invoice"
 "$job" pdf history ./batch-data
 ```
 
@@ -194,7 +194,7 @@ See the [Apple HVF](hvf.md) and [experimental ARM64 KVM loop](kvm.rs) examples.
 
 ## Run a packaged OCI image
 
-Use `cellar image build --from LOCAL_IMAGE --name NAME` with a trusted local
+Use `cellule image build --from LOCAL_IMAGE --name NAME` with a trusted local
 Linux ARM64 image. Packaging uses Docker to flatten the target without
 starting it. A separate local builder with `mke2fs` creates the read-only
 ext4 root. The default builder is `debian:bookworm-slim`. On x86 hosts use
@@ -204,14 +204,14 @@ ext4 root. The default builder is `debian:bookworm-slim`. On x86 hosts use
 tools=tools/qualification/unkernel
 job=./target/debug/examples/native-unkernel
 work=$(mktemp -d)
-./target/debug/cellar image build --from debian:bookworm-slim --name debian --output "$work/debian"
-digest=$(./target/debug/cellar image inspect "$work/debian" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha256"])')
+./target/debug/cellule image build --from debian:bookworm-slim --name debian --output "$work/debian"
+digest=$(./target/debug/cellule image inspect "$work/debian" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha256"])')
 "$job" oci run "$work/data" "$tools/unkernel.wasm" "$work/debian/root.ext4" "$digest" \
   /bin/sh -ec 'cat /etc/os-release; uname -m'
 ```
 
 Pin the resulting SHA-256 with your deployment. The Rust host verifies it with
-`Image::with_rootfs`. The [launcher](../../crates/cellar/cli/native_deploy/pack_oci.py) preserves
+`Image::with_rootfs`. The [launcher](../../crates/cellule/cli/native_deploy/pack_oci.py) preserves
 the working directory, environment and entrypoint. Arguments replace CMD.
 Protect private image settings.
 
@@ -240,7 +240,7 @@ Inspection and execution use an empty host `PATH`.
 [The embedded host](host.rs) sends one in-process request to a named cell.
 [The cell](main.rs) selects a fixed script. The default `JOBS/demo` script runs
 `uname` and `wc` and adds three scores. The logs and orders scripts read request data
-from `/tmp/input`. [Unkernel::run](../../crates/cellar-container/unkernel/job.rs)
+from `/tmp/input`. [Unkernel::run](../../crates/cellule-container/unkernel/job.rs)
 boots a fresh guest, stages the files, executes the command and retires the guest.
 
 The cell decodes the output as UTF-8 and inserts stdout, stderr and the exit
@@ -248,7 +248,7 @@ code with a parameterized SQL statement. A nonzero command exit is also a result
 
 Each `run` is a new job. Command execution and the SQL insert are separate
 operations. If the host crashes between them, the job may have run without a row.
-See the [provider limits](../../crates/cellar-container/unkernel.md#lifetime-and-limits).
+See the [provider limits](../../crates/cellule-container/unkernel.md#lifetime-and-limits).
 
 ## Check persistence
 
@@ -279,7 +279,7 @@ mv "$work/cell" "$work/moved"
 
 Each artifact is single-use. The [restart check](checkpoint_smoke.py)
 also exercises corruption, a wrong key, missing storage and replay.
-Read the [checkpoint limits](../../crates/cellar-container/unkernel.md#live-vm-checkpoints)
+Read the [checkpoint limits](../../crates/cellule-container/unkernel.md#live-vm-checkpoints)
 before moving state.
 
 To transfer between machines, stop the source, move the cell directory and
@@ -302,7 +302,7 @@ Trust the cache like executable code. Never let guests or tenants write to it.
 
 ```sh
 job=./target/debug/examples/native-unkernel
-export CELLAR_UNKERNEL_CACHE="$(mktemp -d)"
+export CELLULE_UNKERNEL_CACHE="$(mktemp -d)"
 "$job" prepare
 "$job" run
 ```
@@ -311,9 +311,9 @@ export CELLAR_UNKERNEL_CACHE="$(mktemp -d)"
 An eviction, compiler change or incompatible CPU can require recompilation.
 Linux RAM and writable files remain private to each boot.
 
-[Prepare the worker](../../crates/cellar-container/managed-sandboxes.md#try-the-cli) for [streaming and recovery](../../crates/cellar-container/workspaces.md#supervised-process-workers) with trusted jobs.
+[Prepare the worker](../../crates/cellule-container/managed-sandboxes.md#try-the-cli) for [streaming and recovery](../../crates/cellule-container/workspaces.md#supervised-process-workers) with trusted jobs.
 Run `unkernel-worker /absolute/path/to/unkernel.wasm /absolute/private/cache 180 --self-test`.
-Try `--profile-test 4` or `--confined-test 2` with the [Linux launcher](../../crates/cellar-container/managed-sandboxes.md#confine-a-linux-worker).
+Try `--profile-test 4` or `--confined-test 2` with the [Linux launcher](../../crates/cellule-container/managed-sandboxes.md#confine-a-linux-worker).
 For a 256 MiB round trip with 1 GiB of guest RAM, use `600 --transfer-test 2`.
 
 ## Benchmark Linux startup
@@ -330,7 +330,7 @@ output and verifies resource release after each wave. Run from the repository
 root after fetching the pinned kernel.
 
 ```sh
-cargo build --locked --profile lab -p cellar-container --features unkernel-wasmtime --example unkernel-governor
+cargo build --locked --profile lab -p cellule-container --features unkernel-wasmtime --example unkernel-governor
 probe=target/lab/examples/unkernel-governor
 "$probe" 4 4 5 control
 "$probe" 4 4 5 memory
@@ -352,20 +352,20 @@ The [benchmark](bench.rs) runs on Linux and macOS. Supply the number of cells
 the kernel path. Run each cell count in a separate process.
 
 ```sh
-cargo build --locked --profile lab -p cellar-container --features unkernel-wasmtime --example unkernel-bench
+cargo build --locked --profile lab -p cellule-container --features unkernel-wasmtime --example unkernel-bench
 # Compare uncached, first cache fill and cache hits in separate processes.
-unset CELLAR_UNKERNEL_CACHE
+unset CELLULE_UNKERNEL_CACHE
 ./target/lab/examples/unkernel-bench 1 2 2
-export CELLAR_UNKERNEL_CACHE="$(mktemp -d)"
+export CELLULE_UNKERNEL_CACHE="$(mktemp -d)"
 ./target/lab/examples/unkernel-bench 1 2 2
-export CELLAR_UNKERNEL_TEMPLATES=1
+export CELLULE_UNKERNEL_TEMPLATES=1
 for cells in 1 2 4 8; do
   ./target/lab/examples/unkernel-bench "$cells" 20 10
 done
 ```
 
-Set `CELLAR_UNKERNEL_SOAK_SECONDS` with `CELLAR_UNKERNEL_GOVERNOR=1`
-and `CELLAR_UNKERNEL_TEMPLATES=1` to repeat complete cycles on the same host.
+Set `CELLULE_UNKERNEL_SOAK_SECONDS` with `CELLULE_UNKERNEL_GOVERNOR=1`
+and `CELLULE_UNKERNEL_TEMPLATES=1` to repeat complete cycles on the same host.
 The probe checks for unreturned capacity each cycle. The report includes
 the final cycle, first, last and maximum RSS after teardown, and a sample
 at the first completed cycle of each minute.
@@ -396,10 +396,10 @@ returns `Linux`, then repeats that command in separate invocations. All cells
 run concurrently in each batch. Every guest is destroyed before the next round.
 The probe omits the example's SQL insert.
 
-Set `CELLAR_UNKERNEL_TEMPLATES` to add one preparation per cell followed by
+Set `CELLULE_UNKERNEL_TEMPLATES` to add one preparation per cell followed by
 one disposable restore per round. To measure the same commands on the
 [PDF image](#extract-text-from-a-pdf), set
-`CELLAR_UNKERNEL_IMAGE=.cellar/images/pdf-worker`. The probe runs `uname`
+`CELLULE_UNKERNEL_IMAGE=.cellule/images/pdf-worker`. The probe runs `uname`
 inside the verified root. It does not invoke the image entrypoint.
 
 | JSON field | What it measures |
@@ -410,7 +410,7 @@ inside the verified root. It does not invoke the image entrypoint.
 | `host_start_us` | Embedded host startup after runtime and provider creation |
 | `first_batch_from_main_us` | From Rust main through loading, compilation, host startup and the first batch of verified results |
 | `boot_us` | Provider start through guest entrypoint launch with an already compiled image |
-| `cold.request_us` | A fresh boot and first command including Cellar dispatch |
+| `cold.request_us` | A fresh boot and first command including Cellule dispatch |
 | `warm.request_us` | A command on a running guest including dispatch |
 | `prepared.setup.request_us` | Boot, run `true`, capture the template and retire the guest |
 | `prepared.startup_us` | Provider start through restore, root validation and fresh guest identity, before staging inputs |
@@ -428,18 +428,18 @@ Samples depend on host pressure and do not establish a peak or guest RAM limit.
 Latencies use nearest-rank percentiles in microseconds. Throughput counts completed commands over timed batches.
 Compare the first batch with later requests to decide where to compile the image.
 
-The [paired harness](../../tools/qualification/unkernel/compare.py) uses fresh caches and reverses process order. Ratios below one in `relative_to_wasmkernel` favor Cellar.
+The [paired harness](../../tools/qualification/unkernel/compare.py) uses fresh caches and reverses process order. Ratios below one in `relative_to_wasmkernel` favor Cellule.
 
 At one vCPU, `--extended` adds native transfers, parallel compilation and translation (`jit` and `jit-chained`, 256 blocks per VM). Each `jit_activity` row lists installed blocks, reused blocks and compilation nanoseconds per operation. The summary combines both passes.
 
 `repeatability` requires 20+ samples per pass, faster p50 and p95 on every workload in both orders and no increase in peak RSS, CPU or wall time.
 
 ```sh
-cargo build --release --locked -j1 -p cellar-container --features unkernel-wasmtime --example unkernel-compare
-python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellar-comparison" --rounds 20 --extended
-python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellar-comparison" --rounds 20 --native-transfer-bytes 1048576
-python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellar-comparison" --rounds 20 --shared-file-bytes 1048576
-python3 tools/qualification/unkernel/codegen.py --scratch "$HOME/Workspace/cellar-comparison" --rounds 20
+cargo build --release --locked -j1 -p cellule-container --features unkernel-wasmtime --example unkernel-compare
+python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellule-comparison" --rounds 20 --extended
+python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellule-comparison" --rounds 20 --native-transfer-bytes 1048576
+python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellule-comparison" --rounds 20 --shared-file-bytes 1048576
+python3 tools/qualification/unkernel/codegen.py --scratch "$HOME/Workspace/cellule-comparison" --rounds 20
 ```
 
 The [compiler comparison](../../tools/qualification/unkernel/codegen.py) restarts the host with only the kernel cache. For `cached-jit`, compare kernel preparation (`compile_us`) with guest translation (`jit.compile_ns`) and the highest per-VM compiled image charge (`jit.peak_vm_bytes`).

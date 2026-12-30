@@ -1,5 +1,5 @@
 #!/bin/bash
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 # Run one server of one fleet inside a lab guest. Several fleets share a guest,
 # so each one has its own ports, bucket and data directory.
 #
@@ -50,18 +50,18 @@ data=$HOME/$bucket
 if [[ -n "${DUEL_RAM:-}" ]]; then data=/dev/shm/$bucket; fi
 mkdir "$data"
 export RUST_LOG="${RUST_LOG:-warn}"
-export CELLAR_PERF_PRIMITIVES=true CELLAR_PERF_NODE="$node"
-export CELLAR_PERF_DATA_DIR="$data" CELLAR_PERF_DURABILITY=fleet
-export CELLAR_PERF_THREADS="${CELLAR_PERF_THREADS:-2}" CELLAR_PERF_REBALANCE=false
-# Like Cello and Cellar's own daemon, run the ownership core on one thread.
-export CELLAR_PERF_CORE_THREADS="${CELLAR_PERF_CORE_THREADS:-1}"
-export CELLAR_PERF_MAX_RESIDENT="${CELLAR_PERF_MAX_RESIDENT:-4096}"
+export CELLULE_PERF_PRIMITIVES=true CELLULE_PERF_NODE="$node"
+export CELLULE_PERF_DATA_DIR="$data" CELLULE_PERF_DURABILITY=fleet
+export CELLULE_PERF_THREADS="${CELLULE_PERF_THREADS:-2}" CELLULE_PERF_REBALANCE=false
+# Like Cello and Cellule's own daemon, run the ownership core on one thread.
+export CELLULE_PERF_CORE_THREADS="${CELLULE_PERF_CORE_THREADS:-1}"
+export CELLULE_PERF_MAX_RESIDENT="${CELLULE_PERF_MAX_RESIDENT:-4096}"
 export CELLO_NODE="$node" CELLO_WATCH="$data" CELLO_DURABILITY=fleet
 export CELLO_TOKIO_THREADS=2 CELLO_REBALANCE_INTERVAL_MS=0
 export CELLO_MAX_RESIDENT_CELLS="${CELLO_MAX_RESIDENT_CELLS:-4096}"
 case "$transport" in
   http | stream)
-    export CELLAR_PERF_LOG_TRANSPORT="$transport" CELLO_LOG_TRANSPORT="$transport"
+    export CELLULE_PERF_LOG_TRANSPORT="$transport" CELLO_LOG_TRANSPORT="$transport"
     export CELLO_LOG_PIPELINE=4 CELLO_LOG_WINDOW=0 ;;
   default) ;;
   *) echo "invalid comparison transport" >&2; exit 2 ;;

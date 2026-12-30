@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 name: Container outbound network
 
@@ -11,12 +11,12 @@ permissions:
 jobs:
   kernel:
     runs-on: ubuntu-latest
-    # A cold build of the cellar test executable alone can exceed 20 minutes.
+    # A cold build of the cellule test executable alone can exceed 20 minutes.
     timeout-minutes: 60
     env:
       RUSTUP_TOOLCHAIN: "1.98.1"
       CARGO_INCREMENTAL: "0"
-      CARGO_TARGET_DIR: '${{ github.workspace }}/.cellar/target-egress-native'
+      CARGO_TARGET_DIR: '${{ github.workspace }}/.cellule/target-egress-native'
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust
@@ -33,7 +33,7 @@ jobs:
         env:
           CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_PROFILE_TEST_DEBUG: "0"
-        run: cargo test --locked -p cellar-main --test native_container_egress --no-run
+        run: cargo test --locked -p cellule --test native_container_egress --no-run
       - name: Qualify kernel, helper, retirement and native Engine attach
         run: |
           python3 tools/sandbox/egress/qualify.py \

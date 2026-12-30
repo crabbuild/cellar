@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Real CLI census discovers accepted, undispatched and empty source cells."""
 import argparse
@@ -14,7 +14,7 @@ from faults import Ledger, eventually, read, require
 from fleet_faults import FleetProcess, NetworkStore, free_address
 
 
-def exercise(cellar,binary,root,image):
+def exercise(cellule,binary,root,image):
     root.mkdir(parents=True,exist_ok=False)
     ledger=Ledger(root,commands=(("cross",725,1),("waiting",375,2)))
     store=NetworkStore(root,ledger,image);processes=[]
@@ -35,14 +35,14 @@ def exercise(cellar,binary,root,image):
         binding.write_text(json.dumps(dict(environment="ADMIN_EVENTS",resource=dict(tenant="example",application="stream-example",
             id="00000000000000000000000000000100",name="orders",family="order-confirmed"),principal="stream-example",grant="management",
             publish=False,read=False,subscriptions=[],administer=True)))
-        source_list=subprocess.run([str(cellar),"stream","sources","--binding",str(binding),"--bucket","s3://"+store.config["name"],
+        source_list=subprocess.run([str(cellule),"stream","sources","--binding",str(binding),"--bucket","s3://"+store.config["name"],
             "--endpoint",store.config["endpoint"],"--json"],env=env,capture_output=True,text=True,timeout=60)
         require(source_list.returncode==0,"destination source listing failed: "+source_list.stderr)
         destination_sources=json.loads(source_list.stdout)
         require(len(destination_sources["records"])==1 and destination_sources["records"][0]["source"]==ledger.operations["cross"]["ack"]["source"],
             "test did not contain a producer still unseen by destination inventory")
         def command(class_name="Order",cursor=None,limit=1,success=True):
-            args=[str(cellar),"outbox","census",class_name,"--bucket","s3://"+store.config["name"],
+            args=[str(cellule),"outbox","census",class_name,"--bucket","s3://"+store.config["name"],
                 "--endpoint",store.config["endpoint"],"--limit",str(limit),"--json"]
             if cursor:args.extend(["--cursor",cursor])
             reply=subprocess.run(args,env=env,capture_output=True,text=True,timeout=60)
@@ -67,7 +67,7 @@ def exercise(cellar,binary,root,image):
         denied=command(class_name="Projection",cursor=pages[0]["next"],success=False)
         require("another fleet/class" in denied.stderr,"foreign-class cursor was accepted")
         def metrics(max_roots=10000,success=True,json_output=True):
-            args=[str(cellar),"event","metrics","--bucket","s3://"+store.config["name"],
+            args=[str(cellule),"event","metrics","--bucket","s3://"+store.config["name"],
                 "--endpoint",store.config["endpoint"],"--max-roots",str(max_roots)]
             if json_output:args.append("--json")
             reply=subprocess.run(args,env=env,capture_output=True,text=True,timeout=60)
@@ -82,10 +82,10 @@ def exercise(cellar,binary,root,image):
         capped=json.loads(metrics(max_roots=1,success=False).stdout)
         require(not capped["complete"] and not capped["directory_exhausted"] and capped["observed"]==1 and capped["gauges"] is None,"bounded collection claimed complete fleet gauges")
         text=metrics(json_output=False).stdout
-        require("cellar_event_fleet_outbox_rows 1" in text and "cellar_event_fleet_collection_complete 1" in text and "Order:" not in text and "resource=" not in text,"Prometheus gauges leaked identities or lost backlog")
+        require("cellule_event_fleet_outbox_rows 1" in text and "cellule_event_fleet_collection_complete 1" in text and "Order:" not in text and "resource=" not in text,"Prometheus gauges leaked identities or lost backlog")
         ledger.record("fleet_state_metrics_qualified",state=state,capped=capped,prometheus=text)
         def inventory(scope=None,page_kind=None,cursor=None,limit=1,success=True,bucket_suffix=""):
-            args=[str(cellar),"event","inventory"]
+            args=[str(cellule),"event","inventory"]
             if scope:args.append(scope)
             args.extend(["--bucket","s3://"+store.config["name"]+bucket_suffix,"--endpoint",store.config["endpoint"],"--limit",str(limit),"--json"])
             if page_kind:args.extend(["--page",page_kind])
@@ -128,7 +128,7 @@ def exercise(cellar,binary,root,image):
         missing=json.loads(metrics(success=False).stdout)
         require(not missing["complete"] and missing["observed"]==0 and missing["unavailable"]>0 and missing["gauges"] is None,"unavailable owners became zero fleet gauges")
         missing_text=metrics(success=False,json_output=False).stdout
-        require("cellar_event_fleet_collection_complete 0" in missing_text and "cellar_event_fleet_outbox_rows" not in missing_text,"incomplete Prometheus scrape published fake zero backlog")
+        require("cellule_event_fleet_collection_complete 0" in missing_text and "cellule_event_fleet_outbox_rows" not in missing_text,"incomplete Prometheus scrape published fake zero backlog")
         ledger.record("fleet_state_metrics_unavailable",state=missing,prometheus=missing_text)
         unavailable_inventory=json.loads(inventory(limit=100,success=False).stdout)
         require(not unavailable_inventory["complete_probes"] and len(unavailable_inventory["records"])==5
@@ -136,7 +136,7 @@ def exercise(cellar,binary,root,image):
         ledger.record("fleet_inventory_unavailable",page=unavailable_inventory)
         ledger.record("census_qualified",pages=pages,unavailable=unavailable_page)
         summary=dict(status="passed",pages=len(pages),sources=2,undispatched_sources=1,empty_cells=1,unavailable_probes=3,
-            binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),cellar_sha256=hashlib.sha256(cellar.read_bytes()).hexdigest(),output=str(root))
+            binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),cellule_sha256=hashlib.sha256(cellule.read_bytes()).hexdigest(),output=str(root))
         (root/"summary.json").write_text(json.dumps(summary,indent=2)+"\n")
         print(json.dumps(summary),flush=True)
     finally:
@@ -146,7 +146,7 @@ def exercise(cellar,binary,root,image):
 
 if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cellar",type=Path,required=True);parser.add_argument("--binary",type=Path,required=True)
+    parser.add_argument("--cellule",type=Path,required=True);parser.add_argument("--binary",type=Path,required=True)
     parser.add_argument("--rustfs-image",default="rustfs/rustfs:1.0.0-beta.8-glibc");parser.add_argument("--output",type=Path)
     args=parser.parse_args()
-    exercise(args.cellar.resolve(),args.binary.resolve(),(args.output or Path(tempfile.mkdtemp(prefix="cellar-census-parent-"))/"evidence").resolve(),args.rustfs_image)
+    exercise(args.cellule.resolve(),args.binary.resolve(),(args.output or Path(tempfile.mkdtemp(prefix="cellule-census-parent-"))/"evidence").resolve(),args.rustfs_image)

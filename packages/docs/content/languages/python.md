@@ -16,7 +16,7 @@ The [FastAPI order service](../../../../examples/python-fastapi/README.md) combi
 
 Build the executable with its verified Python environment, including the interpreter, standard library and dependency closure. Rebuild and replace the process when registrations or dependencies change. Check the target machine's native library requirements.
 
-[Python API and limitations](../../../../crates/cellar-python/README.md) · [Packaging tools](../../../../tools/python/README.md) · [Agent recipe](../../../../examples/python-agent/README.md)
+[Python API and limitations](../../../../crates/cellule-python/README.md) · [Packaging tools](../../../../tools/python/README.md) · [Agent recipe](../../../../examples/python-agent/README.md)
 
 ## Run the Python counter
 
@@ -28,9 +28,9 @@ export PYO3_PYTHON="$(command -v python3.14)"
 venv=examples/python/.venv/bin/python
 "$venv" -m pip install --require-hashes --only-binary :all: \
   -r examples/python/requirements.lock
-export CELLAR_PYTHON_SITE_PACKAGES="$("$venv" -c \
+export CELLULE_PYTHON_SITE_PACKAGES="$("$venv" -c \
   'import sysconfig; print(sysconfig.get_path("purelib"))')"
-cargo run --locked -p cellar-main --bin cellar -- \
+cargo run --locked -p cellule --bin cellule -- \
   dev examples/python/project.json --no-watch
 ```
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Check the bounded cell-group protocols and replay their counterexamples."""
 
@@ -214,7 +214,7 @@ def main():
         args.output.mkdir(parents=True)
         check(args.output, jar)
     else:
-        with tempfile.TemporaryDirectory(prefix="cellar-tlc-") as output:
+        with tempfile.TemporaryDirectory(prefix="cellule-tlc-") as output:
             check(Path(output), jar)
 
     if args.strict and GAPS:

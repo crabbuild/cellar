@@ -1,10 +1,10 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Typed RPC
 
 Purpose: Call a named cell's business methods from Rust, Python or TypeScript through one Protobuf contract.
 
-Status: **Experimental** · [Usage](../../tools/cellar-rpc-codegen/README.md) · [Example](../../tools/rpc/fixtures/counter.proto) · [Code](../../crates/cellar/application/rpc/mod.rs)
+Status: **Experimental** · [Usage](../../tools/cellule-rpc-codegen/README.md) · [Example](../../tools/rpc/fixtures/counter.proto) · [Code](../../crates/cellule/application/rpc/mod.rs)
 
 You declare the methods once in a `.proto` file. The generator writes a typed client
 and a server registration for each language, and any runtime can call any other, on
@@ -35,7 +35,7 @@ sequenceDiagram
     C-->>A: Typed response, or a code and an outcome
 ```
 
-A typed call is an ordinary cell call with a checked payload. Cellar routes it to the
+A typed call is an ordinary cell call with a checked payload. Cellule routes it to the
 cell's owner, so ownership, epochs and the output gate apply unchanged.
 
 ## Use it
@@ -62,7 +62,7 @@ message IncrementResponse {
 }
 ```
 
-[Generate the code](../../tools/cellar-rpc-codegen/README.md#generate), implement the
+[Generate the code](../../tools/cellule-rpc-codegen/README.md#generate), implement the
 handler, and register the service in the application. `DESCRIPTOR` holds the generated
 `contracts.binpb`:
 
@@ -95,8 +95,8 @@ switch (reply.result.case) {
 | Provider | Handler | Module exports | Native registration |
 | --- | --- | --- | --- |
 | Rust | `impl CounterHandler` | None | `CounterRegistration::register`, then `Registry::rpc_service` |
-| Python | Async methods in snake case | `__cellar_rpc__ = {"Counter": CounterRegistration}` | `cellar_python::Source::cell_rpc` |
-| TypeScript, JavaScript | Methods in camel case | `cells = { Counter }` and `rpc = { Counter: CounterRegistration }` | `cellar_javascript::Source::cell_rpc` |
+| Python | Async methods in snake case | `__cellule_rpc__ = {"Counter": CounterRegistration}` | `cellule_python::Source::cell_rpc` |
+| TypeScript, JavaScript | Methods in camel case | `cells = { Counter }` and `rpc = { Counter: CounterRegistration }` | `cellule_javascript::Source::cell_rpc` |
 
 Fleet and Raft classes use the same registration. A Python or JavaScript application
 that only calls a service declares the contract with `Source::rpc_contract`.
@@ -111,7 +111,7 @@ that only calls a service declares the contract with `Source::rpc_contract`.
 | Startup | A host refuses to start when a Python or JavaScript module's methods, types or codecs differ from the native registration. |
 | Validation | Hosts check message bytes against the contract and its limits before a language codec decodes them. |
 | Durability | The output gate holds the response until the provider's writes have their proof. |
-| Deadline | One budget covers the whole call: the shortest of the call timeout, the host's `CELLAR_OPERATION_DEADLINE_MS` and the parent call's remaining time. |
+| Deadline | One budget covers the whole call: the shortest of the call timeout, the host's `CELLULE_OPERATION_DEADLINE_MS` and the parent call's remaining time. |
 | Cancellation | It ends the handler's access to storage and other cells. It never undoes a committed write. |
 | Privacy | A failure carries a fixed code and an outcome. Exception text stays on the host. |
 
@@ -133,7 +133,7 @@ A generated client never retries. Each failure tells you whether the write may e
 | `Cancelled`, `DeadlineExceeded` | The caller stopped waiting |
 | `Unavailable` | Routing, ownership or the durability proof failed |
 | `InvalidResponse`, `Internal` | The handler returned an invalid message, or failed |
-| `OwnershipLost`, `DurabilityUnproven` | Only a handler reports these. Cellar reports its own failures of this kind as `Unavailable`. |
+| `OwnershipLost`, `DurabilityUnproven` | Only a handler reports these. Cellule reports its own failures of this kind as `Unavailable`. |
 
 When a handler lets one of these failures escape, for example from a nested call, its
 caller receives the same code. The outcome is always `unknown`, because the handler may
@@ -197,7 +197,7 @@ methods of both. Methods with the same name then share one handler.
 - A cell can call back into a cell that is waiting for it. Every step shares the first
   call's deadline and holds capacity until it ends.
 - Messages carry values. Storage, sockets and other live handles cannot cross a call.
-- Cellar publishes no latency or throughput figures for typed calls.
+- Cellule publishes no latency or throughput figures for typed calls.
 
 ## Decisions
 
@@ -214,11 +214,11 @@ methods of both. Methods with the same name then share one handler.
 
 | Concern | Source |
 | --- | --- |
-| Contract, digest and limits | [contract.rs](../../crates/cellar/application/rpc/contract.rs) |
-| Class registration and early refusal | [catalog.rs](../../crates/cellar/application/rpc/catalog.rs) |
-| Rust client and server table | [client.rs](../../crates/cellar/application/rpc/client.rs), [router.rs](../../crates/cellar/application/rpc/router.rs) |
-| Reply envelope and failure codes | [rpc.proto](../../proto/cellar/rpc.proto) |
-| Deadlines between nodes | [rpc_deadline.rs](../../crates/cellar/node/rpc_deadline.rs) |
-| JavaScript and Python clients | [client.js](../../packages/cellar-sdk/rpc/client.js), [rpc.py](../../crates/cellar-python/python/rpc.py) |
-| Code generator | [cellar-rpc-codegen](../../tools/cellar-rpc-codegen/main.rs) |
+| Contract, digest and limits | [contract.rs](../../crates/cellule/application/rpc/contract.rs) |
+| Class registration and early refusal | [catalog.rs](../../crates/cellule/application/rpc/catalog.rs) |
+| Rust client and server table | [client.rs](../../crates/cellule/application/rpc/client.rs), [router.rs](../../crates/cellule/application/rpc/router.rs) |
+| Reply envelope and failure codes | [rpc.proto](../../proto/cellule/rpc.proto) |
+| Deadlines between nodes | [rpc_deadline.rs](../../crates/cellule/node/rpc_deadline.rs) |
+| JavaScript and Python clients | [client.js](../../packages/cellule-sdk/rpc/client.js), [rpc.py](../../crates/cellule-python/python/rpc.py) |
+| Code generator | [cellule-rpc-codegen](../../tools/cellule-rpc-codegen/main.rs) |
 | Conformance and fault suites | [tools/rpc](../../tools/rpc/README.md) |

@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -6,10 +6,10 @@ import { mkdtemp, writeFile, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bundle } from "./build.mjs";
-import { response, request, utf8 } from "../../packages/cellar-sdk/index.js";
+import { response, request, utf8 } from "../../packages/cellule-sdk/index.js";
 
 async function project(source, action) {
-  const directory = await mkdtemp(join(tmpdir(), "cellar-javascript-"));
+  const directory = await mkdtemp(join(tmpdir(), "cellule-javascript-"));
   try {
     await writeFile(join(directory, "app.ts"), source);
     await writeFile(
@@ -62,7 +62,7 @@ test("bundle is reproducible and failed typecheck removes stale executable input
     assert.equal(first.bundle_sha256, second.bundle_sha256);
     assert.match(
       await readFile(join(directory, "app.js"), "utf8"),
-      /CellarApp/,
+      /CelluleApp/,
     );
     await writeFile(
       join(directory, "app.ts"),

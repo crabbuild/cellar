@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Drive protected placement through skew, slow service and oscillation."""
 
@@ -79,7 +79,7 @@ def exercise(lab):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    parser.add_argument("--binary", type=Path, default=Path("target/debug/cellar-perf-fault-cells"))
+    parser.add_argument("--binary", type=Path, default=Path("target/debug/cellule-perf-fault-cells"))
     args = parser.parse_args()
     instance = Lab(args.root.resolve(), args.binary.resolve(), "fleet", "http")
     try:

@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { useState } from "react"
 import { SourceLifecycle } from "@/components/event-lifecycle"
@@ -500,7 +500,7 @@ export function NodeEvents({ fleet, node }: { fleet: string; node: Node }) {
   const metrics = data.data?.metrics
   const label = (name: string) =>
     name
-      .replace(/^cellar_event_/, "")
+      .replace(/^cellule_event_/, "")
       .replace(/_(total|seconds)$/, "")
       .replaceAll("_", " ")
   return (

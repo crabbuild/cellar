@@ -1,13 +1,13 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # JavaScript bridge benchmark
 
 Compare embedded V8 with Node.js by running one TypeScript application on both.
 
-[Other performance tools](../README.md) · [JavaScript adapter](../../../crates/cellar-javascript/README.md) · [Capacity planning](../../../docs/16-capacity-scaling.md)
+[Other performance tools](../README.md) · [JavaScript adapter](../../../crates/cellule-javascript/README.md) · [Capacity planning](../../../docs/16-capacity-scaling.md)
 
 ```text
- load client ──HTTP──► cellar-javascript-perf ──► app.ts on V8 or Node
+ load client ──HTTP──► cellule-javascript-perf ──► app.ts on V8 or Node
  1 request per         release build, default        │ ctx.storage
  connection            bridge limits                 ▼
                                              local SQLite development bucket
@@ -22,21 +22,21 @@ You need Node 24 or later and the repository's Rust toolchain:
 ```sh
 npm ci --prefix tools/javascript --ignore-scripts
 node tools/perf/javascript/build.mjs
-cargo build --locked --release -p cellar-javascript --features embed,node \
-  --bin cellar-javascript-perf
+cargo build --locked --release -p cellule-javascript --features embed,node \
+  --bin cellule-javascript-perf
 node tools/perf/javascript/run.mjs
 ```
 
 Then summarize the directory that the run created:
 
 ```sh
-python3 tools/perf/javascript/summarize.py "$(ls -td .cellar/javascript-perf-[0-9]* | head -1)"
+python3 tools/perf/javascript/summarize.py "$(ls -td .cellule/javascript-perf-[0-9]* | head -1)"
 ```
 
 To check the setup first, make a short run:
 
 ```sh
-CELLAR_PERF_SECONDS=1 CELLAR_PERF_WARMUP=0 CELLAR_PERF_REPEATS=1 \
+CELLULE_PERF_SECONDS=1 CELLULE_PERF_WARMUP=0 CELLULE_PERF_REPEATS=1 \
   node tools/perf/javascript/run.mjs
 ```
 
@@ -51,12 +51,12 @@ CELLAR_PERF_SECONDS=1 CELLAR_PERF_WARMUP=0 CELLAR_PERF_REPEATS=1 \
 
 | Variable | Sets |
 | --- | --- |
-| `CELLAR_PERF_BACKENDS` | `v8`, `node`, or both with a comma |
-| `CELLAR_PERF_WORKLOADS` | Workload names, with commas |
-| `CELLAR_PERF_CONCURRENCY` | Client counts, up to 64 each |
-| `CELLAR_PERF_SECONDS`, `CELLAR_PERF_WARMUP`, `CELLAR_PERF_REPEATS` | Length and number of trials |
-| `CELLAR_PERF_HOST`, `CELLAR_PERF_APP` | Another host executable or application build |
-| `CELLAR_PERF_OUTPUT` | A results directory that does not exist yet |
+| `CELLULE_PERF_BACKENDS` | `v8`, `node`, or both with a comma |
+| `CELLULE_PERF_WORKLOADS` | Workload names, with commas |
+| `CELLULE_PERF_CONCURRENCY` | Client counts, up to 64 each |
+| `CELLULE_PERF_SECONDS`, `CELLULE_PERF_WARMUP`, `CELLULE_PERF_REPEATS` | Length and number of trials |
+| `CELLULE_PERF_HOST`, `CELLULE_PERF_APP` | Another host executable or application build |
+| `CELLULE_PERF_OUTPUT` | A results directory that does not exist yet |
 
 [run.mjs](run.mjs) holds the defaults and limits.
 

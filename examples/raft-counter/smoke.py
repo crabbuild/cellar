@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Run real native/Axum reads, remote routing and retained receipts after restart.
 
@@ -49,7 +49,7 @@ def run(binary, work, *, single_cell=False):
     secret = work / "http-token"
     secret.write_text(token)
     secret.chmod(0o600)
-    fixture = root / "crates/cellar/transport/tcp/fixtures"
+    fixture = root / "crates/cellule/transport/tcp/fixtures"
     argv = [str(binary), str(work), *(str(fixture / name) for name in
             ["ca.der", "server.der", "key.der"]), str(secret)]
     if single_cell:

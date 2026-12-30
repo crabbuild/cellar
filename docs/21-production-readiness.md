@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Production readiness
 
@@ -15,7 +15,7 @@ flowchart LR
     D -->|Something changed| B
 ```
 
-Cellar's own tests show that the framework works. They do not cover your data, your load,
+Cellule's own tests show that the framework works. They do not cover your data, your load,
 your store or your network.
 
 ## Check what is experimental
@@ -28,14 +28,14 @@ change too.
 | HTTP hosting, cell storage, queues, cron, workflows, files | Implemented | [Designs](design/README.md) |
 | Fleet and bucket durability | Implemented | [Fleet durability](design/fleet-durability.md) |
 | Containers on a local Docker or Podman engine | Implemented | [Containers](design/containers.md) |
-| Protected fleet profile, set with `CELLAR_FLEET_POLICY` | Experimental | [Protected profile](design/fleet-durability.md#protected-profile) |
+| Protected fleet profile, set with `CELLULE_FLEET_POLICY` | Experimental | [Protected profile](design/fleet-durability.md#protected-profile) |
 | Raft cell groups | Experimental | [Multi-Raft](design/multi-raft/README.md) |
 | Typed RPC | Experimental | [Typed RPC](design/typed-rpc.md) |
 | Outbox, streams and subscriptions | Experimental | [Event delivery](26-event-delivery.md) |
 | Python, JavaScript and Node.js handlers | Experimental | [Language runtimes](design/language-runtimes.md) |
-| Hosted container providers | Experimental | [Providers](../crates/cellar-container/README.md) |
+| Hosted container providers | Experimental | [Providers](../crates/cellule-container/README.md) |
 
-Cellar is pre-1.0. A release may change configuration and stored formats without a
+Cellule is pre-1.0. A release may change configuration and stored formats without a
 migration, so rehearse every upgrade on a restored copy.
 
 ## Prove the application
@@ -53,11 +53,11 @@ migration, so rehearse every upgrade on a restored copy.
 
 | Prove that | How | Guide |
 | --- | --- | --- |
-| The object store keeps its promises | Run `cellar diagnose` from each network that runs nodes, with the production credentials | [Topology](13-fleet-topology.md#start-the-nodes) |
+| The object store keeps its promises | Run `cellule diagnose` from each network that runs nodes, with the production credentials | [Topology](13-fleet-topology.md#start-the-nodes) |
 | Copies are where you think | Compare `durability.owner` in `/state` with your plan. Then stop a node, and a zone | [Topology](13-fleet-topology.md#know-how-many-copies-protect-a-write) |
 | The load fits with a node missing | Send your expected rate and mix, then remove a node | [Capacity](16-capacity-scaling.md#measure-your-own-workload) |
 | Only peers and operators reach the internal listener | Try it from a client's network, and expect no connection | [Security](14-security-tenancy.md#keep-the-internal-listener-private) |
-| Nodes stop in time | Check that your platform waits longer than `CELLAR_SHUTDOWN_TOTAL_MS` | [Stop a node](17-operations.md#stop-a-node) |
+| Nodes stop in time | Check that your platform waits longer than `CELLULE_SHUTDOWN_TOTAL_MS` | [Stop a node](17-operations.md#stop-a-node) |
 | Nothing expires your data | Look for lifecycle rules and cleanup jobs on the fleet's prefix. Only unfinished uploads may expire | [Backup](18-recovery-backup.md#back-up-a-fleet) |
 
 ## Prove the operation
@@ -97,6 +97,6 @@ the topology, a durability or shutdown option, or the load that you expect.
 
 ## Limits
 
-- Cellar does not promise a latency, an uptime, an RPO or an RTO. You measure yours.
+- Cellule does not promise a latency, an uptime, an RPO or an RTO. You measure yours.
 - A test on one machine says nothing about the loss of a host, a zone or a region.
-- Cellar runs in one region. Plan for the loss of the region outside Cellar.
+- Cellule runs in one region. Plan for the loss of the region outside Cellule.

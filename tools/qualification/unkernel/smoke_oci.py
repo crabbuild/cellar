@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 """Package ARM64 images and run their launchers with an empty host PATH."""
 
 import argparse
@@ -133,7 +133,7 @@ def check(cli, binary, kernel, image, builder, parent, pull=False, alpine=None,
         cmd = ['id -u', 'id -g', 'id -G', 'pwd', 'echo "$CHECK"', 'echo "$1"']
         entry = ["/bin/sh", "-ec", "; ".join(cmd), "worker"]
         (context / "Dockerfile").write_text(
-            "FROM debian:bookworm-slim\nWORKDIR /tmp\nUSER nobody\nENV CHECK=cellar\n"
+            "FROM debian:bookworm-slim\nWORKDIR /tmp\nUSER nobody\nENV CHECK=cellule\n"
             f"ENTRYPOINT {json.dumps(entry)}\n" + 'CMD ["image default"]\n'
         )
         named = json.loads(subprocess.check_output(
@@ -145,7 +145,7 @@ def check(cli, binary, kernel, image, builder, parent, pull=False, alpine=None,
                 [binary.resolve(), "oci", "run", key, kernel.resolve(), named["rootfs"],
                  named["sha256"], *command], cwd=root, env=offline, timeout=180,
             ))
-            expected["stdout"] = f"65534\n65534\n65534\n/tmp\ncellar\n{text}\n"
+            expected["stdout"] = f"65534\n65534\n65534\n/tmp\ncellule\n{text}\n"
             if result != [expected]:
                 raise RuntimeError(f"unexpected named user or entrypoint output: {result!r}")
 
@@ -182,7 +182,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("kernel", type=Path)
-    parser.add_argument("--cli", type=Path, default=ROOT / "target/debug/cellar")
+    parser.add_argument("--cli", type=Path, default=ROOT / "target/debug/cellule")
     parser.add_argument("--pull", action="store_true")
     parser.add_argument("--image", default="debian:bookworm-slim")
     parser.add_argument("--alpine", help="also run this Alpine reference")

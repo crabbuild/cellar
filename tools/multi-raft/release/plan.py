@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Validate delivery contracts and print executor briefs; never execute their commands."""
 
@@ -22,7 +22,7 @@ TASK_MANIFEST = (PACKAGE_PATH / "tasks.json").as_posix()
 PROFILE_MANIFEST = (PACKAGE_PATH / "profiles.json").as_posix()
 RELEASE_VALIDATION_FILES = [(PACKAGE_PATH / name).as_posix()
                             for name in ("baseline.json", "plan.py", "profiles.json")]
-HOST_MANIFEST = "crates/cellar/Cargo.toml"
+HOST_MANIFEST = "crates/cellule/Cargo.toml"
 STATUSES = {"TODO", "IN_PROGRESS", "BLOCKED", "DONE"}
 SHA256 = re.compile(r"[0-9a-f]{64}")
 REVISION = re.compile(r"[0-9a-f]{40}")
@@ -70,9 +70,9 @@ RELEASE_CASES = {
     "release_evidence_single_source",
 }
 PRIMITIVE_INTEGRATION_SCOPE = {
-    "crates/cellar/runtime/", "crates/cellar/storage/", "crates/cellar/node/",
-    "crates/cellar/execution/", "crates/cellar-logic/", "crates/cellar-native/",
-    "crates/cellar-ltx/", "crates/cellar-python/", "crates/cellar-javascript/",
+    "crates/cellule/runtime/", "crates/cellule/storage/", "crates/cellule/node/",
+    "crates/cellule/execution/", "crates/cellule-logic/", "crates/cellule-native/",
+    "crates/cellule-ltx/", "crates/cellule-python/", "crates/cellule-javascript/",
 }
 PRIMITIVE_CONTRACT_OUTPUTS = {
     "tools/multi-raft/release/primitive-inventory.json",
@@ -237,14 +237,14 @@ def test_command(task, toolchain, host_package):
 
 def task_commands(task, toolchain, host_package):
     test = test_command(task, toolchain, host_package)
-    commands = [cargo(toolchain, "check", "-p", host_package, "-p", "cellar-logic", "--all-targets", "--locked"),
+    commands = [cargo(toolchain, "check", "-p", host_package, "-p", "cellule-logic", "--all-targets", "--locked"),
                 test + ["--list"]]
     commands.extend(test + exact_arguments(task, case["name"]) for case in task["test_cases"])
     commands.extend([cargo(toolchain, "format", "--check"), cargo(toolchain, "check-layout"),
-                     cargo(toolchain, "clippy", "-p", host_package, "-p", "cellar-logic", "--all-targets",
+                     cargo(toolchain, "clippy", "-p", host_package, "-p", "cellule-logic", "--all-targets",
                            "--locked", "--", "-D", "warnings")])
     if task["id"] == "CG-01":
-        commands.append(cargo(toolchain, "test", "-p", "cellar-logic", "--lib", "--locked"))
+        commands.append(cargo(toolchain, "test", "-p", "cellule-logic", "--lib", "--locked"))
     if task["id"] == "CG-14":
         commands.append(["python3", "-m", "unittest", "discover", "-s", "tools/perf", "-p", "test_cell_groups.py"])
     if task["id"] == "CG-17":
@@ -261,12 +261,12 @@ def release_commands(toolchain, package):
             ["python3", "tools/native_test_shards.py", "check"],
             ["python3", "-m", "unittest", "discover", "-s", PACKAGE_PATH.as_posix(), "-p", "test_plan.py"],
             ["python3", "tools/check_native_dependencies.py"], ["python3", "tools/docs/check.py"],
-            cargo(toolchain, "check", "-p", package, "-p", "cellar-python", "--no-default-features", "--lib", "--locked"),
+            cargo(toolchain, "check", "-p", package, "-p", "cellule-python", "--no-default-features", "--lib", "--locked"),
             cargo(toolchain, "test", "-p", package, "--no-default-features", "--test", "native_cell_groups_public",
                   "--locked", "--", "feature_off_fleet_contract_unchanged", "--exact", "--test-threads=1"),
             cargo(toolchain, "test", "-p", package, "--test", "native_cli", "--locked", "--", "--test-threads=1"),
-            cargo(toolchain, "test", "-p", "cellar-admin", "--test", "console", "--locked", "--", "--test-threads=1"),
-            cargo(toolchain, "test", "-p", "cellar-axum", "--no-default-features", "--locked"),
+            cargo(toolchain, "test", "-p", "cellule-admin", "--test", "console", "--locked", "--", "--test-threads=1"),
+            cargo(toolchain, "test", "-p", "cellule-axum", "--no-default-features", "--locked"),
             cargo(toolchain, "check", "--workspace", "--all-targets", "--all-features", "--locked"),
             cargo(toolchain, "test", "--workspace", "--all-features", "--lib", "--tests", "--locked", "--", "--test-threads=1"),
             cargo(toolchain, "test", "--workspace", "--all-features", "--doc", "--locked"),
@@ -314,7 +314,7 @@ def validate_contract(manifest, baseline, profiles, root):
             require(within(root, path).exists(), f"{tid}: missing source scope: {path}")
         require(task["scope"] and task["stop_conditions"] and task["out_of_scope"], f"{tid}: incomplete scope")
         require(CASE.fullmatch(task.get("test_target", "")), f"{tid}: invalid test target")
-        require(f'crates/cellar/tests/{task["test_target"]}.rs' in task["creates"], f"{tid}: missing target output")
+        require(f'crates/cellule/tests/{task["test_target"]}.rs' in task["creates"], f"{tid}: missing target output")
         for path in task["creates"]:
             within(root, path)
             require(path not in producers, f"Duplicate output: {path}")
@@ -747,7 +747,7 @@ def check_evidence(task, record, manifest, baseline, profiles, profile_digest, r
     require(nonempty(record.get("environment")) and nonempty(record.get("limitations")), "Missing evidence scope")
     cohort = manifest["tasks"] if tid == "CG-16" else [task]
     required_paths = {baseline["anchors"][a]["path"] for t in cohort for a in t["anchors"]}
-    required_paths.update(f'crates/cellar/tests/{t["test_target"]}.rs' for t in cohort)
+    required_paths.update(f'crates/cellule/tests/{t["test_target"]}.rs' for t in cohort)
     inputs = record.get("source_inputs", [])
     require(isinstance(inputs, list) and inputs, "Missing source input inventory")
     paths = set()
@@ -846,10 +846,10 @@ def brief(task, manifest, baseline, root):
              "transactions, old-format migration or quorum bypass is allowed.", "",
              "Read this repository's AGENTS.md and docs/design/multi-raft/README.md.",
              "Use Rust 1.98.1, locked Cargo and a private writable workspace-volume CARGO_TARGET_DIR.",
-             "Keep cellar-logic pure; use execution-domain I/O/timers, typed failures and joined owners.",
+             "Keep cellule-logic pure; use execution-domain I/O/timers, typed failures and joined owners.",
              "Use leaf.rs with sibling leaf_tests.rs or component/mod.rs. Markers remain 1 with fresh domains.",
              "Use native_raft_snapshot.rs/support/raft_cluster.rs real-image fixtures, not stub markers.",
-             "Do not enable cellar_internal_tests without its external harness. Preserve licenses and secrets.", "",
+             "Do not enable cellule_internal_tests without its external harness. Preserve licenses and secrets.", "",
              "## Drift and source context", "", f"Run `python3 {PACKAGE_PATH.as_posix()}/plan.py preflight --task {task['id']}`.",
              "Expected exit 0. A changed input requires review and a recorded successor baseline, not blind rehashing.", ""]
     for name in task["anchors"]:
@@ -861,7 +861,7 @@ def brief(task, manifest, baseline, root):
                   "Keep unrelated work. Use codex/ branches and the active PR; no merge is implied.", "", "Out of scope:", ""])
     lines.extend(f'- {item}' for item in task["out_of_scope"])
     lines.extend(["", "## Steps and verification", ""])
-    target = root / f'crates/cellar/tests/{task["test_target"]}.rs'
+    target = root / f'crates/cellule/tests/{task["test_target"]}.rs'
     lines.append("Test target: " + ("present; inspect its real assertions." if target.is_file() else "PLANNED OUTPUT, currently absent. Create it; absence is not a pass."))
     prefix = test_command(task, manifest["toolchain"], host_package)
     for n, step in enumerate(task["steps"], 1):

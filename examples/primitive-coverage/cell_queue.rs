@@ -1,10 +1,10 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Lost-reply probe. The command returns before delivery. Only the worker
 //! can create the completion state read by the independent query.
 use crate::application::digest;
 use anyhow::{bail, ensure, Context as _, Result};
-use cellar::sdk::{
+use cellule::sdk::{
     cell_queue::{self, Delivery, Error, Policy, Stats},
     cell_storage,
     consensus::{CommandContext, QueryContext, RaftClass},
@@ -112,7 +112,7 @@ fn submit(ctx: &CommandContext<'_>, payload: &[u8]) -> Result<Vec<u8>> {
         ensure!(restored.id == id && restored.body == serde_json::to_vec(path)?);
         ensure!(manual.pop()?.is_none());
         let deferred = matches!(cut, "redeploy" | "idle" | "movement" | "disaster");
-        let at = cellar::asyncrt::wall_ms()
+        let at = cellule::asyncrt::wall_ms()
             + match cut {
                 "clock" => 8_000,
                 "redeploy" => 30_000,
@@ -175,7 +175,7 @@ pub async fn deliver(
         let due = tx
             .get_json(&format!("due/{path}"))?
             .context("missing deadline")?;
-        ensure!(cellar::asyncrt::wall_ms() >= due.as_i64().context("invalid deadline")?);
+        ensure!(cellule::asyncrt::wall_ms() >= due.as_i64().context("invalid deadline")?);
         match (attempts.as_slice(), job.attempt) {
             ([], 1) if cut == "leader" => {
                 // Leave the job leased across physical owner loss.
@@ -270,12 +270,12 @@ fn state(ctx: &QueryContext<'_>, _: &[u8]) -> Result<Vec<u8>> {
 /// A missing namespace or a store failure is never an acceptable rejection.
 pub async fn deployment(
     config: &crate::configuration::Config,
-    domain: &cellar::sdk::ExecutionDomain,
+    domain: &cellule::sdk::ExecutionDomain,
     effects: &crate::events::Effects,
 ) -> Result<serde_json::Value> {
     use crate::configuration::{Mode, Namespace, PROBE};
-    use cellar::raft::hosting::{Catalog, CatalogError};
-    use cellar::sdk::consensus::RegistrationError;
+    use cellule::raft::hosting::{Catalog, CatalogError};
+    use cellule::sdk::consensus::RegistrationError;
     let current = effects.queue_class()?;
     let candidate = register(RaftClass::new(PROBE, 2, digest("changed-queue-schema"))?)?;
     let mut stale = current.contract(SUBMIT).context("queue contract")?;

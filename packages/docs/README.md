@@ -1,8 +1,8 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
-# Cellar documentation website
+# Cellule documentation website
 
-The Cellar website uses Next.js, Fumadocs Core and UI, React and TypeScript.
+The Cellule website uses Next.js, Fumadocs Core and UI, React and TypeScript.
 It exports a static site for Cloudflare Workers Static Assets at `cellule.dev`.
 The [developer introduction](content/index.md) leads into the guides,
 examples and interactive diagrams.
@@ -22,7 +22,7 @@ Open [the homepage](http://127.0.0.1:8787/) or pick a
 [developer quickstart](http://127.0.0.1:8787/docs/). Try the
 [Multi-Raft simulator](http://127.0.0.1:8787/docs/architecture/multi-raft/)
 and the [durability comparison](http://127.0.0.1:8787/docs/durability/).
-All simulations run in the browser. They require no live Cellar cluster,
+All simulations run in the browser. They require no live Cellule cluster,
 object store or Cloudflare account. Use `npm run dev` for component work on
 port 3000. Restart it after changes to imported guides or the content inventory.
 
@@ -164,7 +164,7 @@ switches every diagram between its visual and text views.
 The cross-browser suite covers the labs, search, keyboard access, copy buttons,
 theme, redirects and representative automated accessibility scans. Use the
 [project harnesses](../../docs/19-testing-qualification.md) to qualify real
-Cellar deployments.
+Cellule deployments.
 
 ## Release to Cloudflare
 
@@ -270,8 +270,8 @@ decision, a worked example and a link to the deeper contract.
 
 The searchable index at `/docs/primitives/` groups related APIs by task.
 Cross-check new capabilities against the public modules in the
-[application facade](../../crates/cellar/application/mod.rs), re-exports in the
-[SDK](../../crates/cellar/sdk.rs) and the [API map](../../docs/22-api-reference.md)
+[application facade](../../crates/cellule/application/mod.rs), re-exports in the
+[SDK](../../crates/cellule/sdk.rs) and the [API map](../../docs/22-api-reference.md)
 when updating the index. The examples illustrate specific paths. Support still requires
 verification for each runtime and deployment mode.
 
@@ -304,13 +304,13 @@ These sources provide the adapter and integration details.
 
 | Destination | Source material |
 | --- | --- |
-| Rust and Axum | [cellar](../../crates/cellar/README.md), [Axum and OpenAPI](../../crates/cellar-axum/README.md) |
-| Python and FastAPI | [CPython adapter](../../crates/cellar-python/README.md), [FastAPI](../../examples/python-fastapi/README.md) |
-| JavaScript and TypeScript | [V8 and Node.js backends](../../crates/cellar-javascript/README.md), [SDK and filesystem tools](../cellar-sdk/README.md), [shared guest operations](../../crates/cellar-guest/README.md) |
-| Optional compatibility | [Experimental Workers facade](../cellar-cloudflare/README.md), [R2 subset](../cellar-cloudflare/r2.md), [previews](../cellar-cloudflare/previews.md) |
-| Containers and providers | [Container contracts](../../crates/cellar-container/README.md), [outbound transport](../../crates/cellar-egress/README.md) |
-| Management | [Admin API](../../crates/cellar-admin/README.md), [console](../console/README.md), [FleetCare](../../examples/fleetcare/README.md) |
-| Internals | [Decision core](../../crates/cellar-logic/README.md), [owned values](../../crates/cellar-native/README.md), [capture and restore](../../crates/cellar-ltx/README.md) |
+| Rust and Axum | [cellule](../../crates/cellule/README.md), [Axum and OpenAPI](../../crates/cellule-axum/README.md) |
+| Python and FastAPI | [CPython adapter](../../crates/cellule-python/README.md), [FastAPI](../../examples/python-fastapi/README.md) |
+| JavaScript and TypeScript | [V8 and Node.js backends](../../crates/cellule-javascript/README.md), [SDK and filesystem tools](../cellule-sdk/README.md), [shared guest operations](../../crates/cellule-guest/README.md) |
+| Optional compatibility | [Experimental Workers facade](../cellule-cloudflare/README.md), [R2 subset](../cellule-cloudflare/r2.md), [previews](../cellule-cloudflare/previews.md) |
+| Containers and providers | [Container contracts](../../crates/cellule-container/README.md), [outbound transport](../../crates/cellule-egress/README.md) |
+| Management | [Admin API](../../crates/cellule-admin/README.md), [console](../console/README.md), [FleetCare](../../examples/fleetcare/README.md) |
+| Internals | [Decision core](../../crates/cellule-logic/README.md), [owned values](../../crates/cellule-native/README.md), [capture and restore](../../crates/cellule-ltx/README.md) |
 
 ## Example inventory
 

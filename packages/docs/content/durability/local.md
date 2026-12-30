@@ -9,7 +9,7 @@ The local store lives on the development machine.
 From a checkout with the [quickstart prerequisites](../../../../docs/02-quickstart.md), start the example.
 
 ```sh
-cargo run -p cellar-main --bin cellar --locked -- dev examples/native-counter/project.json
+cargo run -p cellule --bin cellule --locked -- dev examples/native-counter/project.json
 ```
 
 In another terminal, increment alpha once. Read both names and keep the observed values.
@@ -29,7 +29,7 @@ curl -sS http://127.0.0.1:9876/counters/alpha
 
 ## Preserve local state
 
-Keep the project's entire `.cellar` directory. Committed objects may live in WAL sidecars. For an offline copy, first stop every client. The CLI's `--clean` option deliberately resets local state. It has no place in the restart check.
+Keep the project's entire `.cellule` directory. Committed objects may live in WAL sidecars. For an offline copy, first stop every client. The CLI's `--clean` option deliberately resets local state. It has no place in the restart check.
 
 Local persistence cannot establish disk-loss tolerance. Compare [Bucket](bucket.md) and [Fleet](fleet.md) before selecting a deployment.
 

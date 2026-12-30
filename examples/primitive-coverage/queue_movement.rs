@@ -1,17 +1,17 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! A disposable controller per request and a joined execution worker per voter.
 //! Only the fleet catalog and directory carry the operation across admission
 //! and execution. No in-memory prepared plan crosses that boundary.
-#[path = "../../crates/cellar/tests/support/cell_group_archive_verifier.rs"]
+#[path = "../../crates/cellule/tests/support/cell_group_archive_verifier.rs"]
 mod verifier;
 
 use crate::configuration::{Config, Mode, Namespace, PROBE, TIMEOUT};
 use anyhow::{ensure, Context as _, Result};
-use cellar::fleet::management::*;
-use cellar::raft::hosting::{CellGroupRecoveryPool, RaftCellsOperator, RaftNamespaceRegistration};
-use cellar::raft::verification::cell_groups::{CellGroupArchiveTailLimits, TransitionPhase};
-use cellar::sdk::{consensus::*, ExecutionDomain};
+use cellule::fleet::management::*;
+use cellule::raft::hosting::{CellGroupRecoveryPool, RaftCellsOperator, RaftNamespaceRegistration};
+use cellule::raft::verification::cell_groups::{CellGroupArchiveTailLimits, TransitionPhase};
+use cellule::sdk::{consensus::*, ExecutionDomain};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -89,7 +89,7 @@ impl Controller {
     ) -> Result<Value> {
         ensure!(config.queue_movement && config.voters.len() == 4);
         if config.mode == Mode::Unmanaged && !matches!(action, "right" | "merged") {
-            return Box::pin(cellar_primitive_coverage::static_movement::run(
+            return Box::pin(cellule_primitive_coverage::static_movement::run(
                 config,
                 domain,
                 service,

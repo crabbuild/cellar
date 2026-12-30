@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createMethod, RpcClient } from "../../packages/cellar-sdk/rpc/index.js";
+import { createMethod, RpcClient } from "../../packages/cellule-sdk/rpc/index.js";
 import { GetCountRequestSchema, GetCountResponseSchema } from "./fixtures/generated/typescript/counter_pb.ts";
 import { testBudget } from "./test-budgets.mjs";
 
@@ -18,7 +18,7 @@ function probe({cap = 5000, parent = Infinity, verify = 0, encode = 0, deliver =
     encodeMessage() { encoded++; clock.now += encode; return new Uint8Array(); },
     decodeMessage() { decoded++; clock.now += decode; return {ok:true}; },
   });
-  const context = {[Symbol.for("cellar.rpc")]: {
+  const context = {[Symbol.for("cellule.rpc")]: {
     check() {}, budget() { return budget; },
     verify() { clock.now += verify; return {}; },
     async call(metadata, bytes, signal, original) {
@@ -79,7 +79,7 @@ test("controls snapshot before asynchronous native admission and failures still 
   for (const invalid of [false, true]) {
     const p = probe();
     let admit;
-    p.context[Symbol.for("cellar.rpc")].budget = () => new Promise(resolve => { admit = resolve; });
+    p.context[Symbol.for("cellule.rpc")].budget = () => new Promise(resolve => { admit = resolve; });
     let reads = 0;
     const options = {get timeoutMs() { reads++; if (invalid) throw Error("private getter"); return 17; }};
     const call = p.client.call(p.method, {}, options);

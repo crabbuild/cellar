@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Measure fresh Linux boots, warm commands and disposable restores through actual root cells.
 #![recursion_limit = "256"]
@@ -6,10 +6,10 @@
 mod host;
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{
+use cellule::sdk::{
     http::Response, memory::resident_bytes, Cell, Context, HandlerFuture, Invocation, Output,
 };
-use cellar_container::{
+use cellule_container::{
     unkernel::{Config, Image, Job, RuntimeLimits, Template, Unkernel},
     Adapter, Limits, Operation, Ownership,
 };
@@ -71,7 +71,7 @@ impl Cell for Probe {
                 ));
             }
             if matches!(request.method.as_str(), "PUT" | "PATCH") {
-                let start = cellar::asyncrt::instant();
+                let start = cellule::asyncrt::instant();
                 let (retained_bytes, boot_us) = if request.method == "PUT" {
                     let template = self.compute.prepare(&context, Job::new(["true"])).await?;
                     let size = template.retained_bytes();
@@ -132,7 +132,7 @@ impl Cell for Probe {
                 "unexpected guest state"
             );
             let command = json!({"options": {"cmd": ["uname", "-s"]}, "max_bytes": 64});
-            let start = cellar::asyncrt::instant();
+            let start = cellule::asyncrt::instant();
             let boot_us = if cold {
                 call(Operation::Start, json!({"options": {}})).await?;
                 Some(micros(start.elapsed()))
@@ -237,7 +237,7 @@ struct Settled {
     cycle: u64,
     elapsed_us: u64,
     rss_bytes: u64,
-    libc: Option<cellar::memory::LibcMallocStats>,
+    libc: Option<cellule::memory::LibcMallocStats>,
 }
 
 // Run once after the last timed cycle, while the same host is still live.
@@ -366,7 +366,7 @@ async fn measure(
     }))
 }
 
-#[allow(clippy::disallowed_methods)] // Measure process startup and load CLI input before starting Cellar.
+#[allow(clippy::disallowed_methods)] // Measure process startup and load CLI input before starting Cellule.
 fn main() -> Result<()> {
     let entry = Instant::now();
     let baseline = rss()?;
@@ -387,7 +387,7 @@ fn main() -> Result<()> {
     let bytes = std::fs::read(&kernel).with_context(|| format!("read {kernel}"))?;
     let load_us = micros(entry.elapsed());
     let start = Instant::now();
-    let mut image = match std::env::var_os("CELLAR_UNKERNEL_CACHE") {
+    let mut image = match std::env::var_os("CELLULE_UNKERNEL_CACHE") {
         Some(path) => Image::compile_cached(&bytes, std::path::Path::new(&path))?,
         None => Image::compile(&bytes)?,
     };
@@ -396,10 +396,10 @@ fn main() -> Result<()> {
     let compile_us = micros(start.elapsed());
     drop(bytes);
     let compiled = rss()?;
-    let root = if let Some(bundle) = std::env::var_os("CELLAR_UNKERNEL_IMAGE") {
+    let root = if let Some(bundle) = std::env::var_os("CELLULE_UNKERNEL_IMAGE") {
         let start = Instant::now();
         let (disk, digest) =
-            cellar::native_deploy::read_unkernel_root(std::path::Path::new(&bundle))?;
+            cellule::native_deploy::read_unkernel_root(std::path::Path::new(&bundle))?;
         let size = disk.len();
         image = image.with_rootfs(disk, &digest)?;
         let load_us = micros(start.elapsed());
@@ -411,7 +411,7 @@ fn main() -> Result<()> {
     let config = Config::wasmtime(CLASS, Arc::new(image), Ownership::LocalChecksAndExpiry)?
         .limits(cells, MEMORY_MIB, Duration::from_secs(300))?
         .template_memory_limits(cells * per_cell, per_cell)?;
-    let config = if std::env::var_os("CELLAR_UNKERNEL_GOVERNOR").is_some() {
+    let config = if std::env::var_os("CELLULE_UNKERNEL_GOVERNOR").is_some() {
         let mib = MEMORY_MIB as usize;
         config.resource_limits(
             RuntimeLimits::default()
@@ -435,8 +435,8 @@ fn main() -> Result<()> {
         .worker_threads(4)
         .enable_all()
         .build()?;
-    let templates = std::env::var_os("CELLAR_UNKERNEL_TEMPLATES").is_some();
-    let seconds = std::env::var("CELLAR_UNKERNEL_SOAK_SECONDS")
+    let templates = std::env::var_os("CELLULE_UNKERNEL_TEMPLATES").is_some();
+    let seconds = std::env::var("CELLULE_UNKERNEL_SOAK_SECONDS")
         .ok()
         .map(|s| s.parse::<u64>())
         .transpose()?
@@ -521,9 +521,9 @@ fn main() -> Result<()> {
                         cycle: cycles,
                         elapsed_us: micros(elapsed),
                         rss_bytes: settled,
-                        libc: cellar::memory::libc_malloc_stats(),
+                        libc: cellule::memory::libc_malloc_stats(),
                     };
-                    cellar::note!("unkernel soak {}", serde_json::to_string(&sample)?);
+                    cellule::note!("unkernel soak {}", serde_json::to_string(&sample)?);
                     samples.push(sample);
                     next_minute = minute + 1;
                 }
@@ -563,7 +563,7 @@ fn main() -> Result<()> {
         "rewrite_hit":rewrite_hit, "cache_hit":cache_hit, "guest_mib":MEMORY_MIB, "load_us":load_us, "compile_us": compile_us,
         "baseline_rss_bytes":baseline, "compiled_rss_bytes":compiled, "results":results,
     });
-    cellar::cli_output::Output::new(cellar::cli_output::Format::Text)
+    cellule::cli_output::Output::new(cellule::cli_output::Format::Text)
         .line(format_args!("{}", serde_json::to_string_pretty(&report)?))?;
     Ok(())
 }

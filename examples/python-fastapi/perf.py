@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Benchmark the real FastAPI order service using private local durable state.
 
@@ -194,12 +194,12 @@ def start_host(args, directory, *, host_cpus=None):
     directory.mkdir()
     project = private_project(args.project, directory)
     evidence = directory / "host-affinity.json"
-    environment = {"CELLAR_TOKIO_THREADS": str(args.rust_threads),
-                   "CELLAR_DURABILITY": "bucket", "CELLAR_SHUTDOWN_TOTAL_MS": "15000",
-                   "CELLAR_SHUTDOWN_REPORT_JSON": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+    environment = {"CELLULE_TOKIO_THREADS": str(args.rust_threads),
+                   "CELLULE_DURABILITY": "bucket", "CELLULE_SHUTDOWN_TOTAL_MS": "15000",
+                   "CELLULE_SHUTDOWN_REPORT_JSON": "1", "PYTHONDONTWRITEBYTECODE": "1"}
     if getattr(args, "resident_cells", None) is not None:
-        environment["CELLAR_MAX_RESIDENT_CELLS"] = str(args.resident_cells)
-    host = Host(args.cellar, project, directory, command_prefix=affinity.prefix(host_cpus, evidence),
+        environment["CELLULE_MAX_RESIDENT_CELLS"] = str(args.resident_cells)
+    host = Host(args.cellule, project, directory, command_prefix=affinity.prefix(host_cpus, evidence),
                 extra_env=environment)
     try:
         origin = host.ready()
@@ -256,7 +256,7 @@ def render(document):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cellar", type=Path, required=True)
+    parser.add_argument("--cellule", type=Path, required=True)
     parser.add_argument("--project", type=Path, required=True, help="prepared inventory-bound project; prefer profile lab/release")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--concurrency", type=int, nargs="+", default=[1, 8, 32])
@@ -268,7 +268,7 @@ def main():
     args = parser.parse_args()
     require(all(1 <= n <= 32 for n in args.concurrency) and 1 <= args.repetitions <= 5 and
             args.read_seconds > 0 and 32 <= args.writes <= 1024 and args.rust_threads > 0, "invalid workload bounds")
-    args.cellar, args.project, args.output = (p.resolve() for p in (args.cellar, args.project, args.output))
+    args.cellule, args.project, args.output = (p.resolve() for p in (args.cellule, args.project, args.output))
     args.output.mkdir()
     config = json.loads(args.project.read_text())
     inventory = Path(config["python_environment"]["inventory"])

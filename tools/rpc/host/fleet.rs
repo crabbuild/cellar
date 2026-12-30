@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Real authenticated fleet inputs for the all-language RPC qualification.
 use anyhow::{ensure, Context as _, Result};
-use cellar::{bucket::Bucket, sdk::*};
+use cellule::{bucket::Bucket, sdk::*};
 use std::{path::Path, sync::Arc, time::Duration};
 
 use super::native::fixture as deployment;
@@ -56,7 +56,7 @@ pub async fn start_configured(
             max_outbound_websockets: 8,
             ownership_on_evict: OwnershipOnEvict::Sticky,
             require_node_lease: true,
-            peer_protocol: cellar::peer_auth::PROTOCOL_VERSION,
+            peer_protocol: cellule::peer_auth::PROTOCOL_VERSION,
             operation_deadline_ms: Some(10_000),
             owner_log_recovery_backoff_ms: 50,
             owner_log_recovery_attempts: 3,

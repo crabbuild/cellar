@@ -1,11 +1,11 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Cloudflare counter
 
 A durable counter on one Cloudflare Container. SQLite runs on the container's disk, R2
 makes each change durable, and a web page shows where every request spends its time.
 
-It shows how to run a Cellar host behind a Worker, how to make a write safe to retry,
+It shows how to run a Cellule host behind a Worker, how to make a write safe to retry,
 and how to wait until a change is durable before you answer.
 
 ## Run it
@@ -13,7 +13,7 @@ and how to wait until a change is durable before you answer.
 You can run the counter on your own machine without a Cloudflare account:
 
 ```sh
-cargo run --locked -p cellar-main --bin cellar-cloudflare-counter
+cargo run --locked -p cellule --bin cellule-cloudflare-counter
 ```
 
 It listens on `127.0.0.1:8080` and keeps its state until you stop it.
@@ -57,7 +57,7 @@ sequenceDiagram
     C-->>P: Count, with the time of each stage
 ```
 
-- [main.rs](main.rs) is the Cellar application. The `demo` and `check` counters are
+- [main.rs](main.rs) is the Cellule application. The `demo` and `check` counters are
   separate cells, each with its own database.
 - The value and the client's receipt change together, so a retry can always tell
   whether the first attempt counted.
@@ -119,7 +119,7 @@ add them up.
 | Container request | The request to the container and its full answer |
 | SQLite work | The queries inside the cell |
 | R2 durability gate | Waiting until the change is durable, including the upload |
-| R2 PUT, GET, DELETE probe | A separate test from the Worker, not Cellar's own traffic |
+| R2 PUT, GET, DELETE probe | A separate test from the Worker, not Cellule's own traffic |
 
 The `server-timing` header carries the same numbers, and `verify.py` can fail on a slow
 read: see `--max-read-cell-ms` and `--max-read-dispatch-ms`.

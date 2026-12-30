@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Check native and Python routing failures through a compiled private host."""
 import argparse
@@ -14,7 +14,7 @@ from python.smoke import check_report
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--cellar', type=Path, required=True)
+    parser.add_argument('--cellule', type=Path, required=True)
     parser.add_argument('--project', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--expect-free-threaded', action='store_true')
@@ -29,8 +29,8 @@ def main():
     # exception, changing application code, or touching another host's state.
     config['primary']['bindings'] = [binding for binding in bindings if binding['name'] != 'ORDERS']
     project.write_text(json.dumps(config, indent=2) + '\n')
-    host = Host(args.cellar.resolve(), project, args.output,
-                extra_env={'CELLAR_SHUTDOWN_REPORT_JSON': '1', 'PYTHONDONTWRITEBYTECODE': '1'})
+    host = Host(args.cellule.resolve(), project, args.output,
+                extra_env={'CELLULE_SHUTDOWN_REPORT_JSON': '1', 'PYTHONDONTWRITEBYTECODE': '1'})
     try:
         origin = host.ready()
         health = request(origin, '/health')
@@ -43,7 +43,7 @@ def main():
             for method, body in [('GET', None), ('POST', payload),
                                  ('PATCH', dict(expected_version=1, status='confirmed'))]:
                 response = request(origin, path, method=method, data=body, status=503)
-                assert response == dict(detail='Cellar operation failed', code='Ambiguous', outcome='unknown'), response
+                assert response == dict(detail='Cellule operation failed', code='Ambiguous', outcome='unknown'), response
         assert request(origin, '/health')['framework'] == 'fastapi'
     finally:
         host.stop()

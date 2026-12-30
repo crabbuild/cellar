@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 name: Container runtime qualification
 
@@ -24,16 +24,16 @@ env:
 jobs:
   runtimes:
     runs-on: ubuntu-24.04
-    # A cold build of the cellar test executable alone can exceed 20 minutes.
+    # A cold build of the cellule test executable alone can exceed 20 minutes.
     timeout-minutes: 75
     env:
       RUSTUP_TOOLCHAIN: "1.98.1"
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_TARGET_DIR: '${{ github.workspace }}/.cellar/target-container-runtime'
+      CARGO_TARGET_DIR: '${{ github.workspace }}/.cellule/target-container-runtime'
       JOB_IMAGE: python:3.13-alpine
-      CELLAR_RUNTIME_QUALIFY_SOCKET: /var/run/docker.sock
+      CELLULE_RUNTIME_QUALIFY_SOCKET: /var/run/docker.sock
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust
@@ -59,58 +59,58 @@ jobs:
         run: |
           docker pull -q "$JOB_IMAGE"
           printf 'FROM alpine:3.20\nRUN apk add --no-cache nftables\n' \
-            | docker build -q -t cellar-runtime-fence -
+            | docker build -q -t cellule-runtime-fence -
           job=$(docker image inspect -f '{{.Id}}' "$JOB_IMAGE"); job=${job#sha256:}
-          fence=$(docker image inspect -f '{{.Id}}' cellar-runtime-fence); fence=${fence#sha256:}
-          docker tag "$JOB_IMAGE" "cellar-image:$job"
-          docker tag cellar-runtime-fence "cellar-image:$fence"
-          echo "CELLAR_RUNTIME_QUALIFY_IMAGE=$job" >> "$GITHUB_ENV"
-          echo "CELLAR_RUNTIME_QUALIFY_FENCE=$fence" >> "$GITHUB_ENV"
+          fence=$(docker image inspect -f '{{.Id}}' cellule-runtime-fence); fence=${fence#sha256:}
+          docker tag "$JOB_IMAGE" "cellule-image:$job"
+          docker tag cellule-runtime-fence "cellule-image:$fence"
+          echo "CELLULE_RUNTIME_QUALIFY_IMAGE=$job" >> "$GITHUB_ENV"
+          echo "CELLULE_RUNTIME_QUALIFY_FENCE=$fence" >> "$GITHUB_ENV"
           docker image inspect -f '{{index .RepoDigests 0}}' "$JOB_IMAGE"
           mkdir -p "$RUNNER_TEMP/runtime-reports"
       - name: Check controller inventory requests against Docker
         env:
-          CELLAR_PROVIDER_ENGINE_SOCKET: /var/run/docker.sock
-        run: cargo test --locked -p cellar-container --lib engine_inventory_contract -- --test-threads=1
+          CELLULE_PROVIDER_ENGINE_SOCKET: /var/run/docker.sock
+        run: cargo test --locked -p cellule-container --lib engine_inventory_contract -- --test-threads=1
       - name: Build the qualification test
-        run: cargo test --locked -p cellar-main --test native_container_runtime --no-run
+        run: cargo test --locked -p cellule --test native_container_runtime --no-run
       - name: Qualify runc (baseline)
         id: runc
         continue-on-error: true
         env:
-          CELLAR_RUNTIME_QUALIFY_RUNTIME: runc
-          CELLAR_RUNTIME_QUALIFY_REPORT: ${{ runner.temp }}/runtime-reports/runc.json
-        run: cargo test --locked -p cellar-main --test native_container_runtime -- --ignored --nocapture --test-threads=1
+          CELLULE_RUNTIME_QUALIFY_RUNTIME: runc
+          CELLULE_RUNTIME_QUALIFY_REPORT: ${{ runner.temp }}/runtime-reports/runc.json
+        run: cargo test --locked -p cellule --test native_container_runtime -- --ignored --nocapture --test-threads=1
       - name: Qualify runsc with gVisor's defaults
         id: runsc
         continue-on-error: true
         env:
-          CELLAR_RUNTIME_QUALIFY_RUNTIME: runsc
-          CELLAR_RUNTIME_QUALIFY_REPORT: ${{ runner.temp }}/runtime-reports/runsc.json
-          CELLAR_RUNTIME_QUALIFY_KNOWN: ${{ env.GVISOR_KNOWN }},${{ env.GVISOR_OVERLAY_KNOWN }}
-        run: cargo test --locked -p cellar-main --test native_container_runtime -- --ignored --nocapture --test-threads=1
+          CELLULE_RUNTIME_QUALIFY_RUNTIME: runsc
+          CELLULE_RUNTIME_QUALIFY_REPORT: ${{ runner.temp }}/runtime-reports/runsc.json
+          CELLULE_RUNTIME_QUALIFY_KNOWN: ${{ env.GVISOR_KNOWN }},${{ env.GVISOR_OVERLAY_KNOWN }}
+        run: cargo test --locked -p cellule --test native_container_runtime -- --ignored --nocapture --test-threads=1
       - name: Qualify runsc with shared file access and no root overlay
         id: runsc-shared
         continue-on-error: true
         env:
-          CELLAR_RUNTIME_QUALIFY_RUNTIME: runsc-shared
-          CELLAR_RUNTIME_QUALIFY_REPORT: ${{ runner.temp }}/runtime-reports/runsc-shared.json
-          CELLAR_RUNTIME_QUALIFY_KNOWN: ${{ env.GVISOR_KNOWN }}
-        run: cargo test --locked -p cellar-main --test native_container_runtime -- --ignored --nocapture --test-threads=1
+          CELLULE_RUNTIME_QUALIFY_RUNTIME: runsc-shared
+          CELLULE_RUNTIME_QUALIFY_REPORT: ${{ runner.temp }}/runtime-reports/runsc-shared.json
+          CELLULE_RUNTIME_QUALIFY_KNOWN: ${{ env.GVISOR_KNOWN }}
+        run: cargo test --locked -p cellule --test native_container_runtime -- --ignored --nocapture --test-threads=1
       - name: Qualify runsc as Docker's default runtime
-        # Cellar's fence container programs the host firewall, which gVisor
+        # Cellule's fence container programs the host firewall, which gVisor
         # cannot reach, so it must not inherit this default.
         id: runsc-default
         continue-on-error: true
         env:
-          CELLAR_RUNTIME_QUALIFY_RUNTIME: runsc
-          CELLAR_RUNTIME_QUALIFY_REPORT: ${{ runner.temp }}/runtime-reports/runsc-default.json
-          CELLAR_RUNTIME_QUALIFY_KNOWN: ${{ env.GVISOR_KNOWN }},${{ env.GVISOR_OVERLAY_KNOWN }}
+          CELLULE_RUNTIME_QUALIFY_RUNTIME: runsc
+          CELLULE_RUNTIME_QUALIFY_REPORT: ${{ runner.temp }}/runtime-reports/runsc-default.json
+          CELLULE_RUNTIME_QUALIFY_KNOWN: ${{ env.GVISOR_KNOWN }},${{ env.GVISOR_OVERLAY_KNOWN }}
         run: |
           sudo python3 -c 'import json, pathlib; path = pathlib.Path("/etc/docker/daemon.json"); config = json.loads(path.read_text()); config["default-runtime"] = "runsc"; path.write_text(json.dumps(config, indent=4))'
           sudo systemctl restart docker
           docker info --format 'default-runtime={{.DefaultRuntime}}'
-          cargo test --locked -p cellar-main --test native_container_runtime -- --ignored --nocapture --test-threads=1
+          cargo test --locked -p cellule --test native_container_runtime -- --ignored --nocapture --test-threads=1
       - name: Record leftovers
         if: always()
         run: |

@@ -1,0 +1,117 @@
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
+
+[package]
+name = "cellule-javascript"
+version = "0.5.0"
+edition = "2021"
+rust-version = "1.94.1"
+license = "Apache-2.0"
+readme = "README.crates.io.md"
+repository = "https://github.com/crabbuild/cellar"
+description = "Optional V8 and Node.js backends for Cellule JavaScript and TypeScript applications"
+[lib]
+path = "lib.rs"
+[features]
+default = []
+# Exercise the Wasmtime provider via the dev-only adapter in the Workers fixture.
+test-unkernel-wasmtime = ["cellule-container/unkernel-wasmtime"]
+embed = ["dep:v8", "dep:cellule-guest", "dep:libc"]
+node = ["dep:cellule-guest", "dep:getrandom", "dep:libc", "dep:sha2"]
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+cellule.workspace = true
+cellule-guest = { workspace = true, optional = true }
+futures-util.workspace = true
+getrandom = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+v8 = { workspace = true, optional = true }
+[dev-dependencies]
+cellule-logic.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+cellule-axum.workspace = true
+cellule-primitive-coverage.workspace = true
+object_store.workspace = true
+sha2.workspace = true
+cellule-container = { workspace = true, features = ["unkernel"] }
+tar.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+bytes.workspace = true
+url.workspace = true
+fastwebsockets.workspace = true
+tempfile.workspace = true
+tracing-subscriber.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+rustls.workspace = true
+[[bin]]
+name = "cellule-javascript-example"
+path = "../../examples/javascript/main.rs"
+required-features = ["embed"]
+
+[[bin]]
+name = "cellule-node-example"
+path = "../../examples/node/main.rs"
+required-features = ["node"]
+
+[[example]]
+name = "cellule-primitive-node-cell-queue"
+path = "../../examples/primitive-guest-storage/node_cell_queue.rs"
+required-features = ["node"]
+
+[[example]]
+name = "cellule-primitive-node-storage"
+path = "../../examples/primitive-guest-storage/node_voter.rs"
+required-features = ["node"]
+
+[[example]]
+name = "cellule-primitive-v8-storage"
+path = "../../examples/primitive-guest-storage/v8_voter.rs"
+required-features = ["embed"]
+
+[[bin]]
+name = "cellule-pi-agent-example"
+path = "../../examples/pi-agent/main.rs"
+required-features = ["node"]
+
+[[bin]]
+name = "cellule-vercel-agent-example"
+path = "../../examples/vercel-agent/main.rs"
+required-features = ["node"]
+
+[[bin]]
+name = "cellule-javascript-perf"
+path = "../../tools/perf/javascript/host.rs"
+required-features = ["embed", "node"]
+
+[[bin]]
+name = "cellule-streaming-javascript"
+path = "../../examples/streaming/javascript.rs"
+required-features = ["embed"]
+
+[[bin]]
+name = "cellule-streaming-node"
+path = "../../examples/streaming/node.rs"
+required-features = ["node"]
+
+[[bin]]
+name = "cellule-bindings-node"
+path = "../../examples/bindings/node.rs"
+required-features = ["node"]
+
+[[bin]]
+name = "cellule-bindings-javascript"
+path = "../../examples/bindings/javascript.rs"
+required-features = ["embed"]
+
+[[bin]]
+name = "cellule-filesystem-agent-example"
+path = "../../examples/filesystem-agent/main.rs"
+required-features = ["node"]

@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Refuse cold typed RPC while acknowledged log proof lacks its original root.
 mod evidence;
@@ -7,7 +7,7 @@ mod store;
 
 use super::{application::Composite, fleet};
 use anyhow::{ensure, Context, Result};
-use cellar::{bucket::Bucket, sdk::*};
+use cellule::{bucket::Bucket, sdk::*};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,

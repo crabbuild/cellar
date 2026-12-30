@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 import type { Flow } from "./diagrams.ts";
 
 // Web versions of figures in shared repository guides. The order here
@@ -85,7 +85,7 @@ export const articleFlows: Record<string, Flow[]> = {
   "reference/configuration": [
     [
       ["Flags", "Command-line boundary"],
-      ["CELLAR_* variables", "Command-line boundary"],
+      ["CELLULE_* variables", "Command-line boundary"],
       ["Command-line boundary", "NodeConfig and NodeServices"],
       ["Your Rust code", "NodeConfig and NodeServices"],
       ["NodeConfig and NodeServices", "Valid?"],
@@ -393,10 +393,10 @@ export const articleFlows: Record<string, Flow[]> = {
   "design/multi-raft/gossip-discovery": [
     [
       ["Fleet catalog", "Directory owner", "Authorized boots"],
-      ["Directory owner", "Cellar adapter", "Verified local partition"],
-      ["Foca state machine", "Cellar adapter", undefined, "↔"],
-      ["Cellar adapter", "Private discovery sessions", undefined, "↔"],
-      ["Cellar adapter", "Directory owner", "Refresh hints"],
+      ["Directory owner", "Cellule adapter", "Verified local partition"],
+      ["Foca state machine", "Cellule adapter", undefined, "↔"],
+      ["Cellule adapter", "Private discovery sessions", undefined, "↔"],
+      ["Cellule adapter", "Directory owner", "Refresh hints"],
       ["Storage pin and process view", "Directory owner"],
       ["Directory owner", "Raft transport", "Verified endpoint"],
       ["Range router", "Directory owner", "Resolve voter IDs"],
@@ -486,7 +486,7 @@ export const articleFlows: Record<string, Flow[]> = {
       ["Verify connection against current authority", "Application or host"],
     ],
   ],
-  "reference/crates/cellar-container": [
+  "reference/crates/cellule-container": [
     [
       ["Rust", "Ownership and durability checks"],
       ["Python", "Ownership and durability checks"],
@@ -496,7 +496,7 @@ export const articleFlows: Record<string, Flow[]> = {
       ["Ownership and durability checks", "Your own provider"],
     ],
   ],
-  "reference/crates/cellar-container/allocations": [
+  "reference/crates/cellule-container/allocations": [
     [
       ["Your cell", "Durable catalog"],
       ["Durable catalog", "build-123"],
@@ -513,24 +513,24 @@ export const articleFlows: Record<string, Flow[]> = {
       ["deleted", "reserved", "start, next generation"],
     ],
   ],
-  "reference/crates/cellar-container/cloudflare": [
+  "reference/crates/cellule-container/cloudflare": [
     [
-      ["Cell", "Cellar host"],
-      ["Cellar host", "Your Worker gateway", "HTTPS and bearer secret"],
+      ["Cell", "Cellule host"],
+      ["Cellule host", "Your Worker gateway", "HTTPS and bearer secret"],
       ["Your Worker gateway", "Durable Object, one per generation"],
       ["Durable Object, one per generation", "Linux container"],
     ],
   ],
-  "reference/crates/cellar-container/daytona": [
+  "reference/crates/cellule-container/daytona": [
     [
-      ["Cell", "Cellar host"],
-      ["Cellar host", "Daytona management API", "Create, inspect, delete"],
-      ["Cellar host", "Daytona toolbox API", "Commands and files"],
+      ["Cell", "Cellule host"],
+      ["Cellule host", "Daytona management API", "Create, inspect, delete"],
+      ["Cellule host", "Daytona toolbox API", "Commands and files"],
       ["Daytona management API", "Linux sandbox"],
       ["Daytona toolbox API", "Linux sandbox"],
     ],
   ],
-  "reference/crates/cellar-container/docker": [
+  "reference/crates/cellule-container/docker": [
     [
       ["Fleet bucket", "Owner node", "Verified image archive"],
       ["Cell", "Owner node"],
@@ -539,16 +539,16 @@ export const articleFlows: Record<string, Flow[]> = {
       ["The cell's container", "nftables fence", "Public addresses only"],
     ],
   ],
-  "reference/crates/cellar-container/e2b": [
+  "reference/crates/cellule-container/e2b": [
     [
-      ["Cell", "Cellar host"],
-      ["Cellar host", "E2B control API", "Create, inspect, delete"],
-      ["Cellar host", "envd inside the sandbox", "Commands and files"],
+      ["Cell", "Cellule host"],
+      ["Cellule host", "E2B control API", "Create, inspect, delete"],
+      ["Cellule host", "envd inside the sandbox", "Commands and files"],
       ["E2B control API", "Linux sandbox"],
       ["envd inside the sandbox", "Linux sandbox"],
     ],
   ],
-  "reference/crates/cellar-container/files": [
+  "reference/crates/cellule-container/files": [
     [
       ["Application", "/workspace/input.csv", "write_file"],
       ["/workspace/input.csv", "Command in the container"],
@@ -556,15 +556,15 @@ export const articleFlows: Record<string, Flow[]> = {
       ["/workspace/report.json", "Application", "read_file"],
     ],
   ],
-  "reference/crates/cellar-container/modal": [
+  "reference/crates/cellule-container/modal": [
     [
-      ["Cell", "Cellar host"],
-      ["Cellar host", "Your Modal gateway function", "HTTPS and bearer secret"],
+      ["Cell", "Cellule host"],
+      ["Cellule host", "Your Modal gateway function", "HTTPS and bearer secret"],
       ["Your Modal gateway function", "Modal Dict reservation"],
       ["Your Modal gateway function", "Modal Sandbox"],
     ],
   ],
-  "reference/crates/cellar-container/supervision": [
+  "reference/crates/cellule-container/supervision": [
     [
       ["Start", "Reserved", "start"],
       ["Reserved", "Running", "Provider confirms"],
@@ -576,7 +576,7 @@ export const articleFlows: Record<string, Flow[]> = {
       ["Retired", "End"],
     ],
   ],
-  "reference/crates/cellar-container/unkernel": [
+  "reference/crates/cellule-container/unkernel": [
     [
       ["Cell and durable storage", "Invocation session"],
       ["Invocation session", "Rust provider"],
@@ -586,10 +586,10 @@ export const articleFlows: Record<string, Flow[]> = {
       ["Supervised Node process", "Linux in WebAssembly and BusyBox"],
     ],
   ],
-  "reference/crates/cellar-container/vercel": [
+  "reference/crates/cellule-container/vercel": [
     [
-      ["Cell", "Cellar host"],
-      ["Cellar host", "Vercel API", "HTTPS and access token"],
+      ["Cell", "Cellule host"],
+      ["Cellule host", "Vercel API", "HTTPS and access token"],
       ["Vercel API", "Python helper in the sandbox"],
       [
         "Python helper in the sandbox",
@@ -598,7 +598,7 @@ export const articleFlows: Record<string, Flow[]> = {
       ],
     ],
   ],
-  "reference/crates/cellar-egress": [
+  "reference/crates/cellule-egress": [
     [
       ["Container engine", "Your handler", "A rule matches"],
       ["Network helper", "Container engine", "Private pipe", "↔"],
@@ -606,7 +606,7 @@ export const articleFlows: Record<string, Flow[]> = {
       ["Application container", "Network helper"],
     ],
   ],
-  "reference/crates/cellar-javascript": [
+  "reference/crates/cellule-javascript": [
     [
       ["app.ts", "app.bundle.js"],
       ["app.bundle.js", "V8 thread in the host"],
@@ -617,15 +617,15 @@ export const articleFlows: Record<string, Flow[]> = {
       ["Original Rust invocation", "Cell storage and output gate"],
     ],
   ],
-  "reference/crates/cellar-python": [
+  "reference/crates/cellule-python": [
     [
-      ["CPython and wheels", "cellar build", "capture"],
-      ["cellar build", "cellar deploy"],
-      ["cellar deploy", "cellar install"],
-      ["cellar install", "Host checks every file"],
+      ["CPython and wheels", "cellule build", "capture"],
+      ["cellule build", "cellule deploy"],
+      ["cellule deploy", "cellule install"],
+      ["cellule install", "Host checks every file"],
     ],
   ],
-  "reference/crates/cellar/application/blob": [
+  "reference/crates/cellule/application/blob": [
     [
       ["Start", "Open", "create"],
       ["Open", "Open", "upload or replace a part"],
@@ -637,7 +637,7 @@ export const articleFlows: Record<string, Flow[]> = {
       ["Expired", "End", "the old object stays"],
     ],
   ],
-  "reference/crates/cellar/application/filesystem": [
+  "reference/crates/cellule/application/filesystem": [
     [
       ["Start", "Open", "open or opendir"],
       ["Open", "Open", "read, write, seek"],
@@ -647,7 +647,7 @@ export const articleFlows: Record<string, Flow[]> = {
       ["Expired", "End"],
     ],
   ],
-  "reference/crates/cellar/durability/raft/archive/retention": [
+  "reference/crates/cellule/durability/raft/archive/retention": [
     [
       ["Start", "Reserved generation", "commit a reserve intent"],
       ["Reserved generation", "Referenced root", "commit a bind intent"],
@@ -660,7 +660,7 @@ export const articleFlows: Record<string, Flow[]> = {
       ],
     ],
   ],
-  "reference/crates/cellar/durability/raft/catalog-inventory": [
+  "reference/crates/cellule/durability/raft/catalog-inventory": [
     [
       ["Start", "Open", "standalone namespace"],
       ["End", "Owned", "created by a fleet"],
@@ -672,7 +672,7 @@ export const articleFlows: Record<string, Flow[]> = {
       ["Importing", "Adopted", "every group is accounted for"],
     ],
   ],
-  "reference/crates/cellar/durability/raft/cell-groups": [
+  "reference/crates/cellule/durability/raft/cell-groups": [
     [
       ["Entry", "Publish in memory"],
       ["Publish in memory", "Write files"],
@@ -681,7 +681,7 @@ export const articleFlows: Record<string, Flow[]> = {
       ["Store the root", "Collect"],
     ],
   ],
-  "reference/crates/cellar/durability/raft/fleet-catalog/imports": [
+  "reference/crates/cellule/durability/raft/fleet-catalog/imports": [
     [
       ["Start", "Preparing", "freeze, then begin"],
       ["Preparing", "Inventory", "claim the namespace"],
@@ -705,7 +705,7 @@ export const articleFlows: Record<string, Flow[]> = {
   ],
   "examples/cloudflare-sandbox-gateway": [
     [
-      ["Cellar host", "Gateway Worker", "HTTPS and bearer secret"],
+      ["Cellule host", "Gateway Worker", "HTTPS and bearer secret"],
       ["Gateway Worker", "Durable Object, one per sandbox"],
       ["Durable Object, one per sandbox", "Linux container"],
       [
@@ -752,7 +752,7 @@ export const articleFlows: Record<string, Flow[]> = {
   ],
   "examples/modal-sandbox-gateway": [
     [
-      ["Cellar host", "Gateway function", "HTTPS and bearer secret"],
+      ["Cellule host", "Gateway function", "HTTPS and bearer secret"],
       ["Gateway function", "Modal Dict, one reservation per name"],
       ["Gateway function", "Modal Sandbox"],
     ],
@@ -814,10 +814,10 @@ export const articleFlows: Record<string, Flow[]> = {
       ["Application", "Room cell: demo", "Forwards the connection", "↔"],
     ],
   ],
-  "reference/tools/cellar-rpc-codegen": [
+  "reference/tools/cellule-rpc-codegen": [
     [
       ["counter.proto", "Descriptor set", "protoc"],
-      ["Descriptor set", "contracts.binpb and rpc.json", "cellar-rpc-codegen"],
+      ["Descriptor set", "contracts.binpb and rpc.json", "cellule-rpc-codegen"],
       ["contracts.binpb and rpc.json", "Rust"],
       ["contracts.binpb and rpc.json", "Python"],
       ["contracts.binpb and rpc.json", "TypeScript, JavaScript"],
@@ -836,8 +836,8 @@ export const articleFlows: Record<string, Flow[]> = {
   ],
   "reference/tools/qualification/providers": [
     [
-      ["Provider test", "Cellar provider"],
-      ["Cellar provider", "Local stand-in for the service"],
+      ["Provider test", "Cellule provider"],
+      ["Cellule provider", "Local stand-in for the service"],
       ["Local stand-in for the service", "Recorder removes IDs and values"],
       ["Recorder removes IDs and values", "Compare with the .jsonl file"],
     ],
@@ -845,11 +845,11 @@ export const articleFlows: Record<string, Flow[]> = {
   "reference/tools/qualification/workerd": [
     [
       ["cases.mjs", "workerd"],
-      ["cases.mjs", "Cellar on Node.js and embedded V8"],
-      ["Equivalent Rust and Python programs", "Cellar"],
+      ["cases.mjs", "Cellule on Node.js and embedded V8"],
+      ["Equivalent Rust and Python programs", "Cellule"],
       ["workerd", "reference.json"],
-      ["Cellar on Node.js and embedded V8", "Compare"],
-      ["Cellar", "Compare"],
+      ["Cellule on Node.js and embedded V8", "Compare"],
+      ["Cellule", "Compare"],
       ["reference.json", "Compare"],
     ],
   ],
@@ -869,8 +869,8 @@ export const articleFlows: Record<string, Flow[]> = {
   ],
   "reference/tools/sandbox/cloudflare-v1": [
     [
-      ["Rust test", "Cellar host and Node.js"],
-      ["Cellar host and Node.js", "Published Sandbox SDK"],
+      ["Rust test", "Cellule host and Node.js"],
+      ["Cellule host and Node.js", "Published Sandbox SDK"],
       ["Published Sandbox SDK", "Native container exec"],
       ["Native container exec", "sandbox-shim in the container"],
       [
@@ -878,7 +878,7 @@ export const articleFlows: Record<string, Flow[]> = {
         "Network helper",
         "Backups and intercepted HTTPS",
       ],
-      ["Network helper", "Cellar host and Node.js"],
+      ["Network helper", "Cellule host and Node.js"],
     ],
   ],
   "reference/tools/sandbox/compat": [

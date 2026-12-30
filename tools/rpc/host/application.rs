@@ -1,7 +1,7 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{rpc, *};
+use cellule::sdk::{rpc, *};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -146,7 +146,7 @@ impl Audit {
         }
         let sample = context
             .identity()
-            .map(|id| cellar::storage::sync_sample(&id.scope))
+            .map(|id| cellule::storage::sync_sample(&id.scope))
             .transpose()?
             .flatten();
         let mut visits = self.1.lock().unwrap();
@@ -330,7 +330,7 @@ impl Application for Composite {
 
     fn validate_configuration(
         &self,
-        options: &cellar::engine_api::WorkerConfigOptions,
+        options: &cellule::engine_api::WorkerConfigOptions,
     ) -> Result<()> {
         for (class, app) in &self.providers {
             let mut selected = options.clone();

@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import net from "node:net";
 
@@ -14,7 +14,7 @@ const expected = Buffer.from(
 );
 
 const socket = net.connect(80, "backup.internal");
-const expectClosed = process.env.CELLAR_EGRESS_EXPECT_CLOSED === "1";
+const expectClosed = process.env.CELLULE_EGRESS_EXPECT_CLOSED === "1";
 const received = [];
 let bytes = 0;
 

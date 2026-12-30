@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 // Portable RPC profile fixture, shared by descriptor and codec qualification.
 syntax = "proto3";
-package cellar.rpc.conformance.v1;
+package cellule.rpc.conformance.v1;
 
 import "google/protobuf/empty.proto";
 import "google/protobuf/timestamp.proto";

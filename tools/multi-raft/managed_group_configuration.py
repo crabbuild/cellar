@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Exact private config/TLS copies into stopped, controller-owned containers."""
 import hashlib
@@ -17,7 +17,7 @@ FILES = frozenset(('config.json', 'ca.der', 'server.der', 'key.der'))
 
 
 def copy(context, identifier, run_id, files):
-    require(re.fullmatch(r'colima-cellar-multi-raft(?:-[a-z0-9-]+)?', context)
+    require(re.fullmatch(r'colima-cellule-multi-raft(?:-[a-z0-9-]+)?', context)
             and re.fullmatch('[0-9a-f]{64}', identifier), 'isolated immutable container required')
     require(set(files) in ({'config.json'}, FILES)
             and all(isinstance(value, bytes) and 0 < len(value) <= 256*1024
@@ -30,7 +30,7 @@ def copy(context, identifier, run_id, files):
 
     info = owned_container(lambda *args: docker(*args).decode(), identifier, run_id)
     require(not info['State']['Running'], 'configuration cannot change under a live process')
-    with tempfile.TemporaryDirectory(prefix='cellar-managed-config-') as temporary:
+    with tempfile.TemporaryDirectory(prefix='cellule-managed-config-') as temporary:
         snapshot = Path(temporary)/'config'
         snapshot.mkdir(mode=0o700)
         for name, data in files.items():

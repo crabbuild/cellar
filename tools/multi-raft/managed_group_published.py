@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Published split children with newer S3 tails and two-range managed recovery.
 
@@ -119,7 +119,7 @@ class PublishedTransitionQualification(TransitionQualification):
         # application names alone do not determine which child owns a cell.
         encoded=cell.encode('utf-8');namespace=bytes.fromhex(self.model['namespace'])
         require(len(namespace)==16,'routing requires the namespace ID, not its configuration digest')
-        preimage=b'cellar-cell-route-1\0'+namespace+len(encoded).to_bytes(4,'big')+encoded
+        preimage=b'cellule-cell-route-1\0'+namespace+len(encoded).to_bytes(4,'big')+encoded
         return hashlib.sha256(preimage).digest(),encoded
 
     def split_pivot(self):

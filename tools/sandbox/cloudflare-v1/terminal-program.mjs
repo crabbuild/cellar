@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 // Passed as one literal `node -e` argument. No application text is interpolated
 // into shell source; the real image supplies Node, stty and its Linux terminal.
@@ -18,7 +18,7 @@ function emit(stage) {
     rows,
     cols,
   };
-  process.stdout.write("cellar-pty:" + JSON.stringify(observed) + "\n");
+  process.stdout.write("cellule-pty:" + JSON.stringify(observed) + "\n");
 }
 
 process.stderr.write("pty-stderr\n");

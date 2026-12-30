@@ -1,7 +1,7 @@
 {
   "cargo_manifest": "../../Cargo.toml",
-  "package": "cellar-python",
-  "binary": "cellar-streaming-python",
+  "package": "cellule-python",
+  "binary": "cellule-streaming-python",
   "profile": "dev",
   "features": [
     "embed"

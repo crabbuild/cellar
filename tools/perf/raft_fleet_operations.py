@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Admit measured Colima capacity and initialize managed RF3 histories.
 
@@ -119,8 +119,8 @@ class Run:
         labels = inspected['Config']['Labels']
         require(inspected['Id'] == cid and inspected['State']['Running']
                 and inspected['RestartCount'] == 0
-                and labels.get('io.cellar.fleet.lab') == self.report['run_id']
-                and labels.get('io.cellar.fleet.node') == bytes([node] * 16).hex()
+                and labels.get('io.cellule.fleet.lab') == self.report['run_id']
+                and labels.get('io.cellule.fleet.node') == bytes([node] * 16).hex()
                 and config['NanoCpus'] == 10**9 and config['Memory'] == 3 * GIB
                 and config['MemorySwap'] == 3 * GIB and config['ReadonlyRootfs']
                 and config['RestartPolicy']['Name'] == 'no'
@@ -142,7 +142,7 @@ class Run:
             require(mount.get('Name') == record['volume'] and mount.get('RW') is True,
                     'native storage mount differs from its retained filesystem')
             volume = json.loads(self.docker('volume', 'inspect', record['volume']))[0]
-            require(volume['Labels'].get('io.cellar.fleet.lab') == self.report['run_id']
+            require(volume['Labels'].get('io.cellule.fleet.lab') == self.report['run_id']
                     and volume['Options'] == {'type': 'ext4', 'device': record['device'], 'o': 'rw,nodiscard'},
                     'storage volume binding changed')
             binding = json.loads(Storage.guest(None, 'sudo', 'losetup', '--list', '--json',

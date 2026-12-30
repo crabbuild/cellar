@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Disposable local Fleet proof and recovery cuts using native processes and RustFS."""
 
@@ -270,28 +270,28 @@ class Lab:
         if node not in self.ports:
             self.ports[node] = address(), address()
         public, internal = self.ports[node]
-        env = dict(PATH=os.environ["PATH"], CELLAR_PERF_DATA_DIR=str(self.root / (node + ("-fresh" if fresh else ""))),
-                   CELLAR_PERF_NODE=node, CELLAR_PERF_PEER_KEY=self.peer, CELLAR_PERF_THREADS="2",
-                   CELLAR_PERF_DURABILITY=self.mode, CELLAR_PERF_LOG_LEVEL="warn",
-                   CELLAR_PERF_LOG_TRANSPORT=self.transport,
+        env = dict(PATH=os.environ["PATH"], CELLULE_PERF_DATA_DIR=str(self.root / (node + ("-fresh" if fresh else ""))),
+                   CELLULE_PERF_NODE=node, CELLULE_PERF_PEER_KEY=self.peer, CELLULE_PERF_THREADS="2",
+                   CELLULE_PERF_DURABILITY=self.mode, CELLULE_PERF_LOG_LEVEL="warn",
+                   CELLULE_PERF_LOG_TRANSPORT=self.transport,
                    AWS_ACCESS_KEY_ID=self.access, AWS_SECRET_ACCESS_KEY=self.secret)
         if rebalance:
-            env["CELLAR_PERF_REBALANCE"] = "true"
-            env["CELLAR_PERF_LOG_LEVEL"] = "info"
+            env["CELLULE_PERF_REBALANCE"] = "true"
+            env["CELLULE_PERF_LOG_LEVEL"] = "info"
         if policy is not None:
-            path = Path(env["CELLAR_PERF_DATA_DIR"])
+            path = Path(env["CELLULE_PERF_DATA_DIR"])
             token = path / "fleet-disk"
             if path.exists():
                 require(token.read_text() == policy["nodes"][node]["disk"], "reused disk identity changed")
             else:
                 path.mkdir()
                 token.write_text(policy["nodes"][node]["disk"])
-            env["CELLAR_PERF_FLEET_POLICY"] = json.dumps(policy)
+            env["CELLULE_PERF_FLEET_POLICY"] = json.dumps(policy)
         command = [self.binary, "--bucket", self.bucket, "--endpoint", f"http://127.0.0.1:{self.proxy.server_port}",
                    "--region", "us-east-1", "--listen", public, "--internal-listen", internal, "--advertise", advertise or internal]
         if supervisor:
             command = [sys.executable, Path(__file__).resolve().parents[1] / "fleet_retire.py",
-                       "run", supervisor, env["CELLAR_PERF_DATA_DIR"], *command]
+                       "run", supervisor, env["CELLULE_PERF_DATA_DIR"], *command]
         with (self.root / (node + ".log")).open("ab") as log:
             self.nodes[node] = subprocess.Popen(command, env=env, cwd=self.root, stdout=log,
                                                 start_new_session=bool(supervisor), stderr=subprocess.STDOUT)
@@ -301,7 +301,7 @@ class Lab:
     def ready(self, node):
         def probe():
             require(self.nodes[node].poll() is None, f"{node} exited during startup")
-            return request("http://" + self.ports[node][0] + "/.well-known/cellar/health", timeout=1) or True
+            return request("http://" + self.ports[node][0] + "/.well-known/cellule/health", timeout=1) or True
         wait(node, probe, 90)
 
     def kill(self, node):
@@ -438,7 +438,7 @@ def read_journal(root, leader, node, epoch, checkpoint):
     require(record["format"] == 1 and record["leader"] == leader and record["node"] == node
             and state == dict(fragment_epoch=epoch, base=0, end=checkpoint, sealed_to=0),
             "foreign follower checkpoint")
-    digest = hashlib.sha256(b"cellar-follower-state\0" + struct.pack("<I", 1))
+    digest = hashlib.sha256(b"cellule-follower-state\0" + struct.pack("<I", 1))
     for identity in (leader.encode(), node.encode()):
         digest.update(struct.pack("<I", len(identity)) + identity)
     digest.update(struct.pack("<4Q", epoch, 0, checkpoint, 0))
@@ -784,7 +784,7 @@ def main():
     parser.add_argument("root", type=Path, help="new private run directory, or existing evidence for --audit")
     parser.add_argument("--audit", action="store_true")
     parser.add_argument("--decisions", action="store_true", help="require FD-02 decision and restart evidence")
-    parser.add_argument("--binary", type=Path, default=Path("target/debug/cellar-perf-fault-cells"))
+    parser.add_argument("--binary", type=Path, default=Path("target/debug/cellule-perf-fault-cells"))
     parser.add_argument("--burst", type=int, default=16)
     parser.add_argument("--transport", choices=("http", "stream"), default="http")
     parser.add_argument("--scenario", choices=(*SCENARIOS, "marker"), nargs="+")

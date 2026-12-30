@@ -1,11 +1,11 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! SQLite counter with an explicit bucket durability wait and request timings.
 use anyhow::{bail, Context as _, Result};
-use cellar::engine_api::{Compat, WorkerConfigOptions};
-use cellar::fleet::LoadedDeployment;
-use cellar::sdk::http::Response;
-use cellar::sdk::{
+use cellule::engine_api::{Compat, WorkerConfigOptions};
+use cellule::fleet::LoadedDeployment;
+use cellule::sdk::http::Response;
+use cellule::sdk::{
     Application, Cell, Context, DeploymentGraph, HandlerFuture, Invocation, Output, Registry,
 };
 use serde_json::{json, Value};
@@ -15,7 +15,7 @@ use std::sync::Arc;
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 const SCRIPT: &str = "cloudflare-counter";
 const CLASS: &str = "Counter";
-const REVISION: &str = match option_env!("CELLAR_COMMIT") {
+const REVISION: &str = match option_env!("CELLULE_COMMIT") {
     Some(value) => value,
     None => "development",
 };
@@ -32,7 +32,7 @@ fn reply(context: &Context, status: u16, body: Value, timing: String) -> Result<
                 ),
                 ("cache-control".into(), "no-store".into()),
                 ("server-timing".into(), timing),
-                ("x-cellar-revision".into(), REVISION.into()),
+                ("x-cellule-revision".into(), REVISION.into()),
             ],
         )
         .into_http(context)?,
@@ -55,7 +55,7 @@ impl Cell for Counter {
             let Invocation::Fetch(request) = event else {
                 return Ok(Output::Done);
             };
-            let started = cellar::asyncrt::mono_us();
+            let started = cellule::asyncrt::mono_us();
             let storage = context.storage()?;
             storage.sql("CREATE TABLE IF NOT EXISTS counter_state(id INTEGER PRIMARY KEY CHECK(id=1), value INTEGER NOT NULL, revision INTEGER NOT NULL)", &[])?;
             storage.sql("INSERT OR IGNORE INTO counter_state VALUES(1,0,0)", &[])?;
@@ -127,13 +127,13 @@ impl Cell for Counter {
                     String::new(),
                 );
             };
-            let sql_us = cellar::asyncrt::mono_us().saturating_sub(started);
+            let sql_us = cellule::asyncrt::mono_us().saturating_sub(started);
             let gate_us = if request.method == "POST" {
-                let gate = cellar::asyncrt::mono_us();
+                let gate = cellule::asyncrt::mono_us();
                 // An explicit sync requests a write barrier even without new
                 // writes. Keep it for mutations, including duplicate receipts.
                 storage.sync().await?;
-                Some(cellar::asyncrt::mono_us().saturating_sub(gate))
+                Some(cellule::asyncrt::mono_us().saturating_sub(gate))
             } else {
                 // The ordinary response gate still checks authority and any
                 // unproven state this read observed. Do not request another
@@ -143,7 +143,7 @@ impl Cell for Counter {
             let mut timing = format!(
                 "sqlite;dur={:.3}, cell;dur={:.3}",
                 sql_us as f64 / 1000.0,
-                (cellar::asyncrt::mono_us() - started) as f64 / 1000.0
+                (cellule::asyncrt::mono_us() - started) as f64 / 1000.0
             );
             if let Some(gate_us) = gate_us {
                 timing.push_str(&format!(", durability;dur={:.3}", gate_us as f64 / 1000.0));
@@ -160,7 +160,7 @@ fn application() -> Result<Arc<dyn Application>> {
                 let Invocation::Fetch(request) = event else {
                     bail!("HTTP request required");
                 };
-                let started = cellar::asyncrt::mono_us();
+                let started = cellule::asyncrt::mono_us();
                 let url = url::Url::parse(&request.url)?;
                 if url.path() == "/health" {
                     return reply(
@@ -190,8 +190,8 @@ fn application() -> Result<Arc<dyn Application>> {
                 response.headers.push((
                     "server-timing".into(),
                     format!(
-                        "cellar;dur={:.3}",
-                        (cellar::asyncrt::mono_us() - started) as f64 / 1000.0
+                        "cellule;dur={:.3}",
+                        (cellule::asyncrt::mono_us() - started) as f64 / 1000.0
                     ),
                 ));
                 Ok(Output::Http(response))
@@ -238,7 +238,7 @@ fn graph() -> DeploymentGraph {
 }
 
 fn main() -> Result<()> {
-    cellar::sdk::Host::local(graph())
+    cellule::sdk::Host::local(graph())
         .register(SCRIPT, "v1", application)?
         .run()
 }

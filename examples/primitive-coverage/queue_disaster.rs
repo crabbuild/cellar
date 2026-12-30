@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Cold restore of the queue deployment. The launcher owns the signing key
 //! and releases one signature per selected history only after disk erasure.
@@ -7,14 +7,14 @@ use crate::{
     guest_storage_archive as archive,
 };
 use anyhow::{ensure, Context as _, Result};
-use cellar::{
+use cellule::{
     raft::{
         hosting::{Catalog, LogOpenMode, RaftCellsOperator, ReplicaLogOptions, RouteEpoch},
         verification::{cell_groups::*, *},
     },
     sdk::{consensus::*, ExecutionDomain},
 };
-use cellar_ltx::{
+use cellule_ltx::{
     generation::GenerationStore,
     internal::NodeExtentStore,
     stream_snapshot::{ScratchLimits, ScratchPool},
@@ -176,7 +176,7 @@ fn inventories(
     root: &Path,
     layout: RaftImageStorage,
 ) -> Result<(CellGroupApplyImages, ScratchPool)> {
-    let filesystem = cellar::asyncrt::fs();
+    let filesystem = cellule::asyncrt::fs();
     let scratch = ScratchPool::new(ScratchLimits {
         max_bytes: 32 * 1024 * 1024,
         max_files: 8,
@@ -208,11 +208,11 @@ fn inventories(
 
 fn destination(
     root: &Path,
-    route: cellar::raft::verification::cell_groups::GroupRoute,
+    route: cellule::raft::verification::cell_groups::GroupRoute,
     images: CellGroupApplyImages,
 ) -> Result<CellGroupArchiveStore> {
     let bounds = limits(Target::Events);
-    let filesystem = cellar::asyncrt::fs();
+    let filesystem = cellule::asyncrt::fs();
     let h = route.history;
     let pages = root
         .join("groups")
@@ -263,7 +263,7 @@ pub async fn restore(
     } else {
         Some(
             domain
-                .run(ReplicaLog::open(options, cellar::asyncrt::fs()))
+                .run(ReplicaLog::open(options, cellule::asyncrt::fs()))
                 .await??,
         )
     };
@@ -333,7 +333,7 @@ pub async fn restore(
                     domain
                         .run(dir.materialize_group_birth(request.source()))
                         .await?,
-                    Err(cellar::raft::hosting::CatalogError::Fenced)
+                    Err(cellule::raft::hosting::CatalogError::Fenced)
                 ));
             }
         }

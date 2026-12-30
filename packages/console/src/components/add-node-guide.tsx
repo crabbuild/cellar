@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { Plus, ExternalLink, Server } from "lucide-react"
 import { Button } from "@/components/ui/button"

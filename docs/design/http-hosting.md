@@ -1,16 +1,16 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # HTTP hosting and Axum
 
-Purpose: Serve one application definition from Cellar's own HTTP server or from your Axum server.
+Purpose: Serve one application definition from Cellule's own HTTP server or from your Axum server.
 
-Status: **Implemented** · [Usage](../../crates/cellar-axum/README.md) · [Example](../../examples/axum-counter/README.md) · [Code](../../crates/cellar-axum/lib.rs)
+Status: **Implemented** · [Usage](../../crates/cellule-axum/README.md) · [Example](../../examples/axum-counter/README.md) · [Code](../../crates/cellule-axum/lib.rs)
 
-Axum developers keep their routers, extractors and middleware. Cellar keeps cell
-ownership, durability and shutdown. The `cellar-axum` adapter joins the two, so a
+Axum developers keep their routers, extractors and middleware. Cellule keeps cell
+ownership, durability and shutdown. The `cellule-axum` adapter joins the two, so a
 handler never bypasses the runtime.
 
-![Cellar-owned HTTP and an application-owned Axum server dispatch into the same node and cells.](../diagrams/hosting-modes.svg)
+![Cellule-owned HTTP and an application-owned Axum server dispatch into the same node and cells.](../diagrams/hosting-modes.svg)
 
 ## How a request reaches a cell
 
@@ -22,7 +22,7 @@ sequenceDiagram
     participant G as Gateway route
     participant O as Owning cell
     C->>A: POST /counters/alpha
-    A->>I: CellarService call
+    A->>I: CelluleService call
     Note over I: Admit, or refuse with 503
     I->>G: Fetch invocation
     G->>O: COUNTERS stub for "alpha"
@@ -32,7 +32,7 @@ sequenceDiagram
 ```
 
 The gateway calls a namespace stub and never opens a cell database. The same
-route therefore works when another node owns the cell. With Cellar's own HTTP
+route therefore works when another node owns the cell. With Cellule's own HTTP
 server, the request enters at the node ingress and follows the same path.
 
 ## Use it
@@ -41,7 +41,7 @@ Declare the cell class, its routes and its OpenAPI schema once:
 
 ```rust
 ApplicationBuilder::new(router)
-    .info(utoipa::openapi::Info::new("Cellar Axum Counter", "v1"))
+    .info(utoipa::openapi::Info::new("Cellule Axum Counter", "v1"))
     .server("/")
     .cell_api(
         "Counter",
@@ -56,13 +56,13 @@ Then choose who owns the public listener:
 
 | Host | Your process owns | Entry point |
 | --- | --- | --- |
-| Cellar | The application | `sdk::Host`, or `cellar dev` with a project file |
-| Axum | Listener, executors, signals | `Node::start_external` and `CellarService` |
+| Cellule | The application | `sdk::Host`, or `cellule dev` with a project file |
+| Axum | Listener, executors, signals | `Node::start_external` and `CelluleService` |
 
 ```rust
 let app = Router::new()
     .route("/outside", get(|| async { "ordinary Axum route" }))
-    .fallback_service(CellarService::new(ingress.clone()));
+    .fallback_service(CelluleService::new(ingress.clone()));
 ```
 
 Both excerpts come from the [two-host counter](../../examples/axum-counter/lib.rs).
@@ -72,7 +72,7 @@ Both excerpts come from the [two-host counter](../../examples/axum-counter/lib.r
 | Concern | Behavior |
 | --- | --- |
 | Authority | Each invocation injects a fresh `Context`. `CellContext` returns 500 outside one. |
-| Admission | `ingress_capacity` bounds calls until their response body ends. Excess calls get 503 with `Retry-After`, and Cellar never retries a mutation. |
+| Admission | `ingress_capacity` bounds calls until their response body ends. Excess calls get 503 with `Retry-After`, and Cellule never retries a mutation. |
 | Durability | A response head waits for its write proof. Each later body chunk passes the same output gate. |
 | Cancellation | Dropping a call or a response body cancels its work. |
 | Deployment | Startup fails when a cell route names an undeclared namespace or class. |
@@ -118,8 +118,8 @@ exhaust the drain budget, and the report then shows an incomplete phase.
 
 | Concern | Source |
 | --- | --- |
-| Application definition and cell routes | [builder.rs](../../crates/cellar-axum/builder.rs) |
-| Request, response and body conversion | [http.rs](../../crates/cellar-axum/http.rs) |
-| External ingress and admission | [ingress.rs](../../crates/cellar/node/ingress.rs) |
-| Caller-owned node lifecycle | [embedded.rs](../../crates/cellar/node/embedded.rs) |
-| Host parity, streaming and shutdown tests | [tests](../../crates/cellar-axum/tests) |
+| Application definition and cell routes | [builder.rs](../../crates/cellule-axum/builder.rs) |
+| Request, response and body conversion | [http.rs](../../crates/cellule-axum/http.rs) |
+| External ingress and admission | [ingress.rs](../../crates/cellule/node/ingress.rs) |
+| Caller-owned node lifecycle | [embedded.rs](../../crates/cellule/node/embedded.rs) |
+| Host parity, streaming and shutdown tests | [tests](../../crates/cellule-axum/tests) |

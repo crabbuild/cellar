@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """CLI-boundary regressions for recording the real qualifier build input."""
 
@@ -18,7 +18,7 @@ class RustInputTests(unittest.TestCase):
     requested = "rust:1.98.1-bookworm"
     image_id = "sha256:" + "a" * 64
     digest = "rust@sha256:" + "b" * 64
-    local_source = "cellar-egress-rust-input:owned-campaign"
+    local_source = "cellule-egress-rust-input:owned-campaign"
 
     def resolve(self, requested=None):
         return qualify.resolve_rust_image(
@@ -104,7 +104,7 @@ class ProductionCleanupTests(unittest.TestCase):
 
     @patch.object(qualify, "run")
     def test_foreign_published_owner_refuses_before_any_daemon_call(self, run):
-        output = 'CELLAR_EGRESS_PRODUCTION_OWNER=' + json.dumps({
+        output = 'CELLULE_EGRESS_PRODUCTION_OWNER=' + json.dumps({
             "node": "another-node", "host": self.namespace,
         })
         with self.assertRaisesRegex(RuntimeError, "invalid cleanup ownership"):
@@ -113,7 +113,7 @@ class ProductionCleanupTests(unittest.TestCase):
 
     @patch.object(qualify, "cleanup_namespace")
     def test_owner_marker_survives_the_native_test_harness_line_prefix(self, cleanup):
-        output = 'test production_profile ... CELLAR_EGRESS_PRODUCTION_OWNER=' + json.dumps({
+        output = 'test production_profile ... CELLULE_EGRESS_PRODUCTION_OWNER=' + json.dumps({
             "node": f"network-{self.owner}", "host": self.namespace,
         })
         qualify.cleanup_production(self.docker, "image", self.owner, output)
@@ -123,9 +123,9 @@ class ProductionCleanupTests(unittest.TestCase):
     @patch.object(qualify, "run")
     def test_application_removal_precedes_helper_and_uses_full_owned_ids(self, run, process):
         app, helper, network = "b" * 64, "c" * 64, "d" * 64
-        labels = {"cellar.host": self.namespace, "cellar.node": f"network-{self.owner}"}
+        labels = {"cellule.host": self.namespace, "cellule.node": f"network-{self.owner}"}
         def inspect(resource, role):
-            return json.dumps({"id": resource, "labels": {**labels, "cellar.network.role": role}})
+            return json.dumps({"id": resource, "labels": {**labels, "cellule.network.role": role}})
         run.side_effect = [
             helper + '\n' + app, inspect(helper, "helper"), inspect(app, "application"),
             "", "", network, json.dumps({"id": network, "labels": labels}), "",
@@ -137,7 +137,7 @@ class ProductionCleanupTests(unittest.TestCase):
             [*self.docker, "network", "rm", network],
         ])
         self.assertEqual(process.run.call_args.kwargs["input"],
-            f"table inet cellar_{self.namespace[:24]}\ndelete table inet cellar_{self.namespace[:24]}\n")
+            f"table inet cellule_{self.namespace[:24]}\ndelete table inet cellule_{self.namespace[:24]}\n")
 
     @patch.object(qualify, "subprocess")
     @patch.object(qualify, "run")
@@ -168,7 +168,7 @@ class ProductionCleanupTests(unittest.TestCase):
     @patch.object(qualify, "cleanup_namespace")
     def test_one_cleanup_failure_does_not_skip_other_published_namespaces(self, cleanup):
         other = "b" * 64
-        output = '\n'.join('CELLAR_EGRESS_PRODUCTION_OWNER=' + json.dumps({
+        output = '\n'.join('CELLULE_EGRESS_PRODUCTION_OWNER=' + json.dumps({
             "node": f"network-{self.owner}", "host": host,
         }) for host in [self.namespace, other])
         cleanup.side_effect = [RuntimeError("first namespace unavailable"), None]

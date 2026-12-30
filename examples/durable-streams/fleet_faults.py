@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Independent-process destination loss after proven append, audited before retry."""
 import argparse
@@ -170,7 +170,7 @@ class PeerProxy:
                         # The outer authenticated peer tunnel carries HTTP RPC
                         # inside its upgrade. Keep the exact-reply gate there;
                         # log streams and application upgrades carry opaque bytes.
-                        rpc_tunnel=request["first"].split()[1]==b"/peer/tunnel" and reply["headers"].get(b"upgrade",b"").lower()==b"cellar-tunnel"
+                        rpc_tunnel=request["first"].split()[1]==b"/peer/tunnel" and reply["headers"].get(b"upgrade",b"").lower()==b"cellule-tunnel"
                         if reply["first"].split()[1]==b"101" and not rpc_tunnel:
                             relay_upgrade(self.request,upstream,client,owner)
                             return
@@ -237,7 +237,7 @@ class FleetProcess(Process):
         self.log = root/f"{label}.log"
         self.output = self.log.open("xb")
         self.child = subprocess.Popen([str(binary),str(data),"0","--fleet-fixture",str(config)],
-            stdout=self.output, stderr=subprocess.STDOUT, env=dict(os.environ,NO_COLOR="1", **(store.credentials if store else {}), **(dict(CELLAR_STREAM_FIXTURE_TRACE="1") if fixture_trace else {})))
+            stdout=self.output, stderr=subprocess.STDOUT, env=dict(os.environ,NO_COLOR="1", **(store.credentials if store else {}), **(dict(CELLULE_STREAM_FIXTURE_TRACE="1") if fixture_trace else {})))
 
 
     def stop_recorded(self, ledger):
@@ -269,11 +269,11 @@ def audit(ledger, origins, label, pending, effects, checkpoint, source_hosts=Non
 class NetworkStore:
     """One owned ephemeral Docker server; never uses an existing bucket or store."""
     def __init__(self, root, ledger, image):
-        self.name="cellar-stream-store-"+secrets.token_hex(8)
+        self.name="cellule-stream-store-"+secrets.token_hex(8)
         self.started=False
         self.root, self.ledger, self.image=root, ledger, image
         self.access, self.secret="stream-"+secrets.token_hex(8), secrets.token_hex(24)
-        self.credentials=dict(CELLAR_STREAM_FIXTURE_ACCESS=self.access,CELLAR_STREAM_FIXTURE_SECRET=self.secret)
+        self.credentials=dict(CELLULE_STREAM_FIXTURE_ACCESS=self.access,CELLULE_STREAM_FIXTURE_SECRET=self.secret)
 
     def start(self):
         # Pass credentials via the environment, never shell interpolation or
@@ -299,7 +299,7 @@ class NetworkStore:
                 time.sleep(.2)
         # Reuse the established stdlib SigV4 creation helper; no SDK dependency.
         import importlib.util
-        spec=importlib.util.spec_from_file_location("cellar_perf_store",Path(__file__).resolve().parents[2]/"tools/perf/run.py")
+        spec=importlib.util.spec_from_file_location("cellule_perf_store",Path(__file__).resolve().parents[2]/"tools/perf/run.py")
         helper=importlib.util.module_from_spec(spec);spec.loader.exec_module(helper)
         bucket="stream-"+secrets.token_hex(8)
         deadline=time.monotonic()+60
@@ -338,7 +338,7 @@ def audit_evidence(path):
         row = json.loads(line); event=row["event"]
         if event=="network_store_started":
             require(store is None and pids is None and row["backend"]=="s3" and row["image_id"].startswith("sha256:")
-                and row["container"].startswith("cellar-stream-store-") and row["endpoint"].startswith("http://127.0.0.1:"),"invalid private network store evidence")
+                and row["container"].startswith("cellule-stream-store-") and row["endpoint"].startswith("http://127.0.0.1:"),"invalid private network store evidence")
             store=row
         elif event=="network_store_removed":
             require(store is not None and not removed and stopped=={"producer","destination","consumer"}
@@ -556,4 +556,4 @@ if __name__=="__main__":
     parser.add_argument("--restart-followers",action="store_true",help="SIGKILL every original process and gate automatic append retries until cold recovery is audited; requires --follower-only")
     args=parser.parse_args()
     if args.audit:print(json.dumps(audit_evidence(args.audit.resolve())),flush=True)
-    else:exercise(args.binary.resolve(),(args.output or Path(tempfile.mkdtemp(prefix="cellar-stream-fleet-parent-"))/"evidence").resolve(),args.rustfs_image,args.follower_only,args.restart_followers)
+    else:exercise(args.binary.resolve(),(args.output or Path(tempfile.mkdtemp(prefix="cellule-stream-fleet-parent-"))/"evidence").resolve(),args.rustfs_image,args.follower_only,args.restart_followers)

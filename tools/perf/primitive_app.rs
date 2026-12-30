@@ -1,13 +1,13 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Identical public SQL, KV, Queue and ordinary cell requests for the
 //! constrained-node comparison. Ordinary cells keep their keyed values in
 //! Storage, their transactional filesystem or Blob provider objects.
 #![allow(clippy::disallowed_methods)]
 use anyhow::{ensure, Context as _, Result};
-use cellar::engine_api::{Compat, WorkerConfigOptions};
-use cellar::fleet::LoadedDeployment;
-use cellar::sdk::{consensus::RaftClass, queue, *};
+use cellule::engine_api::{Compat, WorkerConfigOptions};
+use cellule::fleet::LoadedDeployment;
+use cellule::sdk::{consensus::RaftClass, queue, *};
 use futures_util::TryStreamExt as _;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -46,7 +46,7 @@ const WORKFLOW_NAME: &str = "perf";
 const WORKFLOW_DEFINITION: &str = "PerfFlow";
 /// Every Workflow instance of this script is a cell of one reserved class.
 static WORKFLOW_CLASS: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| cellar::deploy::workflow_class(SCRIPT));
+    std::sync::LazyLock::new(|| cellule::deploy::workflow_class(SCRIPT));
 /// The Blob family's binding and its logical bucket in the node's provider.
 const BLOB_BINDING: &str = "DATA";
 const BLOB_BUCKET: &str = "perf-objects";
@@ -61,17 +61,17 @@ pub fn ordinary(family: &str) -> bool {
 }
 
 pub fn family() -> Result<String> {
-    let value = std::env::var("CELLAR_PERF_PRIMITIVE")?;
+    let value = std::env::var("CELLULE_PERF_PRIMITIVE")?;
     ensure!(FAMILIES.contains(&value.as_str()), "invalid primitive");
     Ok(value)
 }
 
 /// Explicit service population. Unset keeps the historical 24 identities.
 pub fn entities() -> Result<usize> {
-    let entities = match std::env::var("CELLAR_PERF_ENTITIES") {
-        Ok(value) => value.parse().context("CELLAR_PERF_ENTITIES")?,
+    let entities = match std::env::var("CELLULE_PERF_ENTITIES") {
+        Ok(value) => value.parse().context("CELLULE_PERF_ENTITIES")?,
         Err(std::env::VarError::NotPresent) => DEFAULT_ENTITIES,
-        Err(error) => return Err(error).context("CELLAR_PERF_ENTITIES"),
+        Err(error) => return Err(error).context("CELLULE_PERF_ENTITIES"),
     };
     ensure!(
         (1..=MAX_ENTITIES).contains(&entities),
@@ -82,9 +82,9 @@ pub fn entities() -> Result<usize> {
 
 pub fn class(family: &str) -> &'static str {
     match family {
-        "sql" => cellar::deploy::SQL_CLASS,
-        "kv" => cellar::deploy::KV_CLASS,
-        "queue" => cellar::deploy::QUEUE_CLASS,
+        "sql" => cellule::deploy::SQL_CLASS,
+        "kv" => cellule::deploy::KV_CLASS,
+        "queue" => cellule::deploy::QUEUE_CLASS,
         "fs" => FILES_CLASS,
         "blob" => BLOB_CLASS,
         "fetch" => FETCH_CLASS,
@@ -94,8 +94,8 @@ pub fn class(family: &str) -> &'static str {
 }
 
 /// The exported namespace an ordinary handler addresses with `get_by_name`.
-fn cell_namespace(class: &str) -> cellar_native::cell_id::Namespace {
-    cellar_native::cell_id::Namespace::new(
+fn cell_namespace(class: &str) -> cellule_native::cell_id::Namespace {
+    cellule_native::cell_id::Namespace::new(
         class,
         format!("cells:v1:{}:{SCRIPT}:{class}", SCRIPT.len()),
     )
@@ -112,7 +112,7 @@ fn seed_instance(ordinal: usize) -> String {
 
 pub fn identity(family: &str, ordinal: usize, dead: bool) -> String {
     if family == "workflow" {
-        return cellar::engine_api::workflow_cell_scope(
+        return cellule::engine_api::workflow_cell_scope(
             SCRIPT,
             WORKFLOW_NAME,
             &seed_instance(ordinal),
@@ -173,12 +173,12 @@ fn options_for(family: &str, entities: usize) -> Result<WorkerConfigOptions> {
             _ => {
                 let dead = identity(family, ordinal, true);
                 options.queue_bindings.extend([
-                    cellar::engine_api::QueueBinding {
+                    cellule::engine_api::QueueBinding {
                         environment: name,
                         queue: id.clone(),
                         delivery_delay: 0,
                     },
-                    cellar::engine_api::QueueBinding {
+                    cellule::engine_api::QueueBinding {
                         environment: format!("D{ordinal}"),
                         queue: dead.clone(),
                         delivery_delay: 0,
@@ -186,7 +186,7 @@ fn options_for(family: &str, entities: usize) -> Result<WorkerConfigOptions> {
                 ]);
                 options
                     .queue_consumers
-                    .push(cellar::protocol::QueueConsumerConfig {
+                    .push(cellule::protocol::QueueConsumerConfig {
                         queue: id,
                         max_batch_size: 8,
                         max_batch_timeout: 0,
@@ -206,7 +206,7 @@ fn options_for(family: &str, entities: usize) -> Result<WorkerConfigOptions> {
     if family == "workflow" {
         options
             .workflow_bindings
-            .push(cellar::engine_api::WorkflowBinding {
+            .push(cellule::engine_api::WorkflowBinding {
                 environment: WORKFLOW_BINDING.into(),
                 workflow: WORKFLOW_NAME.into(),
                 class: WORKFLOW_DEFINITION.into(),
@@ -341,7 +341,7 @@ impl Cell for PrimitiveCell {
                         .context("fetch path")?
                         .to_owned();
                     ensure!(!key.is_empty() && key.len() <= 160, "fetch key bounds");
-                    let cellar::engine_api::RequestBody::Bytes(body) = &request.body else {
+                    let cellule::engine_api::RequestBody::Bytes(body) = &request.body else {
                         anyhow::bail!("buffered fetch body required")
                     };
                     let (status, body) = match request.method.as_str() {
@@ -359,7 +359,7 @@ impl Cell for PrimitiveCell {
                         _ => (405, Vec::new()),
                     };
                     Ok(Output::Http(
-                        cellar::sdk::http::Response::new(status, body, vec![])
+                        cellule::sdk::http::Response::new(status, body, vec![])
                             .into_http(&context)?,
                     ))
                 }
@@ -375,7 +375,7 @@ impl Cell for PrimitiveCell {
                     let mut firings = storage.get_json("firings")?.unwrap_or_else(|| json!({}));
                     firings[&label] = json!({
                         "scheduled_ms": storage.get_json("alarm_at")?,
-                        "fired_ms": cellar::asyncrt::wall_ms(),
+                        "fired_ms": cellule::asyncrt::wall_ms(),
                         "alarm": alarm_state(storage.alarm_diagnostics()?),
                     });
                     storage.put_json("firings", &firings)?;
@@ -384,7 +384,7 @@ impl Cell for PrimitiveCell {
                     Ok(Output::Done)
                 }
                 Invocation::CellRpc { method, args } => {
-                    let cellar::engine_api::RpcData::Json(args) = args else {
+                    let cellule::engine_api::RpcData::Json(args) = args else {
                         anyhow::bail!("JSON RPC required")
                     };
                     let args: Value = serde_json::from_str(&args)?;
@@ -458,7 +458,7 @@ impl Cell for PrimitiveCell {
                                 storage.get_alarm()?.is_none(),
                                 "cell already has a pending alarm"
                             );
-                            let at = cellar::asyncrt::wall_ms()
+                            let at = cellule::asyncrt::wall_ms()
                                 .checked_add(after)
                                 .context("alarm deadline overflow")?;
                             storage.put_json("alarm", &json!(label))?;
@@ -471,7 +471,7 @@ impl Cell for PrimitiveCell {
                             json!({
                                 "fired": storage.get_json("fired")?.unwrap_or_else(|| json!({})),
                                 "pending": next_due.is_some(),
-                                "now_ms": cellar::asyncrt::wall_ms(),
+                                "now_ms": cellule::asyncrt::wall_ms(),
                                 "next_due_ms": next_due,
                                 "scheduled_ms": storage.get_json("alarm_at")?,
                                 "alarm": alarm_state(storage.alarm_diagnostics()?),
@@ -480,7 +480,7 @@ impl Cell for PrimitiveCell {
                         }
                         _ => anyhow::bail!("unknown cell method"),
                     };
-                    Ok(Output::Rpc(cellar::engine_api::RpcData::Json(
+                    Ok(Output::Rpc(cellule::engine_api::RpcData::Json(
                         reply.to_string(),
                     )))
                 }
@@ -495,7 +495,7 @@ impl Cell for PrimitiveCell {
 async fn echo_workflow(
     event: workflow::Event,
     steps: workflow::Step,
-) -> Result<cellar_native::clone::StructuredValue> {
+) -> Result<cellule_native::clone::StructuredValue> {
     let params = event.payload.to_json()?;
     let value = params["value"]
         .as_str()
@@ -504,15 +504,15 @@ async fn echo_workflow(
     ensure!(value.len() <= 256, "payload bounds");
     steps
         .run("echo", move |attempt| async move {
-            cellar_native::clone::StructuredValue::from_json(
+            cellule_native::clone::StructuredValue::from_json(
                 json!({"value": value, "attempt": attempt.attempt}),
             )
         })
         .await
 }
 
-fn workflow_params(value: &str) -> Result<cellar_native::clone::StructuredValue> {
-    cellar_native::clone::StructuredValue::from_json(json!({ "value": value }))
+fn workflow_params(value: &str) -> Result<cellule_native::clone::StructuredValue> {
+    cellule_native::clone::StructuredValue::from_json(json!({ "value": value }))
 }
 
 async fn workflow_status(context: &Context, id: &str) -> Result<Value> {
@@ -542,10 +542,10 @@ async fn cell_call(
         .rpc(
             context,
             method,
-            cellar::engine_api::RpcData::Json(args.to_string()),
+            cellule::engine_api::RpcData::Json(args.to_string()),
         )
         .await?;
-    let cellar::engine_api::RpcData::Json(reply) = reply else {
+    let cellule::engine_api::RpcData::Json(reply) = reply else {
         anyhow::bail!("JSON cell reply required")
     };
     Ok(serde_json::from_str(&reply)?)
@@ -686,7 +686,7 @@ async fn handle(
                     url: format!("{FETCH_PREFIX}{key}"),
                     method: method.into(),
                     headers: vec![],
-                    body: cellar::engine_api::RequestBody::Bytes(body.to_owned().into_bytes().into()),
+                    body: cellule::engine_api::RequestBody::Bytes(body.to_owned().into_bytes().into()),
                     entrypoint: None,
                 };
                 let cell = context.exported_namespace(FETCH_CLASS)?.get_by_name(&cell_name(ordinal));
@@ -754,7 +754,7 @@ async fn handle(
             }))?,
         ),
     };
-    Ok(Output::Http(cellar::engine_api::HttpResponse {
+    Ok(Output::Http(cellule::engine_api::HttpResponse {
         status,
         headers: vec![],
         body,
@@ -802,7 +802,7 @@ pub fn application(raft: bool) -> Result<Arc<dyn Application>> {
     application_for(
         &family()?,
         entities()?,
-        std::env::var("CELLAR_PERF_TOKEN")?,
+        std::env::var("CELLULE_PERF_TOKEN")?,
         raft,
     )
 }

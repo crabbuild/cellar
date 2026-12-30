@@ -1,6 +1,6 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-import builtins as _cellar_rpc_builtins
+import builtins as _cellule_rpc_builtins
 
 import datetime
 
@@ -34,14 +34,14 @@ class AllTypes(_message.Message):
         RECURSIVE_FIELD_NUMBER: _ClassVar[int]
         name: str
         recursive: AllTypes
-        def __init__(self, name: _Optional[str] = ..., recursive: _Optional[_Union[AllTypes, _Mapping[_cellar_rpc_builtins.str, _cellar_rpc_builtins.object]]] = ...) -> None: ...
+        def __init__(self, name: _Optional[str] = ..., recursive: _Optional[_Union[AllTypes, _Mapping[_cellule_rpc_builtins.str, _cellule_rpc_builtins.object]]] = ...) -> None: ...
     class ByNameEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
         VALUE_FIELD_NUMBER: _ClassVar[int]
         key: str
         value: AllTypes.Child
-        def __init__(self, key: _Optional[str] = ..., value: _Optional[_Union[AllTypes.Child, _Mapping[_cellar_rpc_builtins.str, _cellar_rpc_builtins.object]]] = ...) -> None: ...
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[_Union[AllTypes.Child, _Mapping[_cellule_rpc_builtins.str, _cellule_rpc_builtins.object]]] = ...) -> None: ...
     class ByIDEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -101,7 +101,7 @@ class AllTypes(_message.Message):
     by_ID: _containers.ScalarMap[int, bool]
     timestamp: _timestamp_pb2.Timestamp
     duration: _duration_pb2.Duration
-    def __init__(self, signed32: _Optional[int] = ..., unsigned32: _Optional[int] = ..., zigzag32: _Optional[int] = ..., fixed_unsigned32: _Optional[int] = ..., fixed_signed32: _Optional[int] = ..., signed64: _Optional[int] = ..., unsigned64: _Optional[int] = ..., zigzag64: _Optional[int] = ..., fixed_unsigned64: _Optional[int] = ..., fixed_signed64: _Optional[int] = ..., float32: _Optional[float] = ..., float64: _Optional[float] = ..., enabled: _Optional[bool] = ..., text: _Optional[str] = ..., data: _Optional[bytes] = ..., state: _Optional[_Union[AllTypes.State, str]] = ..., present: _Optional[int] = ..., selected_text: _Optional[str] = ..., selected_child: _Optional[_Union[AllTypes.Child, _Mapping[_cellar_rpc_builtins.str, _cellar_rpc_builtins.object]]] = ..., packed: _Optional[_Iterable[int]] = ..., unpacked: _Optional[_Iterable[int]] = ..., children: _Optional[_Iterable[_Union[AllTypes.Child, _Mapping[_cellar_rpc_builtins.str, _cellar_rpc_builtins.object]]]] = ..., by_name: _Optional[_Mapping[str, AllTypes.Child]] = ..., by_ID: _Optional[_Mapping[int, bool]] = ..., timestamp: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping[_cellar_rpc_builtins.str, _cellar_rpc_builtins.object]]] = ..., duration: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping[_cellar_rpc_builtins.str, _cellar_rpc_builtins.object]]] = ...) -> None: ...
+    def __init__(self, signed32: _Optional[int] = ..., unsigned32: _Optional[int] = ..., zigzag32: _Optional[int] = ..., fixed_unsigned32: _Optional[int] = ..., fixed_signed32: _Optional[int] = ..., signed64: _Optional[int] = ..., unsigned64: _Optional[int] = ..., zigzag64: _Optional[int] = ..., fixed_unsigned64: _Optional[int] = ..., fixed_signed64: _Optional[int] = ..., float32: _Optional[float] = ..., float64: _Optional[float] = ..., enabled: _Optional[bool] = ..., text: _Optional[str] = ..., data: _Optional[bytes] = ..., state: _Optional[_Union[AllTypes.State, str]] = ..., present: _Optional[int] = ..., selected_text: _Optional[str] = ..., selected_child: _Optional[_Union[AllTypes.Child, _Mapping[_cellule_rpc_builtins.str, _cellule_rpc_builtins.object]]] = ..., packed: _Optional[_Iterable[int]] = ..., unpacked: _Optional[_Iterable[int]] = ..., children: _Optional[_Iterable[_Union[AllTypes.Child, _Mapping[_cellule_rpc_builtins.str, _cellule_rpc_builtins.object]]]] = ..., by_name: _Optional[_Mapping[str, AllTypes.Child]] = ..., by_ID: _Optional[_Mapping[int, bool]] = ..., timestamp: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping[_cellule_rpc_builtins.str, _cellule_rpc_builtins.object]]] = ..., duration: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping[_cellule_rpc_builtins.str, _cellule_rpc_builtins.object]]] = ...) -> None: ...
 
 class RuntimeMappings(_message.Message):
     __slots__ = ("wrapped64", "wrapped_bytes", "wrapped_double", "wrapper_list", "wrapper_map", "object", "objects", "objects_by_name", "wrapped_choice", "object_choice", "explicit_value", "explicit_list", "wrapped_float", "wrapped_unsigned64", "wrapped32", "wrapped_unsigned32", "wrapped_bool", "wrapped_string")
@@ -111,14 +111,14 @@ class RuntimeMappings(_message.Message):
         VALUE_FIELD_NUMBER: _ClassVar[int]
         key: bool
         value: _wrappers_pb2.Int64Value
-        def __init__(self, key: _Optional[bool] = ..., value: _Optional[_Union[_wrappers_pb2.Int64Value, _Mapping[_cellar_rpc_builtins.str, _cellar_rpc_builtins.object]]] = ...) -> None: ...
+        def __init__(self, key: _Optional[bool] = ..., value: _Optional[_Union[_wrappers_pb2.Int64Value, _Mapping[_cellule_rpc_builtins.str, _cellule_rpc_builtins.object]]] = ...) -> None: ...
     class ObjectsByNameEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
         VALUE_FIELD_NUMBER: _ClassVar[int]
         key: str
         value: _struct_pb2.Struct
-        def __init__(self, key: _Optional[str] = ..., value: _Optional[_Union[_struct_pb2.Struct, _Mapping[_cellar_rpc_builtins.str, _cellar_rpc_builtins.object]]] = ...) -> None: ...
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[_Union[_struct_pb2.Struct, _Mapping[_cellule_rpc_builtins.str, _cellule_rpc_builtins.object]]] = ...) -> None: ...
     WRAPPED64_FIELD_NUMBER: _ClassVar[int]
     WRAPPED_BYTES_FIELD_NUMBER: _ClassVar[int]
     WRAPPED_DOUBLE_FIELD_NUMBER: _ClassVar[int]
@@ -155,7 +155,7 @@ class RuntimeMappings(_message.Message):
     wrapped_unsigned32: _wrappers_pb2.UInt32Value
     wrapped_bool: _wrappers_pb2.BoolValue
     wrapped_string: _wrappers_pb2.StringValue
-    def __init__(self, wrapped64: _Optional[_Union[_wrappers_pb2.Int64Value, _Mapping[_cellar_rpc_builtins.str, _cellar_rpc_builtins.object]]] = ..., wrapped_bytes: _Optional[_Union[_wrappers_pb2.BytesValue, _Mapping[_cellar_rpc_builtins.str, _cellar_rpc_builtins.object]]] = ..., wrapped_double: _Optional[_Union[_wrappers_pb2.DoubleValue, _Mapping[_cellar_rpc_builtins.str, _cellar_rpc_builtins.object]]] = ..., wrapper_list: _Optional[_Iterable[_Union[_wrappers_pb2.Int64Value, _Mapping[_cellar_rpc_builtins.str, _cellar_rpc_builtins.object]]]] = ..., wrapper_map: _Optional[_Mapping[bool, _wrappers_pb2.Int64Value]] = ..., object: _Optional[_Union[_struct_pb2.Struct, _Mapping[_cellar_rpc_builtins.str, _cellar_rpc_builtins.object]]] = ..., objects: _Optional[_Iterable[_Union[_struct_pb2.Struct, _Mapping[_cellar_rpc_builtins.str, _cellar_rpc_builtins.object]]]] = ..., objects_by_name: _Optional[_Mapping[str, _struct_pb2.Struct]] = ..., wrapped_choice: _Optional[_Union[_wrappers_pb2.Int64Value, _Mapping[_cellar_rpc_builtins.str, _cellar_rpc_builtins.object]]] = ..., object_choice: _Optional[_Union[_struct_pb2.Struct, _Mapping[_cellar_rpc_builtins.str, _cellar_rpc_builtins.object]]] = ..., explicit_value: _Optional[_Union[_struct_pb2.Value, _Mapping[_cellar_rpc_builtins.str, _cellar_rpc_builtins.object]]] = ..., explicit_list: _Optional[_Union[_struct_pb2.ListValue, _Mapping[_cellar_rpc_builtins.str, _cellar_rpc_builtins.object]]] = ..., wrapped_float: _Optional[_Union[_wrappers_pb2.FloatValue, _Mapping[_cellar_rpc_builtins.str, _cellar_rpc_builtins.object]]] = ..., wrapped_unsigned64: _Optional[_Union[_wrappers_pb2.UInt64Value, _Mapping[_cellar_rpc_builtins.str, _cellar_rpc_builtins.object]]] = ..., wrapped32: _Optional[_Union[_wrappers_pb2.Int32Value, _Mapping[_cellar_rpc_builtins.str, _cellar_rpc_builtins.object]]] = ..., wrapped_unsigned32: _Optional[_Union[_wrappers_pb2.UInt32Value, _Mapping[_cellar_rpc_builtins.str, _cellar_rpc_builtins.object]]] = ..., wrapped_bool: _Optional[_Union[_wrappers_pb2.BoolValue, _Mapping[_cellar_rpc_builtins.str, _cellar_rpc_builtins.object]]] = ..., wrapped_string: _Optional[_Union[_wrappers_pb2.StringValue, _Mapping[_cellar_rpc_builtins.str, _cellar_rpc_builtins.object]]] = ...) -> None: ...
+    def __init__(self, wrapped64: _Optional[_Union[_wrappers_pb2.Int64Value, _Mapping[_cellule_rpc_builtins.str, _cellule_rpc_builtins.object]]] = ..., wrapped_bytes: _Optional[_Union[_wrappers_pb2.BytesValue, _Mapping[_cellule_rpc_builtins.str, _cellule_rpc_builtins.object]]] = ..., wrapped_double: _Optional[_Union[_wrappers_pb2.DoubleValue, _Mapping[_cellule_rpc_builtins.str, _cellule_rpc_builtins.object]]] = ..., wrapper_list: _Optional[_Iterable[_Union[_wrappers_pb2.Int64Value, _Mapping[_cellule_rpc_builtins.str, _cellule_rpc_builtins.object]]]] = ..., wrapper_map: _Optional[_Mapping[bool, _wrappers_pb2.Int64Value]] = ..., object: _Optional[_Union[_struct_pb2.Struct, _Mapping[_cellule_rpc_builtins.str, _cellule_rpc_builtins.object]]] = ..., objects: _Optional[_Iterable[_Union[_struct_pb2.Struct, _Mapping[_cellule_rpc_builtins.str, _cellule_rpc_builtins.object]]]] = ..., objects_by_name: _Optional[_Mapping[str, _struct_pb2.Struct]] = ..., wrapped_choice: _Optional[_Union[_wrappers_pb2.Int64Value, _Mapping[_cellule_rpc_builtins.str, _cellule_rpc_builtins.object]]] = ..., object_choice: _Optional[_Union[_struct_pb2.Struct, _Mapping[_cellule_rpc_builtins.str, _cellule_rpc_builtins.object]]] = ..., explicit_value: _Optional[_Union[_struct_pb2.Value, _Mapping[_cellule_rpc_builtins.str, _cellule_rpc_builtins.object]]] = ..., explicit_list: _Optional[_Union[_struct_pb2.ListValue, _Mapping[_cellule_rpc_builtins.str, _cellule_rpc_builtins.object]]] = ..., wrapped_float: _Optional[_Union[_wrappers_pb2.FloatValue, _Mapping[_cellule_rpc_builtins.str, _cellule_rpc_builtins.object]]] = ..., wrapped_unsigned64: _Optional[_Union[_wrappers_pb2.UInt64Value, _Mapping[_cellule_rpc_builtins.str, _cellule_rpc_builtins.object]]] = ..., wrapped32: _Optional[_Union[_wrappers_pb2.Int32Value, _Mapping[_cellule_rpc_builtins.str, _cellule_rpc_builtins.object]]] = ..., wrapped_unsigned32: _Optional[_Union[_wrappers_pb2.UInt32Value, _Mapping[_cellule_rpc_builtins.str, _cellule_rpc_builtins.object]]] = ..., wrapped_bool: _Optional[_Union[_wrappers_pb2.BoolValue, _Mapping[_cellule_rpc_builtins.str, _cellule_rpc_builtins.object]]] = ..., wrapped_string: _Optional[_Union[_wrappers_pb2.StringValue, _Mapping[_cellule_rpc_builtins.str, _cellule_rpc_builtins.object]]] = ...) -> None: ...
 
 class ScalarChoice(_message.Message):
     __slots__ = ("number", "flag")

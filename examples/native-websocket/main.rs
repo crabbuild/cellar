@@ -1,18 +1,18 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Outbound WebSockets with event-owned Workers and persistent business cells.
-//! Set CELLAR_WEBSOCKET_PEER to a ws:// or wss:// origin for the routes that dial out.
+//! Set CELLULE_WEBSOCKET_PEER to a ws:// or wss:// origin for the routes that dial out.
 
 use anyhow::{bail, Context as _, Result};
-use cellar::sdk::{
+use cellule::sdk::{
     http::Response,
     websocket::{Message, ReadyState, SocketEvent, UpgradeResponse},
     Application, Cell, Context, HandlerFuture, Invocation, Output, Registry,
 };
-use cellar::{daemon::NativeDaemon, native::web::Headers};
+use cellule::{daemon::NativeDaemon, native::web::Headers};
 use std::sync::Arc;
 
-use cellar::{
+use cellule::{
     engine_api::{Compat, WorkerConfigOptions},
     fleet::LoadedDeployment,
     generation::DeploymentGraph,
@@ -66,8 +66,8 @@ fn output(context: &Context, value: serde_json::Value) -> Result<Output> {
     ))
 }
 
-fn upgrade_request() -> cellar::sdk::Request {
-    cellar::sdk::Request {
+fn upgrade_request() -> cellule::sdk::Request {
+    cellule::sdk::Request {
         url: "https://room/upgrade".into(),
         method: "GET".into(),
         headers: vec![("upgrade".into(), "websocket".into())],
@@ -78,7 +78,7 @@ fn upgrade_request() -> cellar::sdk::Request {
 
 async fn consume(
     context: &Context,
-    mut response: cellar::engine_api::HttpResponse,
+    mut response: cellule::engine_api::HttpResponse,
 ) -> Result<Output> {
     if response.status != 101 {
         if let Some(stream) = response.stream.take() {
@@ -208,7 +208,7 @@ impl Cell for EchoRoom {
 fn dial(peer: &Option<String>, path: &str) -> Result<String> {
     let peer = peer
         .as_deref()
-        .context("set CELLAR_WEBSOCKET_PEER to call this route")?;
+        .context("set CELLULE_WEBSOCKET_PEER to call this route")?;
     Ok(format!("{peer}{path}"))
 }
 
@@ -226,7 +226,7 @@ impl Cell for PeerCell {
                                 .exported_entrypoint("default")?
                                 .fetch(
                                     &context,
-                                    cellar::sdk::Request {
+                                    cellule::sdk::Request {
                                         url: "https://worker/service".into(),
                                         ..upgrade_request()
                                     },
@@ -314,7 +314,7 @@ fn application(peer: Option<String>) -> Result<Arc<dyn Application>> {
                 };
                 let url = url::Url::parse(&request.url)?;
                 if url.path() == "/room-state" {
-                    let request = cellar::sdk::Request {
+                    let request = cellule::sdk::Request {
                         url: "https://room/state".into(),
                         headers: Vec::new(),
                         ..upgrade_request()
@@ -336,7 +336,7 @@ fn application(peer: Option<String>) -> Result<Arc<dyn Application>> {
                             .exported_entrypoint("default")?
                             .fetch(
                                 &context,
-                                cellar::sdk::Request {
+                                cellule::sdk::Request {
                                     url: "https://worker/service".into(),
                                     ..upgrade_request()
                                 },
@@ -413,14 +413,14 @@ fn application(peer: Option<String>) -> Result<Arc<dyn Application>> {
             })
         })
         .cell("EchoRoom", |_, _| {
-            Ok(Arc::new(EchoRoom(std::env::var("CELLAR_NODE")?)))
+            Ok(Arc::new(EchoRoom(std::env::var("CELLULE_NODE")?)))
         })?
         .cell("Peer", move |_, _| Ok(Arc::new(PeerCell(peer.clone()))))?,
     ))
 }
 
 fn main() -> Result<()> {
-    let peer = std::env::var("CELLAR_WEBSOCKET_PEER").ok();
+    let peer = std::env::var("CELLULE_WEBSOCKET_PEER").ok();
     NativeDaemon::local(graph())
         .register("native-websocket-client", "test", move || {
             application(peer.clone())

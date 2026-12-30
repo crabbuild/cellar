@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! The receiving host declares stricter limits than the generated callers.
 use anyhow::Result;
-use cellar::sdk::{rpc, *};
+use cellule::sdk::{rpc, *};
 use std::sync::Arc;
 
 use crate::{application::Composite, fleet};
@@ -44,7 +44,7 @@ impl Application for Receiver {
 
     fn validate_configuration(
         &self,
-        options: &cellar::engine_api::WorkerConfigOptions,
+        options: &cellule::engine_api::WorkerConfigOptions,
     ) -> Result<()> {
         self.inner.validate_configuration(options)
     }

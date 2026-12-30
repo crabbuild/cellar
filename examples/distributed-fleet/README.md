@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Recover a three-node fleet
 
@@ -33,23 +33,23 @@ repository root:
 ```sh
 colima start --cpu 8 --memory 16 --disk 80
 docker build -f tools/perf/Dockerfile \
-  --build-arg TARGET_CACHE_ID=cellar-example-fleet \
+  --build-arg TARGET_CACHE_ID=cellule-example-fleet \
   --build-arg SOURCE_REVISION="$(git rev-parse HEAD)" \
-  -t cellar-example-fleet:local .
+  -t cellule-example-fleet:local .
 docker pull "$(sed -n 's/.*--rustfs-image", default="\([^"]*\)".*/\1/p' tools/perf/run.py)"
-python3 tools/perf/run.py --image cellar-example-fleet:local \
+python3 tools/perf/run.py --image cellule-example-fleet:local \
   --scenario three_node_fleet --cells 200 --concurrency 32 --repeats 1 \
-  --output .cellar/fleet-example
+  --output .cellule/fleet-example
 ```
 
 The second image is the object store that the script names. The first build compiles
-Cellar, so it takes a while. Each node gets one CPU, 2 GiB of memory and its own disk.
+Cellule, so it takes a while. Each node gets one CPU, 2 GiB of memory and its own disk.
 The output directory must not exist yet.
 
 ## Read the result
 
 ```sh
-jq -c '{completed, failures, checks: (.recovery | length)}' .cellar/fleet-example/results.json
+jq -c '{completed, failures, checks: (.recovery | length)}' .cellule/fleet-example/results.json
 # {"completed":true,"failures":[],"checks":9}
 ```
 
@@ -68,7 +68,7 @@ all three nodes, deletes their disks, and reads everything back from the object 
 
 ## The key code
 
-Each node is an ordinary program that embeds Cellar. One field chooses when a write is
+Each node is an ordinary program that embeds Cellule. One field chooses when a write is
 acknowledged:
 
 ```rust
@@ -118,4 +118,4 @@ All nodes share one machine and one store, so this says nothing about zones or c
 latency. The numbers in `results.json` fit only comparisons on the same VM.
 
 The script removes its containers, network and disks, also after a failure. Delete
-`.cellar/fleet-example` and the image yourself when you no longer need them.
+`.cellule/fleet-example` and the image yourself when you no longer need them.

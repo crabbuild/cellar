@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Disposable engines fail independently of every surviving RPC caller.
 #[cfg(unix)]
@@ -27,7 +27,7 @@ pub use python::{
 #[cfg(not(unix))]
 pub async fn python_cancellation(
     _: std::sync::Arc<crate::application::Composite>,
-    _: std::sync::Arc<cellar_python::PythonApplication>,
+    _: std::sync::Arc<cellule_python::PythonApplication>,
 ) -> anyhow::Result<serde_json::Value> {
     anyhow::bail!("Python lifecycle qualification requires Unix")
 }
@@ -41,7 +41,7 @@ pub use python_cancellation as python_supervision_smoke;
 #[cfg(not(unix))]
 pub async fn python_child(
     _: std::sync::Arc<crate::application::Composite>,
-    _: std::sync::Arc<cellar_python::PythonApplication>,
+    _: std::sync::Arc<cellule_python::PythonApplication>,
     _: std::path::PathBuf,
 ) -> anyhow::Result<serde_json::Value> {
     anyhow::bail!("Python lifecycle supervision requires Unix")
@@ -49,7 +49,7 @@ pub async fn python_child(
 
 #[cfg(not(unix))]
 pub fn python_child_finish(
-    _: anyhow::Result<cellar_python::Report>,
+    _: anyhow::Result<cellule_python::Report>,
     _: std::sync::mpsc::Receiver<serde_json::Value>,
     _: Option<std::path::PathBuf>,
 ) -> anyhow::Result<()> {

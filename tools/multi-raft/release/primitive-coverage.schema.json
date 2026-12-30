@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:cellar:primitive-coverage:1",
-  "$comment": "Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.",
-  "title": "Cellar primitive coverage report",
+  "$id": "urn:cellule:primitive-coverage:1",
+  "$comment": "Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.",
+  "title": "Cellule primitive coverage report",
   "description": "Format-1 report envelope. primitive_coverage.py independently checks the reviewed matrix, exact commands, artifacts, observations and reconciliation. Only acceptance reports can close the gate.",
   "type": "object",
   "additionalProperties": false,

@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 // A compact web drawing sits alongside each repository illustration. Each
 // tuple is an independent path. Do not imply ordering between alternatives.
 export type Path = [string, string, string];
@@ -16,11 +16,11 @@ export const architecture: Record<string, Drawing> = {
   "workspace-crates": {
     columns: ["Integration", "Boundary", "Responsibility"],
     paths: [
-      ["cellar-axum", "IngressHandle", "Cellar host"],
-      ["cellar-admin", "Management API", "Owner operation"],
-      ["Cellar host", "cellar-logic", "State + effects"],
-      ["Cellar host", "cellar-native", "Owned values"],
-      ["Cellar host", "cellar-ltx", "WAL replication"],
+      ["cellule-axum", "IngressHandle", "Cellule host"],
+      ["cellule-admin", "Management API", "Owner operation"],
+      ["Cellule host", "cellule-logic", "State + effects"],
+      ["Cellule host", "cellule-native", "Owned values"],
+      ["Cellule host", "cellule-ltx", "WAL replication"],
     ],
   },
   "sdk-lifetimes": {
@@ -44,8 +44,8 @@ export const architecture: Record<string, Drawing> = {
   "hosting-modes": {
     columns: ["HTTP entry", "Dispatch", "Destination"],
     paths: [
-      ["Cellar listener", "Host routing", "Application"],
-      ["Axum router", "CellarService", "IngressHandle"],
+      ["Cellule listener", "Host routing", "Application"],
+      ["Axum router", "CelluleService", "IngressHandle"],
       ["IngressHandle", "Host routing", "Application"],
       ["Named cell", "Current owner", "Output gate"],
     ],
@@ -150,7 +150,7 @@ export const architecture: Record<string, Drawing> = {
       ["Segments", "Replica storage", "Files or bundles"],
       ["LTX history", "Compact pages", "Snapshot"],
       ["Snapshot + tail", "Restore", "SQLite image"],
-      ["Cellar host", "Ownership + proof", "Release output"],
+      ["Cellule host", "Ownership + proof", "Release output"],
     ],
   },
   "native-primitives": {
@@ -159,7 +159,7 @@ export const architecture: Record<string, Drawing> = {
       ["Structured value", "Clone codec", "Owned bytes"],
       ["Encoded bytes", "Validate + decode", "Owned value"],
       ["Request", "Web primitives", "Headers + body"],
-      ["Cellar host", "Event admission", "Bounded lifetime"],
+      ["Cellule host", "Event admission", "Bounded lifetime"],
     ],
   },
 };

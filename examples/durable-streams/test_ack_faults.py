@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """A saved ack-loss qualification cannot substitute another batch or repair state."""
 import base64
@@ -98,8 +98,8 @@ class AckOracleTests(unittest.TestCase):
         with self.assertRaises(AuditError):self.audit(fixture()[:-1])
 
     def test_private_network_store_cleanup_follows_complete_shutdown(self):
-        rows=fixture();rows.insert(1,dict(event="network_store_started",backend="s3",container="cellar-stream-store-private",image_id="sha256:"+"a"*64))
-        rows.append(dict(event="network_store_removed",container="cellar-stream-store-private"))
+        rows=fixture();rows.insert(1,dict(event="network_store_started",backend="s3",container="cellule-stream-store-private",image_id="sha256:"+"a"*64))
+        rows.append(dict(event="network_store_removed",container="cellule-stream-store-private"))
         self.assertEqual(self.audit(rows)["backend"],"s3")
         with self.assertRaises(AuditError):self.audit(rows[:-1])
         row=rows.pop();rows.insert(6,row)

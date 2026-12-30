@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! The Raft SDK probe, native fetch handler, and Axum router share one public
 //! listener. The forwarded capacity diagnostic registers a second cell class.
@@ -11,13 +11,13 @@ use crate::queue;
 use crate::sql::{self, Request};
 use crate::{binding_capacity, case12, container_outbound, container_port};
 use anyhow::{Context as _, Result};
-use cellar::engine_api::{HttpResponse, RpcData, WorkerConfigOptions};
-use cellar::fleet::LoadedDeployment;
-use cellar::sdk::{
+use cellule::engine_api::{HttpResponse, RpcData, WorkerConfigOptions};
+use cellule::fleet::LoadedDeployment;
+use cellule::sdk::{
     consensus::*, containers::supervise, Application, Cell, CellIdentity, Context, DeploymentGraph,
     HandlerFuture, Invocation, Output, RaftClass, Registry,
 };
-use cellar_container::controller::NativeContainerAdapter;
+use cellule_container::controller::NativeContainerAdapter;
 use futures_util::TryStreamExt as _;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -29,7 +29,7 @@ use subtle::ConstantTimeEq as _;
 const MAX_BODY: usize = 16 * 1024;
 
 pub(crate) fn binding_fingerprint(operation: &str, input: &[u8]) -> Option<String> {
-    (tracing::enabled!(target: "cellar::primitive::sdk_binding", tracing::Level::DEBUG)
+    (tracing::enabled!(target: "cellule::primitive::sdk_binding", tracing::Level::DEBUG)
         && (sql::OPERATIONS.contains(&operation) || kv::OPERATIONS.contains(&operation)))
     .then(|| hex::encode(Sha256::digest(input)))
 }
@@ -43,10 +43,10 @@ async fn trace_binding<T, E>(
         return work.await;
     };
     let started = Instant::now();
-    tracing::debug!(target: "cellar::primitive::sdk_binding",
+    tracing::debug!(target: "cellule::primitive::sdk_binding",
         phase = "callback_entered", %operation, %body_sha256);
     let result = work.await;
-    tracing::debug!(target: "cellar::primitive::sdk_binding",
+    tracing::debug!(target: "cellule::primitive::sdk_binding",
         phase = "callback_finished", %operation, %body_sha256,
         success = result.is_ok(), elapsed_ms = started.elapsed().as_millis() as u64);
     result
@@ -55,7 +55,7 @@ async fn trace_binding<T, E>(
 pub fn deployment(
     config: &Config,
     outbound: bool,
-    assets: Option<cellar::sdk::AssetResolver>,
+    assets: Option<cellule::sdk::AssetResolver>,
 ) -> DeploymentGraph {
     let target = config.target;
     let target_class = if config.binding_capacity_forwarded {
@@ -150,7 +150,7 @@ pub fn deployment(
 }
 
 pub(crate) fn digest(label: &str) -> [u8; 32] {
-    Sha256::digest(format!("cellar-primitive-coverage/{label}").as_bytes()).into()
+    Sha256::digest(format!("cellule-primitive-coverage/{label}").as_bytes()).into()
 }
 
 fn capacity_target_operations(class: RaftClass) -> Result<RaftClass> {
@@ -328,7 +328,7 @@ impl Cell for Probe {
 
 pub struct App {
     native: Arc<Registry>,
-    axum: Arc<cellar_axum::AxumApplication>,
+    axum: Arc<cellule_axum::AxumApplication>,
 }
 
 impl Application for App {
@@ -344,7 +344,7 @@ impl Application for App {
         self.native.validate_deployment(deployment)
     }
 
-    fn raft_event_definitions(&self) -> &[cellar::sdk::event_stream::Definition] {
+    fn raft_event_definitions(&self) -> &[cellule::sdk::event_stream::Definition] {
         self.native.raft_event_definitions()
     }
 
@@ -457,7 +457,7 @@ pub fn application(
     let router = axum::Router::new()
         .fallback(axum_request)
         .layer(axum::Extension((token, target, case12, effects)));
-    let axum = Arc::new(cellar_axum::AxumApplication::with_application(
+    let axum = Arc::new(cellule_axum::AxumApplication::with_application(
         router,
         native.clone(),
     ));
@@ -632,7 +632,7 @@ async fn native_request(
 }
 
 async fn axum_request(
-    cellar_axum::CellContext(context): cellar_axum::CellContext,
+    cellule_axum::CellContext(context): cellule_axum::CellContext,
     axum::Extension(handler): axum::Extension<Handler>,
     method: axum::http::Method,
     uri: axum::http::Uri,

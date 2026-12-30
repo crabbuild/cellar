@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """SDK values and HTTP metadata preserve JSON representation and rejection rules."""
 from http import HTTPStatus
@@ -12,8 +12,8 @@ import unittest
 import weakref
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "crates/cellar-python/python"))
-from cellar import Response, ValidationError, _encode, _encode_response, sse_event
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "crates/cellule-python/python"))
+from cellule import Response, ValidationError, _encode, _encode_response, sse_event
 
 
 class EncodingTests(unittest.TestCase):
@@ -131,7 +131,7 @@ class EncodingTests(unittest.TestCase):
                       dict(status=200, headers=[], body=object())):
             for encode in (_encode, _encode_response):
                 with self.subTest(encoder=encode.__name__, value=type(value)):
-                    with self.assertRaisesRegex(ValidationError, "Unsupported Cellar value"):
+                    with self.assertRaisesRegex(ValidationError, "Unsupported Cellule value"):
                         encode(value)
 
     def test_nonstring_key_does_not_run_equality(self):
@@ -173,7 +173,7 @@ class EncodingTests(unittest.TestCase):
             value["status"] = 2**64
             return dumps(snapshot, allow_nan=False, separators=(",", ":"))
 
-        with patch("cellar._value_encoder.encode", side_effect=mutate_then_encode) as encode:
+        with patch("cellule._value_encoder.encode", side_effect=mutate_then_encode) as encode:
             self.assertEqual(_encode_response(value),
                              '{"status":200,"headers":[["x","before"]],"body":""}')
             encode.assert_called_once()

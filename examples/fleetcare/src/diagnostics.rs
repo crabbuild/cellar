@@ -1,10 +1,10 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Bounded technician diagnostics. These exercise the less frequent SDK
 //! capabilities separately from the ordinary field-service traffic mix.
 use crate::{application::response, config::*};
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{
+use cellule::sdk::{
     self, blob,
     clone::{Object, StructuredValue, Value as CloneValue},
     http::Response,
@@ -125,7 +125,7 @@ pub async fn cell(context: &Context, tenant: usize, case: &str) -> Result<Output
             storage
                 .transaction(context, |tx| async move {
                     tx.put_json("diagnostic/async", &json!(1))?;
-                    cellar::asyncrt::sleep(Duration::from_millis(1)).await;
+                    cellule::asyncrt::sleep(Duration::from_millis(1)).await;
                     ensure!(
                         tx.get_json("diagnostic/async")? == Some(json!(1)),
                         "async transaction lost authority"
@@ -315,7 +315,7 @@ pub async fn root(context: &Context, config: &AppConfig, case: &str) -> Result<O
                         url: "http://reports/summary".into(),
                         method: "GET".into(),
                         headers: Vec::new(),
-                        body: cellar::engine_api::RequestBody::Bytes(Vec::new().into()),
+                        body: cellule::engine_api::RequestBody::Bytes(Vec::new().into()),
                         entrypoint: None,
                     },
                 )
@@ -328,7 +328,7 @@ pub async fn root(context: &Context, config: &AppConfig, case: &str) -> Result<O
             let reply = service
                 .rpc(
                     context,
-                    cellar::WorkerRpcOperation::Get {
+                    cellule::WorkerRpcOperation::Get {
                         path: vec!["status".into()],
                     },
                 )

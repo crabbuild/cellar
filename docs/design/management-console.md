@@ -1,10 +1,10 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Management console
 
 Purpose: Let operators see and change a fleet from a browser, with one permission per kind of change and a record of every change.
 
-Status: **Implemented** · [Usage](../../crates/cellar-admin/README.md) · [Example](../../crates/cellar-admin/console.example.json) · [Code](../../crates/cellar-admin/lib.rs)
+Status: **Implemented** · [Usage](../../crates/cellule-admin/README.md) · [Example](../../crates/cellule-admin/console.example.json) · [Code](../../crates/cellule-admin/lib.rs)
 
 The console is a separate process with its own credentials. It reads fleet metadata
 from the bucket, and asks the owning node for anything inside a cell. It never opens a
@@ -69,7 +69,7 @@ page:
 
 ```sh
 curl -s http://127.0.0.1:4174/api/v1/fleets/development/resources/action \
-  -H "authorization: Bearer $CELLAR_DASHBOARD_TOKEN" \
+  -H "authorization: Bearer $CELLULE_DASHBOARD_TOKEN" \
   -H 'content-type: application/json' \
   -d '{"application": "shop", "binding": "DB", "operation_id": "read-1",
        "command": {"action": "sql", "sql": "SELECT name FROM customers"}}'
@@ -163,7 +163,7 @@ slip. The permission check on the server is the security boundary.
   it behind TLS.
 - Give it a bucket credential of its own, and network access to the nodes' internal
   listeners.
-- Probe `/.well-known/cellar/health`, and stop the process with SIGTERM. It then records
+- Probe `/.well-known/cellule/health`, and stop the process with SIGTERM. It then records
   the outcome of the changes that are under way.
 - Anyone with `data_read` can see customer data. Grant it as you would grant access to
   the database.
@@ -193,10 +193,10 @@ slip. The permission check on the server is the security boundary.
 
 | Concern | Source |
 | --- | --- |
-| Routes and embedding | [lib.rs](../../crates/cellar-admin/lib.rs) |
-| Tokens, origins and permissions | [auth.rs](../../crates/cellar-admin/auth.rs) |
-| Intent and outcome records | [audit.rs](../../crates/cellar-admin/audit.rs) |
-| Calls to nodes and cells | [fleet/management](../../crates/cellar/fleet/management/mod.rs) |
-| Proof that nothing changed | [commits.rs](../../crates/cellar/storage/sqlite/commits.rs), [refusal.rs](../../crates/cellar/fleet/refusal.rs) |
-| Read-only SQL | [console.rs](../../crates/cellar/storage/sqlite/console.rs) |
+| Routes and embedding | [lib.rs](../../crates/cellule-admin/lib.rs) |
+| Tokens, origins and permissions | [auth.rs](../../crates/cellule-admin/auth.rs) |
+| Intent and outcome records | [audit.rs](../../crates/cellule-admin/audit.rs) |
+| Calls to nodes and cells | [fleet/management](../../crates/cellule/fleet/management/mod.rs) |
+| Proof that nothing changed | [commits.rs](../../crates/cellule/storage/sqlite/commits.rs), [refusal.rs](../../crates/cellule/fleet/refusal.rs) |
+| Read-only SQL | [console.rs](../../crates/cellule/storage/sqlite/console.rs) |
 | Browser application | [packages/console](../../packages/console/README.md) |

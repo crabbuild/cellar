@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Move a live Linux process across two separate embedded hosts.
 use super::{
@@ -125,7 +125,7 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     let config = Config::wasmtime(CLASS, image, Ownership::LocalChecksAndExpiry)?;
     let compute = Unkernel::new(if raw {
         let name = super::host::NAME;
-        let scope = cellar::native::cell_id::Namespace::new(
+        let scope = cellule::native::cell_id::Namespace::new(
             CLASS,
             format!("cells:v1:{}:{name}:{CLASS}", name.len()),
         )
@@ -172,5 +172,6 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         file.write_all(&data)?;
         file.sync_all()?;
     }
-    cellar::cli_output::Output::new(cellar::cli_output::Format::Text).line(format_args!("{result}"))
+    cellule::cli_output::Output::new(cellule::cli_output::Format::Text)
+        .line(format_args!("{result}"))
 }

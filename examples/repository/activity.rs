@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use crate::support;
 use anyhow::{Context as _, Result};
-use cellar::sdk::{Context, Output, Storage};
+use cellule::sdk::{Context, Output, Storage};
 use serde::Serialize;
 use serde_json::{json, Value};
 

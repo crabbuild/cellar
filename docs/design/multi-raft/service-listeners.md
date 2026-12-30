@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Service-only Foca listeners
 
@@ -30,7 +30,7 @@ discovery endpoint may be advertised through a different address from
 the local bind address.
 
 ```rust
-use cellar::raft::hosting::{FleetDiscoveryListener, FleetServiceRegistration};
+use cellule::raft::hosting::{FleetDiscoveryListener, FleetServiceRegistration};
 
 let registration = FleetServiceRegistration {
     reservation,
@@ -71,7 +71,7 @@ deadlines remain unchanged.
    independently, including after dial failures and across partitions.
    Discard old connections when a boot or process changes.
 
-The [catalog](../../../crates/cellar/durability/raft/fleet_catalog/discovery_services.rs)
+The [catalog](../../../crates/cellule/durability/raft/fleet_catalog/discovery_services.rs)
 reads a fresh head and the selected record. A result describes one revision.
 Publication does not prove that the process is still running. Crashes leave
 the binding in place. There is no service lease or automatic expiry.
@@ -87,7 +87,7 @@ the binding in place. There is no service lease or automatic expiry.
 | Change trust anchors | Withdraw all service boots before opening a managed campaign. Republish only after the final floor with the new trust set |
 | Retire or promote | Call `withdraw_discovery_service` for the exact current boot. Then cancel the reservation or register it as a managed host |
 
-The [listener](../../../crates/cellar/durability/raft/discovery/listener.rs)
+The [listener](../../../crates/cellule/durability/raft/discovery/listener.rs)
 retires a defunct instance, discards pending traffic and retains its port.
 It waits through disruption holds and spreads retries across the fleet.
 It advances only the gossip generation of its own verified boot, at most
@@ -105,7 +105,7 @@ Each partition holds at most 512 service publications in addition to managed
 participants. Size for the largest assigned partition. Leave room for
 growth and churn. Partition count is immutable.
 
-The [monitor](../../../crates/cellar/durability/raft/discovery/observation.rs)
+The [monitor](../../../crates/cellule/durability/raft/discovery/observation.rs)
 reports role, generation and observations. Local pages include service
 rows. Remote counts include published services, even when unreachable.
 Revocation counts cover managed nodes and local services. The managed

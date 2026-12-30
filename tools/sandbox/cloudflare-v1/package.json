@@ -1,5 +1,5 @@
 {
-  "name": "@cellar/cloudflare-sandbox-v1-qualification",
+  "name": "@cellule/cloudflare-sandbox-v1-qualification",
   "private": true,
   "type": "module",
   "dependencies": { "@cloudflare/sandbox": "1.0.3" },

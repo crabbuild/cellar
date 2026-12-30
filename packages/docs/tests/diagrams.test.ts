@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { load } from "cheerio";
@@ -149,7 +149,7 @@ test("binding aliases resolve to the same classes as the example manifest", () =
 
 test("the read diagram covers the consistency choices in the decision code", () => {
   const source = readFileSync(
-    "../../crates/cellar/durability/raft/cell_groups/read_authority.rs",
+    "../../crates/cellule/durability/raft/cell_groups/read_authority.rs",
     "utf8",
   );
   const modes = source

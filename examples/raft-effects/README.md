@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Raft effects
 
@@ -33,12 +33,12 @@ namespaces with one group each. It checks that the receiver's value is 7, not 14
 You need the Rust toolchain and Python 3.11 or newer. From the repository root:
 
 ```sh
-cargo build --locked -p cellar-main --bin cellar-raft-effects
+cargo build --locked -p cellule --bin cellule-raft-effects
 python3 examples/raft-effects/smoke.py \
-  target/debug/cellar-raft-effects examples/.cellar/raft-effects \
-  crates/cellar/transport/tcp/fixtures/ca.der \
-  crates/cellar/transport/tcp/fixtures/server.der \
-  crates/cellar/transport/tcp/fixtures/key.der
+  target/debug/cellule-raft-effects examples/.cellule/raft-effects \
+  crates/cellule/transport/tcp/fixtures/ca.der \
+  crates/cellule/transport/tcp/fixtures/server.der \
+  crates/cellule/transport/tcp/fixtures/key.der
 ```
 
 The script runs the drill twice on the same disks. The second run must return the
@@ -48,7 +48,7 @@ same receipts and change nothing:
 Two producer/receiver runs passed; executable sha256=...; logs=.../raft-effects
 ```
 
-Each run writes `examples/.cellar/raft-effects/result.json`:
+Each run writes `examples/.cellule/raft-effects/result.json`:
 
 ```json
 {
@@ -104,7 +104,7 @@ with an outbox refuses to start without it.
 | Trust | The receiver checks the source, the lane and the signature before it runs your code. |
 | Backpressure | `emit` returns `Overloaded` when the outbox is full, and the command commits nothing. |
 
-Delivery to a system outside Cellar needs your own `RaftEffectSink`, which must
+Delivery to a system outside Cellule needs your own `RaftEffectSink`, which must
 return a receipt signed for the configured target.
 
 ## Adapt it safely

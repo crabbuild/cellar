@@ -1,7 +1,7 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 [package]
-name = "cellar-rpc-qualification"
+name = "cellule-rpc-qualification"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.94.1"
@@ -10,10 +10,10 @@ publish = false
 
 [features]
 default = []
-full = ["dep:cellar-javascript", "dep:cellar-python", "dep:pyo3"]
+full = ["dep:cellule-javascript", "dep:cellule-python", "dep:pyo3"]
 
 [[bin]]
-name = "cellar-rpc-qualification"
+name = "cellule-rpc-qualification"
 path = "main.rs"
 required-features = ["full"]
 
@@ -21,9 +21,9 @@ required-features = ["full"]
 anyhow.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
-cellar.workspace = true
-cellar-javascript = { workspace = true, optional = true, features = ["embed", "node"] }
-cellar-python = { workspace = true, optional = true, features = ["embed"] }
+cellule.workspace = true
+cellule-javascript = { workspace = true, optional = true, features = ["embed", "node"] }
+cellule-python = { workspace = true, optional = true, features = ["embed"] }
 libc.workspace = true
 futures-util.workspace = true
 object_store.workspace = true
@@ -40,7 +40,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
-cellar-axum.workspace = true
+cellule-axum.workspace = true
 rustls.workspace = true
 
 [[test]]

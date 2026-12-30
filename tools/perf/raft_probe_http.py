@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Bounded, credential-free timing of the existing urllib HTTP probe path."""
 import http.client
@@ -62,7 +62,7 @@ class TimedConnection(http.client.HTTPConnection):
 class TimedHandler(urllib.request.HTTPHandler):
     def __init__(self):
         super().__init__()
-        self.trace = contextvars.ContextVar('cellar_probe_http_trace')
+        self.trace = contextvars.ContextVar('cellule_probe_http_trace')
 
     def http_open(self, request):
         trace = self.trace.get()

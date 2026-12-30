@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -6,7 +6,7 @@ import { testBudget } from "./test-budgets.mjs";
 import { readFileSync } from "node:fs";
 import { create, fromBinary, toBinary } from "@bufbuild/protobuf";
 import { configureTextEncoding } from "@bufbuild/protobuf/wire";
-import { createCodec, createMethod, createRegistration, RpcClient } from "../../packages/cellar-sdk/rpc/index.js";
+import { createCodec, createMethod, createRegistration, RpcClient } from "../../packages/cellule-sdk/rpc/index.js";
 import {
   IncrementRequestSchema, IncrementResponseSchema,
   GetCountRequestSchema, GetCountResponseSchema,
@@ -29,7 +29,7 @@ function context(reply, expected = contract) {
   return {
     calls,
     expire: () => { active = false; },
-    [Symbol.for("cellar.rpc")]: {
+    [Symbol.for("cellule.rpc")]: {
       check() { if (!active) throw Error("ContextExpired"); },
       budget: () => testBudget(),
       verify(method) {

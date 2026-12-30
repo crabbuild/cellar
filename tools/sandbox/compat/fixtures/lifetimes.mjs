@@ -1,10 +1,10 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { DurableObject } from "cloudflare:workers";
 import {
   activateDurableObject,
   durableObjectNamespace,
-} from "../../../../packages/cellar-cloudflare/index.js";
+} from "../../../../packages/cellule-cloudflare/index.js";
 import { check, refuses } from "./adapter.mjs";
 const gates = new Map();
 let saved;

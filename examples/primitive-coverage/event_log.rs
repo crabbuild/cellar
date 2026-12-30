@@ -1,16 +1,16 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! A two-record activity window with a KV and SQL business transaction.
 //! The business rows outlive pruning, exposing a second application.
 use crate::application::digest;
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{
+use cellule::sdk::{
     cell_storage::{self, Capabilities, Kv, Sql},
     consensus::{CommandContext, QueryContext, RaftClass},
     event_log::{self, Cursor, Error, EventLog, Policy},
     Context, ListOptions,
 };
-use cellar_native::clone::StructuredValue;
+use cellule_native::clone::StructuredValue;
 use serde_json::{json, Value};
 
 pub const SEED: &str = "events-log-seed";

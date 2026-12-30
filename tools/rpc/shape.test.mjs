@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -7,15 +7,15 @@ import { testRunner } from "../javascript/test-runner.mjs";
 import { readFileSync } from "node:fs";
 import { createFileRegistry, fromBinary } from "@bufbuild/protobuf";
 import { FileDescriptorSetSchema } from "@bufbuild/protobuf/wkt";
-import { verifyCodecs } from "../../packages/cellar-sdk/rpc/shape.js";
-import { createMethod, RpcClient } from "../../packages/cellar-sdk/rpc/index.js";
-import { CounterClient } from "./fixtures/generated/javascript/counter_cellar.js";
+import { verifyCodecs } from "../../packages/cellule-sdk/rpc/shape.js";
+import { createMethod, RpcClient } from "../../packages/cellule-sdk/rpc/index.js";
+import { CounterClient } from "./fixtures/generated/javascript/counter_cellule.js";
 
 function fixture(name = "profile", mutate = () => {}) {
   const directory = name === "profile" ? "profile-generated" : "generated";
   const contract = JSON.parse(readFileSync(new URL(`./fixtures/${directory}/rpc.json`,import.meta.url)));
   const image = fromBinary(FileDescriptorSetSchema,readFileSync(new URL(`./fixtures/${name}.binpb`,import.meta.url)));
-  const file = image.file.find(file => file.package === (name === "profile" ? "cellar.rpc.conformance.v1" : "example.counter.v1"));
+  const file = image.file.find(file => file.package === (name === "profile" ? "cellule.rpc.conformance.v1" : "example.counter.v1"));
   mutate(file);
   return {contract,registry:createFileRegistry(image)};
 }
@@ -25,7 +25,7 @@ test("live codec shapes match all native roots, including recursive maps, wrappe
   for (const method of contract.methods) {
     verifyCodecs(registry.getMessage(method.input),registry.getMessage(method.output),contract.types);
   }
-  const schema = registry.getMessage("cellar.rpc.conformance.v1.AllTypes");
+  const schema = registry.getMessage("cellule.rpc.conformance.v1.AllTypes");
   assert(Object.isFrozen(schema));
   assert.throws(() => {schema.fields[0].number = 99;},TypeError);
   assert.throws(() => schema.fields.pop(),TypeError);
@@ -57,7 +57,7 @@ test("actual packing, cardinality, map keys, enum values and oneof membership ar
   ];
   for (const mutate of mutations) {
     const {contract,registry} = fixture("profile",file => mutate(file.messageType[0]));
-    const schema = registry.getMessage("cellar.rpc.conformance.v1.AllTypes");
+    const schema = registry.getMessage("cellule.rpc.conformance.v1.AllTypes");
     assert.throws(() => verifyCodecs(schema,schema,contract.types),TypeError);
   }
 });
@@ -69,7 +69,7 @@ test("mutated reflection members and referenced descriptors cannot bypass a cach
     schema => {schema.fields.find(field => field.name === "signed64").longAsString = true;},
   ]) {
     const {contract,registry} = fixture();
-    const schema = registry.getMessage("cellar.rpc.conformance.v1.AllTypes");
+    const schema = registry.getMessage("cellule.rpc.conformance.v1.AllTypes");
     mutate(schema);
     assert.throws(() => verifyCodecs(schema,schema,contract.types),TypeError);
   }
@@ -83,7 +83,7 @@ test("a stale client fails before its allocating encoder or transport is called"
     encodeMessage() {encoded++;throw Error("must not encode");},
     decodeMessage() {throw Error("must not decode");},
   });
-  const client = new RpcClient({[Symbol.for("cellar.rpc")]:{
+  const client = new RpcClient({[Symbol.for("cellule.rpc")]:{
     check() {}, budget: () => testBudget(), verify(method) {method.verify(contract);},
     async call() {submitted++;},
   }},"COUNTERS","alice");

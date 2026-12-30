@@ -230,7 +230,7 @@
     },
     {
       "name": "embedded-node",
-      "binary": "cellar-example-embedded",
+      "binary": "cellule-example-embedded",
       "source": "embedded-node/main.rs",
       "route": "/counters/alpha",
       "status": "runnable",
@@ -238,7 +238,7 @@
     },
     {
       "name": "distributed-fleet",
-      "binary": "cellar-perf-cells",
+      "binary": "cellule-perf-cells",
       "source": "../tools/perf/cells.rs",
       "guide": "distributed-fleet/README.md",
       "status": "requires-container-engine"
@@ -261,7 +261,7 @@
     },
     {
       "name": "durable-streams",
-      "binary": "cellar-example-streams",
+      "binary": "cellule-example-streams",
       "source": "durable-streams/main.rs",
       "route": "/orders/a?amount_cents=1200",
       "status": "runnable",

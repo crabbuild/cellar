@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Dependency-free Rust HTTP peer for the cell-owned container example.
 
@@ -57,7 +57,7 @@ fn serve(mut stream: TcpStream) -> std::io::Result<()> {
             "200 OK",
             format!(
                 "{{\"cell\":{},\"path\":{}}}",
-                json_string(&std::env::var("CELLAR_CELL_ID").unwrap_or_default()),
+                json_string(&std::env::var("CELLULE_CELL_ID").unwrap_or_default()),
                 json_string(&path)
             ),
         )

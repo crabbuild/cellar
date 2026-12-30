@@ -1,8 +1,8 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Architecture
 
-Cellar separates four questions: what your application does, where it runs, what
+Cellule separates four questions: what your application does, where it runs, what
 happens next, and which writes survive. Each question belongs to one layer.
 
 ```text
@@ -18,10 +18,10 @@ happens next, and which writes survive. Each question belongs to one layer.
 
 | Layer | It answers | Source |
 | --- | --- | --- |
-| SDK | What does the application do? | [sdk.rs](../crates/cellar/sdk.rs), [application](../crates/cellar/application/README.md) |
-| Host | Where does an event run, and when may its reply leave? | [node](../crates/cellar/node/mod.rs), [actor](../crates/cellar/actor/mod.rs), [runtime](../crates/cellar/runtime/mod.rs) |
-| Decision core | What happens next? | [cellar-logic](../crates/cellar-logic/README.md) |
-| Durability | Which writes survive the loss of this node? | [logs](../crates/cellar/durability/log/mod.rs), [ownership](../crates/cellar/fleet/ownership.rs), [cellar-ltx](../crates/cellar-ltx/README.md) |
+| SDK | What does the application do? | [sdk.rs](../crates/cellule/sdk.rs), [application](../crates/cellule/application/README.md) |
+| Host | Where does an event run, and when may its reply leave? | [node](../crates/cellule/node/mod.rs), [actor](../crates/cellule/actor/mod.rs), [runtime](../crates/cellule/runtime/mod.rs) |
+| Decision core | What happens next? | [cellule-logic](../crates/cellule-logic/README.md) |
+| Durability | Which writes survive the loss of this node? | [logs](../crates/cellule/durability/log/mod.rs), [ownership](../crates/cellule/fleet/ownership.rs), [cellule-ltx](../crates/cellule-ltx/README.md) |
 
 ## One write, from request to reply
 
@@ -59,7 +59,7 @@ Several nodes can reach a cell, but only one may run it. Four rules make that sa
 1. **One record names the owner.** It lives in the object store and holds the owner's
    name and an epoch. Nodes change it only with conditional writes, so two nodes cannot
    both win a claim.
-2. **Every claim takes a higher epoch.** Cellar refuses work that carries an older
+2. **Every claim takes a higher epoch.** Cellule refuses work that carries an older
    epoch, however late it arrives.
 3. **One lease proves that a node is alive.** It covers every cell the node owns. A node
    that cannot renew it fences itself, and stops serving instead of risking two owners.
@@ -113,11 +113,11 @@ number, and the core ignores a completion that arrives after its operation was a
 | Send output around the gate | A caller could see a write that is later lost |
 | Write to the database file of a live cell | The change carries no epoch and no proof |
 | Parse settings from the environment below the command-line boundary | An embedded `Node` takes every setting from the program around it |
-| Give `cellar-logic` I/O, a clock or a dependency | Its decisions could no longer be replayed |
+| Give `cellule-logic` I/O, a clock or a dependency | Its decisions could no longer be replayed |
 
 ## Where a change belongs
 
-![Axum and administration integrate with the Cellar host, which uses logic, native primitives and LTX replication.](diagrams/workspace-crates.svg)
+![Axum and administration integrate with the Cellule host, which uses logic, native primitives and LTX replication.](diagrams/workspace-crates.svg)
 
 Put a new decision in the core, a new mechanism in an adapter, and a business rule in
 the application. The [API map](22-api-reference.md#find-the-code) links each concern to

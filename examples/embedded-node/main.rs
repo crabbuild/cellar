@@ -1,11 +1,11 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! A standalone embedding application: caller-owned runtimes, clients and stop policy.
 
 use anyhow::{ensure, Result};
-use cellar::engine_api::{Compat, WorkerConfigOptions};
-use cellar::fleet::LoadedDeployment;
-use cellar::sdk::{
+use cellule::engine_api::{Compat, WorkerConfigOptions};
+use cellule::fleet::LoadedDeployment;
+use cellule::sdk::{
     ActorIdentity, ActorOptions, ActorPolicy, Cell, CompiledApplications, Context, DeploymentGraph,
     HandlerFuture, Invocation, Node, NodeConfig, NodeOutcome, NodeServices, Output,
     OwnershipOnEvict, PeerAuth, PeerProbeSigner, Registry, ShutdownMode,
@@ -32,7 +32,7 @@ impl Cell for Counter {
                 storage.put_json("count", &serde_json::json!(count))?;
             }
             Ok(Output::Http(
-                cellar::sdk::http::Response::from_json(&serde_json::json!({ "count": count }))?
+                cellule::sdk::http::Response::from_json(&serde_json::json!({ "count": count }))?
                     .into_http(&context)?,
             ))
         })
@@ -79,7 +79,7 @@ fn main() -> Result<()> {
     let data = PathBuf::from(
         std::env::args()
             .nth(1)
-            .unwrap_or_else(|| "examples/.cellar/embedded".into()),
+            .unwrap_or_else(|| "examples/.cellule/embedded".into()),
     );
     // The application owns these executors and keeps them alive through the node's join.
     let host = tokio::runtime::Builder::new_multi_thread()
@@ -110,7 +110,7 @@ fn main() -> Result<()> {
                     max_outbound_websockets: 16,
                     ownership_on_evict: OwnershipOnEvict::Sticky,
                     require_node_lease: true,
-                    peer_protocol: cellar::peer_auth::PROTOCOL_VERSION,
+                    peer_protocol: cellule::peer_auth::PROTOCOL_VERSION,
                     operation_deadline_ms: Some(10000),
                     owner_log_recovery_backoff_ms: 1000,
                     owner_log_recovery_attempts: 10,
@@ -162,7 +162,7 @@ fn main() -> Result<()> {
                                 .filter(|name| !name.is_empty());
                             let Some(name) = name else {
                                 return Ok(Output::Http(
-                                    cellar::sdk::http::Response::new(
+                                    cellule::sdk::http::Response::new(
                                         404,
                                         "use /counters/NAME",
                                         Vec::new(),
@@ -172,7 +172,7 @@ fn main() -> Result<()> {
                             };
                             if !matches!(request.method.as_str(), "GET" | "POST") {
                                 return Ok(Output::Http(
-                                    cellar::sdk::http::Response::new(
+                                    cellule::sdk::http::Response::new(
                                         405,
                                         "use GET or POST",
                                         Vec::new(),
@@ -196,11 +196,11 @@ fn main() -> Result<()> {
         let mut terminate =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let node = Node::start(config, services, graph(), applications).await?;
-        cellar::note!("embedded example ready at http://127.0.0.1:9876");
+        cellule::note!("embedded example ready at http://127.0.0.1:9876");
         let outcome = node
             .run_until(async {
                 #[cfg(unix)]
-                cellar::asyncrt::select! {
+                cellule::asyncrt::select! {
                     _ = terminate.recv() => {},
                     _ = tokio::signal::ctrl_c() => {}
                 }
@@ -220,7 +220,7 @@ fn main() -> Result<()> {
                 && !report.drain_timed_out,
             "incomplete shutdown: {report:?}"
         );
-        cellar::cli_output::Output::new(cellar::cli_output::Format::Text).line(format_args!(
+        cellule::cli_output::Output::new(cellule::cli_output::Format::Text).line(format_args!(
             "{}",
             serde_json::json!({
                 "outcome": "stopped",

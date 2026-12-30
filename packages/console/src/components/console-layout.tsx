@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { Suspense, useEffect, useRef, useState } from "react"
 import {
@@ -46,7 +46,7 @@ import {
 import { Button } from "@/components/ui/button"
 import { Separator } from "@/components/ui/separator"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
-import { CellarMark } from "@/components/cellar-mark"
+import { CelluleMark } from "@/components/cellule-mark"
 import { CommandPalette } from "@/components/command-palette"
 import { EnvironmentBadge, Loading, Nothing } from "@/components/console-ui"
 import {
@@ -276,9 +276,9 @@ function FleetLayout({ selected }: { selected: Fleet }) {
       <Sidebar>
         <SidebarHeader>
           <Link to={home} className="brand">
-            <CellarMark />
+            <CelluleMark />
             <span>
-              cellar<span className="brand-caption">Fleet console</span>
+              cellule<span className="brand-caption">Fleet console</span>
             </span>
           </Link>
           <FleetSwitcher
@@ -365,7 +365,7 @@ export function NoFleetAccess() {
   const { fleet } = useParams()
   const { session, logout } = useSession()
   useEffect(() => {
-    document.title = "No fleet access · Cellar"
+    document.title = "No fleet access · Cellule"
   }, [])
   return (
     <main className="standalone-page">

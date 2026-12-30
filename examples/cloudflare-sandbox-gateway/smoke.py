@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Exercise the real gateway and container against Wrangler or a deployed Worker."""
 import argparse
@@ -13,14 +13,14 @@ from urllib.request import Request, urlopen
 
 
 def client(base, token, profile):
-    url = f"{base}/v1/sandboxes/cellar-{token_hex(16)}"
+    url = f"{base}/v1/sandboxes/cellule-{token_hex(16)}"
     headers = {
         'Authorization': f"Bearer {token}",
-        'X-Cellar-Profile': profile,
-        'X-Cellar-Proof': token_hex(32),
+        'X-Cellule-Profile': profile,
+        'X-Cellule-Proof': token_hex(32),
         'Content-Type': 'application/json',
         # Cloudflare bot filtering refuses urllib's default user agent.
-        'User-Agent': 'cellar-gateway-smoke/1',
+        'User-Agent': 'cellule-gateway-smoke/1',
     }
 
     def call(method='GET', body=None, command=False, **override):
@@ -51,9 +51,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--url", help="deployed Worker URL; defaults to local Wrangler")
-    parser.add_argument("--profile", default="cellar-python-v1")
+    parser.add_argument("--profile", default="cellule-python-v1")
     args = parser.parse_args()
-    token = os.environ["CELLAR_GATEWAY_TOKEN"]
+    token = os.environ["CELLULE_GATEWAY_TOKEN"]
     base = (args.url or f"http://localhost:{args.port}").rstrip('/')
     options = {'lifetime_ms': 60_000, 'env': {}, 'labels': {}, 'entrypoint': None, 'internet': False}
     call = client(base, token, args.profile)
@@ -69,8 +69,8 @@ def main():
             "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read()); sys.stderr.write('error'); sys.exit(7)"],
             'stdin': 'AP8q', 'max_bytes': 8, 'timeout_ms': 4000}, True)
         assert output == (200, {'stdout': 'AP8q', 'stderr': 'ZXJyb3I=', 'exit_code': 7}), output
-        helper = (Path(__file__).resolve().parents[2] / "crates/cellar-container/vercel/helper.py").read_text()
-        data = {'format': 1, 'operation': 'write', 'path': '/tmp/cellar-é.bin', 'data': 'AP8q', 'mode': 384}
+        helper = (Path(__file__).resolve().parents[2] / "crates/cellule-container/vercel/helper.py").read_text()
+        data = {'format': 1, 'operation': 'write', 'path': '/tmp/cellule-é.bin', 'data': 'AP8q', 'mode': 384}
         written = call('POST', {'cmd': ['/usr/local/bin/python3', '-I', '-c', helper],
             'stdin': base64.b64encode(json.dumps(data).encode()).decode(),
             'max_bytes': 1024, 'timeout_ms': 4000}, True)

@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 """Fetch the pinned kernel and optional EROFS images. No Node.js, npm, or package scripts."""
 
 import argparse

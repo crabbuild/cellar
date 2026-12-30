@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Shared discovery for Fleet and Multi-Raft
 
@@ -85,7 +85,7 @@ same ID. A later catalog revision alone cannot prove that a request committed.
 ## Follow an address through a restart
 
 Suppose an inventory service restarts on its previous address. This fragment
-from the [existing replacement test](../../crates/cellar/durability/raft/discovery/service_owner_tests.rs)
+from the [existing replacement test](../../crates/cellule/durability/raft/discovery/service_owner_tests.rs)
 shows what the catalog can establish today.
 
 ```rust,ignore
@@ -238,8 +238,8 @@ machines before advertising a combined capacity.
 
 | Existing responsibility | Source |
 | --- | --- |
-| Lease identity and expiry | [Ownership](../../crates/cellar/fleet/ownership.rs) and [targeted reads](../../crates/cellar/deployment/fleet.rs) |
-| Independent lease renewal | [Lease runtime](../../crates/cellar/fleet/lease_runtime.rs) |
-| Signed peer diagnostics | [Peer probe](../../crates/cellar/fleet/peer/probe.rs) |
-| Foca transport and supervision | [Owner](../../crates/cellar/durability/raft/discovery/service.rs) and [supervisor](../../crates/cellar/durability/raft/discovery/supervisor.rs) |
-| Service publication and lookup | [Catalog](../../crates/cellar/durability/raft/fleet_catalog/discovery_services.rs) and [listener](../../crates/cellar/durability/raft/discovery/listener.rs) |
+| Lease identity and expiry | [Ownership](../../crates/cellule/fleet/ownership.rs) and [targeted reads](../../crates/cellule/deployment/fleet.rs) |
+| Independent lease renewal | [Lease runtime](../../crates/cellule/fleet/lease_runtime.rs) |
+| Signed peer diagnostics | [Peer probe](../../crates/cellule/fleet/peer/probe.rs) |
+| Foca transport and supervision | [Owner](../../crates/cellule/durability/raft/discovery/service.rs) and [supervisor](../../crates/cellule/durability/raft/discovery/supervisor.rs) |
+| Service publication and lookup | [Catalog](../../crates/cellule/durability/raft/fleet_catalog/discovery_services.rs) and [listener](../../crates/cellule/durability/raft/discovery/listener.rs) |

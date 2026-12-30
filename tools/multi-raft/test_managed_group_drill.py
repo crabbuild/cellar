@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Deployment inputs must satisfy the physical group's transport identity."""
 import unittest
@@ -65,8 +65,8 @@ class ManagedDrillTests(unittest.TestCase):
         self.assertEqual(len(mutations),4)
 
     def test_vm_handoff_refuses_default_and_unscoped_contexts(self):
-        self.assertEqual(profile('colima-cellar-multi-raft-owned'),'cellar-multi-raft-owned')
-        for context in ('default','colima','colima-default','colima-cellar-multi-raft'):
+        self.assertEqual(profile('colima-cellule-multi-raft-owned'),'cellule-multi-raft-owned')
+        for context in ('default','colima','colima-default','colima-cellule-multi-raft'):
             with self.subTest(context=context),self.assertRaisesRegex(ValueError,'dedicated VM'):
                 profile(context)
 

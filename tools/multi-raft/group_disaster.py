@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Owned three-container shared-group/RustFS cold recovery, with permanent fencing.
 
@@ -32,7 +32,7 @@ def verify_image(image, docker):
     require(re.fullmatch('sha256:[0-9a-f]{64}', image), 'immutable Docker image ID required')
     actual = parse_manifest(docker('run', '--rm', '--network', 'none', '--entrypoint', 'cat', image, '/usr/local/bin/raft-source.sha256'))
     require(actual == source_manifest(), 'stale compiled image source manifest')
-    binary = docker('run', '--rm', '--network', 'none', '--entrypoint', 'sha256sum', image, '/usr/local/bin/cellar-perf-cell-group').split()[0]
+    binary = docker('run', '--rm', '--network', 'none', '--entrypoint', 'sha256sum', image, '/usr/local/bin/cellule-perf-cell-group').split()[0]
     return {'image': image, 'binary_sha256': binary, 'source_manifest_sha256': input_digest(actual), 'profile': 'dev-debug0', 'source_revision': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()}
 
 
@@ -56,13 +56,13 @@ class Qualification:
         self.config_dir = self.root / 'config'
         self.config_dir.mkdir(mode=0o700)
         self.run_id = secrets.token_hex(12)
-        self.prefix = 'cellar-cg-dr-' + self.run_id
+        self.prefix = 'cellule-cg-dr-' + self.run_id
         self.owner = LABEL + '=' + self.run_id
         self.launcher = Launcher(self.root, self.run_id)
         self.containers, self.targets = [], []
         self.config = {'rooted': args.mode == 'extents', 'facets': args.facets, 'endpoint': 'http://rustfs:9000',
             'facet_minimum_s3': args.facet_minimum == 's3',
-            'bucket': 'cellar-cg-dr', 'prefix': self.prefix, 'access': secrets.token_hex(10),
+            'bucket': 'cellule-cg-dr', 'prefix': self.prefix, 'access': secrets.token_hex(10),
             'secret': secrets.token_hex(32), 'token': secrets.token_hex(32),
             'peers': [[{'host': '127.0.0.1', 'disk': list(secrets.token_bytes(16)), 'process': list(secrets.token_bytes(16))} for _ in range(3)] for _ in range(2)],
             'fence_public': [], 'certificate': [], 'recovery': []}
@@ -84,7 +84,7 @@ class Qualification:
         save(self.config_dir / 'ledger.json', self.ledger)
 
     def setup(self):
-        require(self.args.context.startswith('colima-cellar-multi-raft'), 'dedicated qualification context required')
+        require(self.args.context.startswith('colima-cellule-multi-raft'), 'dedicated qualification context required')
         self.report['build'] = verify_image(self.args.image, self.docker)
         info = json.loads(self.docker('info', '--format', '{{json .}}'))
         require(info['OSType'] == 'linux' and info['NCPU'] >= 5 and info['MemTotal'] >= 12 * 1024**3,
@@ -158,8 +158,8 @@ class Qualification:
     def operator(self, action, node=0, *, volume=None, generation=0, check=True):
         args = ['create', '--label', self.owner, '--network', self.prefix,
             '--cpus', '1', '--memory', '3g', '--memory-swap', '3g',
-            '-e', 'CELLAR_GROUP_ACTION=' + action,
-            '-e', 'CELLAR_GROUP_NODE=' + str(node), '-e', 'CELLAR_GROUP_GENERATION=' + str(generation)]
+            '-e', 'CELLULE_GROUP_ACTION=' + action,
+            '-e', 'CELLULE_GROUP_NODE=' + str(node), '-e', 'CELLULE_GROUP_GENERATION=' + str(generation)]
         if volume:
             args += ['-v', volume + ':/data']
         identifier = self.docker(*args, self.args.image)
@@ -188,8 +188,8 @@ class Qualification:
                 '--network', self.prefix, '--ip', self.config['peers'][generation][node]['host'],
                 '--cpus', '1', '--memory', '3g', '--memory-swap', '3g', '-p', f'127.0.0.1:{self.args.port_base+node+1}:{8080+node}',
                 '-v', volume + ':/data',
-                '-e', 'CELLAR_GROUP_NODE=' + str(node), '-e', 'CELLAR_GROUP_GENERATION=' + str(generation),
-                '-e', 'CELLAR_GROUP_RETAINED=' + str(generation == 1).lower(), self.args.image)
+                '-e', 'CELLULE_GROUP_NODE=' + str(node), '-e', 'CELLULE_GROUP_GENERATION=' + str(generation),
+                '-e', 'CELLULE_GROUP_RETAINED=' + str(generation == 1).lower(), self.args.image)
             self.containers.append(identifier)
             self.stage_configuration(identifier)
             self.docker('start', identifier)

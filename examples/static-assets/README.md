@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Static assets
 
@@ -7,7 +7,7 @@ Package files with your application, and choose which requests your code sees fi
 ## Run it
 
 ```sh
-cargo run -p cellar-main --bin cellar --locked -- \
+cargo run -p cellule --bin cellule --locked -- \
   dev examples/static-assets/project.json
 ```
 
@@ -17,13 +17,13 @@ When it prints `ready`, open a second terminal.
 ## Try it
 
 ```sh
-# Cellar answers with the file. Your code does not run.
+# Cellule answers with the file. Your code does not run.
 curl -sS http://127.0.0.1:9876/ | grep '<h1>'
-# <h1>Assets served by Cellar</h1>
+# <h1>Assets served by Cellule</h1>
 
 # Your handler runs, and reads the same file through its binding.
 curl -sS http://127.0.0.1:9876/assets-binding/index.html | grep '<h1>'
-# <h1>Assets served by Cellar</h1>
+# <h1>Assets served by Cellule</h1>
 ```
 
 ## The key code
@@ -68,9 +68,9 @@ Ok(Output::Http(
 
 | Concern | Change |
 | --- | --- |
-| Private files | Cellar serves assets to anyone. List the path in `run_worker_first`, check the caller, then fetch the file. |
+| Private files | Cellule serves assets to anyone. List the path in `run_worker_first`, check the caller, then fetch the file. |
 | Single-page apps | Set `not_found_handling` to `single-page-application`, so unknown paths return `index.html`. |
 | Headers and redirects | Add a `_headers` or a `_redirects` file to the directory. |
-| Releases | `cellar build` copies the files into the package and records their digests. |
+| Releases | `cellule build` copies the files into the package and records their digests. |
 
 Next: [packaging and deployment](../../docs/12-packaging-deployment.md).

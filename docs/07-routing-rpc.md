@@ -1,8 +1,8 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Routing and RPC
 
-Call a cell by name from any node. Cellar finds the one node that may run it, and you
+Call a cell by name from any node. Cellule finds the one node that may run it, and you
 decide what a lost reply means.
 
 ## How a call finds its cell
@@ -24,9 +24,9 @@ flowchart TD
 - **The caller does not move.** A forwarded call is authenticated between nodes, and
   your code looks the same on every node.
 - **Takeover waits for recovery.** Until the old owner's writes are recovered, calls
-  wait, then fail. Cellar never starts a cell from state that may be incomplete.
+  wait, then fail. Cellule never starts a cell from state that may be incomplete.
 - **An erased cell stays erased.** A node reads the cell's
-  [erasure record](../crates/cellar-container/allocations.md#erase-a-cells-data) before
+  [erasure record](../crates/cellule-container/allocations.md#erase-a-cells-data) before
   it claims the cell to run it, and again before it restores it. Routing a call to a
   live owner reads no erasure record.
 
@@ -46,7 +46,7 @@ let response = counter.fetch(&context, request).await?;
 | `stub.rpc` | The same methods, when you already hold encoded JSON |
 | A [generated client](#call-through-a-typed-contract) | One contract shared by several languages or teams |
 | `context.service("NAME")` | Another application in the same deployment |
-| `context.fetch` | [HTTP services outside Cellar](09-integrations.md) |
+| `context.fetch` | [HTTP services outside Cellule](09-integrations.md) |
 
 A stub is a lightweight handle, and creating one loads nothing. If the cell aborts, its
 stub stays broken, so get a new one from the namespace.
@@ -76,7 +76,7 @@ Invocation::CellRpc { method, args } => {
 ```
 
 - An `Err` in the cell reaches the caller as an `Err`, with its message.
-- Refuse method names that you do not know. Cellar passes every name to your code.
+- Refuse method names that you do not know. Cellule passes every name to your code.
 - `call_with_limits` bounds the size of arguments and results. A result that is too
   large fails after the method ran, so its writes stay.
 - Calls that you start together can arrive in any order. If the order matters, await one
@@ -98,7 +98,7 @@ let response = context.service("LEDGER")?.fetch(&context, request).await?;
 ```
 
 The call stays on the deployment that the caller started on. If that deployment is no
-longer loaded, Cellar refuses the call instead of sending it to a newer one. See
+longer loaded, Cellule refuses the call instead of sending it to a newer one. See
 [team services](../examples/team-services/README.md).
 
 ## Call through a typed contract
@@ -163,14 +163,14 @@ for larger commands, and how long to keep receipts.
 | --- | --- | --- |
 | A reply | The write is proven durable | Continue |
 | A timeout, a disconnect or a 5xx reply | The write may exist | Send the same command with the same ID |
-| 503 with `x-cellar-overload: cell` | That cell did not start the call. A handler before it may have written. | Wait for `Retry-After`, then send the same ID |
+| 503 with `x-cellule-overload: cell` | That cell did not start the call. A handler before it may have written. | Wait for `Retry-After`, then send the same ID |
 | A refusal from your own code, such as 409 | Your rule rejected the command | Change the command. Do not repeat it. |
 
 Set a deadline for the whole operation, limit the attempts, and wait longer after each
 one, with some randomness. Retry in one layer only. If every service in a chain retries
 three times, the last one sees the product of those attempts.
 
-**What Cellar retries for you:** it sends a forwarded call again only when nothing can
+**What Cellule retries for you:** it sends a forwarded call again only when nothing can
 have run, because the other node no longer owned the cell or never accepted the
 connection. Every other failure comes back to you.
 
@@ -187,10 +187,10 @@ connection. Every other failure comes back to you.
 
 | Concern | Source |
 | --- | --- |
-| Namespaces, stubs and calls | [cells.rs](../crates/cellar/application/cells.rs) |
-| Service bindings | [service](../crates/cellar/application/service/mod.rs) |
-| Typed RPC | [rpc](../crates/cellar/application/rpc/mod.rs) |
-| Which failures may be sent again | [routing.rs](../crates/cellar-logic/routing.rs) |
-| Dispatch on the owner | [dispatch.rs](../crates/cellar/runtime/cells/dispatch.rs) |
+| Namespaces, stubs and calls | [cells.rs](../crates/cellule/application/cells.rs) |
+| Service bindings | [service](../crates/cellule/application/service/mod.rs) |
+| Typed RPC | [rpc](../crates/cellule/application/rpc/mod.rs) |
+| Which failures may be sent again | [routing.rs](../crates/cellule-logic/routing.rs) |
+| Dispatch on the owner | [dispatch.rs](../crates/cellule/runtime/cells/dispatch.rs) |
 
 Next: [alarms, queues and workflows](08-asynchronous-work.md).

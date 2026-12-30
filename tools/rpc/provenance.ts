@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 // Post-commit failures must describe the parent call, not its refused child.
-import type { Context, Json } from "@cellar/sdk";
-import type { CounterClient } from "./fixtures/generated/typescript/counter_cellar.js";
+import type { Context, Json } from "@cellule/sdk";
+import type { CounterClient } from "./fixtures/generated/typescript/counter_cellule.js";
 
 type Factory = {bind(ctx: Context, binding: string, name: string): Pick<CounterClient, "getCount">};
 let clients: Factory;

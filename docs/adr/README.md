@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Architecture decision records
 
@@ -22,7 +22,7 @@ Write a record when you change one of these:
 - How a cell gets its identity
 - A transaction boundary, or what makes a write durable
 - How code is isolated
-- What Cellar expects from the object store
+- What Cellule expects from the object store
 - What a rollback can undo
 - A contract that other teams or crates depend on
 

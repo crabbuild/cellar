@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Native probes run over the ordinary generated service and real peer route.
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{rpc, *};
+use cellule::sdk::{rpc, *};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -180,7 +180,7 @@ impl Application for App {
 
     fn validate_configuration(
         &self,
-        options: &cellar::engine_api::WorkerConfigOptions,
+        options: &cellule::engine_api::WorkerConfigOptions,
     ) -> Result<()> {
         self.inner.validate_configuration(options)
     }
@@ -237,9 +237,9 @@ impl Application for App {
             );
             let watched = self.probes[self.probes[name.as_str()].child.unwrap_or(name)].clone();
             let wait_for_checkpoint = async move {
-                cellar::asyncrt::timeout(Duration::from_secs(3), async {
+                cellule::asyncrt::timeout(Duration::from_secs(3), async {
                     while !watched.checkpoint.load(Ordering::Acquire) {
-                        cellar::asyncrt::sleep(Duration::from_millis(2)).await;
+                        cellule::asyncrt::sleep(Duration::from_millis(2)).await;
                     }
                 })
                 .await
@@ -249,7 +249,7 @@ impl Application for App {
                 Some("signal") => {
                     // Publishing the signal must not require a free application
                     // turn on the caller or target's potentially blocked worker.
-                    let cancelling = cellar::asyncrt::spawn(async move {
+                    let cancelling = cellule::asyncrt::spawn(async move {
                         wait_for_checkpoint.await?;
                         controller.abort(None)?;
                         Ok::<_, anyhow::Error>(())

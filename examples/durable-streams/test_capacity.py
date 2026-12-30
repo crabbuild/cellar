@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Capacity recovery evidence must retain the original commands and effects."""
 import copy
@@ -97,8 +97,8 @@ class CapacityOracleTests(unittest.TestCase):
             with self.assertRaisesRegex(AuditError,"invalid memory"):self.audit(rows)
 
     def test_store_removal_must_follow_complete_shutdown(self):
-        rows=fixture();rows.insert(1,dict(event="network_store_started",backend="s3",container="cellar-stream-store-private",image_id="sha256:"+"e"*64))
-        rows.append(dict(event="network_store_removed",container="cellar-stream-store-private"))
+        rows=fixture();rows.insert(1,dict(event="network_store_started",backend="s3",container="cellule-stream-store-private",image_id="sha256:"+"e"*64))
+        rows.append(dict(event="network_store_removed",container="cellule-stream-store-private"))
         self.assertEqual(self.audit(rows)["backend"],"s3")
         with self.assertRaisesRegex(AuditError,"incomplete"):self.audit(rows[:-1])
         row=rows.pop();rows.insert(3,row)

@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { create, fromBinary, toBinary } from "@bufbuild/protobuf";
 import { configureTextEncoding } from "@bufbuild/protobuf/wire";
-import { createCodec } from "../../packages/cellar-sdk/rpc/codec.js";
+import { createCodec } from "../../packages/cellule-sdk/rpc/codec.js";
 import { IncrementRequestSchema } from "./fixtures/generated/typescript/counter_pb.js";
 
 const codec = createCodec({ create, fromBinary, toBinary, configureTextEncoding });
@@ -15,8 +15,8 @@ void delta;
 // This assertion must fail if generated i64 fields start accepting JS numbers.
 // @ts-expect-error i64 application inputs require exact bigint values.
 create(IncrementRequestSchema, { delta: 1 });
-import type { Context } from "../../packages/cellar-sdk/index.js";
-import { RpcClient } from "../../packages/cellar-sdk/rpc/index.js";
+import type { Context } from "../../packages/cellule-sdk/index.js";
+import { RpcClient } from "../../packages/cellule-sdk/rpc/index.js";
 
 declare const context: Context;
 const client = new RpcClient(context, "COUNTERS", "alice");

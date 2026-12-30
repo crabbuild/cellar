@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! FleetCare on fleet-managed Raft cell groups at quorum durability.
 //!
@@ -19,7 +19,7 @@ fn main() -> Result<()> {
     match command.as_deref() {
         Some("provision") => fleetcare::raft::provision(),
         Some("plan") => {
-            cellar::cli_output::Output::new(cellar::cli_output::Format::Json).line(format_args!(
+            cellule::cli_output::Output::new(cellule::cli_output::Format::Json).line(format_args!(
                 "{}",
                 serde_json::to_string_pretty(&fleetcare::raft::plan()?)?
             ))

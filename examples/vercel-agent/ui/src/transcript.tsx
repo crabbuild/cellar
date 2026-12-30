@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { lazy, memo, Suspense } from "react";
 import { cn } from "cn";
@@ -108,7 +108,7 @@ export const Transcript = memo(function Transcript({
             "You"
           ) : (
             <>
-              <Layers3 aria-hidden="true" /> Cellar
+              <Layers3 aria-hidden="true" /> Cellule
             </>
           )}
         </div>
