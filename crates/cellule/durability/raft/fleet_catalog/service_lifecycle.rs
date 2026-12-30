@@ -84,13 +84,18 @@ impl FleetCatalog {
         registration: &FleetServiceRegistration,
         options: &RaftFocaOptions,
         journal: Option<&FleetServiceJournal>,
-        application_certificate: Option<[u8; 32]>,
+        credentials: (Option<[u8; 32]>, Option<&ed25519_dalek::SigningKey>),
         stopped: impl Fn() -> bool,
     ) -> anyhow::Result<bool> {
         let deadline = Deadline::new(self, BUDGET)?;
         let mut attempt = 0;
-        let mutation =
-            Self::service_publication(request, registration, options, application_certificate)?;
+        let mutation = Self::service_publication(
+            request,
+            registration,
+            options,
+            credentials.0,
+            self.batch_grant(registration.reservation.spec.node, credentials.1)?,
+        )?;
         let mut entered = false;
         loop {
             let result = match self.read(deadline.remaining()?.min(TURN)).await {

@@ -44,6 +44,9 @@ PARTITION_POLICY = (
 )
 LIBRARY = (
     "raft::discovery::listener::tests::renewal_backoff_polls_trust_and_rejects_revocation_before_the_next_write",
+    "raft::fleet_catalog::service_batches::tests::writer_identity_and_epoch_fence_predecessors",
+    "raft::fleet_catalog::service_batches::tests::shard_placement_is_bounded_and_renewals_align",
+    "raft::fleet_catalog::service_batches::tests::signed_pulses_bind_the_precise_publication_and_predecessor",
     "raft::discovery::service_owner_tests::convergence_waits_for_the_last_boot_revision_even_in_reverse_order",
     "raft::discovery::service_owner_tests::staged_reservations_size_probes_without_publishing_members",
     "raft::discovery::service_owner_tests::registered_service_gives_peers_one_poll_before_announcing",
@@ -186,6 +189,43 @@ def run(target, cases, *, ignored=False):
     verify(result.stdout, cases)
 
 
+HYBRID = (
+    "raft::discovery::quorum_tests::rustfs_individual_thousand",
+    "raft::discovery::quorum_tests::rustfs_hybrid_thousand",
+)
+
+
+def verify_heartbeat_rates(output):
+    pattern = (r"^verified heartbeat sample owners=996 batch=(true|false) "
+               r"elapsed_ms=(\d+) puts=(\d+) gets=(\d+) historical_gets=(\d+)$")
+    samples = re.findall(pattern, output, re.M)
+    if len(samples) != 2 or {s[0] for s in samples} != {"false", "true"}:
+        raise ValueError("Expected one sample for each heartbeat mode")
+    rates = {}
+    for mode, duration, puts, gets, versions in samples:
+        elapsed, writes, reads, history = map(int, (duration, puts, gets, versions))
+        if elapsed < 10_000 or writes == 0 or reads < writes or history > reads:
+            raise ValueError("Incomplete heartbeat sample")
+        rates[mode] = writes * 1000 / elapsed
+    if rates["true"] * 10 > rates["false"]:
+        raise ValueError(f"Heartbeat PUT reduction below 90% {rates}")
+    return rates
+
+
+def hybrid():
+    # Keep libtest output separate from traffic counters. The Rust fixture
+    # requires explicit loopback credentials and never falls back to memory.
+    argv = ["cargo", "test", "--locked", "-p", "cellule", "--lib", "--",
+            "--exact", "--test-threads=1", "--color=never", "--format=pretty",
+            "--ignored", "--nocapture", *HYBRID]
+    result = subprocess.run(argv, cwd=ROOT, capture_output=True, text=True)
+    print(result.stderr, file=sys.stderr)
+    print(result.stdout)
+    result.check_returncode()
+    verify(result.stdout, HYBRID)
+    print("Measured heartbeat PUTs per second", verify_heartbeat_rates(result.stderr))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reservations", action="store_true",
@@ -196,7 +236,13 @@ def main():
                         help="include quorum loopback, catalog stress and the 2,049-listener trial")
     parser.add_argument("--extended-loopback", action="store_true",
                         help="include catalog trials and 10,001 TLS listeners on a dedicated host")
+    parser.add_argument("--hybrid-rustfs", action="store_true",
+                        help="only compare 1,000-owner profiles with a fresh versioned RustFS prefix")
     args = parser.parse_args()
+    if args.hybrid_rustfs:
+        if args.loopback or args.quorum_loopback or args.reservations or args.extended_loopback:
+            parser.error("--hybrid-rustfs runs separately")
+        return hybrid()
     library = ("cellule", "--lib")
     run(("cellule-logic", "--test", "raft_fleet_topology"), PLACEMENT)
     run(("cellule-logic", "--lib"), AVAILABILITY)

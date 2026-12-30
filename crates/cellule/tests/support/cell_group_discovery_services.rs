@@ -37,10 +37,14 @@ pub(super) enum Services {
     // The authenticated challenge target joins live in both profiles.
     Mixed(u128),
     Registered(u128),
+    Hybrid(u128),
+    Individual(u128),
 }
 
 pub(super) struct Prepared {
     catalog: FleetCatalog,
+    metered: Option<Arc<super::fixture::fault::Store>>,
+    batch: bool,
     domain: Arc<ExecutionDomain>,
     remote: Handle,
     pending: Vec<Registration>,
@@ -56,7 +60,15 @@ impl Services {
         owners: &[super::Service],
     ) -> Result<Prepared> {
         let mut cohort = Prepared {
-            catalog: first.catalog.clone(),
+            catalog: if matches!(self, Self::Hybrid(_)) {
+                first
+                    .catalog
+                    .with_service_heartbeat_batches(NonZeroU64::MIN, NonZeroU64::MIN)?
+            } else {
+                first.catalog.clone()
+            },
+            batch: matches!(self, Self::Hybrid(_)),
+            metered: owners.is_empty().then(|| first.store.clone()),
             domain: first.domain.clone(),
             remote,
             pending: Vec::new(),
@@ -64,11 +76,15 @@ impl Services {
         };
         let count = match self {
             Self::None => return Ok(cohort),
-            Self::Mixed(count) | Self::Registered(count) => count,
+            Self::Mixed(count)
+            | Self::Registered(count)
+            | Self::Hybrid(count)
+            | Self::Individual(count) => count,
         };
         let catalog = &first.catalog;
         let mut cut = catalog.read(TIMEOUT).await?;
-        let partition = cut.discovery_partition(owners[0].local);
+        let partition =
+            cut.discovery_partition(owners.first().map_or(first.spec.node, |o| o.local));
         let mut target = None;
         for n in 20_001..=20_000 + count {
             let socket = first
@@ -83,7 +99,7 @@ impl Services {
             if challenge {
                 target = Some(cohort.pending.len());
             }
-            if challenge || matches!(self, Self::Registered(_)) {
+            if challenge || !matches!(self, Self::Mixed(_)) {
                 let reg = service_owner_tests::reserve(catalog, &mut cut, n).await?;
                 // Issue one request before managed startup advances the head.
                 // The challenged owner must reconcile this real stale request.
@@ -302,16 +318,65 @@ impl Registration {
 
 impl Prepared {
     pub(super) async fn with_services<F, Fut>(
-        self,
-        mut monitors: Vec<Monitor>,
+        mut self,
+        monitors: Vec<Monitor>,
         exercise: F,
     ) -> Result<()>
     where
         F: FnOnce(Vec<Monitor>, Vec<Peer>) -> Fut,
         Fut: Future<Output = Result<()>>,
     {
+        if !self.batch {
+            return self.exercise_owners(monitors, exercise).await;
+        }
+        use super::super::{FleetHeartbeatCredentials, FleetHeartbeatRoute};
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = Issuer::self_signed(params, rcgen::KeyPair::generate()?)?;
+        let credentials = || {
+            let key = rcgen::KeyPair::generate()?;
+            let leaf =
+                rcgen::CertificateParams::new(vec!["localhost".into()])?.signed_by(&key, &ca)?;
+            FleetHeartbeatCredentials::new(
+                vec![ca.der().clone()],
+                vec![leaf.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            )
+        };
+        let server = credentials()?;
+        let socket = self
+            .domain
+            .spawn_on(&self.remote, async {
+                TcpListener::bind("127.0.0.1:0").await
+            })?
+            .await??;
+        let route = FleetHeartbeatRoute::new(
+            socket.local_addr()?,
+            "localhost".into(),
+            server.fingerprint(),
+            credentials()?,
+        )?;
+        let writer = self.catalog.clone();
+        self.catalog = writer.with_remote_heartbeat_batches(NonZeroU64::MIN, route)?;
+        let (close, stop) = watch::channel(false);
+        let task = self.domain.spawn_on(&self.remote, async move {
+            writer.serve_heartbeat_batches(socket, server, stop).await
+        })?;
+        let result = Box::pin(self.exercise_owners(monitors, exercise)).await;
+        drop(close);
+        task.await??;
+        result
+    }
+
+    async fn exercise_owners<F, Fut>(self, mut monitors: Vec<Monitor>, exercise: F) -> Result<()>
+    where
+        F: FnOnce(Vec<Monitor>, Vec<Peer>) -> Fut,
+        Fut: Future<Output = Result<()>>,
+    {
         let Self {
             catalog,
+            metered,
+            batch,
             domain,
             remote,
             pending,
@@ -407,6 +472,11 @@ impl Prepared {
                 mono_ms() - start
             );
             let registered = expected[..reservations.len()].to_vec();
+            if let Some(store) = metered {
+                application
+                    .measure(expected[0], &store, batch, registered.len())
+                    .await?;
+            }
             application
                 .during(expected[0], exercise(monitors, expected))
                 .await?;
@@ -497,7 +567,7 @@ impl ApplicationProbe {
             NonZeroU16::MIN,
             spec.capability_digest,
             credentials(&ca)?,
-            NonZeroU16::MIN,
+            NonZeroU16::new(32).unwrap(),
         )?;
         Ok(Self {
             ca,
@@ -517,12 +587,12 @@ impl ApplicationProbe {
         self.address = Some(reg.address);
         let process = reg.process.bytes();
         self.ready.send_replace(true);
-        FleetServiceApplication::new(
+        let application = FleetServiceApplication::new(
             socket,
             credentials(&self.ca)?,
             NonZeroU16::MIN,
             self.ready.subscribe(),
-            NonZeroU16::new(4).unwrap(),
+            NonZeroU16::new(32).unwrap(),
             Duration::from_secs(2),
             move |mut stream| async move {
                 if stream.read_u8().await.ok() == Some(9) {
@@ -530,7 +600,56 @@ impl ApplicationProbe {
                     let _ = stream.shutdown().await;
                 }
             },
-        )
+        )?;
+        Ok(application.with_shared_reads())
+    }
+
+    async fn measure(
+        &mut self,
+        peer: Peer,
+        store: &super::fixture::fault::Store,
+        batch: bool,
+        owners: usize,
+    ) -> Result<()> {
+        use std::sync::atomic::Ordering::Acquire;
+        ensure!(!store.lose_batch_reply.load(Acquire));
+        let mut reads = [0usize; 2];
+        for (index, count) in reads.iter_mut().enumerate() {
+            if index == 1 {
+                self.resolver = self.resolver.clone().with_shared_reads();
+            }
+            let (result, objects) = super::fixture::fault::count_reads(
+                futures_util::future::try_join_all((0..20).map(|_| self.check(peer))),
+            )
+            .await;
+            ensure!(result?.len() == 20);
+            *count = objects.values().sum();
+        }
+        ensure!(
+            reads[1] > 0 && reads[1] * 2 <= reads[0],
+            "client reads {reads:?}"
+        );
+        eprintln!("verified 20 concurrent fresh mTLS assignments, direct and shared client reads {reads:?}");
+        // Observe two full slots after every initial publication. Compare
+        // like-for-like with the individual profile in the same backend.
+        let start = mono_ms();
+        let puts = store.availability_writes.load(Acquire);
+        let gets = store.availability_reads.load(Acquire);
+        let history = store.availability_history_reads.load(Acquire);
+        sleep(Duration::from_secs(10)).await;
+        let elapsed = mono_ms() - start;
+        let writes = store.availability_writes.load(Acquire) - puts;
+        let reads = store.availability_reads.load(Acquire) - gets;
+        let originals = store.availability_history_reads.load(Acquire) - history;
+        eprintln!("verified heartbeat sample owners={owners} batch={batch} elapsed_ms={elapsed} puts={writes} gets={reads} historical_gets={originals}");
+        ensure!(writes > 0 && reads >= writes);
+        if batch && owners == 996 {
+            ensure!(
+                writes as u64 * 50_000 <= owners as u64 * elapsed,
+                "heartbeat write budget"
+            );
+        }
+        Ok(())
     }
 
     async fn check(&self, peer: Peer) -> Result<()> {

@@ -3,6 +3,7 @@
 //! Application assignments use a separate TLS channel and an exact boot
 //! proof. Discovery hints and cached liveness never authorize a connection.
 mod client;
+mod reads;
 mod server;
 pub use client::{FleetServiceConnection, FleetServiceDialError, FleetServiceResolver};
 pub use server::FleetServiceApplication;

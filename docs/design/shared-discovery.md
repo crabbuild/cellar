@@ -6,42 +6,37 @@ Purpose: Register workloads automatically and connect callers to verified servic
 
 Status: **Proposed** · [Fleet durability](fleet-durability.md) · [Managed Foca](multi-raft/gossip-discovery.md) · [Service listeners](multi-raft/service-listeners.md)
 
-A managed catalog can publish a service, track listener
-[availability](multi-raft/service-listeners.md#check-availability-after-a-crash)
-and verify an application connection by node ID. Ordinary Fleet reads node leases independently.
-This proposal gives both paths a shared resolver and embeds Foca in
-the host. Each durability mode retains its own authority.
+The hybrid design keeps admission, revocation and recovery receipts in the
+S3-backed catalog. Foca tells a host which dependencies to check first.
+Opt-in application read sharing reduces duplicate reads. Ordinary Fleet keeps
+its own leases. Each Raft group retains its own voting configuration.
 
-Use the [discovery contracts](discovery-contracts.md) for the record keys,
-state transitions, errors and adapter boundaries. The
-[implementation plan](https://github.com/crabbuild/cellar/issues/607)
-lists dependencies, test fixtures and release criteria.
+See the [discovery contracts](discovery-contracts.md) and
+[implementation plan](https://github.com/crabbuild/cellar/issues/607).
 
 ## How a caller finds a service
 
 ```mermaid
 flowchart LR
     F["Embedded Foca"] -->|Local hints| Q["Bounded refresh queue"]
-    Q --> R["Resolver"]
+    Q --> R["Resolver and verified page cache"]
     C["Application or host"] -->|Service name or peer ID| R
-    R --> A["Service publication and readiness"]
+    R --> A["S3 publication and availability"]
     R --> L["Fleet lease and signed peer proof"]
     R --> B["Managed boot, storage pin and process"]
-    A --> V["Verify connection against current authority"]
+    A --> V["Verify identity and readiness on the connection"]
     L --> V
     B --> V
     V --> C
 ```
 
-A host owns one Foca instance per local identity, trust scope and assigned
-partition. Services and groups on that identity share it. A scope includes
-the deployment, fleet incarnation, authority kind and authority identifier.
-Keep caches, credentials and queues separate across scopes.
+Services and groups share one Foca instance per host identity, scope and
+partition. Isolate caches, credentials and queues by deployment, fleet
+incarnation, authority kind and authority identifier.
 
-The SDK offers service selection, verified connections and bounded watches.
-Host adapters resolve specific storage peers. A service name can select
-another ready instance. A request for a particular voter or installed
-follower must resolve that exact peer.
+The proposed SDK adds service selection and bounded watches. A name can
+select another ready instance. A voter or installed follower lookup must
+resolve that exact peer.
 
 | Consumer | Required evidence | Who decides whether a write can complete |
 | --- | --- | --- |
@@ -102,8 +97,12 @@ ensure!(
 ```
 
 The [exact-ID resolver](multi-raft/service-listeners.md#resolve-a-dependency)
-supports one assignment over separate application TLS. Name selection,
-availability leases and pooled connections remain proposed.
+supports one assignment over separate application TLS. The
+[client](../../crates/cellule/durability/raft/discovery/application/client.rs)
+checks status before and after the challenge. The
+[server](../../crates/cellule/durability/raft/discovery/application/server.rs)
+checks independently before dispatch. Preserve all three checks.
+Name selection, batching and pooled connections remain proposed.
 
 1. Resolve a scoped name through a paged index of candidate IDs, or read
    the requested ID directly. Verify current admission, boot, process,
@@ -141,10 +140,23 @@ fallback. Never replay a mutation whose outcome is unknown.
 | Storage hosts | Verified active peer set and paged controller inventory | Storage admission authorizes placement evaluation |
 | Raft groups | Local replicas, replication load and concurrent movement | A new group on existing hosts creates no new gossip participants |
 
-At 50,000 participants across 256 partitions the mean is about 195.
-Size for the largest actual partition and leave headroom for replacement.
-Separately, 8,192 groups with three replicas each require 24,576 replica
-placements. Neither calculation establishes production capacity.
+Use two separate 1,000-node profiles. The mixed case has 996 automatically
+registered services and four managed hosts running two three-voter groups.
+The [storage case](multi-raft/fleet-scale.md#scope-and-sizing) has 1,000
+managed hosts. Report live group counts separately. Larger populations are
+optional stress tests.
+
+| Source of S3 requests | Nominal requests per second before retries | What can change |
+| --- | ---: | --- |
+| Managed pin and head, 250 ms interval | 8,000 for 1,000 hosts | Preserve direct [safety polls](multi-raft/discovery-operations.md#keep-trust-current) |
+| Mixed pin and head, 500 ms for services | 3,984 for listeners plus 32 for managed hosts | Share compatible reads within a host. Keep both schedules |
+| Mixed service heartbeats, five-second mean | 199.2 individual PUTs | Trial 32 staggered batches every five seconds, about 6.4 PUTs |
+
+These are sizing calculations. Count index pages, receipt reads, retries,
+version storage and transferred bytes separately. The batch estimate assumes
+one successful write per shard per round. Verify the largest shard fits.
+With Foca unavailable, read active dependencies directly within their
+original deadlines. Never renew a proof from a notification.
 
 ### Partition frequent updates
 
@@ -160,28 +172,21 @@ from an obsolete grant even if a delayed write succeeded. Revocation
 overrides overlapping trust bundles. Only updates proven irrelevant to
 storage recovery may bypass its control revision.
 
-Share immutable pages by digest and apply changes only to their exact
-predecessor. Preserve the original verification time. Give lease renewal,
-revocation and Raft control independent budgets. Shed elective joins and
-hint work first. A cache hit cannot extend trust or lease deadlines.
+Follow the [read and renewal contracts](discovery-contracts.md#resolve-authenticate-and-reuse).
+Reserve independent budgets for leases, revocation and Raft control.
+Shed elective joins and hint work first.
 
 ### Protect admission during churn
 
-Keep frequent availability updates on separate conditional records or
-bounded partition batches. Never rewrite a storage control root for each heartbeat.
-A partition writer cannot grant a storage role or clear a denial.
+Keep [individual heartbeats](multi-raft/service-listeners.md#check-availability-after-a-crash)
+as the default. Only service availability can use the opt-in batches.
+No heartbeat changes the fleet head, grants a storage role or clears a denial.
 
 If admission itself saturates, assign each unique claim a canonical owner.
 Reserve claims in deterministic order against one durable intent. Prepared
 claims exclude competitors. Activate only after every reservation is
 confirmed. Reconcile incomplete intents by receipt. Release unused claims
 only after an irreversible abort.
-
-Share a verified authority reader within each compatible host scope. At
-50,000 independent listeners, a 500 ms interval schedules about 100,000
-polls per second before latency and retries. A change feed can reduce reads
-but cannot extend proof validity. On gaps, read authority directly or
-refuse new routes.
 
 ### Move a partition safely
 
@@ -212,10 +217,8 @@ fixed at creation. Listeners still read the managed roster. Service bindings
 survive a crash until withdrawn or replaced. Listener heartbeats expire
 independently. Shared publication writes can contend with storage control.
 
-Expose registered, ready, gossip-visible, storage-eligible and voting states
-separately. Report the last failed check, evidence age and fallback reason.
-Measure local convergence and remote lookup independently. Compare active
-gossip and targeted operation under identical failures and writes.
+Report registration, readiness, gossip visibility, storage eligibility and
+votes separately. Show the last failed check, evidence age and fallback reason.
 
 Keep the [existing rotation procedure](multi-raft/service-listeners.md#replace-or-withdraw-a-boot)
 until both roles support overlapping trust anchors and verified adoption.
@@ -223,7 +226,8 @@ A revoked credential must stop working even during rotation.
 
 ## Verify the boundaries
 
-Compare active gossip with targeted reads under the same writes and faults.
+Vary read sharing and heartbeat batching independently. Replay identical
+writes and faults with active Foca and targeted-only discovery.
 Vary participants, instances per participant, storage hosts and group count
 independently. Keep failed starters in the denominator. A partition of
 size N needs N × (N − 1) directed observations for full local coverage.

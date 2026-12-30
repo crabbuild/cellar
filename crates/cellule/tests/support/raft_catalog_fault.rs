@@ -322,6 +322,11 @@ impl NamespaceReadGate {
 pub struct Store {
     pub binding_namespace_reads: std::sync::Mutex<Option<std::sync::Arc<NamespaceReadGate>>>,
     external: Option<std::sync::Arc<dyn ObjectStore>>,
+    pub availability_store: Option<std::sync::Arc<dyn ObjectStore>>,
+    pub availability_writes: AtomicUsize,
+    pub availability_reads: AtomicUsize,
+    pub availability_history_reads: AtomicUsize,
+    pub lose_batch_reply: AtomicBool,
     gate_identity: std::sync::Arc<()>,
     pub deny_routing_metadata_reads: AtomicBool,
     pub denied_routing_metadata_reads: AtomicUsize,
@@ -598,6 +603,18 @@ impl ObjectStore for Store {
         payload: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
+        if path.as_ref().contains("/fleet/availability-batches/")
+            || path.as_ref().contains("/fleet/availability/")
+        {
+            self.availability_writes.fetch_add(1, Ordering::Relaxed);
+            if let Some(store) = &self.availability_store {
+                let put = store.put_opts(path, payload, options).await?;
+                if self.lose_batch_reply.swap(false, Ordering::AcqRel) {
+                    return Err(failure());
+                }
+                return Ok(put);
+            }
+        }
         if path.as_ref().contains("/fleet/availability/")
             && self.capture_heartbeat.swap(false, Ordering::AcqRel)
         {
@@ -1094,6 +1111,18 @@ impl ObjectStore for Store {
         let _ = READ_COUNTS.try_with(|counts| {
             *counts.borrow_mut().entry(path.to_string()).or_default() += 1;
         });
+        if path.as_ref().contains("/fleet/availability-batches/")
+            || path.as_ref().contains("/fleet/availability/")
+        {
+            self.availability_reads.fetch_add(1, Ordering::Relaxed);
+            if options.version.is_some() {
+                self.availability_history_reads
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(store) = &self.availability_store {
+                return store.get_opts(path, options).await;
+            }
+        }
         let gate = GATED_READ
             .try_with(|(key, gate)| (key == path.as_ref()).then(|| gate.clone()))
             .ok()

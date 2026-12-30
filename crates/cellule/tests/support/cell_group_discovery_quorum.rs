@@ -39,6 +39,10 @@ use fixture::{
 mod failure_service;
 use failure_service::{start, wait, Inputs, Platform};
 
+#[path = "cell_group_rustfs.rs"]
+#[allow(dead_code)]
+mod rustfs;
+
 #[path = "cell_group_discovery_services.rs"]
 mod service_fleet;
 use service_fleet::Services;
@@ -197,6 +201,24 @@ fn listener_registered_services_repair_across_seven_partitions() -> Result<()> {
     pooled_trial(12, Services::Registered(1024), false, 7)
 }
 
+#[test]
+#[ignore = "requires a private versioned loopback RustFS bucket"]
+fn rustfs_hybrid_smoke() -> Result<()> {
+    pooled_trial(0, Services::Hybrid(32), false, 3)
+}
+
+#[test]
+#[ignore = "996 services and four managed hosts, versioned loopback RustFS heartbeats"]
+fn rustfs_hybrid_thousand() -> Result<()> {
+    pooled_trial(0, Services::Hybrid(996), false, 7)
+}
+
+#[test]
+#[ignore = "same 1,000 owners and backend using individual heartbeats"]
+fn rustfs_individual_thousand() -> Result<()> {
+    pooled_trial(0, Services::Individual(996), false, 7)
+}
+
 /// Keep the same ten workers, but don't queue four hosts' lease renewals
 /// behind the other 996 machines' gossip. The actual managed owners still
 /// run with their storage hosts. Join the domain before dropping either pool.
@@ -243,6 +265,14 @@ async fn run(
         Registry::new(|_, _| Box::pin(async { Ok(Output::Done) })).raft_class(counter_class()?)?,
     );
     let class = application.resolve_raft_class("Counter")?;
+    let mut store = fixture::fault::Store::default();
+    if let Services::Hybrid(n) | Services::Individual(n) = services {
+        // Keep the existing fault store for catalog metadata and RF3. Only
+        // availability I/O goes through the versioned HTTP S3 endpoint.
+        let hybrid = matches!(services, Services::Hybrid(_));
+        store.availability_store = Some(rustfs::store(&format!("services-{n}-{hybrid}"), false)?);
+        store.lose_batch_reply.store(hybrid, Ordering::Release);
+    }
     let mut first = Box::pin(Fixture::with_discovery_partitions(
         false,
         vec![
@@ -250,7 +280,7 @@ async fn run(
             (class, Durability::Quorum),
         ],
         application,
-        Arc::new(fixture::fault::Store::default()),
+        Arc::new(store),
         partitions.try_into()?,
     ))
     .await?;
@@ -360,6 +390,22 @@ async fn boot(
     ))
     .await?;
     let result = async {
+        if owners.is_empty() {
+            // Use a live service's original watch (including its timestamp)
+            // as the roster oracle. No extra standby or synthetic voter.
+            let cluster = &mut cluster;
+            return domain
+                .run(
+                    prepared.with_services(Vec::new(), |monitors, expected| async move {
+                        let rx = monitors[0].loopback_updates().context("service watch")?;
+                        Box::pin(exercise(
+                            cluster, rx, monitors, &ca, fallback, None, &expected,
+                        ))
+                        .await
+                    }),
+                )
+                .await?;
+        }
         let catalog = &cluster.fixtures[0].catalog;
         let cut = catalog.read(TIMEOUT).await?;
         let auth = catalog

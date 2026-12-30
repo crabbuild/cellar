@@ -157,6 +157,10 @@ change alone preserves an assignment. The client needs no gossip listener.
 | Use | One assignment per stream. Do not pool it or use it for storage. Reconnect for the next assignment. The caller owns request timeouts |
 | Failure | Discard failed dials. Never infer the outcome of an application write from a dropped stream |
 
+Call `with_shared_reads()` on a resolver or application to group concurrent
+checks for one credential and phase. The 1 ms collection window counts
+against the original deadline. Later checks always dispatch a new read.
+
 For other application protocols, `catalog.resolve_service(node, timeout)`
 returns metadata for one revision. Authenticate the application and
 readiness separately. Treat `owner.next_refresh()` as a hint.
@@ -175,7 +179,7 @@ Read errors leave availability unknown.
 | `Expired` | The window closed or the timing checks failed. Refuse new assignments and recover with a fresh boot |
 
 Listener-owned registration confirms the first heartbeat before serving.
-Renew every four to six seconds within a 15-second lifetime, including
+Individual renewals run every four to six seconds within a 15-second lifetime, including
 during Foca rejoin. A lost response requires read-back of the same body.
 An unconfirmed renewal cannot extend the local deadline. The listener
 stops and attempts withdrawal if its deadline passes.
@@ -184,10 +188,19 @@ stops and attempts withdrawal if its deadline passes.
   at most 500 ms of offset, consistent reads and a commit timestamp
   truncated by at most one second. The [clock checks](../../../crates/cellule-logic/service_availability.rs)
   charge read time and reject potentially late commits.
-- Budget one conditional object per service node and incarnation. Each
+- By default budget one conditional object per service node and incarnation. Each
   renewal reads authority, writes that object and checks its receipt.
   It leaves the fleet head unchanged. Never delete or restore a heartbeat
   independently.
+- Enable S3 versioning and retain versions through all validity and retry
+  windows. Configure the [writer](../../../crates/cellule/durability/raft/fleet_catalog/service_batches.rs)
+  with `with_service_heartbeat_batches(policy, epoch)`. Run `serve_heartbeat_batches`.
+  Fence replacements with a strictly greater writer epoch.
+- Provision dedicated [mTLS credentials](../../../crates/cellule/durability/raft/discovery/heartbeat.rs).
+  Call `with_remote_heartbeat_batches(policy, route)` before opening journals.
+- Check placement across 32 shards, each limited to 64 rows and 64 KiB.
+  Renew at staggered five-second slots. Missing versions, writer failure or
+  full shards can block admission. Change policy or roll back only on fresh boots.
 - Expiry preserves the publication and partition slot until recovery or
   explicit withdrawal. Identity claims survive both. Expiry cannot remove a voter.
 

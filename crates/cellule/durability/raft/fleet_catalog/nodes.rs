@@ -516,6 +516,7 @@ impl FleetHostAuthorization {
                 cluster: source.cluster,
                 incarnation: source.incarnation,
                 turn: Mutex::new(()),
+                service_batches: None,
                 node_claims: Default::default(),
             }),
         };

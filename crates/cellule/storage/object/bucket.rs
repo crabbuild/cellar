@@ -1176,8 +1176,30 @@ impl Bucket {
         key: &str,
         maximum: usize,
     ) -> anyhow::Result<Option<(Bytes, String, i64)>> {
+        Ok(self
+            .get_bounded_revision(key, maximum, None)
+            .await?
+            .map(|(body, token, modified, _)| (body, token, modified)))
+    }
+
+    /// Check that a requested historical version really was returned. A
+    /// backend ignoring versionId cannot attest to a carried heartbeat.
+    pub(crate) async fn get_bounded_revision(
+        &self,
+        key: &str,
+        maximum: usize,
+        version: Option<&str>,
+    ) -> anyhow::Result<Option<(Bytes, String, i64, Option<String>)>> {
         let path = self.key(key);
-        let result = match self.store.get(&Path::from(path.as_str())).await {
+        let options = GetOptions {
+            version: version.map(str::to_owned),
+            ..Default::default()
+        };
+        let result = match self
+            .store
+            .get_opts(&Path::from(path.as_str()), options)
+            .await
+        {
             Ok(result) => result,
             Err(Error::NotFound { .. }) => return Ok(None),
             Err(error) => {
@@ -1196,6 +1218,11 @@ impl Bucket {
             .backend
             .token(result.meta.e_tag.clone(), result.meta.version.clone())
             .context("bounded object read has no CAS token")?;
+        let actual = result.meta.version.clone();
+        anyhow::ensure!(
+            version.is_none() || actual.as_deref() == version,
+            "wrong object version"
+        );
         let modified = result.meta.last_modified.timestamp_millis();
         let mut body = Vec::with_capacity(usize::try_from(result.meta.size)?);
         let mut stream = result.into_stream();
@@ -1207,7 +1234,7 @@ impl Bucket {
             );
             body.extend_from_slice(&chunk);
         }
-        Ok(Some((Bytes::from(body), token, modified)))
+        Ok(Some((Bytes::from(body), token, modified, actual)))
     }
 
     /// Retained immutable objects can be staged without collecting their body.

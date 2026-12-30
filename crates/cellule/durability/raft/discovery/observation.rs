@@ -205,6 +205,11 @@ pub(crate) struct Monitor(Arc<Mutex<State>>);
 
 impl Monitor {
     #[cfg(test)]
+    pub(super) fn loopback_updates(&self) -> Option<watch::Receiver<Trust>> {
+        Some(self.0.lock().source.as_ref()?.rx.clone())
+    }
+
+    #[cfg(test)]
     pub(super) fn loopback_trust(&self) -> Option<crate::raft::fleet_catalog::FleetTrustSnapshot> {
         let state = self.0.lock();
         let cut = state.source.as_ref()?.fresh()?;

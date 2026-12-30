@@ -43,6 +43,7 @@ pub struct FleetServiceEndpoint {
     pub discovery_certificate: [u8; 32],
     /// Independent application TLS leaf for verified, single-use connections.
     pub application_certificate: Option<[u8; 32]>,
+    pub(crate) batch: Option<service_batches::Grant>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -67,6 +68,8 @@ pub(crate) struct Binding {
     pub(crate) ad: Advertisement,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) application_certificate: Option<[u8; 32]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    batch: Option<service_batches::Grant>,
 }
 
 fn valid_address(address: SocketAddr) -> bool {
@@ -85,6 +88,7 @@ impl Binding {
             || !(2..=revision).contains(&value.epoch)
             || value.generation.get() - 1 > revision - value.epoch
             || value.capability_digest == [0; 32]
+            || value.batch.is_some_and(|grant| !grant.valid(id))
             || !valid_address(value.address)
             || value.address == value.ad.address
             || !value.ad.valid()
@@ -187,7 +191,15 @@ impl FleetCatalog {
         id: NodeId,
     ) -> Result<Option<FleetServiceEndpoint>> {
         let cut = self.inner.current().await?;
-        let Some(row) = self.service_at(&cut, id).await? else {
+        self.endpoint_at(&cut, id).await
+    }
+
+    pub(super) async fn endpoint_at(
+        &self,
+        cut: &FleetSnapshot,
+        id: NodeId,
+    ) -> Result<Option<FleetServiceEndpoint>> {
+        let Some(row) = self.service_at(cut, id).await? else {
             return Ok(None);
         };
         cut.require_discovery_boot(Some(row.ad)).await?;
@@ -208,6 +220,7 @@ impl FleetCatalog {
             capability_digest: row.capability_digest,
             discovery_certificate: row.ad.certificate,
             application_certificate: row.application_certificate,
+            batch: row.batch,
         }))
     }
 
@@ -295,7 +308,7 @@ impl FleetCatalog {
     ) -> Result<FleetCommit> {
         self.submit_service(
             cut,
-            Self::service_publication(request, service, options, None)?,
+            Self::service_publication(request, service, options, None, None)?,
             Some((options, service.reservation.spec.server_name.clone())),
             timeout,
         )
@@ -307,6 +320,7 @@ impl FleetCatalog {
         service: &FleetServiceRegistration,
         options: &RaftFocaOptions,
         application_certificate: Option<[u8; 32]>,
+        batch: Option<service_batches::Grant>,
     ) -> Result<FleetMutation> {
         let spec = &service.reservation.spec;
         if spec.server_name.len() > 255
@@ -331,6 +345,7 @@ impl FleetCatalog {
             address: service.address,
             ad: options.advertise,
             application_certificate,
+            batch,
         };
         let change = service_change(
             spec.node,

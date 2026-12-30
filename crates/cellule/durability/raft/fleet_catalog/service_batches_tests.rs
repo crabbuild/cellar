@@ -1,0 +1,106 @@
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
+use super::*;
+
+fn batch() -> Batch {
+    Batch {
+        catalog: [1; 32],
+        policy: NonZeroU64::MIN,
+        shard: 0,
+        writer: NonZeroU64::new(2).unwrap(),
+        owner: [2; 16],
+        revision: 1,
+        rows: Vec::new(),
+    }
+}
+
+#[test]
+fn writer_identity_and_epoch_fence_predecessors() {
+    let current = batch();
+    assert!(!current.allows(NonZeroU64::MIN, current.owner));
+    assert!(!current.allows(current.writer, [3; 16]));
+    assert!(current.allows(current.writer, current.owner));
+    assert!(current.allows(NonZeroU64::new(3).unwrap(), [3; 16]));
+}
+
+#[test]
+fn shard_placement_is_bounded_and_renewals_align() {
+    let mut tiers = [0; SHARDS];
+    for n in 20_001u128..=20_996 {
+        let node = NodeId::new(n.to_be_bytes()).unwrap();
+        let slot = usize::from(shard(node));
+        tiers[slot] += 1;
+        for now in [10_000, 10_003, 12_501, 14_987] {
+            let delay = renewal_delay(node, now, 5000);
+            assert!((2500..7500).contains(&delay));
+            assert_eq!((now + delay) % 5000, slot as u64 * 5000 / SHARDS as u64);
+        }
+    }
+    assert!(tiers.iter().all(|n| (1..=ROWS).contains(n)));
+}
+
+#[test]
+fn signed_pulses_bind_the_precise_publication_and_predecessor() {
+    use cellule_logic::consensus::{ProcessGeneration, ProposalId};
+    let node = NodeId::new([1; 16]).unwrap();
+    let signer = SigningKey::from_bytes(&[4; 32]);
+    let grant = Grant {
+        policy: NonZeroU64::MIN,
+        shard: shard(node),
+        publisher: signer.verifying_key().to_bytes(),
+    };
+    let endpoint = FleetServiceEndpoint {
+        catalog: [1; 32],
+        revision: 2,
+        partition: 0,
+        node,
+        boot: ProposalId::new([2; 16]).unwrap(),
+        process: ProcessGeneration::new([3; 16]).unwrap(),
+        address: "127.0.0.1:4242".parse().unwrap(),
+        server_name: "localhost".into(),
+        capability_digest: [1; 32],
+        discovery_certificate: [2; 32],
+        application_certificate: None,
+        batch: Some(grant),
+    };
+    let op = Operation {
+        policy: grant.policy,
+        shard: grant.shard,
+        body: Heartbeat {
+            catalog: endpoint.catalog,
+            node: node.bytes(),
+            boot: endpoint.boot.bytes(),
+            process: endpoint.process.bytes(),
+            sequence: 2,
+            issued: 10_000,
+            predecessor_expiry: 20_000,
+        },
+        predecessor: Some(hex::encode([1; 32])),
+    };
+    let signature = hex::encode(signer.sign(&op.id().unwrap()).to_bytes());
+    let pulse = Pulse { op, signature };
+    pulse.verify(&endpoint, grant).unwrap();
+    let mut changed = pulse.clone();
+    changed.op.predecessor = Some(hex::encode([2; 32]));
+    assert!(changed.verify(&endpoint, grant).is_err());
+    let mut changed = endpoint;
+    changed.process = ProcessGeneration::new([5; 16]).unwrap();
+    assert!(pulse.verify(&changed, grant).is_err());
+    let mut batch = batch();
+    batch.shard = grant.shard;
+    batch.rows.push(Row {
+        pulse,
+        origin: None,
+    });
+    batch
+        .validate(batch.catalog, batch.policy, batch.shard)
+        .unwrap();
+    batch.rows[0].origin = Some("null".into());
+    assert!(batch
+        .validate(batch.catalog, batch.policy, batch.shard)
+        .is_err());
+    batch.rows[0].origin = None;
+    batch.rows.push(batch.rows[0].clone());
+    assert!(batch
+        .validate(batch.catalog, batch.policy, batch.shard)
+        .is_err());
+}

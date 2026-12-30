@@ -268,8 +268,9 @@ impl FleetDiscoveryListener {
             None => TcpListener::bind(options.bind).await?,
         };
         let Some((request, registration)) = self.registration.as_deref() else {
-            return self.listen(options, listener, None, stop).await;
+            return self.listen(options, listener, None, None, stop).await;
         };
+        let signer = self.catalog.heartbeat_signer();
         // A stop cannot cancel an entered publication. Resolve the same
         // journal request first, then retire it without opening traffic.
         if !self
@@ -279,14 +280,19 @@ impl FleetDiscoveryListener {
                 registration,
                 &options,
                 journal.as_ref(),
-                application.as_ref().map(FleetServiceApplication::pin),
+                (
+                    application.as_ref().map(FleetServiceApplication::pin),
+                    signer.as_ref(),
+                ),
                 || *stop.borrow() || stop.has_changed().is_err(),
             )
             .await?
         {
             return Ok(());
         }
-        let result = self.listen(options, listener, application, stop).await;
+        let result = self
+            .listen(options, listener, application, signer, stop)
+            .await;
         if let Err(error) = self
             .catalog
             .withdraw_listener(request, self.local, self.boot)
@@ -311,6 +317,7 @@ impl FleetDiscoveryListener {
         options: RaftFocaOptions,
         listener: TcpListener,
         application: Option<FleetServiceApplication>,
+        signer: Option<ed25519_dalek::SigningKey>,
         mut stop: watch::Receiver<bool>,
     ) -> anyhow::Result<()> {
         if *stop.borrow() || stop.has_changed().is_err() {
@@ -325,7 +332,7 @@ impl FleetDiscoveryListener {
         let heartbeat = if self.registration.is_some() {
             Some(
                 self.catalog
-                    .start_heartbeat(self.local, self.boot, self.process)
+                    .start_heartbeat(self.local, self.boot, self.process, signer)
                     .await?,
             )
         } else {

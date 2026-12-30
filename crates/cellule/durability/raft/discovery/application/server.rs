@@ -24,6 +24,7 @@ pub struct FleetServiceApplication {
     tls: FleetServiceCredentials,
     protocol: NonZeroU16,
     ready: watch::Receiver<bool>,
+    reads: Option<reads::Reads>,
     capacity: Arc<Semaphore>,
     drain: Duration,
     handler: Arc<Handler>,
@@ -55,10 +56,18 @@ impl FleetServiceApplication {
             tls,
             protocol,
             ready,
+            reads: None,
             capacity: Arc::new(Semaphore::new(usize::from(max_assignments.get()))),
             drain,
             handler: Arc::new(move |stream| Box::pin(handler(stream))),
         })
+    }
+
+    /// Group concurrent authority checks within this credential and phase.
+    /// Adds a one-millisecond collection window inside each call's deadline.
+    pub fn with_shared_reads(mut self) -> Self {
+        self.reads = Some(reads::Reads::default());
+        self
     }
 
     pub(in crate::raft::discovery) fn validate(
@@ -185,7 +194,14 @@ impl FleetServiceApplication {
         // Never trust just the poller's cached cut. This independent turn
         // cannot contend with the listener's catalog turn or renew its trust.
         let reader = catalog.owned_client(catalog.service_domain());
-        let current = reader.service_status(endpoint.node, LIMIT).await?;
+        let current = reads::status(
+            self.reads.as_ref(),
+            reads::Phase::Admit(caller),
+            &reader,
+            endpoint.node,
+            LIMIT,
+        )
+        .await?;
         let Some(current) = current.filter(|row| successor(endpoint, &row.endpoint)) else {
             return reject(stream, DENIED).await;
         };

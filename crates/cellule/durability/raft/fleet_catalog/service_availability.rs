@@ -1,6 +1,6 @@
 // Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-//! One conditional object per service node, outside the fleet head. Its body
+//! Individual or explicitly batched heartbeats outside the fleet head. Each body
 //! is also the receipt for the current heartbeat. Only the exact publication
 //! can use it. No heartbeat can publish, withdraw or grant storage authority.
 use super::*;
@@ -38,18 +38,18 @@ pub struct FleetServiceStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Heartbeat {
-    catalog: [u8; 32],
-    node: [u8; 16],
-    boot: [u8; 16],
-    process: [u8; 16],
-    sequence: u64,
-    issued: u64,
-    predecessor_expiry: u64,
+pub(super) struct Heartbeat {
+    pub(super) catalog: [u8; 32],
+    pub(super) node: [u8; 16],
+    pub(super) boot: [u8; 16],
+    pub(super) process: [u8; 16],
+    pub(super) sequence: u64,
+    pub(super) issued: u64,
+    pub(super) predecessor_expiry: u64,
 }
 
 impl Heartbeat {
-    fn window(&self) -> Window {
+    pub(super) fn window(&self) -> Window {
         Window {
             sequence: self.sequence,
             issued: self.issued,
@@ -57,7 +57,7 @@ impl Heartbeat {
         }
     }
 
-    fn matches(&self, endpoint: &FleetServiceEndpoint) -> bool {
+    pub(super) fn matches(&self, endpoint: &FleetServiceEndpoint) -> bool {
         self.catalog == endpoint.catalog
             && self.node == endpoint.node.bytes()
             && self.boot == endpoint.boot.bytes()
@@ -65,13 +65,13 @@ impl Heartbeat {
     }
 }
 
-struct Receipt {
-    body: Heartbeat,
-    token: String,
-    modified: u64,
+pub(super) struct Receipt {
+    pub(super) body: Heartbeat,
+    pub(super) token: String,
+    pub(super) modified: u64,
 }
 
-fn sample() -> Sample {
+pub(super) fn sample() -> Sample {
     Sample {
         mono: asyncrt::mono_ms(),
         wall: asyncrt::wall_ms() as u64,
@@ -114,6 +114,51 @@ impl FleetCatalog {
         }))
     }
 
+    // A publication selects exactly one availability source. A configured
+    // batch reader checks the grant around the shard read. A default reader
+    // keeps the original one-cut individual path for unbatched services.
+    pub(super) async fn read_service_state(
+        &self,
+        id: NodeId,
+    ) -> Result<Option<(FleetServiceEndpoint, Option<Receipt>)>> {
+        let individual = self.inner.service_batches.is_none();
+        let initial = if individual {
+            self.heartbeat(id).await?
+        } else {
+            None
+        };
+        let mut cut = self.inner.current().await?;
+        let Some(mut endpoint) = self.endpoint_at(&cut, id).await? else {
+            return Ok(None);
+        };
+        if individual && endpoint.batch.is_none() {
+            return Ok(Some((endpoint, initial)));
+        }
+        loop {
+            let receipt = match endpoint.batch {
+                Some(grant) => self.batch_receipt(&endpoint, grant).await?,
+                None => self.heartbeat(id).await?,
+            };
+            // Always recheck the mutable pin and head. Only reuse the
+            // already verified immutable pages under an identical head.
+            let next = self.inner.current().await?;
+            if next.head == cut.head {
+                return Ok(Some((endpoint, receipt)));
+            }
+            if next.revision() <= cut.revision() {
+                return Err(FleetCatalogError::Conflict);
+            }
+            let Some(latest) = self.endpoint_at(&next, id).await? else {
+                return Ok(None);
+            };
+            if latest.boot == endpoint.boot && latest.batch == endpoint.batch {
+                return Ok(Some((latest, receipt)));
+            }
+            endpoint = latest;
+            cut = next;
+        }
+    }
+
     /// Read availability before checking current publication and denials.
     /// A replacement can only match a heartbeat for its own boot and process.
     pub async fn service_status(
@@ -125,8 +170,7 @@ impl FleetCatalog {
             .domain
             .run(self.run(timeout, async {
                 let start = sample();
-                let receipt = self.heartbeat(id).await?;
-                let Some(endpoint) = self.service_endpoint(id).await? else {
+                let Some((endpoint, receipt)) = self.read_service_state(id).await? else {
                     return Ok(None);
                 };
                 let mut status = FleetServiceStatus {
@@ -157,11 +201,16 @@ impl FleetCatalog {
         node: NodeId,
         boot: ProposalId,
         process: ProcessGeneration,
+        signer: Option<ed25519_dalek::SigningKey>,
     ) -> Result<ServiceHeartbeat> {
         let catalog = self.owned_client(self.service_domain());
         // Capture the previous token BEFORE checking our boot. A delayed
         // publisher cannot acquire the successor's token after verification.
-        let prior = catalog.run(TURN, catalog.heartbeat(node)).await?;
+        let prior = if signer.is_none() {
+            catalog.run(TURN, catalog.heartbeat(node)).await?
+        } else {
+            None
+        };
         if prior.as_ref().is_some_and(|r| r.body.boot == boot.bytes()) {
             return Err(FleetCatalogError::Conflict);
         }
@@ -170,6 +219,7 @@ impl FleetCatalog {
             catalog,
             node,
             token: prior.map(|r| r.token),
+            signer,
             body: Heartbeat {
                 catalog: self.catalog_id()?,
                 node: node.bytes(),
@@ -192,6 +242,7 @@ pub(crate) struct ServiceHeartbeat {
     node: NodeId,
     body: Heartbeat,
     token: Option<String>,
+    signer: Option<ed25519_dalek::SigningKey>,
     deadline: u64,
     renew_at: u64,
 }
@@ -251,17 +302,30 @@ impl ServiceHeartbeat {
         self.token = Some(receipt.token);
         self.deadline = deadline;
         let interval = LIFETIME_MS / 3;
-        let jitter = asyncrt::rng("service-heartbeat").gen_range(0..=interval * 2 / 5);
-        self.renew_at = issued.mono.saturating_add(interval * 4 / 5 + jitter);
+        let delay = if self.signer.is_some() {
+            service_batches::renewal_delay(self.node, issued.wall, interval)
+        } else {
+            let jitter = asyncrt::rng("service-heartbeat").gen_range(0..=interval * 2 / 5);
+            interval * 4 / 5 + jitter
+        };
+        self.renew_at = issued.mono.saturating_add(delay);
         Ok(())
     }
 
     async fn attempt(&self, bytes: &[u8]) -> Result<Receipt> {
         let catalog = &self.catalog;
+        if let Some(key) = &self.signer {
+            return catalog
+                .submit_heartbeat(&self.body, self.token.as_deref(), key, self.deadline)
+                .await;
+        }
         let Some(endpoint) = catalog.service_endpoint(self.node).await? else {
             return Err(FleetCatalogError::Conflict);
         };
-        if !self.body.matches(&endpoint) || asyncrt::mono_ms() >= self.deadline {
+        if endpoint.batch.is_some()
+            || !self.body.matches(&endpoint)
+            || asyncrt::mono_ms() >= self.deadline
+        {
             return Err(FleetCatalogError::Conflict);
         }
         let put = catalog

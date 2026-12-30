@@ -1,0 +1,187 @@
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
+
+//! Direct, provisioned mTLS transport for the signed heartbeat protocol.
+//! Gossip has no authority to select or replace the writer.
+use super::tls;
+use crate::{
+    asyncrt,
+    raft::fleet_catalog::{FleetCatalog, FleetCatalogError},
+};
+use anyhow::ensure;
+use futures_util::{stream::FuturesUnordered, StreamExt};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use sha2::{Digest, Sha256};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::watch,
+};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+const ALPN: &[u8] = b"cellule-service-heartbeat-1";
+const BUDGET: Duration = Duration::from_millis(2500);
+pub(crate) const FRAME: usize = 2048;
+const ACCEPTED: u8 = 1;
+const REJECTED: u8 = 2;
+
+/// Dedicated TLS credentials. Provision the writer and its publishers
+/// under a private CA, with separate leaves from storage and application
+/// traffic. Each boot must additionally sign its own renewals.
+#[derive(Clone)]
+pub struct FleetHeartbeatCredentials {
+    client: Arc<rustls::ClientConfig>,
+    server: Arc<rustls::ServerConfig>,
+    pin: [u8; 32],
+}
+
+impl FleetHeartbeatCredentials {
+    pub fn new(
+        roots: Vec<CertificateDer<'static>>,
+        chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> anyhow::Result<Self> {
+        ensure!(
+            (1..=128).contains(&roots.len()) && (1..=16).contains(&chain.len()),
+            "heartbeat certificate count"
+        );
+        let pin = Sha256::digest(chain[0].as_ref()).into();
+        let identity = rustls::sign::CertifiedKey::from_der(
+            chain,
+            key,
+            &rustls::crypto::ring::default_provider(),
+        )?;
+        let (client, server) = tls::mutual_tls(roots, Arc::new(identity.into()), ALPN)?;
+        Ok(Self {
+            client: Arc::new(client),
+            server: Arc::new(server),
+            pin,
+        })
+    }
+
+    pub fn fingerprint(&self) -> [u8; 32] {
+        self.pin
+    }
+}
+
+/// Immutable writer address and TLS identity. The same endpoint can be
+/// rebound by a replacement process with a higher provisioned writer epoch.
+#[derive(Clone)]
+pub struct FleetHeartbeatRoute {
+    address: SocketAddr,
+    name: ServerName<'static>,
+    pin: [u8; 32],
+    tls: FleetHeartbeatCredentials,
+}
+
+impl FleetHeartbeatRoute {
+    pub fn new(
+        address: SocketAddr,
+        server_name: String,
+        writer_pin: [u8; 32],
+        credentials: FleetHeartbeatCredentials,
+    ) -> anyhow::Result<Self> {
+        ensure!(
+            address.port() != 0
+                && !address.ip().is_unspecified()
+                && !address.ip().is_multicast()
+                && writer_pin != [0; 32]
+                && writer_pin != credentials.pin,
+            "invalid heartbeat writer"
+        );
+        Ok(Self {
+            address,
+            name: ServerName::try_from(server_name)?,
+            pin: writer_pin,
+            tls: credentials,
+        })
+    }
+
+    pub(crate) async fn submit(&self, request: &[u8]) -> anyhow::Result<bool> {
+        ensure!(request.len() <= FRAME);
+        let tcp = TcpStream::connect(self.address).await?;
+        tcp.set_nodelay(true)?;
+        let mut stream = TlsConnector::from(self.tls.client.clone())
+            .connect(self.name.clone(), tcp)
+            .await?;
+        ensure!(
+            peer(stream.get_ref().1) == Some(self.pin),
+            "incorrect heartbeat writer"
+        );
+        stream.write_u16(request.len().try_into()?).await?;
+        stream.write_all(request).await?;
+        stream.flush().await?;
+        match stream.read_u8().await? {
+            ACCEPTED => Ok(true),
+            REJECTED => Ok(false),
+            _ => anyhow::bail!("unconfirmed heartbeat"),
+        }
+    }
+}
+
+fn peer(session: &rustls::CommonState) -> Option<[u8; 32]> {
+    if session.alpn_protocol() != Some(ALPN) {
+        return None;
+    }
+    Some(Sha256::digest(session.peer_certificates()?.first()?.as_ref()).into())
+}
+
+impl FleetCatalog {
+    /// Serve a bounded number of one-shot publisher requests. Dropping this
+    /// future or closing the stop channel cancels all uncompleted requests.
+    /// Publishers must reconcile ambiguous writes against S3.
+    pub async fn serve_heartbeat_batches(
+        &self,
+        listener: TcpListener,
+        tls: FleetHeartbeatCredentials,
+        mut stop: watch::Receiver<bool>,
+    ) -> anyhow::Result<()> {
+        ensure!(self.is_batch_writer(), "local heartbeat writer required");
+        self.service_domain()
+            .run(async {
+                let mut calls = FuturesUnordered::new();
+                while !*stop.borrow() && stop.has_changed().is_ok() {
+                    asyncrt::select! {
+                        _ = stop.changed() => break,
+                        accepted = listener.accept(), if calls.len() < 128 => {
+                            let (tcp, _) = accepted?;
+                            calls.push(asyncrt::timeout(BUDGET, self.serve_heartbeat(tcp, &tls)));
+                        },
+                        Some(_) = calls.next(), if !calls.is_empty() => (),
+                    }
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?
+    }
+
+    async fn serve_heartbeat(
+        &self,
+        tcp: TcpStream,
+        tls: &FleetHeartbeatCredentials,
+    ) -> anyhow::Result<()> {
+        tcp.set_nodelay(true)?;
+        let mut stream = TlsAcceptor::from(tls.server.clone()).accept(tcp).await?;
+        ensure!(
+            peer(stream.get_ref().1).is_some_and(|pin| pin != tls.pin),
+            "heartbeat publisher identity"
+        );
+        let length = usize::from(stream.read_u16().await?);
+        ensure!((1..=FRAME).contains(&length));
+        let mut request = vec![0; length];
+        stream.read_exact(&mut request).await?;
+        let catalog = self.owned_client(self.service_domain());
+        let code = match catalog.receive_heartbeat(&request).await {
+            Ok(()) => ACCEPTED,
+            Err(
+                FleetCatalogError::Conflict
+                | FleetCatalogError::Limit
+                | FleetCatalogError::Refused(_),
+            ) => REJECTED,
+            Err(_) => return Ok(()),
+        };
+        stream.write_u8(code).await?;
+        stream.flush().await?;
+        Ok(())
+    }
+}

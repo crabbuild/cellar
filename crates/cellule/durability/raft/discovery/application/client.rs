@@ -32,6 +32,7 @@ pub enum FleetServiceDialError {
     Unauthorized,
     IncompatibleProtocol,
     Authority(FleetCatalogError),
+    SharedAuthority(Arc<FleetCatalogError>),
     Transport(std::io::Error),
 }
 
@@ -45,6 +46,7 @@ impl std::error::Error for FleetServiceDialError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Authority(source) => Some(source),
+            Self::SharedAuthority(source) => Some(source.as_ref()),
             Self::Transport(source) => Some(source),
             _ => None,
         }
@@ -78,6 +80,7 @@ pub struct FleetServiceResolver {
     protocol: NonZeroU16,
     capability: [u8; 32],
     tls: FleetServiceCredentials,
+    reads: Option<reads::Reads>,
     slots: Arc<Semaphore>,
 }
 
@@ -99,8 +102,16 @@ impl FleetServiceResolver {
             protocol,
             capability,
             tls,
+            reads: None,
             slots: Arc::new(Semaphore::new(usize::from(max_dials.get()))),
         })
+    }
+
+    /// Group concurrent authority checks within this credential and phase.
+    /// Adds a one-millisecond collection window inside each call's deadline.
+    pub fn with_shared_reads(mut self) -> Self {
+        self.reads = Some(reads::Reads::default());
+        self
     }
 
     /// Dial the current exact ID without depending on gossip. One monotonic
@@ -133,10 +144,15 @@ impl FleetServiceResolver {
         catalog: &FleetCatalog,
         timeout: Duration,
     ) -> Result<FleetServiceConnection, Error> {
-        let first = catalog
-            .service_status(self.node, timeout)
-            .await?
-            .ok_or(Error::NotFound)?;
+        let first = reads::status(
+            self.reads.as_ref(),
+            reads::Phase::Resolve,
+            catalog,
+            self.node,
+            timeout,
+        )
+        .await?
+        .ok_or(Error::NotFound)?;
         let target = &first.endpoint;
         let pin = target
             .application_certificate
@@ -174,10 +190,15 @@ impl FleetServiceResolver {
         }
         // Never hand a dial back to the application based on the pre-dial
         // cut alone. This also catches withdrawal, denial and address reuse.
-        let current = catalog
-            .service_status(self.node, timeout)
-            .await?
-            .ok_or(Error::Superseded)?;
+        let current = reads::status(
+            self.reads.as_ref(),
+            reads::Phase::Confirm,
+            catalog,
+            self.node,
+            timeout,
+        )
+        .await?
+        .ok_or(Error::Superseded)?;
         if !successor(target, &current.endpoint) {
             return Err(Error::Superseded);
         }

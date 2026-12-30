@@ -13,6 +13,7 @@ mod deadline;
 mod discovery_index;
 mod discovery_services;
 mod service_availability;
+mod service_batches;
 pub use service_availability::{FleetServiceAvailability, FleetServiceStatus};
 mod service_journal;
 mod service_lifecycle;
@@ -308,6 +309,7 @@ struct Inner {
     // index path and one journal path while preparing its immutable pages.
     // Contending callers receive backpressure rather than an unbounded queue.
     turn: Mutex<()>,
+    service_batches: Option<Arc<service_batches::Writer>>,
     node_claims: parking_lot::Mutex<Option<nodes::NodeClaims>>,
 }
 
@@ -375,6 +377,11 @@ impl FleetCatalog {
         Self {
             inner: Arc::new(Inner {
                 bucket: self.inner.bucket.clone(),
+                service_batches: self
+                    .inner
+                    .service_batches
+                    .clone()
+                    .filter(|_| domain.same_owner(&self.inner.domain)),
                 domain,
                 prefix: self.inner.prefix.clone(),
                 cluster: self.inner.cluster,
@@ -406,6 +413,7 @@ impl FleetCatalog {
         Ok(Self {
             inner: Arc::new(Inner {
                 bucket,
+                service_batches: None,
                 domain: domain
                     .services()
                     .domain_token()
