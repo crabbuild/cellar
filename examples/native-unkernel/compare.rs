@@ -27,9 +27,59 @@ struct Comparison {
     runtime: Arc<Unkernel>,
     adapter: Adapter,
     rounds: usize,
-    native_files: bool,
+    mode: TransferMode,
     transfer_bytes: usize,
     progress: Arc<Mutex<(usize, &'static str)>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransferMode {
+    Adapter,
+    Native,
+    Shared,
+}
+
+impl Comparison {
+    // Dedicated device measurement. Each call includes opening the name,
+    // checking the mapping and releasing the kernel's export. Neither
+    // creating the file nor the first verified round contributes samples.
+    async fn shared_files(&self, ctx: &Context) -> Result<Output> {
+        let live = self
+            .runtime
+            .sandbox(ctx, "transfer")
+            .await?
+            .session(Duration::from_secs(10))
+            .await?;
+        live.create_shared_file(ctx, "transfer", self.transfer_bytes)
+            .await?;
+        let mut samples = Vec::new();
+        for round in 0..=self.rounds {
+            let bytes = payload(self.transfer_bytes, round);
+            *self.progress.lock().unwrap() = (round, "shared write");
+            let start = cellar::asyncrt::instant();
+            live.write_shared_file_at(ctx, "transfer", 0, &bytes)
+                .await?;
+            let upload = start.elapsed().as_micros();
+            *self.progress.lock().unwrap() = (round, "shared read");
+            let start = cellar::asyncrt::instant();
+            let copy = live
+                .read_shared_file_at(ctx, "transfer", 0, bytes.len())
+                .await?;
+            let download = start.elapsed().as_micros();
+            ensure!(copy == bytes, "shared file content mismatch");
+            if round > 0 {
+                samples.push([upload, download]);
+            }
+        }
+        live.abort().await?;
+        ensure!(
+            self.runtime.active_guests() == 0,
+            "shared guest still running"
+        );
+        Ok(Output::Http(
+            Response::from_json(&json!({"samples":samples}))?.into_http(ctx)?,
+        ))
+    }
 }
 
 fn payload(size: usize, round: usize) -> Vec<u8> {
@@ -69,6 +119,9 @@ impl Cell for Comparison {
         Box::pin(async move {
             if !matches!(event, Invocation::Fetch(_)) {
                 return Ok(Output::Done);
+            }
+            if self.mode == TransferMode::Shared {
+                return self.shared_files(&ctx).await;
             }
             // The host may cancel this future at the handler deadline.
             // Record only static labels, outside each timed operation.
@@ -117,7 +170,7 @@ impl Cell for Comparison {
                     );
                 }
                 warm.push((uname, shell, times));
-                if self.native_files {
+                if self.mode == TransferMode::Native {
                     continue;
                 }
                 // One byte pattern per round catches stale files, truncation
@@ -141,7 +194,7 @@ impl Cell for Comparison {
             }
             progress(0, "destroy warm guest");
             call(Operation::Destroy, json!({})).await?;
-            if self.native_files {
+            if self.mode == TransferMode::Native {
                 // Use a private session only for the byte API. Keep one VM
                 // resident at a time. The extra boot counts in process totals.
                 let live = self
@@ -262,8 +315,8 @@ fn main() -> Result<()> {
     let transfer_bytes = match args.next() {
         Some(value) => {
             ensure!(
-                profile.as_deref() == Some("native"),
-                "native transfers only"
+                matches!(profile.as_deref(), Some("native" | "kwshm")),
+                "native or shared transfers only"
             );
             value.parse::<usize>()?
         }
@@ -276,6 +329,9 @@ fn main() -> Result<()> {
     ensure!(args.next().is_none(), "unexpected arguments");
     let start = std::time::Instant::now();
     let image = match profile.as_deref() {
+        Some("kwshm") if cpus == 1 => {
+            Image::compile_cached(&kernel, &cache)?.with_shared_files()?
+        }
         Some("compute" | "native") if cpus == 1 => Image::compile_cached_compute(&kernel, &cache)?,
         Some("jit") if cpus == 1 => Image::compile_jit(&kernel, 256)?,
         Some("cached-jit") if cpus == 1 => Image::compile_cached_jit(&kernel, &cache, 256)?,
@@ -289,7 +345,11 @@ fn main() -> Result<()> {
     let cache_hit = image.cache_hit();
     let rewrite_hit = image.rewrite_cache_hit();
     let image = Arc::new(image);
-    let native_files = profile.as_deref() == Some("native");
+    let mode = match profile.as_deref() {
+        Some("native") => TransferMode::Native,
+        Some("kwshm") => TransferMode::Shared,
+        _ => TransferMode::Adapter,
+    };
     let config = Config::wasmtime(CLASS, image.clone(), Ownership::LocalChecksAndExpiry)?
         .limits(2, 256, Duration::from_secs(300))?
         .checkpoint_key([42; 32]);
@@ -306,7 +366,7 @@ fn main() -> Result<()> {
                     runtime: runtime.clone(),
                     adapter: Adapter::new(runtime.clone()),
                     rounds,
-                    native_files,
+                    mode,
                     transfer_bytes,
                     progress: current.clone(),
                 })

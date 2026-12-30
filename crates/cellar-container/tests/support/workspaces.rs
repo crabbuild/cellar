@@ -18,6 +18,9 @@ mod scale;
 #[path = "sandbox.rs"]
 mod sandbox;
 
+#[path = "shared_files.rs"]
+mod shared_files;
+
 #[path = "fork_transfer.rs"]
 mod fork_transfer;
 
@@ -90,6 +93,9 @@ impl Cell for Fixture {
                 }
                 phase if phase.starts_with("sdk-") => {
                     Box::pin(sandbox::invoke(provider, &context, phase)).await?;
+                }
+                phase if phase.starts_with("shm-") => {
+                    Box::pin(shared_files::invoke(provider, &context, phase)).await?;
                 }
                 step if step.starts_with("handoff-") => {
                     transfer::invoke(&context, self.as_ref(), step).await?;

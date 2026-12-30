@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from tools.qualification.unkernel.compare import (
-    METRICS, paired, relative_to_reference, repeatability, summarize, validate,
+    BASE_KERNEL, METRICS, paired, relative_to_reference, repeatability, shared_files, summarize, validate,
 )
 
 
@@ -28,6 +28,43 @@ class Paired(unittest.TestCase):
     def setUp(self):
         self.data = dict(cellar=measurements(4), optimized=measurements(1),
                          compute=measurements(3), wasmkernel=measurements(2))
+
+    def test_shared_file_pair_uses_the_same_kernel_and_fresh_caches(self):
+        sample = dict(samples=[[3, 8], [7, 6]], profile="kwshm", transfer_bytes=101,
+                      seconds=3, cpu_seconds=2, peak_rss_bytes=2**20)
+        host = dict(sample, cache_hit=False, rewrite_hit=False)
+        with (tempfile.TemporaryDirectory() as root,
+              patch("tools.qualification.unkernel.compare.digest", return_value=BASE_KERNEL),
+              patch("tools.qualification.unkernel.compare.execute",
+                    side_effect=[host, sample, sample, host]) as run):
+            result = shared_files("host", "peer", "kernel", Path(root), 2, 101)
+        args = [call.args[1] for call in run.call_args_list]
+        self.assertEqual([a[0] for a in args], ["host", "peer", "peer", "host"])
+        self.assertEqual(len({a[2] for a in args}), 4)
+        for binary, kernel, path, rounds, cpus, *tail in args:
+            self.assertEqual((kernel, rounds, cpus), ("kernel", "2", "1"))
+            self.assertEqual(tail, ["101", "kwshm"] if binary == "peer" else
+                             ["kwshm", path / "cache", "101"])
+        for data in result["summary"].values():
+            self.assertEqual(data["observations"], 4)
+            self.assertEqual(data["read_us"]["p95"], 8)
+            self.assertEqual(data["write_us"]["p50"], 3)
+            self.assertNotIn("warm_us", data)
+
+    def test_shared_files_reject_invalid_results_and_kernel(self):
+        sample = dict(samples=[[3, 8]], profile="kwshm", transfer_bytes=101,
+                      cache_hit=False, rewrite_hit=False)
+        for bad in [dict(samples=[]), dict(samples=[[1, 2, 3]]), dict(samples=[[True, 2]]),
+                    dict(samples=[[1, 0]]), dict(profile="native"), dict(transfer_bytes=102),
+                    dict(cache_hit=True), dict(rewrite_hit=True)]:
+            with (self.subTest(bad=bad), tempfile.TemporaryDirectory() as root,
+                  patch("tools.qualification.unkernel.compare.digest", return_value=BASE_KERNEL),
+                  patch("tools.qualification.unkernel.compare.execute", return_value=sample | bad),
+                  self.assertRaises(ValueError)):
+                shared_files("host", "peer", "kernel", Path(root), 1, 101)
+        with (patch("tools.qualification.unkernel.compare.digest", return_value="wrong"),
+              self.assertRaisesRegex(ValueError, "kernel")):
+            shared_files("host", "peer", "kernel", Path("work"), 1, 101)
 
     def test_direction_and_percentiles(self):
         self.data["optimized"]["warm_us"]["p95"] *= 3

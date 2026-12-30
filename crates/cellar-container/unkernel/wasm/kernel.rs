@@ -60,6 +60,7 @@ pub struct Image {
     rewrite_hit: bool,
     digest: &'static str,
     hardware_checkpoints: bool,
+    pub(in crate::unkernel) shared_files: bool,
     profile: Profile,
     jit: Option<Arc<jit::Settings>>,
 }
@@ -233,6 +234,11 @@ impl Image {
     }
 
     pub(in crate::unkernel) fn bind_backend(&self, binding: &mut Vec<u8>) {
+        // The guest only probes kwshm during boot. A restored driver must
+        // find the same device even when a checkpoint has no open exports.
+        if self.shared_files {
+            binding.extend_from_slice(b"\0kwshm\0");
+        }
         #[cfg(feature = "unkernel-hvf")]
         if self.profile == Profile::Hardware {
             use wasmkernel_lane::contract::{KW_ABI_VERSION, WKCPU_VERSION};
@@ -240,8 +246,15 @@ impl Image {
             binding.extend_from_slice(&KW_ABI_VERSION.to_le_bytes());
             binding.extend_from_slice(&WKCPU_VERSION.to_le_bytes());
         }
-        #[cfg(not(feature = "unkernel-hvf"))]
-        let _ = binding;
+    }
+
+    /// Enable the pinned Linux kwshm driver for named files in /dev/shm.
+    /// Only embedded Wasmtime sessions can access these files. All nodes
+    /// restoring this image must enable the device. Off by default.
+    pub fn with_shared_files(mut self) -> Result<Self> {
+        ensure!(!self.hardware(), "shared files require portable Wasmtime");
+        self.shared_files = true;
+        Ok(self)
     }
 
     /// Compile the digest-pinned set R SMP kernel for one disposable Apple
@@ -507,6 +520,7 @@ impl Image {
             rewrite_hit,
             digest: expected,
             hardware_checkpoints: false,
+            shared_files: false,
             profile,
             jit: None,
             cache_hit: cache.is_some_and(|c| c.cache_hits() > 0),

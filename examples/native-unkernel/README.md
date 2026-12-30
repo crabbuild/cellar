@@ -428,8 +428,7 @@ Samples depend on host pressure and do not establish a peak or guest RAM limit.
 Latencies use nearest-rank percentiles in microseconds. Throughput counts completed commands over timed batches.
 Compare the first batch with later requests to decide where to compile the image.
 
-The [paired harness](../../tools/qualification/unkernel/compare.py) uses fresh caches and reverses process order in pass two.
-`optimized_over_baseline` compares serial with portable. Ratios below one in `relative_to_wasmkernel` favor Cellar.
+The [paired harness](../../tools/qualification/unkernel/compare.py) uses fresh caches and reverses process order. Ratios below one in `relative_to_wasmkernel` favor Cellar.
 
 At one vCPU, `--extended` adds raw file transfers (`native`, one extra boot) and uncached guest translation (`jit`, 256 blocks per VM) alongside full-scan `compute`.
 
@@ -439,6 +438,7 @@ At one vCPU, `--extended` adds raw file transfers (`native`, one extra boot) and
 cargo build --release --locked -j1 -p cellar-container --features unkernel-wasmtime --example unkernel-compare
 python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellar-comparison" --rounds 20 --extended
 python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellar-comparison" --rounds 20 --native-transfer-bytes 1048576
+python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellar-comparison" --rounds 20 --shared-file-bytes 1048576
 python3 tools/qualification/unkernel/codegen.py --scratch "$HOME/Workspace/cellar-comparison" --rounds 20
 ```
 
@@ -446,5 +446,5 @@ The [compiler comparison](../../tools/qualification/unkernel/codegen.py) restart
 
 Each round verifies a distinct 65,553-byte transfer by default. `--native-transfer-bytes` compares only native I/O and WasmKernel at 1–1,048,576 bytes on one vCPU. `file_us` measures a separate 64 KiB guest write and length check.
 
-Both hosts use offline 256 MiB guests with one CPU by default. Kernels differ. Compare through a checked command and save to include lazy restoration.
-Cellar saves on success. The reference saves explicitly. Process peak RSS and CPU time include startup.
+The main comparison uses different kernels with 256 MiB and one CPU by default. Compare through save to include lazy restoration. Peak RSS and CPU time include startup.
+The separate kwshm test uses the same base kernel. Both hosts reopen, copy, check and close each time. File creation and one warmup round are outside the latency samples.

@@ -85,16 +85,13 @@ Stdin and input files share 1 MiB. Streamed frames keep the combined output
 budget and replace buffered output. Drain concurrently. Each pipe keeps its
 own ordering.
 
-For larger files, use `write_file_stream(path, length, receiver)` and
-`read_file_stream(path, maximum, sender)` with bounded Tokio channels of
-`Vec<u8>`. Pump the other end concurrently. Upload nonempty chunks up to
-1 MiB and drop all senders at EOF. Only the exact declared size commits.
+Use `write_file_stream(path, length, receiver)` and `read_file_stream(path, maximum, sender)`
+with bounded Tokio channels of `Vec<u8>`. Pump the other end concurrently.
+Upload nonempty chunks up to 1 MiB and drop all senders at EOF. Only the exact
+declared size commits. Downloads preserve the generation. The transfer limit
+is 256 MiB, subject to guest disk capacity. Discard partial results on error.
 
-Downloads leave the generation unchanged. Discard partial results on error.
-The transfer cap is 256 MiB and guest filesystem capacity still applies.
-
-Already delivered bytes can outlive a failed command. Wait for
-the final result before assuming a commit. Use buffered output with `run_once`.
+Wait for the final result to confirm a commit. Use buffered output with `run_once`.
 Command deadlines include pipe backpressure and exclude setup and persistence.
 
 [Interactive sessions](unkernel/workspace/session.rs) support `session.terminal_with(ctx, argv, terminal)`.
@@ -103,8 +100,16 @@ Command deadlines include pipe backpressure and exclude setup and persistence.
 | --- | --- |
 | `session.write_file(ctx, path, bytes)` | Stages up to 1 MiB in mode 0600. Only `session.commit(ctx)` publishes changes. |
 | `session.read_file(ctx, path, maximum)` | Reads up to 1 MiB. Both file calls refuse final symlinks and discard the session on transfer failure. |
+| `session.create_shared_file(ctx, name, size)` | Creates a new Linux `/dev/shm` file in mode 0600. Use one filename and at most 16 MiB. |
+| `session.write_shared_file_at(ctx, name, offset, bytes)` | Replaces an existing range of at most 1 MiB without resizing the file. |
+| `session.read_shared_file_at(ctx, name, offset, len)` | Reads exactly `len` bytes, up to 1 MiB, through the Linux kwshm driver. |
 | `Terminal::new(WindowSize::new(100, 30)?)` | Requests a Linux PTY with merged binary output. Use `resize_window` after opening. |
 | `session.console(ctx)` | Use `read` to poll or `next_output` to wait for the latest 64 KiB and loss count. `write_input` queues up to 4 KiB for the system console. `resize` sets rows and columns. |
+
+Enable [shared files](unkernel/wasm/shm.rs) with `Image::with_shared_files()` on every
+embedded Wasmtime host. Each call pins guest pages, copies bytes and closes the export.
+Synchronize writers. A guest error discards the session. Files follow VM snapshots.
+The device excludes KWSNAP1 and isolated workers.
 
 Managed processes accept Linux signal numbers 1–15 and 17–31 through `signal`.
 Input and resizing require `Config::allow_interactive_console()`. The base

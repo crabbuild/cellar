@@ -29,6 +29,8 @@ METRICS = ("warm_us", "prepared_uname_close_us", "fork_handle_us",
            "file_us", "sha256_us", "gzip_roundtrip_us", "upload_us", "download_us")
 PHASES = ("capture_us", "seal_us", "publish_us", "sync_us")
 SIZES = ("sealed_bytes", "read_bytes", "reused_bytes")
+SHARED_METRICS = ("write_us", "read_us")
+BASE_KERNEL = "462be42ae29e3b0797dbb49fd55bf1a092d8b7f31c4dcd781c42038edd52d61b"
 
 
 def digest(path):
@@ -77,6 +79,11 @@ def measure(binary, kernel, directory, rounds, cpus, profile=None, *, cache=None
         if profile not in (None, "native"):
             raise ValueError("custom payload requires the native pair")
         args.append(str(transfer_bytes))
+    data = execute(directory, args)
+    return validate(data, rounds, profile, hit, transfer_bytes)
+
+
+def execute(directory, args):
     start = time.monotonic()
     with tempfile.TemporaryFile(dir=directory) as output:
         with subprocess.Popen(args, stdout=output) as process:
@@ -87,10 +94,43 @@ def measure(binary, kernel, directory, rounds, cpus, profile=None, *, cache=None
         elapsed = time.monotonic() - start
         output.seek(0)
         data = json.load(output)
-    report = validate(data, rounds, profile, hit, transfer_bytes)
-    report.update(seconds=elapsed, cpu_seconds=stats.ru_utime + stats.ru_stime,
-                  peak_rss_bytes=stats.ru_maxrss * (1 if sys.platform == "darwin" else 1024))
-    return report
+    if not isinstance(data, dict):
+        raise ValueError("expected a benchmark report")
+    data.update(seconds=elapsed, cpu_seconds=stats.ru_utime + stats.ru_stime,
+                peak_rss_bytes=stats.ru_maxrss * (1 if sys.platform == "darwin" else 1024))
+    return data
+
+
+def shared_files(cellar, peer, kernel, scratch, rounds, size):
+    """Measure kwshm separately. Both runtimes boot the same base kernel."""
+    if not 1 <= size <= 1 << 20 or not 1 <= rounds <= 100 or digest(kernel) != BASE_KERNEL:
+        raise ValueError("invalid shared file parameters or kernel")
+    binaries = {"cellar": cellar, "wasmkernel": peer}
+    runs = {name: [] for name in binaries}
+    order = [*binaries, *reversed(binaries)]
+    for i, name in enumerate(order):
+        directory = scratch / str(i)
+        directory.mkdir()
+        args = [binaries[name], kernel, directory, str(rounds), "1"]
+        if name == "cellar":
+            args.extend(["kwshm", directory / "cache", str(size)])
+        else:
+            args.extend([str(size), "kwshm"])
+        report = execute(directory, args)
+        if name == "cellar" and (report.get("cache_hit") is not False
+                                  or report.get("rewrite_hit") is not False):
+            raise ValueError("expected a fresh shared file benchmark cache")
+        rows = report.get("samples")
+        if (report.get("profile") != "kwshm" or type(report.get("transfer_bytes")) is not int
+                or report["transfer_bytes"] != size or not isinstance(rows, list) or len(rows) != rounds
+                or any(not isinstance(row, list) or len(row) != len(SHARED_METRICS)
+                       or any(type(us) is not int or us <= 0 for us in row) for row in rows)):
+            raise ValueError("invalid shared file samples")
+        runs[name].append(report)
+    summary = {k: summarize(v, SHARED_METRICS) for k, v in runs.items()}
+    return dict(host=platform.platform(), cpus=1, memory_mib=256, reference=REVISION,
+                kernel_sha256=BASE_KERNEL, transfer_bytes=size, order=order, metrics=SHARED_METRICS,
+                binaries={k: digest(v) for k, v in binaries.items()}, runs=runs, summary=summary)
 
 
 def validate(data, rounds, profile, hit, transfer_bytes=DEFAULT_TRANSFER_BYTES):
@@ -179,10 +219,10 @@ def paired(cellar, kernel, reference_host, scratch, rounds, cpus, partial=None, 
     return runs
 
 
-def summarize(runs):
+def summarize(runs, metrics=METRICS):
     rows = [row for run in runs for row in run["samples"]]
     latencies = {name: {f"p{p}": sorted(values)[math.ceil(len(rows) * p / 100) - 1]
-                   for p in (50, 95, 99)} for name, values in zip(METRICS, zip(*rows))}
+                   for p in (50, 95, 99)} for name, values in zip(metrics, zip(*rows))}
     if all("publications" in run for run in runs):
         publications = {}
         for name in ("fork", "reopen"):
@@ -273,7 +313,12 @@ def main():
                         help="include native file operations and guest JIT as separate one-vCPU profiles")
     choice.add_argument("--native-transfer-bytes", type=int,
                         help="compare the native file API and WasmKernel on a single vCPU, up to 1 MiB")
+    choice.add_argument("--shared-file-bytes", type=int,
+                        help="compare named kwshm transfers on one vCPU, up to 1 MiB")
     args = parser.parse_args()
+    if args.shared_file_bytes is not None and (
+            args.cpus != 1 or not 1 <= args.shared_file_bytes <= 1 << 20 or args.partial):
+        parser.error("--shared-file-bytes requires one vCPU, 1–1048576 bytes and no partial report")
     if args.native_transfer_bytes is not None and (
             args.cpus != 1 or not 1 <= args.native_transfer_bytes <= 1 << 20):
         parser.error("--native-transfer-bytes requires one vCPU and 1–1048576 bytes")
@@ -283,6 +328,10 @@ def main():
     cellar = args.cellar.resolve(strict=True)
     host = reference(root / "wk")
     with tempfile.TemporaryDirectory(dir=root) as tmp:
+        if args.shared_file_bytes is not None:
+            print(json.dumps(shared_files(cellar, host[0], kernel, Path(tmp), args.rounds,
+                                          args.shared_file_bytes), indent=2))
+            return
         runs = paired(cellar, kernel, host, Path(tmp), args.rounds, args.cpus, args.partial,
                       extended=args.extended, native_transfer_bytes=args.native_transfer_bytes)
     cellar_digest = digest(cellar)

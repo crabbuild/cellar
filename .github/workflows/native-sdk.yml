@@ -362,6 +362,28 @@ jobs:
             ${{ runner.temp }}/paired-1mib.json
             ${{ runner.temp }}/partial-1mib.json
           if-no-files-found: error
+      - name: Compare named shared files against the same Linux kernel in both orders
+        run: |
+          set -euo pipefail
+          python3 tools/qualification/unkernel/compare.py --scratch "$RUNNER_TEMP/paired-workload" \
+            --rounds 20 --shared-file-bytes 1048576 > "$RUNNER_TEMP/paired-shared.json"
+          jq -e --slurpfile base "$RUNNER_TEMP/paired.json" '
+            .kernel_sha256 == $base[0].kernel_sha256 and .reference == $base[0].reference and
+            .binaries.cellar == $base[0].binaries.cellar and
+            .binaries.wasmkernel == $base[0].binaries.wasmkernel and
+            .cpus == 1 and .memory_mib == 256 and .transfer_bytes == 1048576 and
+            .order == ["cellar","wasmkernel","wasmkernel","cellar"] and
+            (.runs | keys) == ["cellar","wasmkernel"] and (.summary | keys) == (.runs | keys) and
+            all(.runs[]; length == 2 and all(.[];
+              .profile == "kwshm" and .transfer_bytes == 1048576 and (.samples | length) == 20)) and
+            all(.summary[]; .observations == 40 and .write_us.p50 > 0 and .read_us.p50 > 0)' \
+            "$RUNNER_TEMP/paired-shared.json"
+          jq '.summary' "$RUNNER_TEMP/paired-shared.json"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: unkernel-paired-shared-1mib
+          path: ${{ runner.temp }}/paired-shared.json
+          if-no-files-found: error
       - name: Resume live processes in WasmKernel and Cellar
         run: |
           set -euo pipefail
@@ -378,7 +400,7 @@ jobs:
             --test unkernel -- --ignored --exact prepared_guests_are_disposable_and_cell_bound \
             2>&1 | tee "$RUNNER_TEMP/prepared-exchange.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/prepared-exchange.log"
-      - name: Check guest code exhaustion, 9P publication, WASI inputs and workspace recovery
+      - name: Check guest code exhaustion, 9P, shared files, WASI inputs and workspace recovery
         shell: bash
         run: |
           set -euo pipefail
@@ -389,9 +411,10 @@ jobs:
             shared_tree::expanded_tree_preserves_unchanged_files_and_rolls_back_after_restart \
             wasi_reads_only_explicit_inputs_through_linux \
             workspaces::incremental::workspace_forks_under_load \
+            workspaces::shared_files::shared_files_survive_fork_and_restart \
             workspaces::transfer::workspace_handoff \
             workspaces::sandbox::sandbox_sdk_end_to_end 2>&1 | tee "$RUNNER_TEMP/guest-recovery.log"
-          grep -F 'test result: ok. 7 passed;' "$RUNNER_TEMP/guest-recovery.log"
+          grep -F 'test result: ok. 8 passed;' "$RUNNER_TEMP/guest-recovery.log"
       - name: Read an immutable input directory with a Rust Preview 1 command
         shell: bash
         run: |

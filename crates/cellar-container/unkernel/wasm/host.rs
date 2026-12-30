@@ -169,6 +169,14 @@ impl Host {
             self.vsock_pending = true;
             pending |= 1 << 6;
         }
+        if self
+            .bus
+            .shm
+            .as_mut()
+            .is_some_and(|device| device.take_irq())
+        {
+            pending |= 1 << 7;
+        }
         // Only the boot CPU owns the exported host IRQ word. Bit 1
         // reports console input or a character geometry change.
         if self.irq != 0 && self.bus.console.take_irq() {
@@ -256,6 +264,10 @@ impl Host {
                 let saved = (|| {
                     ensure!(status == 0, "kernel refused checkpoint ({status})");
                     ensure!(self.bus.len() == 0, "vsock packets pending");
+                    ensure!(
+                        !self.bus.shm.as_ref().is_some_and(|device| device.busy()),
+                        "shared file request pending"
+                    );
                     Ok(super::Checkpoint {
                         template_charge: None,
                         monotonic: self.now(1),
@@ -307,6 +319,38 @@ impl Host {
             }
             "wasm_driver_console_size" => return Ok(self.bus.console.size() as i32),
             "wasm_driver_vsock_init" => self.bus.init(a(0) as u32, a(1)),
+            "wasm_driver_shm_init" => {
+                return Ok(match &self.bus.shm {
+                    None => -19,
+                    Some(_) if a(0) != super::shm::REQUEST_BYTES => -22,
+                    Some(_) => 0,
+                });
+            }
+            "wasm_driver_shm_request" => {
+                let device = self.bus.shm.as_mut().context("shared files disabled")?;
+                return device.request(ram, flags.as_ref(), p(0), a(1));
+            }
+            "wasm_driver_shm_attach" => {
+                self.bus
+                    .shm
+                    .as_mut()
+                    .context("shared files disabled")?
+                    .attach(ram, a(0) as u32, a(1) as u32, p(3), p(4), a(5))?;
+            }
+            "wasm_driver_shm_detach" => {
+                self.bus
+                    .shm
+                    .as_mut()
+                    .context("shared files disabled")?
+                    .detach(a(0) as u32)?;
+            }
+            "wasm_driver_shm_reply" => {
+                self.bus
+                    .shm
+                    .as_mut()
+                    .context("shared files disabled")?
+                    .reply(ram, flags.as_ref(), a(0) as u32, args[1].unwrap_i32())?;
+            }
             "wasm_driver_vsock_send" => {
                 self.check_cpu()?;
                 ensure!(

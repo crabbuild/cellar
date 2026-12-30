@@ -31,6 +31,8 @@ mod ram;
 mod rewrite;
 mod share;
 mod share_index;
+mod shm;
+pub(super) use shm::Access as SharedFile;
 mod tree;
 mod tty;
 mod vsock;
@@ -120,6 +122,7 @@ pub(super) struct Guest {
     handles: Mutex<HashMap<String, Handle>>,
     capacity: Arc<Semaphore>,
     pending: Semaphore,
+    shared_files: Option<tokio::sync::Mutex<()>>,
 }
 
 // With a broken distro image the initramfs may fall back to a base shell.
@@ -137,6 +140,10 @@ impl Guest {
         exit: watch::Sender<Option<i64>>,
     ) -> Result<Self> {
         let (client, mut bus) = vsock::Bus::new();
+        let shared_files = image.shared_files.then(|| {
+            bus.shm = Some(Box::default());
+            tokio::sync::Mutex::new(())
+        });
         let console = bus.console.clone();
         if let Some(input) = boot.input.clone() {
             bus.mount(input);
@@ -256,6 +263,7 @@ impl Guest {
             handles: Mutex::default(),
             capacity: Arc::new(Semaphore::new(32)),
             pending: Semaphore::new(64),
+            shared_files,
         })
     }
 

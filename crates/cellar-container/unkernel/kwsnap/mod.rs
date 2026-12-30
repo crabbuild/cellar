@@ -25,7 +25,9 @@ impl Config {
     pub fn kwsnap1(mut self, scope: impl Into<String>, import: Option<[u8; 32]>) -> Result<Self> {
         let scope = scope.into();
         ensure!(
-            !scope.is_empty() && self.template_exchange.is_none(),
+            !scope.is_empty()
+                && self.template_exchange.is_none()
+                && !self.runtime.image().is_some_and(|image| image.shared_files),
             Validation
         );
         self.kwsnap = Some((scope, import));

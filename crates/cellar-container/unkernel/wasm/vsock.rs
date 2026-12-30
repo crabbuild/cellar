@@ -43,6 +43,7 @@ pub(super) type Capture = oneshot::Sender<Result<Park>>;
 enum Request {
     Stop,
     Checkpoint(Capture),
+    Shared(Box<super::shm::Request>),
     Open(channel::UnboundedSender<Bytes>, Arc<AtomicU32>, Ack),
     Send(Bytes, Ack),
     Consumed,
@@ -99,6 +100,18 @@ pub(in crate::unkernel) struct Stream {
 }
 
 impl Client {
+    pub(super) async fn shared_file(&self, file: super::shm::Access) -> Result<Vec<u8>> {
+        let (reply, done) = oneshot::channel();
+        self.tx
+            .send((
+                0,
+                Request::Shared(Box::new(super::shm::Request { file, reply })),
+            ))
+            .map_err(|_| anyhow::anyhow!("kernel stopped"))?;
+        done.await
+            .context("kernel stopped during shared file operation")?
+    }
+
     fn open(&self, port: u32) -> Result<(Stream, oneshot::Receiver<()>)> {
         let (tx, rx) = channel::unbounded_channel();
         let (ack, ready) = oneshot::channel();
@@ -353,6 +366,7 @@ impl Packet {
 
 pub(super) struct Bus {
     pub(super) console: super::console::Console,
+    pub(super) shm: Option<Box<super::shm::Device>>,
     wake: Wake,
     export: Option<Export>,
     capture: Option<Capture>,
@@ -395,6 +409,7 @@ impl Bus {
             },
             Self {
                 console: Default::default(),
+                shm: None,
                 wake,
                 export: None,
                 capture: None,
@@ -423,7 +438,7 @@ impl Bus {
     }
 
     pub(super) fn take_checkpoint(&mut self) -> Option<(Capture, u32, usize)> {
-        if !self.packets.is_empty() {
+        if !self.packets.is_empty() || self.shm.as_ref().is_some_and(|device| device.busy()) {
             return None;
         }
         self.capture.take().map(|tx| (tx, self.cid, self.max))
@@ -714,6 +729,12 @@ impl Bus {
             wait = Duration::ZERO;
             match req {
                 Request::Stop => anyhow::bail!("stopped"),
+                Request::Shared(request) => {
+                    self.shm
+                        .as_mut()
+                        .context("shared files disabled")?
+                        .start(*request)?;
+                }
                 Request::Checkpoint(reply) => {
                     ensure!(self.capture.is_none(), "duplicate checkpoint");
                     self.capture = Some(reply);
