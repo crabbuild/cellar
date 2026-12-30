@@ -14,7 +14,7 @@ use anyhow::{ensure, Context as _, Result};
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed},
         Arc, Mutex,
     },
 };
@@ -71,7 +71,7 @@ pub struct GuestJitStats {
     pub source_bytes: u64,
     /// Cumulative compiled image bytes charged before instantiation.
     pub native_bytes: u64,
-    /// Largest cumulative compiled image charge in any single VM.
+    /// Largest simultaneous compiled image charge in any single VM.
     pub peak_vm_bytes: u64,
     /// Monotonic time spent compiling and installing blocks, including failures.
     pub compile_ns: u64,
@@ -193,34 +193,47 @@ pub(super) struct Machine {
     settings: Arc<Settings>,
     remaining: AtomicU32,
     bytes: AtomicU32,
-    native: AtomicU32,
+    native: Arc<AtomicU32>,
+    retry_bytes: AtomicUsize,
     compile_ns: AtomicU64,
     changes: AtomicU64,
-    versions: Box<[AtomicU64]>,
-    translations: Mutex<HashMap<u32, Translation>>,
+    // Exactly the pinned kernel's contiguous guest dispatch slots.
+    translations: Mutex<Box<[Option<Arc<Translation>>]>>,
     bindings: Arc<tokio::sync::Semaphore>,
 }
 
-#[derive(Clone)]
+// The VM slot and every Store that started instantiating this code share
+// one charge. Replacing the slot cannot reclaim a still-bound module.
+struct NativeCharge {
+    total: Arc<AtomicU32>,
+    bytes: u32,
+}
+
+impl Drop for NativeCharge {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.bytes, Relaxed);
+    }
+}
+
 struct Translation {
     code: Code,
     entry: ModuleExport,
-    version: u64,
+    _charge: NativeCharge,
 }
 
 // Resolve the common RAM-only imports once for the lifetime of this slot.
 // A private table, unlike shared memory, belongs to a specific task's Store.
-#[derive(Clone)]
 enum Code {
     Memory(InstancePre<Shared>),
     WithTable(Module),
 }
 
 // Func handles cannot cross Stores. Each entry holds the original stub
-// and the installation generation observed by this task.
+// and the index of the installed translation in this Store's retained list.
 #[derive(Default)]
 pub(super) struct Slots {
-    entries: HashMap<u32, (Func, u64)>,
+    entries: HashMap<u32, (Func, usize)>,
+    retained: Vec<Arc<Translation>>,
     bindings: Option<tokio::sync::OwnedSemaphorePermit>,
     kernel: Option<Table>,
     links: Option<Table>,
@@ -246,23 +259,25 @@ impl Machine {
         Self {
             remaining: AtomicU32::new(settings.limit),
             bytes: AtomicU32::new(VM_BYTES),
-            native: AtomicU32::new(0),
+            native: Arc::default(),
+            retry_bytes: AtomicUsize::new(0),
             compile_ns: AtomicU64::new(0),
             changes: AtomicU64::new(0),
             settings,
-            versions: (FIRST..END).map(|_| AtomicU64::new(0)).collect(),
-            translations: Mutex::default(),
+            translations: Mutex::new((FIRST..END).map(|_| None).collect()),
             bindings: Arc::new(tokio::sync::Semaphore::new(VM_REBINDINGS)),
         }
     }
 
     fn admit(&self, len: usize) -> bool {
-        // Wasmtime may retain instances until Store teardown. Never refund
-        // slots on free or guest compilation errors.
-        if self
-            .remaining
-            .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
-            .is_err()
+        // After a refused image, avoid compiling again until one of that
+        // size would fit. Attempts and source bytes are never refunded.
+        let available = VM_NATIVE_BYTES - self.native.load(Relaxed);
+        if self.retry_bytes.load(Relaxed) > available as usize
+            || self
+                .remaining
+                .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+                .is_err()
             || self
                 .bytes
                 .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(len as u32))
@@ -275,24 +290,28 @@ impl Machine {
         true
     }
 
-    fn charge(&self, size: usize) -> bool {
+    fn charge(&self, size: usize) -> Option<NativeCharge> {
         let charged = self.native.fetch_update(Relaxed, Relaxed, |total| {
             total
                 .checked_add(u32::try_from(size).ok()?)
                 .filter(|n| *n <= VM_NATIVE_BYTES)
         });
         let Ok(before) = charged else {
-            // Stop requesting compilation after the first oversize image.
-            // No Store or table is changed, and interpreter fallback is normal.
-            self.remaining.store(0, Relaxed);
+            // Only the single guest scheduler can install code. A Store
+            // dropping the last reference can make room between requests.
+            self.retry_bytes.store(size, Relaxed);
             self.settings.exhausted.fetch_add(1, Relaxed);
-            return false;
+            return None;
         };
+        self.retry_bytes.store(0, Relaxed);
         self.settings.native_bytes.fetch_add(size as u64, Relaxed);
         self.settings
             .peak_vm_bytes
             .fetch_max(u64::from(before) + size as u64, Relaxed);
-        true
+        Some(NativeCharge {
+            total: self.native.clone(),
+            bytes: size as u32,
+        })
     }
 
     // The pinned kwemu ABI accepts 1 for normal cost and 2 to double
@@ -312,8 +331,16 @@ impl Machine {
         }
     }
 
-    fn version(&self, index: u32) -> &AtomicU64 {
-        &self.versions[(index - FIRST) as usize]
+    fn replace(&self, index: u32, image: Option<Arc<Translation>>) {
+        // Release a replaced image outside the lock. A task that bound
+        // it still owns a reference even after the slot is reused.
+        let old = {
+            let mut slots = self.translations.lock().unwrap();
+            std::mem::replace(&mut slots[(index - FIRST) as usize], image)
+        };
+        if old.is_some() {
+            self.changes.fetch_add(1, Relaxed);
+        }
     }
 
     // A task can be parked while another frees or replaces a slot.
@@ -324,17 +351,20 @@ impl Machine {
             return Ok(());
         }
         let mut stale = Vec::new();
-        c.data_mut()
-            .slots
-            .entries
-            .retain(|&index, &mut (func, version)| {
-                if self.version(index).load(Relaxed) == version {
-                    true
-                } else {
+        {
+            let slots = &mut c.data_mut().slots;
+            let live = self.translations.lock().unwrap();
+            slots.entries.retain(|&index, &mut (func, bound)| {
+                // The retained Arc prevents address reuse across generations.
+                let current = live[(index - FIRST) as usize]
+                    .as_ref()
+                    .is_some_and(|image| Arc::ptr_eq(image, &slots.retained[bound]));
+                if !current {
                     stale.push((index, func));
-                    false
                 }
+                current
             });
+        }
         if !stale.is_empty() {
             let table = table(c)?;
             let links = c.data().slots.links;
@@ -348,9 +378,7 @@ impl Machine {
 
     fn release(&self, c: &mut Caller<'_, Shared>, index: u32) -> wasmtime::Result<()> {
         if (FIRST..END).contains(&index) {
-            self.translations.lock().unwrap().remove(&index);
-            self.version(index).fetch_add(1, Relaxed);
-            self.changes.fetch_add(1, Relaxed);
+            self.replace(index, None);
             if let Some((stub, _)) = c.data_mut().slots.entries.remove(&index) {
                 let kernel = table(c)?;
                 let links = c.data().slots.links;
@@ -448,9 +476,9 @@ async fn install(
         "unexpected guest block imports"
     );
     let image = module.image_range();
-    if !vm.charge(image.end as usize - image.start as usize) {
+    let Some(charge) = vm.charge(image.end as usize - image.start as usize) else {
         return Ok(false);
-    }
+    };
     if linked {
         let t = imports.next().context("missing guest call table")?;
         ensure!(
@@ -462,7 +490,6 @@ async fn install(
     drop(imports);
     // This scheduler runs one guest continuation at a time. Installation
     // has no Wasm start function, host callbacks or guest task switches.
-    let version = vm.version(index).load(Relaxed) + 1;
     let entry = module
         .get_export_index("f")
         .context("missing guest entry")?;
@@ -473,15 +500,13 @@ async fn install(
         linker.define(&*c, "env", "memory", ram.clone())?;
         Code::Memory(linker.instantiate_pre(&module)?)
     };
-    let translation = Translation {
+    let translation = Arc::new(Translation {
         code,
         entry,
-        version,
-    };
+        _charge: charge,
+    });
     bind(c, ram, vm, index, &translation).await?;
-    vm.translations.lock().unwrap().insert(index, translation);
-    vm.version(index).store(version, Relaxed);
-    vm.changes.fetch_add(1, Relaxed);
+    vm.replace(index, Some(translation));
     if chained {
         vm.settings.chained.fetch_add(1, Relaxed);
     }
@@ -493,7 +518,7 @@ async fn bind(
     ram: &SharedMemory,
     vm: &Machine,
     index: u32,
-    translation: &Translation,
+    translation: &Arc<Translation>,
 ) -> Result<()> {
     let table = table(c)?;
     ensure!(table.size(&*c) == u64::from(END), "wrong kwemu table");
@@ -501,6 +526,10 @@ async fn bind(
         anyhow::bail!("missing kwemu stub");
     };
     previous.typed::<BlockArgs, i64>(&*c)?;
+    // Instantiation can leave state in the Store even if it fails. Like
+    // the binding permits, keep this reference until the whole task exits.
+    let bound = c.data().slots.retained.len();
+    c.data_mut().slots.retained.push(translation.clone());
     let instance = match &translation.code {
         Code::Memory(pre) => pre.instantiate_async(&mut *c).await?,
         Code::WithTable(module) => {
@@ -524,13 +553,12 @@ async fn bind(
         .typed::<BlockArgs, i64>(&*c)?;
     let links = c.data().slots.links;
     jit_dispatch::publish(&mut *c, table, links, index, *compiled.func())?;
-    let version = translation.version;
     c.data_mut()
         .slots
         .entries
         .entry(index)
-        .or_insert((previous, version))
-        .1 = version;
+        .or_insert((previous, bound))
+        .1 = bound;
     Ok(())
 }
 
@@ -545,13 +573,10 @@ async fn rebind(
     if !(FIRST..END).contains(&index) || c.data().slots.entries.contains_key(&index) {
         return Ok(0);
     }
-    let translation = vm.translations.lock().unwrap().get(&index).cloned();
+    let translation = vm.translations.lock().unwrap()[(index - FIRST) as usize].clone();
     let Some(translation) = translation else {
         return Ok(0);
     };
-    if translation.version != vm.version(index).load(Relaxed) {
-        return Ok(0);
-    }
     let Ok(permit) = vm.bindings.clone().try_acquire_owned() else {
         vm.settings.binding_limit.fetch_add(1, Relaxed);
         return Ok(0);
@@ -721,14 +746,55 @@ mod tests {
         let settings = Arc::new(Settings::new(512).unwrap());
         let vm = Machine::new(settings.clone());
         let next = Machine::new(settings.clone());
-        assert!(vm.charge(VM_NATIVE_BYTES as usize - 1));
-        assert!(!vm.charge(2));
+        let _live = vm.charge(VM_NATIVE_BYTES as usize - 1).unwrap();
+        assert!(vm.charge(2).is_none());
         assert!(!vm.admit(128));
-        assert!(next.admit(128) && next.charge(1024));
+        assert!(next.admit(128) && next.charge(1024).is_some());
         let stats = settings.stats();
         assert_eq!(stats.exhausted, 2);
         assert_eq!(stats.peak_vm_bytes, u64::from(VM_NATIVE_BYTES - 1));
         assert_eq!(stats.native_bytes, stats.peak_vm_bytes + 1024);
+    }
+
+    #[test]
+    fn refused_images_wait_for_space_without_spending_the_next_attempt() {
+        let settings = Arc::new(Settings::new(4).unwrap());
+        let vm = Machine::new(settings.clone());
+        assert!(vm.admit(128));
+        let large = vm.charge(VM_NATIVE_BYTES as usize - 2).unwrap();
+        assert!(vm.admit(128));
+        let small = vm.charge(2).unwrap();
+        assert!(vm.admit(128));
+        assert!(vm.charge(3).is_none());
+        drop(small);
+        assert!(!vm.admit(128));
+        drop(large);
+        assert!(vm.admit(128));
+        let _live = vm.charge(3).unwrap();
+        assert!(!vm.admit(128));
+        assert_eq!(settings.stats().exhausted, 3);
+        assert_eq!(settings.stats().source_bytes, 4 * 128);
+        assert_eq!(settings.stats().peak_vm_bytes, u64::from(VM_NATIVE_BYTES));
+    }
+
+    #[test]
+    fn retiring_native_code_only_reclaims_the_live_charge() {
+        let settings = Arc::new(Settings::new(2).unwrap());
+        let vm = Machine::new(settings.clone());
+        for _ in 0..2 {
+            assert!(vm.admit(128));
+            let charge = vm.charge(VM_NATIVE_BYTES as usize).unwrap();
+            assert_eq!(vm.native.load(Relaxed), VM_NATIVE_BYTES);
+            drop(charge);
+            assert_eq!(vm.native.load(Relaxed), 0);
+        }
+        assert!(!vm.admit(128));
+        assert_eq!(
+            settings.stats().native_bytes,
+            2 * u64::from(VM_NATIVE_BYTES)
+        );
+        assert_eq!(settings.stats().peak_vm_bytes, u64::from(VM_NATIVE_BYTES));
+        assert_eq!(settings.stats().source_bytes, 256);
     }
 
     #[test]

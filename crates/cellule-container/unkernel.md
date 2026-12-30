@@ -30,9 +30,9 @@ Compile once and share the image. Native execution needs neither Node.js nor Doc
 | `Image::compile_jit(&bytes, 256)` | Experimental single-CPU acceleration for trusted jobs. No disk cache. |
 | `Image::compile_cached_jit(&bytes, directory, 256)` | Reuse the compute kernel cache. Each VM compiles its own guest blocks in memory, including after recovery. |
 
-Each VM allows 1–512 attempts, 2 MiB of Wasm and 16 MiB of compiled images. Costly compilation raises the hotness threshold. Tasks reuse translations after 1,280 stub calls. Stores retain up to 1,024 extra bindings per VM until teardown. Exhaustion falls back to interpretation. Budget separately for compiler scratch, stores and kernel.
-
-JIT optimization cutoffs are 4 KiB for standalone blocks, 3 KiB for growing regions and 12 KiB for full 16-member regions. Larger translations and `with_fast_jit_compilation()?` skip optional passes. `with_jit_chaining()?` enables private tables. In `guest_jit_stats()`, `chained` counts tail-call translations, `rebound` counts reuse and `binding_limit` counts capacity fallbacks. ARM64 Linux can save RAM with sealed sparse files, retaining one descriptor per image.
+- Each VM allows 1–512 attempts and 2 MiB of cumulative Wasm. The 16 MiB live limit counts each full image once until its slot and last store release it. ARM64 Linux can save RAM with sealed sparse files (one descriptor per image). Budget separately for compiler scratch, stores and kernel.
+- Reuse starts after 1,280 stub calls. Costly compiles raise thresholds. Exhaustion triggers interpretation. Image pressure pauses compilation until that size fits again. Optimization stops at 4 KiB for standalone blocks, 3 KiB for growing regions and 12 KiB for full 16-member regions. `with_fast_jit_compilation()?` skips optimization. `with_jit_chaining()?` enables private tables.
+- Stores hold up to 1,024 extra bindings per VM until teardown. In `guest_jit_stats()`, `native_bytes` counts cumulative charges and `peak_vm_bytes` tracks peak live bytes in one VM. `chained` counts tail-call translations, `rebound` counts reuse and `binding_limit` counts capacity fallbacks.
 
 This example uses `anyhow` and reads `unkernel.wasm` from the working directory. Share the provider and pass the cell context to each job.
 

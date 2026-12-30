@@ -268,7 +268,16 @@ async fn exercise(fast: bool, linked: bool) -> Result<()> {
     );
     stop.cancel();
     assert!(call.call_async(&mut second, args).await.is_err());
+    // Both replaced and explicitly freed images survive in both Stores,
+    // but each image is charged only once. Only the last drop can refund it.
+    let charged = settings.stats().native_bytes;
+    assert!(charged > 0);
+    assert_eq!(u64::from(vm.native.load(Relaxed)), charged);
+    drop(first);
+    assert_eq!(u64::from(vm.native.load(Relaxed)), charged);
     drop(second);
+    assert_eq!(vm.native.load(Relaxed), 0);
+    assert_eq!(settings.stats().native_bytes, charged);
     assert_eq!(vm.bindings.available_permits(), VM_REBINDINGS);
     Ok(())
 }
