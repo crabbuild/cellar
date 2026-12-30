@@ -1164,6 +1164,18 @@ impl Bucket {
         key: &str,
         maximum: usize,
     ) -> anyhow::Result<Option<(Bytes, String)>> {
+        Ok(self
+            .get_bounded_with_time(key, maximum)
+            .await?
+            .map(|(bytes, token, _)| (bytes, token)))
+    }
+
+    /// Last-Modified, body and token must describe the very same version.
+    pub(crate) async fn get_bounded_with_time(
+        &self,
+        key: &str,
+        maximum: usize,
+    ) -> anyhow::Result<Option<(Bytes, String, i64)>> {
         let path = self.key(key);
         let result = match self.store.get(&Path::from(path.as_str())).await {
             Ok(result) => result,
@@ -1184,6 +1196,7 @@ impl Bucket {
             .backend
             .token(result.meta.e_tag.clone(), result.meta.version.clone())
             .context("bounded object read has no CAS token")?;
+        let modified = result.meta.last_modified.timestamp_millis();
         let mut body = Vec::with_capacity(usize::try_from(result.meta.size)?);
         let mut stream = result.into_stream();
         while let Some(chunk) = stream.next().await {
@@ -1194,7 +1207,7 @@ impl Bucket {
             );
             body.extend_from_slice(&chunk);
         }
-        Ok(Some((Bytes::from(body), token)))
+        Ok(Some((Bytes::from(body), token, modified)))
     }
 
     /// Retained immutable objects can be staged without collecting their body.

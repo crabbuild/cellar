@@ -171,7 +171,7 @@ class SqlCampaignTests(unittest.TestCase):
                 self.assertEqual(record["managed_recovery_operator"]["sha256"],
                                  cell_groups.sha(output / "cellule-perf-cell-group"))
             if suite in ("cg13-recovery", "cg15-reclaim", "managed-foca-recovery", "managed-foca-disaster", "native-docker", "binding-capacity",
-                         "queue-primitives", cell_groups.KV_PAYLOAD_SUITE):
+                         "foca-availability", "queue-primitives", cell_groups.KV_PAYLOAD_SUITE):
                 expected = [f"{record['prefix']}/case-{number:02}"
                             for number in range(1, len(executed) + 1)]
                 self.assertEqual(observed_prefixes, expected)
@@ -390,6 +390,10 @@ class KvCampaignTests(unittest.TestCase):
 
 class DiscoveryCampaignTests(unittest.TestCase):
     campaign = SqlCampaignTests.campaign
+
+    def test_availability_uses_independent_store_prefixes_and_exact_selectors(self):
+        self.campaign(suite="foca-availability")
+        self.campaign("zero", "foca-availability", keep_going=True)
 
     def test_rotation_and_recovery_use_isolated_prefixes_and_frozen_operator(self):
         self.campaign(suite="managed-foca-recovery")

@@ -12,8 +12,8 @@ use super::{
 use crate::{
     asyncrt::{self, mono_ms, sleep, ExecutionDomain, TaskHandle},
     raft::fleet_catalog::{
-        FleetCatalog, FleetCatalogError, FleetRequestIdentity, FleetServiceJournal,
-        FleetServiceRegistration,
+        FleetCatalog, FleetCatalogError, FleetRequestIdentity, FleetServiceAvailability,
+        FleetServiceJournal, FleetServiceRegistration,
     },
 };
 use anyhow::{ensure, Context, Result};
@@ -354,10 +354,16 @@ impl Prepared {
                 tasks.push((shutdown, task));
                 if index < reservations.len() {
                     let live = catalog
-                        .resolve_service(peer.node, TIMEOUT)
+                        .service_status(peer.node, TIMEOUT)
                         .await?
                         .context("live registration")?;
-                    ensure!(live.boot == peer.boot && live.process == peer.process);
+                    ensure!(
+                        live.endpoint.boot == peer.boot && live.endpoint.process == peer.process
+                    );
+                    ensure!(matches!(
+                        live.availability,
+                        FleetServiceAvailability::Live { .. }
+                    ));
                 }
                 monitors.push(monitor);
                 expected.push(peer);
@@ -383,9 +389,30 @@ impl Prepared {
                 reservations.len(),
                 mono_ms() - start
             );
+            let registered = expected[..reservations.len()].to_vec();
             application
                 .during(expected[0], exercise(monitors, expected))
-                .await
+                .await?;
+            let mut minimum = u64::MAX;
+            for peer in &registered {
+                let status = catalog
+                    .service_status(peer.node, TIMEOUT)
+                    .await?
+                    .context("missing service after repair")?;
+                ensure!(
+                    status.endpoint.boot == peer.boot && status.endpoint.process == peer.process
+                );
+                let FleetServiceAvailability::Live { sequence, .. } = status.availability else {
+                    anyhow::bail!("unavailable listener after repair")
+                };
+                minimum = minimum.min(sequence);
+            }
+            ensure!(minimum > 1, "no confirmed renewal during repair");
+            eprintln!(
+                "verified {} current service heartbeats after repair, minimum sequence {minimum}",
+                registered.len()
+            );
+            Ok::<_, anyhow::Error>(())
         }
         .await;
         // Shut down externally managed listeners together. Serialize actual

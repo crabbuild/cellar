@@ -124,8 +124,8 @@ impl FleetServiceApplication {
                 Some(result) = opening.next(), if !opening.is_empty() => {
                     // A malformed, denied or stalled connection only loses
                     // its own slot. Never take down discovery or other calls.
-                    if let Ok(Ok(Some((stream,permit)))) = result {
-                        if *stop.borrow() || stop.has_changed().is_err() || !self.available() {
+                    if let Ok(Ok(Some((stream,permit,deadline)))) = result {
+                        if *stop.borrow() || stop.has_changed().is_err() || !self.available() || asyncrt::mono_ms() >= deadline {
                             continue;
                         }
                         let work = (self.handler)(stream);
@@ -152,7 +152,7 @@ impl FleetServiceApplication {
         catalog: &FleetCatalog,
         endpoint: &FleetServiceEndpoint,
         end: u64,
-    ) -> anyhow::Result<Option<(Stream, OwnedSemaphorePermit)>> {
+    ) -> anyhow::Result<Option<(Stream, OwnedSemaphorePermit, u64)>> {
         tcp.set_nodelay(true)?;
         let mut stream = TlsAcceptor::from(self.tls.server.clone())
             .accept(tcp)
@@ -185,10 +185,14 @@ impl FleetServiceApplication {
         // Never trust just the poller's cached cut. This independent turn
         // cannot contend with the listener's catalog turn or renew its trust.
         let reader = catalog.owned_client(catalog.service_domain());
-        let current = reader.resolve_service(endpoint.node, LIMIT).await?;
-        if !current.as_ref().is_some_and(|row| successor(endpoint, row)) {
+        let current = reader.service_status(endpoint.node, LIMIT).await?;
+        let Some(current) = current.filter(|row| successor(endpoint, &row.endpoint)) else {
             return reject(stream, DENIED).await;
-        }
+        };
+        let Some(deadline) = current.deadline.filter(|&d| d > asyncrt::mono_ms()) else {
+            return reject(stream, EXPIRED).await;
+        };
+        let end = end.min(deadline);
         if !self.available() {
             return reject(stream, UNREADY).await;
         }
@@ -196,14 +200,14 @@ impl FleetServiceApplication {
         stream.write_u8(ADMIT).await?;
         stream.flush().await?;
         ensure!(asyncrt::mono_ms() < end, "service handshake expired");
-        Ok(Some((stream, permit)))
+        Ok(Some((stream, permit, end)))
     }
 }
 
 async fn reject(
     mut stream: Stream,
     status: u8,
-) -> anyhow::Result<Option<(Stream, OwnedSemaphorePermit)>> {
+) -> anyhow::Result<Option<(Stream, OwnedSemaphorePermit, u64)>> {
     stream.write_u8(status).await?;
     stream.shutdown().await?;
     Ok(None)

@@ -6,8 +6,9 @@ Purpose: Register workloads automatically and connect callers to verified servic
 
 Status: **Proposed** · [Fleet durability](fleet-durability.md) · [Managed Foca](multi-raft/gossip-discovery.md) · [Service listeners](multi-raft/service-listeners.md)
 
-A managed catalog can publish a service and verify an application
-connection by node ID. Ordinary Fleet reads node leases independently.
+A managed catalog can publish a service, track listener
+[availability](multi-raft/service-listeners.md#check-availability-after-a-crash)
+and verify an application connection by node ID. Ordinary Fleet reads node leases independently.
 This proposal gives both paths a shared resolver and embeds Foca in
 the host. Each durability mode retains its own authority.
 
@@ -208,8 +209,8 @@ during movement and refuse unsafe transitions after loss of quorum.
 The [current catalog](multi-raft/discovery-scale.md) allows 1,024 managed
 slots and 512 service-only publications per partition. Partition count is
 fixed at creation. Listeners still read the managed roster. Service bindings
-survive a crash until withdrawn or replaced. Shared publication writes
-can contend with storage control.
+survive a crash until withdrawn or replaced. Listener heartbeats expire
+independently. Shared publication writes can contend with storage control.
 
 Expose registered, ready, gossip-visible, storage-eligible and voting states
 separately. Report the last failed check, evidence age and fallback reason.

@@ -1,7 +1,7 @@
 // Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use super::*;
-use crate::raft::fleet_catalog::FleetCatalogError;
+use crate::raft::fleet_catalog::{FleetCatalogError, FleetServiceStatus};
 use cellule_logic::consensus::NodeId;
 use rand::RngCore;
 use rustls::pki_types::ServerName;
@@ -27,6 +27,7 @@ pub enum FleetServiceDialError {
     Deadline,
     NotFound,
     NotReady,
+    Expired,
     Superseded,
     Unauthorized,
     IncompatibleProtocol,
@@ -132,10 +133,11 @@ impl FleetServiceResolver {
         catalog: &FleetCatalog,
         timeout: Duration,
     ) -> Result<FleetServiceConnection, Error> {
-        let target = catalog
-            .resolve_service(self.node, timeout)
+        let first = catalog
+            .service_status(self.node, timeout)
             .await?
             .ok_or(Error::NotFound)?;
+        let target = &first.endpoint;
         let pin = target
             .application_certificate
             .ok_or(Error::IncompatibleProtocol)?;
@@ -145,6 +147,7 @@ impl FleetServiceResolver {
         {
             return Err(Error::Unauthorized);
         }
+        let initial_deadline = live_until(&first)?;
         let name =
             ServerName::try_from(target.server_name.clone()).map_err(|_| Error::Unauthorized)?;
         let tcp = TcpStream::connect(target.address).await?;
@@ -162,7 +165,7 @@ impl FleetServiceResolver {
         check_status(stream.read_u8().await?, READY)?;
         let mut response = [0; 146];
         stream.read_exact(&mut response).await?;
-        let expected = proof(&target, challenge, self.protocol.get());
+        let expected = proof(target, challenge, self.protocol.get());
         if response[..144] != expected[..144] {
             return Err(Error::Unauthorized);
         }
@@ -171,17 +174,36 @@ impl FleetServiceResolver {
         }
         // Never hand a dial back to the application based on the pre-dial
         // cut alone. This also catches withdrawal, denial and address reuse.
-        let endpoint = catalog
-            .resolve_service(self.node, timeout)
+        let current = catalog
+            .service_status(self.node, timeout)
             .await?
             .ok_or(Error::Superseded)?;
-        if !successor(&target, &endpoint) {
+        if !successor(target, &current.endpoint) {
             return Err(Error::Superseded);
+        }
+        let deadline = initial_deadline.min(live_until(&current)?);
+        if asyncrt::mono_ms() >= deadline {
+            return Err(Error::Expired);
         }
         stream.write_u8(START).await?;
         stream.flush().await?;
         check_status(stream.read_u8().await?, ADMIT)?;
-        Ok(FleetServiceConnection { endpoint, stream })
+        if asyncrt::mono_ms() >= deadline {
+            return Err(Error::Expired);
+        }
+        Ok(FleetServiceConnection {
+            endpoint: current.endpoint,
+            stream,
+        })
+    }
+}
+
+fn live_until(status: &FleetServiceStatus) -> Result<u64, Error> {
+    use crate::raft::fleet_catalog::FleetServiceAvailability;
+    match status.availability {
+        FleetServiceAvailability::Unconfirmed => Err(Error::NotReady),
+        FleetServiceAvailability::Expired => Err(Error::Expired),
+        FleetServiceAvailability::Live { .. } => status.deadline.ok_or(Error::Expired),
     }
 }
 
@@ -191,6 +213,7 @@ fn check_status(status: u8, expected: u8) -> Result<(), Error> {
         UNREADY => Err(Error::NotReady),
         BUSY => Err(Error::Overloaded),
         DENIED => Err(Error::Superseded),
+        EXPIRED => Err(Error::Expired),
         _ => Err(Error::IncompatibleProtocol),
     }
 }

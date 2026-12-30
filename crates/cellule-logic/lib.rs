@@ -46,6 +46,7 @@ pub mod rebalance;
 pub mod restore;
 pub mod routing;
 pub mod schedule;
+pub mod service_availability;
 pub mod sqlite;
 pub mod subscription_lifecycle;
 pub mod sweep;

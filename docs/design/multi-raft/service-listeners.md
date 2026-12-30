@@ -155,9 +155,37 @@ change alone preserves an assignment. The client needs no gossip listener.
 
 For other application protocols, `catalog.resolve_service(node, timeout)`
 returns metadata for one revision. Authenticate the application and
-readiness separately. Treat `owner.next_refresh()` as a hint. A published
-boot can outlive a crash until recovery or external action. There is no
-service lease or automatic expiry.
+readiness separately. Treat `owner.next_refresh()` as a hint.
+
+## Check availability after a crash
+
+Read `catalog.service_status(node, timeout)`. It checks a
+[heartbeat](../../../crates/cellule/durability/raft/fleet_catalog/service_availability.rs)
+against the current publication and denials. Absence means no publication.
+Read errors leave availability unknown.
+
+| State | Meaning |
+| --- | --- |
+| `Unconfirmed` | No heartbeat for this boot and process. Includes externally managed listeners attached with `new` |
+| `Live` | The listener confirmed a sequence in the current window. Check application readiness on the authenticated connection |
+| `Expired` | The window closed or the timing checks failed. Refuse new assignments and recover with a fresh boot |
+
+Listener-owned registration confirms the first heartbeat before serving.
+Renew every four to six seconds within a 15-second lifetime, including
+during Foca rejoin. A lost response requires read-back of the same body.
+An unconfirmed renewal cannot extend the local deadline. The listener
+stops and attempts withdrawal if its deadline passes.
+
+- Monitor each host's offset from the store clock. The guarantee requires
+  at most 500 ms of offset, consistent reads and a commit timestamp
+  truncated by at most one second. The [clock checks](../../../crates/cellule-logic/service_availability.rs)
+  charge read time and reject potentially late commits.
+- Budget one conditional object per service node and incarnation. Each
+  renewal reads authority, writes that object and checks its receipt.
+  It leaves the fleet head unchanged. Never delete or restore a heartbeat
+  independently.
+- Expiry preserves the publication and partition slot until recovery or
+  explicit withdrawal. Identity claims survive both. Expiry cannot remove a voter.
 
 ## Replace or withdraw a boot
 

@@ -98,6 +98,7 @@ python3 tools/multi-raft/cell_groups.py --suite archive \
 | `javascript-*`, `python-*` | The same through the language adapters |
 | `native-docker*`, `controller-provider`, `provider-journals` | Containers that belong to cells in a group |
 | `managed-foca-recovery` | Rotate a live voter certificate, inspect peers, resume two original voters under a hold and verify repair against RustFS |
+| `foca-availability` | Reconcile lost service heartbeats and deliver delayed writes after expiry and replacement on RustFS |
 | `managed-foca-disaster` | Restore stable histories under an existing evacuation and verify fence receipts from a cold process against RustFS |
 | `managed-*` | Placement, split, merge, repair and retirement in a managed fleet |
 | `cg13-recovery`, `managed-disaster-*`, `filesystem-disaster`, `cg15-reclaim` | Recovery after every voter is lost, and reclamation of old objects |
@@ -113,8 +114,6 @@ python3 tools/multi-raft/discovery_scale.py
 promtool test rules tools/multi-raft/discovery.rules.test.yml
 ```
 
-The runner covers these scenarios.
-
 - Placement and single-host loss across 8,192 groups, plus batch scheduling
   for 24,576 voter slots. A split rechecks two groups on local and remote
   voters. Removal latency still needs measurement on a live fleet.
@@ -122,8 +121,8 @@ The runner covers these scenarios.
   identities. These are local index tests, without sockets or fleet admission.
 - Race two provisioners, reconcile retries and test stale cancellation,
   first-boot engine conflicts and promotion into a live TLS discovery pair.
-- Exercise automatic service registration, lost replies, revocation, targeted
-  lookup, replacement and shutdown. Run two RF3 groups with 24 services.
+- Exercise registration, lost replies, revocation, lookup, shutdown and late
+  heartbeats after expiry or replacement. Run two RF3 groups with 24 services.
   Require the failure detector to inspect only managed hosts.
 - Verify the catalog pin and compute assignments for 50,000 proposed IDs.
   Run 16 live owners across three partitions. Reject an authenticated
@@ -162,9 +161,9 @@ Live trials run last to avoid exhausting ports.
 
 ### Mixed fleets on loopback
 
-Compare 1,024 services and 16 managed owners with one or all services
-registering serially with local journals. Verify application calls across
-same-address restart, renewal and two RF3 repairs. Check retained reservations.
+Compare 1,024 services and 16 managed owners with one or all services registering
+serially with local journals. Verify calls across same-address restart and two RF3
+repairs, renewed heartbeats for every listener-owned boot and retained reservations.
 Time launch, convergence and withdrawals. Use `--loopback` for catalog stress and 2,049 listeners.
 
 Use `--extended-loopback` on a dedicated host for 10,000 service listeners

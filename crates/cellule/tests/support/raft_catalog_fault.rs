@@ -363,6 +363,10 @@ pub struct Store {
     pub fail_fleet_before: AtomicBool,
     pub fail_fleet_after: AtomicBool,
     pub fail_fleet_confirmation: AtomicBool,
+    // Take ownership of an entered heartbeat so a test can deliver the real
+    // conditional write after the publishing process has been cancelled.
+    pub capture_heartbeat: AtomicBool,
+    pub pending_heartbeat: std::sync::Mutex<Option<(Path, PutPayload, PutOptions)>>,
     pub fail_recovery_record_confirmation: AtomicBool,
     fail_recovery_record_read: AtomicBool,
     pub fail_fleet_read: AtomicBool,
@@ -594,6 +598,12 @@ impl ObjectStore for Store {
         payload: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
+        if path.as_ref().contains("/fleet/availability/")
+            && self.capture_heartbeat.swap(false, Ordering::AcqRel)
+        {
+            *self.pending_heartbeat.lock().unwrap() = Some((path.clone(), payload, options));
+            return std::future::pending().await;
+        }
         if path.as_ref().contains("/fleet/objects/") {
             if let Ok(gate) = FLEET_PAGE_WRITES.try_with(Clone::clone) {
                 gate.wait().await;

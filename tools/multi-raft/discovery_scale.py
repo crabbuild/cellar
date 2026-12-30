@@ -11,6 +11,10 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 PLACEMENT = ("balance_thousand_nodes_and_verify_each_single_loss",)
+AVAILABILITY = (
+    "service_availability::tests::validity_charges_read_latency_and_refuses_skew_and_overflow",
+    "service_availability::tests::delayed_renewal_cannot_revive_the_predecessor",
+)
 PARTITION_POLICY = (
     "discovery_partitions_are_pinned_and_independent_of_enrollment_order",
     "reservation_and_promotion_reconcile_lost_root_responses",
@@ -29,6 +33,9 @@ PARTITION_POLICY = (
     "service_registration::application::slow_verification_spares_capacity_and_rechecks_readiness",
     "service_registration::application::replacement_during_final_read_fences_an_authenticated_dial",
     "service_registration::application::denial_and_dial_timeout_do_not_admit_work",
+    "service_registration::application::lost_heartbeat_reply_recovers_without_a_catalog_revision",
+    "service_registration::application::crashed_service_expires_and_a_late_commit_cannot_revive_it",
+    "service_registration::application::replacement_rejects_the_interrupted_process_heartbeat",
     "service_registration::restart_retires_unconfirmed_boot_and_resumes_interrupted_cleanup",
     "service_registration::restart_fences_a_late_replacement_without_removing_the_predecessor",
     "service_registration::restart_rechecks_the_receipt_when_publication_beats_the_fence",
@@ -190,6 +197,7 @@ def main():
     args = parser.parse_args()
     library = ("cellule", "--lib")
     run(("cellule-logic", "--test", "raft_fleet_topology"), PLACEMENT)
+    run(("cellule-logic", "--lib"), AVAILABILITY)
     run(("cellule", "--test", "native_raft_fleet_catalog"), PARTITION_POLICY)
     run(library, LIBRARY)
     run(library, SCALE, ignored=True)

@@ -4,8 +4,8 @@
 //! channel. Only the caller's catalog read is delayed in the race tests.
 use super::*;
 use cellule::raft::hosting::{
-    FleetServiceApplication, FleetServiceConnection, FleetServiceCredentials,
-    FleetServiceDialError as DialError, FleetServiceResolver,
+    FleetServiceApplication, FleetServiceAvailability as Availability, FleetServiceConnection,
+    FleetServiceCredentials, FleetServiceDialError as DialError, FleetServiceResolver,
 };
 use std::{num::NonZeroU16, sync::atomic::AtomicUsize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -197,6 +197,201 @@ async fn enter(f: &Fixture, gate: &fault::RegistryGate) -> Result<()> {
     f.domain
         .run(asyncrt::timeout(TIMEOUT, gate.entered.notified()))
         .await??;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_heartbeat_reply_recovers_without_a_catalog_revision() -> Result<()> {
+    lost_reply(Fixture::new().await?).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires explicit owned RustFS endpoint, bucket and isolated prefix"]
+async fn rustfs_lost_heartbeat_reply_recovers_without_a_catalog_revision() -> Result<()> {
+    let store = fault::Store::around(rustfs::outage_store("service-heartbeat", false)?);
+    lost_reply(Fixture::with_store(store).await?).await
+}
+
+async fn lost_reply(f: Fixture) -> Result<()> {
+    let live = serve(&f, TIMEOUT).await?;
+    let node = live.reg.reservation.spec.node;
+    let initial = f.catalog.service_status(node, TIMEOUT).await?.unwrap();
+    ensure!(matches!(
+        initial.availability,
+        Availability::Live { sequence: 1, .. }
+    ));
+    // This listener is the only writer. Drop a successful response and the
+    // first subsequent read. Confirmation must use the exact sequence.
+    f.store.fail_confirmation.store(true, Ordering::Release);
+    wait(&f, || {
+        Ok(!f.store.fail_confirmation.load(Ordering::Acquire)
+            && !f.store.fail_read.load(Ordering::Acquire))
+    })
+    .await?;
+    let renewed = f.catalog.service_status(node, TIMEOUT).await?.unwrap();
+    ensure!(renewed.endpoint == initial.endpoint);
+    ensure!(matches!(
+        renewed.availability,
+        Availability::Live { sequence: 2, .. }
+    ));
+    // A third sequence proves the publisher obtained the second receipt.
+    f.domain
+        .run(asyncrt::timeout(Duration::from_secs(10), async {
+            loop {
+                let next = f.catalog.service_status(node, TIMEOUT).await?.unwrap();
+                ensure!(next.endpoint == initial.endpoint);
+                if matches!(next.availability, Availability::Live { sequence: 3, .. }) {
+                    break Ok::<_, anyhow::Error>(());
+                }
+                asyncrt::sleep(Duration::from_millis(50)).await;
+            }
+        }))
+        .await???;
+    live.ready.send_replace(true);
+    let mut session = live.resolver.connect(TIMEOUT).await?;
+    ensure!(session.stream.read_u8().await? == 17);
+    drop(session);
+    live.stop.send_replace(true);
+    live.task.await??;
+    ensure!(f.catalog.service_status(node, TIMEOUT).await?.is_none());
+    f.close().await;
+    Ok(())
+}
+
+async fn crash_during_heartbeat(f: &Fixture, live: &mut Live) -> Result<u64> {
+    let node = live.reg.reservation.spec.node;
+    let status = f.catalog.service_status(node, TIMEOUT).await?.unwrap();
+    let Availability::Live {
+        sequence: 1,
+        expires_at_ms,
+    } = status.availability
+    else {
+        anyhow::bail!("unconfirmed first heartbeat")
+    };
+    f.store.capture_heartbeat.store(true, Ordering::Release);
+    wait(f, || {
+        Ok(f.store.pending_heartbeat.lock().unwrap().is_some())
+    })
+    .await?;
+    live.task.abort();
+    ensure!((&mut live.task)
+        .await
+        .unwrap_err()
+        .message
+        .contains("cancel"));
+    ensure!(
+        f.catalog
+            .service_status(node, TIMEOUT)
+            .await?
+            .unwrap()
+            .availability
+            == status.availability
+    );
+    Ok(expires_at_ms)
+}
+
+async fn deliver(f: &Fixture) -> object_store::Result<object_store::PutResult> {
+    let (path, payload, options) = f.store.pending_heartbeat.lock().unwrap().take().unwrap();
+    f.store.put_opts(&path, payload, options).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crashed_service_expires_and_a_late_commit_cannot_revive_it() -> Result<()> {
+    late_commit(Fixture::new().await?).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires explicit owned RustFS endpoint, bucket and isolated prefix"]
+async fn rustfs_crashed_service_expires_and_a_late_commit_cannot_revive_it() -> Result<()> {
+    let store = fault::Store::around(rustfs::outage_store("service-heartbeat", false)?);
+    late_commit(Fixture::with_store(store).await?).await
+}
+
+async fn late_commit(f: Fixture) -> Result<()> {
+    let mut live = serve(&f, TIMEOUT).await?;
+    let node = live.reg.reservation.spec.node;
+    let expiry = crash_during_heartbeat(&f, &mut live).await?;
+    let first = f.catalog.resolve_service(node, TIMEOUT).await?.unwrap();
+    f.domain
+        .run(async {
+            let wait = (expiry + 100).saturating_sub(asyncrt::wall_ms() as u64);
+            asyncrt::sleep(Duration::from_millis(wait)).await;
+        })
+        .await?;
+    for late in [false, true] {
+        if late {
+            // The captured CAS actually commits, while its proposed new
+            // expiry is still in the future. Last-Modified fences it.
+            deliver(&f).await?;
+        }
+        let status = f.catalog.service_status(node, TIMEOUT).await?.unwrap();
+        ensure!(status.endpoint == first && status.availability == Availability::Expired);
+        ensure!(matches!(
+            live.resolver.connect(TIMEOUT).await,
+            Err(DialError::Expired)
+        ));
+    }
+    let journal = FleetServiceJournal::open(&f.catalog, node, live._root.path().to_owned()).await?;
+    ensure!(f.catalog.service_status(node, TIMEOUT).await?.is_none());
+    let cut = f.catalog.read(TIMEOUT).await?;
+    ensure!(f.catalog.node_reservation(&cut, node, TIMEOUT).await? == Some(live.reg.reservation));
+    drop(journal);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replacement_rejects_the_interrupted_process_heartbeat() -> Result<()> {
+    late_predecessor(Fixture::new().await?).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires explicit owned RustFS endpoint, bucket and isolated prefix"]
+async fn rustfs_replacement_rejects_the_interrupted_process_heartbeat() -> Result<()> {
+    let store = fault::Store::around(rustfs::outage_store("service-heartbeat", false)?);
+    late_predecessor(Fixture::with_store(store).await?).await
+}
+
+async fn late_predecessor(f: Fixture) -> Result<()> {
+    let mut live = serve(&f, TIMEOUT).await?;
+    let node = live.reg.reservation.spec.node;
+    crash_during_heartbeat(&f, &mut live).await?;
+    let old = f.catalog.resolve_service(node, TIMEOUT).await?.unwrap();
+    live.reg.replaces = Some(old.boot);
+    live.reg.process = ProcessGeneration::new([11; 16])?;
+    let socket = TcpListener::bind("127.0.0.1:0").await?;
+    let next = Arc::new(FleetDiscoveryListener::for_registration(
+        &f.catalog,
+        request(3, old.revision),
+        live.reg.clone(),
+        options(&socket, "localhost")?,
+    )?);
+    let owner = next.clone();
+    let (end, stop) = watch::channel(false);
+    let task = f
+        .domain
+        .spawn(async move { owner.run_bound(socket, stop).await })?;
+    wait(&f, || {
+        Ok(next.page(None, 1)?.is_some_and(|page| page.fresh))
+    })
+    .await?;
+    ensure!(matches!(
+        deliver(&f).await,
+        Err(object_store::Error::Precondition { .. })
+    ));
+    drop(FleetServiceJournal::open(&f.catalog, node, live._root.path().to_owned()).await?);
+    let replacement = f.catalog.service_status(node, TIMEOUT).await?.unwrap();
+    ensure!(
+        replacement.endpoint.process == live.reg.process && replacement.endpoint.boot != old.boot
+    );
+    ensure!(matches!(
+        replacement.availability,
+        Availability::Live { sequence: 1, .. }
+    ));
+    end.send_replace(true);
+    task.await??;
+    ensure!(f.catalog.service_status(node, TIMEOUT).await?.is_none());
+    f.close().await;
     Ok(())
 }
 

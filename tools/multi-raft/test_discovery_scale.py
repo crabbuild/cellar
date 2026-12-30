@@ -41,6 +41,9 @@ class DiscoveryScaleTests(unittest.TestCase):
             "service_registration::application::slow_verification_spares_capacity_and_rechecks_readiness",
             "service_registration::application::replacement_during_final_read_fences_an_authenticated_dial",
             "service_registration::application::denial_and_dial_timeout_do_not_admit_work",
+            "service_registration::application::lost_heartbeat_reply_recovers_without_a_catalog_revision",
+            "service_registration::application::crashed_service_expires_and_a_late_commit_cannot_revive_it",
+            "service_registration::application::replacement_rejects_the_interrupted_process_heartbeat",
             "service_registration::restart_retires_unconfirmed_boot_and_resumes_interrupted_cleanup",
             "service_registration::restart_fences_a_late_replacement_without_removing_the_predecessor",
             "service_registration::restart_rechecks_the_receipt_when_publication_beats_the_fence",
@@ -88,7 +91,7 @@ class DiscoveryScaleTests(unittest.TestCase):
             with patch("sys.argv", args), patch("subprocess.run", side_effect=cargo) as run, \
                     contextlib.redirect_stdout(io.StringIO()):
                 scale.main()
-            groups = [scale.PLACEMENT, scale.PARTITION_POLICY, scale.LIBRARY, scale.SCALE, scale.MANAGED,
+            groups = [scale.PLACEMENT, scale.AVAILABILITY, scale.PARTITION_POLICY, scale.LIBRARY, scale.SCALE, scale.MANAGED,
                       scale.TRANSITIONS, scale.DISASTER]
             if set(flags) & {"--reservations", "--loopback", "--extended-loopback"}:
                 groups.extend((scale.RESERVATIONS, scale.SERVICE_BINDINGS))

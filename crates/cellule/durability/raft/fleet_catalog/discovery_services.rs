@@ -172,38 +172,43 @@ impl FleetCatalog {
     }
 
     /// Read the current head and the requested service by key, even when no
-    /// gossip listener is running. A revoked binding is unavailable.
+    /// gossip listener is running. A revoked binding is unavailable. Publication
+    /// metadata survives a crash. Use service_status to also check liveness.
     pub async fn resolve_service(
         &self,
         id: NodeId,
         timeout: Duration,
     ) -> Result<Option<FleetServiceEndpoint>> {
-        self.run(timeout, async {
-            let cut = self.inner.current().await?;
-            let Some(row) = self.service_at(&cut, id).await? else {
-                return Ok(None);
-            };
-            cut.require_discovery_boot(Some(row.ad)).await?;
-            if let Some(pin) = row.application_certificate {
-                cut.require_allowed_leaf(pin).await?;
-            }
-            Ok(Some(FleetServiceEndpoint {
-                catalog: self.catalog_id()?,
-                revision: cut.revision(),
-                partition: cut.discovery_partition(id),
-                node: id,
-                boot: ProposalId::new(row.boot)
-                    .map_err(|_| FleetCatalogError::Corrupt("service boot"))?,
-                process: ProcessGeneration::new(row.process)
-                    .map_err(|_| FleetCatalogError::Corrupt("service process"))?,
-                address: row.address,
-                server_name: row.server_name,
-                capability_digest: row.capability_digest,
-                discovery_certificate: row.ad.certificate,
-                application_certificate: row.application_certificate,
-            }))
-        })
-        .await
+        self.run(timeout, self.service_endpoint(id)).await
+    }
+
+    pub(super) async fn service_endpoint(
+        &self,
+        id: NodeId,
+    ) -> Result<Option<FleetServiceEndpoint>> {
+        let cut = self.inner.current().await?;
+        let Some(row) = self.service_at(&cut, id).await? else {
+            return Ok(None);
+        };
+        cut.require_discovery_boot(Some(row.ad)).await?;
+        if let Some(pin) = row.application_certificate {
+            cut.require_allowed_leaf(pin).await?;
+        }
+        Ok(Some(FleetServiceEndpoint {
+            catalog: self.catalog_id()?,
+            revision: cut.revision(),
+            partition: cut.discovery_partition(id),
+            node: id,
+            boot: ProposalId::new(row.boot)
+                .map_err(|_| FleetCatalogError::Corrupt("service boot"))?,
+            process: ProcessGeneration::new(row.process)
+                .map_err(|_| FleetCatalogError::Corrupt("service process"))?,
+            address: row.address,
+            server_name: row.server_name,
+            capability_digest: row.capability_digest,
+            discovery_certificate: row.ad.certificate,
+            application_certificate: row.application_certificate,
+        }))
     }
 
     pub(crate) async fn project_services(

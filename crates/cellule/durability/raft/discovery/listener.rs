@@ -233,11 +233,11 @@ impl FleetDiscoveryListener {
             .lock()
             .take()
             .ok_or_else(|| anyhow::anyhow!("listener already used"))?;
-        let result = self
-            .catalog
-            .service_domain()
-            .run(self.run_owned(startup, bound, stop))
-            .await?;
+        // Keep the nested gossip, heartbeat and application futures out of
+        // the caller's spawn type. Dropping this future still drops all work.
+        let run: futures_util::future::BoxFuture<'_, anyhow::Result<()>> =
+            Box::pin(self.run_owned(startup, bound, stop));
+        let result = self.catalog.service_domain().run(run).await?;
         self.monitor.phase("stopped");
         self.hints.lock().clear();
         result
@@ -322,6 +322,15 @@ impl FleetDiscoveryListener {
         asyncrt::timeout(READ, options.preflight(name))
             .await
             .map_err(|_| anyhow::anyhow!("discovery TLS preflight timed out"))??;
+        let heartbeat = if self.registration.is_some() {
+            Some(
+                self.catalog
+                    .start_heartbeat(self.local, self.boot, self.process)
+                    .await?,
+            )
+        } else {
+            None
+        };
         // Catalog reads and TLS preflight can consume the entire trust
         // window under load. Re-read authority before starting any traffic.
         // The old cut remains the rollback fence, never a source of freshness.
@@ -400,6 +409,18 @@ impl FleetDiscoveryListener {
                 tx.send_replace((checked, cut));
                 renewals.push_back(asyncrt::mono_ms());
                 self.monitor.renewed(cause);
+            }
+        };
+        // Availability continues across a gossip rejoin, including backoff.
+        // A failed heartbeat stops the listener. Stop drops the heartbeat
+        // before draining handlers and withdrawing the exact boot.
+        let gossip = async {
+            match heartbeat {
+                Some(lease) => asyncrt::select! {
+                    result = gossip => result,
+                    result = lease.maintain() => result,
+                },
+                None => gossip.await,
             }
         };
         match application {

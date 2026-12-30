@@ -25,6 +25,7 @@ const BUSY: u8 = 3;
 const START: u8 = 4;
 const ADMIT: u8 = 5;
 const DENIED: u8 = 6;
+const EXPIRED: u8 = 7;
 
 /// Dedicated TLS 1.3 credentials. The provisioner selects the authorized
 /// peer CAs for this service. Use distinct leaves for each server boot,

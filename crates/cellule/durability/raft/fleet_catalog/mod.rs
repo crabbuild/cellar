@@ -12,6 +12,8 @@ mod capacity;
 mod deadline;
 mod discovery_index;
 mod discovery_services;
+mod service_availability;
+pub use service_availability::{FleetServiceAvailability, FleetServiceStatus};
 mod service_journal;
 mod service_lifecycle;
 pub(crate) use discovery_services::{Binding as ServiceBinding, ServicePartition};
