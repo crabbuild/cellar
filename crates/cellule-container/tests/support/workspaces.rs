@@ -118,12 +118,13 @@ impl Cell for Fixture {
                     };
                     // Every fresh SMP boot should use the same RCU setting.
                     // A guest override must survive the first checkpoint.
+                    let restored_rcu = r#"test "$(cat /sys/module/rcutree/parameters/jiffies_till_first_fqs)" = 1"#;
                     let rcu = if step == "smp-start" {
                         r#"f=/sys/module/rcutree/parameters/jiffies_till_first_fqs
                                test "$(cat "$f")" = 0
                                echo 1 > "$f""#
                     } else {
-                        r#"test "$(cat /sys/module/rcutree/parameters/jiffies_till_first_fqs)" = 1"#
+                        restored_rcu
                     };
                     let script = format!(
                         "{prefix}\n{rcu}\ncat /sys/devices/system/cpu/online; grep -c ^processor /proc/cpuinfo"
@@ -159,8 +160,9 @@ impl Cell for Fixture {
                         ensure!(provider.active_guests() == 0);
                         let mut child = provider.workspace(&context, "smp-child").await?;
                         ensure!(child.generation() == generation);
-                        let check =
-                            format!("{rcu}\ncat /tmp/owner; cat /sys/devices/system/cpu/online");
+                        let check = format!(
+                            "{restored_rcu}\ncat /tmp/owner; cat /sys/devices/system/cpu/online"
+                        );
                         let reopened = command(&mut child, &context, &check).await?;
                         ensure!(reopened == format!("child\n0-{}\n", count - 1).as_bytes());
                         ensure!(child.generation() == generation + 1);
