@@ -30,10 +30,8 @@ stateDiagram-v2
     Fenced --> [*]
 ```
 
-For example, peers remember C at boot 7, process P, generation 4 as down.
-The same authorized process obtains generation 5. The group still uses the
-same replica identity, disk, process and log. A delayed generation 4 message
-cannot undo the change. A new boot 8 supersedes both generations.
+Peers remember C at boot 7, process P, generation 4 as down. P obtains generation 5 with the same replica, disk and log.
+Delayed messages cannot undo this change. Boot 8 supersedes both generations.
 
 1. Initialize generation 1 with the exact boot. Store the generation in a
    separate discovery index covered by the catalog head. Include the boot ID,
@@ -224,13 +222,14 @@ before adopting another transport. Keep targeted-only mode during investigation.
 ## Operator response
 
 Scrape `/api/v1/fleets/{fleet}/raft/discovery/metrics` on each observer with
-a `MetadataRead` grant. Use the job name `cellule-raft-discovery`, a 15-second
-interval and deployment labels for fleet and zone. Keep each target pinned
-to one observer so its counters have a single source.
+a `MetadataRead` grant. Use job `cellule-raft-discovery`, a 15-second interval and labels `fleet` and `zone`.
+Pin each target to one observer. Add a `cluster` label wherever fleets can share a name.
 
 - The [alerts](../../../tools/multi-raft/discovery.rules.yml) warn after three automatic renewals in ten minutes. Check `last_renewal`. Rotations and resumes consume slots but do not increase `automatic_renewals`.
 - `CelluleDiscoveryTransportPressure` warns after two minutes of local backoff with incomplete coverage. Check `backoff_reason` and compare `feed_requests`, `renewal_samples` (extra requests) and `feed_replies` (accepted replies).
-- Compare increases in `missing_requests` and `missing_failures` during staggered recovery. Failures already count toward outbound totals. `missing_deferred` counts turns that opened no connection.
+- Compare `fleet:cellule_raft_discovery_retry_targets:count` with the expected observer inventory. Removed targets disappear from that count. An empty `fleet` label excludes the target.
+- The five-minute rates require `fleet:cellule_raft_discovery_retry_coverage:ratio` of 1. Every current target must be up with all five counters and enough samples. Missing rates mean unknown traffic. Check trust and quorum independently.
+- Compare `fleet:cellule_raft_discovery_outbound_failures:rate5m` with `fleet:cellule_raft_discovery_missing_failures:rate5m` during staggered recovery. The latter is a subset. Under the same prefix, `missing_requests:rate5m` counts admitted dials per second and `missing_deferred:rate5m` counts turns that opened no connection.
 - `CelluleDiscoveryCoverageGap` warns after three minutes of incomplete coverage despite accepted inbound traffic within 30 seconds. Compare generations and verify endpoints directly.
 - `targeted_only` suppresses coverage and exchange warnings. Stale trust and denied leaves still alert. Test with `promtool test rules tools/multi-raft/discovery.rules.test.yml`.
 

@@ -82,6 +82,56 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: Check lagging boots, renewal limits and active disruptions before retiring roots.
+  # Use only current scrape targets. A removed target can still have
+  # samples in the rate window. Keep every rate on the same observer set.
+  - name: cellule-raft-discovery-retries
+    interval: 15s
+    rules:
+      - record: fleet:cellule_raft_discovery_retry_targets:count
+        expr: count by (cluster, fleet) (up{job="cellule-raft-discovery",fleet!=""})
+      - record: fleet:cellule_raft_discovery_retry_coverage:ratio
+        expr: |
+          (
+            count by (cluster, fleet) (
+              (up{job="cellule-raft-discovery",fleet!=""} == 1)
+              and (count without (__name__) (
+                {job="cellule-raft-discovery",__name__=~"cellule_raft_discovery_(outbound_errors|outbound_timeouts|missing_requests|missing_failures|missing_deferred)_total"}
+              ) == 5)
+              and rate(cellule_raft_discovery_outbound_errors_total[5m])
+              and rate(cellule_raft_discovery_outbound_timeouts_total[5m])
+              and rate(cellule_raft_discovery_missing_requests_total[5m])
+              and rate(cellule_raft_discovery_missing_failures_total[5m])
+              and rate(cellule_raft_discovery_missing_deferred_total[5m])
+            )
+            or 0 * fleet:cellule_raft_discovery_retry_targets:count
+          ) / fleet:cellule_raft_discovery_retry_targets:count
+      # Handle process restarts per observer before summing. Missing
+      # failures are already included in the two outbound counters.
+      - record: fleet:cellule_raft_discovery_outbound_failures:rate5m
+        expr: |
+          sum by (cluster, fleet) (
+            (rate(cellule_raft_discovery_outbound_errors_total[5m])
+             + rate(cellule_raft_discovery_outbound_timeouts_total[5m]))
+            and up{job="cellule-raft-discovery",fleet!=""}
+          ) and (fleet:cellule_raft_discovery_retry_coverage:ratio == 1)
+      - record: fleet:cellule_raft_discovery_missing_requests:rate5m
+        expr: |
+          sum by (cluster, fleet) (
+            rate(cellule_raft_discovery_missing_requests_total[5m])
+            and up{job="cellule-raft-discovery",fleet!=""}
+          ) and (fleet:cellule_raft_discovery_retry_coverage:ratio == 1)
+      - record: fleet:cellule_raft_discovery_missing_failures:rate5m
+        expr: |
+          sum by (cluster, fleet) (
+            rate(cellule_raft_discovery_missing_failures_total[5m])
+            and up{job="cellule-raft-discovery",fleet!=""}
+          ) and (fleet:cellule_raft_discovery_retry_coverage:ratio == 1)
+      - record: fleet:cellule_raft_discovery_missing_deferred:rate5m
+        expr: |
+          sum by (cluster, fleet) (
+            rate(cellule_raft_discovery_missing_deferred_total[5m])
+            and up{job="cellule-raft-discovery",fleet!=""}
+          ) and (fleet:cellule_raft_discovery_retry_coverage:ratio == 1)
   - name: cellule-raft-status
     interval: 15s
     rules:

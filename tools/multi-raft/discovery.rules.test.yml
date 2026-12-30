@@ -271,3 +271,104 @@ tests:
       - expr: ALERTS{alertname="CelluleDiscoveryTransportPressure",instance="recovering"}
         eval_time: 3m
         exp_samples: []
+  # One process restarts, then another stops reporting, loses a counter
+  # and leaves the scrape inventory. Its old rate samples must not leak.
+  - interval: 30s
+    input_series:
+      - series: 'up{job="cellule-raft-discovery",cluster="east",fleet="a",instance="one",zone="1"}'
+        values: '1x13'
+      - series: 'cellule_raft_discovery_outbound_errors_total{job="cellule-raft-discovery",cluster="east",fleet="a",instance="one",zone="1"}'
+        values: '100+30x4 30+30x8'
+      - series: 'cellule_raft_discovery_outbound_timeouts_total{job="cellule-raft-discovery",cluster="east",fleet="a",instance="one",zone="1"}'
+        values: '0+30x13'
+      - series: 'cellule_raft_discovery_missing_requests_total{job="cellule-raft-discovery",cluster="east",fleet="a",instance="one",zone="1"}'
+        values: '0+90x13'
+      - series: 'cellule_raft_discovery_missing_failures_total{job="cellule-raft-discovery",cluster="east",fleet="a",instance="one",zone="1"}'
+        values: '0+30x13'
+      - series: 'cellule_raft_discovery_missing_deferred_total{job="cellule-raft-discovery",cluster="east",fleet="a",instance="one",zone="1"}'
+        values: '0+60x13'
+      - series: 'up{job="cellule-raft-discovery",cluster="east",fleet="a",instance="two",zone="2"}'
+        values: '1x10 0 1 stale'
+      - series: 'cellule_raft_discovery_outbound_errors_total{job="cellule-raft-discovery",cluster="east",fleet="a",instance="two",zone="2"}'
+        values: '0+60x13'
+      - series: 'cellule_raft_discovery_outbound_timeouts_total{job="cellule-raft-discovery",cluster="east",fleet="a",instance="two",zone="2"}'
+        values: '0x13'
+      - series: 'cellule_raft_discovery_missing_requests_total{job="cellule-raft-discovery",cluster="east",fleet="a",instance="two",zone="2"}'
+        values: '0+120x13'
+      - series: 'cellule_raft_discovery_missing_failures_total{job="cellule-raft-discovery",cluster="east",fleet="a",instance="two",zone="2"}'
+        values: '0x11 stale'
+      - series: 'cellule_raft_discovery_missing_deferred_total{job="cellule-raft-discovery",cluster="east",fleet="a",instance="two",zone="2"}'
+        values: '0+30x13'
+      - series: 'up{job="cellule-raft-discovery",cluster="west",fleet="a",instance="one"}'
+        values: '0x13'
+      - series: 'up{job="cellule-raft-discovery",cluster="east",instance="unassigned"}'
+        values: '1x13'
+      - series: 'up{job="unrelated",cluster="east",fleet="a",instance="three"}'
+        values: '1x13'
+    promql_expr_test:
+      - expr: fleet:cellule_raft_discovery_retry_targets:count
+        eval_time: 5m
+        exp_samples:
+          - {labels: 'fleet:cellule_raft_discovery_retry_targets:count{cluster="east",fleet="a"}', value: 2}
+          - {labels: 'fleet:cellule_raft_discovery_retry_targets:count{cluster="west",fleet="a"}', value: 1}
+      - expr: fleet:cellule_raft_discovery_retry_coverage:ratio
+        eval_time: 0m
+        exp_samples:
+          - {labels: 'fleet:cellule_raft_discovery_retry_coverage:ratio{cluster="east",fleet="a"}', value: 0}
+          - {labels: 'fleet:cellule_raft_discovery_retry_coverage:ratio{cluster="west",fleet="a"}', value: 0}
+      - expr: fleet:cellule_raft_discovery_retry_coverage:ratio
+        eval_time: 5m
+        exp_samples:
+          - {labels: 'fleet:cellule_raft_discovery_retry_coverage:ratio{cluster="east",fleet="a"}', value: 1}
+          - {labels: 'fleet:cellule_raft_discovery_retry_coverage:ratio{cluster="west",fleet="a"}', value: 0}
+      - expr: '{__name__=~"fleet:cellule_raft_discovery_.*:rate5m"}'
+        eval_time: 5m
+        exp_samples:
+          - {labels: 'fleet:cellule_raft_discovery_outbound_failures:rate5m{cluster="east",fleet="a"}', value: 4}
+          - {labels: 'fleet:cellule_raft_discovery_missing_requests:rate5m{cluster="east",fleet="a"}', value: 7}
+          - {labels: 'fleet:cellule_raft_discovery_missing_failures:rate5m{cluster="east",fleet="a"}', value: 1}
+          - {labels: 'fleet:cellule_raft_discovery_missing_deferred:rate5m{cluster="east",fleet="a"}', value: 3}
+      - expr: fleet:cellule_raft_discovery_retry_coverage:ratio{cluster="east"}
+        eval_time: 5m30s
+        exp_samples:
+          - {labels: 'fleet:cellule_raft_discovery_retry_coverage:ratio{cluster="east",fleet="a"}', value: 0.5}
+      - expr: '{__name__=~"fleet:cellule_raft_discovery_.*:rate5m"}'
+        eval_time: 5m30s
+        exp_samples: []
+      - expr: '{__name__=~"fleet:cellule_raft_discovery_.*:rate5m"}'
+        eval_time: 6m
+        exp_samples: []
+      - expr: '{__name__=~"fleet:cellule_raft_discovery_.*:rate5m"}'
+        eval_time: 6m30s
+        exp_samples:
+          - {labels: 'fleet:cellule_raft_discovery_outbound_failures:rate5m{cluster="east",fleet="a"}', value: 2}
+          - {labels: 'fleet:cellule_raft_discovery_missing_requests:rate5m{cluster="east",fleet="a"}', value: 3}
+          - {labels: 'fleet:cellule_raft_discovery_missing_failures:rate5m{cluster="east",fleet="a"}', value: 1}
+          - {labels: 'fleet:cellule_raft_discovery_missing_deferred:rate5m{cluster="east",fleet="a"}', value: 2}
+  # A quiet observer with the standard scrape interval should publish
+  # zero rates. A newly available counter needs a second sample first.
+  - interval: 15s
+    input_series:
+      - series: 'up{job="cellule-raft-discovery",fleet="quiet",instance="one"}'
+        values: '1x20'
+      - series: 'cellule_raft_discovery_outbound_errors_total{job="cellule-raft-discovery",fleet="quiet",instance="one"}'
+        values: '0x20'
+      - series: 'cellule_raft_discovery_outbound_timeouts_total{job="cellule-raft-discovery",fleet="quiet",instance="one"}'
+        values: '0x20'
+      - series: 'cellule_raft_discovery_missing_requests_total{job="cellule-raft-discovery",fleet="quiet",instance="one"}'
+        values: '0x20'
+      - series: 'cellule_raft_discovery_missing_failures_total{job="cellule-raft-discovery",fleet="quiet",instance="one"}'
+        values: '0x20'
+      - series: 'cellule_raft_discovery_missing_deferred_total{job="cellule-raft-discovery",fleet="quiet",instance="one"}'
+        values: '_x19 0 0'
+    promql_expr_test:
+      - expr: '{__name__=~"fleet:cellule_raft_discovery_.*:rate5m"}'
+        eval_time: 4m45s
+        exp_samples: []
+      - expr: '{__name__=~"fleet:cellule_raft_discovery_.*:rate5m"}'
+        eval_time: 5m
+        exp_samples:
+          - {labels: 'fleet:cellule_raft_discovery_outbound_failures:rate5m{fleet="quiet"}', value: 0}
+          - {labels: 'fleet:cellule_raft_discovery_missing_requests:rate5m{fleet="quiet"}', value: 0}
+          - {labels: 'fleet:cellule_raft_discovery_missing_failures:rate5m{fleet="quiet"}', value: 0}
+          - {labels: 'fleet:cellule_raft_discovery_missing_deferred:rate5m{fleet="quiet"}', value: 0}
