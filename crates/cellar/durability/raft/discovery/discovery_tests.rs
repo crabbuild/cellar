@@ -999,27 +999,28 @@ fn retained_generations_trigger_bounded_owner_replacement() {
 
 #[test]
 fn renewal_samples_are_spread_bounded_and_stop_at_convergence() {
+    let pressure = service::Pressure::default();
     let mut entries = roster(1000);
     let mut own = peer(522);
     let mut rng = StdRng::seed_from_u64(42);
     let mut cold = service::Rejoin::new(own, 0, 0);
     assert!(cold
-        .poll(1, own, &entries, 100, &mut rng, |_| true)
+        .poll(1, &pressure, &entries, 100, &mut rng, |_| true)
         .is_none());
     own.generation = NonZeroU64::new(2).unwrap();
     entries.insert(own.node, own);
     let mut small = service::Rejoin::new(own, 0, 0);
     assert!(small
-        .poll(1, own, &roster(64), 10, &mut rng, |_| true)
+        .poll(1, &pressure, &roster(64), 10, &mut rng, |_| true)
         .is_none());
     let mut rejoin = service::Rejoin::new(own, 0, 980);
     assert!(rejoin
-        .poll(0, own, &entries, 0, &mut rng, |_| true)
+        .poll(0, &pressure, &entries, 0, &mut rng, |_| true)
         .is_none());
     let mut seen = std::collections::BTreeSet::new();
     let mut previous = 0;
     for now in 1..=61_000 {
-        if let Some(target) = rejoin.poll(now, own, &entries, 998, &mut rng, |_| true) {
+        if let Some(target) = rejoin.poll(now, &pressure, &entries, 998, &mut rng, |_| true) {
             assert!(now < 60_000 && (400..=650).contains(&(now - previous)));
             assert_ne!(target.node, own.node);
             assert!(seen.insert(target.node));
@@ -1032,26 +1033,66 @@ fn renewal_samples_are_spread_bounded_and_stop_at_convergence() {
     let mut partial = service::Rejoin::new(own, 0, 521);
     let connected = |candidate: &Peer| *candidate == peer(524);
     assert!(partial
-        .poll(0, own, &entries, 1, &mut rng, connected)
+        .poll(0, &pressure, &entries, 1, &mut rng, connected)
         .is_none());
     assert!(partial
-        .poll(399, own, &entries, 1, &mut rng, connected)
+        .poll(399, &pressure, &entries, 1, &mut rng, connected)
         .is_none());
     assert_eq!(
-        partial.poll(650, own, &entries, 1, &mut rng, connected),
+        partial.poll(650, &pressure, &entries, 1, &mut rng, connected),
         Some(peer(524))
     );
     let mut finished = service::Rejoin::new(own, 0, 521);
     assert_eq!(
-        finished.poll(0, own, &entries, 1, &mut rng, |_| true),
+        finished.poll(0, &pressure, &entries, 1, &mut rng, |_| true),
         Some(peer(523))
     );
     assert!(finished
-        .poll(1, own, &entries, 999, &mut rng, |_| true)
+        .poll(1, &pressure, &entries, 999, &mut rng, |_| true)
         .is_none());
     assert!(finished
-        .poll(1000, own, &entries, 998, &mut rng, |_| true)
+        .poll(1000, &pressure, &entries, 998, &mut rng, |_| true)
         .is_none());
+}
+
+#[test]
+fn slow_successes_pace_rejoin_without_overriding_local_overload() {
+    let mut entries = roster(1000);
+    let mut own = peer(522);
+    own.generation = NonZeroU64::new(2).unwrap();
+    entries.insert(own.node, own);
+    let mut rng = StdRng::seed_from_u64(17);
+    let mut pressure = service::Pressure::default();
+    let mut rejoin = service::Rejoin::new(own, 0, 521);
+    let mut sampled = std::collections::BTreeSet::new();
+    let mut previous = None;
+    assert_eq!(pressure.catch_up_interval(0, 64), 2500);
+    // A delayed timer first stops sampling. A successful but slow probe
+    // every three seconds must neither clear that pause nor renew it.
+    for now in 250..=61_000 {
+        if now % 3000 == 250 {
+            pressure.slow_transfer(now - 250, now);
+        }
+        assert!(pressure.shedding(now, now, (now == 250).then_some(125)));
+        let target = rejoin.poll(now, &pressure, &entries, 900, &mut rng, |_| true);
+        if now < 5250 {
+            assert_eq!(pressure.reason(), Some("timer_lag"));
+            assert_eq!(pressure.catch_up_interval(now, 64), 10_000);
+            assert!(target.is_none());
+            continue;
+        }
+        assert_eq!(pressure.reason(), Some("slow_transfer"));
+        assert_eq!(pressure.catch_up_interval(now, 64), 5000);
+        assert_eq!(pressure.catch_up_interval(now, 1), 30_000);
+        if let Some(peer) = target {
+            assert!(now < 60_000);
+            if let Some(last) = previous.replace(now) {
+                assert!((750..=1000).contains(&(now - last)));
+            }
+            assert!(sampled.insert(peer.node));
+        }
+    }
+    assert!((55..=73).contains(&sampled.len()));
 }
 
 #[test]

@@ -31,6 +31,7 @@ LIBRARY = (
     "raft::discovery::tests::local_pressure_slows_gossip_without_extending_probe_deadlines",
     "raft::discovery::tests::suspension_during_renewal_closes_transport_and_preserves_publication",
     "raft::discovery::tests::renewal_samples_are_spread_bounded_and_stop_at_convergence",
+    "raft::discovery::tests::slow_successes_pace_rejoin_without_overriding_local_overload",
     "raft::discovery::tests::roster_change_cancels_only_matching_discovery_dials",
     "raft::discovery::tests::same_connection_replies_preserve_foca_routing_and_timers",
     "raft::discovery::tests::receipt_rejects_truncated_oversized_and_multiple_replies",

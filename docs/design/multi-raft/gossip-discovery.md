@@ -214,8 +214,8 @@ before starting. Measure the entire probe path, including cold TLS handshakes.
 | Memory | 8 KiB maximum frame including envelope. Set Foca's packet limit to the remaining payload. Trial 8 MiB for adapter state, timers, packets and Foca |
 | I/O | 64 KiB/s outbound with 128 KiB burst. Up to 256 pending hints, four background reads in flight and eight background endpoint lookups per second |
 
-In every partition, reduce traffic for five seconds when timers lag by 125 ms, transfers take 250 ms, send slots fill or trust samples age one second.
-Gossip slows to once every four seconds. Supplemental feeds pause. Direct announcements, probes and trust checks continue.
+For five seconds after a successful transfer takes at least 250 ms, slow gossip to once every four seconds and pace [rejoin samples](discovery-operations.md#bound-rejoin-storms).
+Timer lag of 125 ms, dial timeouts, full send slots or one-second-old trust also slow gossip and pause samples for five seconds. Direct announcements, probes and trust checks continue.
 
 Throttle excess packets and advisory refreshes first. Reserve separate work for
 self-fencing and recovery. Count Foca backlogs, timer lag, handshakes, bytes,

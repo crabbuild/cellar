@@ -65,9 +65,9 @@ rumor. Unknown or newer generations still require catalog verification.
 - Up to 64 participants use random delays of 1–5 seconds. Larger fleets spread automatic writers by verified roster position. At 1,000 participants the initial window is 45 seconds after a defunct instance and 60 seconds after trust expiry.
 - Wall time aligns attempts. Clock skew can cause collisions. Monotonic deadlines and conditional writes still apply. Target five changes per second. Cellar has no global rate enforcement.
 
-Above 64 owners, renewed instances sample the roster from a random offset
-every 400–650 ms until convergence or 60 seconds. Only observed peers get
-extra feed requests. Ordinary announcements still probe missing peers.
+Above 64 owners, sample observed peers from a random offset until convergence or 60 seconds after renewal. Wait 400–650 ms, or 750–1,000 ms after slow successes.
+Ordinary announcements still probe missing peers.
+
 Pause generation writes during a pinned terminal proof or loss of authority.
 Keep targeted routing. Never reset down timers or reuse a retired identity.
 

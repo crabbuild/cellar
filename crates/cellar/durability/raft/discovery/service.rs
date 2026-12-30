@@ -192,6 +192,7 @@ pub(super) fn check_membership_budget(current: usize, retired: usize) -> anyhow:
 /// redistributing their slots to a few live listeners during a staged restart.
 /// Ordinary announcements still reach across partitions.
 pub(super) struct Rejoin {
+    local: NodeId,
     until: u64,
     next: u64,
     cursor: usize,
@@ -201,6 +202,7 @@ pub(super) struct Rejoin {
 impl Rejoin {
     pub(super) fn new(own: Peer, now: u64, cursor: usize) -> Self {
         Self {
+            local: own.node,
             until: if own.generation > NonZeroU64::MIN {
                 now.saturating_add(60_000)
             } else {
@@ -215,7 +217,7 @@ impl Rejoin {
     pub(super) fn poll(
         &mut self,
         now: u64,
-        own: Peer,
+        pressure: &Pressure,
         roster: &Roster,
         active: usize,
         rng: &mut impl Rng,
@@ -226,10 +228,18 @@ impl Rejoin {
             self.next = u64::MAX;
             return None;
         }
+        // A missed sample is never owed. Wait out the entire local pause,
+        // even if a slow but successful exchange completes in the meantime.
+        self.next = self.next.max(pressure.paused_until);
         if now < self.next {
             return None;
         }
-        self.next = now.saturating_add(rng.gen_range(400..=650));
+        let delay = if now < pressure.slow_until {
+            rng.gen_range(750..=1000)
+        } else {
+            rng.gen_range(400..=650)
+        };
+        self.next = now.saturating_add(delay);
         if active == 0 {
             return None;
         }
@@ -241,11 +251,11 @@ impl Rejoin {
                 .range((Excluded(last), Unbounded))
                 .map(|(_, peer)| peer)
                 .chain(roster.values())
-                .find(|peer| peer.node != own.node)
+                .find(|peer| peer.node != self.local)
         } else {
             roster
                 .values()
-                .filter(|peer| peer.node != own.node)
+                .filter(|peer| peer.node != self.local)
                 .nth(self.cursor % (roster.len() - 1))
         }?;
         self.last = Some(target.node);
@@ -257,20 +267,35 @@ impl Rejoin {
 /// extends a lease, advances trust or changes Foca's failure detector.
 #[derive(Default)]
 pub(super) struct Pressure {
-    until: u64,
+    paused_until: u64,
+    slow_until: u64,
     reason: Option<&'static str>,
 }
 
 impl Pressure {
     fn congested(&mut self, now: u64, reason: &'static str) {
-        self.until = self.until.max(now.saturating_add(5000));
+        self.paused_until = self.paused_until.max(now.saturating_add(5000));
         self.reason = Some(reason);
     }
 
     pub(super) fn slow_transfer(&mut self, started: u64, finished: u64) {
         if finished.saturating_sub(started) >= 250 {
-            self.congested(finished, "slow_transfer");
+            // Successful dials can consistently exceed 250 ms. Pacing those
+            // exchanges must not starve a replacement's entire rejoin window.
+            self.slow_until = finished.saturating_add(5000);
         }
+    }
+
+    pub(super) fn catch_up_interval(&self, now: u64, missing: usize) -> u64 {
+        let floor = if now < self.paused_until {
+            10_000
+        } else if now < self.slow_until {
+            5000
+        } else {
+            2500
+        };
+        // Preserve the aggregate cap on direct attempts at the last few peers.
+        (30_000 / missing.max(1) as u64).max(floor)
     }
 
     pub(super) fn shedding(&mut self, now: u64, checked: u64, due: Option<u64>) -> bool {
@@ -278,8 +303,8 @@ impl Pressure {
             self.congested(now, "trust_age");
         } else if due.is_some_and(|at| now.saturating_sub(at) >= 125) {
             self.congested(now, "timer_lag");
-        } else if now >= self.until {
-            self.reason = None;
+        } else if now >= self.paused_until {
+            self.reason = (now < self.slow_until).then_some("slow_transfer");
         }
         self.reason.is_some()
     }
@@ -572,8 +597,7 @@ impl Service {
                     // as the set of missing destinations shrinks, so a lone
                     // missing host does not attract the whole fleet at once.
                     let missing = destinations.len() - owner.num_members() - 1;
-                    let interval =
-                        (30_000 / missing as u64).max(if shedding { 10_000 } else { 2500 });
+                    let interval = pressure.catch_up_interval(now, missing);
                     schedule.gen_range(interval..=interval + 1000)
                 } else {
                     schedule.gen_range(20_000..=40_000)
@@ -638,17 +662,13 @@ impl Service {
             if rejoin.next != u64::MAX {
                 let target = rejoin.poll(
                     now,
-                    own,
+                    &pressure,
                     &roster.read(),
                     owner.num_members(),
                     &mut schedule,
                     |target| seeds.is_connected(target.node),
                 );
-                if shedding {
-                    // Keep advancing the cursor, but leave the handshake
-                    // slots for probes, replies and ordinary announcements.
-                    rejoin.next = rejoin.next.max(now.saturating_add(1000));
-                } else if let Some(peer) = target {
+                if let Some(peer) = target {
                     owner.announce(peer, &mut samples)?;
                 }
             }
