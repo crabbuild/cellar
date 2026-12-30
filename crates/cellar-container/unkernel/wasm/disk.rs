@@ -681,9 +681,15 @@ mod tests {
 
     #[test]
     fn scatter_write_and_read_preserve_partial_pages_and_dirty_marks() -> Result<()> {
+        scatter_roundtrip(false)?;
+        scatter_roundtrip(true)
+    }
+
+    fn scatter_roundtrip(exclusive: bool) -> Result<()> {
         use super::super::{
             block::{submit, Device},
             host::{get, put},
+            ram::Ram,
         };
         use wasmtime::{Config, Engine, MemoryType};
         let engine = Engine::new(Config::new().wasm_threads(true).shared_memory(true))?;
@@ -694,6 +700,12 @@ mod tests {
             disk: Disk::new(16, BASE),
         };
         let disk = Device::Data(&data);
+        let view = if exclusive {
+            // SAFETY: only this test thread accesses the fresh allocation.
+            unsafe { Ram::exclusive(&ram) }
+        } else {
+            Ram::from(&ram)
+        };
         for (i, word) in [1u64 << 32, 1, 5017, 2, 4096, 5000, 16384, 17]
             .into_iter()
             .enumerate()
@@ -702,12 +714,12 @@ mod tests {
         }
         put(&ram, 4096, &[3; 5000])?;
         put(&ram, 16384, &[7; 17])?;
-        assert_eq!(submit(&ram, 0, disk, Some(&flags))?, 0);
+        assert_eq!(submit(view, 0, disk, Some(&flags))?, 0);
         assert_eq!(get::<5>(&flags, 0)?, [0; 5]);
         put(&ram, 4, &0u32.to_le_bytes())?;
         put(&ram, 4096, &[0; 5000])?;
         put(&ram, 16384, &[0; 18])?;
-        assert_eq!(submit(&ram, 0, disk, Some(&flags))?, 0);
+        assert_eq!(submit(view, 0, disk, Some(&flags))?, 0);
         assert_eq!(get::<5000>(&ram, 4096)?, [3; 5000]);
         assert_eq!(get::<17>(&ram, 16384)?, [7; 17]);
         assert_eq!(get::<1>(&ram, 16401)?, [0]);

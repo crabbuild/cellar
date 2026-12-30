@@ -6,6 +6,7 @@
 use super::{
     super::governor::{Account, Pages},
     cow, host,
+    ram::Ram,
 };
 use anyhow::{ensure, Result};
 use bytes::Bytes;
@@ -123,15 +124,16 @@ impl Tracker {
         Ok(())
     }
 
-    pub(super) fn capture(
+    pub(super) fn capture<'a>(
         &mut self,
-        memory: &SharedMemory,
+        ram: impl Into<Ram<'a>>,
         flags: Option<&SharedMemory>,
         map: usize,
         bits: usize,
         account: Option<Account>,
     ) -> Result<Memory> {
-        let size = memory.data_size();
+        let ram = ram.into();
+        let size = ram.memory().data_size();
         let bits = if map == 0 { 0 } else { bits.min(size / PAGE) };
         let mut temporary = Pages::new(account.clone());
         temporary.grow(
@@ -146,7 +148,7 @@ impl Tracker {
         let free = if bits == 0 {
             Vec::new()
         } else {
-            host::read(memory, map, bits.div_ceil(8))?
+            ram.read(map, bits.div_ceil(8))?
         };
         if let (Some(image), Some(flags)) = (self.image.upgrade(), flags) {
             let dirty = host::read(flags, 0, size.div_ceil(PAGE))?;
@@ -166,7 +168,7 @@ impl Tracker {
                         }
                         let bytes = &mut scratch[..end - at];
                         read += bytes.len();
-                        host::read_into(memory, at, bytes)?;
+                        ram.read_into(at, bytes)?;
                         retain_dirty(&mut runs, &account, &image, at, bytes)?;
                         at = end;
                     } else {
@@ -196,7 +198,7 @@ impl Tracker {
         // compute profile still scans every live page on its next capture.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if self.can_remap(flags) {
-            if let Some(saved) = Memory::capture_backed(memory, &free, bits, &account)? {
+            if let Some(saved) = Memory::capture_backed(ram, &free, bits, &account)? {
                 if let (Some(image), Some(flags)) = (&saved.image, flags) {
                     self.arm(image, flags, &free, bits)?;
                 }
@@ -205,7 +207,7 @@ impl Tracker {
         }
         // A host may forbid sealed files. The guest remains parked so a
         // failed backing can be dropped before the portable fallback scan.
-        Memory::full(memory, &free, bits, account)
+        Memory::full(ram, &free, bits, account)
     }
 }
 
@@ -308,19 +310,19 @@ fn nonzero(
 }
 
 fn scan(
-    memory: &SharedMemory,
+    ram: Ram<'_>,
     free: &[u8],
     bits: usize,
     mut write: impl FnMut(usize, &[u8]) -> Result<()>,
 ) -> Result<usize> {
     let mut buffer = vec![0; ZERO.len()];
     let mut read = 0;
-    for range in pages(memory.data_size(), free, bits) {
+    for range in pages(ram.memory().data_size(), free, bits) {
         read += range.len();
         let end = range.end;
         for at in range.step_by(ZERO.len()) {
             let bytes = &mut buffer[..(end - at).min(ZERO.len())];
-            host::read_into(memory, at, bytes)?;
+            ram.read_into(at, bytes)?;
             nonzero(at, bytes, &mut write)?;
         }
     }
@@ -362,18 +364,18 @@ impl Memory {
     // error, never a reason to retry with an unmetered allocation.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn capture_backed(
-        memory: &SharedMemory,
+        ram: Ram<'_>,
         free: &[u8],
         bits: usize,
         account: &Option<Account>,
     ) -> Result<Option<Self>> {
-        let size = memory.data_size();
+        let size = ram.memory().data_size();
         let Some(mut builder) = cow::Builder::new(size) else {
             return Ok(None);
         };
         let mut charge = Pages::new(account.clone());
         let mut valid = true;
-        let read = scan(memory, free, bits, |at, bytes| {
+        let read = scan(ram, free, bits, |at, bytes| {
             if valid {
                 charge.grow(bytes.len())?;
                 valid = builder.write(at, bytes).is_some();
@@ -403,15 +405,16 @@ impl Memory {
         saved
     }
 
-    fn full(
-        memory: &SharedMemory,
+    fn full<'a>(
+        ram: impl Into<Ram<'a>>,
         free: &[u8],
         bits: usize,
         account: Option<Account>,
     ) -> Result<Self> {
-        let size = memory.data_size();
+        let ram = ram.into();
+        let size = ram.memory().data_size();
         let mut runs = Vec::new();
-        let read = scan(memory, free, bits, |at, data| {
+        let read = scan(ram, free, bits, |at, data| {
             runs.push((at, Payload::copy(&account, data)?));
             Ok(())
         })?;
@@ -658,6 +661,9 @@ impl Memory {
         tracker: &mut Tracker,
     ) -> Result<()> {
         ensure!(memory.data_size() == self.size, "snapshot size mismatch");
+        // SAFETY: this is the primary's exclusive restore barrier. No
+        // secondary CPU, guest continuation or live device accesses RAM.
+        let ram = unsafe { Ram::exclusive(memory) };
         if let Some(image) = self.image.as_ref().filter(|_| tracker.can_remap(flags)) {
             // SAFETY: the caller holds the initial barrier. The pinned
             // Wasmtime engine allocates fixed, mmap-backed shared memory.
@@ -670,16 +676,16 @@ impl Memory {
                 tracker.arm(image, flags, &[], 0)?;
             }
             for (at, bytes) in &self.overlay {
-                super::dirty::write(memory, flags, *at, bytes)?;
+                ram.write(flags, *at, bytes)?;
             }
             return Ok(());
         }
         // Fresh shared memory is zero-filled outside the kernel's static image.
         self.visit(|at, bytes, hole| {
             if !hole {
-                host::put(memory, at, bytes)?;
+                ram.put(at, bytes)?;
             } else if at < initialized {
-                host::put(memory, at, &bytes[..bytes.len().min(initialized - at)])?;
+                ram.put(at, &bytes[..bytes.len().min(initialized - at)])?;
             }
             Ok(())
         })

@@ -27,6 +27,7 @@ mod kvm;
 mod memory;
 pub(super) use memory::Memory;
 mod port;
+mod ram;
 mod rewrite;
 mod share;
 mod share_index;

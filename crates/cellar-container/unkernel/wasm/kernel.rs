@@ -715,7 +715,12 @@ impl Image {
         // The pinned single-CPU initializer only zeroes BSS. A restore
         // replaces the whole image, including data and all zero holes.
         if boot.restore.is_none() {
-            host.initialize(&memory, &self.initial)?;
+            // SAFETY: this allocation has just been created. No worker,
+            // guest instance or hardware mapping has access to it yet.
+            let ram = unsafe { super::ram::Ram::exclusive(&memory) };
+            for (at, data) in &self.initial {
+                ram.put(*at, data)?;
+            }
         }
         self.schedule(memory, host, boot.restore, None, Some(workers))
     }
@@ -937,6 +942,7 @@ impl Image {
                 && (imp.module() == wasmkernel_lane::contract::IMPORT_MODULE
                     || name == wasmkernel_lane::contract::PROBE);
             let op = name.to_owned();
+            let single = self.cpus == 1 && !self.hardware;
             let memory = memory.clone();
             linker.func_new(imp.module(), name, ty, move |c, args, result| {
                 let mut state = c.data().lock().unwrap();
@@ -950,7 +956,15 @@ impl Image {
                     if native {
                         return super::hvf::call(host, &op, args);
                     }
-                    host.call(&op, &memory, args)
+                    let ram = if single {
+                        // SAFETY: there is one scheduler, suspended inside
+                        // this synchronous import. No secondary CPU or
+                        // hardware backend can access the allocation.
+                        unsafe { super::ram::Ram::exclusive(&memory) }
+                    } else {
+                        super::ram::Ram::from(&memory)
+                    };
+                    host.call(&op, ram, args)
                 };
                 let answer = dispatch();
                 let n = answer.map_err(|e| wasmtime::format_err!("{op}: {e:#}"))?;
