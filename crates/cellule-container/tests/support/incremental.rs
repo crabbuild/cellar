@@ -1,7 +1,9 @@
 // Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use super::*;
-use cellule_container::unkernel::ResourceLimit;
+use cellule_container::unkernel::{ResourceLimit, RuntimeLimits};
+
+const COMPUTE_CHECKPOINT_MIB: usize = 36;
 
 fn stored_bytes(db: &Storage) -> Result<u64> {
     let (_, rows, _) = db.sql(
@@ -108,14 +110,42 @@ pub(super) async fn invoke(context: &Context, provider: &Unkernel, stage: &str) 
             }
             ensure!(stored_bytes(&db)? == 0);
         }
-        "inc-resident" => {
+        "inc-resident" | "inc-compute" => {
             let mut source = provider.create_workspace(context, "resident").await?;
-            command(&mut source,context,"echo source >/tmp/name; dd if=/dev/urandom of=/tmp/blob bs=65536 count=32 2>/dev/null").await?;
+            let compute = stage == "inc-compute";
+            let size = if compute {
+                // Keep the in-guest data nonzero and compressible. A second
+                // copy of this base must exceed the checkpoint governor.
+                command(&mut source, context, r"echo source >/tmp/name; dd if=/dev/zero bs=65536 count=256 2>/dev/null | tr '\000' x >/tmp/blob").await?;
+                let bytes = provider
+                    .resource_usage()
+                    .context("missing governor")?
+                    .checkpoint_bytes;
+                ensure!(
+                    bytes > COMPUTE_CHECKPOINT_MIB * 1024 * 1024 / 2,
+                    "base only charged {bytes}"
+                );
+                eprintln!("compute workspace base_bytes={bytes} checkpoint_limit_mib={COMPUTE_CHECKPOINT_MIB}");
+                16 << 20
+            } else {
+                command(&mut source,context,"echo source >/tmp/name; dd if=/dev/urandom of=/tmp/blob bs=65536 count=32 2>/dev/null").await?;
+                2 << 20
+            };
             let before = cellule::sdk::memory::resident_bytes();
             let mut siblings = source.fork_many(context, &["red", "green", "blue"]).await?;
             for (id, child) in siblings.iter_mut().enumerate() {
                 let script = format!("cat /tmp/name; echo {id} >/tmp/name; echo {id} >>/tmp/blob");
                 ensure!(command(child, context, &script).await? == b"source\n");
+                if compute {
+                    let report = child
+                        .last_publication()
+                        .context("missing fork publication")?;
+                    ensure!(
+                        report.incremental
+                            && report.pages.read_bytes >= size
+                            && report.pages.reused_bytes == 0
+                    );
+                }
             }
             ensure!(
                 provider.active_guests() == 4
@@ -128,7 +158,7 @@ pub(super) async fn invoke(context: &Context, provider: &Unkernel, stage: &str) 
             );
             ensure!(
                 command(&mut source, context, "cat /tmp/name; wc -c </tmp/blob").await?
-                    == b"source\n2097152\n"
+                    == format!("source\n{size}\n").as_bytes()
             );
             for (id, mut child) in siblings.into_iter().enumerate() {
                 // A second warm capture must still include earlier writes.
@@ -197,25 +227,26 @@ pub(super) async fn invoke(context: &Context, provider: &Unkernel, stage: &str) 
     Ok(())
 }
 
-async fn lifecycle(image: Arc<Image>) -> Result<()> {
+async fn stages(image: Arc<Image>, names: &[&str]) -> Result<()> {
     let directory = tempfile::tempdir()?;
-    for stage in [
-        "inc-limit",
-        "inc-create",
-        "inc-restore",
-        "inc-validate",
-        "inc-resident",
-    ] {
+    for &stage in names {
         let config = Config::wasmtime("Counter", image.clone(), Ownership::LocalChecksAndExpiry)?
             .checkpoint_key([42; 32])
             .limits(
-                if stage == "inc-resident" { 4 } else { 2 },
+                if matches!(stage, "inc-resident" | "inc-compute") {
+                    4
+                } else {
+                    2
+                },
                 96,
                 Duration::from_secs(120),
             )?;
         let config = match stage {
             "inc-limit" => config.workspace_retention(1, 1)?,
             "inc-create" => config.workspace_retention(4, 64 << 20)?,
+            "inc-compute" => config.resource_limits(
+                RuntimeLimits::default().checkpoint_memory_mib(COMPUTE_CHECKPOINT_MIB),
+            )?,
             _ => config,
         };
         let provider = Unkernel::new(config);
@@ -233,6 +264,9 @@ async fn lifecycle(image: Arc<Image>) -> Result<()> {
         close(node).await?;
         result?;
         ensure!(provider.active_guests() == 0);
+        if let Some(usage) = provider.resource_usage() {
+            ensure!(usage.memory_bytes == 0 && usage.checkpoint_bytes == 0 && usage.refusals == 0);
+        }
     }
     Ok(())
 }
@@ -241,7 +275,24 @@ async fn lifecycle(image: Arc<Image>) -> Result<()> {
 #[ignore = "requires the pinned unkernel kernel"]
 async fn workspace_forks_under_load() -> Result<()> {
     let kernel = image()?;
-    let (a, b) = tokio::join!(lifecycle(kernel.clone()), lifecycle(kernel));
+    let names = [
+        "inc-limit",
+        "inc-create",
+        "inc-restore",
+        "inc-validate",
+        "inc-resident",
+    ];
+    let (a, b) = tokio::join!(stages(kernel.clone(), &names), stages(kernel, &names));
     a?;
     b
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned unkernel kernel"]
+async fn compute_forks_with_one_checkpoint_budget() -> Result<()> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/qualification/unkernel/unkernel.wasm");
+    let cache = tempfile::tempdir()?;
+    let kernel = Image::compile_cached_compute(&std::fs::read(path)?, cache.path())?;
+    stages(Arc::new(kernel), &["inc-compute"]).await
 }

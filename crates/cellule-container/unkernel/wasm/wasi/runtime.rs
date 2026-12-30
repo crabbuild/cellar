@@ -34,9 +34,17 @@ pub(super) type Call<'a> = Caller<'a, State>;
 #[derive(Clone)]
 pub struct WasiProgram {
     pub(super) bytes: Arc<[u8]>,
-    pub(super) allows_inputs: bool,
+    pub(super) access: Access,
     pub(super) inputs: Option<super::super::Input>,
+    pub(super) scratch_bytes: Option<u64>,
     plan: Plan,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Access {
+    Stdio,
+    Inputs,
+    Scratch,
 }
 
 #[derive(Clone)]
@@ -49,7 +57,7 @@ impl WasiProgram {
     /// Compile at host setup. Accept at most 512 KiB of trusted Wasm binary.
     /// Only arguments, environment, standard I/O and process exit are linked.
     pub fn compile(bytes: &[u8]) -> Result<Self> {
-        Self::compile_command(bytes, false)
+        Self::compile_command(bytes, Access::Stdio)
     }
 
     /// Link read-only Preview 1 file operations in addition to stdio.
@@ -57,10 +65,27 @@ impl WasiProgram {
     /// `Unkernel::run_wasi_with_inputs`. No guest root or host files
     /// are exposed.
     pub fn compile_with_inputs(bytes: &[u8]) -> Result<Self> {
-        Self::compile_command(bytes, true)
+        Self::compile_command(bytes, Access::Inputs)
     }
 
-    fn compile_command(bytes: &[u8], allows_inputs: bool) -> Result<Self> {
+    /// Link Preview 1 file operations for a disposable writable /tmp and
+    /// optional immutable /mnt/input. Requires a new per-invocation budget
+    /// through `Unkernel::run_wasi_with_scratch`. No host paths or sockets.
+    pub fn compile_with_scratch(bytes: &[u8]) -> Result<Self> {
+        Self::compile_command(bytes, Access::Scratch)
+    }
+
+    pub(super) fn check_grant(&self) -> Result<()> {
+        let granted = match self.access {
+            Access::Stdio => self.inputs.is_none() && self.scratch_bytes.is_none(),
+            Access::Inputs => self.inputs.is_some() && self.scratch_bytes.is_none(),
+            Access::Scratch => self.scratch_bytes.is_some(),
+        };
+        ensure!(granted, "WASI file commands require a per-run grant");
+        Ok(())
+    }
+
+    fn compile_command(bytes: &[u8], access: Access) -> Result<Self> {
         ensure!(
             (8..=MAX_PROGRAM).contains(&bytes.len()),
             "invalid WASI program length"
@@ -87,8 +112,11 @@ impl WasiProgram {
             "expected a WASI command with exported memory"
         );
         let mut linker = Linker::new(&engine);
-        if allows_inputs {
+        if access != Access::Stdio {
             super::files::link(&mut linker)?;
+        }
+        if access == Access::Scratch {
+            super::files::link_scratch(&mut linker)?;
         }
         for (sizes, get, env) in [
             ("args_sizes_get", "args_get", false),
@@ -125,8 +153,9 @@ impl WasiProgram {
         let prepared = linker.instantiate_pre(&module)?;
         Ok(Self {
             bytes: bytes.into(),
-            allows_inputs,
+            access,
             inputs: None,
+            scratch_bytes: None,
             plan: Plan::Command(prepared),
         })
     }
@@ -142,18 +171,23 @@ impl WasiProgram {
         );
         Ok(Self {
             bytes: bytes.into(),
-            allows_inputs: false,
+            access: Access::Stdio,
             inputs: None,
+            scratch_bytes: None,
             plan: Plan::Threads(super::threads::Program::compile(bytes)?),
         })
     }
 
     pub(super) async fn serve(&self, mut socket: impl Duplex + 'static) -> Result<u32> {
+        self.check_grant()?;
         let process = protocol::handshake(&mut socket, &self.bytes).await?;
         ensure!(
-            !self.allows_inputs || (self.inputs.is_some() && process.root),
+            self.access == Access::Stdio || process.root,
             "missing Linux WASI input preopen"
         );
+        if self.scratch_bytes.is_some() {
+            protocol::mkdir(&mut socket, "").await?;
+        }
         let prepared = match &self.plan {
             Plan::Command(prepared) => prepared,
             Plan::Threads(program) => {
@@ -174,7 +208,7 @@ impl WasiProgram {
             State {
                 process,
                 socket: Box::new(socket),
-                files: super::files::Table::new(self.inputs.as_ref())?,
+                files: super::files::Table::new(self.inputs.as_ref(), self.scratch_bytes)?,
                 limits,
                 status: None,
             },
@@ -270,14 +304,6 @@ async fn transfer(
     n: u32,
     out: u32,
 ) -> Result<i32> {
-    if writing && !matches!(fd, 1 | 2) {
-        return Ok(BADF);
-    }
-    if !writing && fd != 0 {
-        if let Err(code) = c.data().files.readable(fd) {
-            return Ok(code);
-        }
-    }
     let Some(mem) = memory(&mut c) else {
         return Ok(FAULT);
     };
@@ -286,6 +312,10 @@ async fn transfer(
         return Ok(FAULT);
     };
     let count: usize = ranges.iter().map(|r| r.len()).sum();
+    let linux = match c.data().files.transfer_fd(fd, writing, count) {
+        Ok(id) => id,
+        Err(e) => return Ok(e),
+    };
     let out = out as usize;
     if out > data.len() || data.len() - out < 4 {
         return Ok(FAULT);
@@ -297,14 +327,11 @@ async fn transfer(
         for range in ranges {
             bytes.extend_from_slice(&data[range]);
         }
-        protocol::write(&mut c.data_mut().socket, fd, &bytes).await?
+        protocol::write(&mut c.data_mut().socket, linux, &bytes).await?
     } else {
         // No memory borrow survives an await. The program is suspended and
         // has neither shared memory nor another task that could shrink RAM.
-        let bytes = protocol::read(&mut c.data_mut().socket, fd, count).await?;
-        if fd != 0 {
-            c.data_mut().files.advance(fd, bytes.len())?;
-        }
+        let bytes = protocol::read(&mut c.data_mut().socket, linux, count).await?;
         let data = mem.data_mut(&mut c);
         let mut pos = 0;
         for range in ranges {
@@ -314,6 +341,7 @@ async fn transfer(
         }
         bytes.len()
     };
+    c.data_mut().files.advance(fd, writing, transferred)?;
     mem.data_mut(&mut c)[out..out + 4].copy_from_slice(&(transferred as u32).to_le_bytes());
     Ok(0)
 }

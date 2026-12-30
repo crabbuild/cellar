@@ -36,17 +36,22 @@ fn frame(kind: u8, data: &[u8]) -> Result<Bytes> {
     Ok(buf.into())
 }
 
-async fn receive(s: &mut Stream) -> Result<(u8, Bytes)> {
+async fn header(s: &mut Stream) -> Result<(u8, usize)> {
     let h = s.read(4).await?;
     let len = u16::from_le_bytes([h[2], h[3]]) as usize;
-    let data = s.read(len).await?;
     if h[0] == ERROR {
+        let data = s.read(len).await?;
         if data.starts_with(b"ECONNREFUSED:") {
             return Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into());
         }
         anyhow::bail!("guest refused kwtty request");
     }
-    Ok((h[0], data))
+    Ok((h[0], len))
+}
+
+async fn receive(s: &mut Stream) -> Result<(u8, Bytes)> {
+    let (kind, len) = header(s).await?;
+    Ok((kind, s.read(len).await?))
 }
 
 fn size(input: &Value) -> [u8; 8] {
@@ -138,8 +143,11 @@ async fn launch(client: &Client, base: &Env, opts: &Value) -> Result<(Stream, u3
         135,
         opts["user"].as_str().unwrap_or("root").as_bytes(),
     )?;
-    let (stream, features, pid) = open(client, buf).await?;
+    let (mut stream, features, pid) = open(client, buf).await?;
     ensure!(pty || features & 1 != 0, "missing guest pipe support");
+    if !pty {
+        stream.batch_pipe_credits();
+    }
     Ok((stream, pid))
 }
 
@@ -190,20 +198,17 @@ pub(super) async fn output(
         let mut out = Vec::new();
         let mut err = Vec::new();
         loop {
-            let (kind, data) = receive(&mut stream).await?;
+            let (kind, len) = header(&mut stream).await?;
             match kind {
                 DATA | STDERR => {
-                    if out.len() + err.len() + data.len() > limit {
+                    if len > limit - out.len() - err.len() {
                         let _ = writer.send(frame(SIGNAL, b"KILL")?).await;
                         anyhow::bail!("guest output exceeds limit");
                     }
-                    if kind == DATA {
-                        out.extend_from_slice(&data);
-                    } else {
-                        err.extend_from_slice(&data);
-                    }
+                    let target = if kind == DATA { &mut out } else { &mut err };
+                    stream.append(len, target).await?;
                 }
-                EXIT => return Ok((out, err, exit(&data)?)),
+                EXIT => return Ok((out, err, exit(&stream.read(len).await?)?)),
                 _ => anyhow::bail!("invalid process frame"),
             }
         }

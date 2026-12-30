@@ -2,7 +2,7 @@
 
 //! Host-initiated kwtty streams and opt-in guest input and WASI services.
 use anyhow::{ensure, Context as _, Result};
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use cellule::asyncrt;
 use std::{
     collections::{HashMap, VecDeque},
@@ -43,10 +43,10 @@ pub(super) type Capture = oneshot::Sender<Result<Park>>;
 enum Request {
     Stop,
     Checkpoint(Capture),
-    Open(channel::UnboundedSender<Bytes>, Ack),
-    Wasi(channel::UnboundedSender<Bytes>, Ack),
+    Shared(Box<super::shm::Request>),
+    Open(channel::UnboundedSender<Bytes>, Arc<AtomicU32>, Ack),
     Send(Bytes, Ack),
-    Consumed(u32),
+    Consumed,
     EndWrite(Ack),
     Close { graceful: bool },
 }
@@ -92,31 +92,53 @@ pub(in crate::unkernel) struct Stream {
     tx: Requests,
     port: u32,
     rx: channel::UnboundedReceiver<Bytes>,
+    consumed: Arc<AtomicU32>,
+    batch: Option<u32>,
     data: Bytes,
     pending: Option<(oneshot::Receiver<()>, usize)>,
     graceful: bool,
 }
 
 impl Client {
+    pub(super) async fn shared_file(&self, file: super::shm::Access) -> Result<Vec<u8>> {
+        let (reply, done) = oneshot::channel();
+        self.tx
+            .send((
+                0,
+                Request::Shared(Box::new(super::shm::Request { file, reply })),
+            ))
+            .map_err(|_| anyhow::anyhow!("kernel stopped"))?;
+        done.await
+            .context("kernel stopped during shared file operation")?
+    }
+
+    fn open(&self, port: u32) -> Result<(Stream, oneshot::Receiver<()>)> {
+        let (tx, rx) = channel::unbounded_channel();
+        let (ack, ready) = oneshot::channel();
+        let consumed = Arc::new(AtomicU32::new(0));
+        self.tx
+            .send((port, Request::Open(tx, consumed.clone(), ack)))
+            .map_err(|_| anyhow::anyhow!("kernel stopped"))?;
+        let stream = Stream {
+            tx: self.tx.clone(),
+            port,
+            rx,
+            consumed,
+            batch: None,
+            data: Bytes::new(),
+            pending: None,
+            graceful: port == WASI_PORT,
+        };
+        Ok((stream, ready))
+    }
+
     // One guest-initiated connection, reserved before launching kwwasi.
     // Normal outbound kwtty host ports start at 65536.
     pub(super) fn listen_wasi(&self) -> Result<impl std::future::Future<Output = Result<Stream>>> {
-        let (tx, rx) = channel::unbounded_channel();
-        let (ack, ready) = oneshot::channel();
-        self.tx
-            .send((WASI_PORT, Request::Wasi(tx, ack)))
-            .map_err(|_| anyhow::anyhow!("kernel stopped"))?;
-        let sender = self.tx.clone();
+        let (stream, ready) = self.open(WASI_PORT)?;
         Ok(async move {
             ready.await.context("guest WASI listener closed")?;
-            Ok(Stream {
-                tx: sender,
-                port: WASI_PORT,
-                rx,
-                data: Bytes::new(),
-                pending: None,
-                graceful: true,
-            })
+            Ok(stream)
         })
     }
 
@@ -154,19 +176,7 @@ impl Client {
         let mut early = 8;
         loop {
             let port = self.next.fetch_add(1, Ordering::Relaxed);
-            let (tx, rx) = channel::unbounded_channel();
-            let (ack, opened) = oneshot::channel();
-            self.tx
-                .send((port, Request::Open(tx, ack)))
-                .map_err(|_| anyhow::anyhow!("kernel stopped"))?;
-            let s = Stream {
-                tx: self.tx.clone(),
-                port,
-                rx,
-                data: Bytes::new(),
-                pending: None,
-                graceful: false,
-            };
+            let (s, opened) = self.open(port)?;
             if opened.await.is_ok() {
                 return Ok(s);
             }
@@ -245,49 +255,90 @@ impl Stream {
         }
     }
 
+    // Pipe output may span thousands of packets. Notify the guest at
+    // each half-window of progress. CREDIT_REQUEST and outgoing packets
+    // still report the current count even in the middle of a batch.
+    pub(super) fn batch_pipe_credits(&mut self) {
+        self.batch = Some(0);
+    }
+
+    fn consumed(&mut self, n: usize) {
+        // Only this reader advances the wrapping wire counter. The CPU
+        // needs the value alone, never access to the reader's buffers.
+        self.consumed.fetch_add(n as u32, Ordering::Relaxed);
+        if let Some(pending) = &mut self.batch {
+            *pending += n as u32;
+            if *pending < WINDOW / 2 {
+                return;
+            }
+            *pending = 0;
+        }
+        let _ = self.tx.send((self.port, Request::Consumed));
+    }
+
+    async fn fill(&mut self) -> Result<()> {
+        if self.data.is_empty() {
+            self.data = self.rx.recv().await.context("guest connection lost")?;
+        }
+        Ok(())
+    }
+
     pub async fn next(&mut self) -> Option<Bytes> {
-        let data = self.rx.recv().await?;
-        let _ = self
-            .tx
-            .send((self.port, Request::Consumed(data.len() as u32)));
+        let data = if self.data.is_empty() {
+            self.rx.recv().await?
+        } else {
+            std::mem::take(&mut self.data)
+        };
+        self.consumed(data.len());
         Some(data)
     }
 
-    pub async fn read(&mut self, mut n: usize) -> Result<Bytes> {
+    pub async fn read(&mut self, n: usize) -> Result<Bytes> {
         if n == 0 {
             return Ok(Bytes::new());
         }
-        if self.data.is_empty() {
-            self.data = self.next().await.context("guest connection lost")?;
-        }
+        self.fill().await?;
         // Headers and many payloads fit within one packet. Only allocate
         // a contiguous buffer for frames spanning multiple packets.
-        if n <= self.data.len() {
+        if n == self.data.len() {
+            return self.next().await.context("guest connection lost");
+        }
+        if n < self.data.len() {
+            self.consumed(n);
             return Ok(self.data.split_to(n));
         }
         let mut out = Vec::with_capacity(n);
+        self.append(n, &mut out).await?;
+        Ok(out.into())
+    }
+
+    // Buffered commands already own the final output vector. Append
+    // packet slices directly, even when a frame crosses packet boundaries.
+    pub(super) async fn append(&mut self, mut n: usize, out: &mut Vec<u8>) -> Result<()> {
+        out.reserve(n);
         while n != 0 {
-            if self.data.is_empty() {
-                self.data = self.next().await.context("guest connection lost")?;
-            }
+            self.fill().await?;
             let take = n.min(self.data.len());
-            out.extend_from_slice(&self.data.split_to(take));
+            out.extend_from_slice(&self.data[..take]);
+            self.data.advance(take);
+            self.consumed(take);
             n -= take;
         }
-        Ok(out.into())
+        Ok(())
     }
 }
 
 struct Socket {
     peer: u32,
     // The receive window bounds unread bytes. Return credits only when
-    // the Stream drains a packet, never merely because it was queued.
+    // the Stream drains bytes, never merely because they were queued.
     tx: Option<channel::UnboundedSender<Bytes>>,
     peer_receives: bool,
     opening: Option<Ack>,
     pending: VecDeque<(Bytes, Ack)>,
     received: u32,
-    consumed: u32,
+    consumed: Arc<AtomicU32>,
+    advertised: u32,
     sent: u32,
     available: u32,
 }
@@ -315,6 +366,7 @@ impl Packet {
 
 pub(super) struct Bus {
     pub(super) console: super::console::Console,
+    pub(super) shm: Option<Box<super::shm::Device>>,
     wake: Wake,
     export: Option<Export>,
     capture: Option<Capture>,
@@ -357,6 +409,7 @@ impl Bus {
             },
             Self {
                 console: Default::default(),
+                shm: None,
                 wake,
                 export: None,
                 capture: None,
@@ -385,7 +438,7 @@ impl Bus {
     }
 
     pub(super) fn take_checkpoint(&mut self) -> Option<(Capture, u32, usize)> {
-        if !self.packets.is_empty() {
+        if !self.packets.is_empty() || self.shm.as_ref().is_some_and(|device| device.busy()) {
             return None;
         }
         self.capture.take().map(|tx| (tx, self.cid, self.max))
@@ -409,9 +462,17 @@ impl Bus {
     }
 
     fn packet(&mut self, port: u32, op: u16, data: Bytes) -> Result<()> {
-        let forwarded = self.sockets.get(&port).map_or(0, |s| s.consumed);
-        let peer = self.sockets.get(&port).map_or(PORT, |s| s.peer);
-        self.enqueue(port, peer, op, data, forwarded, 0)
+        self.socket_packet(port, op, data, 0)
+    }
+
+    fn socket_packet(&mut self, port: u32, op: u16, data: Bytes, flags: u32) -> Result<()> {
+        let socket = self.sockets.get(&port).context("missing guest socket")?;
+        let peer = socket.peer;
+        let forwarded = socket.consumed.load(Ordering::Relaxed);
+        self.enqueue(port, peer, op, data, forwarded, flags)?;
+        // A failed enqueue must not expand the advertised receive window.
+        self.sockets.get_mut(&port).unwrap().advertised = forwarded;
+        Ok(())
     }
 
     fn enqueue(
@@ -612,7 +673,7 @@ impl Bus {
             DATA => {
                 let n = data.len() as u32;
                 ensure!(
-                    n <= WINDOW.saturating_sub(socket.received.wrapping_sub(socket.consumed)),
+                    n <= WINDOW.saturating_sub(socket.received.wrapping_sub(socket.advertised)),
                     "vsock credit exceeded"
                 );
                 socket.received = socket.received.wrapping_add(n);
@@ -668,11 +729,17 @@ impl Bus {
             wait = Duration::ZERO;
             match req {
                 Request::Stop => anyhow::bail!("stopped"),
+                Request::Shared(request) => {
+                    self.shm
+                        .as_mut()
+                        .context("shared files disabled")?
+                        .start(*request)?;
+                }
                 Request::Checkpoint(reply) => {
                     ensure!(self.capture.is_none(), "duplicate checkpoint");
                     self.capture = Some(reply);
                 }
-                Request::Open(tx, ack) | Request::Wasi(tx, ack) => {
+                Request::Open(tx, consumed, ack) => {
                     ensure!(self.sockets.len() < 128, "guest connection limit");
                     ensure!(!self.sockets.contains_key(&port), "duplicate vsock port");
                     self.sockets.insert(
@@ -684,7 +751,8 @@ impl Bus {
                             opening: Some(ack),
                             pending: VecDeque::new(),
                             received: 0,
-                            consumed: 0,
+                            consumed,
+                            advertised: 0,
                             sent: 0,
                             available: 0,
                         },
@@ -699,34 +767,35 @@ impl Bus {
                         self.flush(port)?;
                     }
                 }
-                Request::Consumed(n) => {
-                    if let Some(socket) = self.sockets.get_mut(&port) {
-                        socket.consumed = socket.consumed.wrapping_add(n);
+                Request::Consumed => {
+                    // An earlier notification, explicit credit request or
+                    // reverse-direction packet may have caught up already.
+                    if self.sockets.get(&port).is_some_and(|socket| {
+                        socket.consumed.load(Ordering::Relaxed) != socket.advertised
+                    }) {
                         self.packet(port, CREDIT_UPDATE, Bytes::new())?;
                     }
                 }
                 Request::EndWrite(ack) => {
-                    if let Some(socket) = self.sockets.get(&port) {
-                        self.enqueue(
-                            port,
-                            socket.peer,
-                            SHUTDOWN,
-                            Bytes::new(),
-                            socket.consumed,
-                            SHUTDOWN_SEND,
-                        )?;
+                    if self.sockets.contains_key(&port) {
+                        self.socket_packet(port, SHUTDOWN, Bytes::new(), SHUTDOWN_SEND)?;
                         let _ = ack.send(());
                     }
                 }
                 Request::Close { graceful } => {
                     if let Some(socket) = self.sockets.remove(&port) {
+                        // Cancelling a reserved WASI listener before a
+                        // guest connects has no peer to notify.
+                        if socket.peer == 0 {
+                            continue;
+                        }
                         if graceful && socket.pending.is_empty() {
                             self.enqueue(
                                 port,
                                 socket.peer,
                                 SHUTDOWN,
                                 Bytes::new(),
-                                socket.consumed,
+                                socket.consumed.load(Ordering::Relaxed),
                                 SHUTDOWN_SEND | SHUTDOWN_RCV,
                             )?;
                         } else {
@@ -735,7 +804,7 @@ impl Bus {
                                 socket.peer,
                                 RESET,
                                 Bytes::new(),
-                                socket.consumed,
+                                socket.consumed.load(Ordering::Relaxed),
                                 0,
                             )?;
                         }
@@ -763,17 +832,19 @@ impl AsyncRead for Stream {
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         if self.data.is_empty() {
             let Some(data) = ready!(self.rx.poll_recv(cx)) else {
                 return Poll::Ready(Ok(()));
             };
-            let _ = self
-                .tx
-                .send((self.port, Request::Consumed(data.len() as u32)));
             self.data = data;
         }
         let n = out.remaining().min(self.data.len());
-        out.put_slice(&self.data.split_to(n));
+        out.put_slice(&self.data[..n]);
+        self.data.advance(n);
+        self.consumed(n);
         Poll::Ready(Ok(()))
     }
 }

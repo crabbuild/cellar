@@ -5,12 +5,13 @@
 use super::policy::Protocol;
 use anyhow::{ensure, Result};
 use bytes::Bytes;
-use fastwebsockets::{Frame, OpCode};
+use fastwebsockets::{Frame, OpCode, Payload};
 use futures_util::{future::BoxFuture, FutureExt};
 use std::{io, net::SocketAddr, time::Duration};
 use tokio::sync::mpsc;
 
 const LIMIT: usize = 64 * 1024;
+const MAX_PACKET: usize = LIMIT + 5;
 const ID: u32 = 1; // Each WebSocket carries just one stream.
 
 fn packet(op: u8, payload: &[u8]) -> Vec<u8> {
@@ -39,6 +40,48 @@ fn credit(data: &[u8], id: u32) -> Result<u32> {
     Ok(u32::from_le_bytes(data[5..].try_into()?))
 }
 
+// WebSocket frames may split the Wisp header itself. Only complete messages
+// can advance credit, deliver a datagram or signal a successful close.
+#[derive(Default)]
+struct Fragments {
+    pending: Option<Vec<u8>>,
+}
+
+impl Fragments {
+    fn push(&mut self, frame: Frame<'_>, limit: usize) -> Result<Option<Bytes>> {
+        match frame.opcode {
+            OpCode::Binary if self.pending.is_none() => {
+                ensure!(frame.payload.len() <= limit, "oversized Wisp message");
+                if frame.fin {
+                    return Ok(Some(match frame.payload {
+                        Payload::Bytes(bytes) => bytes.freeze(),
+                        Payload::Owned(bytes) => bytes.into(),
+                        borrowed => Bytes::copy_from_slice(&borrowed),
+                    }));
+                }
+                self.pending = Some(frame.payload.into());
+                Ok(None)
+            }
+            OpCode::Continuation => {
+                let Some(bytes) = &mut self.pending else {
+                    anyhow::bail!("unexpected Wisp continuation");
+                };
+                ensure!(
+                    frame.payload.len() <= limit.saturating_sub(bytes.len()),
+                    "oversized Wisp message"
+                );
+                bytes.extend_from_slice(&frame.payload);
+                if frame.fin {
+                    Ok(self.pending.take().map(Bytes::from))
+                } else {
+                    Ok(None)
+                }
+            }
+            _ => anyhow::bail!("invalid Wisp frame sequence"),
+        }
+    }
+}
+
 pub(super) struct Tunnel {
     outbound: Option<mpsc::Sender<Vec<u8>>>,
     inbound: mpsc::Receiver<Bytes>,
@@ -61,18 +104,29 @@ impl Tunnel {
             .await
             .map_err(|_| anyhow::anyhow!("Wisp handshake failed"))?
             .socket;
-        ws.set_max_message_size(LIMIT + 6);
-        let initial = ws.read_frame().await?;
-        ensure!(
-            initial.fin && initial.opcode == OpCode::Binary,
-            "expected Wisp v1"
-        );
-        let mut available = credit(&initial.payload, 0)?;
+        // fastwebsockets uses an exclusive bound on each frame. Also
+        // bound the aggregate, with room for control frames at startup.
+        ws.set_max_message_size(126);
+        ws.set_auto_pong(false);
+        let mut fragments = Fragments::default();
+        let mut available = loop {
+            let frame = ws.read_frame().await?;
+            match frame.opcode {
+                OpCode::Ping => ws.write_frame(Frame::pong(frame.payload)).await?,
+                OpCode::Pong => {}
+                _ => {
+                    if let Some(data) = fragments.push(frame, 9)? {
+                        break credit(&data, 0)?;
+                    }
+                }
+            }
+            tokio::task::yield_now().await;
+        };
         ensure!(available > 0, "Wisp refused credit");
         let request = connect(protocol, target);
         ws.write_frame(Frame::binary(request.into())).await?;
         ws.set_auto_close(false);
-        ws.set_auto_pong(false);
+        ws.set_max_message_size(MAX_PACKET + 1);
         let (mut reader, mut writer) = ws.split(tokio::io::split);
         let (outbound, mut send) = mpsc::channel::<Vec<u8>>(2);
         let (receive, inbound) = mpsc::channel(2);
@@ -99,28 +153,24 @@ impl Tunnel {
                 match frame.opcode {
                     OpCode::Ping => writer.write_frame(Frame::pong(frame.payload)).await?,
                     OpCode::Pong => {}
-                    OpCode::Binary if frame.fin => {
-                        let data = &*frame.payload;
-                        ensure!(
-                            data.len() >= 5 && data[1..5] == ID.to_le_bytes(),
-                            "invalid Wisp stream"
-                        );
-                        match data[0] {
-                            2 if datagram || data.len() > 5 => {
-                                if receive
-                                    .send(Bytes::copy_from_slice(&data[5..]))
-                                    .await
-                                    .is_err()
-                                {
-                                    return Ok(());
+                    _ => {
+                        if let Some(data) = fragments.push(frame, MAX_PACKET)? {
+                            ensure!(
+                                data.len() >= 5 && data[1..5] == ID.to_le_bytes(),
+                                "invalid Wisp stream"
+                            );
+                            match data[0] {
+                                2 if datagram || data.len() > 5 => {
+                                    if receive.send(data.slice(5..)).await.is_err() {
+                                        return Ok(());
+                                    }
                                 }
+                                3 if !datagram => available = credit(&data, ID)?,
+                                4 if data.len() == 6 && matches!(data[5], 1 | 2) => return Ok(()),
+                                _ => anyhow::bail!("Wisp stream error"),
                             }
-                            3 if !datagram => available = credit(data, ID)?,
-                            4 if data.len() == 6 && matches!(data[5], 1 | 2) => return Ok(()),
-                            _ => anyhow::bail!("Wisp stream error"),
                         }
                     }
-                    _ => anyhow::bail!("invalid Wisp frame"),
                 }
                 tokio::task::yield_now().await;
             }

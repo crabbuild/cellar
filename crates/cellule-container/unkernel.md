@@ -30,9 +30,9 @@ Compile once and share the image. Native execution needs neither Node.js nor Doc
 | `Image::compile_jit(&bytes, 256)` | Experimental single-CPU acceleration for trusted jobs. No disk cache. |
 | `Image::compile_cached_jit(&bytes, directory, 256)` | Reuse the compute kernel cache. Each VM compiles its own guest blocks in memory, including after recovery. |
 
-Each VM gets 1–512 compilation attempts, up to 2 MiB of Wasm source and 16 MiB of compiled guest images. Expensive compilation raises the hotness threshold. Exhaustion returns to the interpreter.
+Each VM gets 1–512 compilation attempts, up to 2 MiB of Wasm source and 16 MiB of compiled guest images. Expensive compilation raises the hotness threshold. Each task waits for 16,384 interpreter stub calls before reusing other tasks’ blocks. Up to 1,024 extra bindings remain charged until their stores exit. Exhaustion returns to the interpreter.
 
-Check `image.guest_jit_stats()` for cumulative costs and the highest per-VM image charge. Budget separately for compiler scratch space, Wasmtime stores and the kernel.
+Optional `image.with_jit_chaining()?` links blocks through private task tables. In `image.guest_jit_stats()`, `chained` counts translations containing tail calls, `rebound` counts task reuse and `binding_limit` counts fallbacks at the binding cap. Budget separately for compiler scratch space, Wasmtime stores and the kernel.
 
 This example uses `anyhow` and reads `unkernel.wasm` from the working directory. Share the provider and pass the cell context to each job.
 

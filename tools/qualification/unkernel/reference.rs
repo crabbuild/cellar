@@ -7,6 +7,94 @@ use wasmkernel_sandbox::{Config, Exit, KernelSet, Kernels, Limits, Sandbox, Sand
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+// The sandbox wrapper does not enable kwshm. Boot the same initramfs as
+// the managed session and measure only named file operations in the VM.
+fn shared_files(kernel: PathBuf, cache: PathBuf, rounds: usize, size: usize) -> Result<()> {
+    use wasmkernel::{Command, Control, CpuEngine, End, Machine, Options, Shm, User, Vsock};
+    let options = Options {
+        kernel: Some(kernel),
+        cache_dir: Some(cache),
+        mem_mib: 256,
+        cpus: 1,
+        jit: false,
+        cpu_engine: CpuEngine::Kwemu,
+        vsock: Some(Vsock::closed()),
+        shm: Some(Shm::closed()),
+        net: None,
+        ..Default::default()
+    };
+    let vm = Machine::start(
+        options,
+        Control::new(),
+        Box::new(std::io::sink()),
+        Box::new(std::io::stderr()),
+    )
+    .map_err(|error| format!("shared file boot failed: {error:?}"))?;
+    let run = || -> Result<Vec<[u128; 2]>> {
+        let ready = vm
+            .exec(
+                &Command::new("/bin/sh")
+                    .args(["-ec", "test -d /dev/shm"])
+                    .user(User::Name("root".into())),
+            )
+            .map_err(|error| format!("guest startup failed: {error:?}"))?;
+        if !matches!(ready.status, End::Exited(0)) {
+            return Err("missing /dev/shm".into());
+        }
+        vm.shm_create("transfer", size as u64, 0o600)?.close()?;
+        let mut samples = Vec::new();
+        for round in 0..=rounds {
+            let bytes = payload(size, round);
+            let start = Instant::now();
+            let file = vm.shm_open("transfer")?;
+            file.write(0, &bytes)?;
+            if file.is_stale()? {
+                return Err("stale shared file after write".into());
+            }
+            file.close()?;
+            let upload = start.elapsed().as_micros();
+            let start = Instant::now();
+            let file = vm.shm_open("transfer")?;
+            let copy = file.read(0, size as u64)?;
+            if file.is_stale()? {
+                return Err("stale shared file after read".into());
+            }
+            file.close()?;
+            let download = start.elapsed().as_micros();
+            if copy != bytes {
+                return Err("shared file content mismatch".into());
+            }
+            if round > 0 {
+                samples.push([upload, download]);
+            }
+        }
+        Ok(samples)
+    };
+    let result = run();
+    let exit = vm.stop(wasmkernel::Exit {
+        code: 0,
+        reason: "finished measurement".into(),
+    });
+    let samples = result?;
+    if exit.code != 0 {
+        return Err("shared file guest failed to stop".into());
+    }
+    println!(
+        "{}",
+        json!({"samples":samples, "transfer_bytes": size, "profile":"kwshm"})
+    );
+    Ok(())
+}
+
+fn payload(size: usize, round: usize) -> Vec<u8> {
+    (0..size)
+        .map(|i| {
+            let page = if size > 65553 { i >> 12 } else { 0 };
+            (i ^ page ^ round) as u8
+        })
+        .collect()
+}
+
 const WORKLOADS: [&str; 3] = ["head -c 65536 /dev/zero >/tmp/bench && [ \"$(wc -c </tmp/bench)\" -eq 65536 ] && echo ok", "sha256sum /tmp/bench | grep -q ^de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc31 && echo ok", "gzip -c /tmp/bench >/tmp/bench.gz && gzip -dc /tmp/bench.gz >/tmp/unpacked && cmp /tmp/bench /tmp/unpacked && echo ok"];
 
 fn check(machine: &Sandbox, command: &str, expected: &[u8]) -> Result<()> {
@@ -23,6 +111,20 @@ fn main() -> Result<()> {
     let directory = PathBuf::from(args.next().ok_or("scratch")?);
     let rounds: usize = args.next().ok_or("rounds")?.parse()?;
     let cpus: u32 = args.next().ok_or("cpus")?.parse()?;
+    let transfer_bytes = args
+        .next()
+        .map(|s| s.parse::<usize>())
+        .transpose()?
+        .unwrap_or(65553);
+    if !(1..=1 << 20).contains(&transfer_bytes) {
+        return Err("invalid transfer size".into());
+    }
+    if let Some(mode) = args.next() {
+        if mode == "kwshm" && args.next().is_none() && cpus == 1 && (1..=100).contains(&rounds) {
+            return shared_files(set, directory.join("cache"), rounds, transfer_bytes);
+        }
+        return Err("invalid transfer size or extra arguments".into());
+    }
     let runtime = Sandboxes::new(Config {
         kernels: Kernels::Set(KernelSet::from_dir(&set)?),
         memory_mib: 256,
@@ -52,7 +154,7 @@ fn main() -> Result<()> {
             check(&session, &command, b"ok\n")?;
             *time = start.elapsed().as_micros();
         }
-        let payload: Vec<u8> = (0..65553).map(|i| (i ^ round) as u8).collect();
+        let payload = payload(transfer_bytes, round);
         let start = Instant::now();
         session.write_file("/tmp/transfer", &payload, Who::Root)?;
         let upload = start.elapsed().as_micros();
@@ -106,6 +208,9 @@ fn main() -> Result<()> {
     }
     parent.close()?;
     runtime.shutdown();
-    println!("{}", json!(samples));
+    println!(
+        "{}",
+        json!({"transfer_bytes": transfer_bytes, "samples": samples})
+    );
     Ok(())
 }

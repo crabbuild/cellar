@@ -7,7 +7,7 @@ use cellule_container::{
     unkernel::{Config, Gateway, Image},
     Ownership,
 };
-use fastwebsockets::{Frame, OpCode};
+use fastwebsockets::OpCode;
 use std::{sync::Arc, time::Duration};
 use tokio::net::TcpListener;
 
@@ -15,7 +15,7 @@ use tokio::net::TcpListener;
 mod handshake;
 
 async fn relay(listener: &TcpListener, kind: u8, port: u16) -> Result<()> {
-    let mut ws = handshake::accept(listener).await?;
+    let mut ws = handshake::accept(listener, true).await?;
     let mut connect = vec![1, 1, 0, 0, 0, kind];
     connect.extend_from_slice(&port.to_le_bytes());
     connect.extend_from_slice(b"192.0.2.8");
@@ -29,8 +29,7 @@ async fn relay(listener: &TcpListener, kind: u8, port: u16) -> Result<()> {
         if kind == 2 || request.ends_with(b"\r\n\r\n") {
             break;
         }
-        ws.write_frame(Frame::binary(vec![3, 1, 0, 0, 0, 1, 0, 0, 0].into()))
-            .await?;
+        handshake::send(&mut ws, &[3, 1, 0, 0, 0, 1, 0, 0, 0], true).await?;
     }
     let body = if kind == 1 {
         ensure!(request.starts_with(b"GET / HTTP/1."));
@@ -45,10 +44,9 @@ async fn relay(listener: &TcpListener, kind: u8, port: u16) -> Result<()> {
     for chunk in body.chunks(8192) {
         let mut packet = vec![2, 1, 0, 0, 0];
         packet.extend_from_slice(chunk);
-        ws.write_frame(Frame::binary(packet.into())).await?;
+        handshake::send(&mut ws, &packet, true).await?;
     }
-    ws.write_frame(Frame::binary(vec![4, 1, 0, 0, 0, 2].into()))
-        .await?;
+    handshake::send(&mut ws, &[4, 1, 0, 0, 0, 2], true).await?;
     Ok(())
 }
 

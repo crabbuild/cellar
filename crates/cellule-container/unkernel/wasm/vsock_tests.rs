@@ -27,6 +27,114 @@ async fn connection() -> Result<(Bus, Stream)> {
 }
 
 #[tokio::test]
+async fn cancelling_a_wasi_listener_releases_its_port_without_a_guest_packet() -> Result<()> {
+    let (client, mut bus) = Bus::new();
+    bus.init(3, 8192);
+    let listener = client.listen_wasi()?;
+    bus.pump(Duration::ZERO)?;
+    assert!(bus.sockets.contains_key(&WASI_PORT));
+    drop(listener);
+    bus.pump(Duration::ZERO)?;
+    assert!(bus.sockets.is_empty());
+    assert!(bus.pop().is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn pipe_credits_follow_reads_across_windows_and_wire_counter_wrap() -> Result<()> {
+    let (mut bus, mut stream) = connection().await?;
+    stream.batch_pipe_credits();
+    let port = stream.port;
+    let base = u32::MAX - 37;
+    let socket = bus.sockets.get_mut(&port).unwrap();
+    socket.received = base;
+    socket.advertised = base;
+    socket.consumed.store(base, Ordering::Relaxed);
+    let mut forwarded = base;
+    let mut out = vec![0xab];
+    for cycle in 0..4 {
+        for value in 0..32 {
+            bus.send(packet(port, DATA, 0), vec![cycle * 32 + value; 4096])?;
+        }
+        assert!(bus.send(packet(port, DATA, 0), vec![1]).is_err());
+        for part in 0..2 {
+            let half = WINDOW as usize / 2;
+            stream.append(half - 1, &mut out).await?;
+            assert!(!bus.pump(Duration::ZERO)?);
+            if part == 0 {
+                assert!(bus.send(packet(port, DATA, 0), vec![2]).is_err());
+            }
+            stream.append(1, &mut out).await?;
+            assert!(bus.pump(Duration::ZERO)?);
+            let credit = bus.pop().unwrap();
+            forwarded = forwarded.wrapping_add(half as u32);
+            assert_eq!(&credit.header[30..32], &CREDIT_UPDATE.to_le_bytes());
+            assert_eq!(&credit.header[40..44], &forwarded.to_le_bytes());
+            assert!(bus.pop().is_none());
+        }
+    }
+    assert_eq!(out.len(), 1 + 4 * WINDOW as usize);
+    assert_eq!(out[0], 0xab);
+    for (i, part) in out[1..].as_chunks::<4096>().0.iter().enumerate() {
+        assert!(part.iter().all(|&b| b == i as u8));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_requests_and_reverse_traffic_advertise_partial_reads() -> Result<()> {
+    let (mut bus, mut stream) = connection().await?;
+    stream.batch_pipe_credits();
+    let port = stream.port;
+    bus.send(packet(port, DATA, 0), vec![4; 19])?;
+    assert_eq!(stream.read(7).await?, &[4; 7][..]);
+    assert!(!bus.pump(Duration::ZERO)?);
+    bus.send(packet(port, CREDIT_REQUEST, 0), vec![])?;
+    let update = bus.pop().unwrap();
+    assert_eq!(&update.header[30..32], &CREDIT_UPDATE.to_le_bytes());
+    assert_eq!(&update.header[40..44], &7u32.to_le_bytes());
+    assert_eq!(stream.read(3).await?, &[4; 3][..]);
+    let writer = stream.writer();
+    let mut write = std::pin::pin!(writer.send(Bytes::from_static(b"x")));
+    assert!(futures_util::poll!(&mut write).is_pending());
+    bus.pump(Duration::ZERO)?;
+    write.now_or_never().unwrap()?;
+    let reply = bus.pop().unwrap();
+    assert_eq!(&reply.header[40..44], &10u32.to_le_bytes());
+    assert_eq!(&reply.payload[..], b"x");
+    drop(stream);
+    bus.pump(Duration::ZERO)?;
+    assert_eq!(&bus.pop().unwrap().header[40..44], &10u32.to_le_bytes());
+    assert!(bus.pop().is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn partial_tcp_reads_and_queued_notifications_never_double_credit() -> Result<()> {
+    use tokio::io::AsyncReadExt;
+
+    let (mut bus, mut stream) = connection().await?;
+    let port = stream.port;
+    bus.send(packet(port, DATA, 0), b"headerpayload".to_vec())?;
+    assert_eq!(AsyncReadExt::read(&mut stream, &mut []).await?, 0);
+    assert!(!bus.pump(Duration::ZERO)?);
+    assert_eq!(stream.read(6).await?, &b"header"[..]);
+    let mut first = [0; 2];
+    stream.read_exact(&mut first).await?;
+    assert_eq!(&first, b"pa");
+    bus.send(packet(port, CREDIT_REQUEST, 0), vec![])?;
+    assert_eq!(&bus.pop().unwrap().header[40..44], &8u32.to_le_bytes());
+    assert!(!bus.pump(Duration::ZERO)?);
+    let mut last = [0; 5];
+    stream.read_exact(&mut last).await?;
+    assert_eq!(&last, b"yload");
+    assert!(bus.pump(Duration::ZERO)?);
+    assert_eq!(&bus.pop().unwrap().header[40..44], &13u32.to_le_bytes());
+    assert!(bus.pop().is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn wasi_port_requires_a_listener_and_one_guest_peer() -> Result<()> {
     let (client, mut bus) = Bus::new();
     bus.init(3, 8192);

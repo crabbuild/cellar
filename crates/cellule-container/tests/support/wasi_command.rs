@@ -7,6 +7,158 @@ pub fn echo() -> Vec<u8> {
     command(false)
 }
 
+/// Use only scratch. The second invocation must also create the same name
+/// exclusively, even though the first invocation deliberately leaves it open.
+pub fn scratch() -> Vec<u8> {
+    use wasm_encoder::{
+        BlockType, CodeSection, ConstExpr, DataSection, EntityType, ExportKind, ExportSection,
+        Function, FunctionSection, ImportSection,
+        Instruction::*,
+        MemArg, MemArgTarget, MemorySection, MemoryType, Module, TypeSection,
+        ValType::{I32, I64},
+    };
+    let mut module = Module::new();
+    let mut types = TypeSection::new();
+    types
+        .ty()
+        .function([I32, I32, I32, I32, I32, I64, I64, I32, I32], [I32]);
+    types.ty().function([I32; 4], [I32]);
+    types.ty().function([I32, I64, I32, I32], [I32]);
+    types.ty().function([I32, I64], [I32]);
+    types.ty().function([I32; 3], [I32]);
+    types.ty().function([], []);
+    module.section(&types);
+    let mut imports = ImportSection::new();
+    for (name, ty) in [
+        ("path_open", 0),
+        ("fd_write", 1),
+        ("fd_seek", 2),
+        ("fd_filestat_set_size", 3),
+        ("fd_read", 1),
+        ("path_create_directory", 4),
+    ] {
+        imports.import("wasi_snapshot_preview1", name, EntityType::Function(ty));
+    }
+    module.section(&imports);
+    module.section(FunctionSection::new().function(5));
+    module.section(MemorySection::new().memory(MemoryType {
+        minimum: 1,
+        maximum: Some(1),
+        memory64: false,
+        shared: false,
+        page_size_log2: None,
+    }));
+    let mut exports = ExportSection::new();
+    exports.export("memory", ExportKind::Memory, 0);
+    exports.export("_start", ExportKind::Func, 6);
+    module.section(&exports);
+    let mut f = Function::new([(2, I32)]);
+    let load = I32Load(MemArg {
+        offset: 0,
+        align: 2,
+        target: MemArgTarget::Memory(0),
+        ordering: None,
+    });
+    let mut expect = |ops: &[wasm_encoder::Instruction<'_>], expected| {
+        for op in ops {
+            f.instruction(op);
+        }
+        for op in [
+            I32Const(expected),
+            I32Ne,
+            If(BlockType::Empty),
+            Unreachable,
+            End,
+        ] {
+            f.instruction(&op);
+        }
+    };
+    let open = |dir, ptr, len, flags, rights, inherit, result| {
+        [
+            dir,
+            I32Const(0),
+            I32Const(ptr),
+            I32Const(len),
+            I32Const(flags),
+            I64Const(rights),
+            I64Const(inherit),
+            I32Const(0),
+            I32Const(result),
+            Call(0),
+        ]
+    };
+    let rw = (1 << 1) | (1 << 2) | (1 << 6) | (1 << 22);
+    // Refuse traversal and a bad return pointer before creating any name.
+    expect(&open(I32Const(3), 32, 4, 5, rw, 0, 16), 76);
+    expect(&open(I32Const(3), 35, 1, 5, rw, 0, -1), 21);
+    // A restricted duplicate of the preopen cannot create entries, grant
+    // write rights to another descriptor, or truncate a file.
+    expect(&open(I32Const(3), 32, 1, 2, 1 << 13, 1 << 1, 16), 0);
+    expect(
+        &[
+            I32Const(16),
+            load.clone(),
+            LocalTee(1),
+            I32Const(35),
+            I32Const(1),
+            Call(5),
+        ],
+        76,
+    );
+    expect(&open(LocalGet(1), 35, 1, 1, 2, 0, 16), 76);
+    expect(&open(LocalGet(1), 35, 1, 0, rw, 0, 16), 76);
+    expect(&open(LocalGet(1), 35, 1, 8, 2, 0, 16), 76);
+    expect(&open(I32Const(3), 35, 1, 5, rw, 0, 16), 0);
+    expect(&open(I32Const(3), 35, 1, 5, rw, 0, 16), 20);
+    expect(
+        &[
+            I32Const(16),
+            load.clone(),
+            LocalTee(0),
+            I64Const(5),
+            Call(3),
+        ],
+        51,
+    );
+    let seek = |n| [LocalGet(0), I64Const(n), I32Const(0), I32Const(24), Call(2)];
+    let io = |fd, op| [fd, I32Const(0), I32Const(1), I32Const(8), Call(op)];
+    expect(&seek(1 << 30), 0);
+    expect(&io(LocalGet(0), 1), 51);
+    expect(&seek(0), 0);
+    expect(&io(LocalGet(0), 1), 0);
+    expect(&[I32Const(8), load.clone()], 4);
+    expect(&io(LocalGet(0), 1), 51);
+    expect(&seek(0), 0);
+    expect(
+        &[
+            I32Const(64),
+            I32Const(0),
+            I32Store(MemArg {
+                offset: 0,
+                align: 2,
+                target: MemArgTarget::Memory(0),
+                ordering: None,
+            }),
+            LocalGet(0),
+            I32Const(0),
+            I32Const(1),
+            I32Const(8),
+            Call(4),
+        ],
+        0,
+    );
+    expect(&[I32Const(8), load], 4);
+    expect(&io(I32Const(1), 1), 0);
+    f.instruction(&End);
+    module.section(CodeSection::new().function(&f));
+    let mut data = DataSection::new();
+    data.active(0, &ConstExpr::i32_const(0), [64, 0, 0, 0, 4, 0, 0, 0]);
+    data.active(0, &ConstExpr::i32_const(32), *b"../x");
+    data.active(0, &ConstExpr::i32_const(64), [1, 0, 255, 10]);
+    module.section(&data);
+    module.finish()
+}
+
 /// Open a nested read-only file, skip the first byte and stream the rest to
 /// stdout. Traps if a denied request succeeds or descriptor accounting drifts.
 pub fn input() -> Vec<u8> {
