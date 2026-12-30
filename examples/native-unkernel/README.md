@@ -386,7 +386,7 @@ unused pages once and records
 
 For a full day in one release process, choose a settled RSS growth budget
 and a new output directory. The [soak harness](../../tools/qualification/unkernel/soak.py)
-compares the median during hour two with the last hour, including allocator retention.
+compares hour two’s median with every later rolling hour and the final hour before allocator trimming.
 
 ```sh
 python3 tools/qualification/unkernel/soak.py target/release/examples/unkernel-bench ~/Workspace/soak --max-growth-mib 64

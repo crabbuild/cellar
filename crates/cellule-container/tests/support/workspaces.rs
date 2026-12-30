@@ -102,8 +102,7 @@ impl Cell for Fixture {
                 }
                 phase if phase.starts_with("smp-") => {
                     let (action, count) = phase.rsplit_once('-').context("missing SMP profile")?;
-                    let compact = action.strip_suffix("-compact");
-                    let step = compact.unwrap_or(action);
+                    let step = action.strip_suffix("-compact").unwrap_or(action);
                     let count = count.parse::<u32>()?;
                     ensure!(matches!(step, "smp-start" | "smp-recover"));
                     ensure!(matches!(count, 2 | 4 | 8 | 16));
@@ -117,18 +116,14 @@ impl Cell for Fixture {
                     } else {
                         "test \"$(cat /tmp/owner)\" = parent"
                     };
-                    // Only fresh compact boots should change the RCU default.
+                    // Every fresh SMP boot should use the same RCU setting.
                     // A guest override must survive the first checkpoint.
-                    let rcu = match compact {
-                        Some("smp-start") => {
-                            r#"f=/sys/module/rcutree/parameters/jiffies_till_first_fqs
+                    let rcu = if step == "smp-start" {
+                        r#"f=/sys/module/rcutree/parameters/jiffies_till_first_fqs
                                test "$(cat "$f")" = 0
                                echo 1 > "$f""#
-                        }
-                        Some("smp-recover") => {
-                            r#"test "$(cat /sys/module/rcutree/parameters/jiffies_till_first_fqs)" = 1"#
-                        }
-                        _ => "",
+                    } else {
+                        r#"test "$(cat /sys/module/rcutree/parameters/jiffies_till_first_fqs)" = 1"#
                     };
                     let script = format!(
                         "{prefix}\n{rcu}\ncat /sys/devices/system/cpu/online; grep -c ^processor /proc/cpuinfo"
@@ -156,6 +151,19 @@ impl Cell for Fixture {
                         ensure!(
                             command(&mut child, &context, "cat /tmp/owner").await? == b"child\n"
                         );
+                        // Also restore from storage after dropping the handle.
+                        // The paired workload commits again on this path.
+                        let generation = child.generation();
+                        child.hibernate(&context).await?;
+                        drop(child);
+                        ensure!(provider.active_guests() == 0);
+                        let mut child = provider.workspace(&context, "smp-child").await?;
+                        ensure!(child.generation() == generation);
+                        let check =
+                            format!("{rcu}\ncat /tmp/owner; cat /sys/devices/system/cpu/online");
+                        let reopened = command(&mut child, &context, &check).await?;
+                        ensure!(reopened == format!("child\n0-{}\n", count - 1).as_bytes());
+                        ensure!(child.generation() == generation + 1);
                         child.delete(&context).await?;
                         keep(ws);
                     } else {
@@ -749,5 +757,6 @@ async fn exercise_smp(image: Image, count: u32, compact: bool) -> Result<()> {
     let usage = provider.resource_usage().unwrap();
     ensure!(usage.peak_vcpus == count as usize && usage.peak_checkpoint_bytes > 0);
     ensure!(usage.vcpus == 0 && usage.memory_bytes == 0);
+    ensure!(usage.guests == 0 && usage.checkpoint_bytes == 0 && usage.refusals == 0);
     Ok(())
 }

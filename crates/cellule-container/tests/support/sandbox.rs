@@ -600,6 +600,28 @@ pub(super) async fn invoke(provider: &Unkernel, ctx: &Context, phase: &str) -> R
             futures_util::future::try_join(file.read_file_stream(path, length, tx), collect)
                 .await?;
             ensure!(file.generation() == 1);
+            // Buffered writes must truncate in place, reset permissions,
+            // reject non-regular targets and publish only on success.
+            let setup = file
+                .run(shell(
+                    "echo old >/tmp/item; chmod 644 /tmp/item; ln -s item /tmp/link",
+                ))
+                .await?;
+            ensure!(setup.exit_code == 0 && file.generation() == 2);
+            for bad in ["/", "/tmp", "/tmp/link", "/missing/item"] {
+                ensure!(file.write_file(bad, b"bad").await.is_err());
+                ensure!(file.generation() == 2);
+            }
+            ensure!(file.read_file("/tmp/link", 4).await.is_err());
+            ensure!(file.read_file("/tmp/item", 4).await? == b"old\n");
+            file.write_file("/tmp/item", b"").await?;
+            ensure!(file.generation() == 3 && file.stat_file("/tmp/item").await?.mode == 0o600);
+            ensure!(file.read_file("/tmp/item", 0).await?.is_empty());
+            let payload: Vec<_> = (0..65553).map(|n| (n ^ (n >> 8)) as u8).collect();
+            file.write_file("/tmp/item", payload.clone()).await?;
+            ensure!(file.generation() == 4);
+            file.hibernate().await?;
+            ensure!(file.read_file("/tmp/item", payload.len()).await? == payload);
             file.delete().await?;
         }
         "sdk-errors" => {

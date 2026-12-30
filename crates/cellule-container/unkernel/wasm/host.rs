@@ -24,6 +24,7 @@ pub(super) struct Host {
     pub disk: Option<bytes::Bytes>,
     pub dirty: Option<SharedMemory>,
     pub ranks: Option<SharedMemory>,
+    pub(super) smp: bool,
     pub(super) tracker: super::memory::Tracker,
     pub irq: usize,
     pub stop: CancellationToken,
@@ -67,12 +68,12 @@ fn put_packet(
 
 impl Host {
     fn boot_args(&self) -> [&'static [u8]; 2] {
-        // Compact SMP guests can park immediately after a command. Let
+        // SMP guests can park immediately after a command. Let
         // Linux start its first RCU quiescent-state scan without waiting
         // a tick for each grace period. Set this only on boot so a restore
         // preserves the guest's own tuning. Keep the root overlay in RAM.
-        // Single-CPU compact compute has ranks but no dirty-page bitmap.
-        let command: &[u8] = if self.ranks.is_some() && self.dirty.is_some() {
+        // The wait depends on CPU topology, independent of dispatch mode.
+        let command: &[u8] = if self.smp {
             b"console=hvc0 rdinit=/init kw.root=initramfs rcutree.jiffies_till_first_fqs=0\0"
         } else {
             b"console=hvc0 rdinit=/init kw.root=initramfs\0"
@@ -95,6 +96,7 @@ impl Host {
             data: None,
             dirty: None,
             ranks: None,
+            smp: false,
             tracker: Default::default(),
             irq: 0,
             start: asyncrt::instant(),
@@ -112,6 +114,7 @@ impl Host {
         host.bus.console = self.bus.console.clone();
         host.dirty = self.dirty.clone();
         host.ranks = self.ranks.clone();
+        host.smp = self.smp;
         host.disk = self.disk.clone();
         host.tasks = self.tasks.clone();
         host.meter = self.meter.secondary();
@@ -268,6 +271,12 @@ impl Host {
                 if status == -16 {
                     let _ = reply.send(Ok(Park::Busy));
                     return Ok(0);
+                }
+                // Once IRQ 8 is raised, consume its callback even if the
+                // requester went away. Refuse a successful park before
+                // reading the free map or modifying the snapshot tracker.
+                if status == 0 && reply.is_closed() {
+                    return Ok(-16);
                 }
                 let saved = (|| {
                     ensure!(status == 0, "kernel refused checkpoint ({status})");

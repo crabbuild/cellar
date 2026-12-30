@@ -97,7 +97,8 @@ impl Image {
     }
 
     /// Compile the pinned Linux image for 1–16 CPUs. More than one CPU uses
-    /// the SMP kernel embedded in the upstream bundle.
+    /// the SMP kernel embedded in the upstream bundle. Fresh SMP boots
+    /// start the first RCU quiescent-state scan without a tick delay.
     pub fn compile_with_cpus(bytes: &[u8], cpus: u32) -> Result<Self> {
         Self::load(bytes, None, cpus, Profile::Portable)
     }
@@ -852,6 +853,7 @@ impl Image {
         ensure!(meter.sample(), "CPU budget exhausted");
         let memory = SharedMemory::new(&self.engine, MemoryType::shared(mib * 16, mib * 16)?)?;
         let mut host = Host::new(bus, stop.clone(), self.initrd.clone());
+        host.smp = self.cpus > 1;
         if let Some(ranks) = &self.ranks {
             host.ranks = Some(ranks.allocate(&self.engine)?);
         }

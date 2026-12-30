@@ -272,21 +272,21 @@ jobs:
             mv "$report" "$RUNNER_TEMP/paired-$count.json"
           done
           exit "$failed"
-      - name: Restore compact Linux workspaces with fresh and cached dispatch
+      - name: Restore portable and compact SMP workspaces after dropping the child handle
         if: success() || failure()
         shell: bash
         run: |
           set -euo pipefail
           CELLULE_UNKERNEL_SMP_MATRIX=1 cargo test --release --locked -j2 -p cellule-container \
             --features unkernel-wasmtime --test unkernel -- --ignored --exact \
-            workspaces::workspace_compact_smp 2>&1 | tee "$RUNNER_TEMP/compact-workspaces.log"
-          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/compact-workspaces.log"
+            --test-threads=1 workspaces::workspace_compact_smp workspaces::workspace_smp 2>&1 | tee "$RUNNER_TEMP/smp-workspaces.log"
+          grep -F 'test result: ok. 2 passed;' "$RUNNER_TEMP/smp-workspaces.log"
       - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: paired-linux-${{ matrix.arch }}
           path: |
-            ${{ runner.temp }}/compact-workspaces.log
+            ${{ runner.temp }}/smp-workspaces.log
             ${{ runner.temp }}/paired-*.json
             ${{ runner.temp }}/partial-*.json
           if-no-files-found: error
@@ -572,6 +572,8 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Test sustained memory checks
+        run: python3 -m unittest tools.qualification.unkernel.test_soak
       - name: Build the pinned release host
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
@@ -605,6 +607,8 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Test sustained memory checks
+        run: python3 -m unittest tools.qualification.unkernel.test_soak
       - name: Build the governed host and offline process worker
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
@@ -642,15 +646,16 @@ jobs:
             .results.prepared.startup_us.n == 12 and .results.warm.provider_us.n == 120 and
             .governor.memory_bytes == 0 and .governor.guests == 0 and
             .governor.checkpoint_bytes == 0 and .governor.vcpus == 0' "$RUNNER_TEMP/soak.json"
-      - name: Compare settled memory before any final allocator trim
-        if: startsWith(inputs.mode, 'linux-release')
+      - name: Check sustained memory growth before allocator trim
         run: |
           python3 - "$RUNNER_TEMP/soak.json" "$CELLULE_UNKERNEL_SOAK_SECONDS" <<'PYTHON'
           import json
           from pathlib import Path
           import sys
           from tools.qualification.unkernel.soak import verify
-          result = verify(json.loads(Path(sys.argv[1]).read_text()), int(sys.argv[2]), 64)
+          path = Path(sys.argv[1])
+          result = verify(json.loads(path.read_text()), int(sys.argv[2]), 64)
+          path.with_name("soak-summary.json").write_text(json.dumps(result, indent=2))
           print(json.dumps(result))
           if not result["passed"]:
               raise SystemExit("Settled RSS growth exceeded 64 MiB")
@@ -659,7 +664,9 @@ jobs:
         if: always()
         with:
           name: unkernel-soak
-          path: ${{ runner.temp }}/soak.json
+          path: |
+            ${{ runner.temp }}/soak.json
+            ${{ runner.temp }}/soak-summary.json
           if-no-files-found: error
   unkernel_managed_load:
     if: inputs.mode == 'linux-managed-load' || inputs.mode == 'linux-sandbox' || inputs.mode == 'qualification' || inputs.mode == 'linux-release' || inputs.mode == 'linux-coverage'

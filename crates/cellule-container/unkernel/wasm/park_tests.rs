@@ -59,6 +59,24 @@ async fn exercise() -> Result<()> {
         assert_eq!(host.bus.len(), 0);
     }
 
+    // Drop the request after notification. A valid map would produce
+    // a successful save if the host ignored cancellation at the barrier.
+    {
+        let mut abandoned = std::pin::pin!(client.checkpoint(8));
+        assert!(futures_util::poll!(&mut abandoned).is_pending());
+        host.service(&ram, Duration::ZERO)?;
+        assert_eq!(u32::from_le_bytes(get(&ram, host.irq)?), 1 << 8);
+    }
+    put(&ram, host.irq, &[0; 4])?;
+    let args = [Val::I32(0), Val::I64(0), Val::I64(0), Val::I64(1)];
+    assert_eq!(host.call("wasm_snapshot_point", (&ram).into(), &args)?, -16);
+    assert!(host.capture.is_none());
+    let mut next = std::pin::pin!(client.checkpoint(8));
+    assert!(futures_util::poll!(&mut next).is_pending());
+    host.service(&ram, Duration::ZERO)?;
+    answer(&mut host, &ram, 0, false)?;
+    assert_eq!(next.await?.cid, 42);
+
     // Cancelling while the guest resumes must not leave a detached retry.
     {
         let mut request = std::pin::pin!(client.checkpoint(4));

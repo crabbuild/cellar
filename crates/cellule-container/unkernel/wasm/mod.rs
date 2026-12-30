@@ -465,7 +465,7 @@ impl Guest {
                 return Ok(crate::values::exec_output(code, out, err));
             }
             ReadFile | WriteFile | ListFiles | StatFile => {
-                return files::execute(&self.client, op, &input, limit).await
+                return files::execute(self, op, &input, limit).await
             }
             WaitPort => {
                 port::wait(&self.client, number("port")? as u16, number("timeout_ms")?).await?
