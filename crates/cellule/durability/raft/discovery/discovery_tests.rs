@@ -872,7 +872,7 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
                 result
             };
             let (first, second, observed) = futures_util::join!(
-                a.run(rx, stop.clone()),
+                a.run(rx, stop.clone(), 0, None),
                 b.supervise(reader, updates, stop, |_| Ok(())),
                 check
             );
@@ -1061,16 +1061,35 @@ fn missing_peer_retries_bound_failed_rounds_without_starving_healing() {
     use seeds::{MissingRetry, Round};
     let mut rng = StdRng::seed_from_u64(84);
     let mut retry = MissingRetry::default();
+    // After a real miss, defer while previously silent listeners return.
+    // Stale progress and repeated up/down notifications cannot buy time.
+    retry.failed(0, 500, &mut rng);
+    retry.joined(14_000, 502);
+    assert_eq!(retry.round(15_000, 1000, 502), Round::Missing);
+    retry.joined(15_000, 503);
+    assert_eq!(retry.round(15_001, 1000, 503), Round::Defer);
+    assert_eq!(retry.round(15_001, 1000, 502), Round::Missing);
+    assert_eq!(retry.round(15_001, 1000, 990), Round::Missing);
+    retry.joined(19_999, 503);
+    assert_eq!(retry.round(20_000, 1000, 503), Round::Missing);
+    retry.joined(44_999, 504);
+    assert_eq!(retry.round(45_000, 1000, 504), Round::Missing);
+    retry.failed(45_000, 504, &mut rng);
+    for n in 1..60 {
+        retry.joined(45_000 + n * 1000, 504 + n as usize);
+    }
+    assert_eq!(retry.round(105_000, 1000, 563), Round::Missing);
+    retry.reset();
     for (total, active) in [(64, 2), (1000, 0), (1000, 999)] {
         assert_eq!(retry.round(0, 1000, 700), Round::Missing);
-        retry.failed(1, &mut rng);
+        retry.failed(1, 700, &mut rng);
         // A changed missing population must not let everyone try again.
         assert_eq!(retry.round(12_000, 999, 700), Round::Defer);
         assert_eq!(retry.round(15_001, 999, 700), Round::Missing);
-        retry.failed(15_002, &mut rng);
+        retry.failed(15_002, 700, &mut rng);
         assert_eq!(retry.round(39_001, 999, 997), Round::Defer);
         assert_eq!(retry.round(45_002, 999, 997), Round::Missing);
-        retry.failed(45_003, &mut rng);
+        retry.failed(45_003, 997, &mut rng);
         assert_eq!(retry.round(45_004, total, active), Round::Ordinary);
     }
     for total in [65, 143, 1000] {
@@ -1085,7 +1104,7 @@ fn missing_peer_retries_bound_failed_rounds_without_starving_healing() {
             }
             if retry.round(now, total, total / 2) == Round::Missing {
                 attempts.push(now);
-                retry.failed(now, &mut rng);
+                retry.failed(now, total / 2, &mut rng);
             }
         }
         assert_eq!(samples, 54);
@@ -1095,7 +1114,7 @@ fn missing_peer_retries_bound_failed_rounds_without_starving_healing() {
         );
         retry.reset();
         assert_eq!(retry.round(180_000, total, total / 2), Round::Missing);
-        retry.failed(180_000, &mut rng);
+        retry.failed(180_000, total / 2, &mut rng);
         assert_eq!(retry.round(195_000, total, total / 2), Round::Missing);
     }
 }
@@ -1372,6 +1391,22 @@ async fn thousand_boot_catalog_rollout_verifies_all_generations() -> anyhow::Res
         (2, TrustStage::Reissued),
         (3, TrustStage::Final),
     ] {
+        let sample = seeds::ResumeSeeds::capture(
+            &trust,
+            peer(1).node,
+            &mut StdRng::seed_from_u64(step as u64),
+        )?;
+        let before = sample.sampled().to_vec();
+        assert_eq!(before.len(), 24);
+        assert!(before.iter().all(|p| p.node != peer(1).node));
+        assert_eq!(
+            before
+                .iter()
+                .map(|p| p.node)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            24
+        );
         for (i, (boot, signer, ads)) in hosts.iter().enumerate() {
             if i == 999 && step < 3 {
                 let (first, key, identities) = &hosts[0];
@@ -1400,9 +1435,27 @@ async fn thousand_boot_catalog_rollout_verifies_all_generations() -> anyhow::Res
         let cold = hosts[999].0.trust_snapshot(timeout).await?;
         cold.check_successor(&trust)?;
         assert_eq!(cold.participants().count(), 1000);
+        let mut current = Roster::new();
         for (host, _, ads) in &hosts {
             assert_eq!(cold.discovery_for(host).unwrap().1, ads[step]);
+            let next = Peer::from_host(host, cold.discovery_for(host).unwrap().0)?;
+            current.insert(next.node, next);
         }
+        // A rotation during suspension is only a hint. Skip an unchanged
+        // identity, a withdrawn peer and every kind of different binding.
+        current.insert(before[0].node, before[0]);
+        current.remove(&before[1].node);
+        current.get_mut(&before[2].node).unwrap().boot = before[1].boot;
+        current.get_mut(&before[3].node).unwrap().process = before[1].process;
+        current.get_mut(&before[4].node).unwrap().epoch += 1;
+        current.get_mut(&before[5].node).unwrap().service_only = true;
+        assert_eq!(
+            sample.targets(&current),
+            before[6..9]
+                .iter()
+                .map(|p| current[&p.node])
+                .collect::<Vec<_>>()
+        );
     }
     let (owner, signer, ads) = &hosts[0];
     // A leaf is still reserved when its old owner has rotated away from

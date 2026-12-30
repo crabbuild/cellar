@@ -199,11 +199,31 @@ impl Service {
         let mut control = self.monitor.control(self.options.observe_only);
         let mut staged = None;
         let mut admitted = VecDeque::<u64>::new();
+        let mut suspended = None;
         'owner: loop {
             if *stop.borrow() {
                 return Ok(());
             }
             let initial = trust.borrow().1.clone();
+            // Keep the baseline across offline rotations and interrupted
+            // resumes. Capturing a scheduling hint must never block a stop
+            // or make the targeted directory depend on gossip.
+            let resume_seeds = if self.listener.is_some() {
+                suspended.take()
+            } else {
+                suspended.get_or_insert_with(|| {
+                    seeds::ResumeSeeds::capture(
+                        &initial,
+                        self.local,
+                        &mut asyncrt::rng("raft-discovery-resume"),
+                    )
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(%error, "no discovery sample for resume");
+                        seeds::ResumeSeeds::default()
+                    })
+                });
+                None
+            };
             let host = initial
                 .node(self.local)
                 .ok_or_else(|| anyhow::anyhow!("missing local discovery node"))?;
@@ -222,7 +242,7 @@ impl Service {
             };
             let mut resume = None;
             let (mut rotation, cause) = asyncrt::select! {
-                result = self.run(trust.clone(),stop.clone()) => {
+                result = self.run(trust.clone(),stop.clone(),0,resume_seeds) => {
                     match result {
                         Ok(())=> return Ok(()),
                         Err(error)=>{

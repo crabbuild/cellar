@@ -7,7 +7,7 @@ use super::{
     codec::Wire,
     exchange::{Capture, Expected},
     hints::{Hint, Hints},
-    seeds::{MissingRetry, Round},
+    seeds::{MissingRetry, ResumeSeeds, Round},
     *,
 };
 use crate::{asyncrt, raft::fleet_catalog::FleetTrustSnapshot};
@@ -363,19 +363,21 @@ pub(super) fn discovery_config(
 }
 
 impl Service {
-    pub(crate) async fn run(
+    pub(super) async fn run_with_announcement_delay(
         &self,
         trust: watch::Receiver<Trust>,
         stop: watch::Receiver<bool>,
+        announce_after: u64,
     ) -> anyhow::Result<()> {
-        self.run_with_announcement_delay(trust, stop, 0).await
+        self.run(trust, stop, announce_after, None).await
     }
 
-    pub(super) async fn run_with_announcement_delay(
+    pub(super) async fn run(
         &self,
         mut trust: watch::Receiver<Trust>,
         mut stop: watch::Receiver<bool>,
         announce_after: u64,
+        mut resume_seeds: Option<ResumeSeeds>,
     ) -> anyhow::Result<()> {
         let Some(listener) = &self.listener else {
             if !*stop.borrow() {
@@ -458,10 +460,17 @@ impl Service {
         let mut receipts = Dials::default();
         let mut catch_up = 0u8;
         let mut retry = MissingRetry::default();
-        let mut announce = announce_after;
         let mut tokens = 128 * 1024u64;
         let mut last = asyncrt::mono_ms();
         let mut schedule = asyncrt::rng("raft-discovery-seeds");
+        // Accept traffic immediately. Give remote safety polls a chance
+        // to install our new signed generation before requesting Feeds.
+        let announce_after = if large && resume_seeds.is_some() {
+            announce_after.max(last.saturating_add(schedule.gen_range(500..=750)))
+        } else {
+            announce_after
+        };
+        let mut announce = announce_after;
         let mut seed = schedule.gen_range(0..usize::MAX);
         let mut rejoin = Rejoin::new(own, last, schedule.gen_range(0..usize::MAX));
         rejoin.next = rejoin.next.max(announce_after);
@@ -598,26 +607,32 @@ impl Service {
                 // yet be accepting traffic. Sample connected peers for Feeds,
                 // keeping every fourth attempt for direct partition healing.
                 let connected = seeds.connected();
-                let targets =
-                    if sample_connected(destinations.len(), connected.len(), &mut catch_up) {
-                        let index = schedule.gen_range(0..connected.len());
-                        roster
-                            .read()
-                            .get(&connected[index])
-                            .copied()
-                            .into_iter()
-                            .collect()
+                let resumed = resume_seeds
+                    .take()
+                    .filter(|_| large && connected.is_empty())
+                    .map(|sample| sample.targets(&roster.read()))
+                    .unwrap_or_default();
+                let targets = if !resumed.is_empty() {
+                    resumed
+                } else if sample_connected(destinations.len(), connected.len(), &mut catch_up) {
+                    let index = schedule.gen_range(0..connected.len());
+                    roster
+                        .read()
+                        .get(&connected[index])
+                        .copied()
+                        .into_iter()
+                        .collect()
+                } else {
+                    round = retry.round(now, destinations.len(), connected.len());
+                    if round == Round::Defer {
+                        // Keep the next missing rank. Never redirect a
+                        // skipped request to a connected listener.
+                        self.monitor.missing_deferred();
+                        Vec::new()
                     } else {
-                        round = retry.round(now, destinations.len(), connected.len());
-                        if round == Round::Defer {
-                            // Keep the next missing rank. Never redirect a
-                            // skipped request to a connected listener.
-                            self.monitor.missing_deferred();
-                            Vec::new()
-                        } else {
-                            seeds.targets(&roster.read(), &mut seed)
-                        }
-                    };
+                        seeds.targets(&roster.read(), &mut seed)
+                    }
+                };
                 // Cursor advancement is one rank per cold round. A congested
                 // listener can still visit every seed with a single dial.
                 for target in targets.into_iter().take(if shedding { 1 } else { 3 }) {
@@ -670,6 +685,7 @@ impl Service {
                     }
                     OwnedNotification::MemberUp(peer) | OwnedNotification::Rename(_, peer) => {
                         seeds.observe(&roster.read(), peer, true);
+                        retry.joined(now, seeds.connected().len());
                         self.monitor.up(peer);
                         // Managed directory hints only schedule work for managed
                         // hosts. A service listener exposes its own bounded queue.
@@ -803,7 +819,7 @@ impl Service {
                             pressure.congested(finished, "dial_timeout");
                         }
                         let direction = if missing {
-                            retry.failed(finished, &mut schedule);
+                            retry.failed(finished, seeds.connected().len(), &mut schedule);
                             observation::Direction::OutboundMissing
                         } else {
                             observation::Direction::Outbound

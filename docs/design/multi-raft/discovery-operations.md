@@ -64,9 +64,10 @@ rumor. Unknown or newer generations still require catalog verification.
 - Allow one pending request and three changes per boot per ten minutes, rotations included. Double retry ceilings up to 60 seconds.
 - Up to 64 participants use random delays of 1–5 seconds. Larger fleets spread automatic writers by verified roster position. At 1,000 participants the initial window is 45 seconds after a defunct instance and 60 seconds after trust expiry.
 - Wall time aligns attempts. Clock skew can cause collisions. Monotonic deadlines and conditional writes still apply. Target five changes per second. Cellule has no global rate enforcement.
-
 - Above 64 owners, sample observed peers from a random offset until convergence or 60 seconds after renewal. Wait 400–650 ms, or 750–1,000 ms after slow successes.
-- In these partitions, connected owners defer direct attempts to missing peers for 12–15 seconds after failure, then 24–30 seconds after repeated failures. Retry on the next eligible turn without skipping a seed. A successful direct exchange resets the delay. Cold joins, connected samples, SWIM probes and targeted lookups continue independently.
+- Managed owners sample up to 24 local identities on suspension. Above 64 participants, accept traffic immediately on resume. After 500–750 ms prefer up to three sampled peers with newer signed generations for the same boot. Use the verified roster for every dial.
+- After failing to reach a missing peer, connected owners wait 12–15 seconds, then 24–30 seconds on repeated failures. Success resets the delay. Retry on the next eligible turn without skipping a seed. Cold joins, connected samples, SWIM probes and targeted lookups remain independent.
+- While 10% or 64 peers remain missing, allow up to 30 extra seconds if observed membership grew by at least three since failure and reached a new high within five seconds. Catalog changes alone cannot defer a dial.
 
 Pause generation writes during a pinned terminal proof or loss of authority.
 Keep targeted routing. Never reset down timers or reuse a retired identity.
