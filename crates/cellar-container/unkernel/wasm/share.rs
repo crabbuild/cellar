@@ -21,7 +21,7 @@ pub(super) enum File {
 }
 
 pub(super) const MAX_ENTRIES: usize = 128;
-pub(super) const MAX: usize = 8 << 20;
+pub(super) const MAX: usize = crate::unkernel::shares::MAX_FILE;
 
 pub(super) use super::share_index::Files;
 

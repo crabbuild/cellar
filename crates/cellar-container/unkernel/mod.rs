@@ -45,6 +45,8 @@ mod template_memory;
 #[cfg(feature = "unkernel-wasmtime")]
 pub use template_memory::TemplateMemoryLimit;
 #[cfg(feature = "unkernel-wasmtime")]
+mod share_rows;
+#[cfg(feature = "unkernel-wasmtime")]
 mod shares;
 #[cfg(feature = "unkernel-wasmtime")]
 pub use shares::ShareLimits;

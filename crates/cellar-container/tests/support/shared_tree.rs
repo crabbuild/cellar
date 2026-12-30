@@ -43,7 +43,7 @@ pub(super) async fn step(runtime: &Unkernel, ctx: &Context, phase: &str) -> Resu
                 db.sql(
                     &format!(
                         "CREATE TRIGGER {name} BEFORE {op} ON unkernel_share_files
-                    WHEN OLD.share='build' AND OLD.name LIKE 'cache-%'
+                    WHEN OLD.share='build' AND instr(OLD.name,'cache-')>0
                     BEGIN SELECT RAISE(ABORT,'rewrote clean file'); END"
                     ),
                     &[],
@@ -62,7 +62,8 @@ pub(super) async fn step(runtime: &Unkernel, ctx: &Context, phase: &str) -> Resu
         "share-fail" => {
             db.sql(
                 "CREATE TRIGGER inject_share_failure BEFORE INSERT ON unkernel_share_files
-                    WHEN NEW.name='new' BEGIN SELECT RAISE(ABORT,'forced share failure'); END",
+                    WHEN NEW.share='build' AND (NEW.name='new' OR NEW.name GLOB '///???/new')
+                    BEGIN SELECT RAISE(ABORT,'forced share failure'); END",
                 &[],
             )?;
             let job = Job::new([
@@ -73,7 +74,7 @@ pub(super) async fn step(runtime: &Unkernel, ctx: &Context, phase: &str) -> Resu
             let error = runtime
                 .run_shared_with_limits(ctx, "build", job, limits)
                 .await
-                .unwrap_err();
+                .expect_err("the injected failure must abort the share transaction");
             ensure!(
                 format!("{error:#}").contains("forced share failure"),
                 "{error:#}"

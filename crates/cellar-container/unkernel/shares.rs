@@ -2,12 +2,12 @@
 
 //! A private 9P working copy per disposable job. SQLite generations fence
 //! concurrent writers. Live descriptor grants deliberately bypass this path.
-use super::{wasm::Input, Job, Unkernel};
+use super::{share_rows, wasm::Input, Job, Unkernel};
 use crate::Validation;
 use anyhow::{ensure, Context as _, Result};
 use cellar::sdk::{containers::ExecOutput, storage::SqlValue, Context, Storage};
-use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+
+pub(super) const MAX_FILE: usize = 8 << 20;
 
 /// Bounds for one cell-owned 9P tree. Detached files and removed names
 /// remain charged until the guest unmounts. Host grants have fixed limits.
@@ -92,21 +92,17 @@ impl Unkernel {
                 "SELECT name,data FROM unkernel_share_files WHERE share=? ORDER BY name",
                 &[name.into()],
             )?;
-            let mut files = Vec::new();
-            let mut remaining = limits.bytes;
-            let mut original = BTreeMap::new();
-            while let Some(row) = cursor.next_raw()? {
+            let (files, original) = share_rows::load(limits, || {
+                let Some(row) = cursor.next_raw()? else {
+                    return Ok(None);
+                };
                 let Ok([SqlValue::Text(file), SqlValue::Blob(bytes)]) = <[_; 2]>::try_from(row)
                 else {
                     anyhow::bail!("invalid share entry");
                 };
-                ensure!(version > 0 && files.len() < limits.entries, Validation);
-                remaining = remaining
-                    .checked_sub(bytes.len())
-                    .context("oversized share")?;
-                original.insert(file.clone(), Sha256::digest(&bytes));
-                files.push((file, bytes));
-            }
+                ensure!(version > 0, Validation);
+                Ok(Some((file, bytes)))
+            })?;
             Ok((
                 version,
                 Input::private_with_limits(files, limits)?,
@@ -120,12 +116,7 @@ impl Unkernel {
         }
         // Keep only fixed-size digests of the original payloads. A rename
         // or mode change also changes the encoded record name.
-        let mut files = working.contents()?;
-        files.retain(|(file, bytes)| {
-            original
-                .remove(file)
-                .is_none_or(|old| old != Sha256::digest(bytes))
-        });
+        let files = share_rows::changes(working.contents()?, &mut original)?;
         authority.before_effect(ctx).await?;
         db.transaction_sync(|tx| {
             let db = tx.storage();

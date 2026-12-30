@@ -167,9 +167,10 @@ async fn list(compute: &Unkernel, ctx: &Context) -> anyhow::Result<ExecOutput> {
 }
 ```
 
-Size each worker for the entire tree in memory, plus metadata and guest RAM.
+Files above 1 MiB use [checksummed chunks](unkernel/share_rows.rs). Unchanged
+chunks stay in SQLite. Size each worker for the full tree, metadata and guest RAM.
 The [restart test](tests/support/shared_tree.rs) checks rollback, link promotion
-and preservation of large unchanged files.
+and preservation of unchanged files.
 
 Paths allow 32 components. Empty directories persist. Removed entries count
 until unmount. Concurrent generation changes prevent publication.
