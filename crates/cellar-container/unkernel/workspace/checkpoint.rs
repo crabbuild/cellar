@@ -113,8 +113,7 @@ pub(super) async fn seal(
     asyncrt::rng("unkernel.workspace.checkpoint").try_fill_bytes(&mut nonces)?;
     asyncrt::try_blocking(move || {
         if let Some(base) = base {
-            let memory = base.state.memory.difference(&state.memory)?;
-            if memory.retained() <= state.memory.retained() / 2 {
+            if let Some(memory) = base.state.memory.workspace_delta(&state.memory)? {
                 let change = Checkpoint {
                     memory,
                     template_charge: None,
