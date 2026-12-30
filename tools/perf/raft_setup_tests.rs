@@ -1,25 +1,25 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Exercise the measurement configuration through real public Node owners.
 use super::*;
 use crate::public_node;
-use cellar::raft::hosting::{NodeRaft, RaftCellsOperator, RaftNamespaceConfig, RuntimeError};
-use cellar::raft::verification::cell_groups::{dispatch_error, DispatchFault};
+use cellule::raft::hosting::{NodeRaft, RaftCellsOperator, RaftNamespaceConfig, RuntimeError};
+use cellule::raft::verification::cell_groups::{dispatch_error, DispatchFault};
 
 fn tls() -> Result<RaftTls> {
     Ok(RaftTls::new(
         vec![
-            include_bytes!("../../crates/cellar/transport/tcp/fixtures/ca.der")
+            include_bytes!("../../crates/cellule/transport/tcp/fixtures/ca.der")
                 .to_vec()
                 .into(),
         ],
         vec![
-            include_bytes!("../../crates/cellar/transport/tcp/fixtures/server.der")
+            include_bytes!("../../crates/cellule/transport/tcp/fixtures/server.der")
                 .to_vec()
                 .into(),
         ],
         rustls::pki_types::PrivatePkcs8KeyDer::from(
-            include_bytes!("../../crates/cellar/transport/tcp/fixtures/key.der").to_vec(),
+            include_bytes!("../../crates/cellule/transport/tcp/fixtures/key.der").to_vec(),
         )
         .into(),
     )?)
@@ -76,7 +76,7 @@ async fn shared_runner_rooted128_enrollment_diagnostics() -> Result<()> {
 async fn shared_runner_rooted32_archive_diagnostics() -> Result<()> {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::new(
-            "cellar::raft::group_archive=debug",
+            "cellule::raft::group_archive=debug",
         ))
         .with_ansi(false)
         .with_test_writer()
@@ -358,7 +358,7 @@ async fn run(
             let handle = services[origin].cell(history.clone())?;
             let mut options = CommandOptions::new(
                 CommandId::new(ClientId::new([41; 16])?, 1)?,
-                u64::try_from(cellar::asyncrt::wall_ms())? + 60000,
+                u64::try_from(cellule::asyncrt::wall_ms())? + 60000,
             );
             if last[group] == cell {
                 options.durability = Durability::S3;
@@ -442,7 +442,7 @@ async fn run(
                 let handle = services[origin].cell(layout.history(0)?)?;
                 let mut options = CommandOptions::new(
                     CommandId::new(ClientId::new([41; 16])?, sequence)?,
-                    u64::try_from(cellar::asyncrt::wall_ms())? + 60000,
+                    u64::try_from(cellule::asyncrt::wall_ms())? + 60000,
                 );
                 if sequence == 81 {
                     options.durability = Durability::S3;
@@ -715,8 +715,8 @@ fn setup_retries_only_capacity_or_ambiguous_creations_under_their_identity() -> 
         ambiguous,
         cause: Box::new(cause),
     };
-    use cellar::raft::verification::ExecutionError;
-    use cellar_logic::consensus::CommandFailure;
+    use cellule::raft::verification::ExecutionError;
+    use cellule_logic::consensus::CommandFailure;
     // Unknown or capacity-refused creations reissue the same deterministic request.
     assert!(retry_creation(&error(
         true,

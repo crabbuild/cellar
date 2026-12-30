@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Build-time native dependency capture. Never imports an application module.
 
@@ -52,10 +52,10 @@ def platform():
 
 @lru_cache(maxsize=1)
 def shared_cache_uuid(machine):
-    source = Path(__file__).resolve().parents[2] / "crates/cellar/cli/native_deploy/python_environment/prerequisites/shared_cache.c"
+    source = Path(__file__).resolve().parents[2] / "crates/cellule/cli/native_deploy/python_environment/prerequisites/shared_cache.c"
     with tempfile.TemporaryDirectory() as directory:
         tool = Path(directory) / "shared-cache-identity"
-        command("cc", "-arch", machine, "-DCELLAR_PYTHON_SHARED_CACHE_TOOL", str(source), "-o", str(tool))
+        command("cc", "-arch", machine, "-DCELLULE_PYTHON_SHARED_CACHE_TOOL", str(source), "-o", str(tool))
         value = command(str(tool)).strip()
     if not re.fullmatch(r"[0-9a-f]{32}", value) or value == "0" * 32:
         raise ValueError("Qualified process has no shared cache UUID")

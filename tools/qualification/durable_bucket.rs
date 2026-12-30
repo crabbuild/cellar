@@ -1,7 +1,7 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Independent durable object keys behind one coherent qualification namespace.
-use cellar::bucket::Bucket;
+use cellule::bucket::Bucket;
 use futures_util::{future, stream, stream::BoxStream, StreamExt as _, TryStreamExt as _};
 use object_store::{
     list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore},

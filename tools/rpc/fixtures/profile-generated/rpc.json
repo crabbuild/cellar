@@ -1,5 +1,5 @@
 {
-  "digest": "a59b974b3c4e54645b075fd207c2fa6be02cfb7d4f899a54cd3dbcd99dac0f9d",
+  "digest": "02135ed94d43bde93cb9919541486adb7f5babaf4df926943604bfd555461bca",
   "limits": {
     "max_decoded_slots": 1000000,
     "max_depth": 64,
@@ -8,38 +8,38 @@
   },
   "methods": [
     {
-      "input": "cellar.rpc.conformance.v1.AllTypes",
-      "name": "cellar.rpc.conformance.v1.Profile/Echo",
-      "output": "cellar.rpc.conformance.v1.AllTypes"
+      "input": "cellule.rpc.conformance.v1.AllTypes",
+      "name": "cellule.rpc.conformance.v1.Profile/Echo",
+      "output": "cellule.rpc.conformance.v1.AllTypes"
     },
     {
-      "input": "cellar.rpc.conformance.v1.AllTypes.Child",
-      "name": "cellar.rpc.conformance.v1.Profile/EchoChild",
-      "output": "cellar.rpc.conformance.v1.AllTypes.Child"
+      "input": "cellule.rpc.conformance.v1.AllTypes.Child",
+      "name": "cellule.rpc.conformance.v1.Profile/EchoChild",
+      "output": "cellule.rpc.conformance.v1.AllTypes.Child"
     },
     {
       "input": "google.protobuf.Duration",
-      "name": "cellar.rpc.conformance.v1.Profile/EchoDuration",
+      "name": "cellule.rpc.conformance.v1.Profile/EchoDuration",
       "output": "google.protobuf.Duration"
     },
     {
-      "input": "cellar.rpc.conformance.v1.RuntimeMappings",
-      "name": "cellar.rpc.conformance.v1.Profile/EchoMappings",
-      "output": "cellar.rpc.conformance.v1.RuntimeMappings"
+      "input": "cellule.rpc.conformance.v1.RuntimeMappings",
+      "name": "cellule.rpc.conformance.v1.Profile/EchoMappings",
+      "output": "cellule.rpc.conformance.v1.RuntimeMappings"
     },
     {
       "input": "google.protobuf.Timestamp",
-      "name": "cellar.rpc.conformance.v1.Profile/EchoTimestamp",
+      "name": "cellule.rpc.conformance.v1.Profile/EchoTimestamp",
       "output": "google.protobuf.Timestamp"
     },
     {
       "input": "google.protobuf.Empty",
-      "name": "cellar.rpc.conformance.v1.Profile/Ping",
+      "name": "cellule.rpc.conformance.v1.Profile/Ping",
       "output": "google.protobuf.Empty"
     }
   ],
   "types": {
-    "cellar.rpc.conformance.v1.AllTypes": [
+    "cellule.rpc.conformance.v1.AllTypes": [
       "message",
       [
         [
@@ -215,7 +215,7 @@
           false,
           "",
           false,
-          "cellar.rpc.conformance.v1.AllTypes.State",
+          "cellule.rpc.conformance.v1.AllTypes.State",
           0
         ],
         [
@@ -248,7 +248,7 @@
           true,
           "choice",
           false,
-          "cellar.rpc.conformance.v1.AllTypes.Child",
+          "cellule.rpc.conformance.v1.AllTypes.Child",
           0
         ],
         [
@@ -281,7 +281,7 @@
           false,
           "",
           false,
-          "cellar.rpc.conformance.v1.AllTypes.Child",
+          "cellule.rpc.conformance.v1.AllTypes.Child",
           0
         ],
         [
@@ -292,7 +292,7 @@
           false,
           "",
           false,
-          "cellar.rpc.conformance.v1.AllTypes.Child",
+          "cellule.rpc.conformance.v1.AllTypes.Child",
           9
         ],
         [
@@ -330,7 +330,7 @@
         ]
       ]
     ],
-    "cellar.rpc.conformance.v1.AllTypes.Child": [
+    "cellule.rpc.conformance.v1.AllTypes.Child": [
       "message",
       [
         [
@@ -352,12 +352,12 @@
           true,
           "",
           false,
-          "cellar.rpc.conformance.v1.AllTypes",
+          "cellule.rpc.conformance.v1.AllTypes",
           0
         ]
       ]
     ],
-    "cellar.rpc.conformance.v1.AllTypes.State": [
+    "cellule.rpc.conformance.v1.AllTypes.State": [
       "enum",
       [
         [
@@ -374,7 +374,7 @@
         ]
       ]
     ],
-    "cellar.rpc.conformance.v1.RuntimeMappings": [
+    "cellule.rpc.conformance.v1.RuntimeMappings": [
       "message",
       [
         [
@@ -577,7 +577,7 @@
         ]
       ]
     ],
-    "cellar.rpc.conformance.v1.ScalarChoice": [
+    "cellule.rpc.conformance.v1.ScalarChoice": [
       "message",
       [
         [

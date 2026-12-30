@@ -1,10 +1,10 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Optional split filesystems on the dedicated Colima guest."""
 import json
 import re
 
-ROOTS = {'sql': '/mnt/cellar-sql', 'raft': '/mnt/cellar-raft', 'store': '/mnt/cellar-store'}
+ROOTS = {'sql': '/mnt/cellule-sql', 'raft': '/mnt/cellule-raft', 'store': '/mnt/cellule-store'}
 
 
 # The extent owner puts only private, disposable command work here. All
@@ -33,7 +33,7 @@ def capture_scratch(docker, nodes):
 
 
 def mounts(name):
-    if not re.fullmatch(r'cellar-mr14-[a-f0-9]{24}-(?:node[1-5]|store)', name):
+    if not re.fullmatch(r'cellule-mr14-[a-f0-9]{24}-(?:node[1-5]|store)', name):
         raise ValueError('invalid storage owner')
     # Keep the engine's 'raft' child absent on first start. A mount at
     # that child would select Resume on a fresh volume.
@@ -87,7 +87,7 @@ def capture(docker, names):
 
 def verify(report, nodes):
     if 'workspace_tmpfs' in report or 'scratch_filesystems' in report:
-        prefix = 'cellar-mr14-' + report['run_id']
+        prefix = 'cellule-mr14-' + report['run_id']
         expected = {f'{prefix}-node{i+1}': {'type': 'tmpfs', 'bytes': SCRATCH_MIB * 1024**2}
                     for i in range(nodes)}
         if (report.get('workspace_tmpfs') is not True or 'storage_devices' not in report
@@ -96,7 +96,7 @@ def verify(report, nodes):
     if 'storage_devices' not in report and 'storage_mounts' not in report:
         return
     check_devices(report['storage_devices'])
-    prefix = 'cellar-mr14-' + report['run_id']
+    prefix = 'cellule-mr14-' + report['run_id']
     names = [f'{prefix}-node{i+1}' for i in range(nodes)] + [prefix + '-store']
     if report['storage_mounts'] != {name: mounts(name) for name in names}:
         raise ValueError('split storage mounts differ from plan')

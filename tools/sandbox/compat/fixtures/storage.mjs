@@ -1,7 +1,7 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { DurableObject, RpcTarget } from "cloudflare:workers";
-import { activateDurableObject } from "../../../../packages/cellar-cloudflare/index.js";
+import { activateDurableObject } from "../../../../packages/cellule-cloudflare/index.js";
 import { application, check, refuses } from "./adapter.mjs";
 
 class Probe extends DurableObject {
@@ -400,7 +400,7 @@ class Probe extends DurableObject {
           map: new Map([["key", new Set([1, 2])]]),
           binary: new Uint8Array(buffer),
           view: new DataView(buffer),
-          regexp: /cellar/gi,
+          regexp: /cellule/gi,
           error: new Error("stored"),
           lone: "\ud800",
           nan: NaN,
@@ -425,7 +425,7 @@ class Probe extends DurableObject {
           "shared binary backing store",
         );
         check(
-          result.regexp.source === "cellar" &&
+          result.regexp.source === "cellule" &&
             result.regexp.flags === "gi" &&
             result.error.message === "stored",
           "regexp/error",

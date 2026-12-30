@@ -1,10 +1,10 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Fleet durability
 
 Purpose: Acknowledge a write once follower disks hold it, and finish the object-store upload behind the reply.
 
-Status: **Implemented** · [Usage](../13-fleet-topology.md) · [Recovery guide](../18-recovery-backup.md) · [Code](../../crates/cellar/durability/log/mod.rs)
+Status: **Implemented** · [Usage](../13-fleet-topology.md) · [Recovery guide](../18-recovery-backup.md) · [Code](../../crates/cellule/durability/log/mod.rs)
 
 The owner streams commits to followers and uploads every write to the bucket.
 The experimental [protected profile](#protected-profile) adds placement and exposure limits.
@@ -48,8 +48,8 @@ uploads begin. The owner stops serving if its lease expires.
 ### The follower journal
 
 Under a durable root, followers confirm small appends from two alternating
-[journal files](../../crates/cellar/durability/log/follower_journal.rs).
-[Upkeep](../../crates/cellar/durability/log/follower_upkeep.rs) runs alongside appends.
+[journal files](../../crates/cellule/durability/log/follower_journal.rs).
+[Upkeep](../../crates/cellule/durability/log/follower_upkeep.rs) runs alongside appends.
 
 ```mermaid
 flowchart LR
@@ -84,13 +84,13 @@ Keep the session directory intact. The protected profile uses immutable batches.
 Fleet proofs are the default. Run the same executable on every node:
 
 ```sh
-CELLAR_NODE=node-a CELLAR_DURABILITY=fleet ./my-app \
-  --bucket s3://cells/production --data-dir /var/lib/cellar \
+CELLULE_NODE=node-a CELLULE_DURABILITY=fleet ./my-app \
+  --bucket s3://cells/production --data-dir /var/lib/cellule \
   --listen 0.0.0.0:8080 \
   --internal-listen 10.0.1.11:8081 --advertise 10.0.1.11:8081
 ```
 
-Set `CELLAR_DURABILITY=bucket` to wait for the upload on every write. An embedded
+Set `CELLULE_DURABILITY=bucket` to wait for the upload on every write. An embedded
 host makes the same choice with `NodeFleet`:
 
 ```rust
@@ -123,7 +123,7 @@ curl -s http://10.0.1.11:8081/state \
 | `below_target` | One follower confirms each write | Add a third node, or check the one that failed |
 | `degraded` | A follower failed, so writes wait for the bucket | Check that node's disk and the peer network |
 | `no_followers` | No peer has joined | Start another node, or check `--advertise` |
-| `bucket_only` | `CELLAR_DURABILITY=bucket` is set | Nothing |
+| `bucket_only` | `CELLULE_DURABILITY=bucket` is set | Nothing |
 | `exposure_limit` | A protected fleet reached a limit | Check object-store latency and errors |
 
 ## When a follower fails
@@ -170,7 +170,7 @@ No node can claim a cell until its previous owner's log is sealed.
 | Followers stop, and the owner survives | No loss. Writes wait for the bucket | No effect |
 | Every node stops, and their disks survive | No loss. Recovery starts when the nodes are back, even if the crash interrupted every follower in an append | No loss |
 | Owner stops, and every follower log is lost before the upload | Acknowledged writes may be missing. Recovery blocks | No loss |
-| Object store unreachable past the node lease (`CELLAR_TTL_MS`) | Nodes fence themselves. No acknowledged write is lost | Same |
+| Object store unreachable past the node lease (`CELLULE_TTL_MS`) | Nodes fence themselves. No acknowledged write is lost | Same |
 | Object-store data lost | Restore from a [backup](../18-recovery-backup.md) | Same |
 
 A blocked recovery writes a `log/…loss.json` record and keeps the affected cells unavailable. It
@@ -209,11 +209,11 @@ List every node, with more nodes than `minimum_followers`. Each disk ID must mat
 the `fleet-disk` file in that node's data directory.
 
 1. Call `FleetDurabilityPolicy::provision` once, on an empty bucket prefix.
-2. Give every node the same file content in `CELLAR_FLEET_POLICY`, or start it with
+2. Give every node the same file content in `CELLULE_FLEET_POLICY`, or start it with
    `Node::start_with_fleet_policy`.
 3. Keep ordinary nodes off that prefix. The two modes refuse to mix.
 
-A protected fleet can also [require bucket coverage](../../crates/cellar/application/README.md)
+A protected fleet can also [require bucket coverage](../../crates/cellule/application/README.md)
 for a single command with `Context::fleet_command`.
 
 ## Limits
@@ -240,10 +240,10 @@ for a single command with `Context::fleet_command`.
 
 | Concern | Source |
 | --- | --- |
-| Follower counts, confirmation and sealing rules | [log_tier.rs](../../crates/cellar-logic/log_tier.rs) |
-| Choice and removal of followers | [recruitment.rs](../../crates/cellar/durability/log/recruitment.rs), [log_evict.rs](../../crates/cellar-logic/log_evict.rs) |
-| Output gate | [output_gate.rs](../../crates/cellar-logic/output_gate.rs) |
-| Log shipping, maintenance and recovery | [durability/log](../../crates/cellar/durability/log/mod.rs) |
-| Log options and environment variables | [options.rs](../../crates/cellar/durability/log/options.rs) |
-| Uploads and bucket proofs | [backend.rs](../../crates/cellar/durability/replication/backend.rs) |
-| Protected profile, exposure and placement | [profile.rs](../../crates/cellar/durability/log/profile.rs), [exposure.rs](../../crates/cellar-logic/exposure.rs), [fleet_placement.rs](../../crates/cellar-logic/fleet_placement.rs) |
+| Follower counts, confirmation and sealing rules | [log_tier.rs](../../crates/cellule-logic/log_tier.rs) |
+| Choice and removal of followers | [recruitment.rs](../../crates/cellule/durability/log/recruitment.rs), [log_evict.rs](../../crates/cellule-logic/log_evict.rs) |
+| Output gate | [output_gate.rs](../../crates/cellule-logic/output_gate.rs) |
+| Log shipping, maintenance and recovery | [durability/log](../../crates/cellule/durability/log/mod.rs) |
+| Log options and environment variables | [options.rs](../../crates/cellule/durability/log/options.rs) |
+| Uploads and bucket proofs | [backend.rs](../../crates/cellule/durability/replication/backend.rs) |
+| Protected profile, exposure and placement | [profile.rs](../../crates/cellule/durability/log/profile.rs), [exposure.rs](../../crates/cellule-logic/exposure.rs), [fleet_placement.rs](../../crates/cellule-logic/fleet_placement.rs) |

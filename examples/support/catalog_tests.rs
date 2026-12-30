@@ -1,11 +1,11 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Validate tutorial configurations against the real native manifest contract.
 
 // Fixture reads belong to test tooling, outside the node execution boundary.
 #![allow(clippy::disallowed_methods)]
 use super::*;
-use cellar::native_deploy::{current_target, executable_identity, Project};
+use cellule::native_deploy::{current_target, executable_identity, Project};
 use std::path::Path;
 
 #[test]
@@ -31,7 +31,7 @@ fn focused_projects_validate_and_have_compiled_factories() -> Result<()> {
     for path in paths {
         let config_file = examples.join(&path);
         let project: Project = serde_json::from_slice(&std::fs::read(&config_file)?)?;
-        if project.binary != "cellar-native-examples" {
+        if project.binary != "cellule-native-examples" {
             continue;
         }
         assert!(

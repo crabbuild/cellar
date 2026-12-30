@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Guest storage on a quorum
 
@@ -6,7 +6,7 @@ One counter, written in JavaScript and in Python, that runs on three Raft voters
 check that a lost reply, a repeated request and a new leader give the same answers in
 Node, V8 and CPython.
 
-[All examples](../README.md) · [JavaScript adapter](../../crates/cellar-javascript/README.md) · [Python adapter](../../crates/cellar-python/README.md) · [JavaScript code](app.mjs) · [Python code](app.py)
+[All examples](../README.md) · [JavaScript adapter](../../crates/cellule-javascript/README.md) · [Python adapter](../../crates/cellule-python/README.md) · [JavaScript code](app.mjs) · [Python code](app.py)
 
 ```text
  app.mjs ──► Node process, or V8 inside the voter ──┐
@@ -20,14 +20,14 @@ Each test starts three voters in one process and needs no Docker. For Node, put 
 or later on your `PATH`:
 
 ```sh
-cargo nextest run --locked -p cellar-javascript \
+cargo nextest run --locked -p cellule-javascript \
   --features node --test primitive_guest_storage
 ```
 
 For Python, use CPython 3.14 with a shared `libpython`:
 
 ```sh
-PYO3_PYTHON="$(command -v python3.14)" cargo test --locked -p cellar-python \
+PYO3_PYTHON="$(command -v python3.14)" cargo test --locked -p cellule-python \
   --features embed --test primitive_guest_storage -- \
   python_packaged_storage_survives_leader_transfer --exact
 ```
@@ -38,8 +38,8 @@ V8 needs the bundle first:
 npm ci --prefix tools/javascript --ignore-scripts
 npm ci --prefix examples/primitive-guest-storage --ignore-scripts
 npm run --prefix examples/primitive-guest-storage build
-CELLAR_PRIMITIVE_JAVASCRIPT_BUNDLE="$PWD/examples/primitive-guest-storage/app.bundle.js" \
-  cargo nextest run --locked -p cellar-javascript --features embed \
+CELLULE_PRIMITIVE_JAVASCRIPT_BUNDLE="$PWD/examples/primitive-guest-storage/app.bundle.js" \
+  cargo nextest run --locked -p cellule-javascript --features embed \
   --test primitive_guest_storage --run-ignored only \
   -E 'test(=v8_bundled_storage_survives_leader_transfer)'
 ```
@@ -93,16 +93,16 @@ Build the image of one runtime, then run one case. The
 
 ```sh
 revision=$(git rev-parse HEAD)
-git archive "$revision" | docker --context colima-cellar-multi-raft build \
+git archive "$revision" | docker --context colima-cellule-multi-raft build \
   --target primitive-node --build-arg SOURCE_REVISION="$revision" \
-  -f tools/multi-raft/primitive.Dockerfile -t cellar-guest-node:my-checkout -
-image=$(docker --context colima-cellar-multi-raft image inspect \
-  cellar-guest-node:my-checkout --format '{{.Id}}')
+  -f tools/multi-raft/primitive.Dockerfile -t cellule-guest-node:my-checkout -
+image=$(docker --context colima-cellule-multi-raft image inspect \
+  cellule-guest-node:my-checkout --format '{{.Id}}')
 python3 tools/multi-raft/primitive_runner.py run --platform docker \
   --entry javascript-cell-storage --scenario retry \
   --only javascript-cell-storage-retry-umq1 --probe node-storage --image "$image" \
-  --colima-profile cellar-multi-raft --colima-home "$HOME/.colima" \
-  --report "$HOME/cellar-campaigns/guest" --private "$HOME/cellar-campaigns/guest-private"
+  --colima-profile cellule-multi-raft --colima-home "$HOME/.colima" \
+  --report "$HOME/cellule-campaigns/guest" --private "$HOME/cellule-campaigns/guest-private"
 ```
 
 | Runtime | `--target` | `--entry` | `--probe` | Full retry case, instead of `--probe` |
@@ -120,9 +120,9 @@ Each voter binds the guest when you build it, and refuses to start if a file dif
 
 | Voter | Fixed at build time | Guide |
 | --- | --- | --- |
-| [`node_voter.rs`](node_voter.rs) | `CELLAR_NODE_INVENTORY` names Node and every file | [Package Node](../../crates/cellar-javascript/README.md) |
-| [`v8_voter.rs`](v8_voter.rs) | `CELLAR_PRIMITIVE_V8_BUNDLE_SHA256` is the digest of `app.bundle.js` | [JavaScript tools](../../tools/javascript/README.md) |
-| [`python_voter.rs`](python_voter.rs) | `CELLAR_PYTHON_INVENTORY` names CPython and every file | [Python tools](../../tools/python/README.md) |
+| [`node_voter.rs`](node_voter.rs) | `CELLULE_NODE_INVENTORY` names Node and every file | [Package Node](../../crates/cellule-javascript/README.md) |
+| [`v8_voter.rs`](v8_voter.rs) | `CELLULE_PRIMITIVE_V8_BUNDLE_SHA256` is the digest of `app.bundle.js` | [JavaScript tools](../../tools/javascript/README.md) |
+| [`python_voter.rs`](python_voter.rs) | `CELLULE_PYTHON_INVENTORY` names CPython and every file | [Python tools](../../tools/python/README.md) |
 
 ## Adapt it
 

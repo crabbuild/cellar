@@ -1,6 +1,6 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-# Modified for Cellar from Celld.
+# Modified for Cellule from Celld.
 name: Release
 
 # One release pipeline, two phases.
@@ -30,11 +30,11 @@ concurrency:
 
 env:
   RUST_VERSION: 1.98.1
-  IMAGE_NAME: cellar
+  IMAGE_NAME: cellule
 
 jobs:
-  build-cellar:
-    name: Build cellar ${{ matrix.target }}
+  build-cellule:
+    name: Build cellule ${{ matrix.target }}
     if: github.event_name != 'release'
     strategy:
       fail-fast: false
@@ -56,9 +56,9 @@ jobs:
           set -euo pipefail
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
-          cargo build -p cellar-main --bin cellar --release --locked
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/cellar/Cargo.toml | head -1)
-          test "$(target/release/cellar --version)" = "cellar $version"
+          cargo build -p cellule --bin cellule --release --locked
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/cellule/Cargo.toml | head -1)
+          test "$(target/release/cellule --version)" = "cellule $version"
 
       - name: Package
         run: |
@@ -66,13 +66,13 @@ jobs:
           mkdir -p out
           # -n omits name and timestamp so the envelope is reproducible
           # whenever the binary is.
-          gzip -9 -n -c target/release/cellar \
-            > "out/cellar-${{ matrix.target }}.gz"
+          gzip -9 -n -c target/release/cellule \
+            > "out/cellule-${{ matrix.target }}.gz"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: cellar-${{ matrix.target }}
-          path: out/cellar-${{ matrix.target }}.gz
+          name: cellule-${{ matrix.target }}
+          path: out/cellule-${{ matrix.target }}.gz
           if-no-files-found: error
 
   # Build and run the image that will be published from the release tag.
@@ -104,22 +104,22 @@ jobs:
       - name: Build and test the image
         run: |
           set -euo pipefail
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/cellar/Cargo.toml | head -1)
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/cellule/Cargo.toml | head -1)
           docker buildx build \
             --platform linux/amd64 \
-            --build-arg "CELLAR_COMMIT=$GITHUB_SHA" \
-            --build-arg "CELLAR_VERSION=$version" \
+            --build-arg "CELLULE_COMMIT=$GITHUB_SHA" \
+            --build-arg "CELLULE_VERSION=$version" \
             --cache-from "type=registry,ref=$IMAGE:buildcache-amd64" \
-            --tag cellar-candidate \
+            --tag cellule-candidate \
             --load \
             .
-          test "$(docker run --rm cellar-candidate --version)" = "cellar $version"
+          test "$(docker run --rm cellule-candidate --version)" = "cellule $version"
 
   candidate-assets:
     name: Attest and package release candidate
     if: github.event_name != 'release'
     needs:
-      - build-cellar
+      - build-cellule
       - container-check
     runs-on: ubuntu-22.04
     timeout-minutes: 15
@@ -138,7 +138,7 @@ jobs:
       - name: Assemble and check candidate bundle
         run: |
           set -euo pipefail
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/cellar/Cargo.toml | head -1)
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/cellule/Cargo.toml | head -1)
           tag="v$version"
           cp ".github/releases/$tag.md" assets/release-notes.md
           test -s assets/release-notes.md
@@ -150,7 +150,7 @@ jobs:
             x86_64-unknown-linux-gnu \
             aarch64-unknown-linux-gnu \
             aarch64-apple-darwin; do
-            test -f "cellar-$target.gz"
+            test -f "cellule-$target.gz"
           done
 
       # Attestations require a public repository. Other repository visibilities
@@ -201,10 +201,10 @@ jobs:
       - name: Resolve and validate the release tag
         run: |
           set -euo pipefail
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/cellar/Cargo.toml | head -1)
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/cellule/Cargo.toml | head -1)
           test "${{ github.event.release.tag_name }}" = "v$version"
           echo "TAG_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-          echo "CELLAR_VERSION=$version" >> "$GITHUB_ENV"
+          echo "CELLULE_VERSION=$version" >> "$GITHUB_ENV"
 
       # Registry cache export (--cache-to type=registry) needs the
       # docker-container driver; the default docker driver cannot export.
@@ -224,8 +224,8 @@ jobs:
           cache="$IMAGE:buildcache-${{ matrix.suffix }}"
           docker buildx build \
             --platform "${{ matrix.platform }}" \
-            --build-arg "CELLAR_COMMIT=$TAG_SHA" \
-            --build-arg "CELLAR_VERSION=$CELLAR_VERSION" \
+            --build-arg "CELLULE_COMMIT=$TAG_SHA" \
+            --build-arg "CELLULE_VERSION=$CELLULE_VERSION" \
             --cache-from "type=registry,ref=$cache" \
             --cache-to "type=registry,ref=$cache,mode=max" \
             --provenance=mode=max \
@@ -258,10 +258,10 @@ jobs:
       - name: Resolve and validate the release tag
         run: |
           set -euo pipefail
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/cellar/Cargo.toml | head -1)
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/cellule/Cargo.toml | head -1)
           test "${{ github.event.release.tag_name }}" = "v$version"
           echo "TAG_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-          echo "CELLAR_VERSION=$version" >> "$GITHUB_ENV"
+          echo "CELLULE_VERSION=$version" >> "$GITHUB_ENV"
 
       - name: Log in to GHCR
         env:
@@ -276,7 +276,7 @@ jobs:
           docker buildx imagetools create \
             --tag "$IMAGE:sha-$TAG_SHA" \
             --tag "$IMAGE:${{ github.event.release.tag_name }}" \
-            --tag "$IMAGE:$CELLAR_VERSION" \
+            --tag "$IMAGE:$CELLULE_VERSION" \
             --tag "$IMAGE:latest" \
             "$IMAGE:$TAG_SHA-amd64" \
             "$IMAGE:$TAG_SHA-arm64"

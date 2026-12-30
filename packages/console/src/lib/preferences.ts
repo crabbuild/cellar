@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { useSyncExternalStore } from "react"
 
@@ -61,14 +61,14 @@ function usePreference<T extends string>(preference: Preference<T>) {
 
 export const timeZones = ["local", "utc"] as const
 export type TimeZone = (typeof timeZones)[number]
-export const timeZone = preference("cellar-time-zone", timeZones, "local")
+export const timeZone = preference("cellule-time-zone", timeZones, "local")
 export const useTimeZone = () => usePreference(timeZone)
 
 /** Seconds between automatic refreshes. Off until someone asks for it. */
 export const refreshIntervals = ["0", "10", "30", "60"] as const
 export type RefreshInterval = (typeof refreshIntervals)[number]
 export const refreshInterval = preference(
-  "cellar-refresh-seconds",
+  "cellule-refresh-seconds",
   refreshIntervals,
   "0"
 )

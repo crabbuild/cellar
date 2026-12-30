@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import {Agent, type AgentMessage, type StreamFn} from '@earendil-works/pi-agent-core';
 import type {AssistantMessage} from '@earendil-works/pi-ai';
-import type {Context, Json} from '@cellar/sdk';
-import {validateFilesystemCheckpoint} from '@cellar/sdk/filesystem-tools';
+import type {Context, Json} from '@cellule/sdk';
+import {validateFilesystemCheckpoint} from '@cellule/sdk/filesystem-tools';
 import {completed, message, type Provider} from './provider.js';
 import {agentTools, schemas, fingerprint as hash, type Effects, type ToolEntry} from './tools.js';
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Measure packaged FastAPI durable reads or one-shot updates at independent offered rates.
 
@@ -92,7 +92,7 @@ def run_case(args, project, root, case):
                 soabi=inventory["soabi"], source_sha256=inventory["source"]["sha256"],
                 load_average_before=list(os.getloadavg()), phases=[])
     cpus = args.cpu_placement["host"] if args.cpu_placement else None
-    host, origin, pid = start_host(SimpleNamespace(cellar=args.cellar, project=project,
+    host, origin, pid = start_host(SimpleNamespace(cellule=args.cellule, project=project,
                                                   rust_threads=args.rust_threads, resident_cells=args.resident_cells), root, host_cpus=cpus)
     try:
         if cpus is not None:
@@ -153,12 +153,12 @@ def run_case(args, project, root, case):
         recovery_root.mkdir()
         # Reuse the original private project and durable directory; only the
         # log directory changes. No mutation is sent by the replacement host.
-        recovery = Host(args.cellar, root / "project.json", recovery_root,
+        recovery = Host(args.cellule, root / "project.json", recovery_root,
                         command_prefix=affinity.prefix(cpus, recovery_root / "affinity.json"),
-                        extra_env={"CELLAR_TOKIO_THREADS": str(args.rust_threads),
-                                   "CELLAR_MAX_RESIDENT_CELLS": str(args.resident_cells),
-                                   "CELLAR_DURABILITY": "bucket", "CELLAR_SHUTDOWN_TOTAL_MS": "15000",
-                                   "CELLAR_SHUTDOWN_REPORT_JSON": "1", "PYTHONDONTWRITEBYTECODE": "1"})
+                        extra_env={"CELLULE_TOKIO_THREADS": str(args.rust_threads),
+                                   "CELLULE_MAX_RESIDENT_CELLS": str(args.resident_cells),
+                                   "CELLULE_DURABILITY": "bucket", "CELLULE_SHUTDOWN_TOTAL_MS": "15000",
+                                   "CELLULE_SHUTDOWN_REPORT_JSON": "1", "PYTHONDONTWRITEBYTECODE": "1"})
         try:
             recovered_origin = recovery.ready()
             children = subprocess.check_output(["pgrep", "-P", str(recovery.child.pid)], text=True).split()
@@ -222,7 +222,7 @@ def main():
     parser.add_argument("--operation", choices=("read", "update"), default="read")
     parser.add_argument("--client", type=Path, required=True)
     parser.add_argument("--client-profile", choices=("dev", "lab", "release"), required=True)
-    parser.add_argument("--cellar", type=Path, required=True)
+    parser.add_argument("--cellule", type=Path, required=True)
     parser.add_argument("--project", action="append", required=True, metavar="LABEL=PATH")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--rates", type=int, nargs="+", default=[1000, 4000, 8000])
@@ -232,7 +232,7 @@ def main():
     parser.add_argument("--max-lag-ms", type=int, default=5)
     parser.add_argument("--max-inflight", type=int, default=128)
     parser.add_argument("--resident-cells", type=int, default=64,
-                        help="native resident-cell cap (1-2048); overrides CELLAR_MAX_RESIDENT_CELLS")
+                        help="native resident-cell cap (1-2048); overrides CELLULE_MAX_RESIDENT_CELLS")
     parser.add_argument("--rust-threads", type=int, default=4)
     parser.add_argument("--repetitions", type=int, default=2)
     parser.add_argument("--host-cpus", help="Linux logical CPUs for the CLI and its native host, e.g. 0,1")
@@ -254,20 +254,20 @@ def main():
         require(label and all(c.isascii() and (c.isalnum() or c in "-_") for c in label), "invalid label")
         projects.append((label, Path(path).resolve(strict=True)))
     require(len({label for label, _ in projects}) == len(projects), "duplicate runtime label")
-    args.client, args.cellar = args.client.resolve(strict=True), args.cellar.resolve(strict=True)
+    args.client, args.cellule = args.client.resolve(strict=True), args.cellule.resolve(strict=True)
     args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=False)
     args.report = report = dict(format=1, status="running", output=str(args.output), cases=[],
         source=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         source_diff_sha256=hashlib.sha256(subprocess.check_output(["git", "diff", "HEAD"])).hexdigest(),
-        harness_sha256=digest(Path(__file__)), client_sha256=digest(args.client), cellar_sha256=digest(args.cellar),
+        harness_sha256=digest(Path(__file__)), client_sha256=digest(args.client), cellule_sha256=digest(args.cellule),
         measurement_sources={str(path): digest(path) for path in
             (Path(__file__).with_name("perf.py"), Path(__file__).with_name("updates.py"), Path("tools/python/offered.py"),
              Path("tools/python/offered_load.rs"), Path("tools/python/affinity.py"), Path("examples/smoke.py"))},
         platform=platform.platform(), cpu_count=os.cpu_count(),
         native_policy_environment={name: os.environ.get(name) for name in (
-            "CELLAR_MAX_REQUESTS", "CELLAR_ADMISSION_WAIT_MS", "CELLAR_MAX_STATELESS_ISOLATES",
-            "CELLAR_MAX_CELL_REQUESTS", "CELLAR_HANDLER_BUDGET_S")},
+            "CELLULE_MAX_REQUESTS", "CELLULE_ADMISSION_WAIT_MS", "CELLULE_MAX_STATELESS_ISOLATES",
+            "CELLULE_MAX_CELL_REQUESTS", "CELLULE_HANDLER_BUDGET_S")},
         configuration=dict(operation=args.operation, rates=args.rates, duration_ms=args.duration_ms, warmup_ms=args.warmup_ms,
                            max_inflight=args.max_inflight, max_lag_ms=args.max_lag_ms,
                            timeout_ms=args.timeout_ms, rust_threads=args.rust_threads, resident_cells=args.resident_cells,
@@ -278,7 +278,7 @@ def main():
                 "Percentiles describe successes only; inspect success fraction, failures, dispatch delay and client drops together.",
                 "Completed experiment means accounting and shutdown succeeded, not that an application SLO passed.",
                 "Native policy environment records inherited overrides; null means the CLI default applies for those recorded fields.",
-                "The explicit resident_cells cap overrides inherited CELLAR_MAX_RESIDENT_CELLS for both original and replacement hosts.",
+                "The explicit resident_cells cap overrides inherited CELLULE_MAX_RESIDENT_CELLS for both original and replacement hosts.",
                 "Loopback and a private SQLite development bucket; no remote storage or fleet capacity claim.",
                 "Optional CPU affinity restricts eligible logical CPUs, not exclusive cores, quotas or memory; other work can still compete.",
                 "Warmup and measurement use separate native client processes/pools. Rates may be affected by timer granularity."])

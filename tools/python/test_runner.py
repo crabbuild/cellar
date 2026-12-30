@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Pump/context lifetimes; native authority and I/O belong to the bridge suite."""
 import asyncio
@@ -16,7 +16,7 @@ import weakref
 
 
 def idle_housekeeping(interval, telemetry):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "crates/cellar-python/python"))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "crates/cellule-python/python"))
     import runner
 
     class Inbox:
@@ -103,9 +103,9 @@ def continuous_arrivals(mode):
     if mode == "storage-lifetime":
         storage_lifetime()
         return
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "crates/cellar-python/python"))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "crates/cellule-python/python"))
     import runner
-    from cellar import Response, _current_invocation
+    from cellule import Response, _current_invocation
 
     payload = json.dumps(dict(identity=None, object=None, kind="fetch",
                               event=dict(url="http://pump/", method="GET", headers=[])))
@@ -119,7 +119,7 @@ def continuous_arrivals(mode):
         try:
             asyncio.create_task(asyncio.sleep(0))
         except RuntimeError as error:
-            assert str(error) == "Cellar Python task capacity exhausted"
+            assert str(error) == "Cellule Python task capacity exhausted"
         else:
             raise AssertionError("the running invocation escaped nested task admission")
         if mode.startswith("blocking") and not blocked:
@@ -306,8 +306,8 @@ def continuous_arrivals(mode):
 
 
 def storage_lifetime():
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "crates/cellar-python/python"))
-    from cellar import Context, ContextMismatch, SDKError, _current_invocation
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "crates/cellule-python/python"))
+    from cellule import Context, ContextMismatch, SDKError, _current_invocation
 
     class Bridge:
         closed = False
@@ -379,9 +379,9 @@ def storage_lifetime():
 
 
 def reply_delivery(mode):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "crates/cellar-python/python"))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "crates/cellule-python/python"))
     import runner
-    from cellar import Request, Response, _current_invocation
+    from cellule import Request, Response, _current_invocation
     binary = mode.startswith("binary-")
     mode = mode.removeprefix("binary-")
     state = dict(submitted=0, resumed=0, completed=0, cleaned=0, expired=0)
@@ -528,9 +528,9 @@ def reply_delivery(mode):
 
 
 def invalidation_without_reply(mode):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "crates/cellar-python/python"))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "crates/cellule-python/python"))
     import runner
-    from cellar import Response
+    from cellule import Response
     state = dict(cancelled=0, retired=0)
 
     class Owner:
@@ -641,9 +641,9 @@ def invalidation_without_reply(mode):
 
 def resident_bridge_lifetime():
     import contextvars
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "crates/cellar-python/python"))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "crates/cellule-python/python"))
     import runner
-    from cellar import Response
+    from cellule import Response
     bridges, cells = weakref.WeakSet(), weakref.WeakSet()
     observations = []
 
@@ -753,9 +753,9 @@ def resident_bridge_lifetime():
 
 
 def idle_invocation_scans(cold, late=False):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'crates/cellar-python/python'))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'crates/cellule-python/python'))
     import runner
-    from cellar import Response, _current_invocation
+    from cellule import Response, _current_invocation
     rounds = 100
     state = dict(issued=0, submitted=0, resumed=0, completed=0, cold_joined=0, cold_checks=0, admission_checks=0, measuring=False, late_completed=0)
     bridges = weakref.WeakSet()

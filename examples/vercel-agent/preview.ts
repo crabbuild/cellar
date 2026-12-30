@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import type { Progress } from "./durable.js";
 
@@ -6,10 +6,10 @@ import type { Progress } from "./durable.js";
 // thinking blocks or a durability acknowledgement. Losing it cannot fail a run.
 export function configuredObserver():
   ((task: string, event: Progress) => void) | undefined {
-  const address = process.env.CELLAR_AI_EVENTS_URL;
+  const address = process.env.CELLULE_AI_EVENTS_URL;
   if (!address) return;
   const url = new URL(address);
-  const token = process.env.CELLAR_AI_EVENTS_TOKEN;
+  const token = process.env.CELLULE_AI_EVENTS_TOKEN;
   if (
     url.protocol !== "http:" ||
     url.hostname !== "127.0.0.1" ||
@@ -62,10 +62,10 @@ export function configuredObserver():
 }
 
 export function configuredServices() {
-  const address = process.env.CELLAR_AI_SERVICES_URL;
+  const address = process.env.CELLULE_AI_SERVICES_URL;
   if (!address) return;
   const url = new URL(address);
-  const token = process.env.CELLAR_AI_SERVICES_TOKEN;
+  const token = process.env.CELLULE_AI_SERVICES_TOKEN;
   if (
     url.protocol !== "http:" ||
     url.hostname !== "127.0.0.1" ||

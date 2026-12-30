@@ -1,13 +1,13 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Cell filesystem
 
 Purpose: Give each cell a durable, bounded filesystem whose changes commit with its business state.
 
-Status: **Implemented** · [Usage](../../crates/cellar/application/filesystem/README.md) · [Example](../../examples/filesystem/README.md) · [Code](../../crates/cellar/application/filesystem/mod.rs)
+Status: **Implemented** · [Usage](../../crates/cellule/application/filesystem/README.md) · [Example](../../examples/filesystem/README.md) · [Code](../../crates/cellule/application/filesystem/mod.rs)
 
 An agent saves a report and records that the report is done. If the file and the
-record live in two systems, a crash can leave one without the other. Cellar keeps
+record live in two systems, a crash can leave one without the other. Cellule keeps
 both in the cell's SQLite database, so they commit, replicate and recover together.
 
 ![An invocation opens files through context.fs or tx.fs. Files and receipts commit in one SQLite transaction, and a barrier or the output gate proves them durable.](../diagrams/filesystem-contract.svg)
@@ -36,7 +36,7 @@ holds your reply waits for proof. Closing a file proves nothing.
 ```text
 cell database
 ├── your tables and keys
-└── Cellar's file tables
+└── Cellule's file tables
     ├── entry    directory + name   ──►  inode
     ├── inode    kind, mode, size, times, version
     └── chunk    inode + position   ──►  64 KiB of bytes
@@ -85,7 +85,7 @@ await ctx.fs.sync()
 ```
 
 ```js
-import { bytesToBase64, utf8 } from "@cellar/sdk";
+import { bytesToBase64, utf8 } from "@cellule/sdk";
 
 await ctx.storage.apply({
   filesystem_mutations: [
@@ -106,7 +106,7 @@ await ctx.fs.sync();
 | Concurrency | `edit_file` and batch checks name the version you read, and refuse a file that changed since. |
 | Isolation | Each root cell has one filesystem. No path, including `..`, leaves it. |
 | Recovery | Files return with the rest of the cell. Open handles do not. |
-| Quotas | Cellar checks growth before it writes. A lowered quota still lets you delete. |
+| Quotas | Cellule checks growth before it writes. A lowered quota still lets you delete. |
 
 Every error carries an `errno`, an operation, and an outcome:
 
@@ -149,10 +149,10 @@ can then reuse its number.
 
 | Concern | Source |
 | --- | --- |
-| Operations, handles and helpers | [application/filesystem](../../crates/cellar/application/filesystem/mod.rs) |
-| Quotas and errors | [limits.rs](../../crates/cellar/application/filesystem/limits.rs), [error.rs](../../crates/cellar/application/filesystem/error.rs) |
-| Stored format and reclamation | [storage/sqlite/filesystem](../../crates/cellar/storage/sqlite/filesystem/mod.rs) |
-| Python and JavaScript bridge | [cellar-guest](../../crates/cellar-guest/filesystem.rs) |
-| Replay-safe file tools for agents | [JavaScript](../../packages/cellar-sdk/filesystem-tools.js), [Python](../../crates/cellar-python/python/cellar_filesystem_tools.py) |
-| Operator inspection | [fleet/management](../../crates/cellar/fleet/management/filesystem.rs) |
-| Conformance tests | [native_filesystem.rs](../../crates/cellar/tests/native_filesystem.rs) |
+| Operations, handles and helpers | [application/filesystem](../../crates/cellule/application/filesystem/mod.rs) |
+| Quotas and errors | [limits.rs](../../crates/cellule/application/filesystem/limits.rs), [error.rs](../../crates/cellule/application/filesystem/error.rs) |
+| Stored format and reclamation | [storage/sqlite/filesystem](../../crates/cellule/storage/sqlite/filesystem/mod.rs) |
+| Python and JavaScript bridge | [cellule-guest](../../crates/cellule-guest/filesystem.rs) |
+| Replay-safe file tools for agents | [JavaScript](../../packages/cellule-sdk/filesystem-tools.js), [Python](../../crates/cellule-python/python/cellule_filesystem_tools.py) |
+| Operator inspection | [fleet/management](../../crates/cellule/fleet/management/filesystem.rs) |
+| Conformance tests | [native_filesystem.rs](../../crates/cellule/tests/native_filesystem.rs) |

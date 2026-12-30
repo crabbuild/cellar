@@ -1,10 +1,10 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # JavaScript build tools
 
-Check, bundle and package JavaScript and TypeScript applications for a Cellar host.
+Check, bundle and package JavaScript and TypeScript applications for a Cellule host.
 
-[Host setup](../../crates/cellar-javascript/README.md) · [V8 example](../../examples/javascript/README.md) · [Node example](../../examples/node/README.md)
+[Host setup](../../crates/cellule-javascript/README.md) · [V8 example](../../examples/javascript/README.md) · [Node example](../../examples/node/README.md)
 
 ```mermaid
 flowchart LR
@@ -25,7 +25,7 @@ npm ci --prefix tools/javascript --ignore-scripts
 | --- | --- | --- |
 | Build a bundle for embedded V8 | `build.mjs javascript.json` | `entry`, `output`, `tsconfig` |
 | Compile TypeScript for Node | `node-build.mjs tsconfig.json` | Any TypeScript options, with an `outDir` inside the project |
-| Package Node for `cellar build` | `node-package.mjs --runtime runtime.json DIRECTORY` | `application`, `entry`, `files` |
+| Package Node for `cellule build` | `node-package.mjs --runtime runtime.json DIRECTORY` | `application`, `entry`, `files` |
 | Package Node and a host together | `node-package.mjs host.json DIRECTORY` | The same, and `host` |
 
 An application usually calls the first two from its own `build` script. A type error
@@ -56,7 +56,7 @@ dependencies:
 ```sh
 npm ci --prefix examples/node --ignore-scripts
 npm run --prefix examples/node build
-node tools/javascript/node-package.mjs --runtime examples/node/runtime.json .cellar/node-runtime
+node tools/javascript/node-package.mjs --runtime examples/node/runtime.json .cellule/node-runtime
 ```
 
 | Rule | Reason |

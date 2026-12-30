@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Fail-closed lifecycle and regression guards for the repeatable suite."""
 import copy
@@ -163,7 +163,7 @@ class CleanupTests(unittest.TestCase):
         h = self.harness()
         key = fleetcare.hashlib.sha256(b"node1\0state:/private-fixture/node1/state").hexdigest()
         for values in ({"names":"private-run-node1"}, {"network":"private-run"},
-                       {"children":"private-child"}, {"tables":[{"table":{"name":f"cellar_{key[:24]}"}}]}):
+                       {"children":"private-child"}, {"tables":[{"table":{"name":f"cellule_{key[:24]}"}}]}):
             with self.subTest(values=values), patch.object(fleetcare, "command", self.command(**values)):
                 with self.assertRaises(RuntimeError):
                     h._verify_cleanup()

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Lose a proven fetch reply across destination SIGKILL; audit before exact replay."""
 import argparse
@@ -100,7 +100,7 @@ def audit_evidence(path, complete=True):
             startup_retries += 1
         elif event == "network_store_started":
             require(store is None and pids is None and row["backend"] == "s3" and row["image_id"].startswith("sha256:")
-                    and row["container"].startswith("cellar-stream-store-"), "invalid private fetch store")
+                    and row["container"].startswith("cellule-stream-store-"), "invalid private fetch store")
             store = row
         elif event == "attempt":
             require(row["key"] == "cross" and row["attempt"] == 1 and not row["replay"]
@@ -422,4 +422,4 @@ if __name__ == "__main__":
     if args.audit:
         print(json.dumps(audit_evidence(args.audit.resolve())), flush=True)
     else:
-        exercise(args.binary.resolve(), (args.output or Path(tempfile.mkdtemp(prefix="cellar-fetch-fault-parent-")) / "evidence").resolve(), args.rustfs_image, args.lease_state, args.follower_only, args.restart_followers,args.recovery_first)
+        exercise(args.binary.resolve(), (args.output or Path(tempfile.mkdtemp(prefix="cellule-fetch-fault-parent-")) / "evidence").resolve(), args.rustfs_image, args.lease_state, args.follower_only, args.restart_followers,args.recovery_first)

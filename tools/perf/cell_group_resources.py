@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Explicit Engine binding and retained ownership journal for CG-14 cohorts.
 
@@ -38,7 +38,7 @@ def save(path, value):
 
 class Engine:
     def __init__(self, context, identity, invoke=None):
-        require(isinstance(context, str) and re.fullmatch(r'colima-cellar-multi-raft(?:-[a-z0-9-]+)?', context),
+        require(isinstance(context, str) and re.fullmatch(r'colima-cellule-multi-raft(?:-[a-z0-9-]+)?', context),
                 'an explicit dedicated Docker context is required')
         require(isinstance(identity, str) and re.fullmatch(r'[A-Za-z0-9:-]{8,128}', identity),
                 'an explicit Engine identity is required')
@@ -129,12 +129,12 @@ class OwnedRun:
                     require(args[index + 1] == 'none' or args[index + 1] in self.state['networks'],
                             'container cannot join an unowned network')
         else:
-            require(args[-1].startswith('cellar-mr14-' + self.owner + '-')
-                    or (args[0] == 'network' and args[-1] == 'cellar-mr14-' + self.owner),
+            require(args[-1].startswith('cellule-mr14-' + self.owner + '-')
+                    or (args[0] == 'network' and args[-1] == 'cellule-mr14-' + self.owner),
                     'resource name does not belong to the cohort')
         name = args[args.index('--name') + 1] if '--name' in args else None
         if args[0] == 'create' or '-d' in args or '--detach' in args:
-            require(name is not None and name.startswith('cellar-mr14-' + self.owner + '-'),
+            require(name is not None and name.startswith('cellule-mr14-' + self.owner + '-'),
                     'persistent container requires the exact cohort name')
         # A lost Docker reply keeps the original intent. It is never retried with
         # another identity. Stop can bind the exact retained name and label later.
@@ -175,7 +175,7 @@ def stop(directory, campaign, engine_factory=Engine):
     # Validate the entire roster before the first signal. A removed or relabelled
     # resource refuses; it cannot be adopted or silently omitted from joined work.
     for name in sorted(names):
-        require(name.startswith('cellar-mr14-' + state['owner'] + '-'), 'retained name is not owned')
+        require(name.startswith('cellule-mr14-' + state['owner'] + '-'), 'retained name is not owned')
         expected = state['containers'].get(name, {}).get('id')
         observed[name] = engine.inspect(name, state['owner'], expected)
     for name, before in observed.items():

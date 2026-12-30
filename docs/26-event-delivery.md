@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Outbox, streams and subscriptions
 
@@ -176,8 +176,8 @@ expires, and the inbox skips what it already applied.
 
 ## Handle errors
 
-Failures carry a [`DeliveryError`](../crates/cellar/application/event_stream/error.rs).
-Decide by its `code`, not by its message. `cellar outbox inspect` shows the same codes
+Failures carry a [`DeliveryError`](../crates/cellule/application/event_stream/error.rs).
+Decide by its `code`, not by its message. `cellule outbox inspect` shows the same codes
 for a blocked source:
 
 | Code | What to do |
@@ -194,15 +194,15 @@ for a blocked source:
 
 ## Operate the path
 
-Set `CELLAR_BUCKET` or pass `--bucket`. The commands find a live node through the
+Set `CELLULE_BUCKET` or pass `--bucket`. The commands find a live node through the
 bucket and call it, so run them inside the fleet's network. `admin.json` holds one
 binding with an `administer` grant and a `resource.id`:
 
 ```sh
-cellar outbox census Order                                    # sources and pending events
-cellar outbox inspect "$SCOPE"                                # lanes, ages, blocked reasons
-cellar stream describe --binding admin.json                   # retained history
-cellar subscription describe projection --binding admin.json  # checkpoint, lease and lag
+cellule outbox census Order                                    # sources and pending events
+cellule outbox inspect "$SCOPE"                                # lanes, ages, blocked reasons
+cellule stream describe --binding admin.json                   # retained history
+cellule subscription describe projection --binding admin.json  # checkpoint, lease and lag
 ```
 
 `census` prints the `SCOPE` of each source. The results are live observations.
@@ -213,23 +213,23 @@ is lost, run the last command again with the same values:
 
 ```sh
 OPERATION=$(openssl rand -hex 16)
-cellar outbox inspect "$SCOPE" --json \
+cellule outbox inspect "$SCOPE" --json \
   | jq 'first(.lanes[] | select(.blocked_reason)) | .revision' > revision.json
-cellar outbox retry "$SCOPE" --expected revision.json \
+cellule outbox retry "$SCOPE" --expected revision.json \
   --operation "$OPERATION" --reason "restored the publish grant"
 ```
 
 Some commands [discard events or state](23-cli-reference.md#manage-event-delivery).
-`cellar outbox destroy` deletes the whole source cell, not only its events.
+`cellule outbox destroy` deletes the whole source cell, not only its events.
 
 ### Retire a stream
 
 1. Stop publishing to it everywhere, and let each outbox drain.
 2. Call `tx.seal(&events, operation_id)` in each source cell. It ends that source's
-   events for good, and is refused while some are pending. `cellar stream sources`
+   events for good, and is refused while some are pending. `cellule stream sources`
    lists the sources that the stream knows, and which are sealed.
 3. Let every subscription acknowledge the last event.
-4. Run `cellar stream retire` with `--procedure`, and describe how you made sure that
+4. Run `cellule stream retire` with `--procedure`, and describe how you made sure that
    no other producer exists. The stream cannot see a source that never reached it.
 
 ## Know the limits
@@ -239,7 +239,7 @@ Some commands [discard events or state](23-cli-reference.md#manage-event-deliver
 - Order holds for one source cell and one stream. Events from different sources
   interleave.
 - Facets cannot publish events or keep inbox receipts.
-- Quotas are in [`Limits`](../crates/cellar-logic/event_stream.rs). An embedding host
+- Quotas are in [`Limits`](../crates/cellule-logic/event_stream.rs). An embedding host
   sets them through `NodeConfig.cell_limits`.
 
 Raft cells use the same API. See [multi-Raft primitives](design/multi-raft/primitives.md).

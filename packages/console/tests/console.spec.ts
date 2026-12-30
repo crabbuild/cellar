@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { readFileSync } from "node:fs"
 import { expect, test } from "./fixtures"
@@ -78,11 +78,11 @@ const nodes = [
 
 const linuxCase =
   "Linux node observations follow workspace pressure and retirement"
-const leaseLog = process.env.CELLAR_LINUX_LEASE_LOG
+const leaseLog = process.env.CELLULE_LINUX_LEASE_LOG
 
 test.beforeEach(async ({ page }, info) => {
   if (leaseLog && info.title === linuxCase) {
-    const token = process.env.CELLAR_LINUX_CONSOLE_TOKEN
+    const token = process.env.CELLULE_LINUX_CONSOLE_TOKEN
     if (!token) throw new Error("Missing test dashboard token")
     await page.goto("/")
     await page.getByLabel("Dashboard access token").fill(token)

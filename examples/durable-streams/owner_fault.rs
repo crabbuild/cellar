@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Opt-in private process fixture. Refuse actual node store operations and
 //! hold a source callback inside its poll; never provide durability credit.
@@ -153,7 +153,7 @@ impl Fault {
     async fn check(&self, operation: &str, path: &str) -> object_store::Result<()> {
         let (control, operation, path) =
             (self.control.clone(), operation.to_owned(), path.to_owned());
-        let refused = cellar::asyncrt::try_blocking(move || control.check(&operation, &path))
+        let refused = cellule::asyncrt::try_blocking(move || control.check(&operation, &path))
             .map_err(failure)?
             .await
             .map_err(failure)?
@@ -184,9 +184,9 @@ impl std::fmt::Display for Fault {
 }
 
 pub fn wrap(
-    bucket: cellar::bucket::Bucket,
+    bucket: cellule::bucket::Bucket,
     control: Arc<Control>,
-) -> Result<cellar::bucket::Bucket> {
+) -> Result<cellule::bucket::Bucket> {
     let normal = Arc::new(Fault {
         store: bucket.store.clone(),
         control: control.clone(),
@@ -197,7 +197,7 @@ pub fn wrap(
     });
     // Only the small private fixture listing is materialized. Conditional
     // writes retain the original no-retry client; no success is synthesized.
-    cellar::bucket::Bucket::from_clients(
+    cellule::bucket::Bucket::from_clients(
         normal.clone(),
         conditional,
         normal,
@@ -344,11 +344,11 @@ mod tests {
         for invalid in ["", "__EventStream:../scope", "Order:abc"] {
             ensure!(Control::for_claim(directory.path(), invalid).is_err());
         }
-        let base = cellar::bucket::Bucket::open_dev(&directory.path().join("bucket.sqlite"))?;
+        let base = cellule::bucket::Bucket::open_dev(&directory.path().join("bucket.sqlite"))?;
         let wrapped = wrap(base.clone(), Control::for_claim(directory.path(), &scope)?)?;
         let marker = directory.path().join("claim-block");
         std::fs::File::create(&marker)?.sync_all()?;
-        let domain = cellar::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
+        let domain = cellule::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
         let key = format!("cells/{scope}/own.json");
         let journal = directory.path().join("owner-refused.jsonl");
         let result = domain

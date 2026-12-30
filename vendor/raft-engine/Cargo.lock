@@ -104,8 +104,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "cellar-raft-engine"
-version = "0.4.1"
+name = "cellule-raft-engine"
+version = "0.5.0"
 dependencies = [
  "byteorder",
  "crc32fast",

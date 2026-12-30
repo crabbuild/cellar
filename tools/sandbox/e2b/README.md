@@ -1,8 +1,8 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # E2B protocol pins
 
-Keeps a copy of the E2B API definitions that Cellar's E2B provider was written
+Keeps a copy of the E2B API definitions that Cellule's E2B provider was written
 against, and checks that nobody changed them by accident.
 
 ```sh
@@ -24,9 +24,9 @@ E2B account and start no sandbox, so they do not prove that the hosted service
 accepts the same requests.
 
 ```sh
-cargo test --locked -p cellar-container --test e2b
-cargo test --locked -p cellar-javascript --features node,embed --test e2b
-cargo test --locked -p cellar-python --features embed --test e2b
+cargo test --locked -p cellule-container --test e2b
+cargo test --locked -p cellule-javascript --features node,embed --test e2b
+cargo test --locked -p cellule-python --features embed --test e2b
 ```
 
 ## Read a failure
@@ -35,7 +35,7 @@ cargo test --locked -p cellar-python --features embed --test e2b
 | --- | --- | --- |
 | `upstream bytes changed: <file>` | A file in `reference/` differs from its pin | Restore it. Never run a formatter there |
 | `ENOENT` | A pinned file is missing | Restore it |
-| A provider test fails, the check does not | Cellar's code changed, not the protocol | Fix the [provider](../../../crates/cellar-container/e2b/) |
+| A provider test fails, the check does not | Cellule's code changed, not the protocol | Fix the [provider](../../../crates/cellule-container/e2b/) |
 
 ## Move to a newer E2B API
 
@@ -51,5 +51,5 @@ cargo test --locked -p cellar-python --features embed --test e2b
 
 4. Compare the changes with the provider, and run the provider tests.
 
-The [provider guide](../../../crates/cellar-container/e2b.md) covers configuration,
+The [provider guide](../../../crates/cellule-container/e2b.md) covers configuration,
 guarantees and unsupported operations.

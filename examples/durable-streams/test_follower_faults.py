@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Follower proof cannot be replaced by bucket success, source replay or local state."""
 import copy
@@ -294,8 +294,8 @@ class FollowerOracleTests(unittest.TestCase):
 
     def test_private_network_store_is_removed_only_after_all_nodes_join(self):
         rows = fixture()
-        rows.insert(1, dict(event="network_store_started", backend="s3", container="cellar-stream-store-test", image_id="sha256:" + "a" * 64))
-        rows.append(dict(event="network_store_removed", container="cellar-stream-store-test"))
+        rows.insert(1, dict(event="network_store_started", backend="s3", container="cellule-stream-store-test", image_id="sha256:" + "a" * 64))
+        rows.append(dict(event="network_store_removed", container="cellule-stream-store-test"))
         self.assertEqual(self.audit(rows)["backend"], "s3")
         with self.assertRaises(AuditError):
             self.audit(rows[:-1])

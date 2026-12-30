@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Run the serial native CI campaign in parallel shards, or its quick targets at once.
 
@@ -27,7 +27,7 @@ import sys
 import threading
 import time
 
-EXCLUDED = ("cellar-python", "cellar-javascript", "cellar-rpc-qualification")
+EXCLUDED = ("cellule-python", "cellule-javascript", "cellule-rpc-qualification")
 # The opt-in RPC qualifier owns every guest runtime, including V8; keep the
 # native campaign independent of JavaScript engines.
 CAMPAIGN = ["cargo", "test", "--workspace", *(arg for name in EXCLUDED for arg in ("--exclude", name)),
@@ -37,8 +37,8 @@ CAMPAIGN = ["cargo", "test", "--workspace", *(arg for name in EXCLUDED for arg i
 SERIAL = ["--locked", "--no-fail-fast", "--", "--test-threads=1"]
 # Default-feature unit tests of two performance binaries. They rebuild the host,
 # so a shard with time to spare runs them.
-PERF = ["cargo", "test", "-p", "cellar-main"]
-PERF_TARGETS = ["--bin=cellar-perf-cells", "--bin=cellar-perf-load"]
+PERF = ["cargo", "test", "-p", "cellule"]
+PERF_TARGETS = ["--bin=cellule-perf-cells", "--bin=cellule-perf-load"]
 PERF_SHARD = 5
 SPLIT = ("native_cell_groups_primitives",)
 # Live Raft and cell-group fixtures. Pull requests run the slow ones only for
@@ -48,7 +48,7 @@ RAFT = re.compile(r"--test=native_(?:cell_group|raft)")
 # have failed there intermittently. Pull requests run every other campaign
 # target, so a new test target runs on them until it is listed here.
 SLOW = """
-    --bin=cellar-perf-baseline --bin=cellar-perf-raft
+    --bin=cellule-perf-baseline --bin=cellule-perf-raft
     --test=child_execution --test=native_cell_groups_archive
     --test=native_cell_groups_archive_controller --test=native_cell_groups_catalog
     --test=native_cell_groups_disaster --test=native_cell_groups_docker
@@ -69,22 +69,22 @@ SLOW = """
 # More failures than this point at a regression, which a rerun would only repeat.
 RERUN_LIMIT = 10
 FAILED, FAILED_AGAIN, PASSED = "failed", "failed again when rerun", "passed when rerun"
-# cellar-recovery-tests reuses these test names, so each selector runs one
+# cellule-recovery-tests reuses these test names, so each selector runs one
 # target from each package. Any other selector must pick exactly one target.
 SHARED = frozenset({"--test=native_raft_archive", "--test=native_raft_daemon", "--test=native_raft_rooted"})
 SHARDS = (
     # Unit tests of libraries and binaries, and the smaller packages' tests.
     """
     --lib
-    --bin=axum-host --bin=cellar --bin=cellar-bindings-example --bin=cellar-cloudflare-counter
-    --bin=cellar-dashboard --bin=cellar-egress --bin=cellar-example-container-peer
-    --bin=cellar-example-embedded --bin=cellar-example-streams --bin=cellar-host
-    --bin=cellar-native-container --bin=cellar-native-counter --bin=cellar-native-examples
-    --bin=cellar-native-websocket --bin=cellar-perf-baseline --bin=cellar-perf-cell-group
-    --bin=cellar-perf-cells --bin=cellar-perf-fault-cells --bin=cellar-perf-load --bin=cellar-perf-raft
-    --bin=cellar-perf-storage --bin=cellar-primitive-coverage --bin=cellar-primitive-port-controller
-    --bin=cellar-raft-counter --bin=cellar-raft-effects --bin=cellar-rpc-codegen --bin=cellar-sandboxd
-    --bin=cellar-streaming-example --bin=cellar-xtask --bin=export-openapi --bin=fleetcare-daemon
+    --bin=axum-host --bin=cellule --bin=cellule-bindings-example --bin=cellule-cloudflare-counter
+    --bin=cellule-dashboard --bin=cellule-egress --bin=cellule-example-container-peer
+    --bin=cellule-example-embedded --bin=cellule-example-streams --bin=cellule-host
+    --bin=cellule-native-container --bin=cellule-native-counter --bin=cellule-native-examples
+    --bin=cellule-native-websocket --bin=cellule-perf-baseline --bin=cellule-perf-cell-group
+    --bin=cellule-perf-cells --bin=cellule-perf-fault-cells --bin=cellule-perf-load --bin=cellule-perf-raft
+    --bin=cellule-perf-storage --bin=cellule-primitive-coverage --bin=cellule-primitive-port-controller
+    --bin=cellule-raft-counter --bin=cellule-raft-effects --bin=cellule-rpc-codegen --bin=cellule-sandboxd
+    --bin=cellule-streaming-example --bin=cellule-xtask --bin=export-openapi --bin=fleetcare-daemon
     --bin=fleetcare-embedded --bin=fleetcare-load --bin=fleetcare-publish --bin=fleetcare-raft
     --test=alarm_reset --test=application --test=bindings --test=body --test=builder --test=call_order
     --test=capture_scan
@@ -427,12 +427,12 @@ def run(number, metadata, durations, rerun=False):
     require(code == 0, "The shard's targets failed to build")
     env = None
     if "--test=native_raft_daemon" in shards[index]:
-        # Cargo builds the CLI for cellar-main's daemon test. The same test
-        # in cellar-recovery-tests needs that path passed to its child processes.
-        name = "cellar.exe" if os.name == "nt" else "cellar"
+        # Cargo builds the CLI for cellule's daemon test. The same test
+        # in cellule-recovery-tests needs that path passed to its child processes.
+        name = "cellule.exe" if os.name == "nt" else "cellule"
         cli = Path(metadata["target_directory"]) / "debug" / name
         require(cli.is_file(), f"The shard's operator CLI is missing: {cli}")
-        env = dict(os.environ, CELLAR_RAFT_OPERATOR_CLI=str(cli))
+        env = dict(os.environ, CELLULE_RAFT_OPERATOR_CLI=str(cli))
     commands = [(CAMPAIGN, shards[index], (), env)]
     if number == PERF_SHARD:
         commands.append((PERF, PERF_TARGETS, (), None))

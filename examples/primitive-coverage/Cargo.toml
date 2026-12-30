@@ -1,7 +1,7 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 [package]
-name = "cellar-primitive-coverage"
+name = "cellule-primitive-coverage"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.94.1"
@@ -13,27 +13,27 @@ description = "Representative CG-17 voter application for the primitive coverage
 path = "lib.rs"
 
 [[bin]]
-name = "cellar-primitive-coverage"
+name = "cellule-primitive-coverage"
 path = "main.rs"
 
 [[bin]]
-name = "cellar-primitive-port-controller"
+name = "cellule-primitive-port-controller"
 path = "port_controller.rs"
 required-features = ["port-controller"]
 
 [features]
 port-controller = ["dep:rcgen"]
-qualification-sql-reply-loss = ["cellar/qualification-sql-reply-loss"]
+qualification-sql-reply-loss = ["cellule/qualification-sql-reply-loss"]
 
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
-cellar.workspace = true
-cellar-admin.workspace = true
-cellar-axum.workspace = true
-cellar-container.workspace = true
-cellar-ltx.workspace = true
-cellar-native.workspace = true
+cellule.workspace = true
+cellule-admin.workspace = true
+cellule-axum.workspace = true
+cellule-container.workspace = true
+cellule-ltx.workspace = true
+cellule-native.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 object_store = { workspace = true, features = ["aws"] }

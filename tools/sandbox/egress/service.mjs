@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import http from "node:http";
 
@@ -9,7 +9,7 @@ const server = http.createServer((request, response) => {
   }
   response.writeHead(200, {
     "content-type": "text/plain",
-    "x-cellar-network-fixture": "1",
+    "x-cellule-network-fixture": "1",
   });
   response.end("owned-network");
 });

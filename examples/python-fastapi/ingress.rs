@@ -1,12 +1,12 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Route canonical order URLs to their cell before entering Python.
 //! FastAPI still processes the original HTTP request inside that cell.
 use anyhow::Result;
-use cellar::sdk::{
+use cellule::sdk::{
     http, Application, Cell, CellIdentity, Context, HandlerFuture, Invocation, Output,
 };
-use cellar_python::PythonApplication;
+use cellule_python::PythonApplication;
 use std::sync::Arc;
 
 pub(super) struct Orders(pub Arc<PythonApplication>);
@@ -23,14 +23,14 @@ fn order_name(method: &str, url: &str) -> Option<String> {
         .then_some(name)
 }
 
-fn route_failure(error: &anyhow::Error) -> cellar::engine_api::HttpResponse {
+fn route_failure(error: &anyhow::Error) -> cellule::engine_api::HttpResponse {
     // Match the Python cell.fetch classification, including unknown outcomes
     // after a submitted mutation. Never expose native/backend error chains.
-    let failure = cellar_guest::failure::envelope("cell.fetch", error);
-    cellar::engine_api::HttpResponse {
+    let failure = cellule_guest::failure::envelope("cell.fetch", error);
+    cellule::engine_api::HttpResponse {
         status: 503,
         body: serde_json::json!({
-            "detail": "Cellar operation failed",
+            "detail": "Cellule operation failed",
             "code": failure["code"],
             "outcome": failure["outcome"],
         })
@@ -78,12 +78,12 @@ impl Application for Orders {
 
     fn validate_configuration(
         &self,
-        options: &cellar::engine_api::WorkerConfigOptions,
+        options: &cellule::engine_api::WorkerConfigOptions,
     ) -> Result<()> {
         self.0.validate_configuration(options)
     }
 
-    fn validate_deployment(&self, deployment: &cellar::fleet::LoadedDeployment) -> Result<()> {
+    fn validate_deployment(&self, deployment: &cellule::fleet::LoadedDeployment) -> Result<()> {
         self.0.validate_deployment(deployment)
     }
 }
@@ -94,15 +94,15 @@ mod tests {
 
     #[test]
     fn route_failures_preserve_uncertainty_without_exposing_error_chains() {
-        use cellar::cell_dispatch::RoutedRequestError;
-        use cellar_logic::RequestError;
+        use cellule::cell_dispatch::RoutedRequestError;
+        use cellule_logic::RequestError;
         for (error, code) in [
             (
                 anyhow::anyhow!("secret backend path or request body"),
                 "Ambiguous",
             ),
             (
-                anyhow::Error::new(cellar::sdk::ApplicationOverloaded),
+                anyhow::Error::new(cellule::sdk::ApplicationOverloaded),
                 "Overloaded",
             ),
             (
@@ -126,7 +126,7 @@ mod tests {
             );
             assert_eq!(
                 serde_json::from_slice::<serde_json::Value>(&response.body).unwrap(),
-                serde_json::json!({"detail":"Cellar operation failed", "code":code, "outcome":"unknown"})
+                serde_json::json!({"detail":"Cellule operation failed", "code":code, "outcome":"unknown"})
             );
             assert!(response.write_position.is_none() && response.observed_position.is_none());
         }

@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Arm and observe one lost EventStream append reply on its two owners: the
 //! source probe's leader, which sends the append, and the stream group's
@@ -9,8 +9,8 @@ use crate::{
     guest_sql_reply_loss::{observation, selected_member, selected_node, SelectedOwner},
 };
 use anyhow::{ensure, Context as _, Result};
-use cellar::raft::verification::sql_reply_loss_probe::{self, ArchiveWitness, Arm, Probe};
-use cellar::sdk::consensus::{CellHistory, CellId, QueryOptions, RaftCells};
+use cellule::raft::verification::sql_reply_loss_probe::{self, ArchiveWitness, Arm, Probe};
+use cellule::sdk::consensus::{CellHistory, CellId, QueryOptions, RaftCells};
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 

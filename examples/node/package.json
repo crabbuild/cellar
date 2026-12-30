@@ -1,10 +1,10 @@
 {
-  "name": "cellar-node-example",
+  "name": "cellule-node-example",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "dependencies": {
-    "@cellar/sdk": "file:../../packages/cellar-sdk",
+    "@cellule/sdk": "file:../../packages/cellule-sdk",
     "@node-rs/argon2": "2.2.2",
     "lodash": "4.18.1",
     "react": "19.3.1",

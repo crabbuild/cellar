@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """The archive reader rejects corrupt, foreign and unsupported state records."""
 import copy
@@ -16,7 +16,7 @@ LEADER="consumer/"+"c"*32+"/"+"c"*64
 
 
 def state_bytes(state,leader=LEADER,node="destination"):
-    payload=b"cellar-follower-state\0"+struct.pack("<I",1)
+    payload=b"cellule-follower-state\0"+struct.pack("<I",1)
     for identity in (leader,node):payload+=struct.pack("<I",len(identity.encode()))+identity.encode()
     payload+=struct.pack("<QQQQ",*(state[key] for key in ("fragment_epoch","base","end","sealed_to")))
     return json.dumps(dict(format=1,leader=leader,node=node,state=state,checksum=hashlib.sha256(payload).hexdigest())).encode()

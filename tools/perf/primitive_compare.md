@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Compare primitives on three nodes
 
@@ -27,15 +27,15 @@ service is fighting it and Fleet nodes fence themselves. Run
 `sudo timedatectl set-ntp false` in the VM before you measure.
 
 ```sh
-docker --context colima-cellar-multi-raft build -f tools/perf/primitive_compare.Dockerfile \
-  --build-arg TARGET_CACHE_ID=cellar-my-checkout-compare \
+docker --context colima-cellule-multi-raft build -f tools/perf/primitive_compare.Dockerfile \
+  --build-arg TARGET_CACHE_ID=cellule-my-checkout-compare \
   --build-arg SOURCE_REVISION="$(git rev-parse HEAD)" \
-  -t cellar-compare:my-checkout .
-image=$(docker --context colima-cellar-multi-raft image inspect \
-  cellar-compare:my-checkout --format '{{.Id}}')
-mkdir -p "$HOME/cellar-compare"
-python3 tools/perf/primitive_compare.py --context colima-cellar-multi-raft \
-  --image "$image" --output "$HOME/cellar-compare/run-1"
+  -t cellule-compare:my-checkout .
+image=$(docker --context colima-cellule-multi-raft image inspect \
+  cellule-compare:my-checkout --format '{{.Id}}')
+mkdir -p "$HOME/cellule-compare"
+python3 tools/perf/primitive_compare.py --context colima-cellule-multi-raft \
+  --image "$image" --output "$HOME/cellule-compare/run-1"
 ```
 
 Always pass `--context`. For a first try, add
@@ -80,7 +80,7 @@ The guarantees differ, so a ratio between two modes is a price, not a score.
 This prints one line for each window:
 
 ```sh
-python3 - "$HOME/cellar-compare/run-1/run.json" <<'PY'
+python3 - "$HOME/cellule-compare/run-1/run.json" <<'PY'
 import json, sys
 
 for case in json.load(open(sys.argv[1]))["cases"]:
@@ -118,8 +118,8 @@ a restart or an unclean exit fails the case.
 ## Clean up
 
 After each case, the runner stops its containers and removes the network. It keeps
-the containers and volumes. Their names start with `cellar-pc-<run id>`, and they
-carry the label `io.cellar.primitive-comparison.run=<run id>`. Delete them with the
+the containers and volumes. Their names start with `cellule-pc-<run id>`, and they
+carry the label `io.cellule.primitive-comparison.run=<run id>`. Delete them with the
 [clean-up commands](README.md#clean-up).
 
 The output's `config/` folder holds generated credentials. Never publish it.

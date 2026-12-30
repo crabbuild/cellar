@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """A Python fleet result needs joined reports backed by each process log."""
 
@@ -141,7 +141,7 @@ class PythonFleetProofTests(unittest.TestCase):
             self.assertEqual(result["failures"][0]["operation"], "python_shutdown")
 
     def test_runtime_selection_preserves_explicit_fault_binary(self):
-        for runtime, binary, expected in (("native", None, "cellar-perf-cells"),
+        for runtime, binary, expected in (("native", None, "cellule-perf-cells"),
                                           ("python", None, "python-fleet"),
                                           ("python", "fault-host", "fault-host")):
             with tempfile.TemporaryDirectory() as directory:

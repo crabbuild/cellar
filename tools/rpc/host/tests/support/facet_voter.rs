@@ -1,11 +1,11 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! One RF3 member in a dedicated interpreter process. Only the parent's
 //! private pipes carry lifecycle control. Work goes through normal ingress.
 use super::shared_cluster::{self, Cluster, Deployment, Voter};
 use anyhow::{ensure, Result};
-use cellar::raft::hosting::RaftCellsOperator;
-use cellar::sdk::Application;
+use cellule::raft::hosting::RaftCellsOperator;
+use cellule::sdk::Application;
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -55,9 +55,11 @@ pub(super) async fn serve(
     deployment: Deployment,
     config: &Config,
 ) -> Result<()> {
-    if std::env::var_os("CELLAR_FACET_TRACE").is_some() {
+    if std::env::var_os("CELLULE_FACET_TRACE").is_some() {
         tracing_subscriber::fmt()
-            .with_env_filter("cellar::raft::archive_store=trace,cellar::raft::group_archive=debug")
+            .with_env_filter(
+                "cellule::raft::archive_store=trace,cellule::raft::group_archive=debug",
+            )
             .with_writer(std::io::stderr)
             .with_ansi(false)
             .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)

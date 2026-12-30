@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """MR-14 isolated local qualification runner; unavailable fault modes fail closed."""
 import argparse
@@ -38,7 +38,7 @@ from raft_groups import profile_layout, MAX_OCCUPANCY
 
 ROOT = Path(__file__).resolve().parents[2]
 RUSTFS = 'ghcr.io/rustfs/rustfs@sha256:bffcab0c9d647aab0055d1c69d340b202d0909966b385932d4ead1aeb7602858'
-LABEL = 'io.cellar.mr14.run'
+LABEL = 'io.cellule.mr14.run'
 
 
 def require(condition, message):
@@ -273,7 +273,7 @@ def source_manifest(root=ROOT):
     files = [root / 'Cargo.toml', root / 'Cargo.lock']
     for folder in ('crates', 'vendor', 'examples', 'tools'):
         files.extend(p for p in (root / folder).rglob('*') if p.is_file()
-                     and not set(p.relative_to(root).parts) & {'.git', '.cellar', 'node_modules', '__pycache__'}
+                     and not set(p.relative_to(root).parts) & {'.git', '.cellule', 'node_modules', '__pycache__'}
                      and p.name != '.DS_Store' and p.suffix != '.pyc')
     return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(files)}
 
@@ -288,9 +288,9 @@ def parse_manifest(text):
     return result
 
 
-def verify_image(image, docker, expected=None, *, binary_name='cellar-perf-raft'):
+def verify_image(image, docker, expected=None, *, binary_name='cellule-perf-raft'):
     require(re.fullmatch(r'(sha256:[0-9a-f]{64}|[^\s]+@sha256:[0-9a-f]{64})', image), 'provide an immutable image digest, not a tag')
-    profiles = {'cellar-perf-raft': 'lab', 'cellar-perf-baseline': 'lab', 'cellar-perf-cell-group': None}
+    profiles = {'cellule-perf-raft': 'lab', 'cellule-perf-baseline': 'lab', 'cellule-perf-cell-group': None}
     require(binary_name in profiles, 'unsupported benchmark executable')
     identifier = docker('image', 'inspect', image, '--format', '{{.Id}}')
     actual = parse_manifest(docker('run', '--rm', '--network', 'none', '--entrypoint', 'cat', image, '/usr/local/bin/raft-source.sha256'))
@@ -578,7 +578,7 @@ def main():
     parser.add_argument('--scenario', choices=['healthy', 'slow-follower', 'leader-loss', 'minority-partition', 'disk-stall', 's3-outage', 's3-recovery', 'snapshot-crash'], default='healthy')
     parser.add_argument('--fault-profile', type=Path)
     parser.add_argument('--output', type=Path)
-    parser.add_argument('--context', default='colima-cellar-multi-raft')
+    parser.add_argument('--context', default='colima-cellule-multi-raft')
     parser.add_argument('--port-base', type=port_base, default=20000)
     parser.add_argument('--workspace-tmpfs', action='store_true', help='mount only disposable command scratch in bounded node memory')
     parser.add_argument('--workspace-limit', type=int, help='cap concurrent physical workspaces per voter independently of bytes')
@@ -642,7 +642,7 @@ def main():
                 'diagnostic recovery requires a short balanced healthy Quorum profile')
     require(not profile.get('sustained') or args.scenario == 'healthy', 'sustained profile requires healthy scenario')
     require(profile['timing']['soak_seconds'] == 0, 'soak requires fault scheduling and bounded offline history checking')
-    require(args.context.startswith('colima-cellar-multi-raft'), 'use the separate Cellar Colima profile')
+    require(args.context.startswith('colima-cellule-multi-raft'), 'use the separate Cellule Colima profile')
     require(args.output is not None and not args.output.exists(), 'provide a new output directory')
     require(args.image is not None, 'provide --image')
     def docker(*command):
@@ -675,14 +675,14 @@ def run(args, profile, build, docker, cpus, memory):
     config.mkdir(mode=0o700)
     run_id = getattr(args, 'run_id', None) or secrets.token_hex(12)
     require(re.fullmatch(r'[0-9a-f]{24}', run_id) is not None, 'invalid run identity')
-    prefix = f'cellar-mr14-{run_id}'
+    prefix = f'cellule-mr14-{run_id}'
     owner = f'{LABEL}={run_id}'
     token, access, secret = secrets.token_hex(32), secrets.token_hex(10), secrets.token_hex(32)
     (config / 'token').write_text(token)
     for index in range(1, node_count + 1):
         (config / f'process{index}').write_bytes(secrets.token_bytes(16))
     for name in ('ca.der', 'server.der', 'key.der'):
-        shutil.copyfile(ROOT / 'crates/cellar/transport/tcp/fixtures' / name, config / name)
+        shutil.copyfile(ROOT / 'crates/cellule/transport/tcp/fixtures' / name, config / name)
     for path in config.iterdir():
         path.chmod(0o600)
     nodes = [f'{prefix}-node{i}' for i in range(1, node_count + 1)]
@@ -780,7 +780,7 @@ def run(args, profile, build, docker, cpus, memory):
             # Hold room for the full 16 MiB envelope, regardless of actual
             # scratch occupancy. The three voters may share one guest disk.
             free = docker('run', '--rm', '--network', 'none', '--label', owner,
-                          '--mount', 'type=bind,src=/mnt/cellar-sql,dst=/sql,readonly',
+                          '--mount', 'type=bind,src=/mnt/cellule-sql,dst=/sql,readonly',
                           '--entrypoint', 'df', args.image, '-Pk', '/sql')
             require(int(free.splitlines()[-1].split()[3]) >= node_count * (640 * slots + 768) * 1024,
                     'SQL device cannot cover requested workspace reservations')
@@ -1001,7 +1001,7 @@ def run(args, profile, build, docker, cpus, memory):
                 probe_http = ProbeHTTP()
                 fault = SlowFollower(root, args.scenario, args.fault_config, profile, prefix, run_id, control,
                                      lambda cell, timeout, probe_id, trace: request(bases[layout.members(cell, node_count)[0]-1], f'/admin/{cell}', token, timeout=timeout,
-                                         headers={'x-cellar-probe': probe_id}, http_trace=trace, http_client=probe_http), control.close)
+                                         headers={'x-cellule-probe': probe_id}, http_trace=trace, http_client=probe_http), control.close)
         for phase, seconds in [('warmup', profile['timing']['warmup_seconds']), ('measurement', profile['timing']['measurement_seconds'])]:
             if seconds:
                 print(f'{phase}: {seconds}s, {profile["arrival"]["rate_per_second"]} offered operations/sec', flush=True)

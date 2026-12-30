@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use super::*;
 
@@ -165,7 +165,7 @@ pub(super) async fn operator(
                     .context("config parent")?
                     .join("ledger.json"),
             )?)?;
-            let now = cellar::asyncrt::wall_ms().max(0) as u64;
+            let now = cellule::asyncrt::wall_ms().max(0) as u64;
             for name in ["alpha", "beta", "gamma"] {
                 let token = CellVersionToken::from_encoded(
                     ledger["observations"][name]["token"]

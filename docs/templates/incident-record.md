@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Incident record template
 
@@ -17,7 +17,7 @@ objects to make a node start. Keep secrets and customer data out of this record.
 | Who was affected | Tenants and operations |
 | Operations that failed, were late, or have an **unknown** result | One count for each |
 
-## What Cellar reported
+## What Cellule reported
 
 | Item | Value |
 | --- | --- |

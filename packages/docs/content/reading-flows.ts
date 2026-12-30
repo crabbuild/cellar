@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 import type { Flow } from "./diagrams.ts";
 
 // Small, independent technical records use the same interactive SVG reader as
@@ -43,8 +43,8 @@ export const readingFlows: Record<string, ReadingFlow> = {
     [
       ["Worker", "BACKUPS"],
       ["Host configuration", "BACKUPS"],
-      ["BACKUPS", "Cellar bucket"],
-      ["Cellar bucket", "Object key"],
+      ["BACKUPS", "Cellule bucket"],
+      ["Cellule bucket", "Object key"],
     ],
   ],
   "reference/sdk": [
@@ -62,8 +62,8 @@ export const readingFlows: Record<string, ReadingFlow> = {
     "Choose a command by task",
     "Develop a project locally or operate a node. Check the specific command’s flags before running it.",
     [
-      ["cellar", "Application"],
-      ["cellar", "Node"],
+      ["cellule", "Application"],
+      ["cellule", "Node"],
       ["Application", "Local development"],
       ["Application", "Packaging"],
       ["Node", "Start node"],
@@ -95,7 +95,7 @@ export const readingFlows: Record<string, ReadingFlow> = {
     [
       ["Handler code", "Application factory"],
       ["Application factory", "Native executable"],
-      ["Cellar host", "Native executable"],
+      ["Cellule host", "Native executable"],
       ["Native executable", "Running application"],
     ],
   ],
@@ -153,17 +153,17 @@ export const readingFlows: Record<string, ReadingFlow> = {
       ["Verify recovery", "Resume decision"],
     ],
   ],
-  "reference/crates/cellar-guest": [
+  "reference/crates/cellule-guest": [
     "Follow an operation into the host",
     "An adapter translates a guest call into owned values. The native bridge checks arguments and bounds the reply.",
     [
       ["Guest SDK", "Language adapter"],
-      ["Language adapter", "cellar-guest", "Name and values"],
-      ["cellar-guest", "Native SDK"],
+      ["Language adapter", "cellule-guest", "Name and values"],
+      ["cellule-guest", "Native SDK"],
       ["Native SDK", "Bounded reply"],
     ],
   ],
-  "reference/crates/cellar-ltx/reference/ltx-format": [
+  "reference/crates/cellule-ltx/reference/ltx-format": [
     "Read one LTX file in order",
     "The header describes a transaction range. The page index locates page data. The trailer closes the file.",
     [
@@ -172,7 +172,7 @@ export const readingFlows: Record<string, ReadingFlow> = {
       ["Page index", "Trailer"],
     ],
   ],
-  "reference/crates/cellar/application": [
+  "reference/crates/cellule/application": [
     "What a cell can reach",
     "The invocation gives a handler access to cell state, bound services and background work.",
     [
@@ -183,7 +183,7 @@ export const readingFlows: Record<string, ReadingFlow> = {
       ["Context", "Later work"],
     ],
   ],
-  "reference/crates/cellar/application/consensus/group-protocol": [
+  "reference/crates/cellule/application/consensus/group-protocol": [
     "Identify one cell in a shared log",
     "A group orders commands for multiple cells. Decode the target before applying a command to its database.",
     [
@@ -193,7 +193,7 @@ export const readingFlows: Record<string, ReadingFlow> = {
       ["Target database", "New cell image"],
     ],
   ],
-  "reference/crates/cellar/durability/raft/fleet-catalog/namespaces": [
+  "reference/crates/cellule/durability/raft/fleet-catalog/namespaces": [
     "Compare two views of the fleet",
     "Check registered namespaces against the group inventory to find a missing assignment.",
     [
@@ -203,7 +203,7 @@ export const readingFlows: Record<string, ReadingFlow> = {
       ["Compare coverage", "Missing ranges"],
     ],
   ],
-  "reference/crates/cellar-container/compatibility": [
+  "reference/crates/cellule-container/compatibility": [
     "Choose a compatible provider",
     "Match the requested operations and image to a provider, then check ownership for the operation.",
     [
@@ -213,7 +213,7 @@ export const readingFlows: Record<string, ReadingFlow> = {
       ["Check ownership", "Run operation"],
     ],
   ],
-  "reference/crates/cellar-container/managed-sandboxes": [
+  "reference/crates/cellule-container/managed-sandboxes": [
     "Separate the launcher from the worker",
     "Operator configuration selects the binaries used to launch a confined worker for the guest.",
     [
@@ -222,7 +222,7 @@ export const readingFlows: Record<string, ReadingFlow> = {
       ["Confined worker", "Guest process"],
     ],
   ],
-  "reference/crates/cellar-container/resource-governor": [
+  "reference/crates/cellule-container/resource-governor": [
     "Account for both resources before boot",
     "Check the provider and cell limits together. A resident guest still holds capacity when it is idle.",
     [
@@ -232,7 +232,7 @@ export const readingFlows: Record<string, ReadingFlow> = {
       ["Reserve capacity", "Refuse boot", "Over limit"],
     ],
   ],
-  "reference/crates/cellar-container/workspaces": [
+  "reference/crates/cellule-container/workspaces": [
     "Reuse a committed workspace",
     "A committed workspace can seed a fork or restore a guest after the cell changes owners.",
     [

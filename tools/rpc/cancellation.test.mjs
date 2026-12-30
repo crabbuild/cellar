@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -6,7 +6,7 @@ import { addAbortListener } from "node:events";
 import test from "node:test";
 import { testBudgetControl } from "./test-budgets.mjs";
 import { testRunner } from "../javascript/test-runner.mjs";
-import { CounterClient } from "./fixtures/generated/javascript/counter_cellar.js";
+import { CounterClient } from "./fixtures/generated/javascript/counter_cellule.js";
 
 const contract = JSON.parse(readFileSync(new URL("./fixtures/generated/rpc.json", import.meta.url)));
 

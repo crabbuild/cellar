@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! First range publication retains its exact standby cut. All configured births
 //! must be admitted before any initial range map is selected.
@@ -11,7 +11,7 @@ impl Api {
         history: GroupHistory,
         ordinal: u32,
     ) -> Result<()> {
-        use cellar::raft::verification::cell_groups::CellGroupArchivePool;
+        use cellule::raft::verification::cell_groups::CellGroupArchivePool;
         let m = &self.managed;
         let path = PathBuf::from(format!("/data/initialization/archive-{ordinal}.json"));
         let check = path.clone();

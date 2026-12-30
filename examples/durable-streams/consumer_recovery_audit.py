@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Evidence for consumer inbox/effect recovery from retained follower proof."""
 import base64
@@ -27,7 +27,7 @@ def selected(objects, scope, lease):
 
 def inspect_consumer(archive, scope):
     image = inspect_image(archive,scope)
-    with tempfile.TemporaryDirectory(prefix="cellar-consumer-receipt-") as directory:
+    with tempfile.TemporaryDirectory(prefix="cellule-consumer-receipt-") as directory:
         working=Path(directory)
         for suffix in ("","-wal","-shm"):
             source=archive/("db.sqlite"+suffix)
@@ -81,7 +81,7 @@ def audit_evidence(path, complete=True):
                 op=operations[key];require(op["payload"]==dict(order_id=key,amount_cents=amount) and op["sha256"]==digest(op["payload"]) and op["offset"]==offset and op["attempts"]==0,"changed recovery command")
         elif event=="network_store_startup_retry":require(pids is None and store is None and row["status"]==503,"application failure hidden as startup retry")
         elif event=="network_store_started":
-            require(pids is None and store is None and row["backend"]=="s3" and row["image_id"].startswith("sha256:") and row["container"].startswith("cellar-stream-store-"),"invalid private store")
+            require(pids is None and store is None and row["backend"]=="s3" and row["image_id"].startswith("sha256:") and row["container"].startswith("cellule-stream-store-"),"invalid private store")
             store=row
         elif event=="consumer_recovery_started":
             require(pids is None and set(row["pids"])==PEERS|{"consumer"} and len(set(row["pids"].values()))==3 and row["proof_mode"]=="fleet" and row["peer_proof"]=="bucket" and row["replica_fault_node"]=="consumer" and row["node_lease_ms"]==1000 and type(row["restart_followers"]) is bool,"wrong consumer proof policy/processes")

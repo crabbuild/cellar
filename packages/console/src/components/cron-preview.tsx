@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { useState } from "react"
 import { useMutation } from "@tanstack/react-query"
@@ -36,7 +36,7 @@ export function CronPreview({ fleet }: { fleet: string }) {
       <CardHeader>
         <CardTitle>Preview a schedule</CardTitle>
         <CardDescription>
-          Uses Cellar’s five-field cron parser. Times are UTC; weekdays are 1–7,
+          Uses Cellule’s five-field cron parser. Times are UTC; weekdays are 1–7,
           Sunday–Saturday. Previewing does not change the deployment.
         </CardDescription>
       </CardHeader>

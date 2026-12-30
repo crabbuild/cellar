@@ -1,7 +1,7 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 [package]
-name = "cellar-xtask"
+name = "cellule-xtask"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.94.1"

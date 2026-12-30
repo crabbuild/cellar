@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 "use client";
 import { InteractiveButton } from "./interactive";
 import { Server, ReceiptText, Database } from "lucide-react";
@@ -73,7 +73,7 @@ function Stack({
             <g transform="matrix(1.45 .76 -1.45 .76 0 -37)">
               {mark === undefined ? (
                 <use
-                  href="/cellar.svg#cellar-mark"
+                  href="/cellule.svg#cellule-mark"
                   width="48"
                   height="48"
                   color={active ? "white" : "#7096ea"}
@@ -100,7 +100,7 @@ function Stack({
 const states = [
   [
     "Route the credit",
-    "Cellar sends a credit of 10 to server A, which owns the account.",
+    "Cellule sends a credit of 10 to server A, which owns the account.",
   ],
   [
     "Commit locally",

@@ -1,7 +1,7 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 820" role="img" aria-labelledby="title desc">
-<title id="title">Cellar: durable business cells</title><desc id="desc">Conceptual component responsibilities and main request, decision and durability relationships.</desc>
+<title id="title">Cellule: durable business cells</title><desc id="desc">Conceptual component responsibilities and main request, decision and durability relationships.</desc>
 <defs>
 <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M40 0H0V40" fill="none" stroke="#1e293b" stroke-width=".5"/></pattern>
 <marker id="arrow" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><path d="M0 0L10 3.5L0 7Z" fill="#94a3b8"/></marker>
@@ -35,10 +35,10 @@ text { font-family: 'SF Mono', 'Cascadia Code', Menlo, monospace; fill:#e2e8f0; 
 <text class="name" style="font-size:16.00px" x="950.0" y="289" text-anchor="middle">Runtime / cells</text>
 <text class="label" style="font-size:12.00px" x="950.0" y="310" text-anchor="middle">Generations and input gates</text></g><g ><rect x="400" y="410" width="250" height="70" rx="7" fill="#0f172a"/>
 <rect class="surface" x="400" y="410" width="250" height="70" rx="7" fill="#3d3020" stroke="#fbbf24" stroke-width="1.5"/>
-<text class="name" style="font-size:16.00px" x="525.0" y="439" text-anchor="middle">cellar-logic</text>
+<text class="name" style="font-size:16.00px" x="525.0" y="439" text-anchor="middle">cellule-logic</text>
 <text class="label" style="font-size:12.00px" x="525.0" y="460" text-anchor="middle">Pure decisions, no I/O</text></g><g ><rect x="800" y="410" width="300" height="70" rx="7" fill="#0f172a"/>
 <rect class="surface" x="800" y="410" width="300" height="70" rx="7" fill="#302446" stroke="#a78bfa" stroke-width="1.5"/>
-<text class="name" style="font-size:16.00px" x="950.0" y="439" text-anchor="middle">SQLite + cellar-ltx</text>
+<text class="name" style="font-size:16.00px" x="950.0" y="439" text-anchor="middle">SQLite + cellule-ltx</text>
 <text class="label" style="font-size:12.00px" x="950.0" y="460" text-anchor="middle">Commit capture and restore</text></g><g ><rect x="50" y="590" width="200" height="70" rx="7" fill="#0f172a"/>
 <rect class="surface" x="50" y="590" width="200" height="70" rx="7" fill="#302446" stroke="#a78bfa" stroke-width="1.5"/>
 <text class="name" style="font-size:16.00px" x="150.0" y="619" text-anchor="middle">Object store</text>
@@ -48,4 +48,4 @@ text { font-family: 'SF Mono', 'Cascadia Code', Menlo, monospace; fill:#e2e8f0; 
 <text class="label" style="font-size:12.00px" x="525.0" y="640" text-anchor="middle">Leases and peer proofs</text></g><g ><rect x="800" y="590" width="300" height="70" rx="7" fill="#0f172a"/>
 <rect class="surface" x="800" y="590" width="300" height="70" rx="7" fill="#3f1c2e" stroke="#fb7185" stroke-width="1.5"/>
 <text class="name" style="font-size:16.00px" x="950.0" y="619" text-anchor="middle">Output gate</text>
-<text class="label" style="font-size:12.00px" x="950.0" y="640" text-anchor="middle">Proof before visible success</text></g><text class="title" x="40" y="45">Cellar: durable business cells</text><text class="subtitle" x="40" y="77">Conceptual relationships, not an exhaustive import graph or timing sequence</text><text x="40" y="727" font-size="14" class=""><tspan x="40" dy="0">SDK: application-facing contracts · cellar-native: engine-independent owned values</tspan></text><text class="label" x="40" y="778">Cyan: callers · Green: execution · Violet: persistence · Amber: policy · Rose: output safety</text></svg>
+<text class="label" style="font-size:12.00px" x="950.0" y="640" text-anchor="middle">Proof before visible success</text></g><text class="title" x="40" y="45">Cellule: durable business cells</text><text class="subtitle" x="40" y="77">Conceptual relationships, not an exhaustive import graph or timing sequence</text><text x="40" y="727" font-size="14" class=""><tspan x="40" dy="0">SDK: application-facing contracts · cellule-native: engine-independent owned values</tspan></text><text class="label" x="40" y="778">Cyan: callers · Green: execution · Violet: persistence · Amber: policy · Rose: output safety</text></svg>

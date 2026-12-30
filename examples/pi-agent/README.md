@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Durable Pi agent
 
@@ -37,8 +37,8 @@ on macOS or Linux:
 npm ci --prefix tools/javascript --ignore-scripts
 npm ci --prefix examples/pi-agent --ignore-scripts
 npm run --prefix examples/pi-agent build
-cargo build --locked -p cellar-javascript --features node --bin cellar-pi-agent-example
-CELLAR_PI_PROVIDER=fixture CELLAR_PI_HOST="$PWD/target/debug/cellar-pi-agent-example" \
+cargo build --locked -p cellule-javascript --features node --bin cellule-pi-agent-example
+CELLULE_PI_PROVIDER=fixture CELLULE_PI_HOST="$PWD/target/debug/cellule-pi-agent-example" \
   node examples/pi-agent/demo/launch.mjs
 ```
 
@@ -63,7 +63,7 @@ curl -X POST -H 'Origin: http://127.0.0.1:4317' -d '{"prompt":"Add three"}' \
 # {"status":"completed"}
 ```
 
-State is in `.cellar/pi-streaming-demo`. Stop the demo with Ctrl-C.
+State is in `.cellule/pi-streaming-demo`. Stop the demo with Ctrl-C.
 
 ## The key code
 
@@ -106,11 +106,11 @@ The demo uses OpenAI unless you select the fixture. Put `OPENAI_API_KEY` in a fi
 the repository. These calls cost money:
 
 ```sh
-CELLAR_PI_HOST="$PWD/target/debug/cellar-pi-agent-example" \
+CELLULE_PI_HOST="$PWD/target/debug/cellule-pi-agent-example" \
   node --env-file=/path/to/openai.env examples/pi-agent/demo/launch.mjs
 ```
 
-`CELLAR_PI_MODEL` selects the model, and `CELLAR_PI_DEMO_PORT` another port.
+`CELLULE_PI_MODEL` selects the model, and `CELLULE_PI_DEMO_PORT` another port.
 
 ## Test it
 
@@ -118,7 +118,7 @@ The second command kills the host at each point in the table and checks the resu
 
 ```sh
 npm test --prefix examples/pi-agent
-CELLAR_PI_HOST="$PWD/target/debug/cellar-pi-agent-example" \
+CELLULE_PI_HOST="$PWD/target/debug/cellule-pi-agent-example" \
   npm run --prefix examples/pi-agent test:e2e
 ```
 

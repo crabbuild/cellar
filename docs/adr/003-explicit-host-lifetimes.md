@@ -1,8 +1,8 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # ADR 003: Keep host policy explicit and return lifecycle evidence
 
-Status: Accepted · Recorded 2026-10-12 · [Guide](../10-embedding.md) · [Code](../../crates/cellar/node/lifecycle.rs)
+Status: Accepted · Recorded 2026-10-12 · [Guide](../10-embedding.md) · [Code](../../crates/cellule/node/lifecycle.rs)
 
 ## Context
 

@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 name: Typed RPC lifecycle
 on:
@@ -24,14 +24,14 @@ jobs:
           - python: '3.14t'
             mode: free-threaded
     env:
-      CARGO_TARGET_DIR: '${{ github.workspace }}/.cellar/target-rpc'
+      CARGO_TARGET_DIR: '${{ github.workspace }}/.cellule/target-rpc'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
-      CELLAR_RPC_PYTHON_MODE: '${{ matrix.mode }}'
+      CELLULE_RPC_PYTHON_MODE: '${{ matrix.mode }}'
       # Retain native phases for lease writes, including completion after
       # cancellation, without tracing every object write or RPC payload.
-      RUST_LOG: 'warn,cellar::actor::effects=info,store[node_lease_store]=debug'
+      RUST_LOG: 'warn,cellule::actor::effects=info,store[node_lease_store]=debug'
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -46,39 +46,39 @@ jobs:
           rustup default 1.98.1
       - name: Locked guest fixtures
         run: |
-          python -c "import os, sysconfig; assert bool(sysconfig.get_config_var('Py_GIL_DISABLED')) == (os.environ['CELLAR_RPC_PYTHON_MODE'] == 'free-threaded')"
-          python -m venv .cellar/rpc/python
-          .cellar/rpc/python/bin/python -m pip install protobuf==7.34.2
-          echo "PYO3_PYTHON=$PWD/.cellar/rpc/python/bin/python" >> "$GITHUB_ENV"
-          echo "CELLAR_RPC_PYTHON_SITE=$(.cellar/rpc/python/bin/python -c 'import site; print(site.getsitepackages()[0])')" >> "$GITHUB_ENV"
+          python -c "import os, sysconfig; assert bool(sysconfig.get_config_var('Py_GIL_DISABLED')) == (os.environ['CELLULE_RPC_PYTHON_MODE'] == 'free-threaded')"
+          python -m venv .cellule/rpc/python
+          .cellule/rpc/python/bin/python -m pip install protobuf==7.34.2
+          echo "PYO3_PYTHON=$PWD/.cellule/rpc/python/bin/python" >> "$GITHUB_ENV"
+          echo "CELLULE_RPC_PYTHON_SITE=$(.cellule/rpc/python/bin/python -c 'import site; print(site.getsitepackages()[0])')" >> "$GITHUB_ENV"
           npm ci --prefix tools/javascript --ignore-scripts
           npm ci --prefix tools/rpc --ignore-scripts
           npm run --prefix tools/rpc build
           node tools/rpc/profile/vectors.mjs --check
           node --test tools/rpc/profile-vectors.test.mjs
-          .cellar/rpc/python/bin/python tools/rpc/profile/check_vectors.py
-          .cellar/rpc/python/bin/python tools/rpc/test_profile_vectors.py
-          .cellar/rpc/python/bin/python tools/rpc/test_python_rpc.py
+          .cellule/rpc/python/bin/python tools/rpc/profile/check_vectors.py
+          .cellule/rpc/python/bin/python tools/rpc/test_profile_vectors.py
+          .cellule/rpc/python/bin/python tools/rpc/test_python_rpc.py
       - name: Qualifier checks
         if: matrix.campaign == 'focused'
         run: |
-          cargo test --locked -p cellar-guest
-          cargo test --locked -p cellar-main --lib local_store:: -- --test-threads=1
-          cargo test --locked -p cellar-main --lib daemon::event_reply::tests:: -- --test-threads=1
-          cargo test --locked -p cellar-main --bin cellar --test native_rpc_check --test native_local_store --test native_rpc_failure_provenance --test native_rpc_reply_allocation --test native_rpc_decode_allocation
-          cargo test --locked -p cellar-rpc-codegen -- --test-threads=1
+          cargo test --locked -p cellule-guest
+          cargo test --locked -p cellule --lib local_store:: -- --test-threads=1
+          cargo test --locked -p cellule --lib daemon::event_reply::tests:: -- --test-threads=1
+          cargo test --locked -p cellule --bin cellule --test native_rpc_check --test native_local_store --test native_rpc_failure_provenance --test native_rpc_reply_allocation --test native_rpc_decode_allocation
+          cargo test --locked -p cellule-rpc-codegen -- --test-threads=1
           python3 tools/python/test_bridge_report.py
           python3 -m unittest discover -s tools/perf -p test_python_fleet.py
           # Keep dead code visible during the cell-group cutover.
-          cargo clippy --locked -p cellar-rpc-qualification --all-targets --features full -- -D warnings --force-warn dead_code
-          cargo test --locked -p cellar-rpc-qualification --features full -- --test-threads=1
+          cargo clippy --locked -p cellule-rpc-qualification --all-targets --features full -- -D warnings --force-warn dead_code
+          cargo test --locked -p cellule-rpc-qualification --features full -- --test-threads=1
       - name: Finish build writeback before live qualification
         run: |
-          cargo build --locked -p cellar-rpc-qualification --features full
+          cargo build --locked -p cellule-rpc-qualification --features full
           # Bound ongoing dirty writeback on this disposable x64 runner. A
           # one-time flush alone still allowed >1s commits in the full matrix.
           # FULL sync, barriers and the one-second authority lease stay enabled.
-          snapshot="$RUNNER_TEMP/cellar-rpc-writeback.conf"
+          snapshot="$RUNNER_TEMP/cellule-rpc-writeback.conf"
           : > "$snapshot"
           for setting in dirty_background dirty; do
             bytes=$(sysctl -n "vm.${setting}_bytes")
@@ -104,50 +104,50 @@ jobs:
       - name: Live portable Protobuf profile
         if: matrix.campaign == 'focused'
         run: |
-          mkdir -p .cellar/rpc
-          if ! cargo run --locked -p cellar-rpc-qualification --features full -- \
-            --suite profile --python-mode "$CELLAR_RPC_PYTHON_MODE" \
-            --report .cellar/rpc/profile.json > .cellar/rpc/profile.log 2>&1; then
-            tail -n 100 .cellar/rpc/profile.log
+          mkdir -p .cellule/rpc
+          if ! cargo run --locked -p cellule-rpc-qualification --features full -- \
+            --suite profile --python-mode "$CELLULE_RPC_PYTHON_MODE" \
+            --report .cellule/rpc/profile.json > .cellule/rpc/profile.log 2>&1; then
+            tail -n 100 .cellule/rpc/profile.log
             exit 1
           fi
-          python3 tools/rpc/check_profile.py .cellar/rpc/profile.json
-          python3 tools/rpc/check_python_mode.py --expected "$CELLAR_RPC_PYTHON_MODE" .cellar/rpc/profile.json
+          python3 tools/rpc/check_profile.py .cellule/rpc/profile.json
+          python3 tools/rpc/check_python_mode.py --expected "$CELLULE_RPC_PYTHON_MODE" .cellule/rpc/profile.json
       - name: Owned Node, V8 and Python lifecycle matrices
         if: matrix.campaign == 'focused'
         run: |
-          if ! cargo run --locked -p cellar-rpc-qualification --features full -- \
-            --suite lifecycle --python-mode "$CELLAR_RPC_PYTHON_MODE" --report .cellar/rpc/lifecycle.json \
-            > .cellar/rpc/lifecycle.log 2>&1; then
-            tail -n 100 .cellar/rpc/lifecycle.log
+          if ! cargo run --locked -p cellule-rpc-qualification --features full -- \
+            --suite lifecycle --python-mode "$CELLULE_RPC_PYTHON_MODE" --report .cellule/rpc/lifecycle.json \
+            > .cellule/rpc/lifecycle.log 2>&1; then
+            tail -n 100 .cellule/rpc/lifecycle.log
             exit 1
           fi
-          python3 tools/rpc/check_python_mode.py --expected "$CELLAR_RPC_PYTHON_MODE" .cellar/rpc/lifecycle.json
+          python3 tools/rpc/check_python_mode.py --expected "$CELLULE_RPC_PYTHON_MODE" .cellule/rpc/lifecycle.json
           for rpc_suite in python-cancellation python-supervision peer-faults saturation guest-control provider-limits; do
-            if ! cargo run --locked -p cellar-rpc-qualification --features full -- \
-              --suite "$rpc_suite" --python-mode "$CELLAR_RPC_PYTHON_MODE" --report ".cellar/rpc/$rpc_suite.json" \
-              > ".cellar/rpc/$rpc_suite.log" 2>&1; then
-              tail -n 100 ".cellar/rpc/$rpc_suite.log"
+            if ! cargo run --locked -p cellule-rpc-qualification --features full -- \
+              --suite "$rpc_suite" --python-mode "$CELLULE_RPC_PYTHON_MODE" --report ".cellule/rpc/$rpc_suite.json" \
+              > ".cellule/rpc/$rpc_suite.log" 2>&1; then
+              tail -n 100 ".cellule/rpc/$rpc_suite.log"
               exit 1
             fi
-            python3 tools/rpc/check_python_mode.py --expected "$CELLAR_RPC_PYTHON_MODE" ".cellar/rpc/$rpc_suite.json"
+            python3 tools/rpc/check_python_mode.py --expected "$CELLULE_RPC_PYTHON_MODE" ".cellule/rpc/$rpc_suite.json"
           done
-          python3 tools/rpc/check_peer_faults.py .cellar/rpc/peer-faults.json
-          python3 tools/rpc/check_saturation.py .cellar/rpc/saturation.json
-          python3 tools/rpc/check_guest_control.py .cellar/rpc/guest-control.json
-          python3 tools/rpc/check_provider_limits.py .cellar/rpc/provider-limits.json
+          python3 tools/rpc/check_peer_faults.py .cellule/rpc/peer-faults.json
+          python3 tools/rpc/check_saturation.py .cellule/rpc/saturation.json
+          python3 tools/rpc/check_guest_control.py .cellule/rpc/guest-control.json
+          python3 tools/rpc/check_provider_limits.py .cellule/rpc/provider-limits.json
       - name: Full generated RPC and failure matrix
         if: matrix.campaign == 'full'
         run: |
-          if ! cargo run --locked -p cellar-rpc-qualification --features full -- \
-            --suite all --python-mode "$CELLAR_RPC_PYTHON_MODE" --report .cellar/rpc/all.json \
-            > .cellar/rpc/all.log 2>&1; then
-            tail -n 100 .cellar/rpc/all.log
+          if ! cargo run --locked -p cellule-rpc-qualification --features full -- \
+            --suite all --python-mode "$CELLULE_RPC_PYTHON_MODE" --report .cellule/rpc/all.json \
+            > .cellule/rpc/all.log 2>&1; then
+            tail -n 100 .cellule/rpc/all.log
             exit 1
           fi
-          python3 tools/rpc/check_python_mode.py --expected "$CELLAR_RPC_PYTHON_MODE" .cellar/rpc/all.json
-          python3 tools/rpc/check_provenance.py .cellar/rpc/all.json
-          python3 tools/rpc/check_provider_limits.py .cellar/rpc/all.json
+          python3 tools/rpc/check_python_mode.py --expected "$CELLULE_RPC_PYTHON_MODE" .cellule/rpc/all.json
+          python3 tools/rpc/check_provenance.py .cellule/rpc/all.json
+          python3 tools/rpc/check_provider_limits.py .cellule/rpc/all.json
       - name: Report disk flush latency
         if: always()
         run: |
@@ -159,7 +159,7 @@ jobs:
       - name: Restore runner writeback policy
         if: always()
         run: |
-          snapshot="$RUNNER_TEMP/cellar-rpc-writeback.conf"
+          snapshot="$RUNNER_TEMP/cellule-rpc-writeback.conf"
           if [ -f "$snapshot" ]; then
             sudo sysctl -p "$snapshot"
           fi
@@ -169,21 +169,21 @@ jobs:
         with:
           name: typed-rpc-${{ matrix.python }}${{ matrix.campaign == 'full' && '-full' || '' }}
           path: |
-            .cellar/rpc/lifecycle.json
-            .cellar/rpc/profile.json
-            .cellar/rpc/profile.log
-            .cellar/rpc/lifecycle.log
-            .cellar/rpc/python-cancellation.json
-            .cellar/rpc/python-cancellation.log
-            .cellar/rpc/python-supervision.json
-            .cellar/rpc/python-supervision.log
-            .cellar/rpc/peer-faults.json
-            .cellar/rpc/peer-faults.log
-            .cellar/rpc/saturation.json
-            .cellar/rpc/saturation.log
-            .cellar/rpc/guest-control.json
-            .cellar/rpc/guest-control.log
-            .cellar/rpc/provider-limits.json
-            .cellar/rpc/provider-limits.log
-            .cellar/rpc/all.json
-            .cellar/rpc/all.log
+            .cellule/rpc/lifecycle.json
+            .cellule/rpc/profile.json
+            .cellule/rpc/profile.log
+            .cellule/rpc/lifecycle.log
+            .cellule/rpc/python-cancellation.json
+            .cellule/rpc/python-cancellation.log
+            .cellule/rpc/python-supervision.json
+            .cellule/rpc/python-supervision.log
+            .cellule/rpc/peer-faults.json
+            .cellule/rpc/peer-faults.log
+            .cellule/rpc/saturation.json
+            .cellule/rpc/saturation.log
+            .cellule/rpc/guest-control.json
+            .cellule/rpc/guest-control.log
+            .cellule/rpc/provider-limits.json
+            .cellule/rpc/provider-limits.log
+            .cellule/rpc/all.json
+            .cellule/rpc/all.log

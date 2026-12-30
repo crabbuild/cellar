@@ -15,6 +15,6 @@
     "build.rs",
     "src/lib.rs"
   ],
-  "cellar_package": "cellar-raft-proto",
-  "cellar_version": "0.1.1"
+  "cellule_package": "cellule-raft-proto",
+  "cellule_version": "0.1.1"
 }

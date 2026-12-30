@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Native admission and the lab operator wrapper share the canonical receipt.
 use super::*;
 use crate::public_node;
-use cellar::raft::hosting::{
+use cellule::raft::hosting::{
     fleet_capacity_profile_digest, FleetCapacityAction, FleetCapacityAttestation,
     FleetCapacityRequest, FleetDockerIsolation, FleetDockerResources, FleetNodeState,
     InspectionError, NodeRaft, RaftCellsOperator, RaftPeerNodeObservation,
@@ -88,17 +88,17 @@ async fn capacity_retry() -> Result<()> {
                 listeners,
                 tls: RaftTls::new(
                     vec![
-                        include_bytes!("../../crates/cellar/transport/tcp/fixtures/ca.der")
+                        include_bytes!("../../crates/cellule/transport/tcp/fixtures/ca.der")
                             .to_vec()
                             .into(),
                     ],
                     vec![
-                        include_bytes!("../../crates/cellar/transport/tcp/fixtures/server.der")
+                        include_bytes!("../../crates/cellule/transport/tcp/fixtures/server.der")
                             .to_vec()
                             .into(),
                     ],
                     rustls::pki_types::PrivatePkcs8KeyDer::from(
-                        include_bytes!("../../crates/cellar/transport/tcp/fixtures/key.der")
+                        include_bytes!("../../crates/cellule/transport/tcp/fixtures/key.der")
                             .to_vec(),
                     )
                     .into(),
@@ -245,7 +245,7 @@ async fn wait_trust(
     let revision = managed.catalog.read(TIMEOUT).await?.revision();
     managed
         .domain
-        .run(cellar::asyncrt::timeout(TIMEOUT, async {
+        .run(cellule::asyncrt::timeout(TIMEOUT, async {
             loop {
                 match RaftCellsOperator::new(cells)
                     .inspect_peer_node(node, revision, TIMEOUT)
@@ -253,7 +253,7 @@ async fn wait_trust(
                 {
                     Ok(view) => return Ok(view),
                     Err(InspectionError::StalePeer | InspectionError::Refused) => {
-                        cellar::asyncrt::sleep(Duration::from_millis(10)).await;
+                        cellule::asyncrt::sleep(Duration::from_millis(10)).await;
                     }
                     Err(error) => return Err(error.into()),
                 }

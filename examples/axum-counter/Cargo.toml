@@ -1,7 +1,7 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 [package]
-name = "cellar-axum-counter"
+name = "cellule-axum-counter"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.94.1"
@@ -12,8 +12,8 @@ publish = false
 path = "lib.rs"
 
 [[bin]]
-name = "cellar-host"
-path = "cellar_host.rs"
+name = "cellule-host"
+path = "cellule_host.rs"
 
 [[bin]]
 name = "axum-host"
@@ -26,13 +26,13 @@ required-features = ["openapi"]
 
 [features]
 default = ["openapi"]
-openapi = ["cellar-axum/openapi", "dep:utoipa-swagger-ui"]
+openapi = ["cellule-axum/openapi", "dep:utoipa-swagger-ui"]
 
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
-cellar.workspace = true
-cellar-axum.workspace = true
+cellule.workspace = true
+cellule-axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 reqwest = { workspace = true, features = ["json"] }

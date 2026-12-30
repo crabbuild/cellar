@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import type { Decision, Model } from "./provider.js";
 
 // Read the provider's real stream while withholding the complete decision from
-// ToolLoopAgent until its Cellar checkpoint has passed storage.sync().
+// ToolLoopAgent until its Cellule checkpoint has passed storage.sync().
 export async function streamDecision(
   model: Model,
   params: Parameters<Model["doGenerate"]>[0],

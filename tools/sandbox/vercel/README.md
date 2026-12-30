@@ -1,8 +1,8 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Vercel Sandbox protocol pins
 
-Keeps a copy of the Vercel Sandbox client sources that Cellar's Vercel provider was
+Keeps a copy of the Vercel Sandbox client sources that Cellule's Vercel provider was
 written against, and checks that nobody changed them by accident.
 
 ```sh
@@ -21,10 +21,10 @@ commit, the SDK version that was reviewed and the Git blob ID of each file.
 
 | Command | What it covers |
 | --- | --- |
-| `python3 tools/sandbox/vercel/helper_test.py` | The helper that Cellar runs inside a sandbox, with temporary files and local processes. macOS or Linux only |
-| `cargo test --locked -p cellar-container --test vercel` | The provider against a local server that speaks the Vercel protocol |
-| `cargo test --locked -p cellar-javascript --features node,embed --test vercel` | The same, from Node.js and embedded V8 |
-| `cargo test --locked -p cellar-python --features embed --test vercel` | The same, from Python |
+| `python3 tools/sandbox/vercel/helper_test.py` | The helper that Cellule runs inside a sandbox, with temporary files and local processes. macOS or Linux only |
+| `cargo test --locked -p cellule-container --test vercel` | The provider against a local server that speaks the Vercel protocol |
+| `cargo test --locked -p cellule-javascript --features node,embed --test vercel` | The same, from Node.js and embedded V8 |
+| `cargo test --locked -p cellule-python --features embed --test vercel` | The same, from Python |
 
 None of them needs a Vercel account or starts a sandbox, so they do not prove that the
 hosted service accepts the same requests.
@@ -35,8 +35,8 @@ hosted service accepts the same requests.
 | --- | --- | --- |
 | `upstream bytes changed: <file>` | A file in `reference/` differs from its pin | Restore it. Never run a formatter there |
 | `ENOENT` | A pinned file is missing | Restore it |
-| `helper_test.py` fails | The in-sandbox helper changed behavior | Fix [helper.py](../../../crates/cellar-container/vercel/helper.py) |
-| Another provider test fails | Cellar's code changed, not the protocol | Fix the [provider](../../../crates/cellar-container/vercel/) |
+| `helper_test.py` fails | The in-sandbox helper changed behavior | Fix [helper.py](../../../crates/cellule-container/vercel/helper.py) |
+| Another provider test fails | Cellule's code changed, not the protocol | Fix the [provider](../../../crates/cellule-container/vercel/) |
 
 ## Move to a newer SDK
 
@@ -52,5 +52,5 @@ hosted service accepts the same requests.
 
 4. Compare the changes with the provider, and run the provider tests.
 
-The [provider guide](../../../crates/cellar-container/vercel.md) covers configuration,
+The [provider guide](../../../crates/cellule-container/vercel.md) covers configuration,
 guarantees and unsupported operations.

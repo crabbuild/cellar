@@ -17,9 +17,9 @@ Resolve business identity through declared bindings. Perform storage and network
 
 ## Verify your build
 
-Type-check against the [SDK declarations](../../../cellar-sdk/README.md), follow the matching example's locked install and bundling steps, and test the artifact on the target runtime. For Node, keep the verified runtime directory with the executable.
+Type-check against the [SDK declarations](../../../cellule-sdk/README.md), follow the matching example's locked install and bundling steps, and test the artifact on the target runtime. For Node, keep the verified runtime directory with the executable.
 
-[Adapter contract](../../../../crates/cellar-javascript/README.md) · [Build tooling](../../../../tools/javascript/README.md) · [Filesystem agent](../../../../examples/filesystem-agent/README.md)
+[Adapter contract](../../../../crates/cellule-javascript/README.md) · [Build tooling](../../../../tools/javascript/README.md) · [Filesystem agent](../../../../examples/filesystem-agent/README.md)
 
 ## Build the TypeScript counter
 
@@ -29,10 +29,10 @@ This example validates the request with Zod. The build turns TypeScript and its 
 npm ci --prefix tools/javascript --ignore-scripts
 npm ci --prefix examples/javascript --ignore-scripts
 npm run --prefix examples/javascript build
-cargo build --locked -p cellar-javascript --features embed \
-  --bin cellar-javascript-example
-cargo run --locked -p cellar-main --bin cellar -- \
-  build examples/javascript/project.json --output .cellar/javascript-package
+cargo build --locked -p cellule-javascript --features embed \
+  --bin cellule-javascript-example
+cargo run --locked -p cellule --bin cellule -- \
+  build examples/javascript/project.json --output .cellule/javascript-package
 ```
 
 Check the bundle inventory and package target before [installing the package](../deploy/first-deployment.md). The build stops after producing files. Set `ORIGIN` to the base URL of your running example deployment. Use a fresh pair of names.

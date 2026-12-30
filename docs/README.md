@@ -1,11 +1,11 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
-# Cellar documentation
+# Cellule documentation
 
 Run the [quickstart](02-quickstart.md) first. Then pick the guide for your task, or
 a [design](design/README.md) to learn why a feature works the way it does.
 
-![Cellar architecture](diagrams/architecture.svg)
+![Cellule architecture](diagrams/architecture.svg)
 
 ## Where to start
 
@@ -15,7 +15,7 @@ a [design](design/README.md) to learn why a feature works the way it does.
 | Running a platform | [Architecture](03-architecture.md), [embedding](10-embedding.md), [configuration](11-configuration.md), [packaging](12-packaging-deployment.md), [topology](13-fleet-topology.md), [security](14-security-tenancy.md) |
 | On call for a fleet | [Operations](17-operations.md), [observability](15-observability.md), [recovery](18-recovery-backup.md), [capacity](16-capacity-scaling.md) |
 | Leading a team | [Team delivery](20-team-delivery.md), [production readiness](21-production-readiness.md), [decisions](adr/README.md) |
-| Contributing to Cellar | [CONTRIBUTING.md](../CONTRIBUTING.md), [AGENTS.md](../AGENTS.md), [architecture](03-architecture.md), [testing](19-testing-qualification.md), [documentation standard](25-documentation-maintenance.md) |
+| Contributing to Cellule | [CONTRIBUTING.md](../CONTRIBUTING.md), [AGENTS.md](../AGENTS.md), [architecture](03-architecture.md), [testing](19-testing-qualification.md), [documentation standard](25-documentation-maintenance.md) |
 
 ## Guides
 
@@ -23,7 +23,7 @@ a [design](design/README.md) to learn why a feature works the way it does.
 
 | Guide | Use it to |
 | --- | --- |
-| [Overview](01-overview.md) | Decide whether Cellar fits |
+| [Overview](01-overview.md) | Decide whether Cellule fits |
 | [Quickstart](02-quickstart.md) | Run, restart and package a counter |
 | [Cell modeling](04-cell-modeling.md) | Choose identities, boundaries and transactions |
 | [SDK and lifetimes](05-sdk-and-lifetimes.md) | Write handlers and background work |
@@ -68,17 +68,17 @@ a [design](design/README.md) to learn why a feature works the way it does.
 
 | Crate | Read it to |
 | --- | --- |
-| [cellar](../crates/cellar/README.md) | Build an application or run a node |
-| [cellar-axum](../crates/cellar-axum/README.md) | Use Axum handlers, external ingress or OpenAPI |
-| [cellar-python](../crates/cellar-python/README.md) | Write handlers in Python |
-| [cellar-javascript](../crates/cellar-javascript/README.md) | Write handlers in JavaScript or TypeScript |
-| [cellar-guest](../crates/cellar-guest/README.md) | Change the layer that language adapters share |
-| [cellar-container](../crates/cellar-container/README.md) | Add a container or sandbox provider |
-| [cellar-egress](../crates/cellar-egress/README.md) | Intercept a container's outbound traffic |
-| [cellar-admin](../crates/cellar-admin/README.md) | Run or embed the management console |
-| [cellar-logic](../crates/cellar-logic/README.md) | Change the pure decision core |
-| [cellar-native](../crates/cellar-native/README.md) | Change shared values, codecs and web primitives |
-| [cellar-ltx](../crates/cellar-ltx/README.md) | Change SQLite capture, replication or restore |
+| [cellule](../crates/cellule/README.md) | Build an application or run a node |
+| [cellule-axum](../crates/cellule-axum/README.md) | Use Axum handlers, external ingress or OpenAPI |
+| [cellule-python](../crates/cellule-python/README.md) | Write handlers in Python |
+| [cellule-javascript](../crates/cellule-javascript/README.md) | Write handlers in JavaScript or TypeScript |
+| [cellule-guest](../crates/cellule-guest/README.md) | Change the layer that language adapters share |
+| [cellule-container](../crates/cellule-container/README.md) | Add a container or sandbox provider |
+| [cellule-egress](../crates/cellule-egress/README.md) | Intercept a container's outbound traffic |
+| [cellule-admin](../crates/cellule-admin/README.md) | Run or embed the management console |
+| [cellule-logic](../crates/cellule-logic/README.md) | Change the pure decision core |
+| [cellule-native](../crates/cellule-native/README.md) | Change shared values, codecs and web primitives |
+| [cellule-ltx](../crates/cellule-ltx/README.md) | Change SQLite capture, replication or restore |
 
 Runnable code lives in the [example catalog](../examples/README.md).
 

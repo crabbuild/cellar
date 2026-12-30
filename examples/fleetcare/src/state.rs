@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use crate::config::AppConfig;
 use crate::contracts::*;
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::Storage;
+use cellule::sdk::Storage;
 use serde_json::{json, Value};
 
 const SCHEMA: &str = "
@@ -106,7 +106,7 @@ pub struct EntityKey<'a> {
     pub entity: usize,
     pub scope: &'a str,
     /// Accepted commands emit here, in their command transaction.
-    pub events: Option<&'a cellar::sdk::event_stream::Stream<crate::events::WorkOrderEvent>>,
+    pub events: Option<&'a cellule::sdk::event_stream::Stream<crate::events::WorkOrderEvent>>,
 }
 
 pub fn apply(

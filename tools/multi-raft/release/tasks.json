@@ -34,24 +34,24 @@
         "ci"
       ],
       "scope": [
-        "crates/cellar-logic/",
-        "crates/cellar/application/consensus/",
-        "crates/cellar/durability/raft/version.rs",
-        "crates/cellar/lib.rs"
+        "crates/cellule-logic/",
+        "crates/cellule/application/consensus/",
+        "crates/cellule/durability/raft/version.rs",
+        "crates/cellule/lib.rs"
       ],
       "creates": [
-        "crates/cellar-logic/cell_group.rs",
-        "crates/cellar-logic/cell_group_tests.rs",
-        "crates/cellar/tests/native_cell_groups_contracts.rs",
-        "crates/cellar/application/consensus/group_contracts.rs",
-        "crates/cellar/application/consensus/group_protocol/mod.rs",
-        "crates/cellar/application/consensus/group_protocol/types.rs",
-        "crates/cellar/application/consensus/group_protocol/codec.rs"
+        "crates/cellule-logic/cell_group.rs",
+        "crates/cellule-logic/cell_group_tests.rs",
+        "crates/cellule/tests/native_cell_groups_contracts.rs",
+        "crates/cellule/application/consensus/group_contracts.rs",
+        "crates/cellule/application/consensus/group_protocol/mod.rs",
+        "crates/cellule/application/consensus/group_protocol/types.rs",
+        "crates/cellule/application/consensus/group_protocol/codec.rs"
       ],
       "test_target": "native_cell_groups_contracts",
       "steps": [
         {
-          "action": "Add dependency-free CellHistory, GroupHistory, CellKey, CellVersion and route/membership epoch types. Specify canonical hash bytes and infinity bounds exactly as crates/cellar-logic/cell_group.rs. Add private adapters while existing consumers still compile; do not introduce a public legacy/shared mode flag.",
+          "action": "Add dependency-free CellHistory, GroupHistory, CellKey, CellVersion and route/membership epoch types. Specify canonical hash bytes and infinity bounds exactly as crates/cellule-logic/cell_group.rs. Add private adapters while existing consumers still compile; do not introduce a public legacy/shared mode flag.",
           "tests": [
             "identity_and_hash_boundaries"
           ]
@@ -69,7 +69,7 @@
           ]
         },
         {
-          "action": "Add golden byte/negative tests and bounded decoding fixtures. Map the new module through existing lib.rs paths; keep raft-rs, I/O and serde out of cellar-logic.",
+          "action": "Add golden byte/negative tests and bounded decoding fixtures. Map the new module through existing lib.rs paths; keep raft-rs, I/O and serde out of cellule-logic.",
           "tests": [
             "codec_limits_before_allocation"
           ]
@@ -117,7 +117,7 @@
         "I12"
       ],
       "evidence": [
-        ".cellar/cell-groups-evidence/CG-01-06-gates-e32115aa-02/CG-01-record.json"
+        ".cellule/cell-groups-evidence/CG-01-06-gates-e32115aa-02/CG-01-record.json"
       ],
       "stop_conditions": [
         "A current source excerpt no longer matches: review and record the successor baseline before edits.",
@@ -148,25 +148,25 @@
         "sql"
       ],
       "scope": [
-        "crates/cellar/durability/raft/",
-        "crates/cellar-ltx/src/extent/",
-        "crates/cellar-ltx/src/generation.rs",
-        "crates/cellar/application/consensus/mod.rs",
-        "crates/cellar/tests/support/raft_ltx_fault.rs",
-        "crates/cellar/tests/support/raft_storage_fault.rs"
+        "crates/cellule/durability/raft/",
+        "crates/cellule-ltx/src/extent/",
+        "crates/cellule-ltx/src/generation.rs",
+        "crates/cellule/application/consensus/mod.rs",
+        "crates/cellule/tests/support/raft_ltx_fault.rs",
+        "crates/cellule/tests/support/raft_storage_fault.rs"
       ],
       "creates": [
-        "crates/cellar/durability/raft/cell_groups/mod.rs",
-        "crates/cellar/durability/raft/cell_groups/manifest.rs",
-        "crates/cellar/tests/support/cell_group_recovery.rs",
-        "crates/cellar/tests/native_cell_groups_storage.rs",
-        "crates/cellar/durability/raft/cell_groups/page_store.rs",
-        "crates/cellar/durability/raft/cell_groups/page_wire.rs",
-        "crates/cellar/durability/raft/cell_groups/README.md",
-        "crates/cellar/durability/raft/cell_groups/root.rs",
-        "crates/cellar/durability/raft/cell_groups/pins.rs",
-        "crates/cellar/durability/raft/cell_groups/retention.rs",
-        "crates/cellar/durability/raft/cell_groups/image_pin.rs"
+        "crates/cellule/durability/raft/cell_groups/mod.rs",
+        "crates/cellule/durability/raft/cell_groups/manifest.rs",
+        "crates/cellule/tests/support/cell_group_recovery.rs",
+        "crates/cellule/tests/native_cell_groups_storage.rs",
+        "crates/cellule/durability/raft/cell_groups/page_store.rs",
+        "crates/cellule/durability/raft/cell_groups/page_wire.rs",
+        "crates/cellule/durability/raft/cell_groups/README.md",
+        "crates/cellule/durability/raft/cell_groups/root.rs",
+        "crates/cellule/durability/raft/cell_groups/pins.rs",
+        "crates/cellule/durability/raft/cell_groups/retention.rs",
+        "crates/cellule/durability/raft/cell_groups/image_pin.rs"
       ],
       "test_target": "native_cell_groups_storage",
       "steps": [
@@ -247,7 +247,7 @@
         "I12"
       ],
       "evidence": [
-        ".cellar/cell-groups-evidence/CG-01-06-gates-e32115aa-02/CG-02-record.json"
+        ".cellule/cell-groups-evidence/CG-01-06-gates-e32115aa-02/CG-02-record.json"
       ],
       "stop_conditions": [
         "A current source excerpt no longer matches: review and record the successor baseline before edits.",
@@ -279,24 +279,24 @@
         "fleet"
       ],
       "scope": [
-        "crates/cellar/durability/raft/",
-        "crates/cellar/application/consensus/",
-        "crates/cellar/node/",
-        "crates/cellar/tests/support/raft_catalog_fault.rs",
-        "crates/cellar-logic/"
+        "crates/cellule/durability/raft/",
+        "crates/cellule/application/consensus/",
+        "crates/cellule/node/",
+        "crates/cellule/tests/support/raft_catalog_fault.rs",
+        "crates/cellule-logic/"
       ],
       "creates": [
-        "crates/cellar/durability/raft/cell_groups/enrollment.rs",
-        "crates/cellar/tests/native_cell_groups_catalog.rs",
-        "crates/cellar/durability/raft/cell_groups/directory/mod.rs",
-        "crates/cellar/durability/raft/cell_groups/directory/wire.rs",
-        "crates/cellar/durability/raft/cell_groups/directory/tree.rs",
-        "crates/cellar/durability/raft/cell_groups/directory/store.rs",
-        "crates/cellar/tests/support/cell_group_directory.rs",
-        "crates/cellar/durability/raft/cell_groups/directory/birth.rs",
-        "crates/cellar/durability/raft/cell_groups/directory/bootstrap.rs",
-        "crates/cellar/durability/raft/storage_cell_genesis_tests.rs",
-        "crates/cellar/durability/raft/cell_groups/directory/routing.rs"
+        "crates/cellule/durability/raft/cell_groups/enrollment.rs",
+        "crates/cellule/tests/native_cell_groups_catalog.rs",
+        "crates/cellule/durability/raft/cell_groups/directory/mod.rs",
+        "crates/cellule/durability/raft/cell_groups/directory/wire.rs",
+        "crates/cellule/durability/raft/cell_groups/directory/tree.rs",
+        "crates/cellule/durability/raft/cell_groups/directory/store.rs",
+        "crates/cellule/tests/support/cell_group_directory.rs",
+        "crates/cellule/durability/raft/cell_groups/directory/birth.rs",
+        "crates/cellule/durability/raft/cell_groups/directory/bootstrap.rs",
+        "crates/cellule/durability/raft/storage_cell_genesis_tests.rs",
+        "crates/cellule/durability/raft/cell_groups/directory/routing.rs"
       ],
       "test_target": "native_cell_groups_catalog",
       "steps": [
@@ -403,7 +403,7 @@
         "I12"
       ],
       "evidence": [
-        ".cellar/cell-groups-evidence/CG-01-06-gates-e32115aa-02/CG-03-record.json"
+        ".cellule/cell-groups-evidence/CG-01-06-gates-e32115aa-02/CG-03-record.json"
       ],
       "stop_conditions": [
         "A current source excerpt no longer matches: review and record the successor baseline before edits.",
@@ -437,103 +437,103 @@
         "version"
       ],
       "scope": [
-        "crates/cellar/durability/raft/",
-        "crates/cellar/application/consensus/",
-        "crates/cellar-logic/",
-        "crates/cellar-ltx/src/generation.rs",
-        "crates/cellar-ltx/tests/private_clone.rs",
-        "crates/cellar/tests/native_cell_groups_catalog.rs",
-        "crates/cellar/tests/support/cell_group_directory.rs"
+        "crates/cellule/durability/raft/",
+        "crates/cellule/application/consensus/",
+        "crates/cellule-logic/",
+        "crates/cellule-ltx/src/generation.rs",
+        "crates/cellule-ltx/tests/private_clone.rs",
+        "crates/cellule/tests/native_cell_groups_catalog.rs",
+        "crates/cellule/tests/support/cell_group_directory.rs"
       ],
       "creates": [
-        "crates/cellar/durability/raft/cell_groups/owner.rs",
-        "crates/cellar/tests/native_cell_groups_execution.rs",
-        "crates/cellar/durability/raft/cell_groups/enrollment_apply.rs",
-        "crates/cellar/durability/raft/cell_groups/page_wire_tests.rs",
-        "crates/cellar/durability/raft/cell_groups/runtime/mod.rs",
-        "crates/cellar/durability/raft/cell_groups/runtime/worker.rs",
-        "crates/cellar/tests/support/cell_group_runtime.rs",
-        "crates/cellar/durability/raft/cell_groups/execution_authority.rs",
-        "crates/cellar/durability/raft/execution/cell.rs",
-        "crates/cellar/durability/raft/execution/command.rs",
-        "crates/cellar/tests/support/cell_group_sql.rs",
-        "crates/cellar/durability/raft/host_sql/cell_groups/mod.rs",
-        "crates/cellar/durability/raft/host_sql/cell_groups/admission.rs",
-        "crates/cellar/durability/raft/host_sql/cell_groups/worker.rs",
-        "crates/cellar/tests/support/cell_group_sql_pool.rs",
-        "crates/cellar/tests/support/cell_group_sql_reconcile.rs",
-        "crates/cellar/durability/raft/cell_groups/enrollment_authority.rs",
-        "crates/cellar/durability/raft/execution/enrollment.rs",
-        "crates/cellar/tests/support/cell_group_sql_enrollment.rs",
-        "crates/cellar/durability/raft/cell_groups/proposal_admission.rs",
-        "crates/cellar/tests/support/cell_group_admission.rs",
-        "crates/cellar/durability/raft/execution/submission.rs",
-        "crates/cellar/tests/support/cell_group_sql_submission.rs",
-        "crates/cellar/durability/raft/cell_groups/read_authority.rs",
-        "crates/cellar/durability/raft/cell_groups/runtime/reads.rs",
-        "crates/cellar/durability/raft/host_sql/cell_groups/query.rs",
-        "crates/cellar/tests/support/cell_group_sql_reads.rs",
-        "crates/cellar/durability/raft/cell_groups/apply/mod.rs",
-        "crates/cellar/durability/raft/cell_groups/apply/images.rs",
-        "crates/cellar/durability/raft/cell_groups/apply/summary.rs",
-        "crates/cellar/durability/raft/cell_groups/apply/summary_tests.rs",
-        "crates/cellar/durability/raft/host_sql/cell_groups/apply.rs",
-        "crates/cellar/tests/support/cell_group_sql_apply.rs",
-        "crates/cellar/durability/raft/cell_groups/apply/recovery.rs",
-        "crates/cellar/tests/support/cell_group_sql_apply_faults.rs",
-        "crates/cellar/tests/support/cell_group_sql_apply_recovery.rs",
-        "crates/cellar/durability/raft/execution/registered.rs",
-        "crates/cellar/durability/raft/effect_history.rs",
-        "crates/cellar/tests/support/cell_group_sql_registered.rs",
-        "crates/cellar/tests/support/cell_group_sql_registered_queries.rs",
-        "crates/cellar/durability/raft/cell_groups/dispatch/mod.rs",
-        "crates/cellar/tests/support/cell_group_sql_dispatch.rs",
-        "crates/cellar/durability/raft/cell_groups/dispatch/command/mod.rs",
-        "crates/cellar/tests/support/cell_group_sql_command_dispatch.rs",
-        "crates/cellar/durability/raft/transport_runtime.rs",
-        "crates/cellar/durability/raft/transport_shared.rs",
-        "crates/cellar/tests/support/cell_group_tcp.rs",
-        "crates/cellar/durability/raft/cell_groups/dispatch/command/owned.rs",
-        "crates/cellar/durability/raft/cell_groups/controller/mod.rs",
-        "crates/cellar/durability/raft/cell_groups/controller/worker.rs",
-        "crates/cellar/durability/raft/cell_groups/controller/commands.rs",
-        "crates/cellar/durability/raft/execution/submission_tests.rs",
-        "crates/cellar/tests/support/cell_group_controller.rs",
-        "crates/cellar/tests/support/cell_group_controller_commands.rs",
-        "crates/cellar/durability/raft/cell_groups/dispatch/enrollment.rs",
-        "crates/cellar/durability/raft/cell_groups/controller/enrollments.rs",
-        "crates/cellar/durability/raft/cell_groups/controller/calls.rs",
-        "crates/cellar/durability/raft/cell_groups/controller/requests.rs",
-        "crates/cellar/application/consensus/class_initializer_tests.rs",
-        "crates/cellar/tests/support/cell_group_controller_enrollment.rs",
-        "crates/cellar/durability/raft/query_cell_transport.rs",
-        "crates/cellar/durability/raft/query_cell_wire.rs",
-        "crates/cellar/tests/support/cell_group_remote_queries.rs",
-        "crates/cellar/durability/raft/query_cell_discovery.rs",
-        "crates/cellar/tests/support/cell_group_query_origins.rs",
-        "crates/cellar/durability/raft/cell_groups/directory/route_cache.rs",
-        "crates/cellar/tests/support/cell_group_routing_cache.rs",
-        "crates/cellar/tests/support/cell_group_dispatch_cache_execution.rs",
-        "crates/cellar/durability/raft/command_origins.rs",
-        "crates/cellar/durability/raft/command_cell_wire.rs",
-        "crates/cellar/durability/raft/command_cell_transport.rs",
-        "crates/cellar/durability/raft/cell_groups/dispatch/command/remote.rs",
-        "crates/cellar/tests/support/cell_group_remote_commands.rs",
-        "crates/cellar/durability/raft/enrollment_cell_wire.rs",
-        "crates/cellar/durability/raft/cell_groups/dispatch/enrollment_remote.rs",
-        "crates/cellar/tests/support/cell_group_remote_enrollment.rs",
-        "crates/cellar/durability/raft/cell_groups/dispatch/receipt.rs",
-        "crates/cellar/durability/raft/receipt_cell_wire.rs",
-        "crates/cellar/tests/support/cell_group_receipt_lookup.rs",
-        "crates/cellar/durability/raft/cell_groups/controller/registration.rs",
-        "crates/cellar/tests/support/cell_group_registration.rs",
-        "crates/cellar/durability/raft/cell_groups/controller/failure.rs",
-        "crates/cellar/tests/support/cell_group_quarantine.rs",
-        "crates/cellar/durability/raft/cell_groups/controller/provision/mod.rs",
-        "crates/cellar/durability/raft/cell_groups/controller/provision/config.rs",
-        "crates/cellar/durability/raft/cell_groups/controller/provision/prepare.rs",
-        "crates/cellar/durability/raft/cell_groups/controller/provision/manager.rs",
-        "crates/cellar/tests/support/cell_group_provision.rs"
+        "crates/cellule/durability/raft/cell_groups/owner.rs",
+        "crates/cellule/tests/native_cell_groups_execution.rs",
+        "crates/cellule/durability/raft/cell_groups/enrollment_apply.rs",
+        "crates/cellule/durability/raft/cell_groups/page_wire_tests.rs",
+        "crates/cellule/durability/raft/cell_groups/runtime/mod.rs",
+        "crates/cellule/durability/raft/cell_groups/runtime/worker.rs",
+        "crates/cellule/tests/support/cell_group_runtime.rs",
+        "crates/cellule/durability/raft/cell_groups/execution_authority.rs",
+        "crates/cellule/durability/raft/execution/cell.rs",
+        "crates/cellule/durability/raft/execution/command.rs",
+        "crates/cellule/tests/support/cell_group_sql.rs",
+        "crates/cellule/durability/raft/host_sql/cell_groups/mod.rs",
+        "crates/cellule/durability/raft/host_sql/cell_groups/admission.rs",
+        "crates/cellule/durability/raft/host_sql/cell_groups/worker.rs",
+        "crates/cellule/tests/support/cell_group_sql_pool.rs",
+        "crates/cellule/tests/support/cell_group_sql_reconcile.rs",
+        "crates/cellule/durability/raft/cell_groups/enrollment_authority.rs",
+        "crates/cellule/durability/raft/execution/enrollment.rs",
+        "crates/cellule/tests/support/cell_group_sql_enrollment.rs",
+        "crates/cellule/durability/raft/cell_groups/proposal_admission.rs",
+        "crates/cellule/tests/support/cell_group_admission.rs",
+        "crates/cellule/durability/raft/execution/submission.rs",
+        "crates/cellule/tests/support/cell_group_sql_submission.rs",
+        "crates/cellule/durability/raft/cell_groups/read_authority.rs",
+        "crates/cellule/durability/raft/cell_groups/runtime/reads.rs",
+        "crates/cellule/durability/raft/host_sql/cell_groups/query.rs",
+        "crates/cellule/tests/support/cell_group_sql_reads.rs",
+        "crates/cellule/durability/raft/cell_groups/apply/mod.rs",
+        "crates/cellule/durability/raft/cell_groups/apply/images.rs",
+        "crates/cellule/durability/raft/cell_groups/apply/summary.rs",
+        "crates/cellule/durability/raft/cell_groups/apply/summary_tests.rs",
+        "crates/cellule/durability/raft/host_sql/cell_groups/apply.rs",
+        "crates/cellule/tests/support/cell_group_sql_apply.rs",
+        "crates/cellule/durability/raft/cell_groups/apply/recovery.rs",
+        "crates/cellule/tests/support/cell_group_sql_apply_faults.rs",
+        "crates/cellule/tests/support/cell_group_sql_apply_recovery.rs",
+        "crates/cellule/durability/raft/execution/registered.rs",
+        "crates/cellule/durability/raft/effect_history.rs",
+        "crates/cellule/tests/support/cell_group_sql_registered.rs",
+        "crates/cellule/tests/support/cell_group_sql_registered_queries.rs",
+        "crates/cellule/durability/raft/cell_groups/dispatch/mod.rs",
+        "crates/cellule/tests/support/cell_group_sql_dispatch.rs",
+        "crates/cellule/durability/raft/cell_groups/dispatch/command/mod.rs",
+        "crates/cellule/tests/support/cell_group_sql_command_dispatch.rs",
+        "crates/cellule/durability/raft/transport_runtime.rs",
+        "crates/cellule/durability/raft/transport_shared.rs",
+        "crates/cellule/tests/support/cell_group_tcp.rs",
+        "crates/cellule/durability/raft/cell_groups/dispatch/command/owned.rs",
+        "crates/cellule/durability/raft/cell_groups/controller/mod.rs",
+        "crates/cellule/durability/raft/cell_groups/controller/worker.rs",
+        "crates/cellule/durability/raft/cell_groups/controller/commands.rs",
+        "crates/cellule/durability/raft/execution/submission_tests.rs",
+        "crates/cellule/tests/support/cell_group_controller.rs",
+        "crates/cellule/tests/support/cell_group_controller_commands.rs",
+        "crates/cellule/durability/raft/cell_groups/dispatch/enrollment.rs",
+        "crates/cellule/durability/raft/cell_groups/controller/enrollments.rs",
+        "crates/cellule/durability/raft/cell_groups/controller/calls.rs",
+        "crates/cellule/durability/raft/cell_groups/controller/requests.rs",
+        "crates/cellule/application/consensus/class_initializer_tests.rs",
+        "crates/cellule/tests/support/cell_group_controller_enrollment.rs",
+        "crates/cellule/durability/raft/query_cell_transport.rs",
+        "crates/cellule/durability/raft/query_cell_wire.rs",
+        "crates/cellule/tests/support/cell_group_remote_queries.rs",
+        "crates/cellule/durability/raft/query_cell_discovery.rs",
+        "crates/cellule/tests/support/cell_group_query_origins.rs",
+        "crates/cellule/durability/raft/cell_groups/directory/route_cache.rs",
+        "crates/cellule/tests/support/cell_group_routing_cache.rs",
+        "crates/cellule/tests/support/cell_group_dispatch_cache_execution.rs",
+        "crates/cellule/durability/raft/command_origins.rs",
+        "crates/cellule/durability/raft/command_cell_wire.rs",
+        "crates/cellule/durability/raft/command_cell_transport.rs",
+        "crates/cellule/durability/raft/cell_groups/dispatch/command/remote.rs",
+        "crates/cellule/tests/support/cell_group_remote_commands.rs",
+        "crates/cellule/durability/raft/enrollment_cell_wire.rs",
+        "crates/cellule/durability/raft/cell_groups/dispatch/enrollment_remote.rs",
+        "crates/cellule/tests/support/cell_group_remote_enrollment.rs",
+        "crates/cellule/durability/raft/cell_groups/dispatch/receipt.rs",
+        "crates/cellule/durability/raft/receipt_cell_wire.rs",
+        "crates/cellule/tests/support/cell_group_receipt_lookup.rs",
+        "crates/cellule/durability/raft/cell_groups/controller/registration.rs",
+        "crates/cellule/tests/support/cell_group_registration.rs",
+        "crates/cellule/durability/raft/cell_groups/controller/failure.rs",
+        "crates/cellule/tests/support/cell_group_quarantine.rs",
+        "crates/cellule/durability/raft/cell_groups/controller/provision/mod.rs",
+        "crates/cellule/durability/raft/cell_groups/controller/provision/config.rs",
+        "crates/cellule/durability/raft/cell_groups/controller/provision/prepare.rs",
+        "crates/cellule/durability/raft/cell_groups/controller/provision/manager.rs",
+        "crates/cellule/tests/support/cell_group_provision.rs"
       ],
       "test_target": "native_cell_groups_execution",
       "steps": [
@@ -1541,7 +1541,7 @@
         "I12"
       ],
       "evidence": [
-        ".cellar/cell-groups-evidence/CG-01-06-gates-e32115aa-02/CG-04-record.json"
+        ".cellule/cell-groups-evidence/CG-01-06-gates-e32115aa-02/CG-04-record.json"
       ],
       "stop_conditions": [
         "A current source excerpt no longer matches: review and record the successor baseline before edits.",
@@ -1572,42 +1572,42 @@
         "extent"
       ],
       "scope": [
-        "crates/cellar/durability/raft/",
-        "crates/cellar-ltx/src/",
-        "crates/cellar/tests/native_cell_groups_execution.rs",
-        "crates/cellar/tests/support/cell_group_checkpoint.rs",
-        "crates/cellar/tests/support/cell_group_checkpoint_receive.rs",
-        "crates/cellar/tests/support/cell_group_runtime.rs",
-        "crates/cellar/tests/support/cell_group_sql.rs",
-        "crates/cellar/tests/support/cell_group_sql_apply.rs",
-        "crates/cellar/tests/support/cell_group_snapshot_owner.rs",
-        "crates/cellar/durability/raft/cell_groups/checkpoint/local.rs",
-        "crates/cellar/tests/support/cell_group_checkpoint_local.rs",
-        "crates/cellar/application/consensus/mod.rs",
-        "crates/cellar/tests/support/cell_group_network_probes.rs",
-        "crates/cellar/tests/support/cell_group_controller.rs",
-        "crates/cellar/tests/support/cell_group_controller_checkpoints.rs",
-        "crates/cellar/tests/support/cell_group_membership.rs",
-        "crates/cellar/tests/support/cell_group_seed.rs",
-        "crates/cellar/tests/support/cell_group_seed_install.rs",
-        "crates/cellar/tests/support/cell_group_seed_probes.rs",
-        "crates/cellar/tests/support/cell_group_seed_receiver.rs",
-        "crates/cellar/tests/support/raft_storage_fault.rs"
+        "crates/cellule/durability/raft/",
+        "crates/cellule-ltx/src/",
+        "crates/cellule/tests/native_cell_groups_execution.rs",
+        "crates/cellule/tests/support/cell_group_checkpoint.rs",
+        "crates/cellule/tests/support/cell_group_checkpoint_receive.rs",
+        "crates/cellule/tests/support/cell_group_runtime.rs",
+        "crates/cellule/tests/support/cell_group_sql.rs",
+        "crates/cellule/tests/support/cell_group_sql_apply.rs",
+        "crates/cellule/tests/support/cell_group_snapshot_owner.rs",
+        "crates/cellule/durability/raft/cell_groups/checkpoint/local.rs",
+        "crates/cellule/tests/support/cell_group_checkpoint_local.rs",
+        "crates/cellule/application/consensus/mod.rs",
+        "crates/cellule/tests/support/cell_group_network_probes.rs",
+        "crates/cellule/tests/support/cell_group_controller.rs",
+        "crates/cellule/tests/support/cell_group_controller_checkpoints.rs",
+        "crates/cellule/tests/support/cell_group_membership.rs",
+        "crates/cellule/tests/support/cell_group_seed.rs",
+        "crates/cellule/tests/support/cell_group_seed_install.rs",
+        "crates/cellule/tests/support/cell_group_seed_probes.rs",
+        "crates/cellule/tests/support/cell_group_seed_receiver.rs",
+        "crates/cellule/tests/support/raft_storage_fault.rs"
       ],
       "creates": [
-        "crates/cellar/durability/raft/cell_groups/checkpoint/mod.rs",
-        "crates/cellar/tests/native_cell_groups_snapshot.rs",
-        "crates/cellar/tests/support/cell_group_seed_persistence.rs",
-        "crates/cellar/tests/support/cell_group_seed_crash.rs",
-        "crates/cellar/tests/support/cell_group_crash_fixture.rs",
-        "crates/cellar/tests/support/cell_group_membership_crash.rs",
-        "crates/cellar/tests/support/cell_group_checkpoint_pressure.rs",
-        "crates/cellar/tests/support/cell_group_engine_fixture.rs",
-        "crates/cellar/durability/raft/cell_groups/reclaim.rs",
-        "crates/cellar/tests/support/cell_group_node_reclaim.rs",
-        "crates/cellar/tests/support/cell_group_seed_retry.rs",
-        "crates/cellar/tests/support/cell_group_completion_pressure.rs",
-        "crates/cellar/tests/support/cell_group_checkpoint_fairness.rs"
+        "crates/cellule/durability/raft/cell_groups/checkpoint/mod.rs",
+        "crates/cellule/tests/native_cell_groups_snapshot.rs",
+        "crates/cellule/tests/support/cell_group_seed_persistence.rs",
+        "crates/cellule/tests/support/cell_group_seed_crash.rs",
+        "crates/cellule/tests/support/cell_group_crash_fixture.rs",
+        "crates/cellule/tests/support/cell_group_membership_crash.rs",
+        "crates/cellule/tests/support/cell_group_checkpoint_pressure.rs",
+        "crates/cellule/tests/support/cell_group_engine_fixture.rs",
+        "crates/cellule/durability/raft/cell_groups/reclaim.rs",
+        "crates/cellule/tests/support/cell_group_node_reclaim.rs",
+        "crates/cellule/tests/support/cell_group_seed_retry.rs",
+        "crates/cellule/tests/support/cell_group_completion_pressure.rs",
+        "crates/cellule/tests/support/cell_group_checkpoint_fairness.rs"
       ],
       "test_target": "native_cell_groups_snapshot",
       "steps": [
@@ -1689,7 +1689,7 @@
         "I12"
       ],
       "evidence": [
-        ".cellar/cell-groups-evidence/CG-01-06-gates-e32115aa-02/CG-05-record.json"
+        ".cellule/cell-groups-evidence/CG-01-06-gates-e32115aa-02/CG-05-record.json"
       ],
       "stop_conditions": [
         "A current source excerpt no longer matches: review and record the successor baseline before edits.",
@@ -1721,80 +1721,80 @@
         "manifest"
       ],
       "scope": [
-        "crates/cellar/durability/raft/",
-        "crates/cellar-ltx/src/",
-        "crates/cellar/tests/support/cell_group_checkpoint.rs",
-        "crates/cellar/tests/support/cell_group_engine_fixture.rs",
-        "crates/cellar/tests/support/cell_group_runtime.rs",
-        "crates/cellar/tests/support/cell_group_sql.rs",
-        "crates/cellar/tests/support/cell_group_s3_commands.rs"
+        "crates/cellule/durability/raft/",
+        "crates/cellule-ltx/src/",
+        "crates/cellule/tests/support/cell_group_checkpoint.rs",
+        "crates/cellule/tests/support/cell_group_engine_fixture.rs",
+        "crates/cellule/tests/support/cell_group_runtime.rs",
+        "crates/cellule/tests/support/cell_group_sql.rs",
+        "crates/cellule/tests/support/cell_group_s3_commands.rs"
       ],
       "creates": [
-        "crates/cellar/durability/raft/cell_groups/archive/mod.rs",
-        "crates/cellar/durability/raft/cell_groups/archive/checkpoint.rs",
-        "crates/cellar/durability/raft/cell_groups/archive/objects.rs",
-        "crates/cellar/tests/native_cell_groups_archive.rs",
-        "crates/cellar/tests/support/cell_group_archive_store.rs",
-        "crates/cellar/durability/raft/cell_groups/archive/tail.rs",
-        "crates/cellar/durability/raft/cell_groups/archive/tail_admission.rs",
-        "crates/cellar/durability/raft/cell_groups/archive/tail_codec.rs",
-        "crates/cellar/durability/raft/cell_groups/archive/replay.rs",
-        "crates/cellar/durability/raft/cell_groups/apply/transition.rs",
-        "crates/cellar/tests/support/cell_group_archive_tail.rs",
-        "crates/cellar/durability/raft/cell_groups/archive/data_store.rs",
-        "crates/cellar/durability/raft/cell_groups/checkpoint/receive_archive.rs",
-        "crates/cellar/tests/support/cell_group_archive_isolation.rs",
-        "crates/cellar/durability/raft/cell_groups/archive/collection.rs",
-        "crates/cellar/durability/raft/cell_groups/archive/graph.rs",
-        "crates/cellar/durability/raft/cell_groups/archive/publication.rs",
-        "crates/cellar/durability/raft/cell_groups/archive/upload.rs",
-        "crates/cellar/durability/raft/cell_groups/archive/ownership/mod.rs",
-        "crates/cellar/durability/raft/cell_groups/archive/ownership/state.rs",
-        "crates/cellar/durability/raft/cell_groups/archive/ownership/wire.rs",
-        "crates/cellar/tests/support/cell_group_archive_publication.rs",
-        "crates/cellar/durability/raft/cell_groups/directory/archive.rs",
-        "crates/cellar/tests/support/cell_group_archive_binding.rs",
-        "crates/cellar/durability/raft/cell_groups/archive/execution.rs",
-        "crates/cellar/durability/raft/cell_groups/archive/execution_tests.rs",
-        "crates/cellar/durability/raft/cell_groups/controller/archive/mod.rs",
-        "crates/cellar/durability/raft/cell_groups/controller/archive/job.rs",
-        "crates/cellar/durability/raft/cell_groups/controller/archive/journal.rs",
-        "crates/cellar/durability/raft/cell_groups/controller/archive/journal_tests.rs",
-        "crates/cellar/tests/native_cell_groups_archive_controller.rs",
-        "crates/cellar/tests/support/cell_group_controller_archive.rs",
-        "crates/cellar/tests/support/cell_group_rustfs.rs",
-        "crates/cellar/tests/support/cell_group_s3_response.rs",
+        "crates/cellule/durability/raft/cell_groups/archive/mod.rs",
+        "crates/cellule/durability/raft/cell_groups/archive/checkpoint.rs",
+        "crates/cellule/durability/raft/cell_groups/archive/objects.rs",
+        "crates/cellule/tests/native_cell_groups_archive.rs",
+        "crates/cellule/tests/support/cell_group_archive_store.rs",
+        "crates/cellule/durability/raft/cell_groups/archive/tail.rs",
+        "crates/cellule/durability/raft/cell_groups/archive/tail_admission.rs",
+        "crates/cellule/durability/raft/cell_groups/archive/tail_codec.rs",
+        "crates/cellule/durability/raft/cell_groups/archive/replay.rs",
+        "crates/cellule/durability/raft/cell_groups/apply/transition.rs",
+        "crates/cellule/tests/support/cell_group_archive_tail.rs",
+        "crates/cellule/durability/raft/cell_groups/archive/data_store.rs",
+        "crates/cellule/durability/raft/cell_groups/checkpoint/receive_archive.rs",
+        "crates/cellule/tests/support/cell_group_archive_isolation.rs",
+        "crates/cellule/durability/raft/cell_groups/archive/collection.rs",
+        "crates/cellule/durability/raft/cell_groups/archive/graph.rs",
+        "crates/cellule/durability/raft/cell_groups/archive/publication.rs",
+        "crates/cellule/durability/raft/cell_groups/archive/upload.rs",
+        "crates/cellule/durability/raft/cell_groups/archive/ownership/mod.rs",
+        "crates/cellule/durability/raft/cell_groups/archive/ownership/state.rs",
+        "crates/cellule/durability/raft/cell_groups/archive/ownership/wire.rs",
+        "crates/cellule/tests/support/cell_group_archive_publication.rs",
+        "crates/cellule/durability/raft/cell_groups/directory/archive.rs",
+        "crates/cellule/tests/support/cell_group_archive_binding.rs",
+        "crates/cellule/durability/raft/cell_groups/archive/execution.rs",
+        "crates/cellule/durability/raft/cell_groups/archive/execution_tests.rs",
+        "crates/cellule/durability/raft/cell_groups/controller/archive/mod.rs",
+        "crates/cellule/durability/raft/cell_groups/controller/archive/job.rs",
+        "crates/cellule/durability/raft/cell_groups/controller/archive/journal.rs",
+        "crates/cellule/durability/raft/cell_groups/controller/archive/journal_tests.rs",
+        "crates/cellule/tests/native_cell_groups_archive_controller.rs",
+        "crates/cellule/tests/support/cell_group_controller_archive.rs",
+        "crates/cellule/tests/support/cell_group_rustfs.rs",
+        "crates/cellule/tests/support/cell_group_s3_response.rs",
         "tools/multi-raft/cell_groups.py",
-        "crates/cellar/durability/raft/cell_groups/archive/receipt.rs",
-        "crates/cellar/durability/raft/cell_groups/controller/archive/settlement.rs",
-        "crates/cellar/tests/support/cell_group_s3_commands.rs",
-        "crates/cellar/durability/raft/cell_groups/archive/enrollment.rs",
-        "crates/cellar/tests/support/cell_group_s3_enrollment.rs",
-        "crates/cellar/tests/support/cell_group_s3_receipts.rs",
-        "crates/cellar/durability/raft/query_reply.rs",
-        "crates/cellar/tests/support/cell_group_s3_remote.rs",
-        "crates/cellar/tests/support/cell_group_s3_remote_wire.rs",
-        "crates/cellar/durability/raft/cell_groups/archive_compaction.rs",
-        "crates/cellar/tests/support/cell_group_archive_dependencies.rs",
-        "crates/cellar/tests/support/cell_group_s3_outage.rs",
-        "crates/cellar/tests/support/cell_group_backend_control.rs",
+        "crates/cellule/durability/raft/cell_groups/archive/receipt.rs",
+        "crates/cellule/durability/raft/cell_groups/controller/archive/settlement.rs",
+        "crates/cellule/tests/support/cell_group_s3_commands.rs",
+        "crates/cellule/durability/raft/cell_groups/archive/enrollment.rs",
+        "crates/cellule/tests/support/cell_group_s3_enrollment.rs",
+        "crates/cellule/tests/support/cell_group_s3_receipts.rs",
+        "crates/cellule/durability/raft/query_reply.rs",
+        "crates/cellule/tests/support/cell_group_s3_remote.rs",
+        "crates/cellule/tests/support/cell_group_s3_remote_wire.rs",
+        "crates/cellule/durability/raft/cell_groups/archive_compaction.rs",
+        "crates/cellule/tests/support/cell_group_archive_dependencies.rs",
+        "crates/cellule/tests/support/cell_group_s3_outage.rs",
+        "crates/cellule/tests/support/cell_group_backend_control.rs",
         "tools/multi-raft/backend_control.py",
         "tools/multi-raft/test_backend_control.py",
-        "crates/cellar/durability/raft/cell_groups/directory/recovery/mod.rs",
-        "crates/cellar/durability/raft/cell_groups/directory/recovery/request.rs",
-        "crates/cellar/tests/support/cell_group_disaster_fence.rs",
-        "crates/cellar/durability/raft/cell_groups/recovery/mod.rs",
-        "crates/cellar/durability/raft/cell_groups/recovery/state.rs",
-        "crates/cellar/durability/raft/cell_groups/recovery/admission.rs",
-        "crates/cellar/durability/raft/cell_groups/recovery/import.rs",
-        "crates/cellar/durability/raft/cell_groups/recovery/tests.rs",
-        "crates/cellar/durability/raft/cell_groups/recovery/genesis.rs",
-        "crates/cellar/durability/raft/cell_groups/directory/recovery/seed.rs",
-        "crates/cellar/tests/support/cell_group_disaster_seed.rs",
-        "crates/cellar/durability/raft/cell_groups/directory/recovery/publication.rs",
-        "crates/cellar/durability/raft/cell_groups/directory/recovery/bootstrap.rs",
-        "crates/cellar/durability/raft/cell_groups/directory/recovery/activation.rs",
-        "crates/cellar/tests/support/cell_group_disaster_activation.rs"
+        "crates/cellule/durability/raft/cell_groups/directory/recovery/mod.rs",
+        "crates/cellule/durability/raft/cell_groups/directory/recovery/request.rs",
+        "crates/cellule/tests/support/cell_group_disaster_fence.rs",
+        "crates/cellule/durability/raft/cell_groups/recovery/mod.rs",
+        "crates/cellule/durability/raft/cell_groups/recovery/state.rs",
+        "crates/cellule/durability/raft/cell_groups/recovery/admission.rs",
+        "crates/cellule/durability/raft/cell_groups/recovery/import.rs",
+        "crates/cellule/durability/raft/cell_groups/recovery/tests.rs",
+        "crates/cellule/durability/raft/cell_groups/recovery/genesis.rs",
+        "crates/cellule/durability/raft/cell_groups/directory/recovery/seed.rs",
+        "crates/cellule/tests/support/cell_group_disaster_seed.rs",
+        "crates/cellule/durability/raft/cell_groups/directory/recovery/publication.rs",
+        "crates/cellule/durability/raft/cell_groups/directory/recovery/bootstrap.rs",
+        "crates/cellule/durability/raft/cell_groups/directory/recovery/activation.rs",
+        "crates/cellule/tests/support/cell_group_disaster_activation.rs"
       ],
       "test_target": "native_cell_groups_archive",
       "steps": [
@@ -1876,7 +1876,7 @@
         "I12"
       ],
       "evidence": [
-        ".cellar/cell-groups-evidence/CG-01-06-gates-e32115aa-02/CG-06-record.json"
+        ".cellule/cell-groups-evidence/CG-01-06-gates-e32115aa-02/CG-06-record.json"
       ],
       "stop_conditions": [
         "A current source excerpt no longer matches: review and record the successor baseline before edits.",
@@ -1912,20 +1912,20 @@
         "version"
       ],
       "scope": [
-        "crates/cellar/durability/raft/",
-        "crates/cellar/application/consensus/",
-        "crates/cellar/node/",
-        "crates/cellar/cli/",
-        "crates/cellar-axum/",
-        "crates/cellar-admin/",
+        "crates/cellule/durability/raft/",
+        "crates/cellule/application/consensus/",
+        "crates/cellule/node/",
+        "crates/cellule/cli/",
+        "crates/cellule-axum/",
+        "crates/cellule-admin/",
         "examples/",
-        "crates/cellar/sdk.rs",
-        "crates/cellar/tests/native_cell_groups_execution.rs",
-        "crates/cellar/tests/support/",
-        "crates/cellar/tests/native_cell_groups_host.rs"
+        "crates/cellule/sdk.rs",
+        "crates/cellule/tests/native_cell_groups_execution.rs",
+        "crates/cellule/tests/support/",
+        "crates/cellule/tests/native_cell_groups_host.rs"
       ],
       "creates": [
-        "crates/cellar/tests/native_cell_groups_public.rs"
+        "crates/cellule/tests/native_cell_groups_public.rs"
       ],
       "test_target": "native_cell_groups_public",
       "steps": [
@@ -2008,7 +2008,7 @@
         "I14"
       ],
       "evidence": [
-        ".cellar/cell-groups-evidence/CG-07-gates-84942c4e-01/record.json"
+        ".cellule/cell-groups-evidence/CG-07-gates-84942c4e-01/record.json"
       ],
       "stop_conditions": [
         "A current source excerpt no longer matches: review and record the successor baseline before edits.",
@@ -2041,14 +2041,14 @@
         "manifest"
       ],
       "scope": [
-        "crates/cellar/durability/raft/",
-        "crates/cellar-ltx/src/",
-        "crates/cellar/tests/support/",
+        "crates/cellule/durability/raft/",
+        "crates/cellule-ltx/src/",
+        "crates/cellule/tests/support/",
         "tools/multi-raft/"
       ],
       "creates": [
-        "crates/cellar/durability/raft/cell_groups/effect_index.rs",
-        "crates/cellar/tests/native_cell_groups_effects.rs"
+        "crates/cellule/durability/raft/cell_groups/effect_index.rs",
+        "crates/cellule/tests/native_cell_groups_effects.rs"
       ],
       "test_target": "native_cell_groups_effects",
       "steps": [
@@ -2128,7 +2128,7 @@
         "I13"
       ],
       "evidence": [
-        ".cellar/cell-groups-evidence/CG-08-gates-4ea70e48-01/record.json"
+        ".cellule/cell-groups-evidence/CG-08-gates-4ea70e48-01/record.json"
       ],
       "stop_conditions": [
         "A current source excerpt no longer matches: review and record the successor baseline before edits.",
@@ -2160,16 +2160,16 @@
         "version"
       ],
       "scope": [
-        "crates/cellar/durability/raft/",
-        "crates/cellar-logic/",
-        "crates/cellar/tests/native_cell_groups_transitions.rs",
-        "crates/cellar/tests/support/",
+        "crates/cellule/durability/raft/",
+        "crates/cellule-logic/",
+        "crates/cellule/tests/native_cell_groups_transitions.rs",
+        "crates/cellule/tests/support/",
         "tools/multi-raft/"
       ],
       "creates": [
-        "crates/cellar/durability/raft/cell_groups/transition.rs",
-        "crates/cellar/durability/raft/cell_groups/transition_tests.rs",
-        "crates/cellar/tests/native_cell_groups_transitions.rs"
+        "crates/cellule/durability/raft/cell_groups/transition.rs",
+        "crates/cellule/durability/raft/cell_groups/transition_tests.rs",
+        "crates/cellule/tests/native_cell_groups_transitions.rs"
       ],
       "test_target": "native_cell_groups_transitions",
       "steps": [
@@ -2276,7 +2276,7 @@
         "I13"
       ],
       "evidence": [
-        ".cellar/cell-groups-evidence/CG-09-f4d46d98-01/record.json"
+        ".cellule/cell-groups-evidence/CG-09-f4d46d98-01/record.json"
       ],
       "stop_conditions": [
         "A current source excerpt no longer matches: review and record the successor baseline before edits.",
@@ -2307,18 +2307,18 @@
         "catalog"
       ],
       "scope": [
-        "crates/cellar/durability/raft/",
-        "crates/cellar/application/consensus/",
-        "crates/cellar-logic/",
-        "crates/cellar-admin/",
-        "crates/cellar/cli/",
-        "crates/cellar/fleet/management/raft/",
-        "crates/cellar/tests/",
+        "crates/cellule/durability/raft/",
+        "crates/cellule/application/consensus/",
+        "crates/cellule-logic/",
+        "crates/cellule-admin/",
+        "crates/cellule/cli/",
+        "crates/cellule/fleet/management/raft/",
+        "crates/cellule/tests/",
         "tools/multi-raft/"
       ],
       "creates": [
-        "crates/cellar/durability/raft/cell_groups/partition.rs",
-        "crates/cellar/tests/native_cell_groups_split_merge.rs"
+        "crates/cellule/durability/raft/cell_groups/partition.rs",
+        "crates/cellule/tests/native_cell_groups_split_merge.rs"
       ],
       "test_target": "native_cell_groups_split_merge",
       "steps": [
@@ -2402,7 +2402,7 @@
         "I12"
       ],
       "evidence": [
-        ".cellar/cell-groups-evidence/CG-10-8b410f25-01/record.json"
+        ".cellule/cell-groups-evidence/CG-10-8b410f25-01/record.json"
       ],
       "stop_conditions": [
         "A current source excerpt no longer matches: review and record the successor baseline before edits.",
@@ -2434,73 +2434,73 @@
         "public"
       ],
       "scope": [
-        "crates/cellar-logic/",
-        "crates/cellar/durability/raft/",
-        "crates/cellar-admin/",
-        "crates/cellar/cli/",
-        "crates/cellar/fleet/management/",
-        "crates/cellar/sdk.rs",
+        "crates/cellule-logic/",
+        "crates/cellule/durability/raft/",
+        "crates/cellule-admin/",
+        "crates/cellule/cli/",
+        "crates/cellule/fleet/management/",
+        "crates/cellule/sdk.rs",
         "tools/multi-raft/",
-        "crates/cellar/application/consensus/",
+        "crates/cellule/application/consensus/",
         "tools/perf/"
       ],
       "creates": [
-        "crates/cellar-logic/cell_group_placement.rs",
-        "crates/cellar-logic/cell_group_placement_tests.rs",
-        "crates/cellar/tests/native_cell_groups_scheduler.rs",
-        "crates/cellar/durability/raft/fleet_catalog/managed_transition_execution.rs",
-        "crates/cellar/fleet/management/raft/transition_service/mod.rs",
-        "crates/cellar/fleet/management/raft/transition_service/worker.rs",
-        "crates/cellar/fleet/management/raft/transition_service/actions.rs",
-        "crates/cellar/tests/native_cell_groups_transition_service.rs",
-        "crates/cellar/durability/raft/cell_groups/controller/retirement.rs",
-        "crates/cellar/durability/raft/cell_groups/runtime/retirement.rs",
-        "crates/cellar/durability/raft/fleet_catalog/managed_source_quiescence.rs",
-        "crates/cellar/application/consensus/group_client/directory.rs",
-        "crates/cellar/durability/raft/group_host/router_refresh.rs",
-        "crates/cellar/durability/raft/fleet_catalog/managed_transition_capacity.rs",
-        "crates/cellar/tests/support/cell_group_transition_capacity.rs",
-        "crates/cellar/fleet/management/raft/partition_selection.rs",
-        "crates/cellar/fleet/management/raft/partition_selection_tests.rs",
-        "crates/cellar/tests/support/cell_group_transition_selection.rs",
-        "crates/cellar/durability/raft/cell_groups/source_reclaim.rs",
-        "crates/cellar/durability/raft/cell_groups/source_reclaim_tests.rs",
-        "crates/cellar/durability/raft/cell_groups/controller/source_reclaim.rs",
-        "crates/cellar/tests/support/cell_group_transition_reclamation.rs",
-        "crates/cellar/durability/raft/fleet_catalog/managed_source_settlement.rs",
-        "crates/cellar/tests/support/cell_group_transition_settlement.rs",
-        "crates/cellar/tests/support/cell_group_scheduler_topology.rs",
-        "crates/cellar/durability/raft/cell_groups/member_reclaim.rs",
-        "crates/cellar/application/consensus/group_client/member_reclamation.rs",
-        "crates/cellar/durability/raft/fleet_catalog/resources/member_reclamation.rs",
-        "crates/cellar/durability/raft/fleet_catalog/resources/member_settlement.rs",
-        "crates/cellar/durability/raft/fleet_catalog/resources/member_cleanup.rs",
-        "crates/cellar/tests/support/cell_group_member_cleanup.rs",
-        "crates/cellar/durability/raft/fleet_catalog/managed_partition_work.rs",
-        "crates/cellar/fleet/management/raft/partition_service/mod.rs",
-        "crates/cellar/fleet/management/raft/partition_service/worker.rs",
-        "crates/cellar/tests/support/cell_group_partition_service.rs",
-        "crates/cellar/tests/support/cell_group_command_readiness.rs",
-        "crates/cellar/durability/raft/fleet_catalog/managed_partition_cancel.rs",
-        "crates/cellar/tests/support/cell_group_partition_cancellation.rs",
-        "crates/cellar/fleet/management/raft/automatic_partition.rs",
-        "crates/cellar/durability/raft/fleet_catalog/partition_placement.rs",
-        "crates/cellar/durability/raft/group_host/partition.rs",
-        "crates/cellar/durability/raft/partition_observation_wire.rs",
-        "crates/cellar/tests/support/cell_group_automatic_partition.rs",
-        "crates/cellar/application/consensus/group_client/observation_tests.rs",
-        "crates/cellar/durability/raft/fleet_catalog/resources/execution/service/automatic/mod.rs",
-        "crates/cellar/durability/raft/fleet_catalog/resources/execution/service/automatic/evidence.rs",
-        "crates/cellar/durability/raft/fleet_catalog/resources/execution/service/automatic/policy.rs",
-        "crates/cellar/tests/support/cell_group_automatic_topology.rs",
-        "crates/cellar/durability/raft/records_seed_tests.rs",
-        "crates/cellar/tests/support/cell_group_automatic_repair.rs",
-        "crates/cellar/fleet/management/raft/partition_observation.rs",
-        "crates/cellar/durability/raft/cell_groups/controller/registration_inventory.rs",
-        "crates/cellar/durability/raft/cell_groups/controller/registration_inventory_tests.rs",
-        "crates/cellar/fleet/management/raft/partition_inventory.rs",
-        "crates/cellar/tests/support/cell_group_scheduler_fanout.rs",
-        "crates/cellar/fleet/management/raft/poll_backoff.rs"
+        "crates/cellule-logic/cell_group_placement.rs",
+        "crates/cellule-logic/cell_group_placement_tests.rs",
+        "crates/cellule/tests/native_cell_groups_scheduler.rs",
+        "crates/cellule/durability/raft/fleet_catalog/managed_transition_execution.rs",
+        "crates/cellule/fleet/management/raft/transition_service/mod.rs",
+        "crates/cellule/fleet/management/raft/transition_service/worker.rs",
+        "crates/cellule/fleet/management/raft/transition_service/actions.rs",
+        "crates/cellule/tests/native_cell_groups_transition_service.rs",
+        "crates/cellule/durability/raft/cell_groups/controller/retirement.rs",
+        "crates/cellule/durability/raft/cell_groups/runtime/retirement.rs",
+        "crates/cellule/durability/raft/fleet_catalog/managed_source_quiescence.rs",
+        "crates/cellule/application/consensus/group_client/directory.rs",
+        "crates/cellule/durability/raft/group_host/router_refresh.rs",
+        "crates/cellule/durability/raft/fleet_catalog/managed_transition_capacity.rs",
+        "crates/cellule/tests/support/cell_group_transition_capacity.rs",
+        "crates/cellule/fleet/management/raft/partition_selection.rs",
+        "crates/cellule/fleet/management/raft/partition_selection_tests.rs",
+        "crates/cellule/tests/support/cell_group_transition_selection.rs",
+        "crates/cellule/durability/raft/cell_groups/source_reclaim.rs",
+        "crates/cellule/durability/raft/cell_groups/source_reclaim_tests.rs",
+        "crates/cellule/durability/raft/cell_groups/controller/source_reclaim.rs",
+        "crates/cellule/tests/support/cell_group_transition_reclamation.rs",
+        "crates/cellule/durability/raft/fleet_catalog/managed_source_settlement.rs",
+        "crates/cellule/tests/support/cell_group_transition_settlement.rs",
+        "crates/cellule/tests/support/cell_group_scheduler_topology.rs",
+        "crates/cellule/durability/raft/cell_groups/member_reclaim.rs",
+        "crates/cellule/application/consensus/group_client/member_reclamation.rs",
+        "crates/cellule/durability/raft/fleet_catalog/resources/member_reclamation.rs",
+        "crates/cellule/durability/raft/fleet_catalog/resources/member_settlement.rs",
+        "crates/cellule/durability/raft/fleet_catalog/resources/member_cleanup.rs",
+        "crates/cellule/tests/support/cell_group_member_cleanup.rs",
+        "crates/cellule/durability/raft/fleet_catalog/managed_partition_work.rs",
+        "crates/cellule/fleet/management/raft/partition_service/mod.rs",
+        "crates/cellule/fleet/management/raft/partition_service/worker.rs",
+        "crates/cellule/tests/support/cell_group_partition_service.rs",
+        "crates/cellule/tests/support/cell_group_command_readiness.rs",
+        "crates/cellule/durability/raft/fleet_catalog/managed_partition_cancel.rs",
+        "crates/cellule/tests/support/cell_group_partition_cancellation.rs",
+        "crates/cellule/fleet/management/raft/automatic_partition.rs",
+        "crates/cellule/durability/raft/fleet_catalog/partition_placement.rs",
+        "crates/cellule/durability/raft/group_host/partition.rs",
+        "crates/cellule/durability/raft/partition_observation_wire.rs",
+        "crates/cellule/tests/support/cell_group_automatic_partition.rs",
+        "crates/cellule/application/consensus/group_client/observation_tests.rs",
+        "crates/cellule/durability/raft/fleet_catalog/resources/execution/service/automatic/mod.rs",
+        "crates/cellule/durability/raft/fleet_catalog/resources/execution/service/automatic/evidence.rs",
+        "crates/cellule/durability/raft/fleet_catalog/resources/execution/service/automatic/policy.rs",
+        "crates/cellule/tests/support/cell_group_automatic_topology.rs",
+        "crates/cellule/durability/raft/records_seed_tests.rs",
+        "crates/cellule/tests/support/cell_group_automatic_repair.rs",
+        "crates/cellule/fleet/management/raft/partition_observation.rs",
+        "crates/cellule/durability/raft/cell_groups/controller/registration_inventory.rs",
+        "crates/cellule/durability/raft/cell_groups/controller/registration_inventory_tests.rs",
+        "crates/cellule/fleet/management/raft/partition_inventory.rs",
+        "crates/cellule/tests/support/cell_group_scheduler_fanout.rs",
+        "crates/cellule/fleet/management/raft/poll_backoff.rs"
       ],
       "test_target": "native_cell_groups_scheduler",
       "steps": [
@@ -2581,7 +2581,7 @@
         "I12"
       ],
       "evidence": [
-        ".cellar/cell-groups-evidence/CG-11-inspection-catchup-ddb545e4-native-01/record.json"
+        ".cellule/cell-groups-evidence/CG-11-inspection-catchup-ddb545e4-native-01/record.json"
       ],
       "stop_conditions": [
         "A current source excerpt no longer matches: review and record the successor baseline before edits.",
@@ -2614,14 +2614,14 @@
         "membership"
       ],
       "scope": [
-        "crates/cellar-logic/",
-        "crates/cellar/durability/raft/",
-        "crates/cellar/tests/support/cell_group_managed_fixture_node.rs",
-        "crates/cellar/tests/support/cell_group_managed_fixture_cluster.rs"
+        "crates/cellule-logic/",
+        "crates/cellule/durability/raft/",
+        "crates/cellule/tests/support/cell_group_managed_fixture_node.rs",
+        "crates/cellule/tests/support/cell_group_managed_fixture_cluster.rs"
       ],
       "creates": [
-        "crates/cellar/durability/raft/cell_groups/hibernate.rs",
-        "crates/cellar/tests/native_cell_groups_hibernate.rs"
+        "crates/cellule/durability/raft/cell_groups/hibernate.rs",
+        "crates/cellule/tests/native_cell_groups_hibernate.rs"
       ],
       "test_target": "native_cell_groups_hibernate",
       "steps": [
@@ -2708,7 +2708,7 @@
         "I13"
       ],
       "evidence": [
-        ".cellar/cell-groups-evidence/CG-12-demand-wake-2cd71d32-native-01/record.json"
+        ".cellule/cell-groups-evidence/CG-12-demand-wake-2cd71d32-native-01/record.json"
       ],
       "stop_conditions": [
         "A current source excerpt no longer matches: review and record the successor baseline before edits.",
@@ -2743,29 +2743,29 @@
         "archive"
       ],
       "scope": [
-        "crates/cellar/durability/raft/",
-        "crates/cellar/fleet/management/raft/",
-        "crates/cellar/fleet/management/mod.rs",
-        "crates/cellar/sdk.rs",
-        "tools/cellar-recovery-tests/",
+        "crates/cellule/durability/raft/",
+        "crates/cellule/fleet/management/raft/",
+        "crates/cellule/fleet/management/mod.rs",
+        "crates/cellule/sdk.rs",
+        "tools/cellule-recovery-tests/",
         "tools/multi-raft/",
-        "crates/cellar/tests/support/raft_daemon_recovery.rs",
-        "crates/cellar/tests/native_cell_groups_disaster.rs",
-        "crates/cellar/tests/support/cell_group_managed_process.rs",
-        "crates/cellar/tests/support/cell_group_managed_inspection_catchup.rs",
-        "crates/cellar/tests/support/cell_group_managed_shutdown.rs",
-        "crates/cellar/application/consensus/group_client/node.rs",
-        "crates/cellar/tests/support/cell_group_managed_transition_fence.rs",
-        "crates/cellar/tests/support/cell_group_managed_transition_merge.rs",
-        "crates/cellar/tests/support/cell_group_managed_transition_retirement.rs",
-        "crates/cellar/tests/support/cell_group_rustfs.rs"
+        "crates/cellule/tests/support/raft_daemon_recovery.rs",
+        "crates/cellule/tests/native_cell_groups_disaster.rs",
+        "crates/cellule/tests/support/cell_group_managed_process.rs",
+        "crates/cellule/tests/support/cell_group_managed_inspection_catchup.rs",
+        "crates/cellule/tests/support/cell_group_managed_shutdown.rs",
+        "crates/cellule/application/consensus/group_client/node.rs",
+        "crates/cellule/tests/support/cell_group_managed_transition_fence.rs",
+        "crates/cellule/tests/support/cell_group_managed_transition_merge.rs",
+        "crates/cellule/tests/support/cell_group_managed_transition_retirement.rs",
+        "crates/cellule/tests/support/cell_group_rustfs.rs"
       ],
       "creates": [
-        "crates/cellar/durability/raft/cell_groups/disaster.rs",
-        "crates/cellar/tests/native_cell_groups_disaster.rs",
+        "crates/cellule/durability/raft/cell_groups/disaster.rs",
+        "crates/cellule/tests/native_cell_groups_disaster.rs",
         "tools/multi-raft/managed_group_fence.py",
         "tools/multi-raft/test_managed_group_fence.py",
-        "crates/cellar/fleet/management/raft/recovery_selection.rs",
+        "crates/cellule/fleet/management/raft/recovery_selection.rs",
         "tools/multi-raft/node/managed_operator.rs",
         "tools/multi-raft/node/managed_recovery.rs",
         "tools/multi-raft/node/managed_bootstrap.rs",
@@ -2775,7 +2775,7 @@
         "tools/multi-raft/managed_group_drill.py",
         "tools/multi-raft/test_managed_group_drill.py",
         "tools/multi-raft/managed_group_transition.py",
-        "crates/cellar/fleet/management/raft/recovery_sources.rs",
+        "crates/cellule/fleet/management/raft/recovery_sources.rs",
         "tools/multi-raft/managed_group_deployment.py",
         "tools/multi-raft/node/managed_relay.rs"
       ],
@@ -2904,13 +2904,13 @@
       ],
       "scope": [
         "tools/perf/",
-        "tools/cellar-recovery-tests/",
-        "crates/cellar/tests/support/"
+        "tools/cellule-recovery-tests/",
+        "crates/cellule/tests/support/"
       ],
       "creates": [
         "tools/perf/cell_groups.py",
         "tools/perf/test_cell_groups.py",
-        "crates/cellar/tests/native_cell_groups_harness.rs"
+        "crates/cellule/tests/native_cell_groups_harness.rs"
       ],
       "test_target": "native_cell_groups_harness",
       "steps": [
@@ -2990,7 +2990,7 @@
         "I14"
       ],
       "evidence": [
-        ".cellar/qualification/cg14-23414b470dd2/evidence.json"
+        ".cellule/qualification/cg14-23414b470dd2/evidence.json"
       ],
       "stop_conditions": [
         "A current source excerpt no longer matches: review and record the successor baseline before edits.",
@@ -3028,29 +3028,29 @@
         "ci"
       ],
       "scope": [
-        "crates/cellar/application/",
-        "crates/cellar/durability/raft/",
-        "crates/cellar/sdk.rs",
-        "crates/cellar-axum/",
-        "crates/cellar-admin/",
-        "crates/cellar/tests/",
+        "crates/cellule/application/",
+        "crates/cellule/durability/raft/",
+        "crates/cellule/sdk.rs",
+        "crates/cellule-axum/",
+        "crates/cellule-admin/",
+        "crates/cellule/tests/",
         "examples/",
         "tools/multi-raft/",
         ".github/workflows/",
         "docs/",
-        "crates/cellar/runtime/",
-        "crates/cellar/storage/",
-        "crates/cellar/node/",
-        "crates/cellar/execution/",
-        "crates/cellar-logic/",
-        "crates/cellar-native/",
-        "crates/cellar-ltx/",
-        "crates/cellar-python/",
-        "crates/cellar-javascript/",
-        "crates/cellar-container/"
+        "crates/cellule/runtime/",
+        "crates/cellule/storage/",
+        "crates/cellule/node/",
+        "crates/cellule/execution/",
+        "crates/cellule-logic/",
+        "crates/cellule-native/",
+        "crates/cellule-ltx/",
+        "crates/cellule-python/",
+        "crates/cellule-javascript/",
+        "crates/cellule-container/"
       ],
       "creates": [
-        "crates/cellar/tests/native_cell_groups_primitives.rs",
+        "crates/cellule/tests/native_cell_groups_primitives.rs",
         "tools/multi-raft/release/primitive-inventory.json",
         "tools/multi-raft/release/primitive-coverage-requirements.json",
         "tools/multi-raft/release/primitive-coverage.schema.json",
@@ -3135,7 +3135,7 @@
       "test_cases": [
         {
           "name": "primitives_capability_inventory_and_deployment_bounds",
-          "oracle": "Inventory every cellar::sdk primitive and binding with its owning public APIs, adapter, durability boundary, feature modes and required scenarios. Compile representative applications and validate their declared command/envelope, receipt, scheduler, image and archive budgets before activation. Cover the 1 KiB SQL profile versus 60 KiB signed inbox envelope: insufficient explicit budgets refuse deployment; a valid bounded profile serves the same application without a legacy backend fallback. Inventory fully qualified public operations, built-in resource classes, schema owners, transitive binding/provider permissions and supported Rust/Python/JavaScript feature contracts. Intersect application limits with Raft envelope, result/receipt, image, staging and scheduler bounds before activation; authorization comes from host-minted provenance, never caller-supplied internal fields.",
+          "oracle": "Inventory every cellule::sdk primitive and binding with its owning public APIs, adapter, durability boundary, feature modes and required scenarios. Compile representative applications and validate their declared command/envelope, receipt, scheduler, image and archive budgets before activation. Cover the 1 KiB SQL profile versus 60 KiB signed inbox envelope: insufficient explicit budgets refuse deployment; a valid bounded profile serves the same application without a legacy backend fallback. Inventory fully qualified public operations, built-in resource classes, schema owners, transitive binding/provider permissions and supported Rust/Python/JavaScript feature contracts. Intersect application limits with Raft envelope, result/receipt, image, staging and scheduler bounds before activation; authorization comes from host-minted provenance, never caller-supplied internal fields.",
           "invariants": [
             "I01",
             "I12",
@@ -3553,13 +3553,13 @@
         "runtime"
       ],
       "scope": [
-        "crates/cellar/durability/raft/",
-        "crates/cellar/tests/",
+        "crates/cellule/durability/raft/",
+        "crates/cellule/tests/",
         "tools/perf/",
-        "tools/cellar-recovery-tests/"
+        "tools/cellule-recovery-tests/"
       ],
       "creates": [
-        "crates/cellar/tests/native_cell_groups_faults.rs"
+        "crates/cellule/tests/native_cell_groups_faults.rs"
       ],
       "test_target": "native_cell_groups_faults",
       "steps": [
@@ -3702,7 +3702,7 @@
         ".github/workflows/"
       ],
       "creates": [
-        "crates/cellar/tests/native_cell_groups_release.rs"
+        "crates/cellule/tests/native_cell_groups_release.rs"
       ],
       "test_target": "native_cell_groups_release",
       "steps": [

@@ -1,0 +1,297 @@
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
+
+//! Independent membership oracle for the managed multi-partition trials.
+use super::*;
+use crate::{asyncrt, raft::fleet_catalog::FleetTrustSnapshot};
+use anyhow::{ensure, Context, Result};
+use foca::{Codec, Header, Message};
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeSet, time::Duration};
+use tokio::sync::watch;
+
+fn assignment(node: NodeId, count: u16) -> u16 {
+    let digest = Sha256::digest(node.bytes());
+    (u64::from_be_bytes(digest[..8].try_into().unwrap()) % u64::from(count)) as u16
+}
+
+pub(super) struct Challenge {
+    src: NodeId,
+    options: RaftFocaOptions,
+    dst: NodeId,
+    monitor: Monitor,
+}
+
+impl Challenge {
+    pub(super) fn prepare(owners: &[Service], trust: &FleetTrustSnapshot) -> Result<Option<Self>> {
+        let count = trust.discovery_partitions.get();
+        if count == 1 {
+            return Ok(None);
+        }
+        let src = &owners[0];
+        let target = owners
+            .iter()
+            .find(|o| assignment(o.local, count) != assignment(src.local, count))
+            .context("missing remote owner")?;
+        Ok(Some(Self {
+            src: src.local,
+            options: src.options.clone(),
+            dst: target.local,
+            monitor: target.monitor.clone(),
+        }))
+    }
+
+    // Retire a service generation through an authenticated peer. The next
+    // convergence check must see its committed successor at every observer.
+    pub(super) async fn rejoin_service(
+        &self,
+        services: &[Peer],
+        observers: &[Monitor],
+        count: u16,
+    ) -> Result<()> {
+        let member = services
+            .iter()
+            .find(|p| assignment(self.src, count) == assignment(p.node, count))
+            .context("service in sender partition")?;
+        let observer = observers
+            .iter()
+            .find(|o| o.loopback_members().0 == member.node)
+            .context("service monitor")?;
+        let trust = observer.loopback_trust().context("service authority")?;
+        let host = trust.node(self.src).context("managed sender")?;
+        let (generation, ad) = trust.discovery_for(host).context("managed sender boot")?;
+        ensure!(self.options.advertise == ad);
+        let src = Peer::from_host(host, generation)?;
+        let row = trust
+            .services
+            .entries
+            .get(&member.node)
+            .context("target service binding")?;
+        let dst = Peer::from_service(member.node, row)?;
+        ensure!(dst.boot == member.boot && dst.process == member.process);
+        let peers = Roster::from([(self.src, src), (dst.node, dst)]);
+        let mut packet = Vec::new();
+        codec::Wire(&peers).encode_header(
+            &Header {
+                src,
+                dst,
+                src_incarnation: 0,
+                message: Message::TurnUndead,
+            },
+            &mut packet,
+        )?;
+        let mut scope = [0; 64];
+        scope[..16].copy_from_slice(&trust.cluster().bytes());
+        scope[16..32].copy_from_slice(&trust.fleet());
+        scope[32..].copy_from_slice(&trust.catalog());
+        let before = observer.loopback_renewals().0;
+        // Retirement can cancel the reply. Require the specific cause and
+        // fresh generation below regardless of the transport result.
+        let _ = asyncrt::timeout(
+            Duration::from_secs(5),
+            self.options
+                .send(row.ad, row.server_name.clone(), scope, packet.into()),
+        )
+        .await;
+        let start = asyncrt::mono_ms();
+        loop {
+            let page = observer.page(None, 1)?.context("rejoining observer")?;
+            if page.fresh && page.automatic_renewals == before + 1 {
+                ensure!(
+                    page.last_renewal.as_deref() == Some("defunct")
+                        && page.generation == dst.generation.get() + 1
+                );
+                eprintln!("verified service rejoin at generation {}", page.generation);
+                return Ok(());
+            }
+            ensure!(
+                asyncrt::mono_ms() - start < 75_000,
+                "service rejoin timeout"
+            );
+            asyncrt::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    // Use a real trusted client and the receiver's exact scope, leaf,
+    // generation and address. Only its gossip partition should exclude us.
+    pub(super) async fn reject(self, rx: &watch::Receiver<Trust>) -> Result<()> {
+        let trust = rx.borrow().1.clone();
+        let src = trust.node(self.src).context("sender")?;
+        let dst = trust.node(self.dst).context("receiver")?;
+        ensure!(src.discovery_partition() != dst.discovery_partition());
+        let (generation, ad) = trust.discovery_for(src).context("source advertisement")?;
+        ensure!(self.options.advertise == ad);
+        let src = Peer::from_host(src, generation)?;
+        let (generation, target) = trust.discovery_for(dst).context("target advertisement")?;
+        let peer = Peer::from_host(dst, generation)?;
+        let mut scope = [0; 64];
+        scope[..16].copy_from_slice(&trust.cluster().bytes());
+        scope[16..32].copy_from_slice(&trust.fleet());
+        scope[32..].copy_from_slice(&trust.catalog());
+        let mut packet = Vec::new();
+        let peers = Roster::from([(self.src, src), (self.dst, peer)]);
+        let mut wire = codec::Wire(&peers);
+        wire.encode_header(
+            &Header {
+                src,
+                dst: peer,
+                src_incarnation: 0,
+                message: Message::Announce,
+            },
+            &mut packet,
+        )?;
+        ensure!(wire.decode_header(&packet[..])?.src == src);
+        let rejected = || -> Result<u64> {
+            Ok(self
+                .monitor
+                .page(None, 1)?
+                .context("target page")?
+                .rejected_frames)
+        };
+        let before = rejected()?;
+        let response = asyncrt::timeout(
+            Duration::from_secs(5),
+            self.options
+                .send(target, dst.server_name().to_owned(), scope, packet.into()),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("foreign announce timed out"))?;
+        ensure!(
+            response.is_err() && rejected()? > before,
+            "foreign gossip was not refused"
+        );
+        ensure!(!self.monitor.loopback_members().1.contains_key(&self.src));
+        eprintln!("verified rejection of authenticated cross-partition announcement");
+        Ok(())
+    }
+}
+
+pub(super) async fn converge(
+    rx: &watch::Receiver<Trust>,
+    observers: &[Monitor],
+    expected: usize,
+    minimum_revision: u64,
+    services: &[Peer],
+) -> Result<()> {
+    let start = asyncrt::mono_ms();
+    loop {
+        let (at, cut) = rx.borrow().clone();
+        let count = cut.discovery_partitions.get();
+        let mut rosters = BTreeMap::<u16, Roster>::new();
+        let mut ids = BTreeSet::new();
+        for h in cut.nodes().iter().filter(|h| h.permits_transport()) {
+            let (generation, ad) = cut.discovery_for(h).context("missing pin")?;
+            ensure!(!cut.revoked(ad.certificate));
+            let p = assignment(h.node(), count);
+            ensure!(p == h.discovery_partition());
+            ids.insert(h.node());
+            rosters
+                .entry(p)
+                .or_default()
+                .insert(h.node(), Peer::from_host(h, generation)?);
+        }
+        ensure!(cut.service_count as usize == services.len());
+        if !services.is_empty() {
+            let reader = cut
+                .nodes()
+                .first()
+                .context("managed authority")?
+                .trust_reader()
+                .service_reader();
+            let mut partitions = BTreeMap::new();
+            for original in services {
+                let node = original.node;
+                ensure!(ids.insert(node) && cut.node(node).is_none());
+                let p = assignment(node, count);
+                if let std::collections::btree_map::Entry::Vacant(slot) = partitions.entry(p) {
+                    let mut projected = cut.clone();
+                    reader
+                        .project_services(node, &mut projected, None, Duration::from_secs(4))
+                        .await?;
+                    slot.insert(projected.services);
+                }
+                let row = partitions[&p]
+                    .entries
+                    .get(&node)
+                    .context("missing service")?;
+                let current = Peer::from_service(node, row)?;
+                ensure!(
+                    !cut.revoked(row.ad.certificate)
+                        && current.generation >= original.generation
+                        && Peer {
+                            generation: original.generation,
+                            ..current
+                        } == *original
+                );
+                rosters.entry(p).or_default().insert(node, current);
+            }
+        }
+        let mut samples = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut pending_renewals = 0;
+        for observer in observers {
+            let (id, observed) = observer.loopback_members();
+            let p = assignment(id, count);
+            ensure!(seen.insert(id));
+            ensure!(
+                observed
+                    .keys()
+                    .all(|&n| n != id && assignment(n, count) == p),
+                "foreign observation"
+            );
+            let local = &rosters[&p];
+            let owner = local.get(&id).context("observer identity")?;
+            if owner.service_only && owner.generation.get() != 1 + observer.loopback_renewals().0 {
+                pending_renewals += 1;
+            }
+            samples.push(observer.loopback_sample(local));
+        }
+        let edges: usize = samples.iter().map(|s| s.0).sum();
+        let target: usize = rosters.values().map(|r| r.len() * (r.len() - 1)).sum();
+        let recent = samples.iter().filter(|s| s.1).count();
+        let current = observers
+            .iter()
+            .filter(|o| o.loopback_current(cut.revision()))
+            .count();
+        let failed: u64 = samples.iter().map(|s| s.2).sum();
+        let elapsed = asyncrt::mono_ms().saturating_sub(start);
+        eprintln!("partitions: {count}, local observations {edges}/{target}, recent inbound {recent}, current trust {current}, failed {failed}");
+        if ids == seen
+            && pending_renewals == 0
+            && cut.revision() >= minimum_revision
+            && edges == target
+            && recent == expected
+            && current == expected
+            && asyncrt::mono_ms().saturating_sub(at) < 5000
+            && rx.borrow().1.revision() == cut.revision()
+        {
+            ensure!(rosters.len() == usize::from(count) && target < expected * (expected - 1));
+            // Read the public pages as well as the raw observer state.
+            for observer in observers {
+                let page = observer
+                    .page(None, 256)?
+                    .context("missing partition page")?;
+                let partition = assignment(observer.loopback_members().0, count);
+                let roster = &rosters[&partition];
+                ensure!(page.partition == partition && page.partitions == count);
+                ensure!(
+                    page.eligible_peers + 1 == roster.len()
+                        && page.remote_participants + roster.len() == expected
+                );
+                ensure!(page.members.len() == page.eligible_peers && page.next_cursor.is_none());
+                for member in page.members {
+                    let node = NodeId::new(hex::decode(member.node)?.try_into().unwrap())?;
+                    ensure!(roster
+                        .get(&node)
+                        .is_some_and(|p| p.service_only == member.service_only
+                            && p.generation.get() == member.generation
+                            && p.epoch == member.epoch));
+                }
+            }
+            eprintln!("converged: {expected} owners in {elapsed} ms across {count} partitions");
+            super::tests::failures(observers);
+            return Ok(());
+        }
+        ensure!(elapsed < 180_000, "partition convergence timeout");
+        asyncrt::sleep(Duration::from_secs(5)).await;
+    }
+}

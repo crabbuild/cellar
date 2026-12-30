@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import copy
 from concurrent.futures import Future
@@ -165,8 +165,8 @@ class ScaleInTests(unittest.TestCase):
             self.assertEqual(report['management_failures'], [503])
 
     def test_isolated_profiles_only(self):
-        self.assertEqual(lab_profile('colima-cellar-si647f'), 'cellar-si647f')
-        for context in ('default', 'colima', 'colima-cellar-si../', 'desktop-linux'):
+        self.assertEqual(lab_profile('colima-cellule-si647f'), 'cellule-si647f')
+        for context in ('default', 'colima', 'colima-cellule-si../', 'desktop-linux'):
             with self.assertRaises(ValueError):
                 lab_profile(context)
 
@@ -192,8 +192,8 @@ class ScaleInTests(unittest.TestCase):
         info = {'Id': 'cid', 'RestartCount': 0, 'HostConfig': {'RestartPolicy': {'Name': 'no'}},
                 'State': {'Status': 'exited', 'ExitCode': 0, 'OOMKilled': False, 'Running': False,
                           'FinishedAt': 'finished', 'Error': ''},
-                'Config': {'Labels': {'io.cellar.fleet.lab': 'run', 'io.cellar.fleet.node': node_id(1),
-                                      'io.cellar.fleet.catalog': 'cat', 'io.cellar.fleet.boot-mode': 'single-use'}}}
+                'Config': {'Labels': {'io.cellule.fleet.lab': 'run', 'io.cellule.fleet.node': node_id(1),
+                                      'io.cellule.fleet.catalog': 'cat', 'io.cellule.fleet.boot-mode': 'single-use'}}}
         run.docker.return_value = json.dumps([info])
         self.assertEqual(confirm_exit(run, 1, time.monotonic() + 1)['container'], 'cid')
         for change in ({'Id': 'new'}, {'RestartCount': 1}, {'State': {**info['State'], 'ExitCode': 1}},

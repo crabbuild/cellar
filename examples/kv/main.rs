@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use crate::support;
 use anyhow::Result;
-use cellar::sdk::{
+use cellule::sdk::{
     kv::{ListOptions, PutOptions, ReadType, ReadValue},
     Context, Output, Request,
 };
@@ -66,7 +66,7 @@ pub async fn fetch(context: &Context, request: Request) -> Result<Output> {
         }
         _ => match namespace.get(context, key, ReadType::Bytes).await? {
             Some(ReadValue::Bytes(bytes)) => Ok(Output::Http(
-                cellar::sdk::http::Response::new(200, bytes, Vec::new()).into_http(context)?,
+                cellule::sdk::http::Response::new(200, bytes, Vec::new()).into_http(context)?,
             )),
             _ => support::text(context, 404, "missing key"),
         },

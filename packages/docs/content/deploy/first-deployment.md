@@ -9,7 +9,7 @@ Start with the counter and a test store. Keep the current executable and its con
 Follow the [quickstart](../../../../docs/02-quickstart.md) to verify the application locally. Build on the target architecture or select a supported target explicitly. Verify the project's build profile before a release. The counter selects a development profile.
 
 ```sh
-cargo run -p cellar-main --bin cellar --locked -- build examples/native-counter/project.json --output counter-package
+cargo run -p cellule --bin cellule --locked -- build examples/native-counter/project.json --output counter-package
 ```
 
 Inspect the manifest, target and executable digest. Record the source revision and dependencies. For language runtimes, capture the verified environment too.
@@ -19,8 +19,8 @@ Inspect the manifest, target and executable digest. Record the source revision a
 Use a staging bucket with a dedicated credential provider. With the CLI installed and the staging values supplied, publish, then install to a fresh executable path.
 
 ```sh
-cellar deploy counter-package --bucket "$STAGING_BUCKET" --region "$STAGING_REGION"
-cellar install counter-package --bucket "$STAGING_BUCKET" --region "$STAGING_REGION" --output ./counter-v1
+cellule deploy counter-package --bucket "$STAGING_BUCKET" --region "$STAGING_REGION"
+cellule install counter-package --bucket "$STAGING_BUCKET" --region "$STAGING_REGION" --output ./counter-v1
 ./counter-v1 --help
 ```
 
@@ -69,7 +69,7 @@ python3 - <<'PY'
 import json
 from pathlib import Path
 
-path = Path(".cellar/fleet-example/results.json")
+path = Path(".cellule/fleet-example/results.json")
 run = json.loads(path.read_text())
 assert run["completed"], "harness did not finish"
 assert not run["failures"], run["failures"]

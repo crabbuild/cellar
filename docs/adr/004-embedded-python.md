@@ -1,8 +1,8 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # ADR 004: Embed trusted Python above the native SDK
 
-Status: Accepted · Recorded 2026-10-20 · [Design](../design/language-runtimes.md) · [Guide](../../crates/cellar-python/README.md) · [Code](../../crates/cellar-python/runtime/mod.rs)
+Status: Accepted · Recorded 2026-10-20 · [Design](../design/language-runtimes.md) · [Guide](../../crates/cellule-python/README.md) · [Code](../../crates/cellule-python/runtime/mod.rs)
 
 ## Context
 
@@ -25,7 +25,7 @@ flowchart LR
     inv --> sdk["Native SDK and SQLite"]
 ```
 
-- Run one CPython 3.14 interpreter in the optional `cellar-python` crate, on the main
+- Run one CPython 3.14 interpreter in the optional `cellule-python` crate, on the main
   thread. Start it before the host, and never restart it.
 - Pass copied values between Rust and Python, never handles. The Rust invocation that
   admitted an event executes its SDK calls.
@@ -46,7 +46,7 @@ flowchart LR
   the node.
 - A change to the source, a package or the runtime is a new executable and a new process.
 - Each threading build needs its own host, wheels and environment.
-- Whatever a library does by itself, such as an HTTP call, is outside Cellar's
+- Whatever a library does by itself, such as an HTTP call, is outside Cellule's
   transactions and proof.
 
 ## Alternatives

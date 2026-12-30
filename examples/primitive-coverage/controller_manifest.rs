@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! The private client manifest for the external Docker fixture.
 
-use cellar::sdk::containers::{BackendIdentity, ExecutionControllerLimits};
-use cellar_container::controller::{docker::DockerOptions, remote::RemoteOptions};
+use cellule::sdk::containers::{BackendIdentity, ExecutionControllerLimits};
+use cellule_container::controller::{docker::DockerOptions, remote::RemoteOptions};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 

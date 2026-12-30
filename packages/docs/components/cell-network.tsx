@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 import {
   AlarmClock,
   Braces,
@@ -90,7 +90,7 @@ const families = [
 ] as const;
 
 // Each plate uses the same projected surface. The white plates form both
-// the individual cells and the lower layers of the Cellar stack.
+// the individual cells and the lower layers of the Cellule stack.
 const face =
   "M-101 -11 -20 -55 Q0 -65 20 -55 L101 -11 Q123 0 101 11 L20 55 Q0 65 -20 55 L-101 11 Q-123 0 -101 -11Z";
 const edge =
@@ -206,7 +206,7 @@ function Stack() {
         fill="none"
       />
       <g transform="matrix(2.55 0 0 1.48 -61 -35)" color="white">
-        <use href="/cellar.svg#cellar-mark" width="48" height="48" />
+        <use href="/cellule.svg#cellule-mark" width="48" height="48" />
       </g>
       <g strokeLinecap="round" strokeWidth="3.5" stroke="#9adfff">
         <path d="M-76 39l14 7.6" />
@@ -268,7 +268,7 @@ export function CellNetwork() {
   return (
     <nav
       className="network"
-      aria-label="Explore Cellar architecture"
+      aria-label="Explore Cellule architecture"
       data-visual="architecture"
     >
       <a

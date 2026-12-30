@@ -1,24 +1,24 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Compiled host: Python source participates in the native executable digest.
 use anyhow::{ensure, Result};
-use cellar::sdk::Host;
-use cellar_python::{Environment, EventKind, Options, PythonRuntime, Source};
+use cellule::sdk::Host;
+use cellule_python::{Environment, EventKind, Options, PythonRuntime, Source};
 
-const APPLICATION_VERSION: &str = match option_env!("CELLAR_APPLICATION_VERSION") {
+const APPLICATION_VERSION: &str = match option_env!("CELLULE_APPLICATION_VERSION") {
     Some(version) => version,
     None => "v1",
 };
 
 fn main() -> Result<()> {
     let mut options = Options::default();
-    if let Some(paths) = std::env::var_os("CELLAR_PYTHON_SITE_PACKAGES") {
+    if let Some(paths) = std::env::var_os("CELLULE_PYTHON_SITE_PACKAGES") {
         options.module_paths = std::env::split_paths(&paths).collect();
     }
     let mut environment = vec![("PYDANTIC_AI_NO_BANNER".to_owned(), "1".to_owned())];
     for name in [
-        "CELLAR_AGENT_MODEL",
-        "CELLAR_SUPERVISOR_INSTANCE",
+        "CELLULE_AGENT_MODEL",
+        "CELLULE_SUPERVISOR_INSTANCE",
         "OPENAI_API_KEY",
     ] {
         if let Ok(value) = std::env::var(name) {
@@ -27,13 +27,13 @@ fn main() -> Result<()> {
     }
     let live = environment
         .iter()
-        .any(|(key, value)| key == "CELLAR_AGENT_MODEL" && value != "demo");
+        .any(|(key, value)| key == "CELLULE_AGENT_MODEL" && value != "demo");
     ensure!(
         !live
             || environment
                 .iter()
                 .any(|(key, value)| key == "OPENAI_API_KEY" && !value.is_empty()),
-        "OPENAI_API_KEY is required when CELLAR_AGENT_MODEL selects a live model"
+        "OPENAI_API_KEY is required when CELLULE_AGENT_MODEL selects a live model"
     );
     options.environment = Environment::new(environment)?;
     // SAFETY: main owns CPython initialization; no Python APIs or threads exist
@@ -44,7 +44,7 @@ fn main() -> Result<()> {
             Source::new(include_str!("app.py"), "app.py")
                 .events([EventKind::Fetch])
                 .cell_events("DurableAgent", [EventKind::Fetch, EventKind::Alarm])
-                .filesystem("DurableAgent", cellar::sdk::filesystem::Policy::default())?
+                .filesystem("DurableAgent", cellule::sdk::filesystem::Policy::default())?
                 .require_distribution("annotated-types", "0.8.0")
                 .require_distribution("anyio", "4.15.1")
                 .require_distribution("certifi", "2026.10.19")
@@ -74,9 +74,9 @@ fn main() -> Result<()> {
             |application, stop| {
                 let monitor = stop.clone();
                 let mut host = Host::fleet();
-                if let Some(inventory) = cellar_python::verified_inventory_sha256() {
+                if let Some(inventory) = cellule_python::verified_inventory_sha256() {
                     host = host.runtime_inventory(
-                        cellar::protocol::FEATURE_EMBEDDED_PYTHON_V1,
+                        cellule::protocol::FEATURE_EMBEDDED_PYTHON_V1,
                         inventory,
                     )?;
                 }
@@ -90,18 +90,18 @@ fn main() -> Result<()> {
         )
     };
     if matches!(
-        std::env::var("CELLAR_SHUTDOWN_REPORT_JSON").as_deref(),
+        std::env::var("CELLULE_SHUTDOWN_REPORT_JSON").as_deref(),
         Ok("1" | "true")
     ) {
         let report = result.as_ref().ok().or_else(|| {
             result
                 .as_ref()
                 .err()?
-                .downcast_ref::<cellar_python::Incomplete>()
+                .downcast_ref::<cellule_python::Incomplete>()
                 .map(|failure| &failure.report)
         });
         if let Some(report) = report {
-            cellar::cli_output::Output::new(cellar::cli_output::Format::Json).line(
+            cellule::cli_output::Output::new(cellule::cli_output::Format::Json).line(
                 format_args!(
                     "{}",
                     serde_json::json!({"event":"embedded_python_shutdown", "report":report})

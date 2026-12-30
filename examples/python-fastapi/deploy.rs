@@ -1,10 +1,10 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Publish and restore a private FastAPI package, then test its installed host.
 //! All filesystem/process work belongs to this disposable caller, not a node.
 #![allow(clippy::disallowed_methods)]
 use anyhow::{ensure, Context as _, Result};
-use cellar::{
+use cellule::{
     bucket::Bucket,
     native_deploy::{current_target, Package},
 };
@@ -57,7 +57,7 @@ impl Drop for Original {
             // temporary directory destructor erase the only original copy.
             if let Some(holder) = self.holder.take() {
                 let path = holder.keep();
-                let _ = cellar::cli_output::Output::new(cellar::cli_output::Format::Text).line(
+                let _ = cellule::cli_output::Output::new(cellule::cli_output::Format::Text).line(
                     format_args!(
                         "Qualification cleanup requires restoring original tree from {}",
                         path.display()
@@ -116,7 +116,7 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        cellar::asyncrt::set_host_handle(tokio::runtime::Handle::current());
+        cellule::asyncrt::set_host_handle(tokio::runtime::Handle::current());
         let store = work.path().join("bucket.sqlite");
         let bucket = Bucket::open_dev(&store)?;
         data.publish_staged(&bucket, &package).await?;
@@ -163,7 +163,7 @@ fn main() -> Result<()> {
             (Ok(()), Ok(())) => Ok(()),
         }
     })?;
-    cellar::cli_output::Output::new(cellar::cli_output::Format::Text).line(format_args!(
+    cellule::cli_output::Output::new(cellule::cli_output::Format::Text).line(format_args!(
         "PASS FastAPI deployment: bucket publication, original runtime removed, archive restored, installed HTTP, receipts, restart and combined drain"))?;
     Ok(())
 }

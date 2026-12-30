@@ -1,8 +1,8 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
-# Cellar overview
+# Cellule overview
 
-Cellar runs each business object, such as an account, a cart or a room, as a *cell*:
+Cellule runs each business object, such as an account, a cart or a room, as a *cell*:
 your Rust code together with its own SQLite database, owned by one node at a time.
 
 ![A namespace routes business names to separate cells, each with its own SQLite state.](../diagram/cells.svg)
@@ -23,7 +23,7 @@ place:
 ## What a cell looks like
 
 ```rust
-use cellar::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
+use cellule::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
 use std::sync::Arc;
 
 struct Counter;
@@ -56,7 +56,7 @@ let response = counter.fetch(&context, request).await?;
 
 The [quickstart](02-quickstart.md) runs this application.
 
-## What Cellar provides
+## What Cellule provides
 
 | For | You get | Guide |
 | --- | --- | --- |
@@ -67,7 +67,7 @@ The [quickstart](02-quickstart.md) runs this application.
 | Live connections | Streamed responses, server-sent events and WebSockets | [Streaming and WebSockets](27-streaming-and-websockets.md) |
 | Outside systems | HTTP, Blob objects, sockets and containers | [Integrations](09-integrations.md) |
 | Other languages | Python, JavaScript and TypeScript handlers, through optional adapters | [Language runtimes](design/language-runtimes.md) |
-| Hosting | Cellar's HTTP server, your Axum server, or a node inside your process | [Embedding](10-embedding.md) |
+| Hosting | Cellule's HTTP server, your Axum server, or a node inside your process | [Embedding](10-embedding.md) |
 | Operations | Health checks, metrics, draining, recovery, a CLI and a console | [Operations](17-operations.md) |
 
 ## Choose how writes become durable
@@ -85,7 +85,7 @@ only copy on its own disk, which suits local development and tests.
 
 ## Decide whether it fits
 
-| Cellar fits when | Look elsewhere when |
+| Cellule fits when | Look elsewhere when |
 | --- | --- |
 | Most changes touch one object, such as an account, a device or an agent | One transaction must change many objects at once |
 | Objects are independent, so they can spread over nodes | One object receives most of the traffic |
@@ -94,17 +94,17 @@ only copy on its own disk, which suits local development and tests.
 
 ## What stays your job
 
-- **Access control.** Cellar finds a cell by name. It does not decide who may call
+- **Access control.** Cellule finds a cell by name. It does not decide who may call
   it. See [security and tenancy](14-security-tenancy.md).
 - **Safe retries.** A lost reply does not say whether the write happened. Give each
   command an [ID and a receipt](07-routing-rpc.md#retry-after-a-lost-reply).
 - **Consistency across cells.** No transaction spans two cells. Use calls, events or
   workflows, as [cell modeling](04-cell-modeling.md#coordinate-across-cells) shows.
-- **Trust.** Cells run inside the node's process with its permissions. Cellar's
+- **Trust.** Cells run inside the node's process with its permissions. Cellule's
   resource limits are not a sandbox, so run untrusted code in a separate
   [container or sandbox](design/containers.md).
 
-Cellar is pre-1.0. A release may change configuration and stored formats without a
+Cellule is pre-1.0. A release may change configuration and stored formats without a
 migration path. Check [production readiness](21-production-readiness.md) before you
 depend on it.
 

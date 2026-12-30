@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { build } from "esbuild";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -38,17 +38,17 @@ for (const [fixture, platform] of [
       write: false,
       format,
       platform,
-      globalName: format === "iife" ? "CellarApp" : undefined,
+      globalName: format === "iife" ? "CelluleApp" : undefined,
       target: "es2023",
       metafile: true,
       plugins: [
         {
-          name: "cellar-cloudflare-profile",
+          name: "cellule-cloudflare-profile",
           setup(builder) {
             builder.onResolve({ filter: /^cloudflare:workers$/ }, () => ({
               path: resolve(
                 root,
-                "../../../packages/cellar-cloudflare/workers.js",
+                "../../../packages/cellule-cloudflare/workers.js",
               ),
             }));
           },

@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Compile in the standalone WasmKernel checkout for live snapshot exchange.
 use serde_json::json;
@@ -10,7 +10,7 @@ use wasmkernel::{
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args_os().skip(1);
     let kernel = PathBuf::from(args.next().ok_or("missing kernel")?);
-    let before = PathBuf::from(args.next().ok_or("missing Cellar checkpoint")?);
+    let before = PathBuf::from(args.next().ok_or("missing Cellule checkpoint")?);
     let after = PathBuf::from(args.next().ok_or("missing output path")?);
     let prepared = match args.next() {
         None => false,

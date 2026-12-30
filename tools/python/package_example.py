@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Build a compiled Python example with a verified, offline-restorable environment."""
 import argparse
@@ -40,7 +40,7 @@ def package(example, binary):
     if output.exists() or output.is_relative_to(prefix):
         parser.error("--output must be a new path outside --prefix")
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
-    env.pop("CELLAR_PYTHON_INVENTORY", None)
+    env.pop("CELLULE_PYTHON_INVENTORY", None)
     target = target_directory(env)
     prefix.mkdir()
 
@@ -54,12 +54,12 @@ def package(example, binary):
         ["uv", "python", "find", "--managed-python", args.runtime],
         env=dict(env, UV_PYTHON_INSTALL_DIR=str(prefix / "runtime")), text=True).strip()
     env["PYO3_PYTHON"] = python
-    env["CELLAR_PYTHON_SITE_PACKAGES"] = str(prefix / "site")
+    env["CELLULE_PYTHON_SITE_PACKAGES"] = str(prefix / "site")
     run(python, "-I", "-B", "-m", "pip", "download", "--require-hashes", "--only-binary", ":all:",
         "-r", example / "requirements.lock", "--dest", prefix / "wheels")
     run(python, "-I", "-B", "-m", "pip", "install", "--no-index", "--require-hashes", "--only-binary", ":all:",
         "--find-links", prefix / "wheels", "--target", prefix / "site", "-r", example / "requirements.lock")
-    run("cargo", "build", "-p", "cellar-python", "--bin", binary, "--features", "embed", "--locked",
+    run("cargo", "build", "-p", "cellule-python", "--bin", binary, "--features", "embed", "--locked",
         "--profile", args.profile)
     host = target / ("debug" if args.profile == "dev" else args.profile) / binary
     inventory, archive, project = (prefix / name for name in ("inventory.json", "environment.tar.gz", "project.json"))
@@ -73,7 +73,7 @@ def package(example, binary):
     run(python, tool, "bundle", inventory, "--prefix", prefix, "--output", archive)
     run(python, tool, "project", example / "project.json", "--inventory", inventory,
         "--archive", archive, "--version", args.version, "--profile", args.profile, "--output", project)
-    run("cargo", "build", "-p", "cellar-main", "--bin", "cellar", "--locked")
-    run(target / "debug/cellar", "build", project, "--output", output)
+    run("cargo", "build", "-p", "cellule", "--bin", "cellule", "--locked")
+    run(target / "debug/cellule", "build", project, "--output", output)
     run(python, tool, "verify", inventory)
     print(f"Built {output}; install with --python-root {prefix}", flush=True)

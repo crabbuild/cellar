@@ -1,11 +1,11 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Native routing for the same Python fleet cell and original invocation scope.
 use anyhow::{ensure, Result};
-use cellar::sdk::{
+use cellule::sdk::{
     http::Url, Application, Cell, CellIdentity, Context, HandlerFuture, Invocation, Output,
 };
-use cellar_python::PythonApplication;
+use cellule_python::PythonApplication;
 use std::sync::Arc;
 
 pub(super) struct EntityGateway {
@@ -18,7 +18,7 @@ impl EntityGateway {
     }
 }
 
-fn binding(options: &cellar::engine_api::WorkerConfigOptions) -> Result<()> {
+fn binding(options: &cellule::engine_api::WorkerConfigOptions) -> Result<()> {
     ensure!(
         options
             .bindings
@@ -32,13 +32,13 @@ fn binding(options: &cellar::engine_api::WorkerConfigOptions) -> Result<()> {
 impl Application for EntityGateway {
     fn validate_configuration(
         &self,
-        options: &cellar::engine_api::WorkerConfigOptions,
+        options: &cellule::engine_api::WorkerConfigOptions,
     ) -> Result<()> {
         self.python.validate_configuration(options)?;
         binding(options)
     }
 
-    fn validate_deployment(&self, deployment: &cellar::fleet::LoadedDeployment) -> Result<()> {
+    fn validate_deployment(&self, deployment: &cellule::fleet::LoadedDeployment) -> Result<()> {
         self.python.validate_deployment(deployment)?;
         binding(&deployment.options)
     }

@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 // Exercises run in a checkout. Each one pairs a success case with a failure or boundary.
 type Exercise = {
   project?: string;
@@ -20,13 +20,13 @@ const post = (path: string, body?: string) =>
 const put = (path: string, data: string) =>
   "curl -sS -i -X PUT --data-binary '" + data + "' " + url + path;
 const calls = (...lines: string[]) => lines.join("\n");
-const test = (name: string, pkg = "cellar-main") =>
+const test = (name: string, pkg = "cellule") =>
   "cargo nextest run --locked -p " +
   pkg +
   " --test " +
   name +
   " --test-threads=1";
-const native = "cargo run --locked -p cellar-main --bin ";
+const native = "cargo run --locked -p cellule --bin ";
 const tenantPost = (delta: number) =>
   post(
     "/tenants/acme/accounts/main",
@@ -39,7 +39,7 @@ const aliases = calls(
 );
 const streamStart =
   native +
-  "cellar-example-streams -- examples/.cellar/streams-walkthrough 9876";
+  "cellule-example-streams -- examples/.cellule/streams-walkthrough 9876";
 const confirm = post("/orders/a?amount_cents=1200");
 const facet = calls(
   post("/facets/demo"),
@@ -74,7 +74,7 @@ export const exercises: Record<string, Exercise> = {
   },
   consensus: {
     command:
-      'cargo build --locked -p cellar-main --bin cellar-raft-counter\nwork=$(mktemp -d)\npython3 examples/raft-counter/smoke.py target/debug/cellar-raft-counter "$work/drill"',
+      'cargo build --locked -p cellule --bin cellule-raft-counter\nwork=$(mktemp -d)\npython3 examples/raft-counter/smoke.py target/debug/cellule-raft-counter "$work/drill"',
     prerequisite:
       "The process drill needs Python 3 and free loopback ports 9901–9903 and 9911–9913. Use the project toolchain and run from the checkout root. The new directory retains test disks and a local bearer token.",
     design:
@@ -118,7 +118,7 @@ export const exercises: Record<string, Exercise> = {
   limits: {
     command:
       native +
-      "cellar-example-embedded -- examples/.cellar/embedded-walkthrough",
+      "cellule-example-embedded -- examples/.cellule/embedded-walkthrough",
     requests: calls(post("/counters/alpha"), get("/counters/alpha")),
     design:
       "Set separate limits for the host and each cell. Bound the time a handler can spend on one invocation.",
@@ -306,7 +306,7 @@ export const exercises: Record<string, Exercise> = {
   workflow: {
     project: "workflow",
     requests: calls(
-      post("/workflows/report1", '{"title":"Cellar report"}'),
+      post("/workflows/report1", '{"title":"Cellule report"}'),
       get("/workflows/report1"),
       get("/blobs/report-report1"),
     ),
@@ -372,7 +372,7 @@ export const exercises: Record<string, Exercise> = {
       "Reject unsupported methods before processing the request. This handler accepts only GET.",
     lines: ["support::method(", "support::method("],
     expect:
-      "GET returns 200 and a JSON greeting with hello set to Cellar and language set to Rust. POST returns 405 and a description of the allowed method.",
+      "GET returns 200 and a JSON greeting with hello set to Cellule and language set to Rust. POST returns 405 and a description of the allowed method.",
     investigate:
       "The /health path also returns the greeting. That proves the stateless handler can run. To check recovery, use a separate named-cell read with a known expected version and verify that the intended instance is serving.",
   },
@@ -460,7 +460,7 @@ export const exercises: Record<string, Exercise> = {
       "Compress the bytes with gzip and verify that decompression restores the original value.",
     lines: ["let compressed =", ");"],
     expect:
-      "The HTTP example produces a pathname of /webapi, the x-example value rust and a SHA-256 digest of the fixed cellar bytes. The query parameter does not alter the pathname. The Codecs example shows a separate compression round trip.",
+      "The HTTP example produces a pathname of /webapi, the x-example value rust and a SHA-256 digest of the fixed cellule bytes. The query parameter does not alter the pathname. The Codecs example shows a separate compression round trip.",
     investigate:
       "If a digest changes, compare the exact byte lengths, encoding, trailing newline and normalization rules on both sides. A decompressor may expand a small input considerably, so apply a decoded size budget as well as an input limit.",
   },
@@ -505,7 +505,7 @@ export const exercises: Record<string, Exercise> = {
       "For a startup timeout, check the engine, image, listening port and readiness report before requesting a new process. For an uncertain execution, inspect the existing job and its recorded result before deciding whether another run is safe.",
   },
   sandbox: {
-    command: test("supervision", "cellar-container"),
+    command: test("supervision", "cellule-container"),
     design:
       "Check the stored provider identity before running maintenance. A stale checkpoint must stop the operation.",
     lines: ["let journal =", ");"],
@@ -540,7 +540,7 @@ export function walkthrough(id: string, source: string) {
   const project = x.project?.includes("/") ? x.project : x.project + "/project";
   const command =
     x.command ??
-    native + "cellar -- dev examples/" + project + ".json --no-watch";
+    native + "cellule -- dev examples/" + project + ".json --no-watch";
   const setup =
     x.prerequisite ??
     (command.startsWith("cargo nextest")

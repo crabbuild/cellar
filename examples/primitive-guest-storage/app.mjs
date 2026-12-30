@@ -1,6 +1,6 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-import { jsonResponse, request, response, streamResponse } from "@cellar/sdk";
+import { jsonResponse, request, response, streamResponse } from "@cellule/sdk";
 
 const CHECKPOINT = "lifecycle-checkpoint";
 const NEIGHBOR = "lifecycle-neighbor";
@@ -19,7 +19,7 @@ const QUEUE_BINDINGS = { one: "QUEUE", two: "QUEUE_NEIGHBOR" };
 /** @type {Record<string, string>} */
 const QUEUE_OWNERS = { "primitive-guest-q0": "one", "primitive-guest-q1": "two" };
 // Keep the original handle to test that retirement revokes its authority.
-/** @type {import("@cellar/sdk").Context["storage"] | undefined} */
+/** @type {import("@cellule/sdk").Context["storage"] | undefined} */
 let parkedStorage;
 /** @type {(() => void) | undefined} */
 let releaseProfile;
@@ -29,7 +29,7 @@ function pathOf(url) {
   return url.replace(/^https?:\/\/[^/]+/, "");
 }
 
-/** @param {import("@cellar/sdk").Json} result */
+/** @param {import("@cellule/sdk").Json} result */
 function sqlRows(result) {
   if (result === null || typeof result !== "object" || Array.isArray(result) || !Array.isArray(result.results))
     throw new TypeError("missing SQL result rows");
@@ -38,8 +38,8 @@ function sqlRows(result) {
 
 /**
  * @param {string} path
- * @param {import("@cellar/sdk").Request} req
- * @param {import("@cellar/sdk").Context} ctx
+ * @param {import("@cellule/sdk").Request} req
+ * @param {import("@cellule/sdk").Context} ctx
  * @param {boolean} [neighbor]
  */
 async function sqlBinding(path, req, ctx, neighbor = false) {
@@ -78,8 +78,8 @@ async function sqlBinding(path, req, ctx, neighbor = false) {
 }
 
 /**
- * @param {import("@cellar/sdk").Snapshot} snapshot
- * @returns {import("@cellar/sdk").Json[]}
+ * @param {import("@cellule/sdk").Snapshot} snapshot
+ * @returns {import("@cellule/sdk").Json[]}
  */
 function queueRecords(snapshot) {
   if (!snapshot.present) return [];
@@ -87,7 +87,7 @@ function queueRecords(snapshot) {
   return snapshot.value;
 }
 
-/** @param {import("@cellar/sdk").Json} batch */
+/** @param {import("@cellule/sdk").Json} batch */
 function deliveryKeys(batch) {
   if (!Array.isArray(batch)) throw new TypeError("invalid Queue delivery batch");
   return batch.map((delivery) => {
@@ -103,8 +103,8 @@ function deliveryKeys(batch) {
  * returns its record and never sends again. Publishes and delivery records
  * use separate keys, so a delivery can record while a publish is in flight.
  * @param {string} path
- * @param {import("@cellar/sdk").Request} req
- * @param {import("@cellar/sdk").Context} ctx
+ * @param {import("@cellule/sdk").Request} req
+ * @param {import("@cellule/sdk").Context} ctx
  */
 async function queueCell(path, req, ctx) {
   const binding = QUEUE_BINDINGS[ctx.identity?.name ?? ""];
@@ -128,7 +128,7 @@ async function queueCell(path, req, ctx) {
   }
   const snapshot = await storage.read(key);
   const recorded = queueRecords(snapshot);
-  /** @type {import("@cellar/sdk").Json} */
+  /** @type {import("@cellule/sdk").Json} */
   let record;
   if (key === QUEUE_PUBLISHED) {
     if (input === null || typeof input !== "object" || Array.isArray(input) ||
@@ -165,7 +165,7 @@ async function queueCell(path, req, ctx) {
 
 /**
  * @param {string} operation
- * @param {import("@cellar/sdk").Context} ctx
+ * @param {import("@cellule/sdk").Context} ctx
  */
 async function lifecycleCell(operation, { storage }) {
   switch (operation) {
@@ -215,7 +215,7 @@ async function lifecycleCell(operation, { storage }) {
   }
 }
 
-/** @param {import("@cellar/sdk").Context} ctx */
+/** @param {import("@cellule/sdk").Context} ctx */
 function alarmIdentity(ctx) {
   const identity = ctx.identity;
   if (!identity || (identity.name !== "one" && identity.name !== "two"))
@@ -228,7 +228,7 @@ function validAlarmAttempt(value) {
   return typeof value === "string" && value.length === 32 && /^[a-f0-9]+$/.test(value);
 }
 
-/** @param {import("@cellar/sdk").Snapshot} snapshot */
+/** @param {import("@cellule/sdk").Snapshot} snapshot */
 function alarmRecord(snapshot) {
   if (!snapshot.present) return null;
   const value = snapshot.value;
@@ -245,8 +245,8 @@ function alarmRecord(snapshot) {
 }
 
 /**
- * @param {import("@cellar/sdk").Request} req
- * @param {import("@cellar/sdk").Context} ctx
+ * @param {import("@cellule/sdk").Request} req
+ * @param {import("@cellule/sdk").Context} ctx
  * @param {string} action
  */
 async function alarmCommand(req, ctx, action) {
@@ -305,8 +305,8 @@ async function alarmCommand(req, ctx, action) {
 }
 
 /**
- * @param {import("@cellar/sdk").Alarm} event
- * @param {import("@cellar/sdk").Context} ctx
+ * @param {import("@cellule/sdk").Alarm} event
+ * @param {import("@cellule/sdk").Context} ctx
  */
 async function completeAlarm(event, ctx) {
   const { scheduled_ms } = event;
@@ -346,7 +346,7 @@ async function completeAlarm(event, ctx) {
   });
 }
 
-/** @param {import("@cellar/sdk").Snapshot} snapshot */
+/** @param {import("@cellule/sdk").Snapshot} snapshot */
 function counterValue(snapshot) {
   if (!snapshot.present) return 0;
   if (typeof snapshot.value !== "number" || !Number.isSafeInteger(snapshot.value))
@@ -354,7 +354,7 @@ function counterValue(snapshot) {
   return snapshot.value;
 }
 
-/** @param {import("@cellar/sdk").Context} ctx */
+/** @param {import("@cellule/sdk").Context} ctx */
 async function writeCount(ctx) {
   const { rows } = await ctx.storage.sql("SELECT COUNT(*) FROM updates");
   const count = rows[0]?.[0];
@@ -363,7 +363,7 @@ async function writeCount(ctx) {
   return count;
 }
 
-/** @param {import("@cellar/sdk").Request} req */
+/** @param {import("@cellule/sdk").Request} req */
 function counterOperation(req) {
   let value;
   try {
@@ -380,8 +380,8 @@ function counterOperation(req) {
 }
 
 /**
- * @param {import("@cellar/sdk").Request} req
- * @param {import("@cellar/sdk").Context} ctx
+ * @param {import("@cellule/sdk").Request} req
+ * @param {import("@cellule/sdk").Context} ctx
  * @param {boolean} streamed
  */
 async function callPeer(req, ctx, streamed) {
@@ -405,7 +405,7 @@ async function callPeer(req, ctx, streamed) {
   return response(new Uint8Array(bytes), { status: result.status, headers: result.headers });
 }
 
-/** @param {import("@cellar/sdk").Json} value @param {boolean} streamed */
+/** @param {import("@cellule/sdk").Json} value @param {boolean} streamed */
 function counterReply(value, streamed) {
   if (!streamed) return jsonResponse(value);
   const body = JSON.stringify(value);
@@ -416,8 +416,8 @@ function counterReply(value, streamed) {
 
 class StorageProbe {
   /**
-   * @param {import("@cellar/sdk").Request} req
-   * @param {import("@cellar/sdk").Context} ctx
+   * @param {import("@cellule/sdk").Request} req
+   * @param {import("@cellule/sdk").Context} ctx
    */
   async fetch(req, ctx) {
     const path = pathOf(req.url);
@@ -472,7 +472,7 @@ class StorageProbe {
     return counterReply(result, streamed);
   }
 
-  /** @param {import("@cellar/sdk").Alarm} event @param {import("@cellar/sdk").Context} ctx */
+  /** @param {import("@cellule/sdk").Alarm} event @param {import("@cellule/sdk").Context} ctx */
   async alarm(event, ctx) {
     await completeAlarm(event, ctx);
   }
@@ -484,8 +484,8 @@ export const cells = { StorageProbe, StoragePeer: StorageProbe };
  * Record each delivered batch in its queue's cell, then settle it as the
  * publisher asked: per message, or the whole batch on its first and second
  * attempts. A failed record throws before any settlement.
- * @param {import("@cellar/sdk").QueueBatch} batch
- * @param {import("@cellar/sdk").Context} ctx
+ * @param {import("@cellule/sdk").QueueBatch} batch
+ * @param {import("@cellule/sdk").Context} ctx
  */
 export async function queue(batch, ctx) {
   const owner = QUEUE_OWNERS[batch.queue];
@@ -515,8 +515,8 @@ export async function queue(batch, ctx) {
 }
 
 /**
- * @param {import("@cellar/sdk").Request} req
- * @param {import("@cellar/sdk").Context} ctx
+ * @param {import("@cellule/sdk").Request} req
+ * @param {import("@cellule/sdk").Context} ctx
  */
 async function minorityProbe(req, ctx) {
   if (req.method !== "GET" && req.method !== "POST")
@@ -541,8 +541,8 @@ async function minorityProbe(req, ctx) {
 }
 
 /**
- * @param {import("@cellar/sdk").Request} req
- * @param {import("@cellar/sdk").Context} ctx
+ * @param {import("@cellule/sdk").Request} req
+ * @param {import("@cellule/sdk").Context} ctx
  */
 export async function fetch(req, ctx) {
   const path = pathOf(req.url);
@@ -604,8 +604,8 @@ export async function fetch(req, ctx) {
 }
 
 /**
- * @param {import("@cellar/sdk").Request} req
- * @param {import("@cellar/sdk").Context} ctx
+ * @param {import("@cellule/sdk").Request} req
+ * @param {import("@cellule/sdk").Context} ctx
  * @param {string} binding
  * @param {string} name
  * @param {string} path

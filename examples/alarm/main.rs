@@ -1,7 +1,7 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use crate::support;
-use cellar::sdk::{Cell, Context, HandlerFuture, Invocation, Output};
+use cellule::sdk::{Cell, Context, HandlerFuture, Invocation, Output};
 use std::sync::Arc;
 
 pub struct Alarm;

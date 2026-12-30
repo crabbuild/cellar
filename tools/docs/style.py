@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-"""Reject text walls and work records in Cellar's documentation.
+"""Reject text walls and work records in Cellule's documentation.
 
 Pass files to check a draft, or nothing to check every document. The limits and
 the reasons for them are in docs/25-documentation-maintenance.md.
@@ -21,7 +21,7 @@ DESIGN_LINES, OTHER_LINES = 250, 450
 STATUSES = {'Implemented', 'Experimental', 'Proposed'}
 MERMAID = ('sequenceDiagram', 'stateDiagram-v2', 'flowchart')
 PARTICIPANTS = 6
-SKIPPED_FOLDERS = {'node_modules', 'target', 'vendor', '.cellar', '.venv', '.git', 'dist', '__pycache__'}
+SKIPPED_FOLDERS = {'node_modules', 'target', 'vendor', '.cellule', '.venv', '.git', 'dist', '__pycache__'}
 # Generated from README.md, or fixed by a third party.
 SKIPPED_NAMES = {'README.crates.io.md', 'THIRD_PARTY_LICENSES.md'}
 RECORD_NAME = re.compile(

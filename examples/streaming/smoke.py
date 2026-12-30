@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Run each example over real HTTP/WebSockets, then check storage after restart."""
 
@@ -27,22 +27,22 @@ BACKENDS = {
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cellar", type=Path, required=True)
+    parser.add_argument("--cellule", type=Path, required=True)
     parser.add_argument("--backend", choices=BACKENDS, action="append", required=True)
     args = parser.parse_args()
 
     for backend in args.backend:
-        with tempfile.TemporaryDirectory(prefix=f"cellar-streaming-{backend}-") as temporary:
+        with tempfile.TemporaryDirectory(prefix=f"cellule-streaming-{backend}-") as temporary:
             root = Path(temporary)
             project = private_project(EXAMPLE / f"project-{BACKENDS[backend]}.json", root)
             environment = {}
 
             if backend.startswith("node-"):
                 entry = "app.js" if backend == "node-js" else "dist/app.js"
-                environment["CELLAR_NODE_ENTRY"] = str(EXAMPLE / entry)
+                environment["CELLULE_NODE_ENTRY"] = str(EXAMPLE / entry)
 
             for expected in (2, 4):
-                host = Host(args.cellar.resolve(), project, root, environment)
+                host = Host(args.cellule.resolve(), project, root, environment)
                 try:
                     origin = host.ready()
                     # On the second boot this value must be recovered from storage.

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Development platform for the CG-13 drivers: native processes on loopback.
 
-Voters and operators run the locally built cellar-perf-cell-group, against the
+Voters and operators run the locally built cellule-perf-cell-group, against the
 native `rustfs` server. This checks the scenario flow and the evidence shape
 only. It measures sampled process RSS, not cgroup peaks, and erases
 directories rather than containers, so its output is never campaign evidence.
@@ -80,9 +80,9 @@ class NativePlatform:
 
     def spawn(self, name, action, volume, config, step):
         directory = self.stage(name, config, step)
-        env = {**os.environ, 'CELLAR_GROUP_ACTION': action, 'CELLAR_GROUP_CONFIG': str(directory / 'config.json'),
-               'CELLAR_CG13_STEP': str(directory / 'step.json'),
-               'CELLAR_GROUP_DATA': str(self.root / 'volumes' / volume)}
+        env = {**os.environ, 'CELLULE_GROUP_ACTION': action, 'CELLULE_GROUP_CONFIG': str(directory / 'config.json'),
+               'CELLULE_CG13_STEP': str(directory / 'step.json'),
+               'CELLULE_GROUP_DATA': str(self.root / 'volumes' / volume)}
         log = open(self.root / f'{name}.log', 'a')
         return subprocess.Popen([str(self.binary)], env=env, stdout=log, stderr=subprocess.STDOUT)
 
@@ -174,7 +174,7 @@ class NativePlatform:
                 'endpoint': f'http://127.0.0.1:{api}'}
 
     def tls_paths(self, row):
-        fixtures = ROOT / 'crates/cellar/transport/tcp/fixtures'
+        fixtures = ROOT / 'crates/cellule/transport/tcp/fixtures'
         return {name: str(fixtures / file) for name, file in
                 (('ca', 'ca.der'), ('certificate', 'server.der'), ('key', 'key.der'))}
 
@@ -182,8 +182,8 @@ class NativePlatform:
         directory = self.root / 'config' / name
         directory.mkdir(parents=True, exist_ok=True)
         (directory / 'config.json').write_text(json.dumps(config))
-        env = {**os.environ, 'CELLAR_GROUP_ACTION': action, 'CELLAR_GROUP_CONFIG': str(directory / 'config.json'),
-               'CELLAR_GROUP_DATA': str(self.root / 'volumes' / volume)}
+        env = {**os.environ, 'CELLULE_GROUP_ACTION': action, 'CELLULE_GROUP_CONFIG': str(directory / 'config.json'),
+               'CELLULE_GROUP_DATA': str(self.root / 'volumes' / volume)}
         log = open(self.root / f'{name}.log', 'a')
         return subprocess.Popen([str(self.binary)], env=env, stdout=log, stderr=subprocess.STDOUT)
 
@@ -268,7 +268,7 @@ def development_cohort(scenario, cells, occupancy, seconds, rate, mode):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--binary', type=Path, default=ROOT / 'target/debug/cellar-perf-cell-group')
+    parser.add_argument('--binary', type=Path, default=ROOT / 'target/debug/cellule-perf-cell-group')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--scenario', default='unmanaged-reclaimed')
     parser.add_argument('--mode', choices=['materialized', 'extents'], default='materialized')

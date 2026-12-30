@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Authenticated group controls and origin grants for the managed guest standby.
 
@@ -13,10 +13,10 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use cellar::raft::hosting::{
+use cellule::raft::hosting::{
     CellGroupObservation, LeadershipTransfer, RaftCellsOperator, RaftGroupHandle,
 };
-use cellar::sdk::consensus::{MemberId, NodeIdentity};
+use cellule::sdk::consensus::{MemberId, NodeIdentity};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
@@ -159,7 +159,7 @@ async fn transfer(
     observer
         .domain
         .run(async {
-            let deadline = cellar::asyncrt::instant() + TIMEOUT;
+            let deadline = cellule::asyncrt::instant() + TIMEOUT;
             let observed = observe_group(&observer, &group, local, TIMEOUT).await?;
             if !observed.status.ready
                 || observed.status.leader != Some(observed.replica.member.get())
@@ -178,7 +178,7 @@ async fn transfer(
                         expected_term: observed.status.term,
                         expected_revision: observed.membership_revision,
                     },
-                    deadline.saturating_duration_since(cellar::asyncrt::instant()),
+                    deadline.saturating_duration_since(cellule::asyncrt::instant()),
                 )
                 .await
                 .map_err(|error| {

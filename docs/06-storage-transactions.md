@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Storage, transactions and schema changes
 
@@ -39,7 +39,7 @@ let (columns, rows, _) = storage.sql(
 - Read long results in pages. `SqlLimits` caps the rows and bytes of one result.
 - Skip the transaction for a single read. Even a read-only transaction reserves
   SQLite's writer lock.
-- Leave table names that begin with `__sys_` to Cellar.
+- Leave table names that begin with `__sys_` to Cellule.
 
 ## Change state in one transaction
 
@@ -69,7 +69,7 @@ Use `storage.transaction(&context, callback)` when the callback must await:
 | Dropped future | Not applicable | The transaction still runs |
 | Runs too long | Bounded by the handler budget | Times out and resets the cell's instance |
 
-- Use the `tx` argument inside the callback. Cellar refuses the outer handle
+- Use the `tx` argument inside the callback. Cellule refuses the outer handle
   while the callback runs, and refuses `tx` after it ends.
 - Keep network calls outside. The cell serves nobody else while it waits.
 - Start no asynchronous transaction inside `tx`.
@@ -113,7 +113,7 @@ runs this code, and [routing](07-routing-rpc.md) shows the exchange.
 
 ## Durability and external side effects
 
-A commit is local. Cellar holds the reply until the write is proven durable and
+A commit is local. Cellule holds the reply until the write is proven durable and
 this node still owns the cell.
 
 ![A command commits to SQLite, its write is captured and proven durable, and the output gate releases the result. A failed proof releases no success.](diagrams/write-flow.svg)
@@ -129,8 +129,8 @@ The deployment decides what counts as proof:
 
 | Setting | A write is proven when |
 | --- | --- |
-| `CELLAR_DURABILITY=fleet`, the default | Every follower holds it on disk, or its bucket upload finishes first |
-| `CELLAR_DURABILITY=bucket` | The bucket holds it |
+| `CELLULE_DURABILITY=fleet`, the default | Every follower holds it on disk, or its bucket upload finishes first |
+| `CELLULE_DURABILITY=bucket` | The bucket holds it |
 | A Raft class, at quorum | A majority of its group's voters hold it |
 | A Raft class, at S3 | The quorum and the group's archive hold it |
 
@@ -154,7 +154,7 @@ in the invocation and the exact transaction that acquired it, and returns typed
 errors. Register the class first:
 
 ```rust
-use cellar::sdk::{cell_storage::Capabilities, cell_workflow, filesystem};
+use cellule::sdk::{cell_storage::Capabilities, cell_workflow, filesystem};
 
 let registry = registry
     .cell_storage("Repository", Capabilities {
@@ -202,7 +202,7 @@ let page = context.event_log()?.read(None, 50)?;
 let resume = page.next.as_ref().map(|cursor| cursor.encode());
 ```
 
-- [`Policy`](../crates/cellar/application/event_log.rs) sets how many records the
+- [`Policy`](../crates/cellule/application/event_log.rs) sets how many records the
   log keeps. An append removes the oldest ones past that count.
 - Save `resume` and pass the decoded cursor back later, even after an empty page.
 - `CursorExpired` names the first sequence that remains. Read again without a
@@ -249,7 +249,7 @@ let object = context.blob("BLOBS")?
 
 Run the [KV](../examples/kv/README.md), [SQL](../examples/sql/README.md) and
 [Blob](../examples/blob/README.md) examples. Large uploads have their own
-[Blob guide](../crates/cellar/application/blob/README.md).
+[Blob guide](../crates/cellule/application/blob/README.md).
 
 ## Change a schema
 
@@ -267,7 +267,7 @@ if version < CURRENT_SCHEMA_VERSION {
 }
 ```
 
-For a SQL binding, run `cellar sql migrations apply`. `Database::migrate` does the
+For a SQL binding, run `cellule sql migrations apply`. `Database::migrate` does the
 same from code: it commits the SQL and its migration name together.
 
 During a rolling release, old and new code share the data:
@@ -282,7 +282,7 @@ An old executable cannot undo an incompatible data change. See
 
 ## Keep storage bounded
 
-- Set ceilings with [`CellLimits`](../crates/cellar/application/limits.rs) before
+- Set ceilings with [`CellLimits`](../crates/cellule/application/limits.rs) before
   the host starts. [Configuration](11-configuration.md) explains how.
 - Give receipts, history and pending events a retention rule. A cell's size
   decides how long its [recovery](18-recovery-backup.md) takes.
@@ -293,8 +293,8 @@ An old executable cannot undo an incompatible data change. See
 
 | Concern | Source |
 | --- | --- |
-| Cell state and transactions | [storage](../crates/cellar/application/storage/mod.rs), [transaction.rs](../crates/cellar/application/storage/transaction.rs) |
-| Scoped handles and the event log | [cell_storage.rs](../crates/cellar/application/cell_storage.rs), [event_log.rs](../crates/cellar/application/event_log.rs) |
-| Shared bindings | [kv](../crates/cellar/application/kv/mod.rs), [sql](../crates/cellar/application/sql/mod.rs), [blob](../crates/cellar/application/blob/mod.rs) |
-| Files | [filesystem](../crates/cellar/application/filesystem/README.md) |
-| Write capture | [cellar-ltx](../crates/cellar-ltx/README.md) |
+| Cell state and transactions | [storage](../crates/cellule/application/storage/mod.rs), [transaction.rs](../crates/cellule/application/storage/transaction.rs) |
+| Scoped handles and the event log | [cell_storage.rs](../crates/cellule/application/cell_storage.rs), [event_log.rs](../crates/cellule/application/event_log.rs) |
+| Shared bindings | [kv](../crates/cellule/application/kv/mod.rs), [sql](../crates/cellule/application/sql/mod.rs), [blob](../crates/cellule/application/blob/mod.rs) |
+| Files | [filesystem](../crates/cellule/application/filesystem/README.md) |
+| Write capture | [cellule-ltx](../crates/cellule-ltx/README.md) |

@@ -1,12 +1,12 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Process boundary: the caller owns Tokio, sockets, and shutdown signals.
 #![allow(clippy::disallowed_methods)] // Process-owned server tasks, clock and stop deadline.
 
 use anyhow::{ensure, Result};
 use axum::{routing::get, Router};
-use cellar::sdk::*;
-use cellar_axum::CellarService;
+use cellule::sdk::*;
+use cellule_axum::CelluleService;
 use std::{sync::Arc, time::Duration};
 
 #[tokio::main]
@@ -16,7 +16,7 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|| "127.0.0.1:9876".into());
     let directory = std::env::args()
         .nth(2)
-        .unwrap_or_else(|| ".cellar/axum-counter".into());
+        .unwrap_or_else(|| ".cellule/axum-counter".into());
     let listener = tokio::net::TcpListener::bind(address).await?;
     let public_address = listener.local_addr()?;
     let internal_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -32,7 +32,7 @@ async fn main() -> Result<()> {
             max_outbound_websockets: 16,
             ownership_on_evict: OwnershipOnEvict::Sticky,
             require_node_lease: true,
-            peer_protocol: cellar::peer_auth::PROTOCOL_VERSION,
+            peer_protocol: cellule::peer_auth::PROTOCOL_VERSION,
             operation_deadline_ms: Some(30_000),
             owner_log_recovery_backoff_ms: 50,
             owner_log_recovery_attempts: 3,
@@ -77,15 +77,15 @@ async fn main() -> Result<()> {
             containers: None,
             metrics: None,
         },
-        cellar_axum_counter::graph(),
+        cellule_axum_counter::graph(),
         CompiledApplications::default().register("axum-counter", "v1", || {
-            cellar_axum_counter::definition()?.instantiate()
+            cellule_axum_counter::definition()?.instantiate()
         })?,
     )
     .await?;
     let app = Router::new()
         .route("/outside", get(|| async { "ordinary Axum route" }))
-        .fallback_service(CellarService::new(ingress.clone()));
+        .fallback_service(CelluleService::new(ingress.clone()));
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let mut server = tokio::spawn(async move {
         axum::serve(listener, app)
@@ -94,14 +94,14 @@ async fn main() -> Result<()> {
             })
             .await
     });
-    cellar::note!("Axum counter listening on http://{public_address}");
+    cellule::note!("Axum counter listening on http://{public_address}");
 
     enum End {
         Signal(std::io::Result<()>),
         Node(Result<NodeOutcome>),
         Server(Result<std::io::Result<()>, tokio::task::JoinError>),
     }
-    let end = cellar::asyncrt::select! {
+    let end = cellule::asyncrt::select! {
         result = tokio::signal::ctrl_c() => End::Signal(result),
         result = node.finished() => End::Node(result),
         result = &mut server => End::Server(result),

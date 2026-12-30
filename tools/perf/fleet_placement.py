@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Check protected replacement and exclusion against live local Fleet leases."""
 
@@ -87,7 +87,7 @@ def exercise(lab):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    parser.add_argument("--binary", type=Path, default=Path("target/debug/cellar-perf-fault-cells"))
+    parser.add_argument("--binary", type=Path, default=Path("target/debug/cellule-perf-fault-cells"))
     parser.add_argument("--transport", choices=("http", "stream"), required=True)
     args = parser.parse_args()
     lab = Lab(args.root.resolve(), args.binary.resolve(), "fleet", args.transport)

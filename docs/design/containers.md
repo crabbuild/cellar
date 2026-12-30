@@ -1,10 +1,10 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Containers
 
 Purpose: Let each cell own a container or sandbox through one API, on the provider that the host selects.
 
-Status: **Implemented** · [Usage](../../crates/cellar-container/README.md) · [Example](../../examples/native-container/README.md) · [Code](../../crates/cellar-container/lib.rs)
+Status: **Implemented** · [Usage](../../crates/cellule-container/README.md) · [Example](../../examples/native-container/README.md) · [Code](../../crates/cellule-container/lib.rs)
 
 The local Docker and Podman engine is the default, and it is ready to use. Hosted
 providers, named sandboxes, outbound interception and the fenced controller are
@@ -44,7 +44,7 @@ sequenceDiagram
 ```
 
 A refusal before the provider call proves that nothing happened. After that point, a
-failure means that the outcome is unknown, and Cellar never sends the call again.
+failure means that the outcome is unknown, and Cellule never sends the call again.
 
 ## Life of a container
 
@@ -67,12 +67,12 @@ A container never follows its cell to another node. How it ends depends on where
 | --- | --- | --- |
 | Local engine | The container is destroyed | The restarted node removes its leftovers before it serves requests |
 | Hosted | The new owner takes it over, through the cell's record | `reconcile` settles lost replies, and scheduled cleanup deletes expired sandboxes |
-| [unkernel](../../crates/cellar-container/unkernel.md) | The new owner starts fresh. The old guest expires. | The guest is lost |
+| [unkernel](../../crates/cellule-container/unkernel.md) | The new owner starts fresh. The old guest expires. | The guest is lost |
 | Fenced controller | It keeps running, and the controller refuses the old leader | The controller reopens its saved state |
 
 ## How a lost reply stays safe
 
-A hosted service can create a sandbox and lose the reply. Cellar therefore records its
+A hosted service can create a sandbox and lose the reply. Cellule therefore records its
 intent in the cell first:
 
 ```mermaid
@@ -85,7 +85,7 @@ flowchart LR
     L -->|"Not found"| K["Keep the reservation"]
 ```
 
-An empty search does not prove that the create failed, so Cellar keeps the reservation
+An empty search does not prove that the create failed, so Cellule keeps the reservation
 and refuses a second create. Deletion works the same way: it ends only when the exact
 resource is gone.
 
@@ -114,10 +114,10 @@ let source = source.container_provider(Arc::new(E2b::new(config)));
 | --- | --- |
 | Authority | Only the root cell's current activation controls its container. Facets and stateless handlers are refused. |
 | Order | A call that changes something waits until the cell's earlier writes are durable |
-| Effects | Cellar never repeats a call whose outcome is unknown. Only cleanup may repeat a delete, after it checks the exact resource. |
-| Selection | A missing slot or an unsupported operation fails. Cellar never falls back or emulates. |
+| Effects | Cellule never repeats a call whose outcome is unknown. Only cleanup may repeat a delete, after it checks the exact resource. |
+| Selection | A missing slot or an unsupported operation fails. Cellule never falls back or emulates. |
 | Handles | Processes, sockets and streams close with the event that opened them |
-| Cleanup | Local containers end with ownership. Hosted ones end by schedule, if the host turns on [supervision](../../crates/cellar-container/supervision.md). |
+| Cleanup | Local containers end with ownership. Hosted ones end by schedule, if the host turns on [supervision](../../crates/cellule-container/supervision.md). |
 | Network | The local engine blocks the node, private ranges and other containers. If the fence cannot be installed, nothing starts. |
 
 ## Security boundary
@@ -133,7 +133,7 @@ let source = source.container_provider(Arc::new(E2b::new(config)));
 - Credentials never reach application code, the cell's records or an error message.
 - A local container shares the kernel of its engine's host. Select the `runsc` runtime
   for code that you do not trust.
-- Whoever can reach the Docker socket controls that host. Only the Cellar process needs
+- Whoever can reach the Docker socket controls that host. Only the Cellule process needs
   it.
 
 ## Limits
@@ -142,7 +142,7 @@ let source = source.container_provider(Arc::new(E2b::new(config)));
 - Hosted providers cannot reject a former owner. A call that the service accepted before
   the move can still finish. The host must opt in to this weaker rule.
 - Each provider supports different operations, as the
-  [operation matrix](../../crates/cellar-container/compatibility.md) shows. No provider
+  [operation matrix](../../crates/cellule-container/compatibility.md) shows. No provider
   offers GPUs, attached volumes or Worker isolates.
 - If a hosted service never confirms a create, that slot stays blocked in that cell. No
   command clears it.
@@ -165,13 +165,13 @@ let source = source.container_provider(Arc::new(E2b::new(config)));
 
 | Concern | Source |
 | --- | --- |
-| Typed Rust API and authority checks | [application/containers](../../crates/cellar/application/containers/mod.rs) |
-| Local engine, images, fence and cleanup | [containers](../../crates/cellar/containers/mod.rs) |
-| Provider contract, sessions and limits | [cellar-container](../../crates/cellar-container/lib.rs) |
-| Lifecycle that hosted providers share | [named_remote](../../crates/cellar-container/named_remote/mod.rs) |
-| Saved intent and generations | [container_bindings.rs](../../crates/cellar/application/container_bindings.rs) |
-| Scheduled cleanup | [container_supervision](../../crates/cellar/application/container_supervision/mod.rs) |
-| Named sandboxes | [sandbox_catalog](../../crates/cellar/application/sandbox_catalog/mod.rs) |
-| Fenced controller and Docker backend | [container_controller](../../crates/cellar/application/container_controller/mod.rs), [controller](../../crates/cellar-container/controller/mod.rs) |
-| Outbound interception | [cellar-egress](../../crates/cellar-egress/lib.rs) |
-| Provider, replacement and cleanup tests | [tests](../../crates/cellar-container/tests) |
+| Typed Rust API and authority checks | [application/containers](../../crates/cellule/application/containers/mod.rs) |
+| Local engine, images, fence and cleanup | [containers](../../crates/cellule/containers/mod.rs) |
+| Provider contract, sessions and limits | [cellule-container](../../crates/cellule-container/lib.rs) |
+| Lifecycle that hosted providers share | [named_remote](../../crates/cellule-container/named_remote/mod.rs) |
+| Saved intent and generations | [container_bindings.rs](../../crates/cellule/application/container_bindings.rs) |
+| Scheduled cleanup | [container_supervision](../../crates/cellule/application/container_supervision/mod.rs) |
+| Named sandboxes | [sandbox_catalog](../../crates/cellule/application/sandbox_catalog/mod.rs) |
+| Fenced controller and Docker backend | [container_controller](../../crates/cellule/application/container_controller/mod.rs), [controller](../../crates/cellule-container/controller/mod.rs) |
+| Outbound interception | [cellule-egress](../../crates/cellule-egress/lib.rs) |
+| Provider, replacement and cleanup tests | [tests](../../crates/cellule-container/tests) |

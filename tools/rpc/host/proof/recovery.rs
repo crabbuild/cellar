@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Poll only a fresh read while proof failure asynchronously resets admission.
 use anyhow::{ensure, Context, Result};
@@ -10,9 +10,12 @@ fn transient(status: reqwest::StatusCode, body: &str) -> bool {
     // channel. Its HTTP ingress can therefore use 500 or 503 for the same typed
     // RPC refusal. Arbitrary 5xx errors do not establish transient admission.
     status.is_server_error()
-        && ["Cellar RPC Unavailable (", "Cellar RPC DeadlineExceeded ("]
-            .iter()
-            .any(|message| body.contains(message))
+        && [
+            "Cellule RPC Unavailable (",
+            "Cellule RPC DeadlineExceeded (",
+        ]
+        .iter()
+        .any(|message| body.contains(message))
 }
 
 fn transient_transport(error: &reqwest::Error) -> bool {
@@ -21,10 +24,10 @@ fn transient_transport(error: &reqwest::Error) -> bool {
 
 pub(crate) async fn read(client: &reqwest::Client, url: &str, target: &str) -> Result<Value> {
     // Recovery must not borrow the fenced owner's execution domain.
-    let domain = cellar::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let domain = cellule::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
     let result = domain
         .run(async {
-            cellar::asyncrt::timeout(Duration::from_secs(20), async {
+            cellule::asyncrt::timeout(Duration::from_secs(20), async {
                 loop {
                     // This is a new read observation, never a command retry. A fenced
                     // route can close transport before its typed refusal arrives.
@@ -41,7 +44,7 @@ pub(crate) async fn read(client: &reqwest::Client, url: &str, target: &str) -> R
                     let (status, text) = match response {
                         Ok(observation) => observation,
                         Err(error) if transient_transport(&error) => {
-                            cellar::asyncrt::sleep(Duration::from_millis(20)).await;
+                            cellule::asyncrt::sleep(Duration::from_millis(20)).await;
                             continue;
                         }
                         Err(error) => return Err(error.into()),
@@ -53,7 +56,7 @@ pub(crate) async fn read(client: &reqwest::Client, url: &str, target: &str) -> R
                 transient(status, &text),
                 "recovery read failed outside a transient RPC admission refusal: {status}: {text}"
             );
-                    cellar::asyncrt::sleep(Duration::from_millis(20)).await;
+                    cellule::asyncrt::sleep(Duration::from_millis(20)).await;
                 }
             })
             .await
@@ -80,12 +83,12 @@ mod tests {
         for status in [500, 503] {
             assert!(transient(
                 reqwest::StatusCode::from_u16(status).unwrap(),
-                "Worker failed: Cellar RPC Unavailable (Unknown)"
+                "Worker failed: Cellule RPC Unavailable (Unknown)"
             ));
         }
         assert!(transient(
             reqwest::StatusCode::GATEWAY_TIMEOUT,
-            "Worker failed: Cellar RPC DeadlineExceeded (Unknown)"
+            "Worker failed: Cellule RPC DeadlineExceeded (Unknown)"
         ));
         assert!(!transient(
             reqwest::StatusCode::INTERNAL_SERVER_ERROR,
@@ -93,15 +96,15 @@ mod tests {
         ));
         assert!(!transient(
             reqwest::StatusCode::BAD_REQUEST,
-            "Cellar RPC Unavailable (Unknown)"
+            "Cellule RPC Unavailable (Unknown)"
         ));
         assert!(!transient(
             reqwest::StatusCode::OK,
-            "Cellar RPC Unavailable (Unknown)"
+            "Cellule RPC Unavailable (Unknown)"
         ));
         assert!(!transient(
             reqwest::StatusCode::INTERNAL_SERVER_ERROR,
-            "Cellar RPC InvalidResponse (Unknown)"
+            "Cellule RPC InvalidResponse (Unknown)"
         ));
     }
 }

@@ -1,40 +1,40 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Exercise all six directed language pairs under each JavaScript backend.
 //! Each test process owns CPython and three successive RF3 groups per backend.
 #![recursion_limit = "256"]
 // The standalone driver owns its clock, temporary Node module and test runner
-// outside the Cellar execution domain, as in the other shared group fixtures.
+// outside the Cellule execution domain, as in the other shared group fixtures.
 #![allow(clippy::disallowed_methods)]
 
 #[path = "support/facet_voter.rs"]
 mod facet_voter;
 use facet_voter::{Backend, Config, Parent, Profile};
 
-#[path = "../../../../crates/cellar/tests/support/cell_group_rustfs.rs"]
+#[path = "../../../../crates/cellule/tests/support/cell_group_rustfs.rs"]
 #[allow(dead_code)]
 mod rustfs;
 
-#[path = "../../../../crates/cellar-javascript/tests/support/native.rs"]
+#[path = "../../../../crates/cellule-javascript/tests/support/native.rs"]
 mod native;
-#[path = "../../../../crates/cellar-python/tests/support/shared_cases.rs"]
+#[path = "../../../../crates/cellule-python/tests/support/shared_cases.rs"]
 mod shared_cases;
-#[path = "../../../../crates/cellar-javascript/tests/support/shared_cluster.rs"]
+#[path = "../../../../crates/cellule-javascript/tests/support/shared_cluster.rs"]
 mod shared_cluster;
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::engine_api::{RequestBody, RpcData};
-use cellar::sdk::{
+use cellule::engine_api::{RequestBody, RpcData};
+use cellule::sdk::{
     consensus::{Durability, RaftImageStorage},
     facets::{AbortError, Facet, Startup},
     *,
 };
-use cellar_javascript::{
+use cellule_javascript::{
     EventKind as Js, FacetHandlers, FacetProvider, JavaScriptRuntime, SharedCell,
 };
-use cellar_javascript::{JavaScriptApplication, NodeOptions, NodeRuntime};
-use cellar_python::PythonApplication;
-use cellar_python::{EventKind as Py, PythonRuntime};
+use cellule_javascript::{JavaScriptApplication, NodeOptions, NodeRuntime};
+use cellule_python::PythonApplication;
+use cellule_python::{EventKind as Py, PythonRuntime};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 
@@ -75,7 +75,7 @@ impl Cell for RustLedger {
                         "seed" => {
                             let args = decode(args)?;
                             storage.put_json("n", &args[0])?;
-                            let due = cellar::asyncrt::wall_ms() + 5000;
+                            let due = cellule::asyncrt::wall_ms() + 5000;
                             storage.set_alarm(due)?;
                             let nested =
                                 child(&ctx, "nested", args[1].as_str().context("target")?.into())?;
@@ -349,9 +349,9 @@ fn matrix(
 }
 
 fn javascript(
-    source: cellar_javascript::Source,
+    source: cellule_javascript::Source,
     parent: SharedCell,
-) -> Result<cellar_javascript::Source> {
+) -> Result<cellule_javascript::Source> {
     source
         .events([Js::Fetch])
         .cell_events("Parent", [Js::Fetch])
@@ -366,7 +366,7 @@ fn qualify(real_store: bool, voter: Option<Config>) -> Result<()> {
         schema_digest: [44; 32],
         initializer: String::new(),
     };
-    let python = cellar_python::Source::new(include_str!("mixed_facets.py"), "mixed_facets.py")
+    let python = cellule_python::Source::new(include_str!("mixed_facets.py"), "mixed_facets.py")
         .events([Py::Fetch])
         .cell_events("Parent", [Py::Fetch])
         .cell_events("PyLedger", [Py::Fetch, Py::FacetRpc, Py::Alarm])
@@ -376,12 +376,12 @@ fn qualify(real_store: bool, voter: Option<Config>) -> Result<()> {
     // Its supervisor joins all nodes and the embedded JS runtime before exit.
     let report = unsafe {
         PythonRuntime::run(Default::default(), python, move |py, _| {
-            let options = cellar_javascript::Options {
+            let options = cellule_javascript::Options {
                 turn_timeout: Duration::from_secs(2),
                 ..Default::default()
             };
             let source =
-                cellar_javascript::Source::new(include_str!("mixed_facets.js"), "mixed_facets.js");
+                cellule_javascript::Source::new(include_str!("mixed_facets.js"), "mixed_facets.js");
             if voter
                 .as_ref()
                 .is_none_or(|config| config.backend == Backend::V8)
@@ -409,17 +409,17 @@ fn qualify(real_store: bool, voter: Option<Config>) -> Result<()> {
                 &entry,
                 concat!(
                     include_str!("mixed_facets.js"),
-                    "\nexport default CellarApp;\n"
+                    "\nexport default CelluleApp;\n"
                 ),
             )?;
             let mut node = NodeOptions::new(entry);
-            if let Some(executable) = std::env::var_os("CELLAR_TEST_NODE_EXECUTABLE") {
+            if let Some(executable) = std::env::var_os("CELLULE_TEST_NODE_EXECUTABLE") {
                 node.executable = executable.into();
             }
             NodeRuntime::run(
                 options,
                 node,
-                javascript(cellar_javascript::Source::module(), parent)?,
+                javascript(cellule_javascript::Source::module(), parent)?,
                 |js| {
                     matrix(
                         &py,

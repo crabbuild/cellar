@@ -1,4 +1,9 @@
-import { jsonResponse, request, type Context, type Request } from "@cellar/sdk";
+import {
+  jsonResponse,
+  request,
+  type Context,
+  type Request,
+} from "@cellule/sdk";
 import { z } from "zod";
 import type { Run } from "./durable.js";
 
@@ -13,7 +18,7 @@ const entrySchema = z
   })
   .strict();
 
-// One bounded directory belongs to this loopback workspace. It is a Cellar
+// One bounded directory belongs to this loopback workspace. It is a Cellule
 // cell, so discovery survives loss of both browser storage and worker files.
 export class ConversationDirectory {
   async fetch(req: Request, ctx: Context) {

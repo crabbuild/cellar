@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Trusted, one-shot worker executable for IsolatedWorker.
 #![recursion_limit = "256"]
@@ -14,9 +14,9 @@ mod worker_probe;
 mod worker_os;
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::linux_sandbox::{Command, Outcome, Request};
-use cellar::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
-use cellar_container::{
+use cellule::sdk::linux_sandbox::{Command, Outcome, Request};
+use cellule::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
+use cellule_container::{
     unkernel::{
         Config, Gateway, Image, IsolatedWorker, Job, RuntimeLimits, SandboxManager, Unkernel,
         WorkspaceFenced,
@@ -63,7 +63,8 @@ impl Cell for Probe {
                 .await
                 .unwrap_err();
             ensure!(
-                refused.downcast_ref() == Some(&cellar_container::unkernel::ResourceLimit::CpuTime),
+                refused.downcast_ref()
+                    == Some(&cellule_container::unkernel::ResourceLimit::CpuTime),
                 "{refused:#}"
             );
             let usage = self.3.resource_usage().context("missing CPU accounting")?;
@@ -174,26 +175,26 @@ impl Cell for Probe {
             );
             let revoke = async {
                 while provider.network_stats(&ctx)?.leases == stats.leases {
-                    cellar::asyncrt::sleep(Duration::from_millis(5)).await;
+                    cellule::asyncrt::sleep(Duration::from_millis(5)).await;
                 }
                 ensure!(provider.active_guests() == 1);
                 let denied = provider.run(&ctx, shell("true")).await.unwrap_err();
                 ensure!(
                     denied.downcast_ref()
-                        == Some(&cellar_container::unkernel::ResourceLimit::Guests),
+                        == Some(&cellule_container::unkernel::ResourceLimit::Guests),
                     "{denied:#}"
                 );
                 provider.revoke_gateway(&ctx.identity().context("identity")?.scope)
             };
             let (stopped, revoked) = futures_util::future::join(
                 interrupted,
-                cellar::asyncrt::timeout(Duration::from_secs(45), revoke),
+                cellule::asyncrt::timeout(Duration::from_secs(45), revoke),
             )
             .await;
             revoked??;
             ensure!(stopped
                 .unwrap_err()
-                .downcast_ref::<cellar_container::Cancelled>()
+                .downcast_ref::<cellule_container::Cancelled>()
                 .is_some_and(|e| !e.before_dispatch()));
             ensure!(
                 provider.active_guests() == 0 && provider.network_stats(&ctx)?.active_flows == 0
@@ -293,7 +294,7 @@ async fn probe(
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
-    let scope = cellar::native::cell_id::Namespace::new(
+    let scope = cellule::native::cell_id::Namespace::new(
         CLASS,
         format!("cells:v1:{}:{}:{CLASS}", host::NAME.len(), host::NAME),
     )
@@ -358,9 +359,9 @@ async fn probe(
         }
         Ok::<_, anyhow::Error>(())
     };
-    let domain = cellar::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let domain = cellule::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
     let result = domain
-        .run(cellar::asyncrt::timeout(
+        .run(cellule::asyncrt::timeout(
             Duration::from_secs(seconds * 10 + 20),
             async { tokio::try_join!(host.call("test", "POST", Default::default()), serve) },
         ))
@@ -473,7 +474,7 @@ fn main() -> Result<()> {
     let (cpus, memory, bytes) = IsolatedWorker::read_session(std::io::stdin().lock())?;
     let image = Image::compile_cached_with_cpus(&std::fs::read(kernel)?, &cache, cpus)?;
     let image = if let Some((path, id)) = root {
-        use cellar_container::unkernel::Distro;
+        use cellule_container::unkernel::Distro;
         ensure!(
             path.is_absolute()
                 && (mode != "--confined-session" || path == std::path::Path::new("/root-image"))

@@ -359,14 +359,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "cellar-admin"
-version = "0.4.1"
+name = "cellule-admin"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
- "cellar-logic",
- "cellar-main",
+ "cellule-logic",
+ "cellule",
  "futures-util",
  "getrandom 0.3.4",
  "http",
@@ -383,15 +383,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "cellar-axum"
-version = "0.4.1"
+name = "cellule-axum"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "axum",
  "bytes",
- "cellar-main",
- "cellar-native",
+ "cellule",
+ "cellule-native",
  "fastwebsockets",
  "futures-util",
  "http",
@@ -411,13 +411,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "cellar-axum-counter"
+name = "cellule-axum-counter"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
- "cellar-axum",
- "cellar-main",
+ "cellule-axum",
+ "cellule",
  "reqwest",
  "serde",
  "serde_json",
@@ -427,17 +427,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "cellar-container"
-version = "0.4.1"
+name = "cellule-container"
+version = "0.5.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
  "async-trait",
  "base64 0.22.1",
  "bytes",
- "cellar-egress",
- "cellar-ltx",
- "cellar-main",
+ "cellule-egress",
+ "cellule-ltx",
+ "cellule",
  "chrono",
  "fastwebsockets",
  "flate2",
@@ -454,6 +454,7 @@ dependencies = [
  "nix 0.31.3",
  "object_store",
  "rand 0.8.7",
+ "rayon",
  "rcgen",
  "reqwest",
  "ring",
@@ -480,8 +481,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "cellar-egress"
-version = "0.4.1"
+name = "cellule-egress"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -495,15 +496,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "cellar-guest"
-version = "0.4.1"
+name = "cellule-guest"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bytes",
- "cellar-container",
- "cellar-logic",
- "cellar-main",
+ "cellule-container",
+ "cellule-logic",
+ "cellule",
  "futures-util",
  "reqwest",
  "serde",
@@ -513,20 +514,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "cellar-javascript"
-version = "0.4.1"
+name = "cellule-javascript"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "axum",
  "base64 0.22.1",
  "bytes",
- "cellar-axum",
- "cellar-container",
- "cellar-guest",
- "cellar-logic",
- "cellar-main",
- "cellar-primitive-coverage",
+ "cellule-axum",
+ "cellule-container",
+ "cellule-guest",
+ "cellule-logic",
+ "cellule",
+ "cellule-primitive-coverage",
  "fastwebsockets",
  "futures-util",
  "getrandom 0.3.4",
@@ -550,12 +551,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "cellar-logic"
-version = "0.4.1"
+name = "cellule-logic"
+version = "0.5.0"
 
 [[package]]
-name = "cellar-ltx"
-version = "0.4.1"
+name = "cellule-ltx"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -578,8 +579,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "cellar-main"
-version = "0.4.1"
+name = "cellule"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -587,15 +588,15 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "cc",
- "cellar-admin",
- "cellar-axum",
- "cellar-container",
- "cellar-egress",
- "cellar-logic",
- "cellar-ltx",
- "cellar-native",
- "cellar-raft",
- "cellar-raft-engine",
+ "cellule-admin",
+ "cellule-axum",
+ "cellule-container",
+ "cellule-egress",
+ "cellule-logic",
+ "cellule-ltx",
+ "cellule-native",
+ "cellule-raft",
+ "cellule-raft-engine",
  "chrono",
  "ed25519-dalek",
  "encoding_rs",
@@ -658,8 +659,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "cellar-native"
-version = "0.4.1"
+name = "cellule-native"
+version = "0.5.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -698,17 +699,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "cellar-primitive-coverage"
+name = "cellule-primitive-coverage"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
- "cellar-admin",
- "cellar-axum",
- "cellar-container",
- "cellar-ltx",
- "cellar-main",
- "cellar-native",
+ "cellule-admin",
+ "cellule-axum",
+ "cellule-container",
+ "cellule-ltx",
+ "cellule",
+ "cellule-native",
  "futures-util",
  "hex",
  "object_store",
@@ -727,20 +728,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "cellar-python"
-version = "0.4.1"
+name = "cellule-python"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "axum",
  "base64 0.22.1",
  "bytes",
- "cellar-axum",
- "cellar-container",
- "cellar-guest",
- "cellar-logic",
- "cellar-main",
- "cellar-primitive-coverage",
+ "cellule-axum",
+ "cellule-container",
+ "cellule-guest",
+ "cellule-logic",
+ "cellule",
+ "cellule-primitive-coverage",
  "fastwebsockets",
  "futures-util",
  "http-body-util",
@@ -765,11 +766,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "cellar-raft"
-version = "0.4.1"
+name = "cellule-raft"
+version = "0.5.0"
 dependencies = [
  "bytes",
- "cellar-raft-proto",
+ "cellule-raft-proto",
  "fxhash",
  "getset",
  "protobuf",
@@ -779,8 +780,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "cellar-raft-engine"
-version = "0.4.1"
+name = "cellule-raft-engine"
+version = "0.5.0"
 dependencies = [
  "byteorder",
  "crc32fast",
@@ -810,7 +811,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "cellar-raft-proto"
+name = "cellule-raft-proto"
 version = "0.1.1"
 dependencies = [
  "bytes",
@@ -820,18 +821,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "cellar-recovery-tests"
+name = "cellule-recovery-tests"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "axum",
- "cellar-admin",
- "cellar-axum",
- "cellar-logic",
- "cellar-ltx",
- "cellar-main",
- "cellar-raft",
+ "cellule-admin",
+ "cellule-axum",
+ "cellule-logic",
+ "cellule-ltx",
+ "cellule",
+ "cellule-raft",
  "futures-util",
  "getrandom 0.3.4",
  "hex",
@@ -853,11 +854,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "cellar-rpc-codegen"
+name = "cellule-rpc-codegen"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "cellar-main",
+ "cellule",
  "heck 0.5.0",
  "proc-macro2",
  "prost",
@@ -869,17 +870,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "cellar-rpc-qualification"
+name = "cellule-rpc-qualification"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "axum",
  "bytes",
- "cellar-axum",
- "cellar-javascript",
- "cellar-main",
- "cellar-python",
+ "cellule-axum",
+ "cellule-javascript",
+ "cellule",
+ "cellule-python",
  "futures-util",
  "libc",
  "object_store",
@@ -897,7 +898,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "cellar-xtask"
+name = "cellule-xtask"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -1810,9 +1811,9 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
- "cellar-admin",
- "cellar-logic",
- "cellar-main",
+ "cellule-admin",
+ "cellule-logic",
+ "cellule",
  "fastwebsockets",
  "futures-util",
  "hex",

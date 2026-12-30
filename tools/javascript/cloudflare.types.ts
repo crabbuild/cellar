@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import {
   activateDurableObject,
@@ -9,12 +9,12 @@ import {
   type LoopbackService,
   type ServiceBinding,
   type WorkerExecutionContext,
-} from "../../packages/cellar-cloudflare/index.js";
+} from "../../packages/cellule-cloudflare/index.js";
 import {
   DurableObject,
   WorkerEntrypoint,
-} from "../../packages/cellar-cloudflare/workers.js";
-import type { Cell, Context } from "../../packages/cellar-sdk/index.js";
+} from "../../packages/cellule-cloudflare/workers.js";
+import type { Cell, Context } from "../../packages/cellule-sdk/index.js";
 class Greeting extends WorkerEntrypoint<
   { MARKER: string },
   { prefix: string }
@@ -29,7 +29,7 @@ class Greeting extends WorkerEntrypoint<
     return new Response("greeting");
   }
 }
-declare module "../../packages/cellar-cloudflare/index.js" {
+declare module "../../packages/cellule-cloudflare/index.js" {
   interface WorkerExports {
     Greeter: LoopbackService<Greeting, { prefix: string }>;
   }
@@ -181,11 +181,11 @@ storage.transactionSync(async () => 1);
 void [result, local, cell, count, counters, row, transaction, synchronous];
 
 // Optional Node/DOM Workers globals, installed by the admitted runtime profile.
-import type {} from "../../packages/cellar-cloudflare/globals.js";
+import type {} from "../../packages/cellule-cloudflare/globals.js";
 import type {
   DurableObjectContainer,
   WorkerWebSocket,
-} from "../../packages/cellar-cloudflare/index.js";
+} from "../../packages/cellule-cloudflare/index.js";
 async function socketTypes(portContainer: DurableObjectContainer) {
   const response = await portContainer
     .getTcpPort(3000)
@@ -210,7 +210,7 @@ interface HttpRpcMethods {
   exchange(request: Request, response: Response): Promise<Request>;
 }
 async function httpMessageTypes(
-  httpRpc: import("../../packages/cellar-cloudflare/index.js").DurableObjectStub<HttpRpcMethods>,
+  httpRpc: import("../../packages/cellule-cloudflare/index.js").DurableObjectStub<HttpRpcMethods>,
 ) {
   const result = await httpRpc.exchange(
     new Request("https://example.test/input"),
@@ -272,7 +272,7 @@ new FixedLengthStream("3");
 fixed.writable.getWriter().write("text");
 void [fixedInput, fixedOutput, identityOutput];
 
-import type { R2Bucket } from "../../packages/cellar-cloudflare/index.js";
+import type { R2Bucket } from "../../packages/cellule-cloudflare/index.js";
 declare const backups: R2Bucket;
 async function backupTypes() {
   const upload = await backups.createMultipartUpload("archive", {

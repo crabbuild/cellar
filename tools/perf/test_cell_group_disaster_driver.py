@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Shared CG-13 driver machinery against the independent verifier.
 
@@ -365,7 +365,7 @@ class Campaign(unittest.TestCase):
             checked = disaster.preflight(self.settings, small(),
                                           Engine(self.settings['context'], self.settings['engine_id']))
         self.assertEqual([(call.args[1].identity, call.args[2]) for call in image.call_args_list],
-                         [('engine-source', 'cellar-perf-cell-group'), ('engine-target', 'cellar-perf-cell-group')])
+                         [('engine-source', 'cellule-perf-cell-group'), ('engine-target', 'cellule-perf-cell-group')])
         self.assertEqual(checked['build'], build)
         self.assertEqual(checked['vm']['cpus'], 8)
         self.assertEqual(checked['cohorts'], disaster.plan(self.settings, small()))

@@ -1,21 +1,21 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Embed a node
 
-Run a Cellar node inside your own process. You keep the runtimes, listeners,
-credentials and signals. Cellar keeps cell ownership, durability and an orderly stop.
+Run a Cellule node inside your own process. You keep the runtimes, listeners,
+credentials and signals. Cellule keeps cell ownership, durability and an orderly stop.
 
-![Cellar-owned HTTP and an application-owned Axum server dispatch into the same node and cells.](diagrams/hosting-modes.svg)
+![Cellule-owned HTTP and an application-owned Axum server dispatch into the same node and cells.](diagrams/hosting-modes.svg)
 
 ## Choose a host
 
 | Start with | When | Public HTTP | Signals and exit |
 | --- | --- | --- | --- |
-| `Host` | Cellar is the whole program | Cellar | Cellar |
-| `Node::start` | Your program does other work too | Cellar, on a listener that you bind | You |
+| `Host` | Cellule is the whole program | Cellule | Cellule |
+| `Node::start` | Your program does other work too | Cellule, on a listener that you bind | You |
 | `Node::start_external` | You already run an [Axum server](design/http-hosting.md) | Your server | You |
 
-`Host` reads flags and `CELLAR_*` variables. A `Node` reads neither, so every setting
+`Host` reads flags and `CELLULE_*` variables. A `Node` reads neither, so every setting
 comes from your code.
 
 ## Start a node
@@ -57,7 +57,7 @@ run left in the data directory, and returns an error if it cannot.
 Run the example and change a counter:
 
 ```sh
-cargo run -p cellar-main --bin cellar-example-embedded --locked
+cargo run -p cellule --bin cellule-example-embedded --locked
 ```
 
 ```sh
@@ -67,7 +67,7 @@ curl -sS -X POST http://127.0.0.1:9876/counters/alpha
 
 ## Know who does what
 
-| You | Cellar |
+| You | Cellule |
 | --- | --- |
 | Keep two Tokio multi-thread runtimes alive until the node has stopped | Runs its work on them and joins every task |
 | Bind two listeners, and keep the internal one off the public network | Serves both, and authenticates other nodes |
@@ -79,20 +79,20 @@ Use a multi-threaded runtime for the host. SQLite work is synchronous, and on a
 current-thread runtime it would also hold up timers. The core runtime needs one worker
 only. More of them add wake-ups to each request.
 
-When such work lasts longer than a few milliseconds, one of Cellar's own `cellar-relief`
+When such work lasts longer than a few milliseconds, one of Cellule's own `cellule-relief`
 threads takes the worker over. For a moment it can run your tasks too, with a stack of
 8 MiB and without the thread hooks of your runtime. If your tasks need a larger stack or
 the hooks, give the node a runtime of its own.
 
 ## Join a fleet
 
-Set `fleet` to a [`NodeFleet`](../crates/cellar/node/embedded.rs) to add an object store,
+Set `fleet` to a [`NodeFleet`](../crates/cellule/node/embedded.rs) to add an object store,
 replication and takeover:
 
 - Give every node the same bucket, prefix and peer key, and a unique name.
 - Use the same name in `ActorIdentity` and `PeerAuth`.
 - Set `generation` in `ActorOptions` to `signer.public_key_hex()`.
-- Give `lease_bucket` a client of its own, without automatic retries. Cellar must see
+- Give `lease_bucket` a client of its own, without automatic retries. Cellule must see
   every unclear lease write, and other traffic could delay a renewal.
 - Choose the proof with `fleet_durability`: `true` waits for followers, `false` for the
   bucket. See [fleet topology](13-fleet-topology.md).
@@ -107,7 +107,7 @@ node.adopt(graph, applications).await?;
 ```
 
 If a factory fails, the current generation keeps serving. The new code must already be
-compiled into your process, because Cellar does not load code at run time.
+compiled into your process, because Cellule does not load code at run time.
 
 ## Stop a node
 
@@ -168,7 +168,7 @@ acknowledged write, but other nodes must recover the log before they take the ce
 - **Stopping Axum in the wrong order.** Call `ingress.close_admission()`, stop your
   server, then call `node.shutdown(mode)`. See
   [stop without losing work](design/http-hosting.md#stop-without-losing-work).
-- **Spawning work outside Cellar.** A node reports only its own work. Supervise your own
+- **Spawning work outside Cellule.** A node reports only its own work. Supervise your own
   tasks, or use `Context::wait_until`.
 
 Next: [configuration](11-configuration.md).

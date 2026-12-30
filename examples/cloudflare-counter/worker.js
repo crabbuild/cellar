@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 import { DurableObject } from "cloudflare:workers";
 
 const now = () => performance.now();
@@ -19,8 +19,8 @@ export class CounterContainer extends DurableObject {
       c.start({enableInternet:true, env:{
         R2_BUCKET:this.env.R2_BUCKET, R2_ENDPOINT:this.env.R2_ENDPOINT,
         AWS_ACCESS_KEY_ID:this.env.R2_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY:this.env.R2_SECRET_ACCESS_KEY,
-        CELLAR_DURABILITY:"bucket", CELLAR_TOKIO_THREADS:"1", CELLAR_MAX_RESIDENT_CELLS:"8",
-        CELLAR_ACTIVATIONS:"4", CELLAR_SHUTDOWN_TOTAL_MS:"5000"
+        CELLULE_DURABILITY:"bucket", CELLULE_TOKIO_THREADS:"1", CELLULE_MAX_RESIDENT_CELLS:"8",
+        CELLULE_ACTIVATIONS:"4", CELLULE_SHUTDOWN_TOTAL_MS:"5000"
       }});
     }
     if (!this.ready) {
@@ -36,7 +36,7 @@ export class CounterContainer extends DurableObject {
         } catch { /* Only health reads retry; a mutation is forwarded once. */ }
         await scheduler.wait(250);
       }
-      throw new Error("Cellar did not become ready");
+      throw new Error("Cellule did not become ready");
     }
     return cold;
   }
@@ -69,8 +69,8 @@ async function r2Probe(env) {
   const key = `latency-probes/${crypto.randomUUID()}`;
   const timings = {};
   try {
-    let t = now(); await env.PROBES.put(key, "Cellar R2 probe"); timings.r2_put = now()-t;
-    t = now(); const object = await env.PROBES.get(key); if (!object || await object.text() !== "Cellar R2 probe") throw new Error("R2 readback did not match"); timings.r2_get = now()-t;
+    let t = now(); await env.PROBES.put(key, "Cellule R2 probe"); timings.r2_put = now()-t;
+    t = now(); const object = await env.PROBES.get(key); if (!object || await object.text() !== "Cellule R2 probe") throw new Error("R2 readback did not match"); timings.r2_get = now()-t;
   } finally {
     const t = now(); await env.PROBES.delete(key); timings.r2_delete = now()-t;
   }
@@ -90,7 +90,7 @@ export default {
     const started = now();
     if (!["GET","POST"].includes(request.method)) return json({error:"Use GET or POST"},405);
     if (request.method === "POST" && (request.headers.get("x-counter-action") !== "1" || request.headers.get("origin") && request.headers.get("origin") !== u.origin)) return json({error:"Same-origin action header required"},403);
-    if (u.pathname === "/api/info") return json({cpu:0.5, memoryGiB:4, diskGB:8, durability:"R2 bucket", storage:"SQLite", revision:env.CELLAR_REVISION});
+    if (u.pathname === "/api/info") return json({cpu:0.5, memoryGiB:4, diskGB:8, durability:"R2 bucket", storage:"SQLite", revision:env.CELLULE_REVISION});
     try {
       let response;
       if (u.pathname === "/api/probe/r2" && request.method === "POST") response = await r2Probe(env);

@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Team services
 
@@ -8,7 +8,7 @@ executable.
 ## Run it
 
 ```sh
-cargo run -p cellar-main --bin cellar --locked -- \
+cargo run -p cellule --bin cellule --locked -- \
   dev examples/team-services/project.json
 ```
 
@@ -66,7 +66,7 @@ pub fn api() -> Result<Arc<dyn Application>> {
 | Concern | Change |
 | --- | --- |
 | Contract | Agree on routes, errors and retry rules. Start from the [service contract](../../docs/templates/service-contract.md). |
-| Identity | Cellar does not tell the ledger which client called the API. Pass on the identity that the API checked, and authorize it again in the ledger. |
+| Identity | Cellule does not tell the ledger which client called the API. Pass on the identity that the API checked, and authorize it again in the ledger. |
 | Retries | A lost reply does not prove that the ledger did nothing. Pass one command ID through both applications. |
 | Release timing | Cohosted applications deploy together. Use separate deployments when teams must release on their own. |
 

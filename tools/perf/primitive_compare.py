@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Owned Colima comparison: three capped nodes (1 vCPU/2 GiB by default), RustFS and a capped client."""
 import argparse
@@ -25,7 +25,7 @@ sys.path.insert(0, str(ROOT / 'tools/multi-raft'))
 from store_probe import probe, wait_store_ready
 import store_requests
 
-LABEL = 'io.cellar.primitive-comparison.run'
+LABEL = 'io.cellule.primitive-comparison.run'
 GIB = 1024**3
 FAMILIES = ['sql', 'kv', 'queue', 'cell', 'fs', 'blob', 'fetch', 'workflow']
 # The filesystem, Blob, fetch and Workflow classes run only on Raft cell groups, so the default
@@ -33,7 +33,7 @@ FAMILIES = ['sql', 'kv', 'queue', 'cell', 'fs', 'blob', 'fetch', 'workflow']
 RAFT_ONLY_FAMILIES = ['fs', 'blob', 'fetch', 'workflow']
 DEFAULT_FAMILIES = [family for family in FAMILIES if family not in RAFT_ONLY_FAMILIES]
 MODES = ['raft-quorum', 'raft-s3', 'fleet', 'bucket']
-INSPECT = '''{"id":{{json .Id}},"image":{{json .Image}},"owner":{{json (index .Config.Labels "io.cellar.primitive-comparison.run")}},"cpus":{{.HostConfig.NanoCpus}},"memory":{{.HostConfig.Memory}},"swap":{{.HostConfig.MemorySwap}},"cpuset":{{json .HostConfig.CpusetCpus}},"state":{{json .State}},"restarts":{{.RestartCount}},"ports":{{json .NetworkSettings.Ports}}}'''
+INSPECT = '''{"id":{{json .Id}},"image":{{json .Image}},"owner":{{json (index .Config.Labels "io.cellule.primitive-comparison.run")}},"cpus":{{.HostConfig.NanoCpus}},"memory":{{.HostConfig.Memory}},"swap":{{.HostConfig.MemorySwap}},"cpuset":{{json .HostConfig.CpusetCpus}},"state":{{json .State}},"restarts":{{.RestartCount}},"ports":{{json .NetworkSettings.Ports}}}'''
 # Pressure stall and I/O counters are optional kernel features, so a missing
 # file is skipped rather than failing the sample.
 CGROUP = ('for f in cpu.max memory.max memory.swap.max cpu.stat memory.current memory.peak memory.events memory.stat; '
@@ -800,7 +800,7 @@ def case(args, engine, report, family, mode, config, token):
     layout = population(family, args)
     entities = layout['entities']
     stem = f'{family}-{mode}'
-    prefix = f'cellar-pc-{run_id}-{stem}'
+    prefix = f'cellule-pc-{run_id}-{stem}'
     owner = f'{LABEL}={run_id}'
     case_dir = args.output / stem
     case_dir.mkdir(mode=0o700)
@@ -845,38 +845,38 @@ def case(args, engine, report, family, mode, config, token):
                                   '--network', 'container:' + store, '--cap-add', 'NET_RAW', '--cap-add', 'NET_ADMIN',
                                   *engine.limits.arguments(5), store_requests.CAPTURE_IMAGE, *store_requests.COMMAND)
             record['store_request_counter'] = capture
-        common = ['-e', 'AWS_ACCESS_KEY_ID', '-e', 'AWS_SECRET_ACCESS_KEY', '-e', 'CELLAR_PERF_TOKEN',
-                  '-e', f'CELLAR_PERF_PRIMITIVE={family}', '-e', f'CELLAR_PERF_DURABILITY={mode}', '-e', f'CELLAR_PERF_BUCKET={bucket}',
-                  '-e', f'RAFT_NETWORK_PREFIX={network_prefix}', '-e', f'CELLAR_PERF_ENTITIES={entities}',
+        common = ['-e', 'AWS_ACCESS_KEY_ID', '-e', 'AWS_SECRET_ACCESS_KEY', '-e', 'CELLULE_PERF_TOKEN',
+                  '-e', f'CELLULE_PERF_PRIMITIVE={family}', '-e', f'CELLULE_PERF_DURABILITY={mode}', '-e', f'CELLULE_PERF_BUCKET={bucket}',
+                  '-e', f'RAFT_NETWORK_PREFIX={network_prefix}', '-e', f'CELLULE_PERF_ENTITIES={entities}',
                   '-v', config_volume + ':/config:ro']
         if mode.startswith('raft-'):
-            common += ['-e', f"CELLAR_PERF_CELLS_PER_GROUP={layout['cells_per_group']}"]
+            common += ['-e', f"CELLULE_PERF_CELLS_PER_GROUP={layout['cells_per_group']}"]
             created = workflow_creations(family, args, entities)
             if created:
                 # Each node sizes its groups for the instances the batches create.
-                common += ['-e', f'CELLAR_PERF_WORKFLOW_INSTANCES={created}']
+                common += ['-e', f'CELLULE_PERF_WORKFLOW_INSTANCES={created}']
         trace = ['warn']
         if args.lease_trace:
-            trace.extend(['cellar::actor::effects=info', 'store=debug'])
+            trace.extend(['cellule::actor::effects=info', 'store=debug'])
         if args.version_clock_trace:
-            trace.append('cellar::raft::version_clock=debug')
+            trace.append('cellule::raft::version_clock=debug')
         trace.extend(f'{target}=debug' for target in args.trace)
         if len(trace) > 1:
             common += ['-e', 'RUST_LOG=' + ','.join(trace)]
         if args.max_callbacks is not None and mode.startswith('raft-'):
-            common += ['-e', f'CELLAR_PERF_MAX_CALLBACKS={args.max_callbacks}']
+            common += ['-e', f'CELLULE_PERF_MAX_CALLBACKS={args.max_callbacks}']
         if args.max_parallel_apply is not None and mode.startswith('raft-'):
-            common += ['-e', f'CELLAR_PERF_MAX_PARALLEL_APPLY={args.max_parallel_apply}']
+            common += ['-e', f'CELLULE_PERF_MAX_PARALLEL_APPLY={args.max_parallel_apply}']
         if args.operation_deadline_ms is not None and mode.startswith('raft-'):
-            common += ['-e', f'CELLAR_PERF_OPERATION_DEADLINE_MS={args.operation_deadline_ms}']
+            common += ['-e', f'CELLULE_PERF_OPERATION_DEADLINE_MS={args.operation_deadline_ms}']
         if args.sql_workers is not None and mode.startswith('raft-'):
-            common += ['-e', f'CELLAR_PERF_SQL_WORKERS={args.sql_workers}']
+            common += ['-e', f'CELLULE_PERF_SQL_WORKERS={args.sql_workers}']
         if args.archive_reuse_bytes is not None and mode.startswith('raft-'):
-            common += ['-e', f'CELLAR_PERF_ARCHIVE_REUSE_BYTES={args.archive_reuse_bytes}']
+            common += ['-e', f'CELLULE_PERF_ARCHIVE_REUSE_BYTES={args.archive_reuse_bytes}']
         if args.archive_background_interval_ms is not None:
-            common += ['-e', f'CELLAR_PERF_ARCHIVE_BACKGROUND_INTERVAL_MS={args.archive_background_interval_ms}']
+            common += ['-e', f'CELLULE_PERF_ARCHIVE_BACKGROUND_INTERVAL_MS={args.archive_background_interval_ms}']
         if args.root_seal_interval_ms is not None:
-            common += ['-e', f'CELLAR_PERF_ROOT_SEAL_INTERVAL_MS={args.root_seal_interval_ms}']
+            common += ['-e', f'CELLULE_PERF_ROOT_SEAL_INTERVAL_MS={args.root_seal_interval_ms}']
         if mode.startswith('raft-'):
             init = engine.call('create', '--name', prefix + '-init', '--label', owner, '--network', network, *engine.limits.arguments(0),
                                *mounts[0], *common, '-e', 'RAFT_INITIALIZE=1', '-e', 'RAFT_NODE=1', args.image)
@@ -893,9 +893,9 @@ def case(args, engine, report, family, mode, config, token):
             if mode.startswith('raft-'):
                 command += ['-p', '127.0.0.1::8082', '-e', f'RAFT_NODE={i}', args.image]
             else:
-                command += ['--entrypoint', '/usr/local/bin/cellar-perf-baseline', '-e', f'CELLAR_PERF_NODE=raft-node{i}',
-                            '-e', 'CELLAR_PERF_PEER_KEY', '-e', 'CELLAR_PERF_DATA_DIR=/data', '-e', 'CELLAR_PERF_THREADS=1',
-                            '-e', 'CELLAR_PERF_MAX_RESIDENT=128', '-e', 'CELLAR_PERF_MAX_CACHED_ROUTES=256', '-e', 'CELLAR_PERF_MAX_REQUESTS=128',
+                command += ['--entrypoint', '/usr/local/bin/cellule-perf-baseline', '-e', f'CELLULE_PERF_NODE=raft-node{i}',
+                            '-e', 'CELLULE_PERF_PEER_KEY', '-e', 'CELLULE_PERF_DATA_DIR=/data', '-e', 'CELLULE_PERF_THREADS=1',
+                            '-e', 'CELLULE_PERF_MAX_RESIDENT=128', '-e', 'CELLULE_PERF_MAX_CACHED_ROUTES=256', '-e', 'CELLULE_PERF_MAX_REQUESTS=128',
                             args.image, '--bucket', bucket, '--endpoint', 'http://rustfs:9000', '--region', 'us-east-1', '--listen', '0.0.0.0:8080',
                             '--internal-listen', '0.0.0.0:8081', '--advertise', f'{network_prefix}.{i+10}:8081']
             node = engine.call(*command)
@@ -1037,7 +1037,7 @@ def case(args, engine, report, family, mode, config, token):
 
 
 def run(args):
-    require(args.context.startswith('colima-cellar-multi-raft'), 'use the owned Cellar Colima profile')
+    require(args.context.startswith('colima-cellule-multi-raft'), 'use the owned Cellule Colima profile')
     require(args.image.startswith('sha256:') and len(args.image) == 71, 'immutable image ID required')
     require(not args.output.exists(), 'provide a new output directory')
     require(1 <= args.seconds <= 120 and 1 <= args.warmup <= 30 and 1 <= args.repetitions <= 5, 'invalid timing')
@@ -1073,7 +1073,7 @@ def run(args):
     args.output.mkdir(mode=0o700)
     token, access, secret = secrets.token_hex(32), secrets.token_hex(10), secrets.token_hex(32)
     env = dict(os.environ, AWS_ACCESS_KEY_ID=access, AWS_SECRET_ACCESS_KEY=secret, RUSTFS_ACCESS_KEY=access,
-               RUSTFS_SECRET_KEY=secret, CELLAR_PERF_TOKEN=token, CELLAR_PERF_PEER_KEY=base64.b64encode(bytes([19])*32).decode())
+               RUSTFS_SECRET_KEY=secret, CELLULE_PERF_TOKEN=token, CELLULE_PERF_PEER_KEY=base64.b64encode(bytes([19])*32).decode())
     limits = Limits(args.node_cpus, args.node_memory_gib, args.store_memory_gib)
     engine = Engine(args.context, env, limits)
     inputs = source_manifest()
@@ -1092,7 +1092,7 @@ def run(args):
     for i in range(1,4):
         (config / f'process{i}').write_bytes(secrets.token_bytes(16))
     for name in ['ca.der','server.der','key.der']:
-        shutil.copyfile(ROOT / 'crates/cellar/transport/tcp/fixtures' / name, config / name)
+        shutil.copyfile(ROOT / 'crates/cellule/transport/tcp/fixtures' / name, config / name)
     for path in config.iterdir():
         path.chmod(0o600)
     (args.output / 'source.patch').write_bytes(subprocess.check_output(['git','diff','HEAD','--binary'],cwd=ROOT))
@@ -1149,7 +1149,7 @@ def run(args):
 
 if __name__ == '__main__':
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--context',default='colima-cellar-multi-raft-6aff')
+    parser.add_argument('--context',default='colima-cellule-multi-raft-6aff')
     parser.add_argument('--image',required=True)
     parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--subnet',default='172.29.182.0/24')

@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! The child must boot all configured CPUs, stream before input EOF, and
 //! restore a checkpoint produced by a different worker process.
 use super::*;
-use cellar_container::unkernel::OutputChunk;
+use cellule_container::unkernel::OutputChunk;
 use tokio::sync::mpsc;
 
 const FILE: &str = "/tmp/binary";
@@ -144,7 +144,7 @@ impl Parallel {
         ensure!(out.exit_code == 0 && out.stdout == format!("0-{}\n", self.cpus - 1).as_bytes());
         ensure!(ws.generation() == 2 && !ws.resident());
         ws.delete(ctx).await?;
-        cellar::note!("streamed and restored {size} bytes on {} CPUs", self.cpus);
+        cellule::note!("streamed and restored {size} bytes on {} CPUs", self.cpus);
         let usage = provider.resource_usage().context("missing accounting")?;
         ensure!(
             usage.peak_vcpus == self.cpus as usize

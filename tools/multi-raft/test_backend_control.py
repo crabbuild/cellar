@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """The test runner must never control a foreign or substituted container."""
 
@@ -18,9 +18,9 @@ class BackendOwnershipTests(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.TemporaryDirectory()
         self.addCleanup(self.root.cleanup)
-        owner = "cellar-multi-raft-" + "a" * 16
+        owner = "cellule-multi-raft-" + "a" * 16
         self.remote = {"owner": owner, "container": owner + "-rustfs",
-                       "context": "colima-cellar-multi-raft", "endpoint": "http://127.0.0.1:9123",
+                       "context": "colima-cellule-multi-raft", "endpoint": "http://127.0.0.1:9123",
                        "image_id": "sha256:" + "b" * 64}
         self.actual = {"id": "c" * 64, "owner": owner, "image": self.remote["image_id"],
                        "running": True, "cpus": 10**9, "memory": 2 * 1024**3,

@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Arm and observe exact guest child reply loss on two live voters.
 use crate::{
@@ -6,8 +6,8 @@ use crate::{
     guest_binding_receipt, guest_named_receipt as named, guest_sql_receipt as sql,
 };
 use anyhow::{ensure, Context as _, Result};
-use cellar::raft::hosting::{CellGroupObservation, LeadershipTransfer, RaftCellsOperator};
-use cellar::{
+use cellule::raft::hosting::{CellGroupObservation, LeadershipTransfer, RaftCellsOperator};
+use cellule::{
     application::consensus::command_request_digest,
     raft::verification::sql_reply_loss_probe::{self, Arm},
     sdk::consensus::{

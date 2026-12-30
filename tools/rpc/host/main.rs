@@ -1,11 +1,11 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Explicit all-runtime qualification; never a dependency of native applications.
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{rpc, Application, Output, Registry};
-use cellar_javascript::{EventKind, JavaScriptRuntime, NodeOptions, NodeRuntime, Options, Source};
-use cellar_python::{
+use cellule::sdk::{rpc, Application, Output, Registry};
+use cellule_javascript::{EventKind, JavaScriptRuntime, NodeOptions, NodeRuntime, Options, Source};
+use cellule_python::{
     EventKind as PythonEvent, Options as PythonOptions, PythonRuntime, Source as PythonSource,
 };
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -25,7 +25,7 @@ mod fleet;
 #[path = "../fixtures/generated/rust/example.counter.v1.rs"]
 mod generated;
 mod guest_control;
-#[path = "../../../crates/cellar-javascript/tests/support/native.rs"]
+#[path = "../../../crates/cellule-javascript/tests/support/native.rs"]
 mod native;
 mod peer_faults;
 mod profile;
@@ -158,7 +158,7 @@ fn run() -> Result<()> {
             "--serve-bucket" => server_bucket = Some(PathBuf::from(arguments.next().context("missing server bucket path")?)),
             "--serve-ready" => server_ready = Some(PathBuf::from(arguments.next().context("missing server readiness path")?)),
             _ => anyhow::bail!(
-                "usage: cellar-rpc-qualification [--suite profile|provider-limits|guest-control|local|remote|peer-faults|saturation|deadline|cancellation|cycles|provenance|worker-failure|worker-failure-smoke|worker-shutdown|worker-shutdown-smoke|v8-termination|v8-termination-smoke|v8-shutdown|v8-shutdown-smoke|v8-forced-peer-repro|v8-forced-peer-deadline-repro|lifecycle|python-cancellation|python-cancellation-smoke|python-supervision|python-supervision-smoke|crash|proof|proof-wait|proof-wait-smoke|proof-wait-v8-repro|proof-wait-node-repro|fence|proof-recruitment|recovery|recovery-probe|all] [--python-mode gil|free-threaded] [--report path.json]"
+                "usage: cellule-rpc-qualification [--suite profile|provider-limits|guest-control|local|remote|peer-faults|saturation|deadline|cancellation|cycles|provenance|worker-failure|worker-failure-smoke|worker-shutdown|worker-shutdown-smoke|v8-termination|v8-termination-smoke|v8-shutdown|v8-shutdown-smoke|v8-forced-peer-repro|v8-forced-peer-deadline-repro|lifecycle|python-cancellation|python-cancellation-smoke|python-supervision|python-supervision-smoke|crash|proof|proof-wait|proof-wait-smoke|proof-wait-v8-repro|proof-wait-node-repro|fence|proof-recruitment|recovery|recovery-probe|all] [--python-mode gil|free-threaded] [--report path.json]"
             ),
         }
     }
@@ -221,9 +221,9 @@ fn run() -> Result<()> {
     python_options
         .module_paths
         .push(root.join("tools/rpc").canonicalize()?);
-    let site = std::env::var_os("CELLAR_RPC_PYTHON_SITE")
+    let site = std::env::var_os("CELLULE_RPC_PYTHON_SITE")
         .map(PathBuf::from)
-        .unwrap_or_else(|| root.join(".cellar/rpc/python/lib/python3.14/site-packages"));
+        .unwrap_or_else(|| root.join(".cellule/rpc/python/lib/python3.14/site-packages"));
     python_options.module_paths.push(site.canonicalize()?);
     let python_source = PythonSource::new(include_str!("../python.py"), "rpc/python.py")
         .events([PythonEvent::Fetch])
@@ -269,7 +269,7 @@ fn run() -> Result<()> {
                     let raw_contract = contract.clone();
                     let rust = Registry::new(|_, _| Box::pin(async { Ok(Output::Done) }))
                         .cell("RustCounter", move |_, identity| {
-                            let inner: Arc<dyn cellar::sdk::Cell> =
+                            let inner: Arc<dyn cellule::sdk::Cell> =
                                 Arc::new(generated::CounterRegistration::register(
                                     rpc::Router::new(),
                                     Arc::new(crash::Counter {

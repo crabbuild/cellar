@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Lose a proven ack and destination process; replay only the stored exact receipt."""
 import argparse
@@ -45,7 +45,7 @@ def audit_evidence(path):
             operations=row["operations"]
         elif event=="network_store_started":
             require(store is None and pids is None and row["backend"]=="s3" and row["image_id"].startswith("sha256:")
-                and row["container"].startswith("cellar-stream-store-"),"invalid private ack store")
+                and row["container"].startswith("cellule-stream-store-"),"invalid private ack store")
             store=row
         elif event=="attempt":
             require(row["key"]=="cross" and row["attempt"]==1 and not row["replay"] and operations["cross"]["attempts"]==0,
@@ -259,4 +259,4 @@ if __name__=="__main__":
     parser.add_argument("--restart-followers",action="store_true",help="also SIGKILL all original peers and recover from retained follower disks; requires --follower-only")
     args=parser.parse_args()
     if args.audit:print(json.dumps(audit_evidence(args.audit.resolve())),flush=True)
-    else:exercise(args.binary.resolve(),(args.output or Path(tempfile.mkdtemp(prefix="cellar-ack-fault-parent-"))/"evidence").resolve(),args.rustfs_image,args.follower_only,args.restart_followers)
+    else:exercise(args.binary.resolve(),(args.output or Path(tempfile.mkdtemp(prefix="cellule-ack-fault-parent-"))/"evidence").resolve(),args.rustfs_image,args.follower_only,args.restart_followers)

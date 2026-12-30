@@ -1,10 +1,10 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Recovery of cell groups
 
 Purpose: Know which losses a cell group repairs by itself, and how to restore it when the majority is gone for good.
 
-Status: **Experimental** · [Usage](#restore-a-group) · [Example](../../../tools/perf/recovery.md) · [Code](../../../crates/cellar/durability/raft/cell_groups/recovery/mod.rs)
+Status: **Experimental** · [Usage](#restore-a-group) · [Example](../../../tools/perf/recovery.md) · [Code](../../../crates/cellule/durability/raft/cell_groups/recovery/mod.rs)
 
 A [cell group](cell-groups.md) keeps three voters. While two of them have their disks, no
 acknowledged write is missing, and the group needs little help:
@@ -55,9 +55,9 @@ log for longer. Watch these gauges on every node:
 
 | Metric | Act when |
 | --- | --- |
-| `cellar_raft_groups_archive_unconfirmed` | It stays above zero. This node has not seen a usable archive for some group |
-| `cellar_raft_groups_max_archive_lag_entries` | It grows. It shows how many entries you could lose |
-| `cellar_raft_groups_archive_pending` | It never returns to zero |
+| `cellule_raft_groups_archive_unconfirmed` | It stays above zero. This node has not seen a usable archive for some group |
+| `cellule_raft_groups_max_archive_lag_entries` | It grows. It shows how many entries you could lose |
+| `cellule_raft_groups_archive_pending` | It never returns to zero |
 
 ## Restore a group
 
@@ -74,7 +74,7 @@ flowchart TD
     activate --> serve["7. Serve, and retire the old group"]
 ```
 
-Cellar does every step but the third. Nothing serves before step 6, and nothing can be
+Cellule does every step but the third. Nothing serves before step 6, and nothing can be
 undone after step 3. After a failure or a lost reply, repeat the same request: it
 continues where it stopped, and it never picks another archive.
 
@@ -84,7 +84,7 @@ Only your platform knows every place where an old voter could start. It must sto
 them, take away their permission to start again, and then sign a receipt:
 
 ```rust
-use cellar::raft::hosting::CellGroupPermanentFenceAuthority;
+use cellule::raft::hosting::CellGroupPermanentFenceAuthority;
 
 // In your platform's controller, after every old voter is stopped for good:
 let mut receipt = vec![1]; // Receipt format.
@@ -111,7 +111,7 @@ the signing key away from the voters and from the object store.
 
 ### Run the steps
 
-Cellar has no command for this. You write a small operator program with the recovery
+Cellule has no command for this. You write a small operator program with the recovery
 interfaces, and a tested one exists for each kind of namespace:
 
 | | Static namespace | Namespace in a fleet catalog |
@@ -150,7 +150,7 @@ the data on your own machine.
 ## Limits
 
 - The recovery interfaces are not stable. Those for static namespaces are in
-  `cellar::raft::verification`.
+  `cellule::raft::verification`.
 - A static namespace that was restored can never join a fleet catalog.
 - A restore covers whole groups. You cannot restore one cell, or choose a time.
 - The archive is in your bucket. [Back up the bucket](../../18-recovery-backup.md) too.
@@ -170,10 +170,10 @@ the data on your own machine.
 
 | Concern | Source |
 | --- | --- |
-| Archives, holds and their cleanup | [cell_groups/archive](../../../crates/cellar/durability/raft/cell_groups/archive/mod.rs) |
-| Checkpoints and snapshots for voters | [cell_groups/checkpoint](../../../crates/cellar/durability/raft/cell_groups/checkpoint/mod.rs) |
-| Request, fence and publication | [directory/recovery](../../../crates/cellar/durability/raft/cell_groups/directory/recovery/mod.rs) |
-| Signed fence receipts | [disaster.rs](../../../crates/cellar/durability/raft/cell_groups/disaster.rs) |
-| Recovery in a fleet | [stable_recovery.rs](../../../crates/cellar/fleet/management/raft/stable_recovery.rs), [transition_verify.rs](../../../crates/cellar/fleet/management/raft/transition_verify.rs) |
-| Repair of one lost node | [service/recovery.rs](../../../crates/cellar/durability/raft/fleet_catalog/resources/execution/service/recovery.rs) |
-| Cells that have a Raft group of their own | [disaster.rs](../../../crates/cellar/durability/raft/disaster.rs), [retention](../../../crates/cellar/durability/raft/archive/retention/README.md) |
+| Archives, holds and their cleanup | [cell_groups/archive](../../../crates/cellule/durability/raft/cell_groups/archive/mod.rs) |
+| Checkpoints and snapshots for voters | [cell_groups/checkpoint](../../../crates/cellule/durability/raft/cell_groups/checkpoint/mod.rs) |
+| Request, fence and publication | [directory/recovery](../../../crates/cellule/durability/raft/cell_groups/directory/recovery/mod.rs) |
+| Signed fence receipts | [disaster.rs](../../../crates/cellule/durability/raft/cell_groups/disaster.rs) |
+| Recovery in a fleet | [stable_recovery.rs](../../../crates/cellule/fleet/management/raft/stable_recovery.rs), [transition_verify.rs](../../../crates/cellule/fleet/management/raft/transition_verify.rs) |
+| Repair of one lost node | [service/recovery.rs](../../../crates/cellule/durability/raft/fleet_catalog/resources/execution/service/recovery.rs) |
+| Cells that have a Raft group of their own | [disaster.rs](../../../crates/cellule/durability/raft/disaster.rs), [retention](../../../crates/cellule/durability/raft/archive/retention/README.md) |

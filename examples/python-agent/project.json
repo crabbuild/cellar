@@ -1,7 +1,7 @@
 {
   "cargo_manifest": "../../Cargo.toml",
-  "package": "cellar-python",
-  "binary": "cellar-python-agent",
+  "package": "cellule-python",
+  "binary": "cellule-python-agent",
   "profile": "dev",
   "features": [
     "embed"

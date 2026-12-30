@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1800 1440" role="img" aria-labelledby="title desc">
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 <title id="title">Multi-Raft on Cell Groups: Read Path</title>
 <desc id="desc">All read modes validate cell identity, route, schema and admission. Linearizable reads use the current group leader, a fresh current-term ReadIndex and contiguous apply through its barrier. AtLeast validates cell lineage and waits for a minimum cell sequence. Stale reads select an eligible local committed image. Each path pins a published group root and matching cell image, executes a bounded read-only query, and returns the exact queried cell version. No pending private mutation is readable.</desc>
 <defs><pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M40 0H0V40" fill="none" stroke="#1e293b" stroke-width="0.5"/></pattern>

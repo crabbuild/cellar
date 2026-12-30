@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! A bounded native tool loop with persisted checkpoints and durable wakes.
 
 use crate::support;
-use cellar::sdk::{Cell, Context, HandlerFuture, Invocation, Output};
+use cellule::sdk::{Cell, Context, HandlerFuture, Invocation, Output};
 use serde_json::json;
 use std::sync::Arc;
 

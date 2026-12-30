@@ -1,7 +1,7 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use super::*;
-use cellar_logic::consensus::ReplicaIdentity;
+use cellule_logic::consensus::ReplicaIdentity;
 use object_store::{
     aws::{AmazonS3Builder, S3ConditionalPut},
     prefix::PrefixStore,
@@ -51,12 +51,12 @@ impl Options {
         let value =
             |name: &str, fallback: &str| std::env::var(name).unwrap_or_else(|_| fallback.into());
         let options = Self {
-            config: value("CELLAR_GROUP_CONFIG", "/config/config.json").into(),
-            data: value("CELLAR_GROUP_DATA", "/data").into(),
-            action: value("CELLAR_GROUP_ACTION", "node"),
-            node: value("CELLAR_GROUP_NODE", "0").parse()?,
-            generation: value("CELLAR_GROUP_GENERATION", "0").parse()?,
-            retained: value("CELLAR_GROUP_RETAINED", "false").parse()?,
+            config: value("CELLULE_GROUP_CONFIG", "/config/config.json").into(),
+            data: value("CELLULE_GROUP_DATA", "/data").into(),
+            action: value("CELLULE_GROUP_ACTION", "node"),
+            node: value("CELLULE_GROUP_NODE", "0").parse()?,
+            generation: value("CELLULE_GROUP_GENERATION", "0").parse()?,
+            retained: value("CELLULE_GROUP_RETAINED", "false").parse()?,
         };
         ensure!(
             options.node < 3 && options.generation < 2,
@@ -81,7 +81,7 @@ impl Config {
             "isolated RustFS endpoint required"
         );
         ensure!(
-            config.prefix.starts_with("cellar-cg-dr-") && config.token.len() == 64,
+            config.prefix.starts_with("cellule-cg-dr-") && config.token.len() == 64,
             "isolated run required"
         );
         for peers in &config.peers {

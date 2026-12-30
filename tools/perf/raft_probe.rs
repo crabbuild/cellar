@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Bounded diagnostics for explicitly tagged, read-only fault probes.
 //! These observations never establish a quorum, successful read or durability.
@@ -77,7 +77,7 @@ impl Probes {
                 sequence,
                 probe_id: id.into(),
                 cell,
-                started_us: cellar::asyncrt::mono_us(),
+                started_us: cellule::asyncrt::mono_us(),
                 status_finished_us: None,
                 replication_started_us: None,
                 replication_finished_us: None,
@@ -120,22 +120,22 @@ impl Probe {
     }
 
     pub(super) fn status_finished(&self) {
-        let now = cellar::asyncrt::mono_us();
+        let now = cellule::asyncrt::mono_us();
         self.update(|row| row.status_finished_us = Some(now));
     }
 
     pub(super) fn replication_started(&self) {
-        let now = cellar::asyncrt::mono_us();
+        let now = cellule::asyncrt::mono_us();
         self.update(|row| row.replication_started_us = Some(now));
     }
 
     pub(super) fn replication_finished(&self) {
-        let now = cellar::asyncrt::mono_us();
+        let now = cellule::asyncrt::mono_us();
         self.update(|row| row.replication_finished_us = Some(now));
     }
 
     pub(super) fn finish(&self, success: bool) {
-        let now = cellar::asyncrt::mono_us();
+        let now = cellule::asyncrt::mono_us();
         self.update(|row| {
             row.finished_us = Some(now);
             row.outcome = if success { "success" } else { "error" };

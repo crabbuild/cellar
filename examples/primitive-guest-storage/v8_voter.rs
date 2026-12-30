@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! A Raft voter for the digest-bound V8 storage guest.
 #![allow(clippy::disallowed_methods)]
@@ -7,16 +7,16 @@ mod javascript_voter;
 mod voter;
 
 use anyhow::{ensure, Context as _, Result};
-use cellar_javascript::{JavaScriptRuntime, Source};
+use cellule_javascript::{JavaScriptRuntime, Source};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
 fn source() -> Result<Source> {
-    let expected = option_env!("CELLAR_PRIMITIVE_V8_BUNDLE_SHA256")
-        .context("V8 storage voter requires a build-bound CELLAR_PRIMITIVE_V8_BUNDLE_SHA256")?;
-    let path = std::env::var_os("CELLAR_PRIMITIVE_JAVASCRIPT_BUNDLE")
+    let expected = option_env!("CELLULE_PRIMITIVE_V8_BUNDLE_SHA256")
+        .context("V8 storage voter requires a build-bound CELLULE_PRIMITIVE_V8_BUNDLE_SHA256")?;
+    let path = std::env::var_os("CELLULE_PRIMITIVE_JAVASCRIPT_BUNDLE")
         .map(PathBuf::from)
-        .context("set CELLAR_PRIMITIVE_JAVASCRIPT_BUNDLE to the built app.bundle.js")?;
+        .context("set CELLULE_PRIMITIVE_JAVASCRIPT_BUNDLE to the built app.bundle.js")?;
     let bytes = std::fs::read(&path)
         .with_context(|| format!("read V8 storage bundle at {}", path.display()))?;
     ensure!(

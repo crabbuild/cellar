@@ -1,16 +1,16 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Recovery audits hash actual stored bytes without entering the write lane.
 #![allow(clippy::disallowed_methods)]
 #[allow(dead_code)]
-#[path = "../../crates/cellar/tests/support/html.rs"]
+#[path = "../../crates/cellule/tests/support/html.rs"]
 mod fixture;
 
 use super::*;
-use cellar::engine_api::RuntimeFetch;
-use cellar::generation::Generation;
-use cellar::runtime::RuntimeManager;
-use cellar::sdk::ExecutionDomain;
+use cellule::engine_api::RuntimeFetch;
+use cellule::generation::Generation;
+use cellule::runtime::RuntimeManager;
+use cellule::sdk::ExecutionDomain;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn payload_audit_distinguishes_same_length_values_without_mutating_state() -> Result<()> {
@@ -44,7 +44,7 @@ async fn audit_counter(sql: bool) -> Result<()> {
             runtime
                 .restore_cell(
                     scope,
-                    &cellar_logic::RestoreSpec {
+                    &cellule_logic::RestoreSpec {
                         epoch: 1,
                         fresh: true,
                         took_over: false,
@@ -63,10 +63,10 @@ async fn audit_counter(sql: bool) -> Result<()> {
                     let mut headers = Vec::new();
                     if sql {
                         let mode = if init { "sql-init" } else { "sql" };
-                        headers.push(("X-Cellar-Primitive".into(), mode.into()));
+                        headers.push(("X-Cellule-Primitive".into(), mode.into()));
                     }
                     if audit {
-                        headers.push(("X-Cellar-Verify-Payload".into(), "sha256".into()));
+                        headers.push(("X-Cellule-Verify-Payload".into(), "sha256".into()));
                     }
                     headers
                 },

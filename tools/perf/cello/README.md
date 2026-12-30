@@ -1,6 +1,6 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
-# Compare Cellar and Cello
+# Compare Cellule and Cello
 
 Measure the same counter and 256-byte payload transaction in
 [native Rust](../cells.rs) and [JavaScript](app/index.js). Both use fleet
@@ -70,7 +70,7 @@ one outstanding write. Choose `--transport default` to skip the baseline.
 Use `--transport http` or `--transport stream` in separate output directories
 to run just the three-way comparison over HTTP or ordered streams. Both
 options work with either suite. Streams use pipeline depth four with the
-explicit window disabled. The runner checks Cellar's startup transport and
+explicit window disabled. The runner checks Cellule's startup transport and
 sets Cello's environment. These checks cannot detect runtime fallback.
 
 - For an HTTP depth sweep, repeat with `--candidate-pipeline 2`, `4` and `8` in
@@ -96,7 +96,7 @@ another node. A failed response aborts the trial. The [runner](run.py)
 samples open epochs and follower membership, then checks ownership,
 replica files and server health.
 
-When available, `decisions` counts Cellar output barriers by proof source,
+When available, `decisions` counts Cellule output barriers by proof source,
 including warm-up and setup. The analyzer requires fleet proofs on each
 owner and checks that fleet and bucket releases cover its writes exactly.
 These totals cannot identify the winning proof for every write or
@@ -177,7 +177,7 @@ you select `--transport http` or `--transport stream` for the pair.
 For ordered streams, `--paired-depth 1`, `2`, `4` or `8` sets the number of
 concurrent replication rounds on both launch commands. Use a fresh directory
 per depth. The runner checks the guest launch record on both engines and
-Cellar's startup report. It cannot confirm the effective depth inside Cello.
+Cellule's startup report. It cannot confirm the effective depth inside Cello.
 
 ```sh
 python3 "$kit/services.py" --candidate "$work/bin/candidate" --out "$work/services" \
@@ -195,7 +195,7 @@ Read `services.csv` alongside its manifest, checksums and per-trial JSON.
 | --- | --- | --- |
 | SQL | Upsert or select by primary key | Read every value and recheck through a peer |
 | KV | Put or get by key | Same as SQL |
-| FS | Replace or read a per-cell file | Same byte checks, Cellar only |
+| FS | Replace or read a per-cell file | Same byte checks, Cellule only |
 | Queue | Send eight text messages | Check a durable receipt per message after consumption |
 | Workflow | Create an instance with one echo step | Poll for completion and check the returned value |
 
@@ -209,7 +209,7 @@ Width defaults to one. With `--widths 16`, one transaction updates 16 keys.
 
 Latency measures one request at its stated width. Between phases the runner
 samples the owners and passes the version of every value to a fresh read client.
-The optional target applies to every single-value Cellar SQL and KV read and
+The optional target applies to every single-value Cellule SQL and KV read and
 write window. Batches never qualify.
 
 * The native audit requires one gated output per transaction through the

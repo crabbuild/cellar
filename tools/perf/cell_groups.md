@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Cell group release campaigns
 
@@ -46,7 +46,7 @@ cohorts × (nodes × node_bytes + object_store_bytes) + 4 GiB
 The sizes below need 214 GiB. Write the configuration outside the checkout:
 
 ```sh
-root=$HOME/cellar-campaign
+root=$HOME/cellule-campaign
 mkdir -p "$root"
 PYTHONPATH=tools/perf python3 - "$root" "$image" > "$root/run-id" <<'PY'
 import json, subprocess, sys, uuid
@@ -55,7 +55,7 @@ from cell_group_campaign import digest, revision
 from raft_run import RUSTFS
 
 root, image = Path(sys.argv[1]).resolve(), sys.argv[2]
-profile = "cellar-multi-raft"
+profile = "cellule-multi-raft"
 context = f"colima-{profile}"
 engine = subprocess.check_output(
     ["docker", "--context", context, "info", "--format", "{{.ID}}"], text=True).strip()
@@ -123,8 +123,8 @@ VMs, so that no new voter starts where an old one ran:
 
 | VM | Role | CPUs | Memory |
 | --- | --- | --- | --- |
-| `cellar-multi-raft` | Old voters and the object store | 8 | 20 GiB |
-| `cellar-multi-raft-replacement` | New voters | 7 | 17 GiB |
+| `cellule-multi-raft` | Old voters and the object store | 8 | 20 GiB |
+| `cellule-multi-raft-replacement` | New voters | 7 | 17 GiB |
 
 Build [`tools/multi-raft/Dockerfile`](../multi-raft/Dockerfile) with
 `--build-arg CARGO_PROFILE=lab`, and load the same image into both VMs. Then add the
@@ -133,7 +133,7 @@ second engine to the configuration:
 ```json
 {
   "disaster_replacement": {
-    "context": "colima-cellar-multi-raft-replacement",
+    "context": "colima-cellule-multi-raft-replacement",
     "engine_id": "<ID from docker info>",
     "rustfs_host": "192.168.5.2"
   }
@@ -141,7 +141,7 @@ second engine to the configuration:
 ```
 
 - `rustfs_host` is the private IPv4 address of your host as the second VM sees it.
-  `colima ssh --profile cellar-multi-raft-replacement -- getent ahostsv4 host.lima.internal`
+  `colima ssh --profile cellule-multi-raft-replacement -- getent ahostsv4 host.lima.internal`
   prints it.
 - Keep eleven consecutive ports free, starting at `port_base`.
 - Put OpenSSL 3 first on your `PATH`. The campaign signs each fence with it.
@@ -151,8 +151,8 @@ reclamation, during an unpublished split, and after a published split. To try on
 scenario without Docker, use the native driver. Its output is never evidence:
 
 ```sh
-cargo build --locked -p cellar-main --bin cellar-perf-cell-group
-python3 tools/perf/cell_group_disaster_native.py --output .cellar/disaster-dev \
+cargo build --locked -p cellule --bin cellule-perf-cell-group
+python3 tools/perf/cell_group_disaster_native.py --output .cellule/disaster-dev \
   --scenario unmanaged-reclaimed --cells 32 --occupancy 8 --seconds 10 --rate 10
 ```
 
@@ -160,7 +160,7 @@ For a qualified disaster run, `export` writes the report that
 [`plan.py`](../multi-raft/release/README.md) reads:
 
 ```sh
-python3 tools/perf/cell_groups.py export --run "$run" --evidence .cellar/cell-groups/disaster
+python3 tools/perf/cell_groups.py export --run "$run" --evidence .cellule/cell-groups/disaster
 ```
 
 ## Clean up
@@ -175,8 +175,8 @@ the [clean-up commands](README.md#clean-up):
 
 | Profile | Resource names | Label |
 | --- | --- | --- |
-| Occupancy profiles | `cellar-mr14-<owner>-…` | `io.cellar.mr14.run=<owner>` |
-| `rustfs_disaster` | `cellar-cg13-<owner>-…` | `io.cellar.dr.run=<owner>` |
+| Occupancy profiles | `cellule-mr14-<owner>-…` | `io.cellule.mr14.run=<owner>` |
+| `rustfs_disaster` | `cellule-cg13-<owner>-…` | `io.cellule.dr.run=<owner>` |
 
 The disks of the occupancy profiles are loop devices that last for one VM boot, so
 do not restart old containers after a VM restart. Never publish a `config/` folder

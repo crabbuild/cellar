@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """The local recorder must not manufacture completion from absent or mixed runs."""
 
@@ -75,20 +75,20 @@ print("test result: ok. 1 passed; 0 failed; 0 ignored;")
     def test_managed_cases_use_only_the_verified_operator(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(gates, "ROOT", Path(tmp)), \
                 patch.object(gates, "cargo_target_directory", return_value=Path(tmp) / "target"), \
-                patch.dict(gates.os.environ, CELLAR_RAFT_OPERATOR_CLI="/unrelated"), \
+                patch.dict(gates.os.environ, CELLULE_RAFT_OPERATOR_CLI="/unrelated"), \
                 patch.object(gates.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as child:
             root = Path(tmp)
-            cli = root / "target/debug/cellar"
+            cli = root / "target/debug/cellule"
             cli.parent.mkdir(parents=True)
             cli.write_bytes(b"operator")
             out = root / "record"
             out.mkdir()
             gates.execute(["cargo", "test", "--", "--list"], out, 0)
-            self.assertNotIn("CELLAR_RAFT_OPERATOR_CLI", child.call_args.kwargs["env"])
+            self.assertNotIn("CELLULE_RAFT_OPERATOR_CLI", child.call_args.kwargs["env"])
             retained = gates.retain_operator(out, None)
             cli.write_bytes(b"changed after listing")
             gates.execute(["cargo", "test", "--", "case"], out, 1, retained)
-            frozen = Path(child.call_args.kwargs["env"]["CELLAR_RAFT_OPERATOR_CLI"])
+            frozen = Path(child.call_args.kwargs["env"]["CELLULE_RAFT_OPERATOR_CLI"])
             self.assertEqual(frozen.read_bytes(), b"operator")
             with self.assertRaisesRegex(gates.plan.PlanError, "changed between targets"):
                 gates.retain_operator(out, retained)
@@ -103,14 +103,14 @@ print("test result: ok. 1 passed; 0 failed; 0 ignored;")
                 gates.clean_revision()
         with tempfile.TemporaryDirectory() as tmp, patch.object(gates, "ROOT", Path(tmp)), \
                 patch.object(gates, "clean_revision", return_value="a" * 40):
-            (Path(tmp) / ".cellar/cell-groups-evidence/existing").mkdir(parents=True)
+            (Path(tmp) / ".cellule/cell-groups-evidence/existing").mkdir(parents=True)
             for name, error in (("existing", FileExistsError), ("../elsewhere", gates.plan.PlanError)):
                 with self.assertRaises(error):
-                    gates.run(self.tasks, self.manifest, self.baseline, self.profiles, "cellar-main", name)
+                    gates.run(self.tasks, self.manifest, self.baseline, self.profiles, "cellule", name)
 
     def test_replaced_binary_and_ignored_test_cannot_produce_records(self):
         task = self.tasks[0]
-        host = "cellar-main"
+        host = "cellule"
         prefix = gates.plan.test_command(task, self.manifest["toolchain"], host)
         for mode in ("replaced", "ignored", "verified"):
             with self.subTest(mode), tempfile.TemporaryDirectory() as tmp:
@@ -137,12 +137,12 @@ print("test result: ok. 1 passed; 0 failed; 0 ignored;")
 
                 revision = "a" * 40
                 paths = {self.baseline["anchors"][key]["path"] for key in task["anchors"]}
-                paths.add("crates/cellar/tests/" + task["test_target"] + ".rs")
+                paths.add("crates/cellule/tests/" + task["test_target"] + ".rs")
                 inputs = [{"path": path, "sha256": gates.plan.digest(binary)} for path in paths]
 
                 def git_bytes(_, revision, path):
                     if path == gates.plan.HOST_MANIFEST:
-                        return b'[package]\nname = "cellar-main"'
+                        return b'[package]\nname = "cellule"'
                     return b"fixture"
 
                 with patch.object(gates, "ROOT", root), patch.object(gates, "execute", execute), \
@@ -152,7 +152,7 @@ print("test result: ok. 1 passed; 0 failed; 0 ignored;")
                         patch.object(gates.plan, "git_bytes", git_bytes), \
                         patch.object(gates.subprocess, "check_output", side_effect=["fixture", b""]):
                     args = (self.tasks, self.manifest, self.baseline, self.profiles, host, "run")
-                    record = root / ".cellar/cell-groups-evidence/run/CG-01-record.json"
+                    record = root / ".cellule/cell-groups-evidence/run/CG-01-record.json"
                     if mode == "verified":
                         gates.run(*args)
                         verified = gates.plan.read_json(record)

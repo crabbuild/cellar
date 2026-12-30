@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 """Count the S3 requests that reach a comparison's store, without a proxy hop.
 
 A `tcpdump` sidecar shares the store container's network namespace and keeps

@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Router
 
@@ -7,7 +7,7 @@ Send requests to the right cell by deriving its name from the URL.
 ## Run it
 
 ```sh
-cargo run -p cellar-main --bin cellar --locked -- \
+cargo run -p cellule --bin cellule --locked -- \
   dev examples/router/project.json
 ```
 
@@ -56,7 +56,7 @@ Ok(Output::Http(
 
 - The cell's identity is its class and its name. The URL that led there does not
   matter.
-- `get_by_name` only builds a handle. Cellar finds the owner when you await `fetch`,
+- `get_by_name` only builds a handle. Cellule finds the owner when you await `fetch`,
   on this node or another one.
 - A handler reaches only the bindings that its [project file](project.json)
   declares. Any other name is an error.

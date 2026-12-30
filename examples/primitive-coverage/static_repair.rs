@@ -1,17 +1,17 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Whole-group replacement on the fixed four-slot roster. The driver
 //! transports the leader's preflight from slot zero to the learner.
 use crate::configuration::{id, Config, Mode, Namespace, TIMEOUT};
 use anyhow::{ensure, Context as _, Result};
-use cellar::raft::hosting::{
+use cellule::raft::hosting::{
     CellGroupControlError, CellGroupControllerError, CellGroupStartupError, CellRange,
     JoiningMember, LearnerActivation, RaftCellsOperator, RepairPhase, RepairPlan, RouteEpoch,
     RuntimeError, UnmanagedReplacementPreflight,
 };
-use cellar::raft::verification::cell_groups::GroupRoute;
-use cellar::raft::verification::TransportError;
-use cellar::sdk::consensus::*;
+use cellule::raft::verification::cell_groups::GroupRoute;
+use cellule::raft::verification::TransportError;
+use cellule::sdk::consensus::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};

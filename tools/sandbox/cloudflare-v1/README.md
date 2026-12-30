@@ -1,14 +1,14 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Sandbox SDK 1.x harness
 
-Runs the published `@cloudflare/sandbox` 1.x package, unmodified, on Cellar. Use it
+Runs the published `@cloudflare/sandbox` 1.x package, unmodified, on Cellule. Use it
 after you change the Cloudflare facade, native process handling, container
 networking or R2 storage.
 
 ```mermaid
 flowchart LR
-    Rust[Rust test] --> Host[Cellar host and Node.js]
+    Rust[Rust test] --> Host[Cellule host and Node.js]
     Host --> SDK[Published Sandbox SDK]
     SDK --> Exec[Native container exec]
     Exec --> Shim[sandbox-shim in the container]
@@ -26,7 +26,7 @@ The SDK version, the helper image and the fixtures are pinned in
 | --- | --- | --- |
 | `npm test` | No | Package versions, the lockfile and every pinned file |
 | `workers_entrypoints` | No | Named entrypoints, `ctx.exports` and service bindings. The SDK's backup and S3 gateways must refuse a caller without a grant |
-| `workers_r2` | No | Backup uploads through the [R2 binding](../../../packages/cellar-cloudflare/r2.md), across a host restart |
+| `workers_r2` | No | Backup uploads through the [R2 binding](../../../packages/cellule-cloudflare/r2.md), across a host restart |
 | `sandbox_v1` | Yes | Commands, terminals, streamed input and the `Files` API |
 | `sandbox_backups` | Yes | Backup and restore, including a host that is killed during an upload |
 | `sandbox_https` | Yes | Intercepted TLS, and a new certificate authority for every container run |
@@ -39,8 +39,8 @@ or Docker is involved.
 ```sh
 npm ci --ignore-scripts --prefix tools/sandbox/cloudflare-v1
 npm test --prefix tools/sandbox/cloudflare-v1
-cargo test --locked -p cellar-javascript --features node --test workers_entrypoints
-cargo test --locked -p cellar-javascript --features node --test workers_r2
+cargo test --locked -p cellule-javascript --features node --test workers_entrypoints
+cargo test --locked -p cellule-javascript --features node --test workers_r2
 ```
 
 Each Rust test verifies the pins and bundles the fixtures before it starts.
@@ -52,12 +52,12 @@ Use a disposable Docker or Podman engine that runs linux/amd64 containers with
 
 | Variable | Value | Needed by |
 | --- | --- | --- |
-| `CELLAR_SANDBOX_ENGINE_SOCKET` | Path to the engine's Unix socket | All three |
-| `CELLAR_SANDBOX_V1_IMAGE` | Image built from the [Dockerfile](Dockerfile) here | All three |
-| `CELLAR_SANDBOX_FENCE_IMAGE` | The fence image: an `nft` binary that sets up the container firewall | All three |
-| `CELLAR_SANDBOX_NETWORK_IMAGE` | Image with `nft` and `/opt/cellar-egress/bin/cellar-egress` | `sandbox_backups`, `sandbox_https` |
+| `CELLULE_SANDBOX_ENGINE_SOCKET` | Path to the engine's Unix socket | All three |
+| `CELLULE_SANDBOX_V1_IMAGE` | Image built from the [Dockerfile](Dockerfile) here | All three |
+| `CELLULE_SANDBOX_FENCE_IMAGE` | The fence image: an `nft` binary that sets up the container firewall | All three |
+| `CELLULE_SANDBOX_NETWORK_IMAGE` | Image with `nft` and `/opt/cellule-egress/bin/cellule-egress` | `sandbox_backups`, `sandbox_https` |
 
-Images are local IDs, `sha256:` and 64 hex digits, never tags. `cellar build`
+Images are local IDs, `sha256:` and 64 hex digits, never tags. `cellule build`
 makes a fence image for any project that declares containers. The
 `primitive-port-egress` target of
 [primitive.Dockerfile](../../multi-raft/primitive.Dockerfile) makes the network
@@ -67,20 +67,20 @@ helper.
 
    ```sh
    docker --context YOUR_PRIVATE_CONTEXT build --platform linux/amd64 \
-     -t cellar-sandbox-v1:1.0.3 tools/sandbox/cloudflare-v1
+     -t cellule-sandbox-v1:1.0.3 tools/sandbox/cloudflare-v1
    docker --context YOUR_PRIVATE_CONTEXT image inspect \
-     cellar-sandbox-v1:1.0.3 --format '{{.Id}}'
+     cellule-sandbox-v1:1.0.3 --format '{{.Id}}'
    ```
 
 2. Run one test. Replace `sandbox_v1` with `sandbox_backups` or `sandbox_https`
    for the others.
 
    ```sh
-   CELLAR_SANDBOX_ENGINE_SOCKET=/path/to/private/docker.sock \
-   CELLAR_SANDBOX_V1_IMAGE=sha256:YOUR_SANDBOX_IMAGE_ID \
-   CELLAR_SANDBOX_FENCE_IMAGE=sha256:YOUR_FENCE_IMAGE_ID \
-   CELLAR_SANDBOX_NETWORK_IMAGE=sha256:YOUR_HELPER_IMAGE_ID \
-   cargo test --locked -p cellar-javascript --features node \
+   CELLULE_SANDBOX_ENGINE_SOCKET=/path/to/private/docker.sock \
+   CELLULE_SANDBOX_V1_IMAGE=sha256:YOUR_SANDBOX_IMAGE_ID \
+   CELLULE_SANDBOX_FENCE_IMAGE=sha256:YOUR_FENCE_IMAGE_ID \
+   CELLULE_SANDBOX_NETWORK_IMAGE=sha256:YOUR_HELPER_IMAGE_ID \
+   cargo test --locked -p cellule-javascript --features node \
      --test sandbox_v1 -- --ignored --test-threads=1 --nocapture
    ```
 
@@ -126,5 +126,5 @@ unscoped rule check runs out of memory.
 Cloudflare documents the [1.0 changes](https://developers.cloudflare.com/sandbox/sdk/migrate/changes-in-1-0/),
 the [Files API](https://developers.cloudflare.com/sandbox/reference/files/) and
 [container exec](https://developers.cloudflare.com/containers/api/durable-object-container/).
-The [package README](../../../packages/cellar-cloudflare/README.md) lists what the
+The [package README](../../../packages/cellule-cloudflare/README.md) lists what the
 facade supports.

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { Chat } from "./chat-navigation";
 import { api, type Task } from "./use-task";
 
-const storageKey = "cellar.chats.v1";
+const storageKey = "cellule.chats.v1";
 
 function cachedChats(): Chat[] {
   try {
@@ -116,7 +116,7 @@ export function useConversations(
     try {
       localStorage.setItem(storageKey, JSON.stringify(chats));
     } catch {
-      /* Browser storage is only a cache; discovery lives in Cellar. */
+      /* Browser storage is only a cache; discovery lives in Cellule. */
     }
   }, [chats]);
 

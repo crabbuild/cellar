@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Shared noncommutative SQL workload for Raft, Fleet and bucket measurements.
 use anyhow::{ensure, Result};
-use cellar::sdk::consensus::CommandTransaction;
+use cellule::sdk::consensus::CommandTransaction;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 

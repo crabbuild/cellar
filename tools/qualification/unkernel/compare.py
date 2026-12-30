@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Run independently built Linux hosts in alternating order. No network in guests."""
 
@@ -16,6 +16,7 @@ import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
+DEFAULT_TRANSFER_BYTES = 65553
 REVISION = "a408422b3b9c9a128c008f52723acf18e94e69fa"
 SET = "kernels-d972500-d7.1-wkcpu.2-vdso.2-fence.1"
 DIGESTS = {
@@ -28,6 +29,10 @@ METRICS = ("warm_us", "prepared_uname_close_us", "fork_handle_us",
            "file_us", "sha256_us", "gzip_roundtrip_us", "upload_us", "download_us")
 PHASES = ("capture_us", "seal_us", "publish_us", "sync_us")
 SIZES = ("sealed_bytes", "read_bytes", "reused_bytes")
+SHARED_METRICS = ("write_us", "read_us")
+JIT_OPERATIONS = ("uname", "shell", "file", "sha256", "gzip", "upload", "download")
+JIT_COUNTERS = ("installed", "rebound", "compile_ns")
+BASE_KERNEL = "462be42ae29e3b0797dbb49fd55bf1a092d8b7f31c4dcd781c42038edd52d61b"
 
 
 def digest(path):
@@ -53,7 +58,7 @@ def reference(root):
                             "--output", target, url], check=True)
         if digest(target) != expected:
             raise ValueError(f"unexpected digest for {name}")
-    example = root / "crates/wasmkernel-sandbox/examples/cellar_reference.rs"
+    example = root / "crates/wasmkernel-sandbox/examples/cellule_reference.rs"
     example.parent.mkdir(exist_ok=True)
     source = (HERE / "reference.rs").read_bytes()
     if example.is_symlink():
@@ -61,16 +66,26 @@ def reference(root):
     if not example.exists() or example.read_bytes() != source:
         example.write_bytes(source)
     subprocess.run(["cargo", "+1.98.1", "build", "--release", "--locked", "-j1",
-                    "-p", "wasmkernel-sandbox", "--example", "cellar_reference"],
+                    "-p", "wasmkernel-sandbox", "--example", "cellule_reference"],
                    cwd=root, check=True)
-    return root / "target/release/examples/cellar_reference", fixture
+    return root / "target/release/examples/cellule_reference", fixture
 
 
-def measure(binary, kernel, directory, rounds, cpus, profile=None, *, cache=None, hit=False):
+def measure(binary, kernel, directory, rounds, cpus, profile=None, *, cache=None, hit=False,
+            transfer_bytes=DEFAULT_TRANSFER_BYTES):
     directory.mkdir()
     args = [binary, kernel, directory, str(rounds), str(cpus)]
     if profile:
         args += [profile, cache or directory / "cache"]
+    if transfer_bytes != DEFAULT_TRANSFER_BYTES:
+        if profile not in (None, "native"):
+            raise ValueError("custom payload requires the native pair")
+        args.append(str(transfer_bytes))
+    data = execute(directory, args)
+    return validate(data, rounds, profile, hit, transfer_bytes)
+
+
+def execute(directory, args):
     start = time.monotonic()
     with tempfile.TemporaryFile(dir=directory) as output:
         with subprocess.Popen(args, stdout=output) as process:
@@ -81,30 +96,78 @@ def measure(binary, kernel, directory, rounds, cpus, profile=None, *, cache=None
         elapsed = time.monotonic() - start
         output.seek(0)
         data = json.load(output)
-    report = validate(data, rounds, profile, hit)
-    report.update(seconds=elapsed, cpu_seconds=stats.ru_utime + stats.ru_stime,
-                  peak_rss_bytes=stats.ru_maxrss * (1 if sys.platform == "darwin" else 1024))
-    return report
+    if not isinstance(data, dict):
+        raise ValueError("expected a benchmark report")
+    data.update(seconds=elapsed, cpu_seconds=stats.ru_utime + stats.ru_stime,
+                peak_rss_bytes=stats.ru_maxrss * (1 if sys.platform == "darwin" else 1024))
+    return data
 
 
-def validate(data, rounds, profile, hit):
-    if profile is None:
-        data = dict(samples=data)
-    elif (not isinstance(data, dict) or data.get("profile") != profile
-          or data.get("cache_hit") is not hit or data.get("rewrite_hit") is not hit
-          or type(data.get("compile_us")) is not int or data["compile_us"] <= 0):
+def shared_files(cellule, peer, kernel, scratch, rounds, size):
+    """Measure kwshm separately. Both runtimes boot the same base kernel."""
+    if not 1 <= size <= 1 << 20 or not 1 <= rounds <= 100 or digest(kernel) != BASE_KERNEL:
+        raise ValueError("invalid shared file parameters or kernel")
+    binaries = {"cellule": cellule, "wasmkernel": peer}
+    runs = {name: [] for name in binaries}
+    order = [*binaries, *reversed(binaries)]
+    for i, name in enumerate(order):
+        directory = scratch / str(i)
+        directory.mkdir()
+        args = [binaries[name], kernel, directory, str(rounds), "1"]
+        if name == "cellule":
+            args.extend(["kwshm", directory / "cache", str(size)])
+        else:
+            args.extend([str(size), "kwshm"])
+        report = execute(directory, args)
+        if name == "cellule" and (report.get("cache_hit") is not False
+                                  or report.get("rewrite_hit") is not False):
+            raise ValueError("expected a fresh shared file benchmark cache")
+        rows = report.get("samples")
+        if (report.get("profile") != "kwshm" or type(report.get("transfer_bytes")) is not int
+                or report["transfer_bytes"] != size or not isinstance(rows, list) or len(rows) != rounds
+                or any(not isinstance(row, list) or len(row) != len(SHARED_METRICS)
+                       or any(type(us) is not int or us <= 0 for us in row) for row in rows)):
+            raise ValueError("invalid shared file samples")
+        runs[name].append(report)
+    summary = {k: summarize(v, SHARED_METRICS) for k, v in runs.items()}
+    return dict(host=platform.platform(), cpus=1, memory_mib=256, reference=REVISION,
+                kernel_sha256=BASE_KERNEL, transfer_bytes=size, order=order, metrics=SHARED_METRICS,
+                binaries={k: digest(v) for k, v in binaries.items()}, runs=runs, summary=summary)
+
+
+def validate(data, rounds, profile, hit, transfer_bytes=DEFAULT_TRANSFER_BYTES):
+    if (not isinstance(data, dict) or type(data.get("transfer_bytes")) is not int
+            or data["transfer_bytes"] != transfer_bytes):
+        raise ValueError("unexpected transfer size")
+    if data.get("profile") != profile or (profile is not None and (
+            data.get("cache_hit") is not hit or data.get("rewrite_hit") is not hit
+            or type(data.get("compile_us")) is not int or data["compile_us"] <= 0)):
         raise ValueError("unexpected profile, compilation time or cache reuse")
+    if profile == "parallel":
+        if type(data.get("compiler_threads")) is not int or data["compiler_threads"] != 4:
+            raise ValueError("expected four kernel compiler threads")
+    elif "compiler_threads" in data:
+        raise ValueError("unexpected compiler threads in control")
     rows = data.get("samples")
-    if profile in ("jit", "cached-jit"):
+    if profile in ("jit", "cached-jit", "jit-chained", "cached-jit-chained"):
         stats = data.get("jit")
+        chaining = profile.endswith("-chained")
         if (not isinstance(stats, dict)
                 or any(type(stats.get(k)) is not int or stats[k] < 0
-                       for k in ("installed", "exhausted", "rejected", "source_bytes",
-                                 "native_bytes", "peak_vm_bytes", "compile_ns", "backoffs"))
+                       for k in ("installed", "rebound", "binding_limit", "chained", "dispatch_tables",
+                                 "exhausted", "rejected", "source_bytes", "native_bytes",
+                                 "peak_vm_bytes", "compile_ns", "backoffs"))
+                or any((stats[k] > 0) != chaining for k in ("chained", "dispatch_tables"))
+                or stats["chained"] > stats["installed"]
+                or stats["dispatch_tables"] > stats["installed"] + stats["rebound"]
+                or stats["binding_limit"] or (rounds >= 20 and not stats["rebound"])
                 or not stats["installed"] or stats["rejected"] or not stats["source_bytes"]
                 or not stats["compile_ns"] or stats["backoffs"] > stats["installed"]
                 or not 0 < stats["peak_vm_bytes"] <= min(stats["native_bytes"], 16 << 20)):
             raise ValueError("missing or failed guest JIT activity")
+        validate_jit_activity(data.get("jit_activity"), rounds, stats)
+    elif "jit_activity" in data or "jit" in data:
+        raise ValueError("unexpected guest JIT activity")
     if (not isinstance(rows, list) or len(rows) != rounds or
             any(not isinstance(row, list) or len(row) != len(METRICS)
                 or any(type(v) is not int or v < 0 for v in row) or row[2] > row[3]
@@ -114,6 +177,24 @@ def validate(data, rounds, profile, hit):
     if profile is not None:
         validate_publications(data.get("publications"), rows)
     return data
+
+
+def validate_jit_activity(activity, rounds, totals):
+    """Per-operation deltas exclude boot and workspace activity in the process totals."""
+    if not isinstance(activity, dict) or set(activity) != set(JIT_OPERATIONS):
+        raise ValueError("missing guest JIT operation")
+    sums = [0] * len(JIT_COUNTERS)
+    for rows in activity.values():
+        if not isinstance(rows, list) or len(rows) != rounds:
+            raise ValueError("missing guest JIT rounds")
+        for row in rows:
+            if (not isinstance(row, list) or len(row) != len(JIT_COUNTERS)
+                    or any(type(n) is not int or n < 0 for n in row)):
+                raise ValueError("invalid guest JIT sample")
+            sums = [a + b for a, b in zip(sums, row)]
+    if (any(n > totals[k] for k, n in zip(JIT_COUNTERS, sums))
+            or (rounds >= 20 and not all(sums))):
+        raise ValueError("inconsistent guest JIT counters")
 
 
 def validate_publications(publications, rows):
@@ -133,11 +214,11 @@ def validate_publications(publications, rows):
 def profiles(cpus, extended=False):
     # Keep the tracked serial profile as a control for compact dispatch.
     # The two profiles use the same optimizer, exact marks and CPU count.
-    order = {"cellar": "portable", "wasmkernel": None, "optimized": "serial"}
+    order = {"cellule": "portable", "wasmkernel": None, "optimized": "serial"}
     if cpus == 1:
         order["compute"] = "compute"
         if extended:
-            order.update(native="native", jit="jit")
+            order.update(native="native", jit="jit", chained="jit-chained", parallel="parallel")
     elif extended:
         raise ValueError("native file and JIT comparisons require one vCPU")
     else:
@@ -145,28 +226,44 @@ def profiles(cpus, extended=False):
     return order
 
 
-def paired(cellar, kernel, reference_host, scratch, rounds, cpus, partial=None, *, extended=False):
-    order = profiles(cpus, extended)
+def paired(cellule, kernel, reference_host, scratch, rounds, cpus, partial=None, *, extended=False,
+           native_transfer_bytes=None):
+    if native_transfer_bytes is not None:
+        if (type(native_transfer_bytes) is not int or not 1 <= native_transfer_bytes <= 1 << 20
+                or cpus != 1 or extended):
+            raise ValueError("native pair requires one vCPU and 1–1048576 bytes")
+        order = {"native": "native", "wasmkernel": None}
+    else:
+        order = profiles(cpus, extended)
+    transfer_bytes = native_transfer_bytes or DEFAULT_TRANSFER_BYTES
     runs = {name: [] for name in order}
     for i, name in enumerate([*order, *reversed(order)]):
-        binary, image = reference_host if name == "wasmkernel" else (cellar, kernel)
+        binary, image = reference_host if name == "wasmkernel" else (cellule, kernel)
         try:
-            runs[name].append(measure(binary, image, scratch / str(i), rounds, cpus, order[name]))
+            runs[name].append(measure(binary, image, scratch / str(i), rounds, cpus, order[name],
+                                      transfer_bytes=transfer_bytes))
         except (OSError, ValueError, subprocess.CalledProcessError) as exc:
             # A partial run has no ratios. Preserve successful processes for
             # diagnosis without passing them to the comparison or its gates.
             if partial is not None:
                 with partial.open("x") as output:
-                    json.dump(dict(cpus=cpus, rounds=rounds, reference=REVISION,
+                    json.dump(dict(cpus=cpus, rounds=rounds, reference=REVISION, transfer_bytes=transfer_bytes,
                                    failed_profile=name, process=i + 1, runs=runs), output)
             raise RuntimeError(f"{cpus} vCPUs, {name}, process {i + 1} failed") from exc
     return runs
 
 
-def summarize(runs):
+def summarize(runs, metrics=METRICS):
     rows = [row for run in runs for row in run["samples"]]
     latencies = {name: {f"p{p}": sorted(values)[math.ceil(len(rows) * p / 100) - 1]
-                   for p in (50, 95, 99)} for name, values in zip(METRICS, zip(*rows))}
+                   for p in (50, 95, 99)} for name, values in zip(metrics, zip(*rows))}
+    if all("jit_activity" in run for run in runs):
+        activity = {}
+        for op in JIT_OPERATIONS:
+            samples = [sample for run in runs for sample in run["jit_activity"][op]]
+            activity[op] = {key: sum(values) for key, values in zip(JIT_COUNTERS, zip(*samples))}
+            activity[op]["rounds_compiling"] = sum(row[2] > 0 for row in samples)
+        latencies["jit_activity"] = activity
     if all("publications" in run for run in runs):
         publications = {}
         for name in ("fork", "reopen"):
@@ -194,7 +291,7 @@ def compare_profiles(baseline, optimized):
 
 
 def relative_to_reference(summary):
-    """Ratios below one favor Cellar. Keep unlike operations separate."""
+    """Ratios below one favor Cellule. Keep unlike operations separate."""
     reference = summary["wasmkernel"]
     report = {}
     for name, candidate in summary.items():
@@ -247,30 +344,46 @@ def repeatability(runs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scratch", type=Path, required=True, help="private benchmark directory")
-    parser.add_argument("--cellar", type=Path, default=Path("target/release/examples/unkernel-compare"))
+    parser.add_argument("--cellule", type=Path, default=Path("target/release/examples/unkernel-compare"))
     parser.add_argument("--partial", type=Path,
                         help="write completed runs separately on a process failure")
     parser.add_argument("--cpus", type=int, choices=range(1, 17), default=1)
     parser.add_argument("--rounds", type=int, choices=range(1, 101), default=10)
-    parser.add_argument("--extended", action="store_true",
+    choice = parser.add_mutually_exclusive_group()
+    choice.add_argument("--extended", action="store_true",
                         help="include native file operations and guest JIT as separate one-vCPU profiles")
+    choice.add_argument("--native-transfer-bytes", type=int,
+                        help="compare the native file API and WasmKernel on a single vCPU, up to 1 MiB")
+    choice.add_argument("--shared-file-bytes", type=int,
+                        help="compare named kwshm transfers on one vCPU, up to 1 MiB")
     args = parser.parse_args()
+    if args.shared_file_bytes is not None and (
+            args.cpus != 1 or not 1 <= args.shared_file_bytes <= 1 << 20 or args.partial):
+        parser.error("--shared-file-bytes requires one vCPU, 1–1048576 bytes and no partial report")
+    if args.native_transfer_bytes is not None and (
+            args.cpus != 1 or not 1 <= args.native_transfer_bytes <= 1 << 20):
+        parser.error("--native-transfer-bytes requires one vCPU and 1–1048576 bytes")
     root = args.scratch.resolve()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     kernel = HERE / "unkernel.wasm"
-    cellar = args.cellar.resolve(strict=True)
+    cellule = args.cellule.resolve(strict=True)
     host = reference(root / "wk")
     with tempfile.TemporaryDirectory(dir=root) as tmp:
-        runs = paired(cellar, kernel, host, Path(tmp), args.rounds, args.cpus, args.partial,
-                      extended=args.extended)
-    cellar_digest = digest(cellar)
-    binaries = {name: cellar_digest for name in runs}
+        if args.shared_file_bytes is not None:
+            print(json.dumps(shared_files(cellule, host[0], kernel, Path(tmp), args.rounds,
+                                          args.shared_file_bytes), indent=2))
+            return
+        runs = paired(cellule, kernel, host, Path(tmp), args.rounds, args.cpus, args.partial,
+                      extended=args.extended, native_transfer_bytes=args.native_transfer_bytes)
+    cellule_digest = digest(cellule)
+    binaries = {name: cellule_digest for name in runs}
     binaries["wasmkernel"] = digest(host[0])
     summary = {name: summarize(data) for name, data in runs.items()}
-    ratios = compare_profiles(summary["cellar"], summary["optimized"])
+    ratios = (compare_profiles(summary["cellule"], summary["optimized"])
+              if args.native_transfer_bytes is None else None)
     print(json.dumps(dict(host=platform.platform(), cpus=args.cpus, memory_mib=256,
                           reference=REVISION, reference_set=SET, kernel_sha256=digest(kernel),
-                          transfer_bytes=65553,
+                          transfer_bytes=args.native_transfer_bytes or DEFAULT_TRANSFER_BYTES,
                           binaries=binaries,
                           metrics=METRICS, runs=runs,
                           summary=summary, optimized_over_baseline=ratios,

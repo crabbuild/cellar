@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 // Node 24 client: no npm WebSocket or SSE client dependency is needed.
 import assert from "node:assert/strict";

@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Operating Foca discovery
 
@@ -6,9 +6,9 @@ Purpose: Keep discovery responsive during restarts, overload and credential chan
 
 Status: **Proposed** · [Foca adapter](gossip-discovery.md) · [Quorum operations](quorum-operations.md)
 
-When [Foca](../../../crates/cellar/durability/raft/discovery/service.rs) becomes defunct or trust expires, targeted resolution continues.
-The [managed supervisor](../../../crates/cellar/durability/raft/discovery/supervisor.rs) requests a signed successor. [Service listeners](service-listeners.md) renew their gossip generation within the existing boot.
-Changing the address or boot key requires a managed restart. The platform supplies certificates and Cellar orders installation.
+When [Foca](../../../crates/cellule/durability/raft/discovery/service.rs) becomes defunct or trust expires, targeted resolution continues.
+The [managed supervisor](../../../crates/cellule/durability/raft/discovery/supervisor.rs) requests a signed successor. [Service listeners](service-listeners.md) renew their gossip generation within the existing boot.
+Changing the address or boot key requires a managed restart. The platform supplies certificates and Cellule orders installation.
 
 Check [partition assignment](discovery-scale.md#choose-the-gossip-partitions) for missing peers. Issuer changes need local bidirectional traffic.
 
@@ -54,7 +54,7 @@ cannot undo the change. A new boot 8 supersedes both generations.
    Wait for `Active` and a successful authenticated exchange before reporting recovery.
 
 Compare generations only within an exact authorized boot. Reject old packet
-sources, destinations and relay targets. The [codec](../../../crates/cellar/durability/raft/discovery/codec.rs)
+sources, destinations and relay targets. The [codec](../../../crates/cellule/durability/raft/discovery/codec.rs)
 strips stale updates from authenticated replies using the current boot and one
 previously verified identity per node. Retired identities can only discard a
 rumor. Unknown or newer generations still require catalog verification.
@@ -63,7 +63,7 @@ rumor. Unknown or newer generations still require catalog verification.
 
 - Allow one pending request and three changes per boot per ten minutes, rotations included. Double retry ceilings up to 60 seconds.
 - Up to 64 participants use random delays of 1–5 seconds. Larger fleets spread automatic writers by verified roster position. At 1,000 participants the initial window is 45 seconds after a defunct instance and 60 seconds after trust expiry.
-- Wall time aligns attempts. Clock skew can cause collisions. Monotonic deadlines and conditional writes still apply. Target five changes per second. Cellar has no global rate enforcement.
+- Wall time aligns attempts. Clock skew can cause collisions. Monotonic deadlines and conditional writes still apply. Target five changes per second. Cellule has no global rate enforcement.
 
 Above 64 owners, sample observed peers from a random offset until convergence or 60 seconds after renewal. Wait 400–650 ms, or 750–1,000 ms after slow successes.
 Ordinary announcements still probe missing peers.
@@ -128,7 +128,7 @@ configuration and resubmit pending changes after restart.
 
 The host tests a mutual TLS handshake against its registered name before
 retiring the old owner. A failed preflight leaves the current owner running.
-While a [signed renewal](../../../crates/cellar/durability/raft/fleet_catalog/discovery_index.rs)
+While a [signed renewal](../../../crates/cellule/durability/raft/fleet_catalog/discovery_index.rs)
 is pending, targeted peer resolution continues. Cancellation of the caller
 does not cancel publication. Check peer exchanges separately after success.
 
@@ -144,7 +144,7 @@ Restrict listeners to the fleet network. Require a unique leaf, the enrolled
 | Boot key change | Use the managed restart path and new boot binding. A discovery generation alone cannot rotate a boot key |
 | Failed rollout | Pause promotion. Retain the last still-valid configuration only if unrevoked. Expiry or unknown trust degrades discovery. Never disable verification |
 
-[Denials](../../../crates/cellar/durability/raft/fleet_catalog/revocation.rs)
+[Denials](../../../crates/cellule/durability/raft/fleet_catalog/revocation.rs)
 persist across restarts and root changes. Each fleet can deny 4,096 leaves.
 Use separate Raft credentials. Reenroll disconnected hosts before joining.
 
@@ -163,8 +163,8 @@ catalog.begin_discovery_rollout(&cut, &request, &change, timeout).await?;
 rotation.roll_trust(request.operation, change, new_chain, new_key).await?;
 ```
 
-The [catalog](../../../crates/cellar/durability/raft/fleet_catalog/trust_rollout.rs)
-orders the changes. The [owner](../../../crates/cellar/durability/raft/discovery/rollout.rs)
+The [catalog](../../../crates/cellule/durability/raft/fleet_catalog/trust_rollout.rs)
+orders the changes. The [owner](../../../crates/cellule/durability/raft/discovery/rollout.rs)
 keeps gossip running between steps. Each step consumes one renewal.
 A 200 ms slot per boot spreads attempts across the roster. Allow extra time
 for rate limits, active disruptions, conflicts and issuer outages.
@@ -222,15 +222,15 @@ before adopting another transport. Keep targeted-only mode during investigation.
 ## Operator response
 
 Scrape `/api/v1/fleets/{fleet}/raft/discovery/metrics` on each observer with
-a `MetadataRead` grant. Use the job name `cellar-raft-discovery`, a 15-second
+a `MetadataRead` grant. Use the job name `cellule-raft-discovery`, a 15-second
 interval and deployment labels for fleet and zone. Keep each target pinned
 to one observer so its counters have a single source.
 
 The [alerts](../../../tools/multi-raft/discovery.rules.yml) warn after three automatic renewals in ten minutes. Check `last_renewal`. Rotations and resumes consume slots but do not increase `automatic_renewals`.
-`CellarDiscoveryTransportPressure` also warns after two minutes of local backoff with incomplete coverage. Check `backoff_reason` and compare changes in `feed_requests`, `renewal_samples` (extra requests) and `feed_replies` (accepted replies).
+`CelluleDiscoveryTransportPressure` also warns after two minutes of local backoff with incomplete coverage. Check `backoff_reason` and compare changes in `feed_requests`, `renewal_samples` (extra requests) and `feed_replies` (accepted replies).
 Recent exchange requires an accepted inbound frame within 30 seconds.
 
-`CellarDiscoveryCoverageGap` warns after three minutes of incomplete local coverage despite recent traffic. Compare published generations and verify endpoints directly.
+`CelluleDiscoveryCoverageGap` warns after three minutes of incomplete local coverage despite recent traffic. Compare published generations and verify endpoints directly.
 `targeted_only` suppresses coverage and exchange warnings. Stale trust and denied leaves still alert.
 Test with `promtool test rules tools/multi-raft/discovery.rules.test.yml`.
 
@@ -245,6 +245,6 @@ Test with `promtool test rules tools/multi-raft/discovery.rules.test.yml`.
 
 | Concern | Existing source |
 | --- | --- |
-| Normal and maintenance boots | [boots.rs](../../../crates/cellar/durability/raft/fleet_catalog/boots.rs), [rejoin/boot.rs](../../../crates/cellar/durability/raft/fleet_catalog/maintenance/rejoin/boot.rs) |
-| Trust reader and pin | [nodes.rs](../../../crates/cellar/durability/raft/fleet_catalog/nodes.rs), [catalog](../../../crates/cellar/durability/raft/fleet_catalog/mod.rs) |
-| Refresh and fencing | [directory.rs](../../../crates/cellar/durability/raft/group_host/directory.rs), [transport_fleet.rs](../../../crates/cellar/durability/raft/transport_fleet.rs) |
+| Normal and maintenance boots | [boots.rs](../../../crates/cellule/durability/raft/fleet_catalog/boots.rs), [rejoin/boot.rs](../../../crates/cellule/durability/raft/fleet_catalog/maintenance/rejoin/boot.rs) |
+| Trust reader and pin | [nodes.rs](../../../crates/cellule/durability/raft/fleet_catalog/nodes.rs), [catalog](../../../crates/cellule/durability/raft/fleet_catalog/mod.rs) |
+| Refresh and fencing | [directory.rs](../../../crates/cellule/durability/raft/group_host/directory.rs), [transport_fleet.rs](../../../crates/cellule/durability/raft/transport_fleet.rs) |

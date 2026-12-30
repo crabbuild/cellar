@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Build and run the FleetCare application on an isolated Colima/RustFS fleet."""
 import argparse
@@ -288,10 +288,10 @@ class FleetCareHarness(Harness):
         tables = set()
         for i in range(3):
             key = hashlib.sha256(f"node{i+1}\0state:{self.vm_root}/node{i+1}/state".encode()).hexdigest()
-            tables.add(f"cellar_{key[:24]}")
-            if command("docker", "ps", "-aq", "--filter", f"label=cellar.host={key}"):
+            tables.add(f"cellule_{key[:24]}")
+            if command("docker", "ps", "-aq", "--filter", f"label=cellule.host={key}"):
                 raise RuntimeError("private SDK child containers remain after cleanup")
-            if command("docker", "network", "ls", "-q", "--filter", f"label=cellar.host={key}"):
+            if command("docker", "network", "ls", "-q", "--filter", f"label=cellule.host={key}"):
                 raise RuntimeError("private SDK child networks remain after cleanup")
         if hasattr(self.args, "sandbox_image"):
             state = json.loads(command("docker", "run", "--rm", "--name", self.tag + "-cleanup-verify",
@@ -313,48 +313,48 @@ class FleetCareHarness(Harness):
         # unique VM directories. Remove only this harness's resources.
         for i in range(3):
             key = hashlib.sha256(f"node{i+1}\0state:{self.vm_root}/node{i+1}/state".encode()).hexdigest()
-            child_ids = command("docker","ps","-aq","--filter",f"label=cellar.host={key}").splitlines()
+            child_ids = command("docker","ps","-aq","--filter",f"label=cellule.host={key}").splitlines()
             if child_ids:
                 command("docker","rm","-f",*child_ids,check=False)
-            network_ids = command("docker","network","ls","-q","--filter",f"label=cellar.host={key}").splitlines()
+            network_ids = command("docker","network","ls","-q","--filter",f"label=cellule.host={key}").splitlines()
             for identity in network_ids:
                 command("docker","network","rm",identity,check=False)
             if hasattr(self.args,"sandbox_image"):
                 command("docker","run","--rm","--network","host","--cap-add","NET_ADMIN", "--cpus",".0625","--memory","16m",
-                    "--entrypoint","nft",self.args.sandbox_image,"delete","table","inet",f"cellar_{key[:24]}",check=False)
+                    "--entrypoint","nft",self.args.sandbox_image,"delete","table","inet",f"cellule_{key[:24]}",check=False)
         super().cleanup()
 
     def start_node(self, i, bucket, durability):
         resources = node_resources(self.args, i)
         env = {
             "AWS_ACCESS_KEY_ID": self.access, "AWS_SECRET_ACCESS_KEY": self.secret,
-            "CELLAR_NODE": f"node{i+1}", "FLEETCARE_TOKEN": self.token,
+            "CELLULE_NODE": f"node{i+1}", "FLEETCARE_TOKEN": self.token,
             "FLEETCARE_PROFILE": self.args.profile, "FLEETCARE_ASYNC": "1",
             "FLEETCARE_SIMULATOR": "http://technician:8080",
             "FLEETCARE_CONTAINER_IMAGE": self.args.sandbox_image, "FLEETCARE_FENCE_IMAGE": self.args.sandbox_image,
-            "CELLAR_ASSET_CACHE_DIR": f"{self.vm_root}/node{i+1}/asset-cache",
-            "CELLAR_PERF_DATA_DIR": f"{self.vm_root}/node{i+1}/state", "CELLAR_PERF_THREADS": resources["threads"],
-            "CELLAR_PERF_PEER_KEY": self.peer_key,
-            "CELLAR_PERF_MAX_RESIDENT": str(self.args.max_resident),
-            "CELLAR_PERF_MAX_CACHED_ROUTES": str(self.args.max_cached_routes),
-            "CELLAR_PERF_MAX_REQUESTS": str(self.args.max_requests),
-            "CELLAR_PERF_SHUTDOWN_MS": str(self.args.shutdown_ms), "CELLAR_PERF_DURABILITY": durability,
-            "CELLAR_PERF_WAKE_MS": str(self.args.wake_ms),
-            "CELLAR_PERF_MEMORY_PRESSURE": self.args.memory_pressure,
-            "CELLAR_TEST_DATA_DIR": f"{self.vm_root}/node{i+1}/state", "CELLAR_TOKIO_THREADS": resources["threads"],
-            "CELLAR_MAX_RESIDENT_CELLS": str(self.args.max_resident),
-            "CELLAR_MAX_CACHED_ROUTES": str(self.args.max_cached_routes),
-            "CELLAR_MAX_REQUESTS": str(self.args.max_requests), "CELLAR_ACTIVATIONS": "64",
-            "CELLAR_MAX_STATELESS_ISOLATES": "2", "CELLAR_MAX_CELL_REQUESTS": "16",
-            "CELLAR_HANDLER_BUDGET_S": "30", "CELLAR_ADMISSION_WAIT_MS": "100",
-            "CELLAR_OPERATION_DEADLINE_MS": "30000",
-            "CELLAR_RELEASES": "32", "CELLAR_PLACEMENT_WEIGHT": "1",
-            "CELLAR_PRESSURE_OWNERSHIP": "sticky", "CELLAR_WAKER_TICK_MS": str(self.args.wake_ms),
-            "CELLAR_DURABILITY": durability, "CELLAR_SHUTDOWN_TOTAL_MS": str(self.args.shutdown_ms),
-            "CELLAR_SHUTDOWN_REPORT_JSON": "1", "RUST_LOG": "warn",
+            "CELLULE_ASSET_CACHE_DIR": f"{self.vm_root}/node{i+1}/asset-cache",
+            "CELLULE_PERF_DATA_DIR": f"{self.vm_root}/node{i+1}/state", "CELLULE_PERF_THREADS": resources["threads"],
+            "CELLULE_PERF_PEER_KEY": self.peer_key,
+            "CELLULE_PERF_MAX_RESIDENT": str(self.args.max_resident),
+            "CELLULE_PERF_MAX_CACHED_ROUTES": str(self.args.max_cached_routes),
+            "CELLULE_PERF_MAX_REQUESTS": str(self.args.max_requests),
+            "CELLULE_PERF_SHUTDOWN_MS": str(self.args.shutdown_ms), "CELLULE_PERF_DURABILITY": durability,
+            "CELLULE_PERF_WAKE_MS": str(self.args.wake_ms),
+            "CELLULE_PERF_MEMORY_PRESSURE": self.args.memory_pressure,
+            "CELLULE_TEST_DATA_DIR": f"{self.vm_root}/node{i+1}/state", "CELLULE_TOKIO_THREADS": resources["threads"],
+            "CELLULE_MAX_RESIDENT_CELLS": str(self.args.max_resident),
+            "CELLULE_MAX_CACHED_ROUTES": str(self.args.max_cached_routes),
+            "CELLULE_MAX_REQUESTS": str(self.args.max_requests), "CELLULE_ACTIVATIONS": "64",
+            "CELLULE_MAX_STATELESS_ISOLATES": "2", "CELLULE_MAX_CELL_REQUESTS": "16",
+            "CELLULE_HANDLER_BUDGET_S": "30", "CELLULE_ADMISSION_WAIT_MS": "100",
+            "CELLULE_OPERATION_DEADLINE_MS": "30000",
+            "CELLULE_RELEASES": "32", "CELLULE_PLACEMENT_WEIGHT": "1",
+            "CELLULE_PRESSURE_OWNERSHIP": "sticky", "CELLULE_WAKER_TICK_MS": str(self.args.wake_ms),
+            "CELLULE_DURABILITY": durability, "CELLULE_SHUTDOWN_TOTAL_MS": str(self.args.shutdown_ms),
+            "CELLULE_SHUTDOWN_REPORT_JSON": "1", "RUST_LOG": "warn",
         }
         if self.args.memory_pressure == 'off':
-            env['CELLAR_MAX_RSS_MB'] = '0'
+            env['CELLULE_MAX_RSS_MB'] = '0'
         arguments = ["docker", "run", "-d", "--name", self.nodes[i], "--network", "host",
                      "--add-host", f"rustfs:{self.store_ip}", "--add-host", f"technician:{self.simulator_ip}", "--cpus", resources["cpus"], "--cpuset-cpus", resources["cpu_set"],
                      "--memory", resources["memory"], "--memory-swap", resources["memory"], "--ulimit", "nofile=65536:65536",
@@ -375,7 +375,7 @@ class FleetCareHarness(Harness):
                 (self.output / f"{scenario}-failed-start-node{i+1}.log").write_text(logs(self.nodes[i]))
                 raise RuntimeError(f"node{i+1} exited during startup; see saved logs")
             try:
-                request(f"http://127.0.0.1:{self.args.port+1+i}/.well-known/cellar/health")
+                request(f"http://127.0.0.1:{self.args.port+1+i}/.well-known/cellule/health")
                 break
             except Exception:
                 if time.monotonic() >= deadline:
@@ -850,7 +850,7 @@ def main():
         parser.error("use matching COLIMA_PROFILE/DOCKER_CONTEXT with at least 10 (12 for four backend CPUs) vCPUs/20 GiB for capacity or 8 vCPUs/16 GiB for standard; 8-GiB RustFS requires a 24-GiB VM")
     digest = source_digest()
     checkout = hashlib.sha256(str(ROOT).encode()).hexdigest()[:12]
-    args.image = args.image or f"cellar-fleetcare:{checkout}-{digest[:12]}"
+    args.image = args.image or f"cellule-fleetcare:{checkout}-{digest[:12]}"
     harness = FleetCareHarness(args)
     print(f"Artifacts: {harness.output}", flush=True)
     completed = False
@@ -891,21 +891,21 @@ def main():
         if not args.no_build:
             with (harness.output / "build.log").open("w") as output:
                 subprocess.run(["docker", "build", "-f", "tools/perf/fleetcare.Dockerfile", "-t", args.image,
-                                "--build-arg", f"TARGET_CACHE_ID=cellar-fleetcare-{checkout}",
+                                "--build-arg", f"TARGET_CACHE_ID=cellule-fleetcare-{checkout}",
                                 "--build-arg", f"SOURCE_DIGEST={digest}", "."], stdout=output, stderr=subprocess.STDOUT, check=True)
         image = json.loads(command("docker", "image", "inspect", args.image))[0]
-        if image["Config"]["Labels"].get("io.cellar.fleetcare.source-digest") != digest:
+        if image["Config"]["Labels"].get("io.cellule.fleetcare.source-digest") != digest:
             raise RuntimeError("image does not match current application/framework/client source")
         sandbox_tag = args.image + "-sandbox"
         if not args.no_build:
             with (harness.output / "sandbox-build.log").open("w") as output:
                 subprocess.run(["docker", "build", "-f", "tools/perf/fleetcare.Dockerfile", "--target", "sandbox", "-t", sandbox_tag,
-                    "--build-arg", f"TARGET_CACHE_ID=cellar-fleetcare-{checkout}", "--build-arg", f"SOURCE_DIGEST={digest}", "."],
+                    "--build-arg", f"TARGET_CACHE_ID=cellule-fleetcare-{checkout}", "--build-arg", f"SOURCE_DIGEST={digest}", "."],
                     stdout=output,stderr=subprocess.STDOUT,check=True)
         sandbox = json.loads(command("docker", "image", "inspect", sandbox_tag))[0]
-        if sandbox["Config"]["Labels"].get("io.cellar.fleetcare.source-digest") != digest:
+        if sandbox["Config"]["Labels"].get("io.cellule.fleetcare.source-digest") != digest:
             raise RuntimeError("sandbox image does not match current source")
-        args.sandbox_image = "cellar-image:" + sandbox["Id"].removeprefix("sha256:")
+        args.sandbox_image = "cellule-image:" + sandbox["Id"].removeprefix("sha256:")
         command("docker", "tag", sandbox_tag, args.sandbox_image)
         metadata["sandbox_image"] = sandbox["Id"]
         if source_digest() != digest:

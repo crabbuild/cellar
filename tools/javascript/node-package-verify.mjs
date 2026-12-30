@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { readFile, readdir, lstat } from "node:fs/promises";
 import { createHash } from "node:crypto";
@@ -10,7 +10,7 @@ const manifest = JSON.parse(
 );
 if (
   manifest.format !== 1 ||
-  manifest.kind !== "cellar-node-directory" ||
+  manifest.kind !== "cellule-node-directory" ||
   manifest.platform !== process.platform ||
   manifest.arch !== process.arch ||
   manifest.node !== process.versions.node

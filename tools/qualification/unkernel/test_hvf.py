@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 """Verify hardware benchmark accounting without Hypervisor.framework."""
 
 import unittest
@@ -28,13 +28,13 @@ class Hardware(unittest.TestCase):
 
     def test_reverse_order_and_combined_percentiles(self):
         calls = Mock()
-        calls.cellar.side_effect = [process(False, (99, 100)), process(),
+        calls.cellule.side_effect = [process(False, (99, 100)), process(),
                                     process(times=(30, 40))]
         calls.peer.side_effect = [[20, 40], [60, 80]]
-        result = hvf.campaign(calls.cellar, calls.peer, 2)
+        result = hvf.campaign(calls.cellule, calls.peer, 2)
         order = [name for name, args, _ in calls.mock_calls]
-        self.assertEqual(order, ["cellar", "cellar", "peer", "peer", "cellar"])
-        self.assertEqual(result["cellar_us"], {"p50": 20, "p95": 40})
+        self.assertEqual(order, ["cellule", "cellule", "peer", "peer", "cellule"])
+        self.assertEqual(result["cellule_us"], {"p50": 20, "p95": 40})
         self.assertEqual(result["wasmkernel_us"], {"p50": 40, "p95": 80})
         self.assertEqual(result["uncached_probe_us"], [99, 100])
         self.assertEqual(result["syscall_exits"], [11] * 4)
@@ -58,7 +58,7 @@ class Hardware(unittest.TestCase):
             hvf.campaign(Mock(return_value=process(False, (1,))), None, 2)
 
     def test_single_host_keeps_the_requested_round_count(self):
-        cellar = Mock(side_effect=[process(False), process(times=(20, 40, 60))])
-        result = hvf.campaign(cellar, None, 3)
-        self.assertEqual(result["cellar_us"], {"p50": 40, "p95": 60})
+        cellule = Mock(side_effect=[process(False), process(times=(20, 40, 60))])
+        result = hvf.campaign(cellule, None, 3)
+        self.assertEqual(result["cellule_us"], {"p50": 40, "p95": 60})
         self.assertNotIn("relative_to_wasmkernel", result)

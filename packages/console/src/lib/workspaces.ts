@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { useCallback, useEffect, useSyncExternalStore } from "react"
 import { useLocation, useNavigate } from "react-router-dom"

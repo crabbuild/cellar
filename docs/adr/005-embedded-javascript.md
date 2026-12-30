@@ -1,8 +1,8 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # ADR 005: Run JavaScript above the native SDK
 
-Status: Accepted · Recorded 2026-10-22 · [Design](../design/language-runtimes.md) · [Guide](../../crates/cellar-javascript/README.md) · [Code](../../crates/cellar-javascript/lib.rs)
+Status: Accepted · Recorded 2026-10-22 · [Design](../design/language-runtimes.md) · [Guide](../../crates/cellule-javascript/README.md) · [Code](../../crates/cellule-javascript/lib.rs)
 
 This record extends [ADR 001](001-native-applications.md), which keeps JavaScript
 engines out of the native host.
@@ -15,7 +15,7 @@ JavaScript event loop cannot provide. npm code also comes in two kinds:
 
 | Code | What it needs |
 | --- | --- |
-| Business logic and pure libraries | ECMAScript and the Cellar SDK |
+| Business logic and pure libraries | ECMAScript and the Cellule SDK |
 | Vendor SDKs, agents and native addons | Node APIs, timers, sockets and a module loader |
 
 ## Decision
@@ -29,7 +29,7 @@ flowchart LR
     node --> inv
 ```
 
-- Keep both runtimes in the optional `cellar-javascript` crate, behind features
+- Keep both runtimes in the optional `cellule-javascript` crate, behind features
   that are off by default. A project that embeds an engine must also set
   `"javascript": true`.
 - Embed V8 directly for code that fits in one bundle.
@@ -44,11 +44,11 @@ flowchart LR
 
 - The native host, the decision core and Python applications build without a
   JavaScript engine.
-- Cellar maintains its own SDK facade, bundle format, limits and promise loop. V8
+- Cellule maintains its own SDK facade, bundle format, limits and promise loop. V8
   handlers have no Node or browser APIs.
 - Both runtimes run trusted code. A blocked handler stops the whole application,
   which then needs a supervised restart.
-- Cellar never replays an interrupted handler, because its effects are unknown.
+- Cellule never replays an interrupted handler, because its effects are unknown.
 - A Node application ships more files: the Node executable, modules and
   dependencies.
 - On a cell group, V8 and Node have different voting identities. Moving a class

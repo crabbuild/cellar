@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -6,8 +6,8 @@ import { readFileSync } from "node:fs";
 import { create, fromBinary, toBinary } from "@bufbuild/protobuf";
 import { configureTextEncoding } from "@bufbuild/protobuf/wire";
 import { Int64ValueSchema, StructSchema, ValueSchema } from "@bufbuild/protobuf/wkt";
-import { createCodec } from "../../packages/cellar-sdk/rpc/codec.js";
-import { prepareMessage } from "../../packages/cellar-sdk/rpc/message.js";
+import { createCodec } from "../../packages/cellule-sdk/rpc/codec.js";
+import { prepareMessage } from "../../packages/cellule-sdk/rpc/message.js";
 import { AllTypesSchema, RuntimeMappingsSchema } from "./fixtures/profile-generated/javascript/profile_pb.js";
 import { IncrementRequestSchema, IncrementResponseSchema } from "./fixtures/generated/javascript/counter_pb.js";
 

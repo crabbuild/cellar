@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 """Run a complete, paired fleet comparison in a private Lima home."""
 
 import argparse
@@ -181,9 +181,9 @@ def trial(lab, spec, args, *, samples=None):
         if paired_depth is not None:
             script += f" {paired_depth}"
         if args.suite == "services":
-            script = f"env CELLAR_PERF_SERVICES=true {script}"
+            script = f"env CELLULE_PERF_SERVICES=true {script}"
         if pipeline is not None:
-            script = f"env CELLAR_PERF_LOG_PIPELINE={pipeline} {script}"
+            script = f"env CELLULE_PERF_LOG_PIPELINE={pipeline} {script}"
         lab.guest(node, f"nohup {script} >{bucket}.log 2>&1 </dev/null &")
 
     with ThreadPoolExecutor(3) as pool:

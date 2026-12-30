@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Lost receipts, stale commits and replay cannot satisfy live-consumer evidence."""
 import base64
@@ -160,9 +160,9 @@ class ConsumerOwnerTests(unittest.TestCase):
     def test_wrong_fence_and_incomplete_store_cleanup_are_rejected(self):
         rows=fixture();row(rows,"consumer_owner_fenced")["report"]["reason"]="node_lease_missing"
         with self.assertRaises(AuditError):self.audit(rows)
-        rows=fixture();rows.insert(1,dict(event="network_store_started",backend="s3",image_id="sha256:"+"a"*64,container="cellar-stream-store-private"))
+        rows=fixture();rows.insert(1,dict(event="network_store_started",backend="s3",image_id="sha256:"+"a"*64,container="cellule-stream-store-private"))
         with self.assertRaises(AuditError):self.audit(rows)
-        rows.append(dict(event="network_store_removed",container="cellar-stream-store-private"))
+        rows.append(dict(event="network_store_removed",container="cellule-stream-store-private"))
         self.assertEqual(self.audit(rows)["backend"],"s3")
 
 

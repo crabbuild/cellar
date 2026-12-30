@@ -1,10 +1,13 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Check cancellation, hardware syscall exits, accounting and guest retirement.
+// The combined cancellation and host futures hold a fleet context.
+#![recursion_limit = "256"]
+
 mod host;
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
-use cellar_container::{
+use cellule::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
+use cellule_container::{
     unkernel::{CommandTimeout, Config, Image, Job, RuntimeLimits, Unkernel},
     Ownership,
 };
@@ -34,7 +37,7 @@ impl Cell for Probe {
                 "failed to retire timed-out native guest: {error:#}"
             );
             for _ in 0..self.2 {
-                let before = cellar::asyncrt::instant();
+                let before = cellule::asyncrt::instant();
                 let start = self.1.native_syscalls();
                 let script = "test ! -e /tmp/prior; echo x >/tmp/prior; uname -s; \
                               i=0; while [ $i -lt 1000 ]; do i=$((i+1)); done; echo $i";
@@ -149,7 +152,7 @@ fn main() -> Result<()> {
             host.shutdown().await?;
             out
         })?;
-    cellar::cli_output::Output::new(cellar::cli_output::Format::Text)
+    cellule::cli_output::Output::new(cellule::cli_output::Format::Text)
         .line(format_args!("{result}"))?;
     Ok(())
 }

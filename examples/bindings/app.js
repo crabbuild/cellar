@@ -1,5 +1,5 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
-import { jsonResponse, request, response } from "@cellar/sdk";
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
+import { jsonResponse, request, response } from "@cellule/sdk";
 // A lost response may follow a committed write. Only a definite conflict
 // allows a handler to say the change was not applied.
 function isConflict(error) {

@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Observe exact named Fetch receipts from the guest package.
 use crate::{
@@ -6,7 +6,7 @@ use crate::{
     guest_binding_receipt,
 };
 use anyhow::{ensure, Context as _, Result};
-use cellar::{
+use cellule::{
     application::consensus::command_request_digest,
     sdk::consensus::{
         CellHistory, CellId, CellReceiptRequest, CommandFailure, CommandId, Durability,
@@ -76,7 +76,7 @@ pub(super) async fn observe(
         .receipt(
             CellReceiptRequest {
                 id,
-                contract: target.contract("__cellar_fetch")?,
+                contract: target.contract("__cellule_fetch")?,
                 input,
                 durability: minimum,
             },

@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 """Exercise native execution on an Apple Silicon host. No emulation fallback."""
 
 import argparse
@@ -25,7 +25,7 @@ def reference(root):
     if head != REVISION:
         raise ValueError("expected the pinned WasmKernel checkout")
     subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], cwd=root, check=True)
-    example = root / "crates/wasmkernel-sandbox/examples/cellar_hvf.rs"
+    example = root / "crates/wasmkernel-sandbox/examples/cellule_hvf.rs"
     example.parent.mkdir(exist_ok=True)
     source = Path(__file__).with_name("hvf_reference.rs").read_bytes()
     if example.is_symlink() or (example.exists() and example.read_bytes() != source):
@@ -33,8 +33,8 @@ def reference(root):
     if not example.exists():
         example.write_bytes(source)
     subprocess.run(["cargo", "+1.98.1", "build", "--release", "--locked", "-j1",
-                    "-p", "wasmkernel-sandbox", "--example", "cellar_hvf"], cwd=root, check=True)
-    return root / "target/release/examples/cellar_hvf"
+                    "-p", "wasmkernel-sandbox", "--example", "cellule_hvf"], cwd=root, check=True)
+    return root / "target/release/examples/cellule_hvf"
 
 
 def summarize(samples, rounds):
@@ -73,15 +73,15 @@ def peer_samples(output, log, rounds):
     return json.loads(output)
 
 
-def campaign(cellar, peer, rounds):
-    cold = validate(cellar(2), 2, False)
+def campaign(cellule, peer, rounds):
+    cold = validate(cellule(2), 2, False)
     # Both processes launch a new VM for every measured sample. The
     # reference adapter primes its own cache before starting the timer.
-    first = validate(cellar(rounds), rounds, True)
+    first = validate(cellule(rounds), rounds, True)
     report = dict(first, uncached_probe_us=cold["boot_run_retire_us"], kernel_sha256=SHA256,
                   cpus=1, memory_mib=256, rounds_per_process=rounds)
     if peer is None:
-        report["cellar_us"] = summarize(first["boot_run_retire_us"], rounds)
+        report["cellule_us"] = summarize(first["boot_run_retire_us"], rounds)
         return report
 
     samples = []
@@ -89,19 +89,19 @@ def campaign(cellar, peer, rounds):
         batch = peer(rounds)
         summarize(batch, rounds)
         samples.extend(batch)
-    last = validate(cellar(rounds), rounds, True)
+    last = validate(cellule(rounds), rounds, True)
     for key in ("boot_run_retire_us", "syscall_exits"):
         report[key] = first[key] + last[key]
     for key in ("peak_checkpoint_bytes", "peak_reserved_bytes"):
         report[key] = max(first[key], last[key])
     report["durable_syscall_exits"] += last["durable_syscall_exits"]
     report["reference"] = REVISION
-    report["order"] = ["cellar", "wasmkernel", "wasmkernel", "cellar"]
+    report["order"] = ["cellule", "wasmkernel", "wasmkernel", "cellule"]
     report["wasmkernel_samples_us"] = samples
-    report["cellar_us"] = summarize(report["boot_run_retire_us"], rounds * 2)
+    report["cellule_us"] = summarize(report["boot_run_retire_us"], rounds * 2)
     report["wasmkernel_us"] = summarize(samples, rounds * 2)
     report["relative_to_wasmkernel"] = {
-        key: value / report["wasmkernel_us"][key] for key, value in report["cellar_us"].items()
+        key: value / report["wasmkernel_us"][key] for key, value in report["cellule_us"].items()
     }
     return report
 
@@ -134,7 +134,7 @@ def main():
 
         def run(rounds):
             return json.loads(subprocess.check_output(
-                [binary, kernel, str(rounds), root / "cellar-cache"], timeout=240))
+                [binary, kernel, str(rounds), root / "cellule-cache"], timeout=240))
 
         peer = None
         if args.reference:
@@ -148,7 +148,7 @@ def main():
                 return peer_samples(result.stdout, result.stderr, rounds)
 
         report = campaign(run, peer, args.rounds)
-        report["cellar_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
+        report["cellule_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
         if args.reference:
             report["wasmkernel_sha256"] = hashlib.sha256(other.read_bytes()).hexdigest()
         print(json.dumps(report))

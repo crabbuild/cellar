@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 """Check real VM creation before starting a hardware qualification build."""
 
 import argparse
@@ -51,5 +51,5 @@ if __name__ == "__main__":
     try:
         require(args.backend)
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-        raise SystemExit(f"::error::Set CELLAR_{args.backend.upper()}_RUNNER to an "
+        raise SystemExit(f"::error::Set CELLULE_{args.backend.upper()}_RUNNER to an "
                          f"eligible host. VM preflight failed. {error}") from error

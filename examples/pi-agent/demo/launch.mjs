@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -8,22 +8,22 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { createDemoServer } from "./server.mjs";
 
-const host = process.env.CELLAR_PI_HOST;
+const host = process.env.CELLULE_PI_HOST;
 if (!host)
   throw new Error(
-    "Set CELLAR_PI_HOST to the development cellar-pi-agent-example executable",
+    "Set CELLULE_PI_HOST to the development cellule-pi-agent-example executable",
   );
-const provider = process.env.CELLAR_PI_PROVIDER ?? "openai";
+const provider = process.env.CELLULE_PI_PROVIDER ?? "openai";
 const model =
   provider === "fixture"
-    ? "cellar-fixture-v1"
-    : (process.env.CELLAR_PI_MODEL ?? "gpt-4.1-mini");
+    ? "cellule-fixture-v1"
+    : (process.env.CELLULE_PI_MODEL ?? "gpt-4.1-mini");
 if (provider === "openai" && !process.env.OPENAI_API_KEY)
   throw new Error(
     "Load OPENAI_API_KEY with node --env-file=/path/to/openai.env",
   );
 const directory = resolve(
-  process.env.CELLAR_PI_DEMO_DATA ?? ".cellar/pi-streaming-demo",
+  process.env.CELLULE_PI_DEMO_DATA ?? ".cellule/pi-streaming-demo",
 );
 await mkdir(directory, { recursive: true });
 // Prevent two demo launchers from competing for this bucket or port.
@@ -72,25 +72,25 @@ async function start() {
     {
       env: {
         ...process.env,
-        CELLAR_PI_PROVIDER: provider,
-        CELLAR_PI_MODEL: model,
-        CELLAR_NODE_ENTRY: fileURLToPath(
+        CELLULE_PI_PROVIDER: provider,
+        CELLULE_PI_MODEL: model,
+        CELLULE_NODE_ENTRY: fileURLToPath(
           new URL("../dist/app.js", import.meta.url),
         ),
-        CELLAR_NODE_EXECUTABLE: process.execPath,
-        CELLAR_NODE: `pi-demo-${generation}`,
-        CELLAR_BUCKET: "cellar-dev",
-        CELLAR_INTERNAL_DEV_STORE: resolve(directory, "bucket.sqlite"),
-        CELLAR_TEST_DATA_DIR: resolve(directory, generation),
-        CELLAR_DURABILITY: "bucket",
-        CELLAR_TOKIO_THREADS: "2",
-        CELLAR_PLACEMENT_WEIGHT: "1",
-        CELLAR_WAKER_TICK_MS: "250",
-        CELLAR_REBALANCE_INTERVAL_MS: "0",
-        CELLAR_HANDLER_BUDGET_S: "60",
-        CELLAR_SHUTDOWN_TOTAL_MS: "8000",
-        CELLAR_PI_EVENTS_URL: `${url}/internal/events`,
-        CELLAR_PI_EVENTS_TOKEN: observerToken,
+        CELLULE_NODE_EXECUTABLE: process.execPath,
+        CELLULE_NODE: `pi-demo-${generation}`,
+        CELLULE_BUCKET: "cellule-dev",
+        CELLULE_INTERNAL_DEV_STORE: resolve(directory, "bucket.sqlite"),
+        CELLULE_TEST_DATA_DIR: resolve(directory, generation),
+        CELLULE_DURABILITY: "bucket",
+        CELLULE_TOKIO_THREADS: "2",
+        CELLULE_PLACEMENT_WEIGHT: "1",
+        CELLULE_WAKER_TICK_MS: "250",
+        CELLULE_REBALANCE_INTERVAL_MS: "0",
+        CELLULE_HANDLER_BUDGET_S: "60",
+        CELLULE_SHUTDOWN_TOTAL_MS: "8000",
+        CELLULE_PI_EVENTS_URL: `${url}/internal/events`,
+        CELLULE_PI_EVENTS_TOKEN: observerToken,
         RUST_LOG: "warn",
       },
       stdio: ["ignore", "pipe", "pipe"],
@@ -109,12 +109,12 @@ async function start() {
   while (Date.now() < deadline) {
     if (error || child.exitCode !== null)
       throw new Error("Worker failed to start");
-    const address = /cellar listening on (\S+)/.exec(output)?.[1];
+    const address = /cellule listening on (\S+)/.exec(output)?.[1];
     if (address) {
       try {
         if (
           (
-            await fetch(`http://${address}/.well-known/cellar/health`, {
+            await fetch(`http://${address}/.well-known/cellule/health`, {
               signal: AbortSignal.timeout(1000),
             })
           ).ok
@@ -152,14 +152,14 @@ try {
   await new Promise((resolve, reject) => {
     demo.server.once("error", reject);
     demo.server.listen(
-      Number(process.env.CELLAR_PI_DEMO_PORT ?? 4317),
+      Number(process.env.CELLULE_PI_DEMO_PORT ?? 4317),
       "127.0.0.1",
       resolve,
     );
   });
   url = `http://127.0.0.1:${demo.server.address().port}`;
   await start();
-  console.log(`Cellar Pi demo: ${url} (${provider} / ${model})`);
+  console.log(`Cellule Pi demo: ${url} (${provider} / ${model})`);
 } catch (error) {
   await stop();
   throw error;

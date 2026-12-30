@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 import { readFileSync } from "node:fs";
 import { posix } from "node:path";
 
@@ -121,7 +121,7 @@ const signatures: Record<string, [string, string, string, string, string]> = {
   ],
 };
 const sourcePath = (file: string) =>
-  posix.normalize("crates/cellar/application/" + file + ".rs");
+  posix.normalize("crates/cellule/application/" + file + ".rs");
 export const signatureFiles = Object.values(signatures).map(([file]) =>
   sourcePath(file),
 );

@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Archive latency upper bounds and joined native-owner witnesses for CG-14.
 
@@ -14,7 +14,7 @@ import time
 from raft_workload import Ledger
 from raft_run import require, decode_json
 
-CLOSE = 'CELLAR_CG14_CLOSE '
+CLOSE = 'CELLULE_CG14_CLOSE '
 
 
 class ArchiveObserver:
@@ -107,7 +107,7 @@ def capture_joins(directory, ownership, engine, planned):
     result = []
     for placement in planned:
         number = placement['node']
-        name = 'cellar-mr14-' + ownership['owner'] + f'-node{number}'
+        name = 'cellule-mr14-' + ownership['owner'] + f'-node{number}'
         identity = ownership['containers'][name]['id']
         engine.bind()
         state = engine.inspect(name, ownership['owner'], identity)
@@ -123,7 +123,7 @@ def joined_owners(rows, planned, ownership):
     failures = 0
     for row, placement in zip(rows, planned):
         node = placement['node']
-        require(row['node'] == node and ownership['containers'][f"cellar-mr14-{ownership['owner']}-node{node}"]['id'] == row['id'],
+        require(row['node'] == node and ownership['containers'][f"cellule-mr14-{ownership['owner']}-node{node}"]['id'] == row['id'],
                 'join witness differs from physical owner')
         state = row['state']
         require(state['id'] == row['id'] and state['running'] is False and state['paused'] is False,

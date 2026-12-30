@@ -1,14 +1,16 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Hold each admitted Linux guest until its entire wave has attempted boot.
 //! This makes the number of refusals independent of request scheduling.
+#![recursion_limit = "256"]
+
 mod host;
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{
+use cellule::sdk::{
     http::Response, memory::resident_bytes, Cell, Context, HandlerFuture, Invocation, Output,
 };
-use cellar_container::{
+use cellule_container::{
     unkernel::{Config, Image, Job, ResourceLimit, RuntimeLimits, Unkernel},
     Adapter, Limits, Operation, Ownership,
 };
@@ -206,7 +208,7 @@ fn main() -> Result<()> {
         _ => anyhow::bail!(USAGE),
     };
     let bytes = std::fs::read("tools/qualification/unkernel/unkernel.wasm")?;
-    let image = match std::env::var_os("CELLAR_UNKERNEL_CACHE") {
+    let image = match std::env::var_os("CELLULE_UNKERNEL_CACHE") {
         Some(path) => Image::compile_cached(&bytes, std::path::Path::new(&path))?,
         None => Image::compile(&bytes)?,
     };
@@ -241,7 +243,7 @@ fn main() -> Result<()> {
         measured
     })?;
     let report = json!({"cells":cells,"slots":slots,"mode":mode,"rounds":rounds,"results":results});
-    cellar::cli_output::Output::new(cellar::cli_output::Format::Text)
+    cellule::cli_output::Output::new(cellule::cli_output::Format::Text)
         .line(format_args!("{report}"))?;
     Ok(())
 }

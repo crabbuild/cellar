@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Run and independently verify source-pinned shared-group SQL/RustFS campaigns."""
 import argparse
@@ -26,7 +26,7 @@ def main():
     export = commands.add_parser('export', help='write the plan.py report for a qualified lifecycle run')
     export.add_argument('--run', type=Path, required=True)
     export.add_argument('--evidence', type=Path, required=True,
-                        help='fresh directory inside the repository, for example under .cellar/')
+                        help='fresh directory inside the repository, for example under .cellule/')
     arguments = parser.parse_args()
     if arguments.action == 'preflight':
         result = campaign.preflight(campaign.config(arguments.config), arguments.profile)

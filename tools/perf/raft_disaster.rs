@@ -1,21 +1,21 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Local Docker qualification adapter. The controller owns the private signing
 //! key outside every voter/operator mount and signs only after destructive fencing.
 //! The library intentionally does not embed this fixture's trust configuration.
 use anyhow::{ensure, Context, Result};
-use cellar::raft::hosting::{
+use cellule::raft::hosting::{
     ArchiveLimits, ArchiveReference, BirthProposal, CatalogOptions, DisasterFenceAuthority,
     DisasterFenceRequest, DisasterRecoveryRequest, InitialMember,
 };
-use cellar::raft::verification::Catalog;
-use cellar::sdk::consensus::*;
+use cellule::raft::verification::Catalog;
+use cellule::sdk::consensus::*;
 use futures_util::future::BoxFuture;
 use object_store::ObjectStore;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 
-const PURPOSE: &[u8] = b"cellar-docker-disaster-fence-1\0";
+const PURPOSE: &[u8] = b"cellule-docker-disaster-fence-1\0";
 
 pub fn node_id(node: u8, generation: u8) -> Result<NodeId> {
     ensure!(
@@ -142,7 +142,7 @@ pub async fn run(
             ensure!(birth.scope() == &source, "source history changed");
             let archive = namespace.cell_archive(
                 &birth,
-                cellar_ltx::LtxHost::default(),
+                cellule_ltx::LtxHost::default(),
                 ArchiveLimits::default(),
             )?;
             let mut plan = Plan {
@@ -162,7 +162,7 @@ pub async fn run(
             );
             plans.push(plan);
         }
-        cellar::cli_output::Output::new(cellar::cli_output::Format::Json)
+        cellule::cli_output::Output::new(cellule::cli_output::Format::Json)
             .line(format_args!("{}", serde_json::to_string(&plans)?))?;
         return Ok(());
     }
@@ -198,12 +198,12 @@ pub async fn run(
             .recover_from_disaster(
                 request,
                 &authority,
-                cellar_ltx::LtxHost::default(),
+                cellule_ltx::LtxHost::default(),
                 ArchiveLimits::default(),
             )
             .await?;
     }
-    cellar::cli_output::Output::new(cellar::cli_output::Format::Json)
+    cellule::cli_output::Output::new(cellule::cli_output::Format::Json)
         .line(format_args!("{{\"recovered_births\":{total}}}"))?;
     Ok(())
 }

@@ -1,12 +1,13 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Send one public, non-sensitive HTTP request through a cell's private gateway.
+#![recursion_limit = "256"]
 
 mod host;
 
 use anyhow::{ensure, Context as _, Result};
-use cellar::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
-use cellar_container::{
+use cellule::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
+use cellule_container::{
     unkernel::{Config, Gateway, Image, Job, Unkernel},
     Ownership,
 };
@@ -60,7 +61,7 @@ fn main() -> Result<()> {
     let bytes = std::fs::read("tools/qualification/unkernel/unkernel.wasm")?;
     let image = Arc::new(Image::compile(&bytes)?);
     drop(bytes);
-    let scope = cellar::native::cell_id::Namespace::new(
+    let scope = cellule::native::cell_id::Namespace::new(
         CLASS,
         format!("cells:v1:{}:{}:{CLASS}", host::NAME.len(), host::NAME),
     )
@@ -90,7 +91,7 @@ fn main() -> Result<()> {
         host.shutdown().await?;
         outcome
     })?;
-    cellar::cli_output::Output::new(cellar::cli_output::Format::Text)
+    cellule::cli_output::Output::new(cellule::cli_output::Format::Text)
         .line(format_args!("{}", serde_json::to_string_pretty(&report)?))?;
     Ok(())
 }

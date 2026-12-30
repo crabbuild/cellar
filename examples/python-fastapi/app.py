@@ -1,6 +1,6 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-"""FastAPI order service hosted by Cellar's buffered Python HTTP adapter."""
+"""FastAPI order service hosted by Cellule's buffered Python HTTP adapter."""
 import asyncio
 import os
 import sys
@@ -11,11 +11,11 @@ import fastapi
 from fastapi import Depends, FastAPI, Path, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
-from cellar import Conflict, Context, Request as CellRequest, Response as CellResponse, SDKError
+from cellule import Conflict, Context, Request as CellRequest, Response as CellResponse, SDKError
 
 
 async def buffered_http(application, request, ctx, *, max_response_bytes=1024 * 1024):
-    """Example-only ASGI HTTP transport. Cellar owns I/O and invocation lifetime.
+    """Example-only ASGI HTTP transport. Cellule owns I/O and invocation lifetime.
 
     Complete finite responses are buffered; no lifespan, WebSockets, socket
     extensions or client-address forwarding. Cancellation propagates unchanged.
@@ -29,7 +29,7 @@ async def buffered_http(application, request, ctx, *, max_response_bytes=1024 * 
         "headers": [(key.lower().encode("ascii"), value.encode("latin-1"))
                     for key, value in request.headers],
         "server": (url.hostname, url.port or (443 if url.scheme == "https" else 80)),
-        "client": None, "state": {"cellar": ctx}, "extensions": {},
+        "client": None, "state": {"cellule": ctx}, "extensions": {},
     }
     status, headers, body = None, [], bytearray()
     received, complete = False, False
@@ -72,14 +72,14 @@ async def buffered_http(application, request, ctx, *, max_response_bytes=1024 * 
     return CellResponse(bytes(body), status, headers)
 
 
-app = FastAPI(title="Cellar Orders", version="1.0.0")
+app = FastAPI(title="Cellule Orders", version="1.0.0")
 
 
-async def cellar_context(request: Request) -> Context:
-    return request.state.cellar
+async def cellule_context(request: Request) -> Context:
+    return request.state.cellule
 
 
-Cellar = Annotated[Context, Depends(cellar_context)]
+Cellule = Annotated[Context, Depends(cellule_context)]
 OrderID = Annotated[str, Path(pattern=r"^[a-zA-Z0-9_-]{1,64}$")]
 
 
@@ -113,15 +113,15 @@ class OrderView(CreateOrder):
 @app.exception_handler(SDKError)
 async def sdk_failure(request: Request, error: SDKError):
     # No automatic mutation retries or claim that an unknown result rolled back.
-    return JSONResponse({"detail": "Cellar operation failed", "code": error.code,
+    return JSONResponse({"detail": "Cellule operation failed", "code": error.code,
                          "outcome": error.outcome}, status_code=503)
 
 
 @app.get("/health")
 async def health():
     headers = {}
-    if instance := os.environ.get("CELLAR_SUPERVISOR_INSTANCE"):
-        headers["x-cellar-supervisor-instance"] = instance
+    if instance := os.environ.get("CELLULE_SUPERVISOR_INSTANCE"):
+        headers["x-cellule-supervisor-instance"] = instance
     return JSONResponse({"framework": "fastapi", "version": fastapi.__version__,
                          "free_threaded": "t" in sys.abiflags,
                          "gil_enabled": sys._is_gil_enabled()}, headers=headers)
@@ -142,17 +142,17 @@ async def forward(ctx, order_id, method, payload=None):
 
 
 @app.post("/orders/{order_id}", response_model=OrderView, status_code=201)
-async def create_order(order_id: OrderID, order: CreateOrder, ctx: Cellar):
+async def create_order(order_id: OrderID, order: CreateOrder, ctx: Cellule):
     return await forward(ctx, order_id, "POST", order.model_dump())
 
 
 @app.get("/orders/{order_id}", response_model=OrderView)
-async def read_order(order_id: OrderID, ctx: Cellar):
+async def read_order(order_id: OrderID, ctx: Cellule):
     return await forward(ctx, order_id, "GET")
 
 
 @app.patch("/orders/{order_id}", response_model=OrderView)
-async def change_status(order_id: OrderID, change: ChangeStatus, ctx: Cellar):
+async def change_status(order_id: OrderID, change: ChangeStatus, ctx: Cellule):
     return await forward(ctx, order_id, "PATCH", change.model_dump())
 
 

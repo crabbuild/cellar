@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 """Measure durable cell operations, queue deliveries and completed workflows."""
 
 import argparse
@@ -231,7 +231,7 @@ def report(out, target=None, require_lead=False):
                 pairs = a.keys() & b.keys()
                 if family == "fs":
                     if a:
-                        print("fs", phase, width, "Cellar only", round(median(r["ops"] for r in a.values()), 1), "ops/s")
+                        print("fs", phase, width, "Cellule only", round(median(r["ops"] for r in a.values()), 1), "ops/s")
                     continue
                 ratios, missed = compare_pairs(a, b, meta["rounds"])
                 compared += 1
@@ -246,7 +246,7 @@ def report(out, target=None, require_lead=False):
                     print(f"  verified/s {median(a[i]['verified_per_s'] for i in pairs):.1f} / "
                           f"{median(b[i]['verified_per_s'] for i in pairs):.1f}")
                 if missed:
-                    print("  No Cellar lead on " + ", ".join(missed))
+                    print("  No Cellule lead on " + ", ".join(missed))
     met = target is None or check_target(rows, meta["rounds"], target)
     require(not failed, "service schedule has failed trials")
     require(met, "single-value SQL and KV target not met in every window")

@@ -1,20 +1,20 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Private, fresh recovery of the guest retry fixture's archived SQLite state.
 use crate::configuration::{limits, Config, Mode, Namespace, TIMEOUT};
 use anyhow::{ensure, Context as _, Result};
-use cellar::raft::hosting::{Catalog, RaftCellsOperator};
-use cellar::raft::verification::cell_groups::{
+use cellule::raft::hosting::{Catalog, RaftCellsOperator};
+use cellule::raft::verification::cell_groups::{
     CellGroupApplyImages, CellGroupArchiveCheckpointReceiver, CellGroupArchiveError,
     CellGroupArchiveHold, CellGroupArchiveIntent, CellGroupArchivePool, CellGroupArchiveRegistry,
     CellGroupArchiveStore, CellGroupArchiveTailPool, CellGroupCheckpointPool, CellId, CellImagePin,
     CellManifestLeaf, GroupManifest, GroupRoute, ManifestPageStore, RangeDirectory,
 };
-use cellar::sdk::{
+use cellule::sdk::{
     consensus::{RaftCells, RaftImageStorage},
     ExecutionDomain,
 };
-use cellar_ltx::{
+use cellule_ltx::{
     generation::{open_immutable, GenerationStore, ReadServices},
     internal::{open_extent_image, CacheLimits, NodeExtentStore, EXTENT_BYTES},
     stream_snapshot::{ScratchLimits, ScratchPool},
@@ -48,7 +48,7 @@ pub struct ArchiveLocation {
 pub(super) fn probe_cell(script: &str, class: &str) -> Result<CellId> {
     // Unreserved classes use the deployment-specific named-cell key.
     let key = format!("cells:v1:{}:{script}:{class}", script.len());
-    let names = cellar_native::cell_id::Namespace::new(class, key);
+    let names = cellule_native::cell_id::Namespace::new(class, key);
     Ok(CellId::new(names.id_from_name("one").scope())?)
 }
 
@@ -418,8 +418,8 @@ async fn acquire_intent(
                         bytes.len() as u64 <= MAX_INTENT_BYTES,
                         "archive intent is too large"
                     );
-                    cellar_ltx::host::create_dir_all_durable(
-                        cellar::asyncrt::fs().as_ref(),
+                    cellule_ltx::host::create_dir_all_durable(
+                        cellule::asyncrt::fs().as_ref(),
                         &path,
                     )?;
                     let mut file = tempfile::NamedTempFile::new_in(&path)?;
@@ -456,9 +456,9 @@ async fn remove_intent(domain: &ExecutionDomain, journal: PathBuf) -> Result<()>
 
 pub(super) fn read_services() -> ReadServices {
     ReadServices {
-        now_unix_millis: Arc::new(cellar::asyncrt::wall_ms),
+        now_unix_millis: Arc::new(cellule::asyncrt::wall_ms),
         fill_random: Arc::new(|bytes| {
-            cellar::asyncrt::rng("guest-archive-observer").fill_bytes(bytes)
+            cellule::asyncrt::rng("guest-archive-observer").fill_bytes(bytes)
         }),
     }
 }
@@ -500,7 +500,7 @@ pub(super) async fn transfer_store(
         .blocking(move || {
             let private = tempfile::tempdir_in(base)?;
             let path = private.path();
-            let filesystem = cellar::asyncrt::fs();
+            let filesystem = cellule::asyncrt::fs();
             let scratch = ScratchPool::new(ScratchLimits {
                 max_bytes: 32 * 1024 * 1024,
                 max_files: 8,

@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Docker transport for the mixed-facet driver. The supervisor stays outside the VM."""
 import json
@@ -43,8 +43,8 @@ class Container:
     def __init__(self, cleanup, image, store, disk, env, config):
         # Only pass the private store settings. PATH, TMPDIR and interpreter
         # locations belong to the Linux image. Keep secrets out of argv.
-        values = {k: v for k, v in env.items() if k.startswith(("AWS_", "CELLAR_CELL_GROUPS_", "CELLAR_FACET_"))}
-        values["CELLAR_CELL_GROUPS_RUSTFS_ENDPOINT"] = "http://127.0.0.1:9000"
+        values = {k: v for k, v in env.items() if k.startswith(("AWS_", "CELLULE_CELL_GROUPS_", "CELLULE_FACET_"))}
+        values["CELLULE_CELL_GROUPS_RUSTFS_ENDPOINT"] = "http://127.0.0.1:9000"
         args = [flag for name in values for flag in ("--env", name)]
         self.id = output("create", "--interactive", "--network", f"container:{store}",
                          "--mount", f"type=volume,src={disk},dst=/data", *args, image,

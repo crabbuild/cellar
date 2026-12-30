@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Phase-boundary cgroup v2/process observations; never a whole-device estimate."""
 import json
@@ -15,7 +15,7 @@ FILES = {
     'io': '/sys/fs/cgroup/io.stat', 'status': '/proc/1/status', 'process': '/proc/1/stat',
 }
 SCRIPT = 'set -eu\n' + ''.join(f"printf 'FILE {key}\\n'\ncat {path}\n" for key, path in FILES.items()) + "set -- /proc/1/fd/*\nprintf 'FILE fds\\n%s\\n' \"$#\"\n"
-INSPECT = '{"id":{{json .Id}},"owner":{{json (index .Config.Labels "io.cellar.mr14.run")}},"started":{{json .State.StartedAt}},"running":{{json .State.Running}},"paused":{{json .State.Paused}}}'
+INSPECT = '{"id":{{json .Id}},"owner":{{json (index .Config.Labels "io.cellule.mr14.run")}},"started":{{json .State.StartedAt}},"running":{{json .State.Running}},"paused":{{json .State.Paused}}}'
 CPU = ('usage_usec', 'user_usec', 'system_usec', 'nr_periods', 'nr_throttled', 'throttled_usec')
 EVENTS = ('low', 'high', 'max', 'oom', 'oom_kill', 'oom_group_kill')
 IO = ('rbytes', 'wbytes', 'rios', 'wios', 'dbytes', 'dios')

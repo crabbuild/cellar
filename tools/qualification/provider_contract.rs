@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Test-only wire observations from synthetic HTTP peers. Compare distinct
 //! shapes, not timing-dependent repetitions. The owning scenarios separately
@@ -188,7 +188,7 @@ fn shape(field: &str, value: &Value) -> Value {
             value.clone()
         }
         Value::Number(_) => json!("<number>"),
-        // Cellar publishes host ports only on non-Linux development hosts.
+        // Cellule publishes host ports only on non-Linux development hosts.
         Value::Bool(enabled)
             if field == "PublishAllPorts" && *enabled != cfg!(target_os = "linux") =>
         {
@@ -271,7 +271,7 @@ impl Contract {
         ensure!(!self.requests.is_empty(), "{profile}: no observed requests");
         let file = format!("{profile}.jsonl");
         let observed = self.canonical();
-        if let Some(output) = std::env::var_os("CELLAR_PROVIDER_RECORD_DIR") {
+        if let Some(output) = std::env::var_os("CELLULE_PROVIDER_RECORD_DIR") {
             use std::io::Write as _;
             std::fs::File::create_new(Path::new(&output).join(&file))?
                 .write_all(observed.as_bytes())?;

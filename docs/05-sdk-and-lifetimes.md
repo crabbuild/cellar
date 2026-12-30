@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # SDK handlers and lifetimes
 
@@ -7,11 +7,11 @@ left after a reply, a restart or a crash.
 
 ## Write a handler
 
-A cell is a Rust type with one method. Cellar calls it for every event that the cell
+A cell is a Rust type with one method. Cellule calls it for every event that the cell
 receives, as in the [alarm example](../examples/alarm/README.md):
 
 ```rust
-use cellar::sdk::{Cell, Context, HandlerFuture, Invocation, Output};
+use cellule::sdk::{Cell, Context, HandlerFuture, Invocation, Output};
 use std::sync::Arc;
 
 pub struct Alarm;
@@ -39,7 +39,7 @@ impl Cell for Alarm {
 }
 ```
 
-Register the type with a factory. Cellar calls the factory each time it loads a cell:
+Register the type with a factory. Cellule calls the factory each time it loads a cell:
 
 ```rust
 let registry = Registry::new(root_handler).cell("Alarm", |_, _| Ok(Arc::new(Alarm)))?;
@@ -57,7 +57,7 @@ Each event expects one kind of output. Any other output is an error:
 | `Scheduled`: a cron expression matched | Root handler | `Output::Done` |
 
 > An `Err` from the root handler becomes a 500 reply that says `Worker failed`, and the
-> node logs the error. Under `cellar dev` or `--expose-errors`, the reply also carries the
+> node logs the error. Under `cellule dev` or `--expose-errors`, the reply also carries the
 > error text. Return your own response for errors that a client should understand.
 
 ## Keep state correct while calls overlap
@@ -120,7 +120,7 @@ context.wait_until(async move {
 - An error is recorded, but it cannot change a reply that has left.
 - A crash loses the work. If it must happen, use an
   [alarm, a queue or a workflow](08-asynchronous-work.md).
-- Cellar does not track tasks that you start yourself with `tokio::spawn`. It neither
+- Cellule does not track tasks that you start yourself with `tokio::spawn`. It neither
   waits for them nor stops them.
 
 ## What lives how long

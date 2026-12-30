@@ -1,13 +1,13 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Three independent RF3 voters serving the ordinary primitive bindings.
 #![allow(clippy::disallowed_methods)]
 use super::*;
-use cellar::raft::hosting::{
+use cellule::raft::hosting::{
     CellGroupNodeLimits, CellGroupPayloadLimits, NamespaceCommandOrigin, NamespaceQueryOrigin,
     NodeRaft, RaftCellsOperator, RaftExtentOptions, RaftNamespaceConfig,
 };
-use cellar::raft::verification::RootPrivateOptions;
+use cellule::raft::verification::RootPrivateOptions;
 
 /// Workspaces for commands in flight, beside those of parked writers.
 const WRITER_WORKSPACES: usize = 8;
@@ -48,7 +48,7 @@ fn extents(host: &RaftHostOptions) -> Result<RaftExtentOptions> {
 
 fn namespace(layout: &raft_groups::Layout, schema: [u8; 32]) -> Result<RaftNamespaceConfig> {
     let mut result = raft_setup::namespace_with_storage(layout, schema, RaftImageStorage::Extents)?;
-    result.namespace.minimum_durability = match std::env::var("CELLAR_PERF_DURABILITY")?.as_str() {
+    result.namespace.minimum_durability = match std::env::var("CELLULE_PERF_DURABILITY")?.as_str() {
         "raft-quorum" => Durability::Quorum,
         "raft-s3" => Durability::S3,
         _ => anyhow::bail!("invalid primitive Raft durability"),
@@ -80,10 +80,10 @@ fn extent_roots(configured: usize, cells: usize, created: usize) -> Result<usize
 
 /// Workflow instances a run creates beyond its frozen seeds. Unset is none.
 fn planned_creations(family: &str) -> Result<usize> {
-    let created = match std::env::var("CELLAR_PERF_WORKFLOW_INSTANCES") {
-        Ok(value) => value.parse().context("CELLAR_PERF_WORKFLOW_INSTANCES")?,
+    let created = match std::env::var("CELLULE_PERF_WORKFLOW_INSTANCES") {
+        Ok(value) => value.parse().context("CELLULE_PERF_WORKFLOW_INSTANCES")?,
         Err(std::env::VarError::NotPresent) => 0,
-        Err(error) => return Err(error).context("CELLAR_PERF_WORKFLOW_INSTANCES"),
+        Err(error) => return Err(error).context("CELLULE_PERF_WORKFLOW_INSTANCES"),
     };
     ensure!(
         created == 0 || family == "workflow",
@@ -109,10 +109,10 @@ fn group_capacity(occupancy: usize, groups: usize, created: usize) -> Result<usi
 
 /// Explicit group width. Unset keeps the historical three-group layout.
 fn cells_per_group(cells: usize) -> Result<usize> {
-    let occupancy = match std::env::var("CELLAR_PERF_CELLS_PER_GROUP") {
-        Ok(value) => value.parse().context("CELLAR_PERF_CELLS_PER_GROUP")?,
+    let occupancy = match std::env::var("CELLULE_PERF_CELLS_PER_GROUP") {
+        Ok(value) => value.parse().context("CELLULE_PERF_CELLS_PER_GROUP")?,
         Err(std::env::VarError::NotPresent) => cells.div_ceil(3),
-        Err(error) => return Err(error).context("CELLAR_PERF_CELLS_PER_GROUP"),
+        Err(error) => return Err(error).context("CELLULE_PERF_CELLS_PER_GROUP"),
     };
     ensure!(
         (1..=raft_groups::MAX_OCCUPANCY).contains(&occupancy),
@@ -125,10 +125,10 @@ fn cells_per_group(cells: usize) -> Result<usize> {
 /// SQL worker threads per node. Unset keeps the historical single worker;
 /// matched experiments may overlap blocking I/O on the same one-CPU limit.
 fn sql_workers() -> Result<usize> {
-    let workers = match std::env::var("CELLAR_PERF_SQL_WORKERS") {
-        Ok(value) => value.parse().context("CELLAR_PERF_SQL_WORKERS")?,
+    let workers = match std::env::var("CELLULE_PERF_SQL_WORKERS") {
+        Ok(value) => value.parse().context("CELLULE_PERF_SQL_WORKERS")?,
         Err(std::env::VarError::NotPresent) => 1,
-        Err(error) => return Err(error).context("CELLAR_PERF_SQL_WORKERS"),
+        Err(error) => return Err(error).context("CELLULE_PERF_SQL_WORKERS"),
     };
     ensure!((1..=4).contains(&workers), "SQL workers must be 1-4");
     Ok(workers)
@@ -151,9 +151,9 @@ pub async fn run() -> Result<()> {
         }
         let id = primitive_app::identity(&family, ordinal, dead);
         let scope = match family.as_str() {
-            "sql" => cellar::engine_api::sql_cell_scope(&id),
-            "kv" => cellar::engine_api::kv_cell_scope(&id, 0),
-            "queue" => cellar::engine_api::queue_cell_scope(&id),
+            "sql" => cellule::engine_api::sql_cell_scope(&id),
+            "kv" => cellule::engine_api::kv_cell_scope(&id, 0),
+            "queue" => cellule::engine_api::queue_cell_scope(&id),
             // Ordinary cells are already addressed by their exported scope.
             _ => id,
         };
@@ -176,7 +176,7 @@ pub async fn run() -> Result<()> {
             .map_err(|e| anyhow::anyhow!(e))?,
     )?;
     let root = PathBuf::from("/data");
-    let bucket_name = std::env::var("CELLAR_PERF_BUCKET")?;
+    let bucket_name = std::env::var("CELLULE_PERF_BUCKET")?;
     let builder = AmazonS3Builder::new()
         .with_bucket_name(&bucket_name)
         .with_region("us-east-1")
@@ -203,19 +203,19 @@ pub async fn run() -> Result<()> {
         blocking_workers: sql_workers()?,
         worker_queue: 32,
         // As many open cells as the Fleet comparison keeps resident.
-        warm_writers: setting("CELLAR_PERF_WARM_WRITERS", 0..=1000, 256)? as usize,
-        warm_readers: setting("CELLAR_PERF_WARM_READERS", 0..=1024, 0)? as usize,
+        warm_writers: setting("CELLULE_PERF_WARM_WRITERS", 0..=1000, 256)? as usize,
+        warm_readers: setting("CELLULE_PERF_WARM_READERS", 0..=1024, 0)? as usize,
         checkpoint_entries: setting(
-            "CELLAR_PERF_CHECKPOINT_ENTRIES",
+            "CELLULE_PERF_CHECKPOINT_ENTRIES",
             1..=65_536,
             RaftHostOptions::default().checkpoint_entries,
         )?,
         archive_checkpoint_ms: setting(
-            "CELLAR_PERF_ARCHIVE_CHECKPOINT_MS",
+            "CELLULE_PERF_ARCHIVE_CHECKPOINT_MS",
             0..=60_000,
             RaftHostOptions::default().archive_checkpoint_ms,
         )?,
-        max_requests: setting("CELLAR_PERF_MAX_REQUESTS", 1..=4096, 128)? as usize,
+        max_requests: setting("CELLULE_PERF_MAX_REQUESTS", 1..=4096, 128)? as usize,
         max_input_bytes: 16 * 1024,
         effects: Some(RaftEffectOptions {
             callback_timeout_ms: 5_000,
@@ -273,8 +273,8 @@ pub async fn run() -> Result<()> {
     }
     // Matched experiments may raise native-callback concurrency on the same
     // executable. Unset keeps the controller's historical two slots.
-    if let Ok(value) = std::env::var("CELLAR_PERF_MAX_CALLBACKS") {
-        let slots: usize = value.parse().context("CELLAR_PERF_MAX_CALLBACKS")?;
+    if let Ok(value) = std::env::var("CELLULE_PERF_MAX_CALLBACKS") {
+        let slots: usize = value.parse().context("CELLULE_PERF_MAX_CALLBACKS")?;
         ensure!(
             (1..WRITER_WORKSPACES).contains(&slots),
             "callback slots must leave a private workspace for foreground writers"
@@ -283,8 +283,8 @@ pub async fn run() -> Result<()> {
     }
     // The shared limits let every group apply in parallel. Matched experiments
     // may limit this on the same executable.
-    if let Ok(value) = std::env::var("CELLAR_PERF_MAX_PARALLEL_APPLY") {
-        let parallel: usize = value.parse().context("CELLAR_PERF_MAX_PARALLEL_APPLY")?;
+    if let Ok(value) = std::env::var("CELLULE_PERF_MAX_PARALLEL_APPLY") {
+        let parallel: usize = value.parse().context("CELLULE_PERF_MAX_PARALLEL_APPLY")?;
         ensure!(
             (1..=shared.controller.max_groups).contains(&parallel),
             "parallel apply must stay within the node's group capacity"
@@ -299,17 +299,17 @@ pub async fn run() -> Result<()> {
         .as_mut()
         .context("primitive archive options")?
         .io;
-    if let Ok(value) = std::env::var("CELLAR_PERF_ARCHIVE_REUSE_BYTES") {
-        let bytes: usize = value.parse().context("CELLAR_PERF_ARCHIVE_REUSE_BYTES")?;
+    if let Ok(value) = std::env::var("CELLULE_PERF_ARCHIVE_REUSE_BYTES") {
+        let bytes: usize = value.parse().context("CELLULE_PERF_ARCHIVE_REUSE_BYTES")?;
         ensure!(bytes <= 1 << 30, "archive reuse bank must be at most 1 GiB");
         archive.max_reused_bytes = bytes;
     }
     let (reuse_bytes, object_reuses) = (archive.max_reused_bytes, archive.max_object_reuses);
-    match std::env::var("CELLAR_PERF_ARCHIVE_BACKGROUND_INTERVAL_MS") {
+    match std::env::var("CELLULE_PERF_ARCHIVE_BACKGROUND_INTERVAL_MS") {
         Ok(value) => {
             let interval = value
                 .parse()
-                .context("CELLAR_PERF_ARCHIVE_BACKGROUND_INTERVAL_MS")?;
+                .context("CELLULE_PERF_ARCHIVE_BACKGROUND_INTERVAL_MS")?;
             ensure!(
                 (10..=60_000).contains(&interval),
                 "archive background interval must be 10-60000 ms"
@@ -317,14 +317,16 @@ pub async fn run() -> Result<()> {
             archive.background_interval_ms = interval;
         }
         Err(std::env::VarError::NotPresent) => {}
-        Err(error) => return Err(error).context("CELLAR_PERF_ARCHIVE_BACKGROUND_INTERVAL_MS"),
+        Err(error) => return Err(error).context("CELLULE_PERF_ARCHIVE_BACKGROUND_INTERVAL_MS"),
     }
     let archive_background_interval = archive.background_interval_ms;
     // Matched overload experiments may shorten the actor operation deadline,
     // which bounds each public request and its binding calls.
-    let operation_ms = match std::env::var("CELLAR_PERF_OPERATION_DEADLINE_MS") {
+    let operation_ms = match std::env::var("CELLULE_PERF_OPERATION_DEADLINE_MS") {
         Ok(value) => {
-            let deadline: u64 = value.parse().context("CELLAR_PERF_OPERATION_DEADLINE_MS")?;
+            let deadline: u64 = value
+                .parse()
+                .context("CELLULE_PERF_OPERATION_DEADLINE_MS")?;
             ensure!(
                 (250..=5000).contains(&deadline),
                 "operation deadline must be 250-5000 ms"
@@ -364,11 +366,11 @@ pub async fn run() -> Result<()> {
     )
     .await?;
     if initialize {
-        return cellar::cli_output::Output::new(cellar::cli_output::Format::Json)
+        return cellule::cli_output::Output::new(cellule::cli_output::Format::Json)
             .line(format_args!("{profile}"));
     }
     let core = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(setting("CELLAR_PERF_THREADS", 1..=16, 1)? as usize)
+        .worker_threads(setting("CELLULE_PERF_THREADS", 1..=16, 1)? as usize)
         .thread_name("primitive-core")
         .enable_all()
         .build()?;
@@ -487,7 +489,7 @@ async fn serve(
                 max_outbound_websockets: 32,
                 ownership_on_evict: OwnershipOnEvict::Release,
                 require_node_lease: true,
-                peer_protocol: cellar::peer_auth::PROTOCOL_VERSION,
+                peer_protocol: cellule::peer_auth::PROTOCOL_VERSION,
                 operation_deadline_ms: Some(operation_ms),
                 owner_log_recovery_backoff_ms: 1000,
                 owner_log_recovery_attempts: 240,
@@ -542,15 +544,15 @@ async fn serve(
             .map(|origin| NamespaceCommandOrigin { cluster, namespace: namespace_id,
                 revision: 1, peer: origin.clone() }).collect();
         let log = ReplicaLogOptions {
-            group_commit_linger_us: setting("CELLAR_PERF_GROUP_COMMIT_LINGER_US", 0..=100_000, 0)?,
-            group_commit_min_writers: setting("CELLAR_PERF_GROUP_COMMIT_MIN_WRITERS", 2..=32_768, 3)? as usize,
+            group_commit_linger_us: setting("CELLULE_PERF_GROUP_COMMIT_LINGER_US", 0..=100_000, 0)?,
+            group_commit_min_writers: setting("CELLULE_PERF_GROUP_COMMIT_MIN_WRITERS", 2..=32_768, 3)? as usize,
             ..ReplicaLogOptions::new(node.info().data_dir.join("raft"), peer.node, peer.disk, peer.process, LogOpenMode::Create)
         };
         let consensus = RaftRuntimeOptions {
             tick_interval_ms: Some(100),
             // Fleet serves its reads from a node lease of the same trust.
-            lease_reads: setting("CELLAR_PERF_LEASE_READS", 0..=1, 1)? == 1,
-            root_seal_interval_ms: match setting("CELLAR_PERF_ROOT_SEAL_INTERVAL_MS", 0..=60_000, 0)? {
+            lease_reads: setting("CELLULE_PERF_LEASE_READS", 0..=1, 1)? == 1,
+            root_seal_interval_ms: match setting("CELLULE_PERF_ROOT_SEAL_INTERVAL_MS", 0..=60_000, 0)? {
                 0 => None,
                 interval => Some(interval),
             },
@@ -569,7 +571,7 @@ async fn serve(
         let balancing = service.clone(); let balancing_layout = layout.clone();
         let observed = service.clone(); let observed_layout = layout.clone();
         let converged = service.clone(); let converged_layout = layout.clone();
-        let token = std::env::var("CELLAR_PERF_TOKEN")?;
+        let token = std::env::var("CELLULE_PERF_TOKEN")?;
         let balance_token = token.clone();
         let convergence_token = token.clone();
         let router = axum::Router::new().route("/balance/{group}", axum::routing::post(move |axum::extract::Path(ordinal):axum::extract::Path<usize>, headers:axum::http::HeaderMap| {
@@ -619,7 +621,7 @@ async fn serve(
         }));
         let listener=tokio::net::TcpListener::bind("0.0.0.0:8082").await?;
         let admin=tokio::spawn(async move {axum::serve(listener,router).await});
-        cellar::cli_output::Output::new(cellar::cli_output::Format::Json).line(format_args!("{}",serde_json::json!({"event":"primitive_raft_ready","node":i})))?;
+        cellule::cli_output::Output::new(cellule::cli_output::Format::Json).line(format_args!("{}",serde_json::json!({"event":"primitive_raft_ready","node":i})))?;
         Ok::<_, anyhow::Error>((service, admin))
     }.await;
     let (service, admin) = match result {
@@ -631,7 +633,7 @@ async fn serve(
     };
     let outcome = node
         .run_until(async {
-            cellar::asyncrt::select! {_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
+            cellule::asyncrt::select! {_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
             ShutdownMode::Preserve
         })
         .await;

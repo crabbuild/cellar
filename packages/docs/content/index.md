@@ -1,12 +1,12 @@
-# Cellar documentation
+# Cellule documentation
 
-Cellar runs your code in named cells, gives each cell its own SQLite database, and handles routing and recovery.
+Cellule runs your code in named cells, gives each cell its own SQLite database, and handles routing and recovery.
 
 [Compare Rust, Python, TypeScript and JavaScript handlers](languages/index.md) for the same counter.
 
 ## How an order survives a failure
 
-Give each order a stable name. Cellar routes requests to the machine that owns that cell. One transaction saves the order and queues its event in the outbox.
+Give each order a stable name. Cellule routes requests to the machine that owns that cell. One transaction saves the order and queues its event in the outbox.
 
 ```diagram
 order

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Run the managed native daemon fixture in separate constrained Linux voters."""
 
@@ -24,9 +24,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools/perf"))
 from raft_run import input_digest, parse_manifest, require, source_manifest
 
-LABEL = "io.cellar.daemon.run"
+LABEL = "io.cellule.daemon.run"
 BIN = "/usr/local/bin"
-NAMES = ("cellar-raft-daemon", "cellar")
+NAMES = ("cellule-raft-daemon", "cellule")
 
 
 @dataclass(frozen=True)
@@ -38,7 +38,7 @@ class Lab:
     scratch = "/tmp"
 
     def __post_init__(self):
-        require(re.fullmatch(r"cellar-multi-raft(?:-[a-z0-9-]+)?", self.profile) is not None
+        require(re.fullmatch(r"cellule-multi-raft(?:-[a-z0-9-]+)?", self.profile) is not None
                 and self.context == "colima-" + self.profile,
                 "backend must identify one dedicated Colima profile/context")
         require(self.home.is_absolute() and self.home.is_dir(), "explicit existing Colima home required")
@@ -77,7 +77,7 @@ def inventory(run, image, lab):
     for identifier in identifiers:
         row = json.loads(docker("inspect", "--type", "container", "--format",
                                 '{"id":{{json .Id}},"image":{{json .Image}},'
-                                '"run":{{json (index .Config.Labels "io.cellar.daemon.run")}},'
+                                '"run":{{json (index .Config.Labels "io.cellule.daemon.run")}},'
                                 '"running":{{json .State.Running}},"exit_code":{{json .State.ExitCode}}}',
                                 identifier))
         require(row["id"] == identifier and row["image"] == image and row["run"] == run,
@@ -250,7 +250,7 @@ def execute(mode, output, remote, credentials, build, engine, lab, standby=False
             primitive_minimum=None, node_cpus=1):
     docker, guest = lab.docker, lab.guest
     run = secrets.token_hex(8)
-    directory = f"{lab.scratch}/cellar-daemon-{run}"
+    directory = f"{lab.scratch}/cellule-daemon-{run}"
     result = {"mode": mode, "run": run, "guest_directory": directory, "status": "RUNNING"}
     case = f"{mode}-{primitive_minimum}" if primitive_minimum else mode
     result["primitive_minimum"] = primitive_minimum
@@ -263,36 +263,36 @@ def execute(mode, output, remote, credentials, build, engine, lab, standby=False
     image = build["image"]
     env = {
         "AWS_ACCESS_KEY_ID": access, "AWS_SECRET_ACCESS_KEY": secret, "AWS_EC2_METADATA_DISABLED": "true",
-        "CELLAR_CELL_GROUPS_RUSTFS_ENDPOINT": remote["endpoint"], "CELLAR_CELL_GROUPS_RUSTFS_BUCKET": bucket,
-        "CELLAR_CELL_GROUPS_RUSTFS_PREFIX": f"managed-linux-daemon/{run}",
-        "CELLAR_RAFT_PROCESS_IMAGE_MODE": mode, "CELLAR_RAFT_PROCESS_EVIDENCE": f"{directory}/process.jsonl",
-        "CELLAR_RAFT_DOCKER_RUN": run, "CELLAR_RAFT_DOCKER_IMAGE": image,
-        "CELLAR_RAFT_DOCKER_MEMORY_GIB": str(node_memory_gib), "CELLAR_RAFT_DOCKER_CPUS": str(node_cpus),
-        "CELLAR_RAFT_OPERATOR_CLI": f"{directory}/cellar", "TMPDIR": directory,
+        "CELLULE_CELL_GROUPS_RUSTFS_ENDPOINT": remote["endpoint"], "CELLULE_CELL_GROUPS_RUSTFS_BUCKET": bucket,
+        "CELLULE_CELL_GROUPS_RUSTFS_PREFIX": f"managed-linux-daemon/{run}",
+        "CELLULE_RAFT_PROCESS_IMAGE_MODE": mode, "CELLULE_RAFT_PROCESS_EVIDENCE": f"{directory}/process.jsonl",
+        "CELLULE_RAFT_DOCKER_RUN": run, "CELLULE_RAFT_DOCKER_IMAGE": image,
+        "CELLULE_RAFT_DOCKER_MEMORY_GIB": str(node_memory_gib), "CELLULE_RAFT_DOCKER_CPUS": str(node_cpus),
+        "CELLULE_RAFT_OPERATOR_CLI": f"{directory}/cellule", "TMPDIR": directory,
     }
     if standby:
-        env["CELLAR_RAFT_DAEMON_STANDBY_GATE"] = "1"
+        env["CELLULE_RAFT_DAEMON_STANDBY_GATE"] = "1"
     if repair:
-        env["CELLAR_RAFT_DAEMON_REPAIR_GATE"] = "1"
+        env["CELLULE_RAFT_DAEMON_REPAIR_GATE"] = "1"
     if primitive_minimum:
         require(not standby and not repair and primitive_minimum in ("quorum", "s3"),
                 "invalid primitive campaign")
-        env["CELLAR_RAFT_DAEMON_PRIMITIVES"] = "1"
-        env["CELLAR_RAFT_PRIMITIVE_MINIMUM"] = primitive_minimum
+        env["CELLULE_RAFT_DAEMON_PRIMITIVES"] = "1"
+        env["CELLULE_RAFT_PRIMITIVE_MINIMUM"] = primitive_minimum
     quoted = shlex.quote(directory)
     try:
         result["signed_s3"] = probe(remote["endpoint"], bucket, access, secret)
         lines = ["set -eu", "umask 077", "unset DOCKER_CONTEXT DOCKER_HOST",
                  f"test \"$(docker info --format '{{{{.ID}}}}')\" = {shlex.quote(engine)}",
                  f"mkdir -m 700 {quoted}",
-                 f'helper=$(docker create --network none --label io.cellar.daemon.artifact={run} '
+                 f'helper=$(docker create --network none --label io.cellule.daemon.artifact={run} '
                  f'--entrypoint /bin/true {shlex.quote(image)})']
         for name, digest in build["binaries"].items():
             path = f"{directory}/{name}"
             lines += [f'docker cp "$helper:{BIN}/{name}" {shlex.quote(path)}',
                       f"printf '%s  %s\\n' {digest} {shlex.quote(path)} | sha256sum --check -"]
         lines += [f"export {key}={shlex.quote(value)}" for key, value in env.items()]
-        lines += [f"exec timeout --signal=TERM --kill-after=10s 12m {quoted}/cellar-raft-daemon"]
+        lines += [f"exec timeout --signal=TERM --kill-after=10s 12m {quoted}/cellule-raft-daemon"]
         completed = guest("\n".join(lines) + "\n")
         log = completed.stdout.replace(access, "[REDACTED]").replace(secret, "[REDACTED]")
         (output / f"{case}.log").write_text(log)

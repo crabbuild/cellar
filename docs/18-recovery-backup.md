@@ -1,15 +1,15 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Recovery and backup
 
-Know what each failure can lose, what Cellar repairs by itself, and what only a
+Know what each failure can lose, what Cellule repairs by itself, and what only a
 backup can bring back.
 
 | What failed | Writes you can lose | What to do |
 | --- | --- | --- |
 | One node, or its disk | None | Start a replacement. The other nodes recover its log and take its cells |
 | Every node, but the disks survive | None | Start the same nodes with the same names and directories |
-| Every node and every disk | None with `CELLAR_DURABILITY=bucket`. Otherwise, writes not uploaded yet | Start new nodes. See [a blocked recovery](#when-recovery-is-blocked) |
+| Every node and every disk | None with `CELLULE_DURABILITY=bucket`. Otherwise, writes not uploaded yet | Start new nodes. See [a blocked recovery](#when-recovery-is-blocked) |
 | An owner and all of its followers, within moments | Writes not uploaded yet | Keep every disk. See [a blocked recovery](#when-recovery-is-blocked) |
 | The object store, for a while | None | Fix it. Nodes that outlive their lease stop, so restart them |
 | The object store's data | Everything since your last backup | [Restore](#restore-a-backup) |
@@ -38,7 +38,7 @@ Recovery needs them, and so do later recoveries.
 
 ## When recovery is blocked
 
-If every copy of some acknowledged writes is gone, Cellar stops instead of guessing.
+If every copy of some acknowledged writes is gone, Cellule stops instead of guessing.
 The affected cells stay unavailable, and the bucket holds a record that says so:
 
 ```sh
@@ -59,12 +59,12 @@ aws s3 ls --recursive s3://cells/production/log/ | grep 'loss.json'
    complete copy is enough.
 3. Wait. Recovery tries again by itself and continues when it finds the copy.
 
-Cellar has no option to accept the loss and go on. If no copy exists any more,
+Cellule has no option to accept the loss and go on. If no copy exists any more,
 restore your last backup into a new prefix.
 
 ## Back up a fleet
 
-Cellar has no backup command and no point-in-time restore. Copy the whole bucket
+Cellule has no backup command and no point-in-time restore. Copy the whole bucket
 prefix while the fleet is stopped:
 
 ```sh
@@ -101,10 +101,10 @@ Keep these with the copy: your configuration, the executable, and the node names
 | --- | --- |
 | Copy a running fleet and call it a backup | Object-store copies are not atomic. A cell can arrive without its newest history, or with a gap that no restore accepts |
 | Copy SQLite files from a live node | They are not consistent across files, and the owner can change |
-| Let a lifecycle rule expire objects under the prefix | Cellar cannot tell that they are gone until it needs them. A rule may abort unfinished uploads |
+| Let a lifecycle rule expire objects under the prefix | Cellule cannot tell that they are gone until it needs them. A rule may abort unfinished uploads |
 | Leave the copy open to more people than production | It holds customer data and the signing key |
 
-For a project that you run with `cellar dev`, stop it and copy its whole `.cellar`
+For a project that you run with `cellule dev`, stop it and copy its whole `.cellule`
 directory. The database there has sidecar files that can hold recent writes.
 
 ## Restore a backup
@@ -113,9 +113,9 @@ Restore into a **new** bucket or prefix, never over the one in use:
 
 ```sh
 aws s3 sync "s3://cells-backup/$BACKUP_ID" s3://cells-restore/drill
-CELLAR_NODE=restore-a ./my-app \
+CELLULE_NODE=restore-a ./my-app \
   --bucket s3://cells-restore/drill \
-  --data-dir /var/lib/cellar-restore \
+  --data-dir /var/lib/cellule-restore \
   --listen 127.0.0.1:8080
 ```
 
@@ -124,7 +124,7 @@ CELLAR_NODE=restore-a ./my-app \
 - **Keep it away from production.** It holds the production signing key, so run it on
   a network that cannot reach production nodes.
 - Use the same executable version, with new node names and empty directories.
-- If an ownership record is missing but the cell has history, Cellar refuses to start
+- If an ownership record is missing but the cell has history, Cellule refuses to start
   that cell. Restore the record. Never delete the history to get past this.
 
 To replace production, stop the old fleet for good, then point clients and nodes to
@@ -145,8 +145,8 @@ most, and the writes since the last merge.
 | History | Kept |
 | --- | --- |
 | Files that a restore needs now | Always |
-| Files that a merge replaced | About a minute, so that a reader can finish. `CELLAR_LTX_DELETE_REPLACED=0` keeps them |
-| Files of earlier owners | Forever. `CELLAR_LTX_RETENTION_SECS` sets a limit. Try `cellar cell gc --dry-run` first |
+| Files that a merge replaced | About a minute, so that a reader can finish. `CELLULE_LTX_DELETE_REPLACED=0` keeps them |
+| Files of earlier owners | Forever. `CELLULE_LTX_RETENTION_SECS` sets a limit. Try `cellule cell gc --dry-run` first |
 
 - A node deletes a file only after it found a larger one with the same data in the
   bucket. Right before that, it checks that it still owns the cell.
@@ -167,9 +167,9 @@ Start with a drill on your own machine. It kills a cell's owner and lets a secon
 node take over:
 
 ```sh
-cargo build --locked -p cellar-main --bin cellar --bin cellar-native-examples
-python3 examples/repository/recovery.py --cellar target/debug/cellar \
-  --binary target/debug/cellar-native-examples
+cargo build --locked -p cellule --bin cellule --bin cellule-native-examples
+python3 examples/repository/recovery.py --cellule target/debug/cellule \
+  --binary target/debug/cellule-native-examples
 ```
 
 ```text
@@ -181,7 +181,7 @@ much was missing.
 
 1. Note the IDs of the last commands that clients saw succeed.
 2. Restore the latest backup into an empty prefix, on an isolated network.
-3. Compare the number of cells with `cellar cell list --all --json`.
+3. Compare the number of cells with `cellule cell list --all --json`.
 4. Read business data through the application, not from the files.
 5. Look up the commands from step 1. The newest one present shows how much you lose.
 6. Write new data, stop cleanly, start again and read it back.
@@ -207,7 +207,7 @@ Repeat after every change of store, topology or version. Use the
 
 | Concern | Source |
 | --- | --- |
-| Log recovery and sealing | [durability/log](../crates/cellar/durability/log/mod.rs) |
-| Ownership, leases and claims | [ownership.rs](../crates/cellar/fleet/ownership.rs) |
-| Cell history format | [LTX format](../crates/cellar-ltx/reference/ltx-format.md) |
-| Merging and deleting history | [rules](../crates/cellar-logic/history.rs), [work](../crates/cellar/durability/replication/history.rs) |
+| Log recovery and sealing | [durability/log](../crates/cellule/durability/log/mod.rs) |
+| Ownership, leases and claims | [ownership.rs](../crates/cellule/fleet/ownership.rs) |
+| Cell history format | [LTX format](../crates/cellule-ltx/reference/ltx-format.md) |
+| Merging and deleting history | [rules](../crates/cellule-logic/history.rs), [work](../crates/cellule/durability/replication/history.rs) |

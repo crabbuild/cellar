@@ -1,7 +1,7 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use crate::{counter, support};
-use cellar::sdk::{
+use cellule::sdk::{
     facets::Startup,
     loader::{Outbound, WorkerCode},
     Cell, Context, HandlerFuture, Invocation, Output, Registry,

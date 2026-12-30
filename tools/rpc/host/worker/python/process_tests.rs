@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use super::*;
 
@@ -6,7 +6,7 @@ fn pending() -> Report {
     serde_json::from_value(
         json!({"pending_tasks":1,"pending_objects":0,"pending_threads":0,
         "objects_created":0,"objects_retired":0,"peak_tasks":1,"budget_exhaustions":0,
-        "runtime_failed":false,"bridge":cellar_python::BridgeReport::default(),
+        "runtime_failed":false,"bridge":cellule_python::BridgeReport::default(),
         "work":{"active_tasks":1,"active_invocations":1,
         "resident_objects":0,"pending_retirements":0}}),
     )

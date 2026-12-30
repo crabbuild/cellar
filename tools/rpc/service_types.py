@@ -1,13 +1,13 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Concrete generated clients and structural handler typing, checked by mypy."""
 from typing import assert_type
 
-from cellar import Context
-from counter_cellar import CounterClient, CounterHandler
+from cellule import Context
+from counter_cellule import CounterClient, CounterHandler
 from counter_pb2 import Count, GetCountRequest, GetCountResponse, IncrementRequest, IncrementResponse
 from profile_pb2 import AllTypes
-from profile_cellar import ProfileClient
+from profile_cellule import ProfileClient
 from google.protobuf.timestamp_pb2 import Timestamp
 from google.protobuf.duration_pb2 import Duration
 from google.protobuf.empty_pb2 import Empty

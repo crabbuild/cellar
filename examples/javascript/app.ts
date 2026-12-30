@@ -1,6 +1,6 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-import {jsonResponse, request, response, type Context, type Request, type Alarm} from "@cellar/sdk";
+import {jsonResponse, request, response, type Context, type Request, type Alarm} from "@cellule/sdk";
 import {z} from "zod";
 
 const Amount = z.number().int().min(1).max(100);

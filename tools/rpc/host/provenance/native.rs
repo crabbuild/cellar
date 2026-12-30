@@ -1,6 +1,6 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-use cellar::sdk::{rpc, Context};
+use cellule::sdk::{rpc, Context};
 use serde_json::{json, Value};
 use std::{sync::Mutex, time::Duration};
 

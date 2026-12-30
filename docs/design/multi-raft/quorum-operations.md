@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Operating a Multi-Raft quorum fleet
 
@@ -28,7 +28,7 @@ discovery roster is entirely green. Open the [recovery incident](fleet-control.m
 
 ## Management API, CLI and console
 
-The [discovery API](../../../crates/cellar-admin/raft.rs) requires metadata read
+The [discovery API](../../../crates/cellule-admin/raft.rs) requires metadata read
 access and a local Foca observer. Read `GET /api/v1/fleets/{fleet}/raft/discovery`
 or use the Cell groups panel. The [CLI](../../23-cli-reference.md#manage-a-raft-fleet)
 exposes `discovery status`, `discovery members` and `discovery diagnose`.
@@ -38,7 +38,7 @@ The `remote_participants` gauge counts other partitions’ peers. Revocation and
 The console polls every three seconds while visible without waking parked groups.
 Its five-second trust window includes request time. Compare the sampled leaf and trust bundle fingerprints with the issuer.
 
-Check `cellar raft fleet status` or **Raft operations** for a durable
+Check `cellule raft fleet status` or **Raft operations** for a durable
 `automation_hold`. Investigate both boots, inspect the original voters and
 resolve outstanding platform actions before review. A retained voter needs
 fresh capacity qualification and activation on its new boot before repair.
@@ -46,7 +46,7 @@ Use the topology grant and retry an uncertain review with exactly the same
 request and revision.
 
 ```sh
-cellar raft fleet operation review-hold "$HOLD" --fleet production \
+cellule raft fleet operation review-hold "$HOLD" --fleet production \
   --catalog-id "$CATALOG" --request-id "$REQUEST" --expected-revision "$REVISION"
 ```
 
@@ -57,12 +57,12 @@ A roster change, restart, failed check or gap over five seconds restarts the
 window. Review never changes votes, releases a fence or repairs a lost majority.
 
 Scrape `GET /api/v1/fleets/{fleet}/raft/status/metrics` with metadata read
-access as job `cellar-raft-status` on a management server. The
+access as job `cellule-raft-status` on a management server. The
 [alert rules](../../../tools/multi-raft/discovery.rules.yml) distinguish
 missing status, pending review and a reviewed hold lasting ten minutes.
 This endpoint works without a local Foca observer.
 
-Other surfaces below are design targets under `cellar raft fleet`.
+Other surfaces below are design targets under `cellule raft fleet`.
 
 | Proposed surface | Show operators |
 | --- | --- |
@@ -163,7 +163,7 @@ any affected sets intersect or any required observation is missing.
 
 ## Restore many groups
 
-The current [recovery interface](../../../crates/cellar/fleet/management/raft/stable_recovery.rs)
+The current [recovery interface](../../../crates/cellule/fleet/management/raft/stable_recovery.rs)
 accepts up to 64 stable groups at once. Restoring 8,192 groups needs at least
 128 batches. Namespace boundaries, encoded limits and interrupted transitions
 can require more. Keep one [incident owner](fleet-control.md#escalate-a-second-loss)
@@ -193,7 +193,7 @@ point in time across independent groups.
 ### Execute a resumable campaign
 
 1. Freeze affected changes and gather the complete old ownership inventory.
-   Use the [recovery freeze](../../../crates/cellar/durability/raft/cell_groups/archive/ownership/state.rs)
+   Use the [recovery freeze](../../../crates/cellule/durability/raft/cell_groups/archive/ownership/state.rs)
    to hold each winning archive head and bar later publication. Archive freeze
    alone cannot stop a partitioned majority accepting quorum writes.
 2. Journal a manifest by namespace and range with stable IDs, digests,
@@ -244,6 +244,6 @@ Use the [client recovery contract](recovery.md#what-changes-for-clients).
 
 | Concern | Existing source |
 | --- | --- |
-| Command parsing and grants | [CLI](../../../crates/cellar/cli/raft_cli/options.rs), [admin](../../../crates/cellar-admin/lib.rs) |
-| Maintenance | [operator](../../../crates/cellar/durability/raft/fleet_catalog/maintenance/operator/driver.rs), [return](../../../crates/cellar/durability/raft/fleet_catalog/maintenance/rejoin/boot.rs) |
-| Recovery | [stable admission](../../../crates/cellar/durability/raft/fleet_catalog/managed_recovery_admission.rs), [reservation](../../../crates/cellar/durability/raft/fleet_catalog/managed_recovery_reservation.rs), [recovery example](../../../tools/multi-raft/node/managed_recovery.rs) |
+| Command parsing and grants | [CLI](../../../crates/cellule/cli/raft_cli/options.rs), [admin](../../../crates/cellule-admin/lib.rs) |
+| Maintenance | [operator](../../../crates/cellule/durability/raft/fleet_catalog/maintenance/operator/driver.rs), [return](../../../crates/cellule/durability/raft/fleet_catalog/maintenance/rejoin/boot.rs) |
+| Recovery | [stable admission](../../../crates/cellule/durability/raft/fleet_catalog/managed_recovery_admission.rs), [reservation](../../../crates/cellule/durability/raft/fleet_catalog/managed_recovery_reservation.rs), [recovery example](../../../tools/multi-raft/node/managed_recovery.rs) |

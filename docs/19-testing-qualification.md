@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Testing and qualification
 
@@ -28,8 +28,8 @@ python3 tools/docs/test_docs.py
 python3 tools/docs/check.py
 python3 tools/check_native_dependencies.py
 python3 tools/native_test_shards.py check
-cargo clippy --locked -p cellar-main --bin cellar -- -D warnings
-cargo clippy --workspace --exclude cellar-javascript --exclude cellar-rpc-qualification \
+cargo clippy --locked -p cellule --bin cellule -- -D warnings
+cargo clippy --workspace --exclude cellule-javascript --exclude cellule-rpc-qualification \
   --all-targets --all-features --locked -- -D warnings --force-warn dead_code
 python3 tools/native_test_shards.py quick
 ```
@@ -57,46 +57,46 @@ then passes. Treat such a test as a bug.
 Most tests of the host are named targets of one package. Pass the ones you need:
 
 ```sh
-cargo nextest run --locked -p cellar-main --all-features --test-threads=1 \
+cargo nextest run --locked -p cellule --all-features --test-threads=1 \
   --test native_cells --test native_transactions
 ```
 
 | You changed | Package | Start with |
 | --- | --- | --- |
-| A decision or a state transition | `cellar-logic` | Every test |
-| Values, codecs or web types | `cellar-native` | Every test |
-| SQLite capture, replication or restore | `cellar-ltx` | [Its README](../crates/cellar-ltx/README.md), then `native_replication` |
-| Cells, storage or transactions | `cellar-main` | `native_cells`, `native_cell_storage`, `native_transactions` |
-| RPC | `cellar-main` | `native_typed_rpc`, then the [RPC suites](../tools/rpc/README.md) |
-| Outbox, streams or subscriptions | `cellar-main` | `native_outbox`, `native_event_stream`, then `native_node` |
-| Queues, cron or workflows | `cellar-main` | `native_queue`, `native_cron`, `native_workflow` |
-| Key-value, SQL, blobs or files | `cellar-main` | `native_kv`, `native_sql`, `native_blob`, `native_filesystem` |
-| Streaming bodies or WebSockets | `cellar-main` | `native_streams`, `native_websocket` |
-| Node start, stop or reload | `cellar-main` | `native_node`, `native_daemon` |
-| Followers, the node log or takeover | `cellar-main` | `native_log`, `native_log_protocol`, `native_node` |
-| Raft cells or cell groups | `cellar-main` | Targets that start with `native_raft_` or `native_cell_groups_`, then the [recovery tests](../tools/cellar-recovery-tests/README.md) |
-| The CLI or packaging | `cellar-main` | `native_cli`, `native_dev`, `native_artifacts` |
-| Containers | `cellar-main`, `cellar-container` | `native_containers`, then the [providers](../crates/cellar-container/README.md) |
-| HTTP hosting | `cellar-axum` | Every test, with `--all-features` and with `--no-default-features` |
-| The management API | `cellar-admin` | Every test |
+| A decision or a state transition | `cellule-logic` | Every test |
+| Values, codecs or web types | `cellule-native` | Every test |
+| SQLite capture, replication or restore | `cellule-ltx` | [Its README](../crates/cellule-ltx/README.md), then `native_replication` |
+| Cells, storage or transactions | `cellule` | `native_cells`, `native_cell_storage`, `native_transactions` |
+| RPC | `cellule` | `native_typed_rpc`, then the [RPC suites](../tools/rpc/README.md) |
+| Outbox, streams or subscriptions | `cellule` | `native_outbox`, `native_event_stream`, then `native_node` |
+| Queues, cron or workflows | `cellule` | `native_queue`, `native_cron`, `native_workflow` |
+| Key-value, SQL, blobs or files | `cellule` | `native_kv`, `native_sql`, `native_blob`, `native_filesystem` |
+| Streaming bodies or WebSockets | `cellule` | `native_streams`, `native_websocket` |
+| Node start, stop or reload | `cellule` | `native_node`, `native_daemon` |
+| Followers, the node log or takeover | `cellule` | `native_log`, `native_log_protocol`, `native_node` |
+| Raft cells or cell groups | `cellule` | Targets that start with `native_raft_` or `native_cell_groups_`, then the [recovery tests](../tools/cellule-recovery-tests/README.md) |
+| The CLI or packaging | `cellule` | `native_cli`, `native_dev`, `native_artifacts` |
+| Containers | `cellule`, `cellule-container` | `native_containers`, then the [providers](../crates/cellule-container/README.md) |
+| HTTP hosting | `cellule-axum` | Every test, with `--all-features` and with `--no-default-features` |
+| The management API | `cellule-admin` | Every test |
 
 Some areas have their own command:
 
 ```sh
 # Python handlers
-cargo test --locked -p cellar-python --features embed -- --test-threads=1
+cargo test --locked -p cellule-python --features embed -- --test-threads=1
 
 # JavaScript and Node.js handlers
-cargo test --locked -p cellar-container -p cellar-guest -p cellar-javascript \
-  --features cellar-javascript/embed,cellar-javascript/node -- --test-threads=1
+cargo test --locked -p cellule-container -p cellule-guest -p cellule-javascript \
+  --features cellule-javascript/embed,cellule-javascript/node -- --test-threads=1
 
 # Examples
-cargo build --locked -p cellar-main --bin cellar --bin cellar-native-examples
-python3 examples/smoke.py --cellar target/debug/cellar
+cargo build --locked -p cellule --bin cellule --bin cellule-native-examples
+python3 examples/smoke.py --cellule target/debug/cellule
 ```
 
-The [Python](../crates/cellar-python/README.md),
-[JavaScript](../crates/cellar-javascript/README.md) and
+The [Python](../crates/cellule-python/README.md),
+[JavaScript](../crates/cellule-javascript/README.md) and
 [console](../packages/console/README.md) guides list what to install first.
 
 ## Choose the right runner
@@ -112,7 +112,7 @@ runtimes and holds a short lease, so a busy machine can make it lose the lease.
 
 ## Write a good test
 
-- **Test at the owner.** Put a decision test in `cellar-logic`, an adapter test beside the
+- **Test at the owner.** Put a decision test in `cellule-logic`, an adapter test beside the
   adapter, and a public contract in the crate's `tests/` directory.
 - **Cover the unhappy paths** that your change can reach: cancellation, a lost reply, a
   duplicate, an old owner and a restart.
@@ -122,7 +122,7 @@ runtimes and holds a short lease, so a busy machine can make it lose the lease.
   [native_test_shards.py](../tools/native_test_shards.py). CI fails until each target runs
   in exactly one. List the target in `SLOW` there if it takes over ten seconds in CI.
 - **Never weaken a check** or extend a deadline to make a test pass.
-- Leave `cellar_internal_tests` off. It needs a harness outside this repository.
+- Leave `cellule_internal_tests` off. It needs a harness outside this repository.
 
 ## Run a longer campaign
 
@@ -180,7 +180,7 @@ stock Cargo.
 
 | Directory | Holds |
 | --- | --- |
-| `~/.cargo/targets/cellar-<hash>/` | Output of this repository, shared by all its worktrees |
+| `~/.cargo/targets/<repository>-<hash>/` | Output of this repository, shared by all its worktrees |
 | `~/.cargo/targets/shared-deps/` | Registry and Git dependencies, shared by all projects |
 | `./target` | The final binaries and libraries of this checkout |
 

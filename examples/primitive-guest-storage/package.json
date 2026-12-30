@@ -1,10 +1,10 @@
 {
-  "name": "cellar-primitive-guest-storage",
+  "name": "cellule-primitive-guest-storage",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "dependencies": {
-    "@cellar/sdk": "file:../../packages/cellar-sdk"
+    "@cellule/sdk": "file:../../packages/cellule-sdk"
   },
   "scripts": {
     "build": "node ../../tools/javascript/build.mjs javascript.json"

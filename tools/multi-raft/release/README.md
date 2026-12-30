@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Release gates for cell groups
 
@@ -13,7 +13,7 @@ each one has evidence that it can check again.
  profiles.json     load that must be carried    │
  baseline.json     source that was reviewed     ├──► plan.py ──► release envelope,
  primitive-*.json  public API that is covered   │                or the first gap
- .cellar/          recorded output and binaries ─┘
+ .cellule/          recorded output and binaries ─┘
 ```
 
 `plan.py` never runs a test. It reads what the [test runners](../README.md) and the
@@ -29,11 +29,11 @@ python3 tools/multi-raft/primitive_coverage.py check-catalog
 ```
 
 Both refuse when a reviewed source file has changed since its review. They name the
-file, such as `SDK root changed; update primitive inventory: crates/cellar/sdk.rs`.
+file, such as `SDK root changed; update primitive inventory: crates/cellule/sdk.rs`.
 
 ## Check the evidence
 
-Evidence lives under `.cellar/`, which Git ignores. Run these commands where the
+Evidence lives under `.cellule/`, which Git ignores. Run these commands where the
 recorded files are:
 
 ```sh

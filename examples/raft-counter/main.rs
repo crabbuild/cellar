@@ -1,20 +1,20 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Three local nodes with one shared group and native/Axum HTTP.
-//! Usage: cellar-raft-counter DATA_DIR CA.der CERT.der KEY.der TOKEN_FILE [--single-cell]
+//! Usage: cellule-raft-counter DATA_DIR CA.der CERT.der KEY.der TOKEN_FILE [--single-cell]
 #![allow(clippy::disallowed_methods)]
 mod configuration;
 mod counter;
 use anyhow::{ensure, Result};
-use cellar::engine_api::{Compat, WorkerConfigOptions};
-use cellar::fleet::LoadedDeployment;
-use cellar::raft::hosting::{
+use cellule::engine_api::{Compat, WorkerConfigOptions};
+use cellule::fleet::LoadedDeployment;
+use cellule::raft::hosting::{
     CatalogOptions, LogOpenMode, NamespaceCommandOrigin, NodeRaft, NodeRaftConfig,
     NodeRaftListeners, RaftCellsConfig, RaftCellsOperator, RaftCellsServices, RaftGroupAssignment,
     RaftGroupPlacement, RaftHostOptions, RaftPeerNode, RaftRuntimeOptions, RaftTls,
     ReplicaLogOptions, TransportOptions, VersionKeys, VersionSigningKey,
 };
-use cellar::sdk::{consensus::*, *};
+use cellule::sdk::{consensus::*, *};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 fn graph(script: &str) -> DeploymentGraph {
@@ -58,7 +58,7 @@ async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     ensure!(
         args.len() == 5 || (args.len() == 6 && args[5] == "--single-cell"),
-        "usage: cellar-raft-counter DATA_DIR CA.der CERT.der KEY.der TOKEN_FILE [--single-cell]"
+        "usage: cellule-raft-counter DATA_DIR CA.der CERT.der KEY.der TOKEN_FILE [--single-cell]"
     );
     let cells: &[&str] = if args.len() == 6 {
         &["one"]
@@ -76,7 +76,7 @@ async fn main() -> Result<()> {
     let secret = std::fs::read_to_string(&args[4])?.trim().to_owned();
     let fresh = !root.join("catalog.sqlite").exists();
     ensure!(!fresh || !(1..=3).any(|i| root.join(format!("raft-counter-{i}/raft")).exists()), "missing catalog with retained voter disks; retain disks and recover instead of initializing");
-    let store = cellar::bucket::Bucket::open_dev(&root.join("catalog.sqlite"))?.raft_store();
+    let store = cellule::bucket::Bucket::open_dev(&root.join("catalog.sqlite"))?.raft_store();
     let namespace = NamespaceId::new([2; 16])?;
     let cluster = ClusterId::new([1; 16])?;
     let mut nodes = Vec::new();
@@ -123,7 +123,7 @@ async fn main() -> Result<()> {
                     max_outbound_websockets: 8,
                     ownership_on_evict: OwnershipOnEvict::Sticky,
                     require_node_lease: true,
-                    peer_protocol: cellar::peer_auth::PROTOCOL_VERSION,
+                    peer_protocol: cellule::peer_auth::PROTOCOL_VERSION,
                     operation_deadline_ms: Some(5000),
                     owner_log_recovery_backoff_ms: 100,
                     owner_log_recovery_attempts: 3,
@@ -269,7 +269,7 @@ async fn main() -> Result<()> {
                 .await
         }));
     }
-    cellar::note!("Raft counter: native ports 9901–9903; Axum ports 9911–9913; one group. Ctrl-C joins all nodes. Three replicas share one machine; this is a development example.");
+    cellule::note!("Raft counter: native ports 9901–9903; Axum ports 9911–9913; one group. Ctrl-C joins all nodes. Three replicas share one machine; this is a development example.");
     tokio::signal::ctrl_c().await?;
         Ok::<(), anyhow::Error>(())
     }.await;

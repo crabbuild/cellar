@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { useMemo, useRef, useState } from "react"
 import { useMutation } from "@tanstack/react-query"
@@ -671,7 +671,7 @@ export default function KvWorkspace({
                   variant="outline"
                   onClick={() =>
                     download(
-                      "cellar-value.bin",
+                      "cellule-value.bin",
                       snapshot.bytes,
                       "application/octet-stream"
                     )

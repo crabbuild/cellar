@@ -1,11 +1,11 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 import type { SearchEntry } from "./model.ts";
 const aliases: Record<string, string> = {
   "lost reply": "routing and rpc",
   fenced: "operate a fleet",
   quickstart: "run your first cell",
   "tx.emit": "outbox and inbox",
-  "cellar install": "cli reference",
+  "cellule install": "cli reference",
   cell_kv: "cell-local kv",
   wait_until: "event-owned work",
 };

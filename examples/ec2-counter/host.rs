@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! One private EC2 instance per managed counter node. The managed directory
 //! discovers new peers on admission, so the original five never need a restart.
 use super::*;
-use cellar::raft::hosting::FleetCapacityAttestation;
+use cellule::raft::hosting::FleetCapacityAttestation;
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 
@@ -39,7 +39,7 @@ impl Host {
         ensure!(self.node == local && (1..=count).contains(&local));
         ensure!(self.ip.is_private());
         self.region()?;
-        ensure!(self.bucket.starts_with("cellar-scale-"));
+        ensure!(self.bucket.starts_with("cellule-scale-"));
         Ok(RaftPeerNode {
             node: NodeId::new([local; 16])?,
             disk: DiskLineage::new([local + 10; 16])?,

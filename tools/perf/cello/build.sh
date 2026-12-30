@@ -1,5 +1,5 @@
 #!/bin/bash
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 # Build exactly two committed revisions without changing the caller's checkout.
 set -euo pipefail
 if [[ $# != 3 ]]; then
@@ -34,8 +34,8 @@ build() {
     (
         cd "$scratch/src"
         nice cargo build --release --locked --target aarch64-unknown-linux-gnu \
-            -p cellar-main --bin cellar-perf-cells
-        cp target/aarch64-unknown-linux-gnu/release/cellar-perf-cells "$out/$name"
+            -p cellule --bin cellule-perf-cells
+        cp target/aarch64-unknown-linux-gnu/release/cellule-perf-cells "$out/$name"
         {
             git rev-parse HEAD
             shasum -a 256 "$out/$name" | awk '{print $1}'

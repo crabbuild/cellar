@@ -1,8 +1,8 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Security and tenancy
 
-Know which checks Cellar makes, which ones you must add, and how to keep tenants apart.
+Know which checks Cellule makes, which ones you must add, and how to keep tenants apart.
 
 ```mermaid
 flowchart LR
@@ -16,9 +16,9 @@ flowchart LR
     K --> B["Object store"]
 ```
 
-Cellar decides **where** a cell runs. Your code decides **who** may use it.
+Cellule decides **where** a cell runs. Your code decides **who** may use it.
 
-| Boundary | Cellar checks | You provide |
+| Boundary | Cellule checks | You provide |
 | --- | --- | --- |
 | Client to application | Size, concurrency and time limits | TLS, authentication and authorization |
 | Handler to cell | One owner at a time, and reserved classes refused | Permission to use this cell |
@@ -41,7 +41,7 @@ them:
 - Bind `--internal-listen` to a private address, and let only peers and operators through
   your firewall.
 - Never route the port through a public load balancer or an application proxy.
-- Cellar refuses a public IP address in `--advertise` unless you add
+- Cellule refuses a public IP address in `--advertise` unless you add
   `--unsafe-public-advertise`. It only warns when a name resolves to a public address, so
   check where a name points from each peer.
 
@@ -66,10 +66,10 @@ cell and sign as any node. You cannot revoke one node alone.
 
 | Task | Why it is yours |
 | --- | --- |
-| Terminate TLS | Cellar serves plain HTTP |
-| Replace `X-Forwarded-Host` and `X-Forwarded-Proto` | Cellar ignores them unless you set `--trust-forwarded-headers`. Set it only when the proxy overwrites both, because a client can send them too |
+| Terminate TLS | Cellule serves plain HTTP |
+| Replace `X-Forwarded-Host` and `X-Forwarded-Proto` | Cellule ignores them unless you set `--trust-forwarded-headers`. Set it only when the proxy overwrites both, because a client can send them too |
 | Remove `traceparent` from untrusted clients | A client could otherwise join your traces or switch off their sampling |
-| Limit request rates for each client | Cellar's limits apply to a node, an application or a cell, not to a caller |
+| Limit request rates for each client | Cellule's limits apply to a node, an application or a cell, not to a caller |
 
 ## Authorize before you name a cell
 
@@ -116,7 +116,7 @@ Authorize these too, because each one reaches a cell in its own way:
 Use credentials that are limited to one prefix. A prefix alone separates names, not
 access.
 
-**Cellar is not a sandbox.** Cells, loaded workers, facets and embedded Python or V8 code
+**Cellule is not a sandbox.** Cells, loaded workers, facets and embedded Python or V8 code
 run in the node's process, with its files, network and environment. A resource limit stops
 accidents, not attackers.
 
@@ -138,22 +138,22 @@ fn main() -> Result<()> {
 ```
 
 See [fleetcare](../examples/fleetcare/src/config.rs) for the checks. For local work,
-`cellar dev` fills text bindings from `.dev.vars`, or from `.env` and `.env.local`. Keep
+`cellule dev` fills text bindings from `.dev.vars`, or from `.env` and `.env.local`. Keep
 those files out of Git.
 
 | Secret | Who needs it | Rotate by |
 | --- | --- | --- |
 | Object-store credentials | Every node, and operators who run commands on the fleet | Restarting one node first, then the others. A machine role refreshes by itself |
 | Application secrets | The executable | A restart with the new value |
-| Management tokens | The console process, and the people who use it | [Changing its configuration](../crates/cellar-admin/README.md) and restarting it |
+| Management tokens | The console process, and the people who use it | [Changing its configuration](../crates/cellule-admin/README.md) and restarting it |
 
 ## Protect data and outbound calls
 
-- **At rest:** Cellar does not encrypt. Turn on encryption for the bucket and for node
+- **At rest:** Cellule does not encrypt. Turn on encryption for the bucket and for node
   disks. A node's disk also holds the commits of other nodes' cells.
 - **In the bucket:** never edit or delete fleet objects by hand while nodes run. That
   bypasses ownership and can lose data.
-- **Outbound requests:** Cellar does not filter destinations. Check URLs that come from
+- **Outbound requests:** Cellule does not filter destinations. Check URLs that come from
   users against an allowlist, and block internal addresses in your network. Only a worker
   that you load can be cut off, with [`Outbound::Deny`](../examples/facets/README.md#adapt-it).
 - **Error replies:** an error that your root handler returns becomes a 500 reply that says
@@ -169,7 +169,7 @@ permissions for each fleet, and records every change before it sends it.
 
 ## Limits
 
-- Cellar has no user accounts, sessions or per-tenant quotas.
+- Cellule has no user accounts, sessions or per-tenant quotas.
 - The peer key has no rotation command, and it identifies the fleet, not a person.
 - A signed request proves which fleet sent it. It does not carry the end user's identity,
   so pass that in your own message when a cell needs it.
@@ -178,7 +178,7 @@ permissions for each fleet, and records every change before it sends it.
 
 | Concern | Source |
 | --- | --- |
-| Peer signatures and replay checks | [auth.rs](../crates/cellar/fleet/peer/auth.rs) |
-| Listeners and advertised addresses | [listeners.rs](../crates/cellar/node/listeners.rs) |
-| Internal routes | [mod.rs](../crates/cellar/node/mod.rs) |
-| Console users, grants and audit | [auth.rs](../crates/cellar-admin/auth.rs) |
+| Peer signatures and replay checks | [auth.rs](../crates/cellule/fleet/peer/auth.rs) |
+| Listeners and advertised addresses | [listeners.rs](../crates/cellule/node/listeners.rs) |
+| Internal routes | [mod.rs](../crates/cellule/node/mod.rs) |
+| Console users, grants and audit | [auth.rs](../crates/cellule-admin/auth.rs) |

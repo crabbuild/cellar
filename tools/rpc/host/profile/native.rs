@@ -1,11 +1,11 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Generated native authoring and independent semantic checks of observed bytes.
 use super::*;
 use rpc::prost::Message;
 
 #[allow(dead_code)]
-#[path = "../../fixtures/profile-generated/rust/cellar.rpc.conformance.v1.rs"]
+#[path = "../../fixtures/profile-generated/rust/cellule.rpc.conformance.v1.rs"]
 mod generated;
 use generated::{all_types, AllTypes, ProfileClient, ProfileHandler, RuntimeMappings};
 

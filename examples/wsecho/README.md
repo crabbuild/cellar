@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Hibernating WebSocket room
 
@@ -7,7 +7,7 @@ Keep WebSocket connections open while the cell that serves them is out of memory
 ## Run it
 
 ```sh
-cargo run -p cellar-main --bin cellar --locked -- \
+cargo run -p cellule --bin cellule --locked -- \
   dev examples/wsecho/project.json
 ```
 
@@ -62,7 +62,7 @@ match data {
 ```mermaid
 sequenceDiagram
     participant B as Browser
-    participant N as Cellar node
+    participant N as Cellule node
     participant R as Room cell
     B->>N: GET /rooms/demo with an upgrade
     N->>R: Fetch

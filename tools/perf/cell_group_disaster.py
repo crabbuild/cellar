@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """CG-13 `rustfs_disaster` profile plan, independent verifier and report.
 
@@ -41,7 +41,7 @@ SCENARIOS = (
 # scenario has one.
 DRIVERS = {}
 # Every driver-owned container carries this label; an active one refuses preflight.
-DRIVER_LABEL = 'io.cellar.dr.run'
+DRIVER_LABEL = 'io.cellule.dr.run'
 
 
 def register_drivers():
@@ -111,10 +111,10 @@ def validate_profile(profile):
 
 
 # Cell-group ranges partition cells by the SHA-256 of their routing preimage,
-# not by name (`cellar_logic::cell_group::CellId::routing_preimage`). Every
+# not by name (`cellule_logic::cell_group::CellId::routing_preimage`). Every
 # driver deploys this frozen namespace, so the layout below is the one its
 # directory routes, as `raft_groups.Layout` models for occupancy campaigns.
-ROUTE_DOMAIN = b'cellar-cell-route-1\0'
+ROUTE_DOMAIN = b'cellule-cell-route-1\0'
 NAMESPACE = bytes([2] * 16)
 
 
@@ -176,9 +176,9 @@ def preflight(settings, profile, engine=None):
     from cell_group_disaster_managed_docker import preflight as preflight_replacement, replacement_engine
     replacement_engine(settings)  # Validate both engine identities before either Docker API is used.
     engine = engine or Engine(settings['context'], settings['engine_id'])
-    labels = ('io.cellar.mr14.run', DRIVER_LABEL)
+    labels = ('io.cellule.mr14.run', DRIVER_LABEL)
     vm = campaign.engine_info(engine, profile['nodes'], settings['network_cidr'], labels=labels)
-    build = campaign.image_build(settings, engine, 'cellar-perf-cell-group')
+    build = campaign.image_build(settings, engine, 'cellule-perf-cell-group')
     replacement = preflight_replacement(settings, profile['nodes'], build, labels)
     return {'profile': profile, 'cohorts': planned, 'build': build, 'vm': vm, 'replacement': replacement,
             'source_manifest': campaign.source_manifest(), 'profiles_sha256': settings['profiles_sha256']}
@@ -844,7 +844,7 @@ def export(run, evidence, repository=campaign.ROOT):
     replacement_vm = preflight['replacement']['vm']
     environment = (f"{vm['os']} Docker source engine with {vm['cpus']} CPUs and {vm['memory']} bytes; "
                    f"replacement engine with {replacement_vm['cpus']} CPUs and {replacement_vm['memory']} bytes; "
-                   f"RustFS {settings['rustfs_image']}; Cellar image {settings['image']}. {SCOPE}")
+                   f"RustFS {settings['rustfs_image']}; Cellule image {settings['image']}. {SCOPE}")
     report = {'format': 1, 'profile_id': PROFILE, 'source_revision': settings['source_revision'],
               'profiles_sha256': settings['profiles_sha256'],
               'executable_sha256': preflight['build']['binary_sha256'], 'environment': environment,

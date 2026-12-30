@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! EventStream sources and signed Raft effects on the named probe cells.
 //!
@@ -13,12 +13,12 @@
 use crate::application::digest;
 use crate::configuration::{Config, Namespace, Selection, PROBE, SCRIPT};
 use anyhow::{ensure, Context as _, Result};
-use cellar::engine_api::RpcData;
-use cellar::sdk::{
+use cellule::engine_api::RpcData;
+use cellule::sdk::{
     consensus::*, event_stream as events, Application, Context, OutboxOptions, OutboxRevision,
     Registry,
 };
-use cellar_native::cell_id::Namespace as CellNamespace;
+use cellule_native::cell_id::Namespace as CellNamespace;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -162,11 +162,11 @@ pub fn stream_cell() -> Result<CellId> {
     let resource = binding(0).resource;
     let name =
         serde_json::to_string(&(&resource.tenant, &resource.application, &resource.id, 0u32))?;
-    let id = cellar_native::cell_id::for_name("cells:v1:event-stream:__EventStream", &name);
+    let id = cellule_native::cell_id::for_name("cells:v1:event-stream:__EventStream", &name);
     Ok(CellId::new(format!(
         "{}:{}",
-        cellar::deploy::EVENT_STREAM_CLASS,
-        cellar_native::cell_id::encode_hex(&id)
+        cellule::deploy::EVENT_STREAM_CLASS,
+        cellule_native::cell_id::encode_hex(&id)
     ))?)
 }
 
@@ -643,7 +643,7 @@ pub async fn respond(
                         RpcData::Json(std::str::from_utf8(body)?.into()),
                     )
                     .await?;
-                let mut reply = cellar::sdk::decode_rpc_result(&reply)?.to_json()?;
+                let mut reply = cellule::sdk::decode_rpc_result(&reply)?.to_json()?;
                 reply.get_mut("ok").map(Value::take).context("probe result")
             }
             .await
@@ -677,7 +677,7 @@ pub async fn invoke(context: &Context, method: &str, input: &str) -> Result<Valu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cellar::protocol::validate_event_resources;
+    use cellule::protocol::validate_event_resources;
 
     #[test]
     fn stream_fixture_admits_only_declared_reader_grants() -> Result<()> {

@@ -1,10 +1,10 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Opt-in managed lab deployment. The ordinary performance fixture stays static.
 use super::*;
-use cellar::docker::{ContainerId, Docker};
-use cellar::fleet::management::{RaftFleetBegin, RaftFleetControl};
-use cellar::raft::hosting::{
+use cellule::docker::{ContainerId, Docker};
+use cellule::fleet::management::{RaftFleetBegin, RaftFleetControl};
+use cellule::raft::hosting::{
     fleet_capacity_profile_digest, CatalogOptions, DirectoryLimits, FleetAutomaticTopologyOptions,
     FleetCapacityAction, FleetCapacityRequest, FleetDockerIsolation, FleetDockerResources,
     FleetMovementService, FleetMovementServiceOptions, FleetNodeSpec, FleetNodeState,
@@ -12,7 +12,7 @@ use cellar::raft::hosting::{
     RaftManagedHostOptions, RaftNamespaceConfig, RaftNamespaceRegistration,
     RaftNodeDirectoryOptions,
 };
-use cellar::raft::verification::{
+use cellule::raft::verification::{
     cell_groups::RangeDirectory, Catalog, FleetCatalog, FleetSnapshot, NamespaceCatalog,
 };
 use serde::Deserialize;
@@ -884,7 +884,7 @@ pub fn router(
                         let command = if method == Method::GET {
                             None
                         } else {
-                            let bytes = cellar::asyncrt::timeout(
+                            let bytes = cellule::asyncrt::timeout(
                                 normal,
                                 axum::body::to_bytes(request.into_body(), 16 * 1024),
                             )
@@ -903,7 +903,7 @@ pub fn router(
                         } else {
                             normal
                         };
-                        cellar::asyncrt::timeout(timeout, async {
+                        cellule::asyncrt::timeout(timeout, async {
                             match command {
                                 None => api.status().await,
                                 Some(command) => api.command(command).await,

@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 780" role="img" aria-labelledby="title desc">
 <title id="title">Fleet: nodes in separate failure domains</title><desc id="desc">Three nodes in separate failure domains sit behind one ingress, share an object store and reach each other over an authenticated peer network.</desc>

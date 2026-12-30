@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import copy
 import json
@@ -48,7 +48,7 @@ class BoundedStorageTests(unittest.TestCase):
                 storage.host_backing = backing
                 storage.backing_disk = root / 'vm'
                 storage.node_backing_disk = None
-                storage.prefix = 'cellar-fleet-' + '1' * 24
+                storage.prefix = 'cellule-fleet-' + '1' * 24
                 storage.root, storage.save = root, save_new
                 storage.total = 19 * 1024 ** 3
                 storage.check_host_space = Mock(return_value=30 * 1024 ** 3)
@@ -80,15 +80,15 @@ class BoundedStorageTests(unittest.TestCase):
     def test_insufficient_host_backing_refuses_before_any_engine_mutation(self):
         with tempfile.TemporaryDirectory() as folder:
             home = Path(folder)
-            disk = home / '.colima/_lima/_disks/colima-cellar-raft-perf/datadisk'
+            disk = home / '.colima/_lima/_disks/colima-cellule-raft-perf/datadisk'
             disk.parent.mkdir(parents=True)
             disk.touch()
             docker = Mock()
             with patch('raft_fleet_storage.Path.home', return_value=home), \
                  patch('raft_fleet_storage.os.statvfs', return_value=Mock(f_bavail=1, f_frsize=4096)):
                 with self.assertRaisesRegex(ValueError, 'physical VM backing'):
-                    Storage(docker, save_new, home, 'cellar-fleet-' + '1' * 24,
-                            'io.cellar.fleet.lab=' + '1' * 24, 'image', policy(), disk)
+                    Storage(docker, save_new, home, 'cellule-fleet-' + '1' * 24,
+                            'io.cellule.fleet.lab=' + '1' * 24, 'image', policy(), disk)
             docker.assert_not_called()
 
     def test_capacity_accounts_for_all_shared_pools_and_filesystem_overhead(self):
@@ -114,7 +114,7 @@ class BoundedStorageTests(unittest.TestCase):
                 storage = object.__new__(Storage)
                 storage.directory = '/docker/backing'
                 storage.node_backing_disk = Path('/host/root-disk')
-                storage.prefix = 'cellar-fleet-' + '1' * 24
+                storage.prefix = 'cellule-fleet-' + '1' * 24
                 storage.total = validate_storage(policy())
                 storage.store_bytes = policy()['storage']['object_store_bytes']
 
@@ -144,7 +144,7 @@ class BoundedStorageTests(unittest.TestCase):
             storage = object.__new__(Storage)
             storage.root, storage.save = Path(folder), save_new
             storage.directory, storage.node_directory = '/store', '/root-disk'
-            storage.prefix = 'cellar-fleet-' + '1' * 24
+            storage.prefix = 'cellule-fleet-' + '1' * 24
             storage.volumes = {}
             storage.guest = Mock(side_effect=OSError('stop before any disk allocation'))
             for name, directory in (('node1-raft', '/root-disk'), ('store', '/store')):
@@ -156,16 +156,16 @@ class BoundedStorageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             home = Path(folder)
             lima = home / '.colima/_lima'
-            data = lima / '_disks/colima-cellar-raft-perf/datadisk'
-            root = lima / 'colima-cellar-raft-perf/disk'
+            data = lima / '_disks/colima-cellule-raft-perf/datadisk'
+            root = lima / 'colima-cellule-raft-perf/disk'
             for disk in (data, root):
                 disk.parent.mkdir(parents=True)
                 disk.touch()
             docker = Mock()
             with patch('raft_fleet_storage.Path.home', return_value=home):
                 with self.assertRaisesRegex(ValueError, 'different host filesystems'):
-                    Storage(docker, save_new, home, 'cellar-fleet-' + '1' * 24,
-                            'io.cellar.fleet.lab=' + '1' * 24, 'image', policy(), data, nodes_on_vm_root=True)
+                    Storage(docker, save_new, home, 'cellule-fleet-' + '1' * 24,
+                            'io.cellule.fleet.lab=' + '1' * 24, 'image', policy(), data, nodes_on_vm_root=True)
             docker.assert_not_called()
 
     def test_only_exact_loop_backing_can_be_formatted(self):
@@ -197,7 +197,7 @@ class BoundedStorageTests(unittest.TestCase):
             storage.save = save_new
             storage.directory = '/owned'
             storage.node_directory = None
-            storage.prefix = 'cellar-fleet-' + '1' * 24
+            storage.prefix = 'cellule-fleet-' + '1' * 24
             storage.volumes = {}
             storage.check_host_space = Mock()
             calls = []

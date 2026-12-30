@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Audit bucket recovery after losing every fleet process and local node directory."""
 import argparse
@@ -63,7 +63,7 @@ def audit_evidence(path):
             require(set(operations)=={"cross","waiting"},"whole-fleet command inventory changed")
         elif event=="network_store_started":
             require(store is None and initial is None and row["backend"]=="s3"
-                and row["container"].startswith("cellar-stream-store-") and row["image_id"].startswith("sha256:"),
+                and row["container"].startswith("cellule-stream-store-") and row["image_id"].startswith("sha256:"),
                 "invalid private store identity")
             store=row
         elif event=="whole_fleet_started":
@@ -213,4 +213,4 @@ if __name__=="__main__":
     parser.add_argument("--output",type=Path);parser.add_argument("--rustfs-image")
     args=parser.parse_args()
     if args.audit:print(json.dumps(audit_evidence(args.audit.resolve())),flush=True)
-    else:exercise(args.binary.resolve(),(args.output or Path(tempfile.mkdtemp(prefix="cellar-whole-fleet-parent-"))/"evidence").resolve(),args.rustfs_image)
+    else:exercise(args.binary.resolve(),(args.output or Path(tempfile.mkdtemp(prefix="cellule-whole-fleet-parent-"))/"evidence").resolve(),args.rustfs_image)

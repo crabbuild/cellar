@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Saved fetch evidence must retain the live lease and audit before replay."""
 import base64
@@ -124,8 +124,8 @@ class FetchOracleTests(unittest.TestCase):
     def test_private_store_cleanup_must_follow_complete_shutdown(self):
         rows = fixture()
         rows.insert(1, dict(event="network_store_started", backend="s3", image_id="sha256:" + "e" * 64,
-                            container="cellar-stream-store-private"))
-        rows.append(dict(event="network_store_removed", container="cellar-stream-store-private"))
+                            container="cellule-stream-store-private"))
+        rows.append(dict(event="network_store_removed", container="cellule-stream-store-private"))
         self.assertEqual(self.audit(rows)["backend"], "s3")
         with self.assertRaises(AuditError):
             self.audit(rows[:-1])
@@ -137,8 +137,8 @@ class FetchOracleTests(unittest.TestCase):
         rows = fixture()
         rows.insert(1, dict(event="network_store_startup_retry", status=503))
         rows.insert(2, dict(event="network_store_started", backend="s3", image_id="sha256:" + "e" * 64,
-                            container="cellar-stream-store-private"))
-        rows.append(dict(event="network_store_removed", container="cellar-stream-store-private"))
+                            container="cellule-stream-store-private"))
+        rows.append(dict(event="network_store_removed", container="cellule-stream-store-private"))
         self.assertEqual(self.audit(rows)["backend"], "s3")
         late = rows.pop(1)
         rows.insert(5, late)

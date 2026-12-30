@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 import { readFileSync, existsSync } from "node:fs";
 import { excerpts, type Excerpt } from "../content/excerpts.ts";
 import { languages } from "../content/languages.ts";
@@ -133,54 +133,54 @@ const examples: Record<string, Excerpts> = {
 };
 const guides: Record<string, Excerpts> = {
   "reference/cli": { Package: "buildCounter", Factory: "host" },
-  "reference/crates/cellar-guest": {
+  "reference/crates/cellule-guest": {
     Limits: "guestLimits",
     Python: "pyUpdate",
     TypeScript: "tsUpdate",
   },
-  "reference/crates/cellar-logic": {
+  "reference/crates/cellule-logic": {
     Events: "events",
     Authorization: "ownerCheck",
   },
-  "reference/crates/cellar-ltx/reference/ltx-format": {
+  "reference/crates/cellule-ltx/reference/ltx-format": {
     Header: "ltxHeader",
     Snapshot: "ltxSnapshot",
   },
-  "reference/crates/cellar-ltx": {
+  "reference/crates/cellule-ltx": {
     Snapshot: "ltxSnapshot",
     Replication: "replicationLog",
   },
-  "reference/crates/cellar-container/resource-governor": {
+  "reference/crates/cellule-container/resource-governor": {
     Limits: "allocation",
   },
-  "reference/crates/cellar-container": {
+  "reference/crates/cellule-container": {
     Capabilities: "capabilities",
     Startup: "container",
   },
-  "reference/crates/cellar-container/bindings": {
+  "reference/crates/cellule-container/bindings": {
     Startup: "container",
     Process: "exec",
   },
-  "reference/crates/cellar-container/unkernel": {
+  "reference/crates/cellule-container/unkernel": {
     Limits: "allocation",
     Request: "linuxJob",
   },
-  "reference/crates/cellar/application": {
+  "reference/crates/cellule/application": {
     Handler: "handler",
     Storage: "receipt",
     Alarm: "alarm",
   },
-  "reference/crates/cellar/application/blob": { Upload: "blob" },
-  "reference/crates/cellar/application/filesystem": {
+  "reference/crates/cellule/application/blob": { Upload: "blob" },
+  "reference/crates/cellule/application/filesystem": {
     Append: "file",
     Rollback: "localStores",
   },
-  "reference/crates/cellar-native": { Values: "values", HTTP: "web" },
-  "reference/crates/cellar-python": { Counter: "pyUpdate", Routing: "pyRoute" },
-  "reference/crates/cellar-javascript": { V8: "javascript", Node: "node" },
-  "reference/crates/cellar-axum": { Extract: "axum" },
-  "reference/crates/cellar-admin": { Operation: "consoleOperation" },
-  "reference/crates/cellar": { Host: "host", Handler: "handler" },
+  "reference/crates/cellule-native": { Values: "values", HTTP: "web" },
+  "reference/crates/cellule-python": { Counter: "pyUpdate", Routing: "pyRoute" },
+  "reference/crates/cellule-javascript": { V8: "javascript", Node: "node" },
+  "reference/crates/cellule-axum": { Extract: "axum" },
+  "reference/crates/cellule-admin": { Operation: "consoleOperation" },
+  "reference/crates/cellule": { Host: "host", Handler: "handler" },
   "reference/tools/multi-raft": {
     Command: "increment",
     Receipt: "testReceipt",
@@ -239,46 +239,46 @@ const guides: Record<string, Excerpts> = {
     Inventory: "inventory",
   },
   "design/multi-raft/idle-state": { Version: "cellVersion" },
-  "reference/crates/cellar-container/compatibility": {
+  "reference/crates/cellule-container/compatibility": {
     Capabilities: "capabilities",
     Provider: "provider",
   },
-  "reference/crates/cellar-container/providers": {
+  "reference/crates/cellule-container/providers": {
     Provider: "provider",
     Capabilities: "capabilities",
   },
-  "reference/crates/cellar-container/docker": { Options: "docker" },
-  "reference/crates/cellar-container/protocol": {
+  "reference/crates/cellule-container/docker": { Options: "docker" },
+  "reference/crates/cellule-container/protocol": {
     Names: "operations",
     Capabilities: "capabilities",
   },
-  "reference/crates/cellar/application/consensus/group-protocol": {
+  "reference/crates/cellule/application/consensus/group-protocol": {
     Command: "groupCommand",
   },
-  "reference/crates/cellar/durability/raft": {
+  "reference/crates/cellule/durability/raft": {
     Release: "stronger",
     Verify: "verify",
   },
-  "reference/crates/cellar/durability/raft/archive/retention": {
+  "reference/crates/cellule/durability/raft/archive/retention": {
     Validate: "descriptor",
   },
-  "reference/crates/cellar/durability/raft/catalog-inventory": {
+  "reference/crates/cellule/durability/raft/catalog-inventory": {
     Inventory: "inventory",
     Import: "importStatus",
   },
-  "reference/crates/cellar/durability/raft/cell-groups": {
+  "reference/crates/cellule/durability/raft/cell-groups": {
     Group: "groupCommand",
     Enroll: "enroll",
   },
-  "reference/crates/cellar/durability/raft/fleet-catalog": {
+  "reference/crates/cellule/durability/raft/fleet-catalog": {
     Snapshot: "snapshot",
     Declare: "declare",
   },
-  "reference/crates/cellar/durability/raft/fleet-catalog/imports": {
+  "reference/crates/cellule/durability/raft/fleet-catalog/imports": {
     Progress: "importStatus",
     Inventory: "inventory",
   },
-  "reference/crates/cellar/durability/raft/fleet-catalog/namespaces": {
+  "reference/crates/cellule/durability/raft/fleet-catalog/namespaces": {
     Declare: "declare",
     Snapshot: "snapshot",
   },

@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Fresh-VM recovery placement; retain the source VM only for its RustFS disk.
 
@@ -70,7 +70,7 @@ def handoff(driver):
     new_host=hashlib.sha256(('docker-daemon/'+info['ID']).encode()).hexdigest()[:32]
     require(new_host!=old_host and new_host==driver.prepared_host,'replacement VM reuses or changes the prepared host')
     # The exact tag is preloaded before the source drill; no build or image
-    # transfer may overlap the running Cellar/RustFS qualification actors.
+    # transfer may overlap the running Cellule/RustFS qualification actors.
     driver.args.image=driver.docker('image','inspect','--format','{{.Id}}',driver.args.replacement_image)
     build=verify_image(driver.args.image,driver.docker)
     require(build['binary_sha256']==driver.report['build']['binary_sha256']
@@ -87,7 +87,7 @@ def handoff(driver):
     gateway=DedicatedVM(replacement).shell('getent','ahostsv4','host.lima.internal').stdout.split()[0]
     require(ipaddress.ip_address(gateway).is_private,'private VM-to-host gateway required')
     relay=driver.docker('create','--label',driver.owner,'--network',driver.prefix,'--network-alias','rustfs',
-        '--cpus','1','--memory','1g','--memory-swap','1g','-e','CELLAR_GROUP_ACTION=managed-s3-relay',driver.args.image)
+        '--cpus','1','--memory','1g','--memory-swap','1g','-e','CELLULE_GROUP_ACTION=managed-s3-relay',driver.args.image)
     copy_managed(replacement,relay,driver.run_id,{'config.json':json.dumps({'upstream':gateway+':'+str(driver.args.port_base)}).encode()})
     driver.capture_resources(owned_container(driver.docker,relay,driver.run_id),1)
     driver.docker('start',relay)

@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 // Plain JavaScript counterpart of app.ts; both run on the same native transport.
 import {
@@ -8,7 +8,7 @@ import {
   sseEvent,
   sseResponse,
   webSocketResponse,
-} from "@cellar/sdk";
+} from "@cellule/sdk";
 /** A finite progress feed; each yield is one event, not a buffered response. */
 async function* progress() {
   for (let step = 1; step <= 3; step++) {
@@ -52,7 +52,7 @@ export class Room {
   }
 }
 export const cells = { Room };
-/** Both embedded V8 and Node run these same Cellar SDK contracts. */
+/** Both embedded V8 and Node run these same Cellule SDK contracts. */
 export async function fetch(req, ctx) {
   const path = req.url.split("?")[0].replace(/^https?:\/\/[^/]+/, "");
   if (req.method !== "GET") {

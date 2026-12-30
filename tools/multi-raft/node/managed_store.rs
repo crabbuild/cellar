@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Explicit isolated S3 clients shared by independent managed processes.
 use super::*;
-use cellar::bucket::{Bucket, StorageBackend};
+use cellule::bucket::{Bucket, StorageBackend};
 use object_store::{
     aws::{AmazonS3Builder, S3ConditionalPut},
     list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore},
@@ -34,7 +34,7 @@ pub(super) fn open(
 ) -> Result<Bucket> {
     ensure!(
         (endpoint == "http://rustfs:9000" || endpoint.starts_with("http://127.0.0.1:"))
-            && (prefix.starts_with("cellar-cg-dr-") || prefix.starts_with("cell-groups/")),
+            && (prefix.starts_with("cellule-cg-dr-") || prefix.starts_with("cell-groups/")),
         "isolated RustFS run required"
     );
     let builder = AmazonS3Builder::new()

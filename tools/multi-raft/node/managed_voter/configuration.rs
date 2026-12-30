@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Controller-supplied boot identities, private credentials and fixed capacities.
 use super::*;
-use cellar::fleet::management::{RaftFleetConnection, RaftFleetNamespaceScope};
-use cellar::raft::hosting::{CellGroupNodeArchiveOptions, CellGroupNodeLimits, RaftPeerNode};
+use cellule::fleet::management::{RaftFleetConnection, RaftFleetNamespaceScope};
+use cellule::raft::hosting::{CellGroupNodeArchiveOptions, CellGroupNodeLimits, RaftPeerNode};
 use std::net::{IpAddr, SocketAddr};
 
 #[derive(Deserialize)]
@@ -95,7 +95,7 @@ impl Configuration {
         Ok(config)
     }
 
-    pub fn namespace(&self) -> &cellar::fleet::management::RaftFleetNamespace {
+    pub fn namespace(&self) -> &cellule::fleet::management::RaftFleetNamespace {
         &self.connection.namespaces[0]
     }
 
@@ -103,7 +103,7 @@ impl Configuration {
         self.namespace().image_storage == RaftImageStorage::Extents
     }
 
-    pub fn bucket(&self) -> Result<cellar::bucket::Bucket> {
+    pub fn bucket(&self) -> Result<cellule::bucket::Bucket> {
         crate::managed_store::open(
             &self.endpoint,
             &self.bucket,
@@ -114,7 +114,7 @@ impl Configuration {
         )
     }
 
-    pub fn store(&self, bucket: &cellar::bucket::Bucket) -> Arc<dyn object_store::ObjectStore> {
+    pub fn store(&self, bucket: &cellule::bucket::Bucket) -> Arc<dyn object_store::ObjectStore> {
         match self.namespace().scope {
             RaftFleetNamespaceScope::Bucket => bucket.raft_store(),
             RaftFleetNamespaceScope::StoreRoot => bucket.cas_store.clone(),

@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # FleetCare reference workload
 
@@ -34,7 +34,7 @@ bucket restore. The default suite runs all of them with 10,000 cells, and takes
 several hours:
 
 ```sh
-python3 tools/perf/fleetcare.py --output .cellar/perf/baseline
+python3 tools/perf/fleetcare.py --output .cellule/perf/baseline
 ```
 
 The tool builds its own images from your checkout. To use another VM, set both
@@ -62,7 +62,7 @@ before the measurements. A soak is one combination for a long time:
 
 ```sh
 python3 tools/perf/fleetcare.py --hosts daemon --durability bucket --mixes core \
-  --rates 100 --seconds 21600 --repeats 1 --output .cellar/perf/soak
+  --rates 100 --seconds 21600 --repeats 1 --output .cellule/perf/soak
 ```
 
 | `--mixes` | Traffic |
@@ -102,7 +102,7 @@ In `results.json`, `"completed": true` also means that these checks held:
 ## Compare with a baseline
 
 ```sh
-python3 tools/perf/fleetcare.py --baseline .cellar/perf/baseline --output .cellar/perf/candidate
+python3 tools/perf/fleetcare.py --baseline .cellule/perf/baseline --output .cellule/perf/candidate
 ```
 
 The command exits with an error on a regression beyond `--latency-regression` or

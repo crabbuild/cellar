@@ -1,16 +1,16 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 // Shared business implementation. V8 consumes TypeScript-generated services;
 // the Node entry uses the separately generated JavaScript services.
 import { create } from "@bufbuild/protobuf";
-import { jsonResponse, request as cellRequest, response, utf8, type Context, type Json, type Request, type Snapshot } from "@cellar/sdk";
-import { CounterClient, CounterRegistration, type CounterHandler } from "./fixtures/generated/typescript/counter_cellar.js";
+import { jsonResponse, request as cellRequest, response, utf8, type Context, type Json, type Request, type Snapshot } from "@cellule/sdk";
+import { CounterClient, CounterRegistration, type CounterHandler } from "./fixtures/generated/typescript/counter_cellule.js";
 import {
   GetCountResponseSchema, IncrementResponseSchema,
   type GetCountRequest, type GetCountResponse, type IncrementRequest, type IncrementResponse,
 } from "./fixtures/generated/typescript/counter_pb.js";
 import { configureLiveClient, liveControl, liveSnapshot, liveSync } from "./live.js";
-import type { RpcAbortSignal } from "@cellar/sdk/rpc";
+import type { RpcAbortSignal } from "@cellule/sdk/rpc";
 import { budgetControl, codecBudget, parentBudget, configureDeadlineClient, deadlineCall, deadlineControl, nestedDeadline } from "./deadline.js";
 import { configureCycles, cycleAfterCommit, cycleControl } from "./cycles.js";
 import { configureProvenance, provenanceAfterCommit, provenanceControl } from "./provenance.js";
@@ -178,7 +178,7 @@ export function handler(Client: Client, createController?: () => Controller) {
           // Probe the actual native decoder with a valid empty request and an
           // undeclared control graph. Business methods must never receive it.
           const rule = CounterRegistration.methods["example.counter.v1.Counter/GetCount"];
-          const transport = Reflect.get(ctx, Symbol.for("cellar.rpc"));
+          const transport = Reflect.get(ctx, Symbol.for("cellule.rpc"));
           await transport.call({binding, name:"alice", method:rule.method,
             contract_digest:rule.digest, extra:{items:[1, 2]}}, new Uint8Array());
         } else throw Error("Unknown metadata-control probe");
@@ -210,7 +210,7 @@ export function handler(Client: Client, createController?: () => Controller) {
       try {
         // Attempt raw RPC admission under the retained original facade. Even
         // private byte transport must check scope before creating a control.
-        const transport = Reflect.get(control.context, Symbol.for("cellar.rpc"));
+        const transport = Reflect.get(control.context, Symbol.for("cellule.rpc"));
         await Reflect.apply(Reflect.get(transport, "call"), transport,
           [{probe:"foreign-cancellation"}, new Uint8Array()]);
       }

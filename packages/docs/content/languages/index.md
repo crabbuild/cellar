@@ -2,21 +2,21 @@
 
 Write handlers in Rust, Python, TypeScript or JavaScript. Compare the same counter in all four languages.
 
-Cellar handles routing, activation and durability in the native host. TypeScript compiles to JavaScript before it runs.
+Cellule handles routing, activation and durability in the native host. TypeScript compiles to JavaScript before it runs.
 
 | Path | Packaging boundary | Best starting point |
 | --- | --- | --- |
 | [Rust](rust.md) | Compiled application and registered factories | [Native counter](../../../../examples/native-counter/README.md) |
 | [Python](python.md) | Embedded CPython and verified dependency environment | [FastAPI orders](../../../../examples/python-fastapi/README.md) |
-| [TypeScript](../../../cellar-sdk/README.md) | Compile to JavaScript for embedded V8 or Node.js | [TypeScript counter](../../../../examples/javascript/README.md) |
+| [TypeScript](../../../cellule-sdk/README.md) | Compile to JavaScript for embedded V8 or Node.js | [TypeScript counter](../../../../examples/javascript/README.md) |
 | [JavaScript](javascript.md) | Embedded V8 bundle or Node.js process | [JavaScript counter](../../../../examples/bindings/README.md#javascript-on-nodejs) |
-| [Workers compatibility](../../../cellar-cloudflare/README.md) | Experimental subset over a native Cellar host | [Compatibility profiles](../../../../crates/cellar-container/compatibility.md) |
+| [Workers compatibility](../../../cellule-cloudflare/README.md) | Experimental subset over a native Cellule host | [Compatibility profiles](../../../../crates/cellule-container/compatibility.md) |
 
 ## Compare the same task
 
 The [bindings walkthrough](../../../../examples/bindings/README.md) compares aliases, identities and persistent state in four languages. The [streaming lab](../../../../examples/streaming/README.md) demonstrates SSE and WebSockets. Run either to see where a common behavior has different syntax.
 
-Check the adapter reference for each feature. Similar method names do not prove identical callback support or shared-group qualification. The [guest operation layer](../../../../crates/cellar-guest/README.md) explains how Python and JavaScript calls cross the host boundary.
+Check the adapter reference for each feature. Similar method names do not prove identical callback support or shared-group qualification. The [guest operation layer](../../../../crates/cellule-guest/README.md) explains how Python and JavaScript calls cross the host boundary.
 
 ## Read the same write in four languages
 

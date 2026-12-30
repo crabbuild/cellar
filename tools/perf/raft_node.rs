@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Isolated one-process-per-container native multi-Raft measurement node.
 #![allow(clippy::disallowed_methods)]
@@ -10,7 +10,7 @@ mod object_clients;
 mod primitive_app;
 mod primitive_raft;
 #[cfg(test)]
-#[path = "../../crates/cellar/tests/support/cell_group_disaster_public_node.rs"]
+#[path = "../../crates/cellule/tests/support/cell_group_disaster_public_node.rs"]
 pub mod public_node;
 mod raft_disaster;
 mod raft_fleet;
@@ -21,17 +21,17 @@ mod raft_setup;
 mod raft_workload;
 mod reference_workload;
 use anyhow::{ensure, Context, Result};
-use cellar::bucket::{Bucket, StorageBackend};
-use cellar::engine_api::{Compat, WorkerConfigOptions};
-use cellar::fleet::LoadedDeployment;
-use cellar::raft::hosting::{
+use cellule::bucket::{Bucket, StorageBackend};
+use cellule::engine_api::{Compat, WorkerConfigOptions};
+use cellule::fleet::LoadedDeployment;
+use cellule::raft::hosting::{
     LeadershipTransfer, LogOpenMode, NodeRaft, NodeRaftConfig, NodeRaftListeners,
     RaftArchiveOptions, RaftCellsConfig, RaftCellsOperator, RaftCellsServices, RaftGroupAssignment,
     RaftGroupPlacement, RaftHostOptions, RaftNodeProfile, RaftPeerNode, RaftReplicaRole,
     RaftRuntimeOptions, RaftTls, ReplicaLogOptions, TransportOptions, VersionKeys,
     VersionSigningKey,
 };
-use cellar::sdk::{consensus::*, *};
+use cellule::sdk::{consensus::*, *};
 use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
@@ -167,7 +167,7 @@ async fn main() -> Result<()> {
         .with_env_filter(filter)
         .with_ansi(false)
         .init();
-    if std::env::var_os("CELLAR_PERF_PRIMITIVE").is_some() {
+    if std::env::var_os("CELLULE_PERF_PRIMITIVE").is_some() {
         return primitive_raft::run().await;
     }
     let i: u8 = std::env::var("RAFT_NODE")?.parse()?;
@@ -456,7 +456,7 @@ async fn main() -> Result<()> {
             "unsupported local workspace budget"
         );
         let charge =
-            cellar::raft::verification::RootPrivateOptions::workspace_bounds(host.execution)?
+            cellule::raft::verification::RootPrivateOptions::workspace_bounds(host.execution)?
                 .reservation()?;
         extents.inventory.max_bytes = charge
             .checked_mul((workspace_slots - 1) as u64)
@@ -498,7 +498,7 @@ async fn main() -> Result<()> {
             raft_limits::shared(&host, group_count, occupancy)?,
         )
         .await?;
-        cellar::cli_output::Output::new(cellar::cli_output::Format::Json)
+        cellule::cli_output::Output::new(cellule::cli_output::Format::Json)
             .line(format_args!("{}", serde_json::json!({"initialized_groups":group_count,"cells":total,"cells_per_group":occupancy})))?;
         return Ok(());
     }
@@ -538,7 +538,7 @@ async fn main() -> Result<()> {
                 .bootstrap(std::path::Path::new("/config/initialization"))
                 .await;
             managed.domain.shutdown().await;
-            cellar::cli_output::Output::new(cellar::cli_output::Format::Text)
+            cellule::cli_output::Output::new(cellule::cli_output::Format::Text)
                 .line(format_args!("{}", result?))?;
             return Ok(());
         }
@@ -607,7 +607,7 @@ async fn main() -> Result<()> {
                 max_outbound_websockets: 8,
                 ownership_on_evict: OwnershipOnEvict::Sticky,
                 require_node_lease: true,
-                peer_protocol: cellar::peer_auth::PROTOCOL_VERSION,
+                peer_protocol: cellule::peer_auth::PROTOCOL_VERSION,
                 operation_deadline_ms: Some(5000),
                 owner_log_recovery_backoff_ms: 100,
                 owner_log_recovery_attempts: 3,
@@ -845,7 +845,7 @@ async fn main() -> Result<()> {
               domain.run(async move {
                 let authorized = request.headers().get("authorization").and_then(|v| v.to_str().ok()) == Some(format!("Bearer {secret}").as_str());
                 let transfer = request.method() == axum::http::Method::POST;
-                let probe_id = request.headers().get("x-cellar-probe").map(|value| {
+                let probe_id = request.headers().get("x-cellule-probe").map(|value| {
                     ensure!(value.len() <= 41, "invalid probe identity");
                     Ok::<_,anyhow::Error>(value.to_str()?.to_owned())
                 }).transpose();
@@ -929,7 +929,7 @@ async fn main() -> Result<()> {
             }
         }));
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8082").await?;
-    cellar::note!(
+    cellule::note!(
         "raft_perf_ready node={} groups={} tick_ms={} queue_items={} archive_producers={} archive_blocking_jobs={} sql_workers={} sql_worker_queue={} lease_reads={} group_commit_linger_us={} group_commit_min_writers={} warm_readers={} root_seal_interval_ms={:?} durability={:?} archive={}",
         i,
         if is_managed { 0 } else { local_count },
@@ -958,10 +958,10 @@ async fn main() -> Result<()> {
             // and native services too so the container cannot keep serving.
             let closing = closing_domain.run(async {
                 while !RaftCellsOperator::new(&closing_service).is_closed() {
-                    cellar::asyncrt::sleep(Duration::from_millis(100)).await;
+                    cellule::asyncrt::sleep(Duration::from_millis(100)).await;
                 }
             });
-            cellar::asyncrt::select! {
+            cellule::asyncrt::select! {
                 _ = tokio::signal::ctrl_c() => {},
                 _ = term.recv() => {},
                 _ = closing, if is_managed => {}
@@ -986,8 +986,8 @@ async fn main() -> Result<()> {
         .close()
         .await
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    cellar::cli_output::Output::new(cellar::cli_output::Format::Text).line(format_args!(
-        "CELLAR_CG14_CLOSE {}",
+    cellule::cli_output::Output::new(cellule::cli_output::Format::Text).line(format_args!(
+        "CELLULE_CG14_CLOSE {}",
         serde_json::json!({
             "node": i, "groups_total": report.groups_total, "reported_groups": report.groups.len(), "omitted_groups": report.omitted_groups,
             "failed_groups": report.groups.iter().filter(|group| group.failed).count(),
@@ -997,7 +997,7 @@ async fn main() -> Result<()> {
             "mutation_outcomes": report.mutation_outcomes,
         })
     ))?;
-    cellar::note!("raft_perf_closed {:?}", report);
+    cellule::note!("raft_perf_closed {:?}", report);
     Ok(())
 }
 

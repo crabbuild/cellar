@@ -1,4 +1,4 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! The measuring application owns its process, executors, clients and signals.
 //! No CLI host or environment-resolving framework constructors are used here.
@@ -9,8 +9,8 @@
 
 use anyhow::{ensure, Context, Result};
 use base64::Engine;
-use cellar::bucket::{Bucket, StorageBackend};
-use cellar::sdk::{
+use cellule::bucket::{Bucket, StorageBackend};
+use cellule::sdk::{
     ActorIdentity, ActorOptions, ActorPolicy, CompiledApplications, FenceReason, LogOptions, Node,
     NodeConfig, NodeFleet, NodeOutcome, NodeServices, OwnershipOnEvict, PeerAuth, PeerProbeSigner,
     ReplicaStorage, ReplicaStorageOptions, ReplicationOptions, ShutdownMode, ShutdownPolicy,
@@ -69,7 +69,8 @@ where
 }
 
 fn report(value: serde_json::Value) -> Result<()> {
-    cellar::cli_output::Output::new(cellar::cli_output::Format::Text).line(format_args!("{value}"))
+    cellule::cli_output::Output::new(cellule::cli_output::Format::Text)
+        .line(format_args!("{value}"))
 }
 
 fn failed_outcome(outcome: &NodeOutcome, executors_alive: bool) -> serde_json::Value {
@@ -139,41 +140,41 @@ pub fn run(application_config: crate::config::AppConfig) -> Result<()> {
     let application_config = Arc::new(application_config);
     let arguments = Arguments::parse()?;
     let node: Arc<str> = application_config.node.clone();
-    let directory = PathBuf::from(std::env::var("CELLAR_PERF_DATA_DIR")?);
-    let asset_cache = cellar::sdk::AssetCache::new(cellar::sdk::AssetCacheOptions::new(
-        std::env::var("CELLAR_ASSET_CACHE_DIR")?,
+    let directory = PathBuf::from(std::env::var("CELLULE_PERF_DATA_DIR")?);
+    let asset_cache = cellule::sdk::AssetCache::new(cellule::sdk::AssetCacheOptions::new(
+        std::env::var("CELLULE_ASSET_CACHE_DIR")?,
     ))?;
-    let threads = setting("CELLAR_PERF_THREADS", 1usize)?;
-    let resident = setting("CELLAR_PERF_MAX_RESIDENT", 256usize)?;
-    let cached_routes = setting("CELLAR_PERF_MAX_CACHED_ROUTES", 2_048usize)?;
-    let requests = setting("CELLAR_PERF_MAX_REQUESTS", 512usize)?;
-    let shutdown_ms = setting("CELLAR_PERF_SHUTDOWN_MS", 30_000u64)?;
-    let wake_ms = setting("CELLAR_PERF_WAKE_MS", 1_000u64)?;
-    let pressure = match std::env::var("CELLAR_PERF_MEMORY_PRESSURE")
+    let threads = setting("CELLULE_PERF_THREADS", 1usize)?;
+    let resident = setting("CELLULE_PERF_MAX_RESIDENT", 256usize)?;
+    let cached_routes = setting("CELLULE_PERF_MAX_CACHED_ROUTES", 2_048usize)?;
+    let requests = setting("CELLULE_PERF_MAX_REQUESTS", 512usize)?;
+    let shutdown_ms = setting("CELLULE_PERF_SHUTDOWN_MS", 30_000u64)?;
+    let wake_ms = setting("CELLULE_PERF_WAKE_MS", 1_000u64)?;
+    let pressure = match std::env::var("CELLULE_PERF_MEMORY_PRESSURE")
         .as_deref()
         .unwrap_or("off")
     {
-        "off" => cellar_logic::pressure::PressureConfig::default(),
+        "off" => cellule_logic::pressure::PressureConfig::default(),
         "auto" => {
-            cellar_logic::pressure::PressureConfig::from_limits(Some(1792 * 1024 * 1024), None)
+            cellule_logic::pressure::PressureConfig::from_limits(Some(1792 * 1024 * 1024), None)
         }
-        _ => anyhow::bail!("CELLAR_PERF_MEMORY_PRESSURE must be off or auto"),
+        _ => anyhow::bail!("CELLULE_PERF_MEMORY_PRESSURE must be off or auto"),
     };
-    ensure!(wake_ms > 0, "CELLAR_PERF_WAKE_MS must be positive");
+    ensure!(wake_ms > 0, "CELLULE_PERF_WAKE_MS must be positive");
     ensure!(
         threads > 0 && resident > 0 && requests > 0 && shutdown_ms > 0,
         "invalid node limits"
     );
-    let fleet_durability = match std::env::var("CELLAR_PERF_DURABILITY")?.as_str() {
+    let fleet_durability = match std::env::var("CELLULE_PERF_DURABILITY")?.as_str() {
         "fleet" => true,
         "bucket" => false,
-        _ => anyhow::bail!("CELLAR_PERF_DURABILITY must be fleet or bucket"),
+        _ => anyhow::bail!("CELLULE_PERF_DURABILITY must be fleet or bucket"),
     };
     let peer_key: [u8; 32] = base64::engine::general_purpose::STANDARD
-        .decode(std::env::var("CELLAR_PERF_PEER_KEY")?)
-        .context("invalid CELLAR_PERF_PEER_KEY encoding")?
+        .decode(std::env::var("CELLULE_PERF_PEER_KEY")?)
+        .context("invalid CELLULE_PERF_PEER_KEY encoding")?
         .try_into()
-        .map_err(|_| anyhow::anyhow!("CELLAR_PERF_PEER_KEY must encode 32 bytes"))?;
+        .map_err(|_| anyhow::anyhow!("CELLULE_PERF_PEER_KEY must encode 32 bytes"))?;
     // Credentials are supplied to clients by this application. The library
     // receives the clients themselves and never resolves the AWS environment.
     let builder = AmazonS3Builder::new()
@@ -227,7 +228,7 @@ pub fn run(application_config: crate::config::AppConfig) -> Result<()> {
             bucket,
             replica_storage,
             replication: ReplicationOptions::default(),
-            log_transport: Arc::new(cellar::sdk::SignedPeerTransport::from_clients(
+            log_transport: Arc::new(cellule::sdk::SignedPeerTransport::from_clients(
                 peer_http.clone(), stream_http, auth.clone(),
             )),
             log: LogOptions::default(),
@@ -243,7 +244,7 @@ pub fn run(application_config: crate::config::AppConfig) -> Result<()> {
                 max_outbound_websockets: 32,
                 ownership_on_evict: OwnershipOnEvict::Sticky,
                 require_node_lease: true,
-                peer_protocol: cellar::peer_auth::PROTOCOL_VERSION,
+                peer_protocol: cellule::peer_auth::PROTOCOL_VERSION,
                 operation_deadline_ms: Some(30_000),
                 owner_log_recovery_backoff_ms: 1_000,
                 owner_log_recovery_attempts: 240,
@@ -286,7 +287,7 @@ pub fn run(application_config: crate::config::AppConfig) -> Result<()> {
             peer_auth: auth,
             probe_signer: signer,
             fleet: Some(fleet),
-            containers: Some(cellar::container::EngineOptions {
+            containers: Some(cellule::container::EngineOptions {
                 capacity: None,
                 socket: "/var/run/docker.sock".into(), namespace:None, runtime:None, dns:Vec::new(),
                 network_helper: None,
@@ -309,7 +310,7 @@ pub fn run(application_config: crate::config::AppConfig) -> Result<()> {
         }))?;
         let outcome = node.run_until(async {
             #[cfg(unix)]
-            cellar::asyncrt::select! {
+            cellule::asyncrt::select! {
                 _ = terminate.recv() => {},
                 _ = tokio::signal::ctrl_c() => {},
             }

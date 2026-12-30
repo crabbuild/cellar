@@ -1,8 +1,8 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Exercise actual S3 conditional object operations against the private RustFS.
 
-The object-store probe is independent of Cellar restore/acknowledgement proofs.
+The object-store probe is independent of Cellule restore/acknowledgement proofs.
 Only the Python standard library is required. Never serialize credentials.
 """
 

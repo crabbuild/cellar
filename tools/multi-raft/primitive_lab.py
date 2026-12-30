@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Platforms for the CG-17 primitive runner: where one execution's voters run.
 
@@ -34,7 +34,7 @@ from primitive_control import CONTROL_ENV, LocalMailbox, planned_voter, serve_co
 import store_probe
 
 ROOT = Path(__file__).resolve().parents[2]
-TLS = ROOT / "crates/cellar/transport/tcp/fixtures"
+TLS = ROOT / "crates/cellule/transport/tcp/fixtures"
 GIB = 1024 ** 3
 # Requested voter limits. Docker enforces them; the development platform does not.
 CPU_MILLIS = 1000
@@ -168,12 +168,12 @@ class Operator:
             argv += ["--catalog-id", self.catalog]
         failure = ""
         for attempt in range(attempts):
-            code, output, errors = self.execute(argv, {"CELLAR_ADMIN_TOKEN": self.token})
+            code, output, errors = self.execute(argv, {"CELLULE_ADMIN_TOKEN": self.token})
             if code == 0:
                 return json.loads(output)
             failure = (errors or output).strip()[-600:]
             time.sleep(min(0.5 * 2 ** attempt, 5))
-        raise RunnerError(f"cellar raft fleet {' '.join(args[:2])} failed: {failure}")
+        raise RunnerError(f"cellule raft fleet {' '.join(args[:2])} failed: {failure}")
 
     def admit(self, index, node, capacity, *, retained_boot=False):
         """Qualify and activate an observed host, independently of group placement."""
@@ -260,11 +260,11 @@ class Development:
         return {"endpoint": self.endpoint, "bucket": self.bucket, "prefix": "run"}
 
     def environment(self, config):
-        return {"PATH": os.environ.get("PATH", ""), "CELLAR_PRIMITIVE_COVERAGE": str(config),
+        return {"PATH": os.environ.get("PATH", ""), "CELLULE_PRIMITIVE_COVERAGE": str(config),
                 "AWS_ACCESS_KEY_ID": self.secrets["access"], "AWS_SECRET_ACCESS_KEY": self.secrets["secret"],
                 "AWS_REGION": "us-east-1", "AWS_EC2_METADATA_DISABLED": "true", "RUST_LOG": self.log,
-                "CELLAR_TOKIO_THREADS": "2", "CELLAR_SHUTDOWN_TOTAL_MS": "10000",
-                "CELLAR_SHUTDOWN_REPORT_JSON": "1"}
+                "CELLULE_TOKIO_THREADS": "2", "CELLULE_SHUTDOWN_TOTAL_MS": "10000",
+                "CELLULE_SHUTDOWN_REPORT_JSON": "1"}
 
     def configure(self, slots, store):
         """Allocate every slot's endpoints and write each voter's configuration."""
@@ -305,7 +305,7 @@ class Development:
         arguments = [self.binaries["voter"], "--data-dir", str(voter["disk"]), "--listen",
                      f"127.0.0.1:{voter['public']}", "--internal-listen", f"127.0.0.1:{voter['internal']}",
                      "--bucket", f"s3://{self.bucket}/run/node", "--endpoint", self.endpoint, "--region", "us-east-1"]
-        environment = {**self.environment(voter["config"]), "CELLAR_NODE": voter["identity"]["label"]}
+        environment = {**self.environment(voter["config"]), "CELLULE_NODE": voter["identity"]["label"]}
         log = open(self.private / f"slot-{voter['slot']}.log", "ab")
         voter["process"] = subprocess.Popen(arguments, env=environment, stdout=log, stderr=subprocess.STDOUT)
         log.close()
@@ -338,7 +338,7 @@ class Development:
             return status == 200
         # The application-owned command port opens before activation finishes.
         # Only the public listener is gated by the node's resource readiness.
-        status, body = request(f"http://127.0.0.1:{voter['public']}/.well-known/cellar/health",
+        status, body = request(f"http://127.0.0.1:{voter['public']}/.well-known/cellule/health",
                                self.secrets["token"], timeout=1)
         return status == 200 and isinstance(body, dict) and body.get("ok") is True
 
@@ -516,8 +516,8 @@ class Development:
                 with os.fdopen(fd, "w") as stream:
                     stream.write(self.secrets[key] + "\n")
         environment = {"PATH": os.environ.get("PATH", ""), "RUST_BACKTRACE": "1",
-                       "CELLAR_PRIMITIVE_PLAN": str(report / "executions" / ident / "plan.json"),
-                       "CELLAR_PRIMITIVE_REPORT": str(report), "CELLAR_PRIMITIVE_SECRETS": str(secret)}
+                       "CELLULE_PRIMITIVE_PLAN": str(report / "executions" / ident / "plan.json"),
+                       "CELLULE_PRIMITIVE_REPORT": str(report), "CELLULE_PRIMITIVE_SECRETS": str(secret)}
         control = nullcontext()
         if len(self.voters) > INITIAL_VOTERS or self.deployment.get("physical_controls"):
             mailbox = LocalMailbox(secret / "control")

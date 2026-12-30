@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1800 1440" role="img" aria-labelledby="title desc">
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 <title id="title">Multi-Raft on Cell Groups: Write Path</title>
 <desc id="desc">Cell X commands are admitted at the group leader. Private SQLite execution produces a cell-addressed LTX proposal. Three voters persist the group log; a stable majority commits the current-term entry. Replicas apply committed LTX without rerunning SQL. The leader publishes its durable group root and exact cell effect before acknowledgement. Quorum and S3 modes are alternative reply conditions. S3 mode additionally requires verified retained checkpoint and committed-tail coverage. Production cutover remains pending.</desc>
 <defs><pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M40 0H0V40" fill="none" stroke="#1e293b" stroke-width="0.5"/></pattern>

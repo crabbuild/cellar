@@ -1,15 +1,15 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 # Performance and fault tools
 
-Measure Cellar, or check what survives a failure, using local virtual
+Measure Cellule, or check what survives a failure, using local virtual
 machines. Most tools use one Colima VM. The Cello comparison uses four Lima VMs.
 
 [Testing and qualification](../../docs/19-testing-qualification.md) · [Capacity and scaling](../../docs/16-capacity-scaling.md) · [Raft campaign tools](../multi-raft/README.md)
 
 ```text
  ┌──────────────────── one Docker VM (Colima) ─────────────────────┐
- │  load client  ──►  Cellar nodes             ──►  RustFS         │
+ │  load client  ──►  Cellule nodes             ──►  RustFS         │
  │  own CPUs          capped CPU, memory, disk      local S3 store │
  └─────────────────────────────────────────────────────────────────┘
 ```
@@ -21,7 +21,7 @@ store says nothing about independent hosts, zones or cloud S3 latency.
 
 | Question | Tool | Guide |
 | --- | --- | --- |
-| How do two Cellar builds compare with Cello in fleet mode? | `cello/run.py` | [Repeat the paired trials](cello/README.md) |
+| How do two Cellule builds compare with Cello in fleet mode? | `cello/run.py` | [Repeat the paired trials](cello/README.md) |
 | How fast are durable writes on one node and on three? | `run.py` | [Measure a fleet](#measure-a-fleet) |
 | Do acknowledged writes survive a killed or isolated node? | `faults.py` | [Inject faults](#inject-faults) |
 | Does protected Fleet durability hold at each failure point? | `fleet_matrix.py` | [Protected Fleet labs](#test-protected-fleet-durability) |
@@ -62,13 +62,13 @@ store if this host does not have the image.
 
 ```sh
 docker build -f tools/perf/Dockerfile \
-  --build-arg TARGET_CACHE_ID=cellar-my-checkout-perf \
+  --build-arg TARGET_CACHE_ID=cellule-my-checkout-perf \
   --build-arg SOURCE_REVISION="$(git rev-parse HEAD)" \
-  -t cellar-embedded-perf:my-checkout .
-python3 tools/perf/run.py --image cellar-embedded-perf:my-checkout \
+  -t cellule-embedded-perf:my-checkout .
+python3 tools/perf/run.py --image cellule-embedded-perf:my-checkout \
   --cells 1000 --max-resident 512 --seconds 20 --repeats 2 \
-  --concurrency 32 128 --output .cellar/perf/baseline
-python3 tools/perf/analyze.py .cellar/perf/baseline .cellar/perf/baseline-summary
+  --concurrency 32 128 --output .cellule/perf/baseline
+python3 tools/perf/analyze.py .cellule/perf/baseline .cellule/perf/baseline-summary
 ```
 
 | `--scenario` | Nodes and durability | Recovery check after the load |
@@ -87,7 +87,7 @@ receipts it already holds, and only then replays the same operation IDs. It acce
 only an image built from a clean, committed checkout.
 
 ```sh
-python3 tools/perf/faults.py --image cellar-embedded-perf:my-checkout \
+python3 tools/perf/faults.py --image cellule-embedded-perf:my-checkout \
   --scenario bucket fleet isolation peer-partition
 ```
 
@@ -105,11 +105,11 @@ at one point each, such as a withheld copy or an expired lease. They run native
 processes on loopback and need `rustfs` on your `PATH`.
 
 ```sh
-cargo build --locked -p cellar-main --all-features \
-  --bin cellar-perf-fault-cells --bin cellar-native-counter
-cargo build --locked -p cellar-admin --bin cellar-dashboard
-python3 tools/perf/fleet_matrix.py "$HOME/cellar-fleet-lab" --groups regression faults
-python3 tools/perf/fleet_matrix.py "$HOME/cellar-fleet-lab" --audit
+cargo build --locked -p cellule --all-features \
+  --bin cellule-perf-fault-cells --bin cellule-native-counter
+cargo build --locked -p cellule-admin --bin cellule-dashboard
+python3 tools/perf/fleet_matrix.py "$HOME/cellule-fleet-lab" --groups regression faults
+python3 tools/perf/fleet_matrix.py "$HOME/cellule-fleet-lab" --audit
 ```
 
 | Group | Checks |
@@ -134,7 +134,7 @@ the lab down, so you must destroy the hosts yourself.
 store, then deletes the store. It needs Node.js 24, RustFS, the AWS CLI and nextest.
 
 ```sh
-node tools/perf/s3bench.mjs --writes 100 --delay-ms 20 --out .cellar/s3-requests.json
+node tools/perf/s3bench.mjs --writes 100 --delay-ms 20 --out .cellule/s3-requests.json
 ```
 
 [`raft_object_cost.py`](raft_object_cost.py) does the same for a verified Raft run, and
@@ -145,7 +145,7 @@ predicts a bill.
 
 | To measure | Run |
 | --- | --- |
-| SQLite operations without routing or replication | `cargo run --locked -p cellar-main --bin cellar-perf-storage --profile lab -- 2000 5` |
+| SQLite operations without routing or replication | `cargo run --locked -p cellule --bin cellule-perf-storage --profile lab -- 2000 5` |
 | Two ways to flush a follower log, on a scratch volume | `python3 tools/perf/follower_wal.py <DIRECTORY>` |
 | A disk's flush latency beside another test, on Linux | `python3 tools/perf/flush_probe.py <DIRECTORY>` |
 | The harnesses themselves | `python3 -m unittest discover -s tools/perf -p 'test_*.py'` |
@@ -173,8 +173,8 @@ predicts a bill.
 Each guide names the label that marks a retained run. Stop that run only:
 
 ```sh
-context=colima-cellar-multi-raft
-label='io.cellar.mr14.run=<run id>'
+context=colima-cellule-multi-raft
+label='io.cellule.mr14.run=<run id>'
 docker --context "$context" stop $(docker --context "$context" ps -q --filter "label=$label")
 ```
 

@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! One bounded controller step per process. Descriptive IDs reopen SDK proofs;
 //! no serialized receipt, observation or local cache grants serving authority.
 use super::*;
-use cellar::fleet::management::{
+use cellule::fleet::management::{
     RaftFleetConnection, RaftFleetControl, RaftFleetFailure, RaftFleetFailureCode,
     RaftFleetFirstGroupMutation, RaftFleetFirstGroupPlan, RaftFleetFirstGroupPublish,
     RaftFleetOutcome, RaftFleetRegisterNode, RaftFleetStableRecoveryBasis,
@@ -13,14 +13,14 @@ use cellar::fleet::management::{
     RaftFleetTransitionRecoveryBasis, RaftFleetTransitionRecoverySelection,
     RaftFleetTransitionSourceSealRequest,
 };
-use cellar::raft::hosting::{
+use cellule::raft::hosting::{
     CellGroupBirthSpec, CellGroupPermanentFenceAuthority, DirectoryPublication, InitialMember,
     RouteEpoch,
 };
-use cellar::raft::hosting::{
+use cellule::raft::hosting::{
     FleetFencedTransitionRecovery, FleetRecoveryAttachRequest, FleetTransitionRecoveryReplacement,
 };
-use cellar::sdk::consensus::*;
+use cellule::sdk::consensus::*;
 use serde::Deserialize;
 use std::io::Read as _;
 

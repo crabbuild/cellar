@@ -1,8 +1,8 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Explicit deployment inputs. Platform measurements are supplied separately.
 use super::*;
-use cellar::raft::hosting::{FleetDockerResourcePolicy, FleetRequestIdentity, RaftExtentOptions};
+use cellule::raft::hosting::{FleetDockerResourcePolicy, FleetRequestIdentity, RaftExtentOptions};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -111,8 +111,8 @@ impl Config {
             self.extent_bytes >= group_charge && self.replay_extent_bytes >= group_charge,
             "extent inventories cannot cover image work"
         );
-        let workspace = cellar::raft::verification::RootPrivateOptions::workspace_bounds(
-            cellar::raft::verification::ExecutionLimits {
+        let workspace = cellule::raft::verification::RootPrivateOptions::workspace_bounds(
+            cellule::raft::verification::ExecutionLimits {
                 max_image_bytes: self.image_bytes,
                 ..Default::default()
             },
@@ -265,7 +265,7 @@ impl Config {
     pub fn request(&self, step: u8, revision: u64) -> FleetRequestIdentity {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
-        hash.update(b"cellar-managed-lab-bootstrap-1");
+        hash.update(b"cellule-managed-lab-bootstrap-1");
         hash.update(self.incarnation);
         hash.update([step]);
         let digest = hash.finalize();

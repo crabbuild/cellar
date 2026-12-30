@@ -1,20 +1,20 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import {
   jsonResponse,
   request,
   response,
   type Cell,
-  type CellarError,
+  type CelluleError,
   type Context,
   type FetchOutput,
   type Request,
-} from "@cellar/sdk";
+} from "@cellule/sdk";
 
 // A lost response may follow a committed write. Only a definite conflict
 // allows a handler to say the change was not applied.
 function isConflict(error: unknown): boolean {
-  const failure = error as CellarError;
+  const failure = error as CelluleError;
   return failure?.code === "Conflict" && failure.outcome === "not_committed";
 }
 

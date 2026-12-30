@@ -1,4 +1,4 @@
-# Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 """Exact-container restart after proven native lease fencing.
 
@@ -15,7 +15,7 @@ from raft_workload import Ledger
 from workload_recovery import number, read_events, recovery_window, require
 
 SCENARIO = 's3-fenced-recovery'
-INSPECT = '{"id":{{json .Id}},"name":{{json .Name}},"owner":{{json (index .Config.Labels "io.cellar.mr14.run")}},"image":{{json .Image}},"state":{{json .State}},"restart_policy":{{json .HostConfig.RestartPolicy.Name}},"mounts":{{json .Mounts}}}'
+INSPECT = '{"id":{{json .Id}},"name":{{json .Name}},"owner":{{json (index .Config.Labels "io.cellule.mr14.run")}},"image":{{json .Image}},"state":{{json .State}},"restart_policy":{{json .HostConfig.RestartPolicy.Name}},"mounts":{{json .Mounts}}}'
 
 
 def observe(docker, node):

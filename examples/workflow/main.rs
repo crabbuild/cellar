@@ -1,9 +1,9 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use crate::support;
 use anyhow::Result;
-use cellar::sdk::primitives::clone::StructuredValue;
-use cellar::sdk::{
+use cellule::sdk::primitives::clone::StructuredValue;
+use cellule::sdk::{
     streams::{http_byte_stream, IdentityTransformStream},
     workflow::{CreateOptions, Event, Step},
     Context, Output, Request,

@@ -1,11 +1,11 @@
-// Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Two immutable Python versions in distinct installed processes. Development
 //! bucket semantics are real; this does not emulate quorum fault qualification.
 #![allow(clippy::disallowed_methods)]
 use super::{installed_host::InstalledHost, Process};
 use anyhow::{ensure, Context as _, Result};
-use cellar::{
+use cellule::{
     bucket::Bucket,
     native_deploy::{current_target, Package},
 };
@@ -68,7 +68,7 @@ pub(super) async fn qualify(old: &Path, new: &Path, scratch: &Path) -> Result<()
         .timeout(Duration::from_secs(10))
         .build()?;
     for signal in ["-TERM", "-INT"] {
-        cellar::cli_output::Output::new(cellar::cli_output::Format::Text).line(format_args!(
+        cellule::cli_output::Output::new(cellule::cli_output::Format::Text).line(format_args!(
             "Qualifying Python process handoff with {signal}"
         ))?;
         let work = tempfile::tempdir_in(scratch)?;
@@ -126,7 +126,7 @@ pub(super) async fn qualify(old: &Path, new: &Path, scratch: &Path) -> Result<()
         ensure!(
             recovered
                 .headers()
-                .get("x-cellar-code-revision")
+                .get("x-cellule-code-revision")
                 .is_some_and(|value| value == "rolling-v2"),
             "replacement did not execute the changed Python cell handler"
         );
@@ -148,7 +148,7 @@ pub(super) async fn qualify(old: &Path, new: &Path, scratch: &Path) -> Result<()
         );
         replacement.stop(&client, true).await?;
     }
-    cellar::cli_output::Output::new(cellar::cli_output::Format::Text).line(format_args!(
+    cellule::cli_output::Output::new(cellule::cli_output::Format::Text).line(format_args!(
         "PASS Python rolling processes: different executable/application versions, package mismatch refused, TERM/INT handoff, recovered state/receipts and complete reports"))?;
     Ok(())
 }
@@ -185,7 +185,7 @@ pub(super) async fn increment(
     let headers = response
         .headers()
         .iter()
-        .filter(|(name, _)| matches!(name.as_str(), "content-type" | "x-cellar-code-revision"))
+        .filter(|(name, _)| matches!(name.as_str(), "content-type" | "x-cellule-code-revision"))
         .map(|(name, value)| Ok((name.to_string(), value.to_str()?.to_string())))
         .collect::<Result<Vec<_>>>()?;
     Ok(Receipt {
@@ -217,7 +217,7 @@ async fn check_package(host: &Path, package: &Path, accepted: bool) -> Result<()
                 anyhow::bail!("package check acceptance {accepted} contradicted by {status}; host={}, package={}, diagnostics={}",
                     host.display(), package.display(), path.display());
             }
-            cellar::cli_output::Output::new(cellar::cli_output::Format::Text).line(
+            cellule::cli_output::Output::new(cellule::cli_output::Format::Text).line(
                 format_args!(
                     "PASS Python package checker: host={}, accepted={accepted}, elapsed={:?}",
                     host.file_name()

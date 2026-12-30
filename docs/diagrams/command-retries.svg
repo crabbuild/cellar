@@ -1,4 +1,4 @@
-<!-- Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0. -->
+<!-- Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0. -->
 
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 792" role="img" aria-labelledby="title desc">
 <title id="title">Resolve a lost reply with the same command ID</title>
@@ -20,7 +20,7 @@
 <g data-panel="Client"><rect x="60" y="136" width="200" height="74" rx="10" fill="#0f172a"/><rect x="60" y="136" width="200" height="74" rx="10" fill="#123343" stroke="#22d3ee" stroke-width="1.5"/><text x="80" y="168" fill="#f1f5f9" font-size="20" font-weight="600" text-anchor="start">Client</text></g>
 <g data-panel="Cell owner"><rect x="380" y="136" width="200" height="74" rx="10" fill="#0f172a"/><rect x="380" y="136" width="200" height="74" rx="10" fill="#14392f" stroke="#34d399" stroke-width="1.5"/><text x="400" y="168" fill="#f1f5f9" font-size="20" font-weight="600" text-anchor="start">Cell owner</text></g>
 <g data-panel="Cell SQLite"><rect x="700" y="136" width="200" height="74" rx="10" fill="#0f172a"/><rect x="700" y="136" width="200" height="74" rx="10" fill="#302446" stroke="#a78bfa" stroke-width="1.5"/><text x="720" y="168" fill="#f1f5f9" font-size="20" font-weight="600" text-anchor="start">Cell SQLite</text></g>
-<text x="48" y="89" fill="#cbd5e1" font-size="17" font-weight="400" text-anchor="start">Application receipt protocol; Cellar does not invent command IDs or replay business calls.</text>
+<text x="48" y="89" fill="#cbd5e1" font-size="17" font-weight="400" text-anchor="start">Application receipt protocol; Cellule does not invent command IDs or replay business calls.</text>
 <text x="320.0" y="251" fill="#cbd5e1" font-size="16" font-weight="400" text-anchor="middle">command ID + digest</text>
 <text x="640.0" y="311" fill="#cbd5e1" font-size="16" font-weight="400" text-anchor="middle">atomic: mutation + receipt</text>
 <text x="640.0" y="371" fill="#cbd5e1" font-size="16" font-weight="400" text-anchor="middle">committed result</text>
