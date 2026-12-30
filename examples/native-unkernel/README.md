@@ -439,7 +439,10 @@ At one vCPU, `--extended` adds raw file transfers (`native`, one extra boot) and
 ```sh
 cargo build --release --locked -j1 -p cellar-container --features unkernel-wasmtime --example unkernel-compare
 python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellar-comparison" --rounds 20 --extended
+python3 tools/qualification/unkernel/codegen.py --scratch "$HOME/Workspace/cellar-comparison" --rounds 20
 ```
+
+The [compiler comparison](../../tools/qualification/unkernel/codegen.py) restarts the host with only the kernel cache. For `cached-jit`, compare kernel preparation (`compile_us`) with guest translation (`jit.compile_ns`) and the highest per-VM compiled image charge (`jit.peak_vm_bytes`).
 
 Each round verifies a distinct 65,553-byte upload and download including API codecs. `file_us` times a separate 64 KiB guest write and length check.
 

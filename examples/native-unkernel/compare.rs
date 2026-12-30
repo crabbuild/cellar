@@ -10,7 +10,7 @@ use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellar::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
 use cellar_container::{
-    unkernel::{Config, Image, Job, Unkernel},
+    unkernel::{CheckpointPublication, Config, Image, Job, Unkernel},
     Adapter, Limits, Operation, Ownership,
 };
 use host::{Host, CLASS};
@@ -29,6 +29,19 @@ struct Comparison {
     rounds: usize,
     native_files: bool,
     progress: Arc<Mutex<(usize, &'static str)>>,
+}
+
+fn publication(p: CheckpointPublication) -> serde_json::Value {
+    json!({
+        "incremental": p.incremental,
+        "sealed_bytes": p.sealed_bytes,
+        "read_bytes": p.pages.read_bytes,
+        "reused_bytes": p.pages.reused_bytes,
+        "capture_us": p.pages.capture.as_micros(),
+        "seal_us": p.seal.as_micros(),
+        "publish_us": p.publish.as_micros(),
+        "sync_us": p.sync.as_micros(),
+    })
 }
 
 fn check(out: cellar::sdk::containers::ExecOutput, expected: &[u8]) -> Result<()> {
@@ -149,6 +162,7 @@ impl Cell for Comparison {
             progress(0, "initialize parent");
             check(parent.run(&ctx, shell("echo parent >/tmp/id")).await?, b"")?;
             let mut samples = Vec::new();
+            let mut publications = Vec::new();
             for ((warm_us, shell_us, [file, hash, compression]), (upload, download)) in
                 warm.into_iter().zip(transfers)
             {
@@ -173,6 +187,9 @@ impl Cell for Comparison {
                     b"parent\n",
                 )?;
                 let fork_commit = start.elapsed().as_micros();
+                let fork = child
+                    .last_publication()
+                    .context("missing fork publication")?;
                 progress(round, "hibernate child");
                 child.hibernate(&ctx).await?;
                 drop(child);
@@ -181,6 +198,10 @@ impl Cell for Comparison {
                 let mut saved = self.runtime.workspace(&ctx, "child").await?;
                 check(saved.run(&ctx, shell("cat /tmp/id")).await?, b"child\n")?;
                 let restore_commit = start.elapsed().as_micros();
+                let reopen = saved
+                    .last_publication()
+                    .context("missing reopen publication")?;
+                publications.push(json!({"fork":publication(fork), "reopen":publication(reopen)}));
                 progress(round, "delete child");
                 saved.delete(&ctx).await?;
                 progress(round, "check parent");
@@ -206,7 +227,8 @@ impl Cell for Comparison {
                 self.runtime.active_guests() == 0 && self.runtime.retained_template_bytes() == 0
             );
             Ok(Output::Http(
-                Response::from_json(&samples)?.into_http(&ctx)?,
+                Response::from_json(&json!({"samples":samples, "publications":publications}))?
+                    .into_http(&ctx)?,
             ))
         })
     }
@@ -230,11 +252,14 @@ fn main() -> Result<()> {
     let image = match profile.as_deref() {
         Some("compute" | "native") if cpus == 1 => Image::compile_cached_compute(&kernel, &cache)?,
         Some("jit") if cpus == 1 => Image::compile_jit(&kernel, 256)?,
+        Some("cached-jit") if cpus == 1 => Image::compile_cached_jit(&kernel, &cache, 256)?,
         Some("serial") => Image::compile_cached_serial(&kernel, &cache, cpus)?,
+        Some("compact") => Image::compile_cached_compact(&kernel, &cache, cpus)?,
         None | Some("portable") => Image::compile_cached_with_cpus(&kernel, &cache, cpus)?,
         _ => anyhow::bail!("unknown compiler profile"),
     };
     let compile_us = start.elapsed().as_micros();
+    drop(kernel);
     let cache_hit = image.cache_hit();
     let rewrite_hit = image.rewrite_cache_hit();
     let image = Arc::new(image);
@@ -269,19 +294,24 @@ fn main() -> Result<()> {
             })
         })?;
     let result = if let Some(profile) = profile {
-        let mut report = json!({"profile":profile, "compile_us":compile_us, "cache_hit":cache_hit,
-               "rewrite_hit":rewrite_hit, "samples":result});
+        let mut report = result;
+        report["profile"] = json!(profile);
+        report["compile_us"] = json!(compile_us);
+        report["cache_hit"] = json!(cache_hit);
+        report["rewrite_hit"] = json!(rewrite_hit);
         if let Some(stats) = image.guest_jit_stats() {
             ensure!(
                 stats.installed > 0 && stats.rejected == 0,
                 "guest JIT: {stats:?}"
             );
             report["jit"] = json!({"installed":stats.installed, "exhausted":stats.exhausted,
-                "rejected":stats.rejected, "source_bytes":stats.source_bytes});
+                "rejected":stats.rejected, "source_bytes":stats.source_bytes,
+                "native_bytes":stats.native_bytes, "peak_vm_bytes":stats.peak_vm_bytes,
+                "compile_ns":stats.compile_ns, "backoffs":stats.backoffs});
         }
         report
     } else {
-        result
+        result["samples"].clone()
     };
     cellar::cli_output::Output::new(cellar::cli_output::Format::Text)
         .line(format_args!("{result}"))?;

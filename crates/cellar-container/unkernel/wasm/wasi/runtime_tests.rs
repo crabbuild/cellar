@@ -23,11 +23,24 @@ async fn read(stream: &mut DuplexStream, op: u32) -> Result<Vec<u8>> {
 }
 
 async fn offer(s: &mut DuplexStream, module: &[u8], change: bool) -> Result<()> {
+    offer_with_root(s, module, change, false).await
+}
+
+async fn offer_with_root(
+    s: &mut DuplexStream,
+    module: &[u8],
+    change: bool,
+    root: bool,
+) -> Result<()> {
     let mut start = vec![0; 80];
     start[0] = 3;
     start[4] = 1;
     start[16..24].copy_from_slice(&(module.len() as u64).to_le_bytes());
     start.extend_from_slice(b"\x04\0\0\0echo");
+    if root {
+        start[12] = 1;
+        start.extend_from_slice(b"\x03\0\0\0\x01\0\0\0/");
+    }
     send(s, 1, &start).await?;
     let request = read(s, 4).await?;
     assert_eq!((request.len(), request[0]), (20, 1));
@@ -38,6 +51,57 @@ async fn offer(s: &mut DuplexStream, module: &[u8], change: bool) -> Result<()> 
         start[25] ^= 1;
     }
     send(s, 6, &start[16..64]).await
+}
+
+#[tokio::test]
+async fn wasi_input_requests_use_only_approved_linux_descriptors() -> Result<()> {
+    let bytes = fixture::input();
+    assert!(WasiProgram::compile(&bytes).is_err());
+    let mut program = WasiProgram::compile_with_inputs(&bytes)?;
+    program.inputs = Some(super::super::Input::new([
+        ("a/b".into(), bytes::Bytes::from_static(&[1, 0, 255, 10])),
+        ("a/cd".into(), bytes::Bytes::new()),
+    ])?);
+    let (host, mut guest) = tokio::io::duplex(128);
+    let peer = async {
+        offer_with_root(&mut guest, &program.bytes, false, true).await?;
+        // The denied path, write rights and invalid output pointer send no requests.
+        assert_eq!(
+            read(&mut guest, 25).await?,
+            b"\x03\0\0\0\0\0\x02\0/mnt/input/a/b"
+        );
+        send(&mut guest, 2, &[0, 0, 0, 0, 9, 0, 0, 0]).await?;
+        assert_eq!(
+            read(&mut guest, 20).await?,
+            [9, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+        );
+        send(&mut guest, 2, &[0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]).await?;
+        assert_eq!(read(&mut guest, 16).await?, [9, 0, 0, 0, 64, 0, 0, 0]);
+        send(&mut guest, 2, &[0, 0, 0, 0, 0, 255, 10]).await?;
+        assert_eq!(read(&mut guest, 18).await?, [1, 0, 0, 0, 0, 255, 10]);
+        send(&mut guest, 2, &[0, 0, 0, 0, 3, 0, 0, 0]).await?;
+        assert_eq!(read(&mut guest, 21).await?, 9u32.to_le_bytes());
+        send(&mut guest, 2, &[0; 4]).await?;
+        // The nested directory remains private. Only the resolved leaf
+        // crosses vsock, after the virtual preopen has been closed.
+        assert_eq!(
+            read(&mut guest, 25).await?,
+            b"\x03\0\0\0\0\0\x02\0/mnt/input/a/b"
+        );
+        send(&mut guest, 2, &[0, 0, 0, 0, 10, 0, 0, 0]).await?;
+        assert_eq!(read(&mut guest, 21).await?, 10u32.to_le_bytes());
+        send(&mut guest, 2, &[0; 4]).await?;
+        assert_eq!(read(&mut guest, 3).await?, [0; 4]);
+        Ok::<_, anyhow::Error>(())
+    };
+    let (status, ()) = futures_util::future::try_join(program.serve(host), peer).await?;
+    assert_eq!(status, 0);
+    let (host, mut guest) = tokio::io::duplex(128);
+    let (result, offered) =
+        futures_util::future::join(program.serve(host), offer(&mut guest, &bytes, false)).await;
+    offered?;
+    assert!(result.unwrap_err().to_string().contains("input preopen"));
+    Ok(())
 }
 
 #[tokio::test]

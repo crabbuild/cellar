@@ -30,6 +30,10 @@ mod governor;
 #[path = "support/wasi_command.rs"]
 mod wasi_command;
 
+#[cfg(feature = "unkernel-wasmtime")]
+#[path = "support/shared_tree.rs"]
+mod shared_tree;
+
 #[path = "../../cellar-javascript/tests/support/native.rs"]
 mod native;
 
@@ -419,6 +423,11 @@ impl Cell for Root {
                         request.url.ends_with("jit-recover"),
                     ))
                     .await?;
+                }
+                #[cfg(feature = "unkernel-wasmtime")]
+                phase @ ("share-create" | "share-small" | "share-update" | "share-fail"
+                | "share-reopen") => {
+                    Box::pin(shared_tree::step(&self.0, &context, phase)).await?;
                 }
                 #[cfg(feature = "unkernel-wasmtime")]
                 "mount-input" => {
@@ -850,6 +859,34 @@ impl Cell for Root {
                     let denied = self.0.run(&context, Job::new(["true"])).await;
                     ensure!(denied.unwrap_err().is::<Validation>());
                     ensure!(session.running_snapshot(&context)?);
+                }
+                #[cfg(feature = "unkernel-wasmtime")]
+                "wasi-input" => {
+                    use cellar_container::unkernel::WasiProgram;
+                    let approved = cellar::asyncrt::try_blocking(|| {
+                        WasiProgram::compile_with_inputs(&wasi_command::input())
+                    })?
+                    .await??;
+                    ensure!(self
+                        .0
+                        .run_wasi(&context, &approved, ["test"], vec![])
+                        .await
+                        .is_err());
+                    for bytes in [vec![1, 0, 255, 10], vec![5, 90, 0]] {
+                        let input = [
+                            ("a/b".into(), bytes.clone().into()),
+                            ("a/cd".into(), bytes::Bytes::new()),
+                        ];
+                        let out = self
+                            .0
+                            .run_wasi_with_inputs(&context, &approved, ["test"], vec![], input)
+                            .await?;
+                        ensure!(
+                            out.exit_code == 0 && out.stdout == bytes[1..] && out.stderr.is_empty(),
+                            "{out:?}"
+                        );
+                        ensure!(self.0.active_guests() == 0);
+                    }
                 }
                 #[cfg(feature = "unkernel-wasmtime")]
                 "wasi-stdio" => {
@@ -1291,14 +1328,40 @@ async fn jit_workload(provider: &Unkernel, ctx: &Context, recover: bool) -> Resu
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the pinned unkernel kernel"]
 async fn guest_jit_survives_budget_exhaustion_restart_and_fork() -> Result<()> {
+    exercise_jit_recovery(None).await
+}
+
+#[cfg(feature = "unkernel-wasmtime")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned unkernel kernel"]
+async fn guest_jit_rebuilds_private_blocks_on_a_kernel_cache_hit() -> Result<()> {
+    let cache = tempfile::tempdir()?;
+    exercise_jit_recovery(Some(cache.path())).await
+}
+
+#[cfg(feature = "unkernel-wasmtime")]
+async fn exercise_jit_recovery(cache: Option<&std::path::Path>) -> Result<()> {
     use cellar_container::unkernel::Image;
     let kernel = std::fs::read(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tools/qualification/unkernel/unkernel.wasm"),
     )?;
-    let image = Arc::new(Image::compile_jit(&kernel, 8)?);
+    let image = Arc::new(match cache {
+        Some(path) => Image::compile_cached_jit(&kernel, path, 8)?,
+        None => Image::compile_jit(&kernel, 8)?,
+    });
+    ensure!(!image.cache_hit() && !image.rewrite_cache_hit());
     let directory = tempfile::tempdir()?;
     for phase in ["jit-seed", "jit-recover"] {
+        let image = match cache {
+            Some(path) if phase == "jit-recover" => {
+                let fresh = Image::compile_cached_jit(&kernel, path, 8)?;
+                ensure!(fresh.cache_hit() && fresh.rewrite_cache_hit());
+                ensure!(fresh.guest_jit_stats() == Some(Default::default()));
+                Arc::new(fresh)
+            }
+            _ => image.clone(),
+        };
         let config = Config::wasmtime("Counter", image.clone(), Ownership::LocalChecksAndExpiry)?
             .checkpoint_key([42; 32]);
         let before = image.guest_jit_stats().unwrap();
@@ -1307,6 +1370,9 @@ async fn guest_jit_survives_budget_exhaustion_restart_and_fork() -> Result<()> {
         ensure!(
             after.installed > before.installed
                 && after.exhausted > before.exhausted
+                && after.compile_ns > before.compile_ns
+                && after.native_bytes > before.native_bytes
+                && (1..=16 << 20).contains(&after.peak_vm_bytes)
                 && after.rejected == 0,
             "{phase}: {after:?}"
         );
@@ -1393,6 +1459,19 @@ fn node_config() -> Result<Config> {
             .join("../../tools/qualification/unkernel/node_modules/unkernel"),
         Ownership::LocalChecksAndExpiry,
     )
+}
+
+#[cfg(feature = "unkernel-wasmtime")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned unkernel kernel"]
+async fn wasi_reads_only_explicit_inputs_through_linux() -> Result<()> {
+    let kernel = std::fs::read(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools/qualification/unkernel/unkernel.wasm"),
+    )?;
+    let image = Arc::new(cellar_container::unkernel::Image::compile(&kernel)?);
+    let config = Config::wasmtime("Counter", image, Ownership::LocalChecksAndExpiry)?;
+    exercise(&tempfile::tempdir()?, config, 1, 120, &[("wasi-input", 0)]).await
 }
 
 async fn exercise(

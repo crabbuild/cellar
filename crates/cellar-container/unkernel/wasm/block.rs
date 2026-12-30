@@ -90,11 +90,12 @@ pub(super) fn info(
 
 // Requests complete inline. Validate every scatter segment before any writes.
 pub(super) fn submit(
-    memory: &SharedMemory,
+    ram: super::ram::Ram<'_>,
     addr: usize,
     disk: Device<'_>,
     flags: Option<&SharedMemory>,
 ) -> Result<i32> {
+    let memory = ram.memory();
     let header = get::<32>(memory, addr)?;
     let write = match u32::from_le_bytes(header[4..8].try_into()?) {
         0 => false,
@@ -141,19 +142,17 @@ pub(super) fn submit(
     let mut scratch = [0; super::disk::PAGE];
     for &(target, len) in segments.iter() {
         match disk {
-            Device::Root(bytes) => {
-                write_tracked(memory, flags, target, &bytes[offset..offset + len])?
-            }
+            Device::Root(bytes) => ram.write(flags, target, &bytes[offset..offset + len])?,
             Device::Data(data) => {
                 for start in (0..len).step_by(super::disk::PAGE) {
                     let size = (len - start).min(super::disk::PAGE);
                     let bytes = &mut scratch[..size];
                     if write {
-                        super::host::read_into(memory, target + start, bytes)?;
+                        ram.read_into(target + start, bytes)?;
                     }
                     data.transfer(offset + start, bytes, write)?;
                     if !write {
-                        write_tracked(memory, flags, target + start, bytes)?;
+                        ram.write(flags, target + start, bytes)?;
                     }
                 }
             }
@@ -212,10 +211,10 @@ mod tests {
             let last = 32 + 16 * (count - 1);
             let address = get::<8>(&ram, last)?;
             put(&ram, last + 8, &2u64.to_le_bytes())?;
-            assert_eq!(submit(&ram, 0, Device::Root(&disk), None)?, -5);
+            assert_eq!(submit((&ram).into(), 0, Device::Root(&disk), None)?, -5);
             assert_eq!(get::<8>(&ram, last)?, address);
             put(&ram, last + 8, &1u64.to_le_bytes())?;
-            assert_eq!(submit(&ram, 0, Device::Root(&disk), None)?, 0);
+            assert_eq!(submit((&ram).into(), 0, Device::Root(&disk), None)?, 0);
             assert_eq!(get::<1>(&ram, last)?, [0x5a]);
             assert_eq!(get::<1>(&ram, 511 + count)?, [0x5a]);
         }
@@ -237,16 +236,16 @@ mod tests {
         {
             put(&m, i * 8, &word.to_le_bytes())?;
         }
-        ensure!(submit(&m, 0, Device::Root(&disk), None)? == 0);
+        ensure!(submit((&m).into(), 0, Device::Root(&disk), None)? == 0);
         ensure!(get::<100>(&m, 1024)? == disk[512..612]);
         ensure!(get::<412>(&m, 2048)? == disk[612..]);
         put(&m, 40, &513u64.to_le_bytes())?;
-        ensure!(submit(&m, 0, Device::Root(&disk), None)? == -5);
+        ensure!(submit((&m).into(), 0, Device::Root(&disk), None)? == -5);
         put(&m, 8, &u64::MAX.to_le_bytes())?;
-        ensure!(submit(&m, 0, Device::Root(&disk), None)? == -5);
+        ensure!(submit((&m).into(), 0, Device::Root(&disk), None)? == -5);
         put(&m, 4, &1u32.to_le_bytes())?;
-        ensure!(submit(&m, 0, Device::Root(&disk), None)? == -30);
-        ensure!(submit(&m, usize::MAX, Device::Root(&disk), None).is_err());
+        ensure!(submit((&m).into(), 0, Device::Root(&disk), None)? == -30);
+        ensure!(submit((&m).into(), usize::MAX, Device::Root(&disk), None).is_err());
         Ok(())
     }
 }

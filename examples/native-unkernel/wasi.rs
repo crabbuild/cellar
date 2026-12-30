@@ -9,17 +9,21 @@ use base64::Engine as _;
 use bytes::Bytes;
 use cellar::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
 use cellar_container::{
-    unkernel::{Config, Image, Unkernel, WasiRuntime},
+    unkernel::{Config, Image, Unkernel, WasiProgram, WasiRuntime},
     Ownership,
 };
 use host::{Host, CLASS};
 use serde_json::json;
 use std::{io::Read, path::Path, sync::Arc};
 
+enum Command {
+    Interpreter(WasiRuntime, Bytes),
+    Inputs(WasiProgram),
+}
+
 struct Worker {
     compute: Unkernel,
-    runtime: WasiRuntime,
-    module: Bytes,
+    command: Command,
     argv: Vec<String>,
 }
 
@@ -29,10 +33,21 @@ impl Cell for Worker {
             let Invocation::Fetch(_) = event else {
                 return Ok(Output::Done);
             };
-            let job = self
-                .runtime
-                .command(self.module.clone(), self.argv.clone())?;
-            let output = self.compute.run(&context, job).await?;
+            let output = match &self.command {
+                Command::Interpreter(runtime, module) => {
+                    let job = runtime.command(module.clone(), self.argv.clone())?;
+                    self.compute.run(&context, job).await?
+                }
+                Command::Inputs(program) => {
+                    let inputs = [
+                        ("a/b".into(), Bytes::from_static(b"one\0")),
+                        ("a/cd".into(), Bytes::from_static(b"two\n")),
+                    ];
+                    self.compute
+                        .run_wasi_with_inputs(&context, program, self.argv.clone(), vec![], inputs)
+                        .await?
+                }
+            };
             let base64 = base64::engine::general_purpose::STANDARD;
             let result = json!({"exit":output.exit_code, "stdout":base64.encode(&output.stdout),
                                  "stderr":base64.encode(&output.stderr)});
@@ -54,15 +69,24 @@ fn read(path: impl AsRef<Path>, limit: usize) -> Result<Bytes> {
 }
 
 fn main() -> Result<()> {
-    const USAGE: &str = "unkernel-wasi KERNEL IWASM IWASM_SHA256 PROGRAM [ARG ...]";
+    const USAGE: &str = "unkernel-wasi KERNEL (--inputs | IWASM IWASM_SHA256) PROGRAM [ARG ...]";
     let mut args = std::env::args().skip(1);
     let kernel = read(args.next().context(USAGE)?, 16 << 20)?;
-    let binary = read(args.next().context(USAGE)?, 16 << 20)?;
-    let mut digest = [0; 32];
-    hex::decode_to_slice(args.next().context(USAGE)?, &mut digest)?;
-    let runtime = WasiRuntime::iwasm(binary, digest)?;
-    let module = read(args.next().context(USAGE)?, 32 << 20)?;
+    let mode = args.next().context(USAGE)?;
+    let command = if mode == "--inputs" {
+        let wasm = read(args.next().context(USAGE)?, 512 << 10)?;
+        Command::Inputs(WasiProgram::compile_with_inputs(&wasm)?)
+    } else {
+        let binary = read(mode, 16 << 20)?;
+        let mut digest = [0; 32];
+        hex::decode_to_slice(args.next().context(USAGE)?, &mut digest)?;
+        Command::Interpreter(
+            WasiRuntime::iwasm(binary, digest)?,
+            read(args.next().context(USAGE)?, 32 << 20)?,
+        )
+    };
     let image = Arc::new(Image::compile(&kernel)?);
+    drop(kernel);
     let compute = Unkernel::new(Config::wasmtime(
         CLASS,
         image,
@@ -70,8 +94,7 @@ fn main() -> Result<()> {
     )?);
     let worker = Arc::new(Worker {
         compute,
-        runtime,
-        module,
+        command,
         argv: args.collect(),
     });
     let dir = tempfile::tempdir()?;

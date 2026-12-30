@@ -59,6 +59,7 @@ fn main() -> Result<()> {
         .context("usage: unkernel-gateway EXAMPLE_COM_IPV4|--public-dns")?;
     let bytes = std::fs::read("tools/qualification/unkernel/unkernel.wasm")?;
     let image = Arc::new(Image::compile(&bytes)?);
+    drop(bytes);
     let scope = cellar::native::cell_id::Namespace::new(
         CLASS,
         format!("cells:v1:{}:{}:{CLASS}", host::NAME.len(), host::NAME),

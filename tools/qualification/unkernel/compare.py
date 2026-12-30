@@ -26,6 +26,8 @@ DIGESTS = {
 METRICS = ("warm_us", "prepared_uname_close_us", "fork_handle_us",
            "fork_write_save_us", "reopen_read_save_us", "shell_loop_us",
            "file_us", "sha256_us", "gzip_roundtrip_us", "upload_us", "download_us")
+PHASES = ("capture_us", "seal_us", "publish_us", "sync_us")
+SIZES = ("sealed_bytes", "read_bytes", "reused_bytes")
 
 
 def digest(path):
@@ -93,12 +95,15 @@ def validate(data, rounds, profile, hit):
           or type(data.get("compile_us")) is not int or data["compile_us"] <= 0):
         raise ValueError("unexpected profile, compilation time or cache reuse")
     rows = data.get("samples")
-    if profile == "jit":
+    if profile in ("jit", "cached-jit"):
         stats = data.get("jit")
         if (not isinstance(stats, dict)
                 or any(type(stats.get(k)) is not int or stats[k] < 0
-                       for k in ("installed", "exhausted", "rejected", "source_bytes"))
-                or not stats["installed"] or stats["rejected"] or not stats["source_bytes"]):
+                       for k in ("installed", "exhausted", "rejected", "source_bytes",
+                                 "native_bytes", "peak_vm_bytes", "compile_ns", "backoffs"))
+                or not stats["installed"] or stats["rejected"] or not stats["source_bytes"]
+                or not stats["compile_ns"] or stats["backoffs"] > stats["installed"]
+                or not 0 < stats["peak_vm_bytes"] <= min(stats["native_bytes"], 16 << 20)):
             raise ValueError("missing or failed guest JIT activity")
     if (not isinstance(rows, list) or len(rows) != rounds or
             any(not isinstance(row, list) or len(row) != len(METRICS)
@@ -106,12 +111,28 @@ def validate(data, rounds, profile, hit):
                 or min(row[-2:]) <= 0
                 for row in rows)):
         raise ValueError("invalid benchmark samples")
+    if profile is not None:
+        validate_publications(data.get("publications"), rows)
     return data
 
 
+def validate_publications(publications, rows):
+    """These are host diagnostics. Only end-to-end samples enter the comparison."""
+    if not isinstance(publications, list) or len(publications) != len(rows):
+        raise ValueError("missing workspace publications")
+    for pair, row in zip(publications, rows):
+        for operation, total in (("fork", row[3]), ("reopen", row[4])):
+            p = pair.get(operation) if isinstance(pair, dict) else None
+            if (not isinstance(p, dict) or type(p.get("incremental")) is not bool
+                    or any(type(p.get(k)) is not int or p[k] < 0 for k in PHASES + SIZES)
+                    or not p["sealed_bytes"] or (p["incremental"] and p["sealed_bytes"] > 1 << 20)
+                    or sum(p[k] for k in PHASES) > total):
+                raise ValueError(f"invalid {operation} publication")
+
+
 def profiles(cpus, extended=False):
-    # Full-scan capture requires a single CPU. Preserve the same tracked
-    # profiles and workload order for the entire SMP matrix.
+    # Keep the tracked serial profile as a control for compact dispatch.
+    # The two profiles use the same optimizer, exact marks and CPU count.
     order = {"cellar": "portable", "wasmkernel": None, "optimized": "serial"}
     if cpus == 1:
         order["compute"] = "compute"
@@ -119,6 +140,8 @@ def profiles(cpus, extended=False):
             order.update(native="native", jit="jit")
     elif extended:
         raise ValueError("native file and JIT comparisons require one vCPU")
+    else:
+        order["compact"] = "compact"
     return order
 
 
@@ -144,6 +167,15 @@ def summarize(runs):
     rows = [row for run in runs for row in run["samples"]]
     latencies = {name: {f"p{p}": sorted(values)[math.ceil(len(rows) * p / 100) - 1]
                    for p in (50, 95, 99)} for name, values in zip(METRICS, zip(*rows))}
+    if all("publications" in run for run in runs):
+        publications = {}
+        for name in ("fork", "reopen"):
+            writes = [pair[name] for run in runs for pair in run["publications"]]
+            publications[name] = dict(
+                incremental=sum(w["incremental"] for w in writes),
+                full=sum(not w["incremental"] for w in writes),
+                median={k: statistics.median(w[k] for w in writes) for k in PHASES + SIZES})
+        latencies["publications"] = publications
     return dict(latencies, observations=len(rows),
                 mean_wall_seconds=statistics.mean(run["seconds"] for run in runs),
                 mean_peak_mib=statistics.mean(run["peak_rss_bytes"] for run in runs) / 2**20,
