@@ -111,6 +111,8 @@ export const introductions: Record<string, string> = {
     "Distinguish a repair the remaining voters can complete from a restore after permanent loss of a majority.",
   "design/multi-raft/service-listeners":
     "Discover other applications through Foca without joining the fleet as a storage host.",
+  "design/shared-discovery":
+    "Trace how the proposed resolver would verify a service after it restarts at the same address.",
   "design/typed-rpc":
     "Define a method in Protobuf and follow a call from a generated client to a named cell.",
   examples:
