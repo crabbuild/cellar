@@ -71,7 +71,8 @@ impl Host {
         // Linux start its first RCU quiescent-state scan without waiting
         // a tick for each grace period. Set this only on boot so a restore
         // preserves the guest's own tuning. Keep the root overlay in RAM.
-        let command: &[u8] = if self.ranks.is_some() {
+        // Single-CPU compact compute has ranks but no dirty-page bitmap.
+        let command: &[u8] = if self.ranks.is_some() && self.dirty.is_some() {
             b"console=hvc0 rdinit=/init kw.root=initramfs rcutree.jiffies_till_first_fqs=0\0"
         } else {
             b"console=hvc0 rdinit=/init kw.root=initramfs\0"

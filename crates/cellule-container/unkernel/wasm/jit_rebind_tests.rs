@@ -144,12 +144,17 @@ fn block(n: i64) -> Vec<u8> {
 #[tokio::test]
 async fn task_rebinds_only_live_blocks_and_releases_permits_on_teardown() -> Result<()> {
     let domain = cellule::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
-    let result = domain.run(exercise()).await;
+    let result = domain
+        .run(async {
+            exercise(false).await?;
+            exercise(true).await
+        })
+        .await;
     domain.shutdown().await;
     result?
 }
 
-async fn exercise() -> Result<()> {
+async fn exercise(fast: bool) -> Result<()> {
     let engine = Engine::new(
         Config::new()
             .wasm_threads(true)
@@ -158,6 +163,9 @@ async fn exercise() -> Result<()> {
     )?;
     let ram = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
     let mut settings = Settings::new(2)?;
+    if fast {
+        settings.enable_fast_compilation(&engine)?;
+    }
     settings.chaining = true;
     let settings = Arc::new(settings);
     let mut linker = Linker::new(&engine);

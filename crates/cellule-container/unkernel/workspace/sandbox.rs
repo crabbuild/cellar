@@ -2,7 +2,7 @@
 
 use super::{Claim, Job, Unkernel, Workspace};
 use crate::{
-    unkernel::{job::LIMITS, IsolatedWorker},
+    unkernel::{job::LIMITS, wasm::files, IsolatedWorker},
     Operation,
 };
 use anyhow::{ensure, Context as _, Result};
@@ -137,9 +137,8 @@ impl<'a> Sandbox<'a> {
     ) -> Result<()> {
         FilePath::new(path)?;
         ensure!(path != "/", "invalid destination");
-        let script = r#"test ! -L "$1"; if test -e "$1"; then test -f "$1"; fi; umask 077; cat > "$1"; chmod 600 "$1""#;
-        let job =
-            Job::new(["/bin/sh", "-ec", script, "file", path]).stdin_stream(length, source)?;
+        let job = Job::new(["/bin/sh", "-ec", files::WRITE, "file", path, "600"])
+            .stdin_stream(length, source)?;
         let result = self.run_on(worker, job).await?;
         ensure!(result.exit_code == 0, "sandbox upload failed");
         Ok(())
@@ -158,11 +157,11 @@ impl<'a> Sandbox<'a> {
         job.io.download(max_bytes, sink)?;
         let input = job.prepare()?;
         let result = self
-            .inspect_inner(async move |session, _, context| {
-                Box::pin(job.io.execute(session, context, input)).await
+            .inspect_inner(async move |session, guest, context| {
+                Box::pin(job.io.execute(session, context, guest, input)).await
             })
             .await?;
-        ensure!(result["exit_code"] == 0, "sandbox download failed");
+        ensure!(result.exit_code == 0, "sandbox download failed");
         Ok(())
     }
 
@@ -187,8 +186,7 @@ impl<'a> Sandbox<'a> {
     }
 
     fn download(path: &str) -> Job {
-        let script = r#"test -f "$1"; test ! -L "$1"; cat "$1""#;
-        Job::new(["/bin/sh", "-ec", script, "file", path])
+        Job::new(["/bin/sh", "-ec", files::READ, "file", path])
     }
 
     /// Read a bounded regular file in an offline child process. The private

@@ -304,7 +304,7 @@ the committed checkpoint until they diverge. Each guest gets private RAM.
 | --- | --- |
 | Small write | One authenticated delta records changed and cleared 4 KiB pages against the immutable base. |
 | Large write | High churn, a delta over 1 MiB or no usable base triggers a new full checkpoint. Budget for full copies in SQLite and replicas. |
-| Recovery | Read one base and at most one delta. A resident VM can retain up to 64 MiB of sparse base pages for reuse across forks. |
+| Recovery | Verify one base and at most one delta. Reopened forks in the same cell and epoch can share up to 64 MiB of immutable base pages per resident VM. Each restore checks the stored bytes. |
 | Retention | `Config::workspace_retention(names, bytes)` caps workspace and template names together and sealed bytes per cell. Shared bases count once. Exceeding either limit rolls back publication. Remote effects may survive. Recovery and deletion remain available. |
 | Deletion | The last reference releases the stored data. Loaded templates remain valid until invalidated or dropped. |
 
@@ -324,8 +324,8 @@ The serialized format stays independent of host mappings.
 - For 2–16 vCPUs, try `Image::compile_cached_compact(&kernel, &cache, cpus)`
   with a private absolute cache path. This experimental [profile](unkernel/wasm/compact.rs)
   shares one 64 KiB dispatch page per VM across separate task Stores.
-  It excludes guest JIT blocks.
-- Compact boots set `rcutree.jiffies_till_first_fqs=0` to reduce checkpoint
+  For one vCPU, `Image::compile_cached_compact_compute(&kernel, &cache)` uses the same dispatch and scans live pages on capture. Both exclude guest JIT blocks.
+- Compact SMP boots set `rcutree.jiffies_till_first_fqs=0` to reduce checkpoint
   waits after a command. Restores preserve guest settings and rebuild the
   dispatch page from the verified kernel.
 - Same-account saves reuse charged pages and record explicit clears. Changing

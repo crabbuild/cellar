@@ -134,6 +134,11 @@ impl Run {
         self.stop.cancel();
     }
 
+    #[cfg(feature = "unkernel-wasmtime")]
+    pub(super) fn command_guard(&self) -> tokio_util::sync::DropGuard {
+        self.stop.clone().drop_guard()
+    }
+
     pub async fn stop(&self) -> Result<()> {
         self.cancel();
         self.wait().await.map(|_| ())

@@ -330,14 +330,8 @@ impl Workspace {
         let (restore, base) = if self.head.generation == 0 {
             (None, None)
         } else {
-            let (state, base) = checkpoint::load(
-                &self.provider.host.config,
-                context,
-                &db,
-                &self.head.artifact,
-                None,
-            )
-            .await?;
+            let (state, base) =
+                checkpoint::load(&self.provider, context, &db, &self.head.artifact, None).await?;
             (Some(state), Some(base))
         };
         self.storage(context)?;

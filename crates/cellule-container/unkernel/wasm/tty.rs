@@ -310,7 +310,11 @@ impl Process {
         self.read_frames(stderr, limit, false).await
     }
 
-    pub(super) async fn read_pipe(&self, stderr: bool, limit: usize) -> Result<Vec<u8>> {
+    pub(in crate::unkernel) async fn read_pipe(
+        &self,
+        stderr: bool,
+        limit: usize,
+    ) -> Result<Vec<u8>> {
         self.read_frames(stderr, limit, !self.tty).await
     }
 

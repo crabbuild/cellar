@@ -6,8 +6,10 @@ use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 
-const READ: &str = r#"test -f "$1"; test ! -L "$1"; cat "$1""#;
-const WRITE: &str = r#"test ! -L "$1"; if test -e "$1"; then test -f "$1"; fi; umask 077; cat > "$1"; chmod "$2" "$1""#;
+// Replace the shell with the final utility after all checks. On write
+// sh -e must still observe cat's status before changing permissions.
+pub(in crate::unkernel) const READ: &str = r#"test -f "$1"; test ! -L "$1"; exec cat "$1""#;
+pub(in crate::unkernel) const WRITE: &str = r#"test ! -L "$1"; if test -e "$1"; then test -f "$1"; fi; umask 077; cat > "$1"; exec chmod "$2" "$1""#;
 
 // File names are always positional arguments, never shell source. Only the
 // portable adapter needs to encode file contents in JSON.

@@ -167,6 +167,36 @@ pub(super) async fn invoke(context: &Context, provider: &Unkernel, stage: &str) 
                 child.hibernate(context).await?;
                 let script=format!("test $(cat /tmp/name) = {id}; test $(tail -c 2 /tmp/blob) = {id}; cat /tmp/second");
                 ensure!(command(&mut child, context, &script).await? == b"warm\n");
+                // A fresh claim has no inherited Weak pointer. Even the
+                // first read must fit beside the resident parent's base.
+                let generation = child.generation();
+                child.hibernate(context).await?;
+                let mut reopened = provider
+                    .workspace(context, ["red", "green", "blue"][id])
+                    .await?;
+                ensure!(reopened.generation() == generation && !reopened.resident());
+                ensure!(command(&mut reopened, context, &script).await? == b"warm\n");
+                ensure!(reopened.generation() == generation + 1);
+                ensure!(child.run(context, shell("true")).await.is_err());
+                reopened.delete(context).await?;
+            }
+            if compute {
+                // A resident base may accelerate a restore, but corrupting
+                // the authenticated bytes in SQLite must still prevent boot.
+                drop(source.fork(context, "damaged").await?);
+                let mut child = provider.workspace(context, "damaged").await?;
+                let (_, _, changed) = db.sql(
+                    "UPDATE unkernel_workspace_parts SET data=zeroblob(length(data)) WHERE part=0",
+                    &[],
+                )?;
+                ensure!(changed == 1 && source.resident());
+                let before = child.generation();
+                let err = child.run(context, shell("true")).await.unwrap_err();
+                ensure!(
+                    err.to_string().contains("workspace base changed"),
+                    "{err:#}"
+                );
+                ensure!(child.generation() == before && !child.resident());
                 child.delete(context).await?;
             }
             source.delete(context).await?;
@@ -295,4 +325,20 @@ async fn compute_forks_with_one_checkpoint_budget() -> Result<()> {
     let cache = tempfile::tempdir()?;
     let kernel = Image::compile_cached_compute(&std::fs::read(path)?, cache.path())?;
     stages(Arc::new(kernel), &["inc-compute"]).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned unkernel kernel"]
+async fn compact_compute_forks_with_one_checkpoint_budget() -> Result<()> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/qualification/unkernel/unkernel.wasm");
+    let bytes = std::fs::read(path)?;
+    let cache = tempfile::tempdir()?;
+    let cold = Image::compile_cached_compact_compute(&bytes, cache.path())?;
+    ensure!(!cold.cache_hit() && !cold.rewrite_cache_hit());
+    ensure!(cold.virtual_cpus() == 1 && cold.guest_jit_stats().is_none());
+    drop(cold);
+    let warm = Image::compile_cached_compact_compute(&bytes, cache.path())?;
+    ensure!(warm.cache_hit() && warm.rewrite_cache_hit());
+    stages(Arc::new(warm), &["inc-compute"]).await
 }

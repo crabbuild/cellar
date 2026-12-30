@@ -1,13 +1,15 @@
 // Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Bounded native process I/O shared by disposable jobs, templates and workspaces.
-use super::{job::LIMITS, Job, MAX_BYTES};
-use crate::{Operation, Session};
+use super::{wasm, Job, JobGuest, Run, MAX_BYTES};
+use crate::{Cancelled, Session};
 use anyhow::{ensure, Context as _, Result};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellule::{
     asyncrt,
-    sdk::{containers::FilePath, Context},
+    sdk::{
+        containers::{ExecOutput, FilePath, ProviderAuthority},
+        Context,
+    },
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -39,9 +41,50 @@ impl std::error::Error for CommandTimeout {}
 
 const MAX_TRANSFER: usize = 256 << 20;
 
-// One provider write fills one kwtty batch and waits for admission before
+// One stdin write fills one kwtty batch and waits for admission before
 // offering the next bytes. Small interactive writes still go immediately.
 pub(super) const STDIN_BATCH: usize = 32 << 10;
+
+// Only a private JobGuest can use binary I/O. Its run is published once
+// and cannot be replaced under a command. Retain the event checks across
+// backpressure, including while waiting for a user-supplied input chunk.
+struct Invocation<'a> {
+    run: &'a Run,
+    vm: &'a wasm::Guest,
+    context: &'a Context,
+    authority: &'a ProviderAuthority,
+}
+
+impl Invocation<'_> {
+    fn check(&self) -> Result<()> {
+        self.authority.check(self.context)?;
+        self.vm.check_cpu()?;
+        // Retirement can race a dispatched command. Never classify this
+        // as a pre-dispatch refusal, even if no output has arrived.
+        ensure!(
+            self.run.running(),
+            Cancelled {
+                before_dispatch: false
+            }
+        );
+        Ok(())
+    }
+
+    async fn deliver<T>(&self, sink: &mpsc::Sender<T>, value: T) -> Result<()> {
+        let permit = sink
+            .reserve()
+            .await
+            .map_err(|_| anyhow::anyhow!("output receiver closed"))?;
+        self.check()?;
+        permit.send(value);
+        Ok(())
+    }
+
+    async fn before_effect(&self) -> Result<()> {
+        self.authority.before_effect(self.context).await?;
+        self.check()
+    }
+}
 
 #[derive(Clone)]
 struct Upload {
@@ -217,43 +260,68 @@ impl CommandIo {
         &self,
         session: &Session,
         context: &Context,
+        guest: &JobGuest,
         command: Value,
-    ) -> Result<Value> {
-        // Keep the concurrent pipe futures off the worker stack. Even buffered
-        // commands would otherwise reserve space for all four operations.
-        let run: futures_util::future::BoxFuture<'_, Result<Value>> =
-            if self.stdin.is_empty() && self.buffered() {
-                Box::pin(session.execute(context, Operation::ExecOutput, command, &LIMITS))
+    ) -> Result<ExecOutput> {
+        // Job::prepare validated the same options and limits as the adapter.
+        // Each parallel command has its own session and control lock.
+        let run = guest.run.get().context("missing command guest")?;
+        let candidate = context.container_provider_authority()?;
+        let invocation = Invocation {
+            run,
+            vm: run.wasm()?,
+            context,
+            authority: session.authority.get_or_init(|| candidate),
+        };
+        invocation.check()?;
+        let limit = usize::try_from(
+            command["max_bytes"]
+                .as_u64()
+                .context("missing output limit")?,
+        )?;
+        ensure!(limit <= MAX_BYTES, "invalid output limit");
+        let execute = async {
+            let _control = session.control.lock().await;
+            invocation.before_effect().await?;
+            let guard = run.command_guard();
+            let options = &command["options"];
+            let result = if self.stdin.is_empty() && self.buffered() {
+                invocation.vm.command_output(options, limit).await
             } else {
-                Box::pin(self.pipes(session, context, command))
+                // Keep the four concurrent pipe futures off the worker stack.
+                Box::pin(self.pipes(&invocation, options, limit)).await
             };
+            invocation.check()?;
+            let output = result?;
+            guard.disarm();
+            Ok(output)
+        };
         match self.timeout {
-            Some(timeout) => asyncrt::timeout(timeout, run)
+            Some(timeout) => asyncrt::timeout(timeout, execute)
                 .await
                 .context(CommandTimeout)?,
-            None => run.await,
+            None => execute.await,
         }
     }
 
-    async fn pipes(&self, session: &Session, context: &Context, command: Value) -> Result<Value> {
-        let call = |op, input| Box::pin(session.execute(context, op, input, &LIMITS));
-        let limit = command["max_bytes"]
-            .as_u64()
-            .context("missing output limit")? as usize;
-        ensure!(limit <= MAX_BYTES, "invalid output limit");
+    async fn pipes(
+        &self,
+        invocation: &Invocation<'_>,
+        options: &Value,
+        limit: usize,
+    ) -> Result<ExecOutput> {
+        let _capacity = invocation.vm.reserve_pipes()?;
+        let process = invocation.vm.open_process(options).await?;
+        invocation.check()?;
         let remaining = AtomicUsize::new(self.download.as_ref().map_or(limit, |(max, _)| *max));
-        let id = call(Operation::Exec, json!({"options":command["options"]})).await?;
-        let handle = json!({"id":id});
         // All three pipes must progress together, including while a guest
         // produces output before consuming the rest of its input.
         let send = async {
             let write = async |data: &[u8]| -> Result<()> {
                 for bytes in data.chunks(STDIN_BATCH) {
-                    call(
-                        Operation::WriteStdin,
-                        json!({"id":id,"data":STANDARD.encode(bytes)}),
-                    )
-                    .await?;
+                    invocation.before_effect().await?;
+                    process.write(bytes).await?;
+                    invocation.check()?;
                 }
                 Ok(())
             };
@@ -279,13 +347,16 @@ impl CommandIo {
             } else {
                 write(&self.stdin).await?;
             }
-            call(Operation::CloseStdin, handle.clone()).await
+            invocation.before_effect().await?;
+            process.close().await?;
+            invocation.check()
         };
-        let drain = async |op| {
+        let drain = async |stderr| {
             let mut buffer = Vec::new();
             loop {
-                let value = call(op, handle.clone()).await?;
-                let bytes = STANDARD.decode(value.as_str().context("invalid pipe data")?)?;
+                invocation.check()?;
+                let bytes = process.read_pipe(stderr, MAX_BYTES).await?;
+                invocation.check()?;
                 if bytes.is_empty() {
                     return Ok::<_, anyhow::Error>(buffer);
                 }
@@ -295,34 +366,39 @@ impl CommandIo {
                     })
                     .map_err(|_| anyhow::anyhow!("guest output exceeds limit"))?;
                 if let Some((_, sink)) = &self.download {
-                    ensure!(op == Operation::ReadStdout, "guest file read failed");
-                    sink.send(bytes)
-                        .await
-                        .map_err(|_| anyhow::anyhow!("file receiver closed"))?;
+                    ensure!(!stderr, "guest file read failed");
+                    invocation.deliver(sink, bytes).await?;
                 } else if let Some(sender) = &self.output {
-                    let chunk = if op == Operation::ReadStdout {
-                        OutputChunk::Stdout(bytes)
-                    } else {
+                    let chunk = if stderr {
                         OutputChunk::Stderr(bytes)
+                    } else {
+                        OutputChunk::Stdout(bytes)
                     };
-                    sender
-                        .send(chunk)
-                        .await
-                        .map_err(|_| anyhow::anyhow!("output receiver closed"))?;
+                    invocation.deliver(sender, chunk).await?;
                 } else {
                     buffer.extend(bytes);
                 }
             }
         };
-        let (_, out, err, status) = futures_util::future::try_join4(
-            send,
-            drain(Operation::ReadStdout),
-            drain(Operation::ReadStderr),
-            call(Operation::WaitExec, handle.clone()),
-        )
-        .await?;
-        call(Operation::Release, handle).await?;
-        Ok(json!({"stdout":STANDARD.encode(out),"stderr":STANDARD.encode(err),"exit_code":status}))
+        let pipes =
+            futures_util::future::try_join4(send, drain(false), drain(true), process.wait());
+        // A caller may keep stdin open or stop draining output indefinitely.
+        // Neither channel observes the VM being retired by another claim.
+        let (_, stdout, stderr, exit_code) = asyncrt::select_biased! {
+            "retirement fences pending pipe delivery";
+            retired = invocation.run.wait() => {
+                retired?;
+                return Err(Cancelled { before_dispatch: false }.into());
+            },
+            result = pipes => result?,
+        };
+        invocation.before_effect().await?;
+        process.release();
+        Ok(ExecOutput {
+            stdout,
+            stderr,
+            exit_code,
+        })
     }
 }
 

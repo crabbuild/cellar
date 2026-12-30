@@ -38,7 +38,7 @@ impl Workspace {
         // Flatten the authenticated delta while the source still owns its
         // base. The recipient never needs access to the source's database.
         let (state, _) = checkpoint::load(
-            config,
+            &self.provider,
             context,
             &db,
             &self.head.artifact,
