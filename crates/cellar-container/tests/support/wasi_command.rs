@@ -28,6 +28,8 @@ pub fn input() -> Vec<u8> {
     types.ty().function([I32; 2], [I32]);
     types.ty().function([I32; 3], [I32]);
     types.ty().function([], []);
+    types.ty().function([I32, I32, I32, I64, I32], [I32]);
+    types.ty().function([I32; 5], [I32]);
     module.section(&types);
     let mut imports = ImportSection::new();
     for (name, ty) in [
@@ -41,6 +43,8 @@ pub fn input() -> Vec<u8> {
         ("fd_tell", 4),
         ("fd_fdstat_get", 4),
         ("fd_filestat_get", 4),
+        ("fd_readdir", 7),
+        ("path_filestat_get", 8),
     ] {
         imports.import("wasi_snapshot_preview1", name, EntityType::Function(ty));
     }
@@ -55,9 +59,9 @@ pub fn input() -> Vec<u8> {
     }));
     let mut exports = ExportSection::new();
     exports.export("memory", ExportKind::Memory, 0);
-    exports.export("_start", ExportKind::Func, 10);
+    exports.export("_start", ExportKind::Func, 12);
     module.section(&exports);
-    let mut f = Function::new([(1, I32)]);
+    let mut f = Function::new([(2, I32)]);
     let load = I32Load(MemArg {
         offset: 0,
         align: 2,
@@ -83,12 +87,137 @@ pub fn input() -> Vec<u8> {
     expect(&[I32Const(3), I32Const(208), I32Const(10), Call(6)], 0);
     expect(&[I32Const(208), load.clone()], i32::from_le_bytes(*b"/mnt"));
     let rights = (1 << 1) | (1 << 2) | (1 << 5) | (1 << 21);
+    let dir_rights = (1 << 13) | (1 << 14) | (1 << 18) | (1 << 21);
+    let list = |fd, size, cookie| {
+        [
+            fd,
+            I32Const(400),
+            I32Const(size),
+            I64Const(cookie),
+            I32Const(392),
+            Call(10),
+        ]
+    };
+    let stat = |fd, ptr, len| {
+        [
+            fd,
+            I32Const(0),
+            I32Const(ptr),
+            I32Const(len),
+            I32Const(512),
+            Call(11),
+        ]
+    };
+    let open = |fd, ptr, flags, base, inherit| {
+        [
+            fd,
+            I32Const(0),
+            I32Const(ptr),
+            I32Const(1),
+            I32Const(flags),
+            I64Const(base),
+            I64Const(inherit),
+            I32Const(if flags == 2 { 4 } else { 0 }),
+            I32Const(12),
+            Call(0),
+        ]
+    };
+    // Preopen contains just "a". A short read ends inside its dirent.
+    expect(&list(I32Const(3), 7, 0), 0);
+    expect(&[I32Const(392), load.clone()], 7);
+    expect(&list(I32Const(3), 80, 0), 0);
+    expect(&[I32Const(392), load.clone()], 25);
+    expect(&[I32Const(420), load.clone()], 3);
+    expect(&[I32Const(424), load.clone()], i32::from(b'a'));
+    expect(&list(I32Const(3), 80, 1), 0);
+    expect(&[I32Const(392), load.clone()], 0);
+    expect(&list(I32Const(3), 80, -1), 28);
+    expect(&list(I32Const(3), -1, 0), 21);
+    expect(&stat(I32Const(3), -1, 1), 21);
+    expect(&stat(I32Const(3), 35, 3), 44);
+    expect(&stat(I32Const(3), 32, 1), 0);
+    expect(&[I32Const(528), load.clone()], 3);
+    expect(
+        &[
+            I32Const(520),
+            load.clone(),
+            I32Const(408),
+            load.clone(),
+            I32Eq,
+        ],
+        1,
+    );
+    // Directory rights do not confer an implicit grant to read files.
+    expect(&open(I32Const(3), 32, 2, 1 << 13, 0), 0);
+    expect(&list(I32Const(-1), 80, 0), 8);
+    expect(
+        &[
+            I32Const(12),
+            load.clone(),
+            LocalTee(1),
+            I32Const(0),
+            I32Const(34),
+            I32Const(1),
+            I32Const(0),
+            I64Const(rights),
+            I64Const(0),
+            I32Const(0),
+            I32Const(12),
+            Call(0),
+        ],
+        76,
+    );
+    expect(&list(LocalGet(1), 80, 0), 76);
+    expect(&stat(LocalGet(1), 34, 1), 76);
+    expect(&[LocalGet(1), Call(4)], 0);
+    // libc asks for the union before it knows the target type.
+    expect(&open(I32Const(3), 32, 2, dir_rights | rights, rights), 0);
+    expect(
+        &[
+            I32Const(12),
+            load.clone(),
+            LocalTee(1),
+            I32Const(512),
+            Call(5),
+        ],
+        8,
+    );
+    expect(&[LocalGet(1), I32Const(512), Call(8)], 0);
+    expect(&[I32Const(512), load.clone()], 3 | (4 << 16));
+    expect(&[I32Const(520), load.clone()], dir_rights as i32);
+    expect(&[I32Const(528), load.clone()], rights as i32);
+    expect(&[LocalGet(1), I32Const(512), Call(9)], 0);
+    expect(&[I32Const(528), load.clone()], 3);
+    // Resume at the first entry's cookie to get the second name.
+    expect(&list(LocalGet(1), 25, 0), 0);
+    expect(&[I32Const(400), load.clone()], 1);
+    expect(&[I32Const(420), load.clone()], 4);
+    expect(&[I32Const(424), load.clone()], i32::from(b'b'));
+    expect(&stat(LocalGet(1), 34, 1), 0);
+    expect(
+        &[
+            I32Const(520),
+            load.clone(),
+            I32Const(408),
+            load.clone(),
+            I32Eq,
+        ],
+        1,
+    );
+    expect(&list(LocalGet(1), 32, 1), 0);
+    expect(&[I32Const(392), load.clone()], 26);
+    expect(
+        &[I32Const(424), load.clone()],
+        i32::from_le_bytes(*b"cd\0\0"),
+    );
+    expect(&stat(LocalGet(1), 35, 3), 44);
+    expect(&open(LocalGet(1), 34, 2, rights, 0), 54);
     // Undeclared traversal, write rights, a bad result pointer, then success.
     for (ptr, requested, result, errno) in [
         (35, rights, 12, 44),
         (32, 64, 12, 76),
         (32, rights, -1, 21),
-        (32, rights, 12, 0),
+        (32, rights | dir_rights, 12, 0),
     ] {
         expect(
             &[
@@ -98,7 +227,7 @@ pub fn input() -> Vec<u8> {
                 I32Const(3),
                 I32Const(0),
                 I64Const(requested),
-                I64Const(0),
+                I64Const(dir_rights | rights),
                 I32Const(0),
                 I32Const(result),
                 Call(0),
@@ -116,6 +245,9 @@ pub fn input() -> Vec<u8> {
         ],
         0,
     );
+    expect(&[I32Const(228), load.clone()], rights as i32);
+    expect(&[I32Const(236), load.clone()], 0);
+    expect(&list(LocalGet(0), 25, 0), 54);
     expect(&[LocalGet(0), I32Const(248), Call(9)], 0);
     expect(
         &[LocalGet(0), I64Const(1), I32Const(0), I32Const(16), Call(3)],
@@ -126,7 +258,26 @@ pub fn input() -> Vec<u8> {
         0,
     );
     expect(&[LocalGet(0), I32Const(16), Call(7)], 0);
-    expect(&[I32Const(16), load.clone(), I32Const(280), load, I32Eq], 1);
+    expect(
+        &[
+            I32Const(16),
+            load.clone(),
+            I32Const(280),
+            load.clone(),
+            I32Eq,
+        ],
+        1,
+    );
+    expect(
+        &[
+            I32Const(520),
+            load.clone(),
+            I32Const(256),
+            load.clone(),
+            I32Eq,
+        ],
+        1,
+    );
     expect(
         &[LocalGet(0), I32Const(0), I32Const(1), I32Const(8), Call(2)],
         8,
@@ -140,6 +291,13 @@ pub fn input() -> Vec<u8> {
         &[LocalGet(0), I32Const(0), I32Const(1), I32Const(4), Call(1)],
         8,
     );
+    // Closing the preopen leaves an existing subdirectory usable.
+    expect(&[I32Const(3), Call(4)], 0);
+    expect(&stat(I32Const(3), 32, 3), 8);
+    expect(&open(LocalGet(1), 34, 0, rights, 0), 0);
+    expect(&[LocalGet(1), Call(4)], 0);
+    expect(&list(LocalGet(1), 25, 0), 8);
+    expect(&[I32Const(12), load, Call(4)], 0);
     f.instruction(&End);
     module.section(CodeSection::new().function(&f));
     let mut data = DataSection::new();

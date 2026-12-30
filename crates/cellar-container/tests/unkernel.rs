@@ -873,7 +873,10 @@ impl Cell for Root {
                         .await
                         .is_err());
                     for bytes in [vec![1, 0, 255, 10], vec![5, 90, 0]] {
-                        let input = [("a/b".into(), bytes.clone().into())];
+                        let input = [
+                            ("a/b".into(), bytes.clone().into()),
+                            ("a/cd".into(), bytes::Bytes::new()),
+                        ];
                         let out = self
                             .0
                             .run_wasi_with_inputs(&context, &approved, ["test"], vec![], input)

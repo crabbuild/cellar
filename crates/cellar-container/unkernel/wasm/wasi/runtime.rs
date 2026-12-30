@@ -174,7 +174,7 @@ impl WasiProgram {
             State {
                 process,
                 socket: Box::new(socket),
-                files: super::files::Table::new(self.inputs.clone()),
+                files: super::files::Table::new(self.inputs.as_ref())?,
                 limits,
                 status: None,
             },

@@ -3,6 +3,7 @@
 //! Single-command WASI Preview 1 guest service. The Linux process is the
 //! only peer for descriptors. The invocation owns both futures, so dropping
 //! it cannot leave a detached program running after the VM is retired.
+mod directory;
 mod files;
 mod protocol;
 mod runtime;

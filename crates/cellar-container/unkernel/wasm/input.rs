@@ -30,14 +30,11 @@ pub(in crate::unkernel) struct Input {
 }
 
 impl Input {
-    /// A WASI command may name only immutable leaves staged for this job.
-    pub(super) fn frozen_file(&self, name: &str) -> Option<(usize, usize)> {
-        let files = self.files.lock().ok()?;
-        let node = files.resolve(name)?.checked_sub(1)?;
-        match &files[node].1 {
-            File::Frozen(data) => Some((node + 1, data.len())),
-            _ => None,
-        }
+    /// Derive WASI metadata from this invocation's frozen 9P grant only.
+    pub(super) fn inspect_frozen<T>(&self, read: impl FnOnce(&Files) -> Result<T>) -> Result<T> {
+        ensure!(!self.writable && !self.create && !self.live, Validation);
+        let files = self.files.lock().map_err(|_| Validation)?;
+        read(&files)
     }
 
     pub(in crate::unkernel) fn new(

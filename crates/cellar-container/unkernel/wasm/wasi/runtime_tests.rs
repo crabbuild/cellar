@@ -58,10 +58,10 @@ async fn wasi_input_requests_use_only_approved_linux_descriptors() -> Result<()>
     let bytes = fixture::input();
     assert!(WasiProgram::compile(&bytes).is_err());
     let mut program = WasiProgram::compile_with_inputs(&bytes)?;
-    program.inputs = Some(super::super::Input::new([(
-        "a/b".into(),
-        bytes::Bytes::from_static(&[1, 0, 255, 10]),
-    )])?);
+    program.inputs = Some(super::super::Input::new([
+        ("a/b".into(), bytes::Bytes::from_static(&[1, 0, 255, 10])),
+        ("a/cd".into(), bytes::Bytes::new()),
+    ])?);
     let (host, mut guest) = tokio::io::duplex(128);
     let peer = async {
         offer_with_root(&mut guest, &program.bytes, false, true).await?;
@@ -81,6 +81,15 @@ async fn wasi_input_requests_use_only_approved_linux_descriptors() -> Result<()>
         assert_eq!(read(&mut guest, 18).await?, [1, 0, 0, 0, 0, 255, 10]);
         send(&mut guest, 2, &[0, 0, 0, 0, 3, 0, 0, 0]).await?;
         assert_eq!(read(&mut guest, 21).await?, 9u32.to_le_bytes());
+        send(&mut guest, 2, &[0; 4]).await?;
+        // The nested directory remains private. Only the resolved leaf
+        // crosses vsock, after the virtual preopen has been closed.
+        assert_eq!(
+            read(&mut guest, 25).await?,
+            b"\x03\0\0\0\0\0\x02\0/mnt/input/a/b"
+        );
+        send(&mut guest, 2, &[0, 0, 0, 0, 10, 0, 0, 0]).await?;
+        assert_eq!(read(&mut guest, 21).await?, 10u32.to_le_bytes());
         send(&mut guest, 2, &[0; 4]).await?;
         assert_eq!(read(&mut guest, 3).await?, [0; 4]);
         Ok::<_, anyhow::Error>(())

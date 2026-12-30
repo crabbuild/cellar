@@ -16,6 +16,10 @@ const WRITE: u32 = 18;
 const SEEK: u32 = 20;
 const CLOSE: u32 = 21;
 const OPENAT: u32 = 25;
+
+// Reserve higher descriptor numbers for virtual directories. Never send
+// a descriptor outside kwwasi's table back to the Linux process.
+pub(super) const INPUT_END: u32 = 512;
 pub(super) const IO: usize = 64 << 10;
 
 pub(super) trait Duplex: AsyncRead + AsyncWrite + Send + Unpin {}
@@ -150,7 +154,10 @@ pub(super) async fn open_input(io: &mut impl Duplex, name: &str) -> Result<u32> 
     request.extend_from_slice(name.as_bytes());
     let response = call(io, OPENAT, &request, 4).await?;
     let fd = u32::from_le_bytes(response.as_slice().try_into()?);
-    ensure!((4..512).contains(&fd), "invalid kwwasi input descriptor");
+    ensure!(
+        (4..INPUT_END).contains(&fd),
+        "invalid kwwasi input descriptor"
+    );
     Ok(fd)
 }
 

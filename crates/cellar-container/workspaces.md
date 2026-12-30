@@ -138,7 +138,7 @@ Linux CPU time governors are incompatible with this mode.
 Use `WasiProgram::compile_with_inputs` for a command that needs immutable
 files. Each invocation supplies a fresh grant. Linux opens exact relative
 names beneath the virtual preopen `/mnt/input`. The grant permits up to
-128 entries including directories, 64 MiB total and 64 open files.
+128 entries including directories, 64 MiB total and 64 open files or directories.
 
 ```rust
 use cellar::sdk::{containers::ExecOutput, Context};
@@ -151,8 +151,10 @@ async fn read(compute: &Unkernel, ctx: &Context, program: &WasiProgram) -> anyho
 ```
 
 The [file imports](unkernel/wasm/wasi/files.rs) cover preopen discovery,
-read-only open, read, metadata, seek, tell and close. Writes to inputs,
-directory enumeration, arbitrary Linux paths and sockets are unavailable.
+directory enumeration, nested read-only opens, read, path and descriptor metadata,
+seek, tell and close. Directory cookies refer to the immutable grant. A subdirectory
+can only pass down its inherited rights. Writes, arbitrary Linux paths and sockets
+are unavailable.
 
 For compute commands, `WasiProgram::compile_threaded` links `wasi.thread-spawn`
 and Preview 1 `proc_exit`. Up to three children share at most 4 MiB of fresh

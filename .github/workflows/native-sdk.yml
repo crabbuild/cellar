@@ -361,6 +361,17 @@ jobs:
             wasi_reads_only_explicit_inputs_through_linux \
             workspaces::sandbox::sandbox_sdk_end_to_end 2>&1 | tee "$RUNNER_TEMP/guest-recovery.log"
           grep -F 'test result: ok. 5 passed;' "$RUNNER_TEMP/guest-recovery.log"
+      - name: Read an immutable input directory with a Rust Preview 1 command
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add --toolchain "$RUST_VERSION" wasm32-wasip1
+          rustc --edition 2021 --target wasm32-wasip1 -O -C strip=symbols \
+            examples/native-unkernel/wasi_inputs.rs -o "$RUNNER_TEMP/inputs.wasm"
+          cargo run --release --locked -j2 -p cellar-container --features unkernel-wasmtime \
+            --example unkernel-wasi -- tools/qualification/unkernel/unkernel.wasm \
+            --inputs "$RUNNER_TEMP/inputs.wasm" | tee "$RUNNER_TEMP/wasi-inputs.json"
+          jq -e '. == {"exit":0,"stderr":"","stdout":"b25lAHR3bwo="}' "$RUNNER_TEMP/wasi-inputs.json"
       - name: Compare portable, serial, compute and JIT kernel compilation across process restarts
         run: |
           python3 tools/qualification/unkernel/codegen.py --scratch "$(mktemp -d)" > "$RUNNER_TEMP/codegen.json"
