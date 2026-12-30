@@ -1330,8 +1330,9 @@ SUITES = {
          "bootstrap::lifecycle::trust_rollout::rustfs_foca_trust_rollout_waits_for_standby_and_preserves_quorum",
          "bootstrap::lifecycle::recovery::rustfs_foca_overlapping_loss_rejoins_and_releases_after_clean_window",
          "bootstrap::lifecycle::recovery::rustfs_foca_voter_rotation_repair_and_archive_verification",
+         "bootstrap::lifecycle::recovery::rustfs_foca_targeted_repair_preserves_writes_through_voter_replacement",
          "bootstrap::lifecycle::recovery::rustfs_managed_failure_recovery_restarts_and_verifies_s3_before_removal"),
-        "two-voter rejoin, reviewed hold release, issuer and leaf rotation and restartable repair with and without Foca",
+        "two-voter rejoin, reviewed hold release, issuer and leaf rotation, restartable repair and quorum writes during targeted fallback",
         "Both image modes, four hosts in one process and fixture platform isolation. "
         "Independent machine failures and 1,000-host convergence require separate qualification.",
     ),

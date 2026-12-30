@@ -218,12 +218,12 @@ Check the raw observers against independently calculated partition rosters
 and verify the public member pages and remote counts. Keep the original
 single-partition all-peer checks.
 
-Use `managed-foca-recovery` for the separate RustFS run. It covers
-leader certificate revocation, reissue and a four-host issuer change with
-a delayed standby. Allow at least five minutes for its real health
-window after operator review. The two-voter rejoin case uses local images.
-Both image modes cover single-voter repair. Qualify real network convergence
-independently.
+`managed-foca-recovery` tests leader revocation, reissue and four-host issuer
+rotation with a delayed standby against RustFS. Allow five healthy minutes
+after review for two-voter rejoin with local images.
+
+Both image modes cover single-voter repair and writes with Foca suspended.
+The write test uses 1,000 registrations. Qualify network convergence independently.
 
 The `native-docker*` suites also need the Docker socket of the same VM, and an image
 with BusyBox that the VM already holds:

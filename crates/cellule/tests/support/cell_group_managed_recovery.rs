@@ -88,6 +88,25 @@ async fn foca_targeted_repair_preserves_writes_through_voter_replacement() -> Re
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires explicit owned RustFS endpoint, bucket and isolated prefix"]
+async fn rustfs_foca_targeted_repair_preserves_writes_through_voter_replacement() -> Result<()> {
+    for rooted in [false, true] {
+        let store = Arc::new(fault::Store::around(rustfs::store(
+            "foca-repair-writes",
+            rooted,
+        )?));
+        Box::pin(recover_with_discovery(
+            rooted,
+            store,
+            Discovery::TargetedWrites,
+        ))
+        .await
+        .with_context(|| format!("targeted repair under writes, extents={rooted}"))?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires explicit owned RustFS endpoint, bucket and isolated prefix"]
 async fn rustfs_foca_voter_rotation_repair_and_archive_verification() -> Result<()> {
     for rooted in [false, true] {
         let store = Arc::new(fault::Store::around(rustfs::store(
