@@ -85,16 +85,13 @@ Stdin and input files share 1 MiB. Streamed frames keep the combined output
 budget and replace buffered output. Drain concurrently. Each pipe keeps its
 own ordering.
 
-For larger files, use `write_file_stream(path, length, receiver)` and
-`read_file_stream(path, maximum, sender)` with bounded Tokio channels of
-`Vec<u8>`. Pump the other end concurrently. Upload nonempty chunks up to
-1 MiB and drop all senders at EOF. Only the exact declared size commits.
+Use `write_file_stream(path, length, receiver)` and `read_file_stream(path, maximum, sender)`
+with bounded Tokio channels of `Vec<u8>`. Pump the other end concurrently.
+Upload nonempty chunks up to 1 MiB and drop all senders at EOF. Only the exact
+declared size commits. Downloads preserve the generation. The transfer limit
+is 256 MiB, subject to guest disk capacity. Discard partial results on error.
 
-Downloads leave the generation unchanged. Discard partial results on error.
-The transfer cap is 256 MiB and guest filesystem capacity still applies.
-
-Already delivered bytes can outlive a failed command. Wait for
-the final result before assuming a commit. Use buffered output with `run_once`.
+Wait for the final result to confirm a commit. Use buffered output with `run_once`.
 Command deadlines include pipe backpressure and exclude setup and persistence.
 
 [Interactive sessions](unkernel/workspace/session.rs) support `session.terminal_with(ctx, argv, terminal)`.
@@ -103,8 +100,16 @@ Command deadlines include pipe backpressure and exclude setup and persistence.
 | --- | --- |
 | `session.write_file(ctx, path, bytes)` | Stages up to 1 MiB in mode 0600. Only `session.commit(ctx)` publishes changes. |
 | `session.read_file(ctx, path, maximum)` | Reads up to 1 MiB. Both file calls refuse final symlinks and discard the session on transfer failure. |
+| `session.create_shared_file(ctx, name, size)` | Creates a new Linux `/dev/shm` file in mode 0600. Use one filename and at most 16 MiB. |
+| `session.write_shared_file_at(ctx, name, offset, bytes)` | Replaces an existing range of at most 1 MiB without resizing the file. |
+| `session.read_shared_file_at(ctx, name, offset, len)` | Reads exactly `len` bytes, up to 1 MiB, through the Linux kwshm driver. |
 | `Terminal::new(WindowSize::new(100, 30)?)` | Requests a Linux PTY with merged binary output. Use `resize_window` after opening. |
 | `session.console(ctx)` | Use `read` to poll or `next_output` to wait for the latest 64 KiB and loss count. `write_input` queues up to 4 KiB for the system console. `resize` sets rows and columns. |
+
+Enable [shared files](unkernel/wasm/shm.rs) with `Image::with_shared_files()` on every
+embedded Wasmtime host. Each call pins guest pages, copies bytes and closes the export.
+Synchronize writers. A guest error discards the session. Files follow VM snapshots.
+The device excludes KWSNAP1 and isolated workers.
 
 Managed processes accept Linux signal numbers 1–15 and 17–31 through `signal`.
 Input and resizing require `Config::allow_interactive_console()`. The base
@@ -150,11 +155,11 @@ async fn read(compute: &Unkernel, ctx: &Context, program: &WasiProgram) -> anyho
 }
 ```
 
-The [file imports](unkernel/wasm/wasi/files.rs) cover preopen discovery,
-directory enumeration, nested read-only opens, read, path and descriptor metadata,
-seek, tell and close. Directory cookies refer to the immutable grant. A subdirectory
-can only pass down its inherited rights. Writes, arbitrary Linux paths and sockets
-are unavailable.
+The [file imports](unkernel/wasm/wasi/files/mod.rs) allow directory listing,
+metadata, read, seek, tell and close. Subdirectories inherit bounded rights.
+For a fresh writable `/tmp`, use [compile_with_scratch and run_wasi_with_scratch](../../examples/native-unkernel/wasi.md).
+Each run can grant up to 8 MiB and 128 scratch entries. Inputs stay immutable.
+Neither profile grants arbitrary Linux paths, host files or sockets.
 
 For compute commands, `WasiProgram::compile_threaded` links `wasi.thread-spawn`
 and Preview 1 `proc_exit`. Up to three children share at most 4 MiB of fresh
@@ -272,11 +277,10 @@ URL without credentials or query parameters. Plain WebSocket transport is
 limited to IPv4 loopback. The relay sees plaintext application traffic
 unless the guest uses its own end-to-end encryption.
 
-Each flow owns a WebSocket. TCP uses Wisp credit and a full close, with no
-half-close guarantee. UDP preserves datagrams. The existing per-cell flow
-and payload limits apply to guest data in both directions. WebSocket and
-Wisp framing bytes are excluded. Fragmented WebSocket messages and Wisp v2
-negotiation are unsupported. There is no direct connection fallback.
+Each flow owns a WebSocket. TCP uses Wisp credit without guaranteed half-close.
+UDP preserves datagrams. Cell limits cover both directions and exclude framing.
+Fragmented binary messages support 64 KiB of data per packet.
+Wisp v2 negotiation and direct connection fallback are unavailable.
 
 ## Hibernation and retention
 
@@ -309,19 +313,21 @@ frame with a 256 KiB window. Smaller changes and portable tickets use DEFLATE.
 The authenticated envelope selects the decoder. Upgrade every reader before
 publishing Zstandard checkpoints to other hosts.
 
-On Linux and macOS all CPUs and devices mark writes to 4 KiB pages.
-The boot CPU reads the shared map after the kernel parks its peers.
+Forks restore a private copy-on-write mapping and replay any delta when possible.
+The serialized format stays independent of host mappings.
 
-Forks restore a private copy-on-write mapping and replay any
-delta. With a resident base, capture reuses clean pages. Unavailable
-backing storage and expired bases can require a full scan. The serialized
-format stays independent of host memory mappings.
-
+- Tracked profiles mark 4 KiB writes from CPUs and devices. After parking, only
+  clean pages reused without reading count toward `reused_bytes`.
+- Compute scans all live pages (`read_bytes`) and shares equal pages with a
+  resident base under the same budget. A full save can copy borrowed pages
+  into independent sparse storage if a new mapping would exceed that budget.
 - For 2–16 vCPUs, try `Image::compile_cached_compact(&kernel, &cache, cpus)`
-  with a private absolute cache path. This experimental [dispatch profile](unkernel/wasm/compact.rs)
-  retains separate task Stores and shares one 64 KiB dispatch page across
-  tasks in each VM. Restores rebuild that page from the verified kernel.
-  This profile excludes guest JIT blocks.
+  with a private absolute cache path. This experimental [profile](unkernel/wasm/compact.rs)
+  shares one 64 KiB dispatch page per VM across separate task Stores.
+  It excludes guest JIT blocks.
+- Compact boots set `rcutree.jiffies_till_first_fqs=0` to reduce checkpoint
+  waits after a command. Restores preserve guest settings and rebuild the
+  dispatch page from the verified kernel.
 - Same-account saves reuse charged pages and record explicit clears. Changing
   more than half the retained RAM triggers a full checkpoint.
 

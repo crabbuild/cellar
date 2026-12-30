@@ -311,14 +311,24 @@ jobs:
           python3 -m unittest tools.qualification.unkernel.test_compare
           python3 tools/qualification/unkernel/compare.py --scratch "$RUNNER_TEMP/paired-workload" --rounds 20 --extended \
             > "$RUNNER_TEMP/paired.json"
-          jq -e '["cellar","compute","jit","native","optimized"] as $profiles |
+          jq -e '["cellar","chained","compute","jit","native","optimized","parallel"] as $profiles |
             (.runs | keys) == ($profiles + ["wasmkernel"]) and
             (.relative_to_wasmkernel | keys) == $profiles and
             (.repeatability | keys) == $profiles and
             all(.repeatability[]; (.passes | length) == 2 and
               ((.latency_gaps | length) + (.faster_in_both_orders | length)) == 11) and
-            all(.runs.jit[]; .profile == "jit" and .jit.installed > 0 and .jit.rejected == 0) and
+            all(.summary.jit, .summary.chained;
+                (.jit_activity | length) == 7 and
+                .jit_activity.shell.rebound > 0 and .jit_activity.shell.compile_ns > 0) and
+            all(.runs.jit[]; .profile == "jit" and .jit.installed > 0 and .jit.rejected == 0 and
+                .jit.rebound > 0 and .jit.binding_limit == 0 and
+                .jit.chained == 0 and .jit.dispatch_tables == 0) and
+            all(.runs.chained[]; .profile == "jit-chained" and .jit.installed > 0 and .jit.rejected == 0 and
+                .jit.rebound > 0 and .jit.binding_limit == 0 and
+                .jit.chained > 0 and .jit.chained <= .jit.installed and .jit.dispatch_tables > 0) and
             all(.runs.native[]; .profile == "native" and .cache_hit == false) and
+            all(.runs.parallel[]; .profile == "parallel" and .compiler_threads == 4 and
+              .compile_us > 0 and .cache_hit == false and .rewrite_hit == false) and
             all(.runs.compute[]; .profile == "compute" and .compile_us > 0 and
               .cache_hit == false and .rewrite_hit == false) and
             .transfer_bytes == 65553 and
@@ -333,6 +343,56 @@ jobs:
         with:
           name: unkernel-paired-release
           path: ${{ runner.temp }}/paired.json
+          if-no-files-found: error
+      - name: Verify native 1 MiB transfers against the same WasmKernel build
+        id: native_transfer
+        run: |
+          set -euo pipefail
+          python3 tools/qualification/unkernel/compare.py --scratch "$RUNNER_TEMP/paired-workload" \
+            --rounds 20 --native-transfer-bytes 1048576 --partial "$RUNNER_TEMP/partial-1mib.json" \
+            > "$RUNNER_TEMP/paired-1mib.json"
+          jq -e --slurpfile base "$RUNNER_TEMP/paired.json" '
+            .cpus == 1 and .memory_mib == 256 and .transfer_bytes == 1048576 and
+            .reference == $base[0].reference and .reference_set == $base[0].reference_set and
+            .kernel_sha256 == $base[0].kernel_sha256 and
+            (.runs | keys) == ["native", "wasmkernel"] and
+            (.summary | keys) == ["native", "wasmkernel"] and
+            .binaries.native == $base[0].binaries.native and
+            .binaries.wasmkernel == $base[0].binaries.wasmkernel and
+            all(.runs[]; length == 2 and all(.[];
+              .transfer_bytes == 1048576 and (.samples | length) == 20)) and
+            all(.summary[]; .observations == 40 and .upload_us.p50 > 0 and .download_us.p50 > 0) and
+            (.repeatability.native.passes | length) == 2' "$RUNNER_TEMP/paired-1mib.json"
+          jq '.summary, .relative_to_wasmkernel' "$RUNNER_TEMP/paired-1mib.json"
+      - uses: actions/upload-artifact@v6
+        if: always() && (steps.native_transfer.outcome == 'success' || steps.native_transfer.outcome == 'failure')
+        with:
+          name: unkernel-paired-native-1mib
+          path: |
+            ${{ runner.temp }}/paired-1mib.json
+            ${{ runner.temp }}/partial-1mib.json
+          if-no-files-found: error
+      - name: Compare named shared files against the same Linux kernel in both orders
+        run: |
+          set -euo pipefail
+          python3 tools/qualification/unkernel/compare.py --scratch "$RUNNER_TEMP/paired-workload" \
+            --rounds 20 --shared-file-bytes 1048576 > "$RUNNER_TEMP/paired-shared.json"
+          jq -e --slurpfile base "$RUNNER_TEMP/paired.json" '
+            .kernel_sha256 == $base[0].kernel_sha256 and .reference == $base[0].reference and
+            .binaries.cellar == $base[0].binaries.cellar and
+            .binaries.wasmkernel == $base[0].binaries.wasmkernel and
+            .cpus == 1 and .memory_mib == 256 and .transfer_bytes == 1048576 and
+            .order == ["cellar","wasmkernel","wasmkernel","cellar"] and
+            (.runs | keys) == ["cellar","wasmkernel"] and (.summary | keys) == (.runs | keys) and
+            all(.runs[]; length == 2 and all(.[];
+              .profile == "kwshm" and .transfer_bytes == 1048576 and (.samples | length) == 20)) and
+            all(.summary[]; .observations == 40 and .write_us.p50 > 0 and .read_us.p50 > 0)' \
+            "$RUNNER_TEMP/paired-shared.json"
+          jq '.summary' "$RUNNER_TEMP/paired-shared.json"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: unkernel-paired-shared-1mib
+          path: ${{ runner.temp }}/paired-shared.json
           if-no-files-found: error
       - name: Resume live processes in WasmKernel and Cellar
         run: |
@@ -350,7 +410,7 @@ jobs:
             --test unkernel -- --ignored --exact prepared_guests_are_disposable_and_cell_bound \
             2>&1 | tee "$RUNNER_TEMP/prepared-exchange.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/prepared-exchange.log"
-      - name: Check guest code exhaustion, 9P publication, WASI inputs and workspace recovery
+      - name: Check guest code exhaustion, 9P, shared files, WASI inputs and workspace recovery
         shell: bash
         run: |
           set -euo pipefail
@@ -358,13 +418,16 @@ jobs:
             --test unkernel -- --ignored --exact --test-threads=1 \
             guest_jit_survives_budget_exhaustion_restart_and_fork \
             guest_jit_rebuilds_private_blocks_on_a_kernel_cache_hit \
+            guest_jit_rebuilds_private_dispatch_after_restore \
             shared_tree::expanded_tree_preserves_unchanged_files_and_rolls_back_after_restart \
             wasi_reads_only_explicit_inputs_through_linux \
             workspaces::incremental::workspace_forks_under_load \
+            workspaces::incremental::compute_forks_with_one_checkpoint_budget \
+            workspaces::shared_files::shared_files_survive_fork_and_restart \
             workspaces::transfer::workspace_handoff \
             workspaces::sandbox::sandbox_sdk_end_to_end 2>&1 | tee "$RUNNER_TEMP/guest-recovery.log"
-          grep -F 'test result: ok. 7 passed;' "$RUNNER_TEMP/guest-recovery.log"
-      - name: Read an immutable input directory with a Rust Preview 1 command
+          grep -F 'test result: ok. 10 passed;' "$RUNNER_TEMP/guest-recovery.log"
+      - name: Exercise read-only inputs and disposable scratch with Rust Preview 1 commands
         shell: bash
         run: |
           set -euo pipefail
@@ -375,14 +438,27 @@ jobs:
             --example unkernel-wasi -- tools/qualification/unkernel/unkernel.wasm \
             --inputs "$RUNNER_TEMP/inputs.wasm" | tee "$RUNNER_TEMP/wasi-inputs.json"
           jq -e '. == {"exit":0,"stderr":"","stdout":"b25lAHR3bwo="}' "$RUNNER_TEMP/wasi-inputs.json"
-      - name: Compare portable, serial, compute and JIT kernel compilation across process restarts
+          rustc --edition 2021 --target wasm32-wasip1 -O -C strip=symbols \
+            examples/native-unkernel/wasi_scratch.rs -o "$RUNNER_TEMP/scratch.wasm"
+          cargo run --release --locked -j2 -p cellar-container --features unkernel-wasmtime \
+            --example unkernel-wasi -- tools/qualification/unkernel/unkernel.wasm \
+            --scratch "$RUNNER_TEMP/scratch.wasm" | tee "$RUNNER_TEMP/wasi-scratch.json"
+          jq -e '. == {"exit":0,"stderr":"","stdout":"b25lAHR3bwo="}' "$RUNNER_TEMP/wasi-scratch.json"
+      - name: Compare portable, serial, compute, parallel and JIT compilation across restarts
         run: |
           python3 tools/qualification/unkernel/codegen.py --scratch "$(mktemp -d)" > "$RUNNER_TEMP/codegen.json"
-          jq -e '[.runs[] | select(.profile == "cached-jit")] |
+          jq -e '[.runs[] | select(.profile == "parallel")] |
+            map(.cache_hit) == [false,true] and map(.rewrite_hit) == [false,true] and
+            all(.[]; .compiler_threads == 4 and .compile_us > 0 and .peak_rss_bytes > 0)' "$RUNNER_TEMP/codegen.json"
+          jq -e '.runs as $runs | all(["cached-jit", "cached-jit-chained"][];
+            . as $profile | [$runs[] | select(.profile == $profile)] |
             map(.cache_hit) == [false,true] and map(.rewrite_hit) == [false,true] and
             all(.[]; .jit.installed > 0 and .jit.rejected == 0 and .jit.compile_ns > 0 and
-                .jit.peak_vm_bytes > 0 and .jit.peak_vm_bytes <= 16777216)' "$RUNNER_TEMP/codegen.json"
-          jq '.runs[] | del(.samples,.publications)' "$RUNNER_TEMP/codegen.json"
+                .jit.rebound >= 0 and .jit.binding_limit == 0 and
+                ((.jit.chained > 0) == ($profile == "cached-jit-chained")) and
+                ((.jit.dispatch_tables > 0) == ($profile == "cached-jit-chained")) and
+                .jit.peak_vm_bytes > 0 and .jit.peak_vm_bytes <= 16777216))' "$RUNNER_TEMP/codegen.json"
+          jq '.runs[] | del(.samples,.publications,.jit_activity)' "$RUNNER_TEMP/codegen.json"
       - uses: actions/upload-artifact@v6
         with:
           name: unkernel-codegen-release

@@ -16,6 +16,7 @@ use cellar_container::{
 use host::{Host, CLASS};
 use serde_json::json;
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -24,11 +25,74 @@ use std::{
 const WORKLOADS: [&str; 3] = ["head -c 65536 /dev/zero >/tmp/bench && [ \"$(wc -c </tmp/bench)\" -eq 65536 ] && echo ok", "sha256sum /tmp/bench | grep -q ^de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc31 && echo ok", "gzip -c /tmp/bench >/tmp/bench.gz && gzip -dc /tmp/bench.gz >/tmp/unpacked && cmp /tmp/bench /tmp/unpacked && echo ok"];
 
 struct Comparison {
+    image: Arc<Image>,
     runtime: Arc<Unkernel>,
     adapter: Adapter,
     rounds: usize,
-    native_files: bool,
+    mode: TransferMode,
+    transfer_bytes: usize,
     progress: Arc<Mutex<(usize, &'static str)>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransferMode {
+    Adapter,
+    Native,
+    Shared,
+}
+
+impl Comparison {
+    // Dedicated device measurement. Each call includes opening the name,
+    // checking the mapping and releasing the kernel's export. Neither
+    // creating the file nor the first verified round contributes samples.
+    async fn shared_files(&self, ctx: &Context) -> Result<Output> {
+        let live = self
+            .runtime
+            .sandbox(ctx, "transfer")
+            .await?
+            .session(Duration::from_secs(10))
+            .await?;
+        live.create_shared_file(ctx, "transfer", self.transfer_bytes)
+            .await?;
+        let mut samples = Vec::new();
+        for round in 0..=self.rounds {
+            let bytes = payload(self.transfer_bytes, round);
+            *self.progress.lock().unwrap() = (round, "shared write");
+            let start = cellar::asyncrt::instant();
+            live.write_shared_file_at(ctx, "transfer", 0, &bytes)
+                .await?;
+            let upload = start.elapsed().as_micros();
+            *self.progress.lock().unwrap() = (round, "shared read");
+            let start = cellar::asyncrt::instant();
+            let copy = live
+                .read_shared_file_at(ctx, "transfer", 0, bytes.len())
+                .await?;
+            let download = start.elapsed().as_micros();
+            ensure!(copy == bytes, "shared file content mismatch");
+            if round > 0 {
+                samples.push([upload, download]);
+            }
+        }
+        live.abort().await?;
+        ensure!(
+            self.runtime.active_guests() == 0,
+            "shared guest still running"
+        );
+        Ok(Output::Http(
+            Response::from_json(&json!({"samples":samples}))?.into_http(ctx)?,
+        ))
+    }
+}
+
+fn payload(size: usize, round: usize) -> Vec<u8> {
+    // Preserve the established comparison input. For larger transfers
+    // distinguish 4 KiB pages as well as successive rounds.
+    (0..size)
+        .map(|i| {
+            let page = if size > 65553 { i >> 12 } else { 0 };
+            (i ^ page ^ round) as u8
+        })
+        .collect()
 }
 
 fn publication(p: CheckpointPublication) -> serde_json::Value {
@@ -58,6 +122,9 @@ impl Cell for Comparison {
             if !matches!(event, Invocation::Fetch(_)) {
                 return Ok(Output::Done);
             }
+            if self.mode == TransferMode::Shared {
+                return self.shared_files(&ctx).await;
+            }
             // The host may cancel this future at the handler deadline.
             // Record only static labels, outside each timed operation.
             let progress = |round, operation: &'static str| {
@@ -77,16 +144,33 @@ impl Cell for Comparison {
             });
             let mut warm = Vec::new();
             let mut transfers = Vec::new();
+            // The warm guest runs one operation at a time. Read cumulative
+            // counters between commands, outside their timers. Startup and
+            // later workspace boots contribute only to the process totals.
+            let mut activity = BTreeMap::<&'static str, Vec<[u64; 3]>>::new();
+            let mut previous = self.image.guest_jit_stats();
+            let mut record = |name| {
+                if let (Some(before), Some(after)) = (previous, self.image.guest_jit_stats()) {
+                    activity.entry(name).or_default().push([
+                        after.installed - before.installed,
+                        after.rebound - before.rebound,
+                        after.compile_ns - before.compile_ns,
+                    ]);
+                    previous = Some(after);
+                }
+            };
             for round in 1..=self.rounds {
                 progress(round, "warm uname");
                 let start = cellar::asyncrt::instant();
                 let result = call(Operation::ExecOutput, command.clone()).await?;
                 let uname = start.elapsed().as_micros();
+                record("uname");
                 ensure!(result == json!({"stdout":"TGludXgK","stderr":"","exit_code":0}));
                 progress(round, "shell loop");
                 let start = cellar::asyncrt::instant();
                 let result = call(Operation::ExecOutput, arithmetic.clone()).await?;
                 let shell = start.elapsed().as_micros();
+                record("shell");
                 ensure!(result == json!({"stdout":"MTAwMAo=","stderr":"","exit_code":0}));
                 let mut times = [0; 3];
                 for ((time, script), name) in times
@@ -99,24 +183,26 @@ impl Cell for Comparison {
                     let start = cellar::asyncrt::instant();
                     let out = call(Operation::ExecOutput, command).await?;
                     *time = start.elapsed().as_micros();
+                    record(name);
                     ensure!(
                         out == json!({"stdout":"b2sK","stderr":"","exit_code":0}),
                         "failed {script}: {out}"
                     );
                 }
                 warm.push((uname, shell, times));
-                if self.native_files {
+                if self.mode == TransferMode::Native {
                     continue;
                 }
                 // One byte pattern per round catches stale files, truncation
                 // and text conversion. Include the public adapter's codec.
-                let payload: Vec<u8> = (0..65553).map(|i| (i ^ round) as u8).collect();
+                let payload = payload(self.transfer_bytes, round);
                 progress(round, "upload");
                 let start = cellar::asyncrt::instant();
                 let input =
                     json!({"path":"/tmp/transfer","mode":384,"data":STANDARD.encode(&payload)});
                 let result = call(Operation::WriteFile, input).await?;
                 let upload = start.elapsed().as_micros();
+                record("upload");
                 ensure!(result.is_null(), "unexpected upload response");
                 progress(round, "download");
                 let start = cellar::asyncrt::instant();
@@ -124,12 +210,13 @@ impl Cell for Comparison {
                 let result = call(Operation::ReadFile, input).await?;
                 let data = STANDARD.decode(result.as_str().context("missing downloaded file")?)?;
                 let download = start.elapsed().as_micros();
+                record("download");
                 ensure!(data == payload, "binary transfer mismatch");
                 transfers.push((upload, download));
             }
             progress(0, "destroy warm guest");
             call(Operation::Destroy, json!({})).await?;
-            if self.native_files {
+            if self.mode == TransferMode::Native {
                 // Use a private session only for the byte API. Keep one VM
                 // resident at a time. The extra boot counts in process totals.
                 let live = self
@@ -139,7 +226,7 @@ impl Cell for Comparison {
                     .session(Duration::from_secs(10))
                     .await?;
                 for round in 1..=self.rounds {
-                    let payload: Vec<u8> = (0..65553).map(|i| (i ^ round) as u8).collect();
+                    let payload = payload(self.transfer_bytes, round);
                     progress(round, "native upload");
                     let start = cellar::asyncrt::instant();
                     live.write_file(&ctx, "/tmp/transfer", &payload).await?;
@@ -226,10 +313,11 @@ impl Cell for Comparison {
             ensure!(
                 self.runtime.active_guests() == 0 && self.runtime.retained_template_bytes() == 0
             );
-            Ok(Output::Http(
-                Response::from_json(&json!({"samples":samples, "publications":publications}))?
-                    .into_http(&ctx)?,
-            ))
+            let mut report = json!({"samples":samples, "publications":publications});
+            if !activity.is_empty() {
+                report["jit_activity"] = json!(activity);
+            }
+            Ok(Output::Http(Response::from_json(&report)?.into_http(&ctx)?))
         })
     }
 }
@@ -247,13 +335,41 @@ fn main() -> Result<()> {
         None => directory.join("cache"),
         Some(_) => PathBuf::from(args.next().context("private compiler cache")?),
     };
+    let transfer_bytes = match args.next() {
+        Some(value) => {
+            ensure!(
+                matches!(profile.as_deref(), Some("native" | "kwshm")),
+                "native or shared transfers only"
+            );
+            value.parse::<usize>()?
+        }
+        None => 65553,
+    };
+    ensure!(
+        (1..=1 << 20).contains(&transfer_bytes),
+        "invalid transfer size"
+    );
     ensure!(args.next().is_none(), "unexpected arguments");
+
+    const COMPILER_THREADS: usize = 4;
     let start = std::time::Instant::now();
     let image = match profile.as_deref() {
+        Some("kwshm") if cpus == 1 => {
+            Image::compile_cached(&kernel, &cache)?.with_shared_files()?
+        }
         Some("compute" | "native") if cpus == 1 => Image::compile_cached_compute(&kernel, &cache)?,
         Some("jit") if cpus == 1 => Image::compile_jit(&kernel, 256)?,
+        Some("jit-chained") if cpus == 1 => {
+            Image::compile_jit(&kernel, 256)?.with_jit_chaining()?
+        }
         Some("cached-jit") if cpus == 1 => Image::compile_cached_jit(&kernel, &cache, 256)?,
+        Some("cached-jit-chained") if cpus == 1 => {
+            Image::compile_cached_jit(&kernel, &cache, 256)?.with_jit_chaining()?
+        }
         Some("serial") => Image::compile_cached_serial(&kernel, &cache, cpus)?,
+        Some("parallel") => {
+            Image::compile_cached_parallel(&kernel, &cache, cpus, COMPILER_THREADS)?
+        }
         Some("compact") => Image::compile_cached_compact(&kernel, &cache, cpus)?,
         None | Some("portable") => Image::compile_cached_with_cpus(&kernel, &cache, cpus)?,
         _ => anyhow::bail!("unknown compiler profile"),
@@ -263,7 +379,11 @@ fn main() -> Result<()> {
     let cache_hit = image.cache_hit();
     let rewrite_hit = image.rewrite_cache_hit();
     let image = Arc::new(image);
-    let native_files = profile.as_deref() == Some("native");
+    let mode = match profile.as_deref() {
+        Some("native") => TransferMode::Native,
+        Some("kwshm") => TransferMode::Shared,
+        _ => TransferMode::Adapter,
+    };
     let config = Config::wasmtime(CLASS, image.clone(), Ownership::LocalChecksAndExpiry)?
         .limits(2, 256, Duration::from_secs(300))?
         .checkpoint_key([42; 32]);
@@ -275,12 +395,15 @@ fn main() -> Result<()> {
         .build()?
         .block_on(async {
             let current = progress.clone();
+            let current_image = image.clone();
             let host = Host::start(directory.join("cell"), 1, 300, move || {
                 Arc::new(Comparison {
+                    image: current_image.clone(),
                     runtime: runtime.clone(),
                     adapter: Adapter::new(runtime.clone()),
                     rounds,
-                    native_files,
+                    mode,
+                    transfer_bytes,
                     progress: current.clone(),
                 })
             })
@@ -296,7 +419,11 @@ fn main() -> Result<()> {
     let result = if let Some(profile) = profile {
         let mut report = result;
         report["profile"] = json!(profile);
+        report["transfer_bytes"] = json!(transfer_bytes);
         report["compile_us"] = json!(compile_us);
+        if profile == "parallel" {
+            report["compiler_threads"] = json!(COMPILER_THREADS);
+        }
         report["cache_hit"] = json!(cache_hit);
         report["rewrite_hit"] = json!(rewrite_hit);
         if let Some(stats) = image.guest_jit_stats() {
@@ -305,6 +432,8 @@ fn main() -> Result<()> {
                 "guest JIT: {stats:?}"
             );
             report["jit"] = json!({"installed":stats.installed, "exhausted":stats.exhausted,
+                "rebound":stats.rebound,"binding_limit":stats.binding_limit,
+                "chained":stats.chained, "dispatch_tables":stats.dispatch_tables,
                 "rejected":stats.rejected, "source_bytes":stats.source_bytes,
                 "native_bytes":stats.native_bytes, "peak_vm_bytes":stats.peak_vm_bytes,
                 "compile_ns":stats.compile_ns, "backoffs":stats.backoffs});

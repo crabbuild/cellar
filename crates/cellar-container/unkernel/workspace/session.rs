@@ -133,6 +133,56 @@ impl super::Config {
 }
 
 impl ManagedSession {
+    async fn shared_file(
+        &self,
+        ctx: &Context,
+        file: impl FnOnce() -> Result<wasm::SharedFile>,
+    ) -> Result<Vec<u8>> {
+        let _slot = self.0.slots.try_acquire().context("session handle limit")?;
+        let vm = self.0.run()?.wasm()?;
+        vm.require_shared_files()?;
+        let file = file()?;
+        self.0.checked(ctx, vm.shared_file(file)).await
+    }
+
+    /// Exclusively create a zero-filled Linux /dev/shm file, mode 0600.
+    /// Requires Image::with_shared_files. Supply a single name and a size
+    /// up to 16 MiB. A guest error or interrupted call retires the session.
+    pub async fn create_shared_file(&self, ctx: &Context, name: &str, size: usize) -> Result<()> {
+        self.shared_file(ctx, || wasm::SharedFile::create(name, size))
+            .await?;
+        Ok(())
+    }
+
+    /// Copy an exact range from a named /dev/shm file. Each call reopens
+    /// the file, copies at most 1 MiB, and releases the kernel's page pins.
+    /// Coordinate writers in the guest to avoid reading concurrent changes.
+    pub async fn read_shared_file_at(
+        &self,
+        ctx: &Context,
+        name: &str,
+        offset: usize,
+        len: usize,
+    ) -> Result<Vec<u8>> {
+        self.shared_file(ctx, || wasm::SharedFile::read(name, offset, len))
+            .await
+    }
+
+    /// Replace up to 1 MiB in an existing /dev/shm file without resizing it.
+    /// The guest sees the bytes before commit. Synchronize concurrent access
+    /// in the application. Only a committed session persists these writes.
+    pub async fn write_shared_file_at(
+        &self,
+        ctx: &Context,
+        name: &str,
+        offset: usize,
+        data: &[u8],
+    ) -> Result<()> {
+        self.shared_file(ctx, || wasm::SharedFile::write(name, offset, data))
+            .await?;
+        Ok(())
+    }
+
     /// Write up to 1 MiB in the private guest with mode 0600. The parent
     /// directory must exist. Only commit publishes the session's changes.
     /// A failed or interrupted transfer retires the session.

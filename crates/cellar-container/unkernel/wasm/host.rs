@@ -16,12 +16,6 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use wasmtime::{SharedMemory, Val};
 
-// Even with kwdata mounted, only /data should persist. Keep the root overlay in RAM.
-const ARGS: [&[u8]; 2] = [
-    b"vmlinux\0",
-    b"console=hvc0 rdinit=/init kw.root=initramfs\0",
-];
-
 pub(super) struct Host {
     pub meter: super::Worker,
     pub port: Option<super::super::EthernetPort>,
@@ -72,6 +66,19 @@ fn put_packet(
 }
 
 impl Host {
+    fn boot_args(&self) -> [&'static [u8]; 2] {
+        // Compact SMP guests can park immediately after a command. Let
+        // Linux start its first RCU quiescent-state scan without waiting
+        // a tick for each grace period. Set this only on boot so a restore
+        // preserves the guest's own tuning. Keep the root overlay in RAM.
+        let command: &[u8] = if self.ranks.is_some() {
+            b"console=hvc0 rdinit=/init kw.root=initramfs rcutree.jiffies_till_first_fqs=0\0"
+        } else {
+            b"console=hvc0 rdinit=/init kw.root=initramfs\0"
+        };
+        [b"vmlinux\0", command]
+    }
+
     pub fn new(bus: Bus, stop: CancellationToken, initrd: Arc<[u8]>) -> Self {
         Self {
             bus,
@@ -162,6 +169,14 @@ impl Host {
             self.vsock_pending = true;
             pending |= 1 << 6;
         }
+        if self
+            .bus
+            .shm
+            .as_mut()
+            .is_some_and(|device| device.take_irq())
+        {
+            pending |= 1 << 7;
+        }
         // Only the boot CPU owns the exported host IRQ word. Bit 1
         // reports console input or a character geometry change.
         if self.irq != 0 && self.bus.console.take_irq() {
@@ -227,6 +242,13 @@ impl Host {
         let flags = self.dirty.clone();
         let put = |at, bytes: &[u8]| ram.write(flags.as_ref(), at, bytes);
         match op {
+            // The compute kernel shares its rewrite with optional guest JIT.
+            // With translation disabled every stub takes the interpreter path.
+            "kw_host_jit_compile"
+                if p(0) == 0 && p(1) == 0 && args[3].unwrap_i32() == super::jit_stubs::BIND =>
+            {
+                return Ok(0)
+            }
             "kw_host_jit_caps"
             | "kw_host_jit_free"
             | "wasm_driver_virtio_init"
@@ -249,6 +271,10 @@ impl Host {
                 let saved = (|| {
                     ensure!(status == 0, "kernel refused checkpoint ({status})");
                     ensure!(self.bus.len() == 0, "vsock packets pending");
+                    ensure!(
+                        !self.bus.shm.as_ref().is_some_and(|device| device.busy()),
+                        "shared file request pending"
+                    );
                     Ok(super::Checkpoint {
                         template_charge: None,
                         monotonic: self.now(1),
@@ -300,6 +326,38 @@ impl Host {
             }
             "wasm_driver_console_size" => return Ok(self.bus.console.size() as i32),
             "wasm_driver_vsock_init" => self.bus.init(a(0) as u32, a(1)),
+            "wasm_driver_shm_init" => {
+                return Ok(match &self.bus.shm {
+                    None => -19,
+                    Some(_) if a(0) != super::shm::REQUEST_BYTES => -22,
+                    Some(_) => 0,
+                });
+            }
+            "wasm_driver_shm_request" => {
+                let device = self.bus.shm.as_mut().context("shared files disabled")?;
+                return device.request(ram, flags.as_ref(), p(0), a(1));
+            }
+            "wasm_driver_shm_attach" => {
+                self.bus
+                    .shm
+                    .as_mut()
+                    .context("shared files disabled")?
+                    .attach(ram, a(0) as u32, a(1) as u32, p(3), p(4), a(5))?;
+            }
+            "wasm_driver_shm_detach" => {
+                self.bus
+                    .shm
+                    .as_mut()
+                    .context("shared files disabled")?
+                    .detach(a(0) as u32)?;
+            }
+            "wasm_driver_shm_reply" => {
+                self.bus
+                    .shm
+                    .as_mut()
+                    .context("shared files disabled")?
+                    .reply(ram, flags.as_ref(), a(0) as u32, args[1].unwrap_i32())?;
+            }
             "wasm_driver_vsock_send" => {
                 self.check_cpu()?;
                 ensure!(
@@ -340,15 +398,14 @@ impl Host {
                 }
             }
             "args_sizes_get" => {
-                put(a(0), &2u32.to_le_bytes())?;
-                put(
-                    a(1),
-                    &((ARGS[0].len() + ARGS[1].len()) as u32).to_le_bytes(),
-                )?;
+                let argv = self.boot_args();
+                let size: usize = argv.iter().map(|arg| arg.len()).sum();
+                put(a(0), &(argv.len() as u32).to_le_bytes())?;
+                put(a(1), &(size as u32).to_le_bytes())?;
             }
             "args_get" => {
                 let mut buf = a(1);
-                for (i, arg) in ARGS.iter().enumerate() {
+                for (i, arg) in self.boot_args().iter().enumerate() {
                     put(a(0) + 4 * i, &(buf as u32).to_le_bytes())?;
                     put(buf, arg)?;
                     buf += arg.len();

@@ -233,6 +233,117 @@ fn compute_shares_the_base_but_scans_every_fork_independently() -> Result<()> {
 }
 
 #[test]
+fn compute_recapture_shares_only_equal_pages_with_the_same_budget() -> Result<()> {
+    use crate::unkernel::{governor::test_account, ResourceLimit, RuntimeLimits};
+    let account = test_account(RuntimeLimits::default().checkpoint_memory_mib(1))?;
+    let engine = Engine::new(Config::new().shared_memory(true).wasm_threads(true))?;
+    let memory = || SharedMemory::new(&engine, MemoryType::shared(16, 16)?);
+    let source = memory()?;
+    let original = vec![3; 768 << 10];
+    host::put(&source, 0, &original)?;
+    let mut parent = Tracker::compute();
+    let capture = |tracker: &mut Tracker, ram: &SharedMemory| {
+        tracker.capture(ram, None, 0, 0, Some(account.clone()))
+    };
+    let base = capture(&mut parent, &source)?;
+    let image = base.image.as_ref().unwrap();
+    let child = memory()?;
+    let mut fork = Tracker::compute();
+    // SAFETY: the new child is exclusively owned and has no running CPUs.
+    unsafe {
+        base.restore(&child, 0, None, &mut fork)?;
+    }
+    host::put(&source, PAGE, &[4])?;
+    host::put(&child, PAGE, &[0; PAGE])?;
+    host::put(&child, ZERO.len() - 1, &[5, 6])?;
+    host::put(&child, original.len(), &[7])?;
+    // A full second backing would exceed the account, even for one fork.
+    let changed = capture(&mut parent, &source)?;
+    let saved = capture(&mut fork, &child)?;
+    for (state, ram) in [(&changed, &source), (&saved, &child)] {
+        assert_eq!(state.read_bytes, ram.data_size());
+        assert_eq!(state.reused_bytes, 0);
+        assert_eq!(state.runs[0].1.as_ptr(), image.data.as_ptr());
+        let delta = base.workspace_delta(state)?.unwrap();
+        let mut restored = Vec::new();
+        base.apply(&delta)?.encode(&mut restored)?;
+        assert_eq!(restored, host::read(ram, 0, ram.data_size())?);
+    }
+    // A free page may contain stale bytes. Dropping the free bit makes
+    // the same bytes visible on the following scan without a guest store.
+    let map = child.data_size() - 1;
+    host::put(&child, map, &[1])?;
+    let free = fork.capture(&child, None, map, 1, Some(account.clone()))?;
+    assert_eq!(free.read_bytes, child.data_size() - PAGE);
+    assert!(free.chunks().all(|(at, _)| at != 0));
+    host::put(&child, map, &[0])?;
+    let again = capture(&mut fork, &child)?;
+    assert!(again.chunks().eq(saved.chunks()));
+    // A different governor must pay for its own complete capture.
+    let other = test_account(RuntimeLimits::default().checkpoint_memory_mib(1))?;
+    let mut held = Pages::new(Some(other.clone()));
+    held.grow(512 << 10)?;
+    assert_eq!(
+        fork.capture(&child, None, 0, 0, Some(other))
+            .unwrap_err()
+            .downcast_ref(),
+        Some(&ResourceLimit::CheckpointMemory)
+    );
+    drop((free, again, changed, base));
+    assert_eq!(saved.runs[0].1[0], 3);
+    assert!(Pages::new(Some(account.clone())).grow(1 << 20).is_err());
+    drop(saved);
+    Pages::new(Some(account.clone())).grow(1 << 20)?;
+    // Neither tracker keeps a discarded generation alive.
+    let fresh = capture(&mut fork, &child)?;
+    assert!(fresh.image.is_some());
+    assert_eq!(fresh, Memory::full(&child, &[], 0, None)?);
+    Ok(())
+}
+
+#[test]
+fn compute_rebase_detaches_borrowed_runs_within_one_new_image_budget() -> Result<()> {
+    use crate::unkernel::{governor::test_account, ResourceLimit, RuntimeLimits};
+    let engine = Engine::new(Config::new().shared_memory(true).wasm_threads(true))?;
+    let ram = SharedMemory::new(&engine, MemoryType::shared(16, 16)?)?;
+    let account = test_account(RuntimeLimits::default().checkpoint_memory_mib(1))?;
+    let mut tracker = Tracker::compute();
+    host::put(&ram, 0, &vec![1; 448 << 10])?;
+    let base = tracker.capture(&ram, None, 0, 0, Some(account.clone()))?;
+    host::put(&ram, 128 << 10, &vec![2; 320 << 10])?;
+    let mut next = tracker.capture(&ram, None, 0, 0, Some(account.clone()))?;
+    assert!(base.workspace_delta(&next)?.is_none());
+    assert_eq!(base.runs[0].1.as_ptr(), next.runs[0].1.as_ptr());
+    // There is only space for the first of the two borrowed 64 KiB runs.
+    let mut other = Pages::new(Some(account.clone()));
+    other.grow(160 << 10)?;
+    assert_eq!(
+        next.freeze().unwrap_err().downcast_ref(),
+        Some(&ResourceLimit::CheckpointMemory)
+    );
+    assert_eq!(base.runs[0].1.as_ptr(), next.runs[0].1.as_ptr());
+    drop(other);
+    next.freeze()?;
+    assert_ne!(base.runs[0].1.as_ptr(), next.runs[0].1.as_ptr());
+    assert!(next.image.is_none());
+    assert_eq!(base.runs.last().unwrap().1[0], 1);
+    drop(base);
+    Pages::new(Some(account.clone())).grow(576 << 10)?;
+    let cpu = SharedMemory::new(&engine, MemoryType::shared(16, 16)?)?;
+    // SAFETY: this is a fresh allocation before starting any CPUs.
+    unsafe {
+        next.restore(&cpu, 0, None, &mut Tracker::compute())?;
+    }
+    assert_eq!(
+        host::read(&cpu, 0, cpu.data_size())?,
+        host::read(&ram, 0, ram.data_size())?
+    );
+    drop(next);
+    Pages::new(Some(account)).grow(1 << 20)?;
+    Ok(())
+}
+
+#[test]
 fn untracked_hardware_ram_never_opts_into_private_mappings() -> Result<()> {
     let engine = Engine::new(Config::new().shared_memory(true).wasm_threads(true))?;
     let memory = || SharedMemory::new(&engine, MemoryType::shared(1, 1)?);

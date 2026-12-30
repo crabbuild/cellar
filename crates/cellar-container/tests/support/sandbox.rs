@@ -236,6 +236,10 @@ async fn session_files(provider: &Unkernel, ctx: &Context, restart: bool) -> Res
     let timeout = Duration::from_secs(10);
     if !restart {
         let live = sandbox.session(timeout).await?;
+        ensure!(live
+            .create_shared_file(ctx, "disabled", 4096)
+            .await
+            .is_err());
         ensure!(live.write_file(ctx, "/", b"").await.is_err());
         ensure!(live.write_file(ctx, "/tmp/../bad", b"").await.is_err());
         ensure!(live

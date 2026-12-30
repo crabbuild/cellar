@@ -19,7 +19,10 @@ impl Config {
         ensure!(!scope.is_empty() && self.kwsnap.is_none(), Validation);
         let image = self.runtime.image().context(Validation)?;
         ensure!(
-            image.virtual_cpus() == 1 && image.root_id() == "base" && !image.hardware(),
+            image.virtual_cpus() == 1
+                && image.root_id() == "base"
+                && !image.hardware()
+                && !image.shared_files,
             "KWSNAP1 requires the one-CPU Wasmtime base kernel"
         );
         self.template_exchange = Some(scope);

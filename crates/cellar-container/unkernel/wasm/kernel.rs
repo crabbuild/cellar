@@ -2,7 +2,7 @@
 
 //! Each parked Linux task owns a Wasmtime async call and its own Store.
 //! Each virtual CPU polls one Linux task at a time on its own domain worker.
-use super::{host::Host, jit, vsock::Bus};
+use super::{compiler::CompilerPool, host::Host, jit, vsock::Bus};
 use anyhow::{ensure, Context as _, Result};
 use sha2::{Digest, Sha256};
 use std::{
@@ -60,6 +60,7 @@ pub struct Image {
     rewrite_hit: bool,
     digest: &'static str,
     hardware_checkpoints: bool,
+    pub(in crate::unkernel) shared_files: bool,
     profile: Profile,
     jit: Option<Arc<jit::Settings>>,
 }
@@ -120,7 +121,9 @@ impl Image {
 
     /// Experimental lower-memory task dispatch for the pinned 2–16 CPU
     /// kernel. Replace its fixed indirect table with typed dispatch code.
-    /// Preserves separate task Stores, exact dirty tracking, interruption
+    /// Fresh boots start the first RCU quiescent-state scan without a tick
+    /// delay. Restores preserve guest changes to this setting. The profile
+    /// keeps separate task Stores, exact dirty tracking, interruption
     /// and the Linux checkpoint ABI. Requires a trusted private compiler
     /// cache as for [`Self::compile_cached_serial`].
     pub fn compile_cached_compact(
@@ -143,6 +146,27 @@ impl Image {
     /// the same reduced debug metadata as [`Self::compile_cached_serial`].
     pub fn compile_cached_compute(bytes: &[u8], directory: &std::path::Path) -> Result<Self> {
         Self::load(bytes, Some(directory), 1, Profile::Compute)
+    }
+
+    /// Optimize the kernel using 2–16 temporary compiler threads at host setup.
+    /// One vCPU selects [compute](Self::compile_cached_compute), 2–16 select
+    /// [compact dispatch](Self::compile_cached_compact). In both cases the
+    /// usual private cache is shared with the corresponding serial compiler.
+    /// The threads join before returning, including on a cache hit or error.
+    /// Budget extra peak memory for each concurrent compilation.
+    pub fn compile_cached_parallel(
+        bytes: &[u8],
+        directory: &std::path::Path,
+        cpus: u32,
+        compiler_threads: usize,
+    ) -> Result<Self> {
+        let profile = match cpus {
+            1 => Profile::Compute,
+            2..=16 => Profile::Compact,
+            _ => anyhow::bail!("expected 1 to 16 virtual CPUs"),
+        };
+        let pool = CompilerPool::new(compiler_threads)?;
+        Self::load_with_pool(bytes, Some(directory), cpus, profile, Some(pool))
     }
 
     /// Experimental kwemu acceleration for trusted single-CPU computations.
@@ -175,6 +199,19 @@ impl Image {
         let mut image = Self::load(bytes, directory, 1, Profile::Compute)?;
         image.jit = Some(Arc::new(settings));
         Ok(image)
+    }
+
+    /// Allow experimental tail calls between guest JIT blocks. Each Linux
+    /// task allocates its own dispatch table on demand. This can increase
+    /// compilation costs. Opt in at setup on a single-CPU JIT image only.
+    pub fn with_jit_chaining(mut self) -> Result<Self> {
+        let settings = self
+            .jit
+            .as_mut()
+            .and_then(Arc::get_mut)
+            .context("chaining requires an unused guest JIT image")?;
+        settings.chaining = true;
+        Ok(self)
     }
 
     /// Cumulative block activity across all guests using this image.
@@ -231,6 +268,11 @@ impl Image {
     }
 
     pub(in crate::unkernel) fn bind_backend(&self, binding: &mut Vec<u8>) {
+        // The guest only probes kwshm during boot. A restored driver must
+        // find the same device even when a checkpoint has no open exports.
+        if self.shared_files {
+            binding.extend_from_slice(b"\0kwshm\0");
+        }
         #[cfg(feature = "unkernel-hvf")]
         if self.profile == Profile::Hardware {
             use wasmkernel_lane::contract::{KW_ABI_VERSION, WKCPU_VERSION};
@@ -238,8 +280,15 @@ impl Image {
             binding.extend_from_slice(&KW_ABI_VERSION.to_le_bytes());
             binding.extend_from_slice(&WKCPU_VERSION.to_le_bytes());
         }
-        #[cfg(not(feature = "unkernel-hvf"))]
-        let _ = binding;
+    }
+
+    /// Enable the pinned Linux kwshm driver for named files in /dev/shm.
+    /// Only embedded Wasmtime sessions can access these files. All nodes
+    /// restoring this image must enable the device. Off by default.
+    pub fn with_shared_files(mut self) -> Result<Self> {
+        ensure!(!self.hardware(), "shared files require portable Wasmtime");
+        self.shared_files = true;
+        Ok(self)
     }
 
     /// Compile the digest-pinned set R SMP kernel for one disposable Apple
@@ -317,6 +366,16 @@ impl Image {
         cpus: u32,
         profile: Profile,
     ) -> Result<Self> {
+        Self::load_with_pool(bytes, directory, cpus, profile, None)
+    }
+
+    fn load_with_pool(
+        bytes: &[u8],
+        directory: Option<&std::path::Path>,
+        cpus: u32,
+        profile: Profile,
+        pool: Option<CompilerPool>,
+    ) -> Result<Self> {
         let hardware = !matches!(
             profile,
             Profile::Portable | Profile::Serial | Profile::Compact | Profile::Compute
@@ -349,12 +408,12 @@ impl Image {
             .wasm_threads(true)
             .epoch_interruption(true);
         let compact = profile == Profile::Compact;
-        if compact {
+        if compact || compute {
             config.wasm_tail_call(true);
         }
         if profile == Profile::Serial || compute || compact {
             config
-                .parallel_compilation(false)
+                .parallel_compilation(pool.is_some())
                 .cranelift_opt_level(wasmtime::OptLevel::Speed)
                 // Retain trap frames but omit the rewritten kernel's PC map.
                 .generate_address_map(false);
@@ -400,7 +459,8 @@ impl Image {
                 let key = hex::encode(Sha256::digest(include_bytes!("compact.rs")));
                 path.with_extension(format!("compact-{key}.wasm"))
             } else if compute {
-                path.with_extension("compute.wasm")
+                let key = hex::encode(Sha256::digest(include_bytes!("jit_stubs.rs")));
+                path.with_extension(format!("compute-{key}.wasm"))
             } else {
                 path
             }
@@ -431,7 +491,11 @@ impl Image {
         let ranks = compact
             .then(|| super::compact::Ranks::read(&wasm))
             .transpose()?;
-        let kernel = Module::from_binary(&engine, &wasm)?;
+        let compile = || Module::from_binary(&engine, &wasm);
+        let kernel = match pool {
+            Some(pool) => pool.compile(compile)??,
+            None => compile()?,
+        };
         ensure!(
             !compact || kernel.get_export("__indirect_function_table").is_none(),
             "unexpected compact dispatch table"
@@ -505,6 +569,7 @@ impl Image {
             rewrite_hit,
             digest: expected,
             hardware_checkpoints: false,
+            shared_files: false,
             profile,
             jit: None,
             cache_hit: cache.is_some_and(|c| c.cache_hits() > 0),
@@ -521,6 +586,9 @@ impl Image {
         let bytes = smp.as_deref().unwrap_or(bytes);
         use super::rewrite::{Bodies, Module as Rewrite};
         let mut module = Rewrite::new();
+        let stubs = (marks == Some(super::dirty::Marks::FullScan))
+            .then(|| super::jit_stubs::Plan::read(bytes))
+            .transpose()?;
         let mut exports = ExportSection::new();
         let mut arities = Vec::new();
         let mut params = Vec::new();
@@ -576,6 +644,15 @@ impl Image {
                         data: &bytes[range.start as usize..range.end as usize],
                     });
                 }
+                Payload::GlobalSection(section) if stubs.is_some() => {
+                    let mut globals = wasm_encoder::GlobalSection::new();
+                    RoundtripReencoder.parse_global_section(&mut globals, section)?;
+                    stubs
+                        .as_ref()
+                        .context("missing kwemu plan")?
+                        .append_countdown(&mut globals)?;
+                    module.section(&globals);
+                }
                 Payload::CodeSectionStart { count, size, .. } => {
                     module.start_code(count, size);
                     functions = count;
@@ -586,7 +663,15 @@ impl Image {
                 Payload::CodeSectionEntry(body) => {
                     // The first function initializes the shared memory before
                     // any secondary CPU starts.
-                    if let Some(marks) = marks.filter(|_| !shared_init || module.written() != 0) {
+                    let stub = match &stubs {
+                        Some(plan) => plan.rewrite(module.written(), body.as_bytes())?,
+                        None => None,
+                    };
+                    if let Some(bytes) = stub {
+                        module.raw(&bytes);
+                    } else if let Some(marks) =
+                        marks.filter(|_| !shared_init || module.written() != 0)
+                    {
                         super::dirty::instrument(
                             body,
                             params[module.written() as usize],
@@ -1054,6 +1139,18 @@ pub(super) struct Shared {
 }
 
 impl Shared {
+    #[cfg(test)]
+    pub(super) fn test_task(stop: CancellationToken) -> Self {
+        let (_client, bus) = Bus::new();
+        Self::new(Arc::new(Mutex::new(State {
+            host: Host::new(bus, stop, Arc::from([])),
+            regs: [Val::I64(0); 4],
+            dropped: Vec::new(),
+            prev: 0,
+            switch: None,
+        })))
+    }
+
     /// Check cancellation and the shared CPU meter at both ends of compilation.
     pub(super) fn checked_guest_time_ns(&self) -> wasmtime::Result<u64> {
         let mut state = self.lock().unwrap();

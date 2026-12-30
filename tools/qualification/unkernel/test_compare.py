@@ -9,7 +9,8 @@ import unittest
 from unittest.mock import patch
 
 from tools.qualification.unkernel.compare import (
-    METRICS, paired, relative_to_reference, repeatability, summarize, validate,
+    BASE_KERNEL, JIT_OPERATIONS, METRICS, paired, relative_to_reference, repeatability, shared_files,
+    summarize, validate,
 )
 
 
@@ -28,6 +29,43 @@ class Paired(unittest.TestCase):
     def setUp(self):
         self.data = dict(cellar=measurements(4), optimized=measurements(1),
                          compute=measurements(3), wasmkernel=measurements(2))
+
+    def test_shared_file_pair_uses_the_same_kernel_and_fresh_caches(self):
+        sample = dict(samples=[[3, 8], [7, 6]], profile="kwshm", transfer_bytes=101,
+                      seconds=3, cpu_seconds=2, peak_rss_bytes=2**20)
+        host = dict(sample, cache_hit=False, rewrite_hit=False)
+        with (tempfile.TemporaryDirectory() as root,
+              patch("tools.qualification.unkernel.compare.digest", return_value=BASE_KERNEL),
+              patch("tools.qualification.unkernel.compare.execute",
+                    side_effect=[host, sample, sample, host]) as run):
+            result = shared_files("host", "peer", "kernel", Path(root), 2, 101)
+        args = [call.args[1] for call in run.call_args_list]
+        self.assertEqual([a[0] for a in args], ["host", "peer", "peer", "host"])
+        self.assertEqual(len({a[2] for a in args}), 4)
+        for binary, kernel, path, rounds, cpus, *tail in args:
+            self.assertEqual((kernel, rounds, cpus), ("kernel", "2", "1"))
+            self.assertEqual(tail, ["101", "kwshm"] if binary == "peer" else
+                             ["kwshm", path / "cache", "101"])
+        for data in result["summary"].values():
+            self.assertEqual(data["observations"], 4)
+            self.assertEqual(data["read_us"]["p95"], 8)
+            self.assertEqual(data["write_us"]["p50"], 3)
+            self.assertNotIn("warm_us", data)
+
+    def test_shared_files_reject_invalid_results_and_kernel(self):
+        sample = dict(samples=[[3, 8]], profile="kwshm", transfer_bytes=101,
+                      cache_hit=False, rewrite_hit=False)
+        for bad in [dict(samples=[]), dict(samples=[[1, 2, 3]]), dict(samples=[[True, 2]]),
+                    dict(samples=[[1, 0]]), dict(profile="native"), dict(transfer_bytes=102),
+                    dict(cache_hit=True), dict(rewrite_hit=True)]:
+            with (self.subTest(bad=bad), tempfile.TemporaryDirectory() as root,
+                  patch("tools.qualification.unkernel.compare.digest", return_value=BASE_KERNEL),
+                  patch("tools.qualification.unkernel.compare.execute", return_value=sample | bad),
+                  self.assertRaises(ValueError)):
+                shared_files("host", "peer", "kernel", Path(root), 1, 101)
+        with (patch("tools.qualification.unkernel.compare.digest", return_value="wrong"),
+              self.assertRaisesRegex(ValueError, "kernel")):
+            shared_files("host", "peer", "kernel", Path("work"), 1, 101)
 
     def test_direction_and_percentiles(self):
         self.data["optimized"]["warm_us"]["p95"] *= 3
@@ -79,25 +117,75 @@ class Paired(unittest.TestCase):
 
     def test_extended_comparison_requires_real_guest_compilation(self):
         with patch("tools.qualification.unkernel.compare.measure") as run:
-            expected = ["portable", None, "serial", "compute", "native", "jit"]
+            expected = ["portable", None, "serial", "compute", "native", "jit", "jit-chained", "parallel"]
             paired("host", "kernel", ("peer", "set"), Path("test"), 20, 1, extended=True)
             self.assertEqual([c.args[-1] for c in run.call_args_list], expected + expected[::-1])
             with self.assertRaisesRegex(ValueError, "one vCPU"):
                 paired("host", "kernel", ("peer", "set"), Path("test"), 20, 2, extended=True)
-        data = dict(profile="jit", compile_us=1, cache_hit=False, rewrite_hit=False,
+        data = dict(profile="jit", transfer_bytes=65553, compile_us=1, cache_hit=False, rewrite_hit=False,
                     samples=[[1] * len(METRICS)], publications=publications())
-        stats = dict(installed=1, rejected=0, exhausted=2, source_bytes=2048,
-                     native_bytes=16384, peak_vm_bytes=16384, compile_ns=10000, backoffs=1)
-        for profile, hit in [("jit", False), ("cached-jit", False), ("cached-jit", True)]:
-            report = dict(data, profile=profile, cache_hit=hit, rewrite_hit=hit)
+        for profile, hit in [("jit", False), ("cached-jit", False), ("cached-jit", True),
+                             ("jit-chained", False), ("cached-jit-chained", False), ("cached-jit-chained", True)]:
+            links = int(profile.endswith("-chained"))
+            stats = dict(installed=1, rebound=0, binding_limit=0, chained=links, dispatch_tables=links,
+                         rejected=0, exhausted=2,
+                         source_bytes=2048, native_bytes=16384, peak_vm_bytes=16384, compile_ns=10000, backoffs=1)
+            activity = {k: [[0, 0, 0]] for k in JIT_OPERATIONS}
+            report = dict(data, profile=profile, cache_hit=hit, rewrite_hit=hit, jit_activity=activity)
             validate(dict(report, jit=stats), 1, profile, hit)
+            for invalid in (None, {}, dict(activity, shell=[]), dict(activity, shell=[[1, 2]]),
+                            dict(activity, shell=[[True, 0, 0]]), dict(activity, uname=[[0, -1, 0]]),
+                            dict(activity, shell=[[1, 0, 9000]], file=[[0, 0, 1001]])):
+                with self.assertRaisesRegex(ValueError, "guest JIT"):
+                    validate(dict(report, jit=stats, jit_activity=invalid), 1, profile, hit)
+            long_run = dict(report, samples=report["samples"] * 20, publications=report["publications"] * 20,
+                            jit_activity={k: v * 20 for k, v in activity.items()})
+            reused = dict(stats, rebound=3, dispatch_tables=4 * links)
+            with self.assertRaisesRegex(ValueError, "guest JIT"):
+                validate(dict(long_run, jit=reused), 20, profile, hit)
+            long_run["jit_activity"]["shell"][0] = [1, 3, 10000]
+            with self.assertRaisesRegex(ValueError, "guest JIT"):
+                validate(dict(long_run, jit=stats), 20, profile, hit)
+            validate(dict(long_run, jit=reused), 20, profile, hit)
+            sample = dict(long_run, peak_rss_bytes=1, seconds=1, cpu_seconds=1)
+            by_op = summarize([sample, sample])["jit_activity"]
+            self.assertEqual(by_op["shell"], dict(installed=2, rebound=6, compile_ns=20000, rounds_compiling=2))
+            self.assertEqual(by_op["uname"], dict(installed=0, rebound=0, compile_ns=0, rounds_compiling=0))
             for bad in (None, dict(stats, rejected=1), dict(stats, installed=0),
+                        dict(stats, rebound=True), dict(stats, rebound=-1), dict(stats, binding_limit=1),
+                        dict(reused, dispatch_tables=5), dict(reused, chained=2),
+                        {k: v for k, v in stats.items() if k != "rebound"},
+                        {k: v for k, v in stats.items() if k != "binding_limit"},
+                        dict(stats, chained=1-links), dict(stats, chained=2), dict(stats, chained=True),
+                        dict(stats, dispatch_tables=1-links), dict(stats, dispatch_tables=2),
+                        {k: v for k, v in stats.items() if k != "chained"},
+                        {k: v for k, v in stats.items() if k != "dispatch_tables"},
                         dict(stats, exhausted=-1), dict(stats, source_bytes=True),
                         dict(stats, compile_ns=0), dict(stats, backoffs=2),
                         dict(stats, native_bytes=1), dict(stats, peak_vm_bytes=0),
                         dict(stats, native_bytes=1 << 26, peak_vm_bytes=(16 << 20) + 1)):
                 with self.assertRaisesRegex(ValueError, "guest JIT"):
                     validate(dict(report, jit=bad), 1, profile, hit)
+
+    def test_jit_counters_cannot_leak_into_control_profiles(self):
+        data = dict(profile="compute", transfer_bytes=65553, compile_us=1, cache_hit=True,
+                    rewrite_hit=True, samples=[[1] * len(METRICS)], publications=publications())
+        validate(data, 1, "compute", True)
+        for field in ("jit", "jit_activity"):
+            with self.assertRaisesRegex(ValueError, "unexpected guest JIT"):
+                validate(dict(data, **{field: {}}), 1, "compute", True)
+
+    def test_parallel_compiler_cannot_report_a_serial_control(self):
+        data = dict(profile="parallel", transfer_bytes=65553, compile_us=1, compiler_threads=4,
+                    samples=[[1] * len(METRICS)], publications=publications())
+        for hit in (False, True):
+            run = dict(data, cache_hit=hit, rewrite_hit=hit)
+            validate(run, 1, "parallel", hit)
+            for threads in (None, True, 1, 4.0, 16):
+                with self.assertRaisesRegex(ValueError, "compiler threads"):
+                    validate(dict(run, compiler_threads=threads), 1, "parallel", hit)
+            with self.assertRaisesRegex(ValueError, "compiler threads"):
+                validate(dict(run, profile="compute"), 1, "compute", hit)
 
     def test_short_smoke_cannot_pass_reference_gate(self):
         def single(n):
@@ -124,7 +212,7 @@ class Paired(unittest.TestCase):
                 partial.unlink()
 
     def test_cold_profile_provenance_and_sample_integrity(self):
-        data = dict(profile="compute", cache_hit=False, rewrite_hit=False,
+        data = dict(profile="compute", transfer_bytes=65553, cache_hit=False, rewrite_hit=False,
                     compile_us=12, samples=[[1] * len(METRICS)], publications=publications())
         self.assertEqual(validate(data, 1, "compute", False), data)
         for changes in (dict(profile="serial"), dict(cache_hit=True), dict(rewrite_hit=True),
@@ -137,10 +225,38 @@ class Paired(unittest.TestCase):
                 validate({**data, **changes}, 1, "compute", False)
         with self.assertRaises(ValueError):
             validate(data, 1, "compute", True)
-        self.assertEqual(validate(data["samples"], 1, None, False)["samples"], data["samples"])
+        peer = dict(transfer_bytes=65553, samples=data["samples"])
+        self.assertEqual(validate(peer, 1, None, False)["samples"], data["samples"])
+
+    def test_native_pair_alternates_matching_payloads_and_checks_each_driver(self):
+        size = 1 << 20
+        args = ("host", "kernel", ("peer", "set"), Path("work"), 20)
+        with patch("tools.qualification.unkernel.compare.measure") as run:
+            paired(*args, 1, native_transfer_bytes=size)
+            self.assertEqual([c.args[0] for c in run.call_args_list], ["host", "peer", "peer", "host"])
+            self.assertEqual([c.args[-1] for c in run.call_args_list], ["native", None, None, "native"])
+            self.assertEqual([c.kwargs["transfer_bytes"] for c in run.call_args_list], [size] * 4)
+            run.reset_mock()
+            for n, cpus, extended in [(0, 1, False), (True, 1, False), (size + 1, 1, False),
+                                      (size, 2, False), (size, 1, True)]:
+                with self.assertRaisesRegex(ValueError, "native pair"):
+                    paired(*args, cpus, extended=extended, native_transfer_bytes=n)
+            run.assert_not_called()
+        for profile in ("native", None):
+            data = dict(samples=[[1] * len(METRICS)])
+            if profile:
+                data.update(profile=profile, cache_hit=False, rewrite_hit=False,
+                            compile_us=1, publications=publications())
+            with self.assertRaisesRegex(ValueError, "transfer size"):
+                validate(data, 1, profile, False, size)
+            for bad in (65553, True, float(size)):
+                with self.assertRaisesRegex(ValueError, "transfer size"):
+                    validate(dict(data, transfer_bytes=bad), 1, profile, False, size)
+            result = validate(dict(data, transfer_bytes=size), 1, profile, False, size)
+            self.assertEqual(result["transfer_bytes"], size)
 
     def test_workspace_phases_explain_each_acknowledged_write(self):
-        data = dict(profile="compact", cache_hit=True, rewrite_hit=True, compile_us=2,
+        data = dict(profile="compact", transfer_bytes=65553, cache_hit=True, rewrite_hit=True, compile_us=2,
                     samples=[[1] * len(METRICS)], publications=publications(),
                     seconds=1, peak_rss_bytes=1, cpu_seconds=1)
         valid = validate(data, 1, "compact", True)
