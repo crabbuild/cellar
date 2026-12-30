@@ -2,11 +2,14 @@
 
 import contextlib
 import io
+import os
+from pathlib import Path
 import subprocess
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import discovery_scale as scale
+import store_probe
 
 
 def results(names):
@@ -15,6 +18,56 @@ def results(names):
 
 
 class DiscoveryScaleTests(unittest.TestCase):
+    def test_store_clock_requires_the_whole_offset_interval_inside_the_budget(self):
+        context = "colima-cellule-multi-raft-test"
+        with patch("time.time_ns", side_effect=[10**9, 1_200_000_000] * 3), \
+                patch("subprocess.check_output", return_value=b"600000000"), \
+                self.assertRaisesRegex(ValueError, "500 ms"):
+            scale.check_store_clock(context)
+        with patch("time.time_ns", side_effect=[10**9, 1_200_000_000] * 2), \
+                patch("subprocess.check_output", side_effect=[b"1600000000", b"1100000000"]) as ssh:
+            scale.check_store_clock(context)
+            self.assertEqual(ssh.call_count, 2)
+            self.assertEqual(ssh.call_args.args[0][3], "cellule-multi-raft-test")
+
+    def test_private_comparison_uses_only_the_owned_versioned_bucket(self):
+        backend = Path("private")
+        record = dict(context="colima-cellule-multi-raft", endpoint="http://127.0.0.1:9000",
+                      owner="cellule-multi-raft-0000000000000000")
+        keys = dict(RUSTFS_ACCESS_KEY="access", RUSTFS_SECRET_KEY="secret")
+        with patch.dict(os.environ, AWS_SESSION_TOKEN="ambient", CELLULE_CELL_GROUPS_RUSTFS_CONTROL="foreign"), \
+                patch("cell_groups.backend", return_value=(record, keys)), \
+                patch("discovery_scale.check_store_clock"), patch("store_probe.probe") as probe:
+            first, _ = scale.heartbeat_environment(backend)
+            second, _ = scale.heartbeat_environment(backend)
+            self.assertNotIn("AWS_SESSION_TOKEN", first)
+            self.assertNotIn("CELLULE_CELL_GROUPS_RUSTFS_CONTROL", first)
+            self.assertNotEqual(first["CELLULE_CELL_GROUPS_RUSTFS_BUCKET"],
+                                second["CELLULE_CELL_GROUPS_RUSTFS_BUCKET"])
+            probe.assert_called_with(record["endpoint"], second["CELLULE_CELL_GROUPS_RUSTFS_BUCKET"],
+                                     "access", "secret", versioned=True)
+            probe.side_effect = RuntimeError("historical read failed")
+            with patch("subprocess.run") as run, self.assertRaisesRegex(RuntimeError, "historical read"):
+                scale.hybrid(backend)
+            run.assert_not_called()
+
+    def test_versioned_probe_requires_the_original_bytes_and_version(self):
+        def reply(status=200, body=b"", etag=None, version=None):
+            response = MagicMock(status=status, headers={"ETag": etag, "x-amz-version-id": version})
+            response.read.return_value = body
+            return response
+
+        for version, body, valid in (("v+/1", b"first", True), ("v2", b"first", False),
+                                     ("v+/1", b"second", False)):
+            replies = [reply(), reply(), reply(etag="a", version="v+/1"), reply(body=b"first"),
+                       reply(412), reply(etag="b", version="v2"), reply(412), reply(body=b"second"),
+                       reply(body=body, etag="a", version=version)]
+            with self.subTest(version=version, body=body), \
+                    patch("urllib.request.urlopen", side_effect=replies) as request, \
+                    contextlib.nullcontext() if valid else self.assertRaises(RuntimeError):
+                store_probe.probe("http://127.0.0.1:9000", "bucket", "access", "secret", versioned=True)
+                self.assertTrue(request.call_args.args[0].full_url.endswith("?versionId=v%2B%2F1"))
+
     def test_hybrid_requires_both_profiles_and_normalizes_by_duration(self):
         sample = "verified heartbeat sample owners=996 batch={} elapsed_ms={} puts={} gets=3000 historical_gets=0"
         direct = sample.format("false", 10_000, 2000)

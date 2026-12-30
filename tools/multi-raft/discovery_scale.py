@@ -1,13 +1,28 @@
 #!/usr/bin/env python3
 # Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-"""Run the local discovery, placement and managed quorum checks in sequence."""
+"""Run the local discovery, placement and managed quorum checks in sequence.
+
+For --hybrid-rustfs use the optimized workflow profile and a dedicated host.
+With --backend, provide a running local.py backend. The runner allocates a
+fresh versioned bucket and checks guest clock offset before and after the run.
+Keep host and guest clocks within 500 ms throughout. Without --backend supply
+the explicit loopback RustFS fixture environment and a fresh versioned prefix.
+
+Only availability uses RustFS. Allow roughly 200 conditional PUTs/s plus
+read-backs for the individual control. Check latency and retries if registration
+stalls. Both profiles must complete repair and withdrawal. Compare adapter PUTs/s
+over at least ten seconds each. Require at least a 90% reduction with batching.
+"""
 
 import argparse
+import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import sys
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
 PLACEMENT = ("balance_thousand_nodes_and_verify_each_single_loss",)
@@ -46,6 +61,7 @@ LIBRARY = (
     "raft::discovery::listener::tests::renewal_backoff_polls_trust_and_rejects_revocation_before_the_next_write",
     "raft::fleet_catalog::service_batches::tests::writer_identity_and_epoch_fence_predecessors",
     "raft::fleet_catalog::service_batches::tests::shard_placement_is_bounded_and_renewals_align",
+    "raft::discovery::quorum_tests::service_fleet::heartbeat_sample_requires_the_current_version_of_each_written_key",
     "raft::fleet_catalog::service_batches::tests::signed_pulses_bind_the_precise_publication_and_predecessor",
     "raft::discovery::service_owner_tests::convergence_waits_for_the_last_boot_revision_even_in_reverse_order",
     "raft::discovery::service_owner_tests::staged_reservations_size_probes_without_publishing_members",
@@ -212,22 +228,62 @@ def verify_heartbeat_rates(output):
     return rates
 
 
-def hybrid():
+def check_store_clock(context):
+    """Bracket the guest clock with host samples without changing either clock."""
+    profile = context.removeprefix("colima-")
+    for _ in range(3):
+        start = time.time_ns()
+        guest = int(subprocess.check_output(
+            ["colima", "ssh", "-p", profile, "--", "date", "+%s%N"], timeout=10))
+        end = time.time_ns()
+        if start <= end and end - 500_000_000 <= guest <= start + 500_000_000:
+            return
+    raise ValueError("Cannot establish RustFS guest clock offset within 500 ms. "
+                     "Check host and VM clock synchronization and SSH latency.")
+
+
+def heartbeat_environment(root):
+    """Use only the verified private loopback store and a fresh bucket."""
+    from cell_groups import backend
+    from store_probe import probe
+
+    record, credentials = backend(root)
+    check_store_clock(record["context"])
+    bucket = record["owner"] + "-hb-" + secrets.token_hex(8)
+    access = credentials["RUSTFS_ACCESS_KEY"]
+    secret = credentials["RUSTFS_SECRET_KEY"]
+    probe(record["endpoint"], bucket, access, secret, versioned=True)
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("AWS_", "CELLULE_CELL_GROUPS_RUSTFS_"))}
+    env.update(AWS_ACCESS_KEY_ID=access, AWS_SECRET_ACCESS_KEY=secret,
+               AWS_EC2_METADATA_DISABLED="true",
+               CELLULE_CELL_GROUPS_RUSTFS_ENDPOINT=record["endpoint"],
+               CELLULE_CELL_GROUPS_RUSTFS_BUCKET=bucket,
+               CELLULE_CELL_GROUPS_RUSTFS_PREFIX="comparison")
+    return env, record["context"]
+
+
+def hybrid(backend=None):
     # Keep libtest output separate from traffic counters. The Rust fixture
     # requires explicit loopback credentials and never falls back to memory.
     argv = ["cargo", "test", "--locked", "-p", "cellule", "--lib", "--",
             "--exact", "--test-threads=1", "--color=never", "--format=pretty",
             "--ignored", "--nocapture", *HYBRID]
-    result = subprocess.run(argv, cwd=ROOT, capture_output=True, text=True)
+    env, context = heartbeat_environment(backend.resolve()) if backend else (None, None)
+    result = subprocess.run(argv, cwd=ROOT, capture_output=True, text=True, env=env)
     print(result.stderr, file=sys.stderr)
     print(result.stdout)
     result.check_returncode()
     verify(result.stdout, HYBRID)
+    if context:
+        check_store_clock(context)
     print("Measured heartbeat PUTs per second", verify_heartbeat_rates(result.stderr))
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--backend", type=Path,
+                        help="use a private local.py backend for --hybrid-rustfs")
     parser.add_argument("--reservations", action="store_true",
                         help="also verify 10,000 reservations and 10,000 service publications without listeners")
     parser.add_argument("--quorum-loopback", action="store_true",
@@ -242,7 +298,9 @@ def main():
     if args.hybrid_rustfs:
         if args.loopback or args.quorum_loopback or args.reservations or args.extended_loopback:
             parser.error("--hybrid-rustfs runs separately")
-        return hybrid()
+        return hybrid(args.backend)
+    if args.backend:
+        parser.error("--backend requires --hybrid-rustfs")
     library = ("cellule", "--lib")
     run(("cellule-logic", "--test", "raft_fleet_topology"), PLACEMENT)
     run(("cellule-logic", "--lib"), AVAILABILITY)

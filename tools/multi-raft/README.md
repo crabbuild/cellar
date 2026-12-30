@@ -25,6 +25,7 @@ independent hosts, zones or cloud S3.
 
 | Question | Tool | Runs as |
 | --- | --- | --- |
+| Can batching cut heartbeat PUTs by at least 90% over 996 services and four managed hosts? | [`discovery_scale.py --hybrid-rustfs --backend "$backend"`](discovery_scale.py) | Optimized loopback trials, fresh versioned bucket for availability only |
 | Does one behavior of a shared group hold against a real store? | [`cell_groups.py`](#run-the-fixed-case-sets) | One native test process |
 | Does a managed daemon survive lost leaders and a store outage? | [`daemon.py`](#test-the-managed-daemon) | Three or four containers |
 | Does a public primitive survive retries, lost leaders and moves? | [`primitive_runner.py`](#test-the-public-primitives) | Three to six containers |

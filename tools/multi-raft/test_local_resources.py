@@ -2,6 +2,7 @@
 
 """Explicit small-voter profiles retain a bounded VM and object-store reserve."""
 
+import io
 import json
 import unittest
 from pathlib import Path
@@ -27,6 +28,7 @@ class LocalResourceTests(unittest.TestCase):
         endpoint = "http://127.0.0.1:9001"
         ready = MagicMock()
         ready.__enter__.return_value.status = 200
+        unavailable = io.BytesIO(b"storage initializing")
         attempted = []
         with TemporaryDirectory() as directory:
             output = Path(directory) / "rustfs"
@@ -36,7 +38,7 @@ class LocalResourceTests(unittest.TestCase):
                 self.assertEqual(json.loads(record.read_text())["phase"], "preparing-backend")
                 attempted.append(url)
                 if url.endswith("/health/ready") and len(attempted) == 1:
-                    raise HTTPError(url, 503, "storage initializing", {}, None)
+                    raise HTTPError(url, 503, "storage initializing", {}, unavailable)
                 return ready
 
             args = SimpleNamespace(profile="cellule-multi-raft", nodes=3, node_memory_gib=2,
@@ -49,6 +51,7 @@ class LocalResourceTests(unittest.TestCase):
                   patch("time.sleep"), patch("builtins.print")):
                 prepare(args)
             self.assertEqual(attempted, [endpoint + "/health/ready"] * 2)
+            self.assertTrue(unavailable.closed)
             self.assertEqual(json.loads(record.read_text())["phase"], "backend-ready")
 
 

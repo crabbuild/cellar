@@ -31,8 +31,9 @@ def wait_store_ready(endpoint):
         time.sleep(0.5)
 
 
-def probe(endpoint, bucket, access, secret):
-    def request(method, path, body=b"", conditions=None):
+def probe(endpoint, bucket, access, secret, *, versioned=False):
+    """Use a fresh private bucket. Optionally require historical reads after CAS."""
+    def request(method, path, body=b"", conditions=None, *, query=""):
         timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         date = timestamp[:8]
         digest = hashlib.sha256(body).hexdigest()
@@ -44,7 +45,7 @@ def probe(endpoint, bucket, access, secret):
         names = sorted(headers)
         signed = ";".join(names)
         canonical_headers = "".join(name + ":" + headers[name] + "\n" for name in names)
-        canonical = f"{method}\n{path}\n\n{canonical_headers}\n{signed}\n{digest}"
+        canonical = f"{method}\n{path}\n{query}\n{canonical_headers}\n{signed}\n{digest}"
         scope = date + "/us-east-1/s3/aws4_request"
         message = f"AWS4-HMAC-SHA256\n{timestamp}\n{scope}\n{hashlib.sha256(canonical.encode()).hexdigest()}"
         key = ("AWS4" + secret).encode()
@@ -55,33 +56,48 @@ def probe(endpoint, bucket, access, secret):
             f"AWS4-HMAC-SHA256 Credential={access}/{scope}, "
             f"SignedHeaders={signed}, Signature={signature}"
         )
-        query = urllib.request.Request(endpoint + path, data=body, method=method, headers=headers)
+        url = endpoint + path + ("?" + query if query else "")
+        req = urllib.request.Request(url, data=body, method=method, headers=headers)
         try:
-            response = urllib.request.urlopen(query, timeout=10)
+            response = urllib.request.urlopen(req, timeout=10)
         except urllib.error.HTTPError as error:
             response = error
         with response:
-            return response.status, response.headers.get("ETag"), response.read(4096)
+            return response.status, response.headers, response.read(4096)
 
     observations = []
 
     def expect(name, expected, response, body=None):
-        status, etag, actual = response
+        status, headers, actual = response
         observations.append({"operation": name, "status": status})
         if status != expected or (body is not None and actual != body):
             raise RuntimeError(f"S3 probe {name} failed: expected HTTP {expected}, observed {status}")
-        return etag
+        return headers
 
     expect("create-bucket", 200, request("PUT", "/" + bucket))
+    if versioned:
+        xml = (b'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+               b'<Status>Enabled</Status></VersioningConfiguration>')
+        expect("enable-versioning", 200, request("PUT", "/" + bucket, xml, query="versioning="))
     path = "/" + bucket + "/conditional-probe"
-    first = expect("create-only", 200, request("PUT", path, b"first", {"if-none-match": "*"}))
+    created = expect("create-only", 200, request("PUT", path, b"first", {"if-none-match": "*"}))
+    first = created.get("ETag")
     if not first:
         raise RuntimeError("S3 did not return the initial ETag")
     expect("get-matching", 200, request("GET", path, conditions={"if-match": first}), b"first")
     expect("refuse-overwrite", 412, request("PUT", path, b"wrong", {"if-none-match": "*"}))
-    second = expect("compare-and-swap", 200, request("PUT", path, b"second", {"if-match": first}))
+    replaced = expect("compare-and-swap", 200, request("PUT", path, b"second", {"if-match": first}))
+    second = replaced.get("ETag")
     if not second or second == first:
         raise RuntimeError("S3 did not return a changed ETag")
     expect("refuse-stale-cas", 412, request("PUT", path, b"wrong", {"if-match": first}))
     expect("read-after-cas", 200, request("GET", path, conditions={"if-match": second}), b"second")
+    if versioned:
+        before, after = (headers.get("x-amz-version-id") for headers in (created, replaced))
+        if not before or not after or "null" in (before, after) or before == after:
+            raise RuntimeError("S3 probe requires distinct object versions")
+        query = "versionId=" + urllib.parse.quote(before, safe="")
+        historical = expect("read-original", 200, request("GET", path, query=query), b"first")
+        if historical.get("x-amz-version-id") != before or historical.get("ETag") != first:
+            raise RuntimeError("S3 probe returned the wrong historical version")
     return observations
