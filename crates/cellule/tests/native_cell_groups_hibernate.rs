@@ -1038,6 +1038,40 @@ async fn exercise_park_admission(
             && held.request_id == selection.request_id
             && held.expected_revision == selection.expected_revision
     );
+    // The pending park holds the disruption slot, so no topology operation can
+    // start, and the refusal names the operation that holds it.
+    let status = control.status(TIMEOUT).await?;
+    let mut keep = cluster
+        .fixtures
+        .iter()
+        .map(|fixture| hex::encode(fixture.spec.node.bytes()))
+        .collect::<Vec<_>>();
+    keep.push(hex::encode([224; 16]));
+    let blocked = control
+        .begin(
+            "operator",
+            cellule::fleet::management::RaftFleetBegin {
+                catalog_id: status.catalog_id,
+                operation_id: hex::encode([223; 16]),
+                expected_revision: status.observed_revision,
+                keep,
+                policy: cellule::raft::hosting::FleetTopologyPolicy {
+                    revision: 1,
+                    distinct_zones: false,
+                    distinct_regions: false,
+                    max_work: 1_000,
+                },
+            },
+            TIMEOUT,
+        )
+        .await
+        .err()
+        .context("a topology operation began over a park")?;
+    ensure!(
+        blocked.code == cellule::fleet::management::RaftFleetFailureCode::Blocked
+            && blocked.message.contains(&selection.operation_id),
+        "{blocked:?}"
+    );
     let handle = cluster.hosts[leader_index].cell(seed.cells[0].clone())?;
     let committed = handle
         .command(
