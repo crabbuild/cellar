@@ -74,11 +74,29 @@ impl RaftFleetFailure {
             message: "Managed Raft operator access is not configured for this fleet.".into(),
         }
     }
+
+    /// The same failure for a request that had already written something: it
+    /// cannot say that nothing was submitted.
+    pub(super) fn after_write(self) -> Self {
+        Self {
+            outcome: RaftFleetOutcome::Unknown,
+            ..self
+        }
+    }
 }
 
 impl From<FleetCatalogError> for RaftFleetFailure {
     fn from(error: FleetCatalogError) -> Self {
         use RaftFleetFailureCode as C;
+        // Name the holder of the slot, so that the caller can look it up.
+        let holder = match &error {
+            FleetCatalogError::DisruptionInProgress { operation } => Some(format!(
+                "Fleet operation {} holds the disruption slot. Finish or cancel it, or wake the group that it parks.",
+                hex::encode(operation)
+            )),
+            _ => None,
+        };
+        let refused = matches!(error, FleetCatalogError::Refused(_));
         let (code, message) = match error {
             FleetCatalogError::Invalid(reason) => (C::InvalidInput, reason),
             FleetCatalogError::Conflict => (
@@ -89,6 +107,7 @@ impl From<FleetCatalogError> for RaftFleetFailure {
                 C::PayloadConflict,
                 "The request ID already has a different canonical payload.",
             ),
+            FleetCatalogError::Refused(reason) => (C::Conflict, reason),
             FleetCatalogError::InventoryIncomplete => (
                 C::Blocked,
                 "The complete managed namespace inventory is required.",
@@ -124,11 +143,16 @@ impl From<FleetCatalogError> for RaftFleetFailure {
             ),
         };
         // A failed backend call is not a negative admission certificate. In
-        // particular an older identical request may still be in flight.
+        // particular an older identical request may still be in flight. A
+        // refusal that was found before any write is one.
         Self {
             code,
-            outcome: RaftFleetOutcome::Unknown,
-            message: message.into(),
+            outcome: if refused {
+                RaftFleetOutcome::NotSubmitted
+            } else {
+                RaftFleetOutcome::Unknown
+            },
+            message: holder.unwrap_or_else(|| message.into()),
         }
     }
 }
@@ -140,3 +164,32 @@ impl std::fmt::Display for RaftFleetFailure {
 }
 
 impl std::error::Error for RaftFleetFailure {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_refusal_found_before_any_write_is_not_submitted() {
+        let refused = RaftFleetFailure::from(FleetCatalogError::Refused("Taken."));
+        assert_eq!(refused.code, RaftFleetFailureCode::Conflict);
+        assert_eq!(refused.outcome, RaftFleetOutcome::NotSubmitted);
+        assert_eq!(refused.message, "Taken.");
+        // A stale revision may answer a retry of a request that is in flight.
+        let stale = RaftFleetFailure::from(FleetCatalogError::Conflict);
+        assert_eq!(stale.outcome, RaftFleetOutcome::Unknown);
+    }
+
+    #[test]
+    fn a_blocked_change_names_the_operation_that_holds_the_slot() {
+        let failure = RaftFleetFailure::from(FleetCatalogError::DisruptionInProgress {
+            operation: [0x22; 16],
+        });
+        assert_eq!(failure.code, RaftFleetFailureCode::Blocked);
+        assert!(
+            failure.message.contains(&"22".repeat(16)),
+            "{}",
+            failure.message
+        );
+    }
+}

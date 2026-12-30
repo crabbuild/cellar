@@ -22,8 +22,10 @@ export function targetPath(fleet: string, operation: Operation) {
     ["", "fleets", fleet, ...parts].map(encodeURIComponent).join("/")
   const cell = /^cell\/(.+)@\d+ on node\/.+$/.exec(target)
   if (cell) return page("cells", cell[1])
-  const raftNode = /^raft\/nodes\/.+$/.test(target)
-  if (raftNode) return page("raft", "nodes")
+  // The page of the node, and not only the list that it is in.
+  const raftNode = /^raft\/nodes\/([^/]+)/.exec(target)
+  if (raftNode)
+    return `${page("raft", "nodes")}?node=${encodeURIComponent(raftNode[1])}`
   if (/^raft[-/]/.test(target) || action.startsWith("raft"))
     return page("raft", "operations")
   const node = /^node\/([^@]+)@.+$/.exec(target)

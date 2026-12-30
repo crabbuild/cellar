@@ -1093,33 +1093,53 @@ async fn event_lifecycle_requires_both_operate_and_data_write() {
 }
 
 #[test]
-fn raft_node_accepted_audit_cannot_be_downgraded_by_late_failure() {
+fn a_recorded_raft_change_cannot_be_downgraded_by_a_late_failure() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("audit.sqlite");
-    for (index, action) in [
-        "raft_node_register",
-        "raft_node_qualify",
-        "raft_node_activate",
-        "raft_node_evacuate",
-        "raft_node_prepare_removal",
-        "raft_node_stop",
-        "raft_node_remove",
-        "raft_node_cancel",
+    // Every action that a Raft route records, with what a success writes.
+    for (index, (action, success)) in [
+        ("raft_topology", "accepted"),
+        ("raft_topology_cancel", "accepted"),
+        ("raft_node_register", "accepted"),
+        ("raft_node_qualify", "accepted"),
+        ("raft_node_activate", "accepted"),
+        ("raft_node_evacuate", "verifying"),
+        ("raft_node_prepare_removal", "accepted"),
+        ("raft_node_stop", "accepted"),
+        ("raft_node_remove", "accepted"),
+        ("raft_node_cancel", "accepted"),
+        ("raft_maintenance_prepare", "accepted"),
+        ("raft_maintenance_stop", "accepted"),
+        ("raft_maintenance_return", "accepted"),
+        ("raft_maintenance_resume", "accepted"),
+        ("raft_maintenance_cancel", "accepted"),
+        ("raft_first_group_reserve", "accepted"),
+        ("raft_first_group_publish", "accepted"),
+        ("raft_first_group_archive", "accepted"),
+        ("raft_group_park", "accepted"),
+        ("raft_group_park", "superseded"),
+        ("raft_group_wake", "accepted"),
+        ("raft_transition_admit", "admitted"),
+        ("raft_transition_prepare", "prepared"),
+        ("raft_transition_authorize_seal", "seal_authorized"),
+        ("raft_transition_seal_source", "accepted"),
+        ("raft_transition_retire_source", "accepted"),
+        ("raft_transition_capture_source", "source_captured"),
+        ("raft_transition_setup_child", "accepted"),
+        ("raft_transition_verify_archive", "archive_verified"),
+        ("raft_transition_verify_child_archives", "archive_verified"),
+        ("raft_transition_publish", "published"),
+        ("raft_transition_activate", "applied"),
+        ("raft_transition_resume", "completed"),
+        ("raft_transition_cancel", "accepted"),
     ]
     .into_iter()
     .enumerate()
     {
         let store = AuditStore::open(&path).unwrap();
-        let id = format!("node-{index}");
+        let id = format!("raft-{index}");
         store
-            .begin(
-                &id,
-                "alpha",
-                "deployer",
-                "raft/nodes/test",
-                action,
-                "fingerprint",
-            )
+            .begin(&id, "alpha", "deployer", "raft/test", action, "fingerprint")
             .unwrap();
         let mut operation = store
             .list("alpha")
@@ -1127,22 +1147,17 @@ fn raft_node_accepted_audit_cannot_be_downgraded_by_late_failure() {
             .into_iter()
             .find(|op| op.id == id)
             .unwrap();
-        store.finish(&mut operation, "accepted").unwrap();
+        store.finish(&mut operation, success).unwrap();
+        // A retry of the same request can fail: the reply of the first try was lost.
         store.finish(&mut operation, "outcome_unknown").unwrap();
+        assert_eq!(operation.status, success, "{action}");
         store.finish(&mut operation, "not_submitted").unwrap();
-        assert_eq!(operation.status, "accepted");
+        assert_eq!(operation.status, success, "{action}");
         drop(store);
         let reopened = AuditStore::open(&path).unwrap();
-        assert_eq!(
-            reopened
-                .list("alpha")
-                .unwrap()
-                .into_iter()
-                .find(|op| op.id == id)
-                .unwrap()
-                .status,
-            "accepted"
-        );
+        let kept = reopened.list("alpha").unwrap();
+        let kept = kept.iter().find(|op| op.id == id).unwrap();
+        assert_eq!(kept.status, success, "{action}");
     }
 }
 
@@ -1447,6 +1462,43 @@ async fn a_refusal_does_not_settle_a_destruction_that_two_requests_ask_for() {
         assert_eq!(reply["failure"].is_string(), first_refused, "{reply}");
         assert_eq!(reply["operation"]["status"], "accepted", "{reply}");
     }
+    domain.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_refused_raft_body_says_what_the_parser_could_not_read() {
+    let (_dir, app, domain) = fixture().await;
+    let path = format!(
+        "/api/v1/fleets/alpha/raft/operations/{}/cancel",
+        "1".repeat(32)
+    );
+    // The revision under the name that another request gives it.
+    let body = json!({"catalog_id":"a".repeat(64),"request_id":"2".repeat(32),
+        "expected_fleet_revision":1});
+    let (status, reply) = event_request(&app, &path, KEEPER_TOKEN, body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let message = reply["error"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("invalid cancellation request: ")
+            && message.contains("unknown field `expected_fleet_revision`"),
+        "{message}"
+    );
+    domain.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelling_a_split_needs_the_cancel_grant() {
+    let (_dir, app, domain) = fixture().await;
+    let id = "1".repeat(32);
+    let path = format!("/api/v1/fleets/alpha/raft/namespaces/{id}/transitions/{id}/cancel");
+    let body = json!({"catalog_id":"a".repeat(64),"namespace_id":id,"operation_id":id,
+        "request_id":"2".repeat(32),"expected_revision":1,"plan_digest":"b".repeat(64)});
+    let operator = "operator-test-token-with-32-or-more-bytes";
+    let (status, _) = event_request(&app, &path, operator, body.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // This console has no Raft connection, so the request goes no further.
+    let (_, reply) = event_request(&app, &path, KEEPER_TOKEN, body).await;
+    assert_eq!(reply["error"]["outcome"], "not_submitted", "{reply}");
     domain.shutdown().await;
 }
 

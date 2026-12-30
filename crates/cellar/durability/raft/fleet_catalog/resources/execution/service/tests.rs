@@ -98,6 +98,10 @@ fn fleet_service_backoff_saturates_and_bounds_jitter() {
         FleetMovementServiceFailure::Unconfirmed
     );
     assert_eq!(
+        schedule::classify(&FleetCatalogError::Refused("fixture")),
+        FleetMovementServiceFailure::Conflict
+    );
+    assert_eq!(
         schedule::classify(&FleetCatalogError::Corrupt("fixture")),
         FleetMovementServiceFailure::Rejected
     );

@@ -722,7 +722,7 @@ impl ManagedCluster {
                         TIMEOUT,
                     )
                     .await,
-                Err(FleetCatalogError::Conflict)
+                Err(FleetCatalogError::Refused(reason)) if reason.contains("not an active node")
             ));
             ensure!(f.catalog.read(TIMEOUT).await?.revision() == cut.revision());
             for (i, fixture) in fixtures.iter().enumerate() {

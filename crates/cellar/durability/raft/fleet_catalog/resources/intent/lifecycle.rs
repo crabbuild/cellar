@@ -69,15 +69,21 @@ impl FleetCatalog {
                     return Ok(prior);
                 }
                 self.require_intent_current(snapshot).await?;
+                if request.expected_revision != snapshot.revision() {
+                    return Err(FleetCatalogError::Conflict);
+                }
+                // The replay lookup is above, so these refusals wrote nothing.
                 let mut record = self
                     .active_intent(snapshot)
                     .await?
-                    .ok_or(FleetCatalogError::Conflict)?;
-                if record.request.operation != request.operation
-                    || record.phase != FleetTopologyPhase::Running
-                    || request.expected_revision != snapshot.revision()
-                {
-                    return Err(FleetCatalogError::Conflict);
+                    .filter(|record| record.request.operation == request.operation)
+                    .ok_or(FleetCatalogError::Refused(
+                        "That topology operation is not running.",
+                    ))?;
+                if record.phase != FleetTopologyPhase::Running {
+                    return Err(FleetCatalogError::Refused(
+                        "A cancellation of this operation was already requested.",
+                    ));
                 }
                 record.phase = FleetTopologyPhase::Cancelling;
                 record.transition = request.clone();

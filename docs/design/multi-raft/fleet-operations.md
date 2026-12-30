@@ -141,6 +141,7 @@ fleet nodes resume-maintenance "$NODE" --operation-id "$OP" --request-id "$R4" -
 | `prepare-removal` | The same, with `--expected-process` and `--fence-id` | The same |
 | `prepare-maintenance` | `nodes cancel-maintenance` with `--fence-id` | The same |
 | Any accepted stop | Nothing. Finish the removal, or the return | |
+| `transition admit` or `prepare` | `transition cancel`, before `authorize-seal` | The groups serve as before. A new split or merge needs new IDs |
 
 ### Create, split or merge groups
 
@@ -162,6 +163,9 @@ transition    basis → admit → prepare
               → setup-child → verify-child-archives
               → retire-source → resume
 ```
+
+An admitted split or merge holds the fleet's one operation slot: until it finishes or is
+cancelled, no replica moves and no park or maintenance starts.
 
 `transition status` shows how far an operation got. After a crash, continue with the same
 request files.

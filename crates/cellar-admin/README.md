@@ -165,6 +165,10 @@ curl -sG http://127.0.0.1:4174/api/v1/fleets/production/operations \
 | `rejected` | Refused, with proof that nothing changed |
 | `not_submitted` | Never sent, because it was invalid or out of date, or no node could be reached. Nothing changed |
 
+A Raft change records `accepted`, or the stage it reached, such as `verifying` or
+`admitted`. A repeat that gets no answer keeps that record. A wake settles the record
+of a park whose answer was lost: `superseded` if the park never took effect.
+
 The log records who, what and when, such as `workflow_terminate` on
 `shop/CHECKOUT/order-42`. It never holds SQL text, KV or object keys, values or tokens.
 The console never deletes a record, so back up the audit file and watch its size.
@@ -202,6 +206,13 @@ Raft access, so run the console inside your own Raft host:
 | Prove a removal | `RaftFleetControl::with_removal_verifier` |
 | Split and merge groups | `RaftFleetControl::with_transition_preparer` |
 | Run maintenance steps | `RaftFleetControl::start_maintenance_service` |
+
+Without that service a maintenance request stays `requested`. The **Raft nodes** page
+shows it on its node, with the operation ID that its steps and cancellation take.
+
+Without a transition preparer the server admits a split or merge, but cannot prepare it.
+Until it finishes or is cancelled, no park or maintenance starts. Cancel it here, or
+prepare it on a server that has one.
 
 ## Retire a disk
 

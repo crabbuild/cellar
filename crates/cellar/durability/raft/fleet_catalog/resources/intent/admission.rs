@@ -86,8 +86,10 @@ impl FleetCatalog {
                         operation: record.request.operation,
                     });
                 }
-                if snapshot.head.disruption.is_some() {
-                    return Err(FleetCatalogError::Invalid("active node disruption"));
+                if let Some(active) = self.active_disruption(snapshot).await? {
+                    return Err(FleetCatalogError::DisruptionInProgress {
+                        operation: active.operation(),
+                    });
                 }
                 if self
                     .inner
@@ -107,6 +109,11 @@ impl FleetCatalog {
                     .map_err(|_| FleetCatalogError::Closed)??;
                 self.require_intent_settled(snapshot).await?;
                 for node in keep {
+                    if !self.attested(snapshot, node).await? {
+                        return Err(FleetCatalogError::Refused(
+                            "A node in the keep set has no capacity attestation for its current boot. Qualify and activate it, or leave it out.",
+                        ));
+                    }
                     if !self.capacity_from(snapshot, node).await?.receive_replicas() {
                         return Err(FleetCatalogError::Conflict);
                     }

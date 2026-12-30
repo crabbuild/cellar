@@ -17,6 +17,7 @@ use base64::Engine;
 use cellar::fleet::management::{
     FailedChange, FilesystemRequest, PageRequest, QueueAction, WorkflowAction,
 };
+use cellar::sdk::consensus::{CellCommandError, CellDispatchError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -40,9 +41,49 @@ impl ApiError {
     }
 }
 
+/// What to tell the operator about a failed call. A cell in a shared group that
+/// cannot take one reports its whole dispatch history, which belongs in logs.
+pub(crate) fn failure_message(error: &anyhow::Error) -> String {
+    error
+        .chain()
+        .find_map(dispatch_cause)
+        .and_then(unanswered)
+        .map_or_else(|| error.to_string(), str::to_owned)
+}
+
+/// The dispatch failure behind a command or a read.
+fn dispatch_cause<'a>(
+    error: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a CellDispatchError> {
+    if let Some(failed) = error.downcast_ref::<Arc<CellCommandError>>() {
+        return Some(failed.cause.as_ref());
+    }
+    if let Some(failed) = error.downcast_ref::<CellCommandError>() {
+        return Some(failed.cause.as_ref());
+    }
+    error
+        .downcast_ref::<Arc<CellDispatchError>>()
+        .map(Arc::as_ref)
+        .or_else(|| error.downcast_ref::<CellDispatchError>())
+}
+
+fn unanswered(cause: &CellDispatchError) -> Option<&'static str> {
+    if cause.is_not_leader() {
+        Some("The cell's group has no leader that answers.")
+    } else if cause.is_not_ready() {
+        Some("The cell's replica is not ready yet.")
+    } else if cause.is_deadline_exceeded() {
+        Some("The cell's group did not answer in time.")
+    } else if cause.is_overloaded() {
+        Some("The cell's group is overloaded.")
+    } else {
+        None
+    }
+}
+
 impl From<anyhow::Error> for ApiError {
     fn from(value: anyhow::Error) -> Self {
-        Self(StatusCode::BAD_REQUEST, value.to_string())
+        Self(StatusCode::BAD_REQUEST, failure_message(&value))
     }
 }
 
@@ -665,7 +706,7 @@ pub(crate) async fn resource_action(
         Ok(value) if value["conflict"] == true => Err(ApiError(StatusCode::CONFLICT, "This key changed or expired after it was inspected. Reload the latest value before saving or deleting.".into())),
         Ok(value) => Ok(Json(json!({"result": value, "operation": operation}))),
         Err(error) => Ok(Json(
-            json!({"error": error.to_string(), "operation": operation}),
+            json!({"error": failure_message(&error), "operation": operation}),
         )),
     }
 }
@@ -722,5 +763,46 @@ pub(crate) async fn asset(State(console): State<Arc<Console>>, uri: Uri) -> Resp
     match tokio::fs::read(path).await {
         Ok(bytes) => ([(header::CONTENT_TYPE, content_type), (header::CACHE_CONTROL, cache), (header::CONTENT_SECURITY_POLICY, "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], bytes).into_response(),
         Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cellar::raft::hosting::RuntimeError;
+    use cellar::raft::verification::cell_groups::{dispatch_error, DispatchFault};
+    use cellar::sdk::consensus::{ClientId, CommandId};
+
+    #[test]
+    fn a_cell_that_cannot_take_a_call_is_reported_in_a_sentence() {
+        let failed = |fault| {
+            let failed = CellCommandError {
+                command: CommandId::new(ClientId::new([1; 16]).unwrap(), 1).unwrap(),
+                ambiguous: false,
+                cause: Box::new(dispatch_error(DispatchFault::Runtime(fault))),
+            };
+            anyhow::Error::from(Arc::new(failed)).context("Raft target attempt 1 started")
+        };
+        assert_eq!(
+            failure_message(&failed(RuntimeError::NotLeader)),
+            "The cell's group has no leader that answers."
+        );
+        assert_eq!(
+            failure_message(&failed(RuntimeError::DeadlineExceeded)),
+            "The cell's group did not answer in time."
+        );
+        // A read carries the same cause without a command.
+        let read = Arc::new(dispatch_error(DispatchFault::Runtime(
+            RuntimeError::NotLeader,
+        )));
+        assert_eq!(
+            failure_message(&anyhow::Error::from(read)),
+            "The cell's group has no leader that answers."
+        );
+        // Every other failure keeps its own words.
+        assert_eq!(
+            failure_message(&anyhow::anyhow!("SQL_ERROR: no such table: orders")),
+            "SQL_ERROR: no such table: orders"
+        );
     }
 }

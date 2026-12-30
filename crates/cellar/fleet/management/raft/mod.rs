@@ -16,7 +16,7 @@ mod inventory;
 pub use inventory::{
     RaftFleetCellPage, RaftFleetCellRow, RaftFleetClassCells, RaftFleetGroupRow,
     RaftFleetGroupSample, RaftFleetInventory, RaftFleetNamespaceRow, RaftFleetNodeRow,
-    RaftFleetReplicaRow,
+    RaftFleetPendingMaintenance, RaftFleetPendingPark, RaftFleetReplicaRow,
 };
 mod lifecycle;
 mod maintenance;
@@ -91,7 +91,8 @@ pub use stable_recovery::{
 use std::{sync::Arc, time::Duration};
 pub use transition::{
     RaftFleetTransitionActivation, RaftFleetTransitionActivationPosition,
-    RaftFleetTransitionActivationRequest, RaftFleetTransitionPreparation,
+    RaftFleetTransitionActivationRequest, RaftFleetTransitionCancel,
+    RaftFleetTransitionCancellation, RaftFleetTransitionPreparation,
     RaftFleetTransitionPrepareRequest, RaftFleetTransitionPublication,
     RaftFleetTransitionPublishRequest, RaftFleetTransitionRecoveryBasis, RaftFleetTransitionResume,
     RaftFleetTransitionResumeAcceptance, RaftFleetTransitionResumeStep,

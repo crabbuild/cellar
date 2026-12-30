@@ -135,7 +135,7 @@ impl RaftFleetControl {
         let receipt = voter
             .execute_managed_park(&permit, turn.remaining()?)
             .await
-            .map_err(park_failure)?;
+            .map_err(|error| unfinished_park(park_failure(error)))?;
         let snapshot = self.catalog.read(turn.remaining()?).await?;
         let settled = self
             .catalog
@@ -307,6 +307,15 @@ fn park_status(
         phase,
         observed_revision: park.revision,
     })
+}
+
+/// The reservation outlives a failed delivery and keeps the fleet's disruption
+/// slot, so say how it ends. A group that took a write since can only be woken.
+fn unfinished_park(failure: RaftFleetFailure) -> RaftFleetFailure {
+    RaftFleetFailure {
+        message: "The park is not finished and holds the fleet's disruption slot. A retry of the exact request can finish it only while the group takes no writes. Waking the group releases it.".into(),
+        ..failure
+    }
 }
 
 fn park_failure(error: CellGroupControllerError) -> RaftFleetFailure {

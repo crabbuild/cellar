@@ -74,8 +74,10 @@ export default function Overview() {
     enabled: raft.available,
     live: true,
   })
+  // A Raft fleet's catalog does not say which nodes are down, so both kinds of
+  // fleet read the leases.
   const nodes = useApi<Page<Node>>(fleetPath(fleet, "/nodes?limit=100"), {
-    enabled: !raft.pending && !raft.unknown && !raft.available,
+    enabled: !raft.pending && !raft.unknown,
     live: true,
   })
   const apps = useApi<Page<Application>>(
@@ -103,8 +105,10 @@ export default function Overview() {
           )}
           onClick={() => {
             if (raft.unknown) void raft.status.refetch()
-            else if (raft.available) void inventory.refetch()
-            else void nodes.refetch()
+            else {
+              if (raft.available) void inventory.refetch()
+              void nodes.refetch()
+            }
             void apps.refetch()
             void operations.refetch()
           }}
@@ -117,7 +121,13 @@ export default function Overview() {
       ) : raft.available ? (
         <Feedback query={inventory}>
           {inventory.data ? (
-            <RaftSummary data={inventory.data} {...review} />
+            <RaftSummary
+              data={inventory.data}
+              leases={nodes.data}
+              leasesUnread={nodes.isError}
+              issues={review.issues}
+              checking={review.checking || nodes.isPending}
+            />
           ) : null}
         </Feedback>
       ) : (

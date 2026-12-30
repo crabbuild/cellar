@@ -84,6 +84,7 @@ fn seal_error_class(error: &FleetCatalogError) -> &'static str {
         FleetCatalogError::Corrupt(_) => "corrupt",
         FleetCatalogError::Conflict => "conflict",
         FleetCatalogError::PayloadConflict => "payload_conflict",
+        FleetCatalogError::Refused(_) => "refused",
         FleetCatalogError::MissingRoot => "missing_root",
         FleetCatalogError::InventoryIncomplete => "inventory_incomplete",
         FleetCatalogError::DisruptionInProgress { .. } => "disruption_in_progress",

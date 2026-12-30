@@ -3,7 +3,7 @@
 //! Bind first-group operations to the authenticated fleet and namespace.
 use crate::{
     api::ApiError,
-    raft::{audit_failure, backend, failure, finish, hex_digest, TIMEOUT},
+    raft::{audit_failure, backend, failure, finish, hex_digest, unreadable, TIMEOUT},
     Console, Permission, Principal,
 };
 use axum::{
@@ -40,10 +40,9 @@ pub(crate) async fn reserve(
     body: Result<Json<RaftFleetFirstGroupPlan>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     principal.require(&fleet, Permission::FleetTopology)?;
-    let Ok(Json(plan)) = body else {
-        return Ok(failure(RaftFleetFailure::invalid(
-            "invalid first group plan",
-        )));
+    let plan = match body {
+        Ok(Json(plan)) => plan,
+        Err(rejected) => return Ok(failure(unreadable("invalid first group plan", rejected))),
     };
     submit(
         &console,
@@ -62,10 +61,14 @@ pub(crate) async fn publish(
     body: Result<Json<RaftFleetFirstGroupPublish>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     principal.require(&fleet, Permission::FleetTopology)?;
-    let Ok(Json(request)) = body else {
-        return Ok(failure(RaftFleetFailure::invalid(
-            "invalid first group confirmation",
-        )));
+    let request = match body {
+        Ok(Json(request)) => request,
+        Err(rejected) => {
+            return Ok(failure(unreadable(
+                "invalid first group confirmation",
+                rejected,
+            )))
+        }
     };
     submit(
         &console,
@@ -84,10 +87,14 @@ pub(crate) async fn archive(
     body: Result<Json<RaftFleetFirstGroupMutation>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     principal.require(&fleet, Permission::FleetTopology)?;
-    let Ok(Json(request)) = body else {
-        return Ok(failure(RaftFleetFailure::invalid(
-            "invalid first group archive request",
-        )));
+    let request = match body {
+        Ok(Json(request)) => request,
+        Err(rejected) => {
+            return Ok(failure(unreadable(
+                "invalid first group archive request",
+                rejected,
+            )))
+        }
     };
     submit(
         &console,

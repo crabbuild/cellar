@@ -15,9 +15,9 @@ use axum::{
 use cellar::fleet::management::{
     RaftFleetAcceptance, RaftFleetBegin, RaftFleetCancel, RaftFleetControl, RaftFleetFailure,
     RaftFleetFailureCode, RaftFleetOutcome, RaftFleetTransitionActivationRequest,
-    RaftFleetTransitionAdmissionRequest, RaftFleetTransitionChildSetupRequest,
-    RaftFleetTransitionPrepareRequest, RaftFleetTransitionPublishRequest,
-    RaftFleetTransitionResume, RaftFleetTransitionSealRequest,
+    RaftFleetTransitionAdmissionRequest, RaftFleetTransitionCancel,
+    RaftFleetTransitionChildSetupRequest, RaftFleetTransitionPrepareRequest,
+    RaftFleetTransitionPublishRequest, RaftFleetTransitionResume, RaftFleetTransitionSealRequest,
     RaftFleetTransitionSourceSealRequest,
 };
 use serde::Deserialize;
@@ -26,6 +26,11 @@ use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
 
 pub(super) const TIMEOUT: Duration = Duration::from_secs(25);
+
+/// A body that the parser refused. The operator wrote it, so say what it was.
+pub(super) fn unreadable(what: &str, rejected: JsonRejection) -> RaftFleetFailure {
+    RaftFleetFailure::invalid(&format!("{what}: {}", rejected.body_text()))
+}
 
 pub(super) fn failure(value: RaftFleetFailure) -> Response {
     use RaftFleetFailureCode as C;
@@ -350,10 +355,14 @@ pub(crate) async fn admit_transition(
     body: Result<Json<RaftFleetTransitionAdmissionRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     principal.require(&fleet, Permission::FleetTopology)?;
-    let Ok(Json(request)) = body else {
-        return Ok(failure(RaftFleetFailure::invalid(
-            "invalid transition admission",
-        )));
+    let request = match body {
+        Ok(Json(request)) => request,
+        Err(rejected) => {
+            return Ok(failure(unreadable(
+                "invalid transition admission",
+                rejected,
+            )))
+        }
     };
     if let Err(error) = request.validate(&namespace, &operation) {
         return Ok(failure(error));
@@ -395,10 +404,14 @@ pub(crate) async fn prepare_transition(
     body: Result<Json<RaftFleetTransitionPrepareRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     principal.require(&fleet, Permission::FleetTopology)?;
-    let Ok(Json(request)) = body else {
-        return Ok(failure(RaftFleetFailure::invalid(
-            "invalid transition preparation",
-        )));
+    let request = match body {
+        Ok(Json(request)) => request,
+        Err(rejected) => {
+            return Ok(failure(unreadable(
+                "invalid transition preparation",
+                rejected,
+            )))
+        }
     };
     if let Err(error) = request.validate(&namespace, &operation) {
         return Ok(failure(error));
@@ -459,10 +472,14 @@ async fn verify_archive(
     child_archives: bool,
 ) -> Result<Response, ApiError> {
     principal.require(&fleet, Permission::FleetTopology)?;
-    let Ok(Json(request)) = body else {
-        return Ok(failure(RaftFleetFailure::invalid(
-            "invalid transfer archive verification",
-        )));
+    let request = match body {
+        Ok(Json(request)) => request,
+        Err(rejected) => {
+            return Ok(failure(unreadable(
+                "invalid transfer archive verification",
+                rejected,
+            )))
+        }
     };
     if let Err(error) = request.validate(&namespace, &operation) {
         return Ok(failure(error));
@@ -523,10 +540,14 @@ pub(crate) async fn authorize_transition_seal(
     body: Result<Json<RaftFleetTransitionSealRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     principal.require(&fleet, Permission::FleetTopology)?;
-    let Ok(Json(request)) = body else {
-        return Ok(failure(RaftFleetFailure::invalid(
-            "invalid transition seal authorization",
-        )));
+    let request = match body {
+        Ok(Json(request)) => request,
+        Err(rejected) => {
+            return Ok(failure(unreadable(
+                "invalid transition seal authorization",
+                rejected,
+            )))
+        }
     };
     if let Err(error) = request.validate(&namespace, &operation) {
         return Ok(failure(error));
@@ -568,10 +589,14 @@ pub(crate) async fn seal_transition_source(
     body: Result<Json<RaftFleetTransitionSourceSealRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     principal.require(&fleet, Permission::FleetTopology)?;
-    let Ok(Json(request)) = body else {
-        return Ok(failure(RaftFleetFailure::invalid(
-            "invalid transition source seal",
-        )));
+    let request = match body {
+        Ok(Json(request)) => request,
+        Err(rejected) => {
+            return Ok(failure(unreadable(
+                "invalid transition source seal",
+                rejected,
+            )))
+        }
     };
     if let Err(error) = request.validate(&namespace, &operation) {
         return Ok(failure(error));
@@ -613,10 +638,14 @@ pub(crate) async fn retire_transition_source(
     body: Result<Json<RaftFleetTransitionSourceSealRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     principal.require(&fleet, Permission::FleetTopology)?;
-    let Ok(Json(request)) = body else {
-        return Ok(failure(RaftFleetFailure::invalid(
-            "invalid transition source retirement",
-        )));
+    let request = match body {
+        Ok(Json(request)) => request,
+        Err(rejected) => {
+            return Ok(failure(unreadable(
+                "invalid transition source retirement",
+                rejected,
+            )))
+        }
     };
     if let Err(error) = request.validate(&namespace, &operation) {
         return Ok(failure(error));
@@ -658,10 +687,14 @@ pub(crate) async fn capture_transition_source(
     body: Result<Json<RaftFleetTransitionSourceSealRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     principal.require(&fleet, Permission::FleetTopology)?;
-    let Ok(Json(request)) = body else {
-        return Ok(failure(RaftFleetFailure::invalid(
-            "invalid transition source capture",
-        )));
+    let request = match body {
+        Ok(Json(request)) => request,
+        Err(rejected) => {
+            return Ok(failure(unreadable(
+                "invalid transition source capture",
+                rejected,
+            )))
+        }
     };
     if let Err(error) = request.validate(&namespace, &operation) {
         return Ok(failure(error));
@@ -703,10 +736,14 @@ pub(crate) async fn setup_transition_child(
     body: Result<Json<RaftFleetTransitionChildSetupRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     principal.require(&fleet, Permission::FleetTopology)?;
-    let Ok(Json(request)) = body else {
-        return Ok(failure(RaftFleetFailure::invalid(
-            "invalid transition child setup",
-        )));
+    let request = match body {
+        Ok(Json(request)) => request,
+        Err(rejected) => {
+            return Ok(failure(unreadable(
+                "invalid transition child setup",
+                rejected,
+            )))
+        }
     };
     if let Err(error) = request.validate(&namespace, &operation) {
         return Ok(failure(error));
@@ -748,10 +785,14 @@ pub(crate) async fn publish_transition(
     body: Result<Json<RaftFleetTransitionPublishRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     principal.require(&fleet, Permission::FleetTopology)?;
-    let Ok(Json(request)) = body else {
-        return Ok(failure(RaftFleetFailure::invalid(
-            "invalid transition publication",
-        )));
+    let request = match body {
+        Ok(Json(request)) => request,
+        Err(rejected) => {
+            return Ok(failure(unreadable(
+                "invalid transition publication",
+                rejected,
+            )))
+        }
     };
     if let Err(error) = request.validate(&namespace, &operation) {
         return Ok(failure(error));
@@ -793,10 +834,9 @@ pub(crate) async fn activate_transition_child(
     body: Result<Json<RaftFleetTransitionActivationRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     principal.require(&fleet, Permission::FleetTopology)?;
-    let Ok(Json(request)) = body else {
-        return Ok(failure(RaftFleetFailure::invalid(
-            "invalid child activation",
-        )));
+    let request = match body {
+        Ok(Json(request)) => request,
+        Err(rejected) => return Ok(failure(unreadable("invalid child activation", rejected))),
     };
     if let Err(error) = request.validate(&namespace, &operation) {
         return Ok(failure(error));
@@ -836,6 +876,55 @@ pub(crate) async fn activate_transition_child(
     finish_with_status(&console, &mut audit, result, status)
 }
 
+pub(crate) async fn cancel_transition(
+    State(console): State<Arc<Console>>,
+    Extension(principal): Extension<Principal>,
+    Path((fleet, namespace, operation)): Path<(String, String, String)>,
+    body: Result<Json<RaftFleetTransitionCancel>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    principal.require(&fleet, Permission::FleetCancel)?;
+    let request = match body {
+        Ok(Json(request)) => request,
+        Err(rejected) => {
+            return Ok(failure(unreadable(
+                "invalid transition cancellation",
+                rejected,
+            )))
+        }
+    };
+    if let Err(error) = request.validate(&namespace, &operation) {
+        return Ok(failure(error));
+    }
+    let fingerprint = match serde_json::to_vec(&request) {
+        Ok(bytes) => hex_digest(&bytes),
+        Err(_) => {
+            return Ok(failure(RaftFleetFailure::invalid(
+                "invalid transition cancellation",
+            )))
+        }
+    };
+    let mut audit = match console.audit.begin_attempt(
+        &format!("raft-{}-{}", request.catalog_id, request.request_id),
+        &fleet,
+        &principal.id,
+        &format!("raft/namespaces/{namespace}/transitions/{operation}/cancel"),
+        "raft_transition_cancel",
+        &fingerprint,
+    ) {
+        Ok(value) => value,
+        Err(error) => return Ok(audit_failure(error)),
+    };
+    let result = match backend(&console, &fleet) {
+        Ok(control) => {
+            control
+                .cancel_transition(&principal.id, &namespace, &operation, &request, TIMEOUT)
+                .await
+        }
+        Err(error) => Err(error),
+    };
+    finish(&console, &mut audit, result)
+}
+
 pub(crate) async fn resume_transition(
     State(console): State<Arc<Console>>,
     Extension(principal): Extension<Principal>,
@@ -843,10 +932,9 @@ pub(crate) async fn resume_transition(
     body: Result<Json<RaftFleetTransitionResume>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     principal.require(&fleet, Permission::FleetTopology)?;
-    let Ok(Json(request)) = body else {
-        return Ok(failure(RaftFleetFailure::invalid(
-            "invalid transition resume",
-        )));
+    let request = match body {
+        Ok(Json(request)) => request,
+        Err(rejected) => return Ok(failure(unreadable("invalid transition resume", rejected))),
     };
     if let Err(error) = request.validate(&namespace, &operation) {
         return Ok(failure(error));
@@ -991,9 +1079,10 @@ pub(crate) async fn cancel(
     principal.require(&fleet, Permission::FleetCancel)?;
     let request = match body {
         Ok(Json(request)) => request,
-        Err(_) => {
-            return Ok(failure(RaftFleetFailure::invalid(
+        Err(rejected) => {
+            return Ok(failure(unreadable(
                 "invalid cancellation request",
+                rejected,
             )))
         }
     };
