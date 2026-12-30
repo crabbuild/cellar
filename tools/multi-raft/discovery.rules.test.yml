@@ -234,6 +234,17 @@ tests:
         values: '0+30x10 300x6'
       - series: 'cellar_raft_discovery_rejected_frames_total{instance="invalid"}'
         values: '0+30x10 300x6'
+      # No frame loss. The recovering observer has been backing off since 30s.
+      - series: 'cellar_raft_discovery_backoff{instance="recovering"}'
+        values: '0x1 1x14'
+      - series: 'cellar_raft_discovery_active{instance="recovering"}'
+        values: '1x16'
+      - series: 'cellar_raft_discovery_trust_fresh{instance="recovering"}'
+        values: '1x11 0x4'
+      - series: 'cellar_raft_discovery_eligible_peers{instance="recovering"}'
+        values: '999x16'
+      - series: 'cellar_raft_discovery_observed_peers{instance="recovering"}'
+        values: '979x10 999 979x4'
     alert_rule_test:
       - alertname: CellarDiscoveryTransportPressure
         eval_time: 2m
@@ -243,11 +254,20 @@ tests:
         exp_alerts:
           - exp_labels: {instance: full, severity: warning}
             exp_annotations: &pressure
-              summary: Check discovery queues, listener reachability and certificate rejection counters.
+              summary: Check local backoff, discovery queues, listener reachability and certificate rejection counters.
           - exp_labels: {instance: offline, severity: warning}
             exp_annotations: *pressure
           - exp_labels: {instance: invalid, severity: warning}
             exp_annotations: *pressure
+          - exp_labels: {instance: recovering, severity: warning}
+            exp_annotations: *pressure
       - alertname: CellarDiscoveryTransportPressure
         eval_time: 4m
         exp_alerts: []
+    promql_expr_test:
+      - expr: ALERTS{alertname="CellarDiscoveryTransportPressure",instance="recovering"}
+        eval_time: 2m45s
+        exp_samples: []
+      - expr: ALERTS{alertname="CellarDiscoveryTransportPressure",instance="recovering"}
+        eval_time: 3m
+        exp_samples: []

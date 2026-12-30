@@ -25,10 +25,17 @@ groups:
           rate(cellar_raft_discovery_dropped_frames_total[1m]) >= 1
           or rate(cellar_raft_discovery_failed_connections_total[1m]) >= 1
           or rate(cellar_raft_discovery_rejected_frames_total[1m]) >= 1
+          or (
+            (cellar_raft_discovery_backoff == 1)
+            and (cellar_raft_discovery_eligible_peers > cellar_raft_discovery_observed_peers)
+            and (cellar_raft_discovery_active == 1)
+            and (cellar_raft_discovery_trust_fresh == 1)
+            unless (cellar_raft_discovery_targeted_only == 1)
+          )
         for: 2m
         labels: {severity: warning}
         annotations:
-          summary: Check discovery queues, listener reachability and certificate rejection counters.
+          summary: Check local backoff, discovery queues, listener reachability and certificate rejection counters.
       - alert: CellarDiscoveryFallback
         expr: |
           (cellar_raft_discovery_eligible_peers > 0)

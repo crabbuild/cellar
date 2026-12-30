@@ -227,7 +227,7 @@ interval and deployment labels for fleet and zone. Keep each target pinned
 to one observer so its counters have a single source.
 
 The [alerts](../../../tools/multi-raft/discovery.rules.yml) warn after three automatic renewals in ten minutes. Check `last_renewal`. Rotations and resumes consume slots but do not increase `automatic_renewals`.
-Compare changes in `feed_requests` and `feed_replies` during recovery. Only accepted replies count. Check `renewal_samples` for supplemental requests and `backoff_reason` for local congestion.
+`CellarDiscoveryTransportPressure` also warns after two minutes of local backoff with incomplete coverage. Check `backoff_reason` and compare changes in `feed_requests`, `renewal_samples` (extra requests) and `feed_replies` (accepted replies).
 Recent exchange requires an accepted inbound frame within 30 seconds.
 
 `CellarDiscoveryCoverageGap` warns after three minutes of incomplete local coverage despite recent traffic. Compare published generations and verify endpoints directly.
