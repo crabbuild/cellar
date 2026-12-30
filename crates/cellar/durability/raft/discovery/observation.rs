@@ -641,7 +641,13 @@ impl RaftDiscoveryPage {
         } else if self.exchange_age_ms.is_none_or(|age| age > 30_000) {
             "Check listener reachability, the trust bundle and the enrolled certificate pins."
         } else if self.observed_peers < self.eligible_peers {
-            "Compare member generations and verify missing peers directly."
+            match self.backoff_reason.as_deref() {
+                Some("slow_transfer") => "Check handshake and reply latency. Compare feed requests and accepted replies while sampling slows.",
+                Some("dial_timeout" | "dial_slots") => "Check outbound timeouts, connection capacity and listener reachability. Supplemental sampling is paused.",
+                Some("timer_lag") => "Check scheduler delays and host load. Supplemental sampling is paused.",
+                Some("trust_age") => "Check catalog poll latency before trust expires. Supplemental sampling is paused.",
+                _ => "Compare member generations and verify missing peers directly.",
+            }
         } else if self.mode == RaftDiscoveryMode::ObserveOnly {
             "Foca is observing only. Refreshes and probes use independent scheduling."
         } else {

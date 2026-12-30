@@ -247,6 +247,8 @@ async fn execute(options: &options::Options) -> Result<Value> {
                 || (page.partitions == 1 && page.remote_participants != 0)
                 || page.members.len() > *limit
                 || page.observed_peers > page.eligible_peers
+                || page.feed_replies > page.feed_requests
+                || page.renewal_samples > page.feed_requests
             {
                 return Err(unavailable());
             }

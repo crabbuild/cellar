@@ -51,6 +51,8 @@ pub struct RaftFocaOptions {
     restricted: Option<Arc<RaftFocaOptions>>,
     client: Arc<rustls::ClientConfig>,
     server: Arc<rustls::ServerConfig>,
+    #[cfg(test)]
+    receipt_delay: std::time::Duration,
     pub(super) rotations:
         Option<Arc<parking_lot::Mutex<Option<tokio::sync::mpsc::Receiver<Rotation>>>>>,
 }
@@ -129,6 +131,8 @@ impl RaftFocaOptions {
             restricted: None,
             client: Arc::new(client),
             server: Arc::new(server),
+            #[cfg(test)]
+            receipt_delay: std::time::Duration::ZERO,
             rotations: None,
             observe_only: false,
         })
@@ -170,6 +174,11 @@ impl RaftFocaOptions {
         tls.write_u16(u16::try_from(packet.len())?).await?;
         tls.write_all(&packet).await?;
         tls.flush().await?;
+        // Exercise slow successful exchanges inside the real dial deadline.
+        #[cfg(test)]
+        if !self.receipt_delay.is_zero() {
+            crate::asyncrt::sleep(self.receipt_delay).await;
+        }
         // A completed write alone does not prove that the remote listener
         // accepted our client certificate or read the scoped frame. Let
         // the listener close first so dials do not retain ephemeral ports.
@@ -314,6 +323,18 @@ impl RaftFocaOptions {
 }
 
 impl RaftFocaRotation {
+    #[cfg(test)]
+    pub(super) async fn rotate_with_slow_receipts(
+        &self,
+        trust: Vec<CertificateDer<'static>>,
+        chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> anyhow::Result<u64> {
+        let mut options = RaftFocaOptions::new(self.bind, self.address, trust, chain, key)?;
+        options.receipt_delay = std::time::Duration::from_millis(300);
+        self.submit(0, options, None).await
+    }
+
     /// Stage a fleet trust bundle and dual-role leaf. Returns the generation
     /// installed by the host, independent of quorum availability. Cancellation
     /// after submission does not revoke an in-flight catalog mutation.

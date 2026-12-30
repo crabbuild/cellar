@@ -564,8 +564,10 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
         .await;
     assert!(matches!(
         duplicate,
-        Err(crate::raft::fleet_catalog::FleetCatalogError::Conflict)
+        Err(crate::raft::fleet_catalog::FleetCatalogError::Refused(reason))
+            if reason.contains("Another node already has")
     ));
+    assert_eq!(catalog.read(timeout).await?.revision(), cut.revision());
 
     if full {
         let (options, handle) = owners[0].options.clone().with_rotation();
@@ -577,8 +579,16 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
             vec![cert.der().clone()],
             PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
         );
+        let next_key = KeyPair::generate()?;
+        let next_leaf =
+            CertificateParams::new(vec!["localhost".into()])?.signed_by(&next_key, &ca)?;
+        let slow = handle.rotate_with_slow_receipts(
+            vec![ca.der().clone()],
+            vec![next_leaf.der().clone()],
+            PrivatePkcs8KeyDer::from(next_key.serialize_der()).into(),
+        );
         let result = domain
-            .run(run_loopback(&domain, owners, keys, rotate, trust))
+            .run(run_loopback(&domain, owners, keys, rotate, slow, trust))
             .await?;
         domain.shutdown().await;
         return result;
@@ -742,11 +752,19 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
     probe.feed_request(false);
     probe.feed_request(true);
     probe.feed_reply();
+    probe.phase("active");
+    probe.accepted(target, clock.mono_ms()?);
     probe.backoff(Some("dial_timeout"));
     let page = probe.page(None, 1)?.unwrap();
     assert_eq!(page.backoff_reason.as_deref(), Some("dial_timeout"));
     assert_eq!(page.renewal_samples, 1);
     assert_eq!((page.feed_requests, page.feed_replies), (2, 1));
+    assert!(page.recommendation().contains("sampling is paused"));
+    probe.backoff(Some("slow_transfer"));
+    let mut slow = probe.page(None, 1)?.unwrap();
+    assert!(slow.recommendation().contains("reply latency"));
+    slow.fresh = false;
+    assert!(slow.recommendation().contains("Restore catalog access"));
     probe.phase("renewing");
     let page = probe.page(None, 1)?.unwrap();
     assert_eq!(page.backoff_reason, None);
@@ -1409,6 +1427,7 @@ async fn run_loopback(
     owners: Vec<Service>,
     keys: Vec<crate::peer_probe::PeerProbeSigner>,
     rotate: impl std::future::Future<Output = anyhow::Result<u64>>,
+    slow: impl std::future::Future<Output = anyhow::Result<u64>>,
     trust: crate::raft::fleet_catalog::FleetTrustSnapshot,
 ) -> anyhow::Result<()> {
     with_owners(
@@ -1422,7 +1441,20 @@ async fn run_loopback(
                 .await
                 .map_err(|_| anyhow::anyhow!("live rotation deadline"))??;
             anyhow::ensure!(generation > 1, "missing signed successor");
-            converge(&rx, &observers, 1000, 0, &[]).await
+            converge(&rx, &observers, 1000, 0, &[]).await?;
+            // Once the other 999 owners are stable, delay every outbound
+            // receipt on the replacement. Each probe refreshes slow backoff.
+            let before = observers[0].page(None, 1)?.unwrap();
+            let installed = crate::asyncrt::timeout(Duration::from_secs(30), slow)
+                .await
+                .map_err(|_| anyhow::anyhow!("slow rotation deadline"))??;
+            anyhow::ensure!(installed > before.generation);
+            converge(&rx, &observers, 1000, before.observed_revision + 1, &[]).await?;
+            let after = observers[0].page(None, 1)?.unwrap();
+            anyhow::ensure!(after.generation == installed && after.fresh);
+            anyhow::ensure!(after.renewal_samples > before.renewal_samples);
+            anyhow::ensure!(after.feed_replies > before.feed_replies);
+            Ok(())
         },
     )
     .await

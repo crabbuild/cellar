@@ -200,8 +200,9 @@ every observer. The in-memory store and local network share one machine.
   cells, both archives and discovery coverage after witnessed replacement.
 - Recheck inventory, reject retired identities and fill the freed live slot.
   Require 1,025 lifetime registrations while limiting the roster to 1,024.
-- The discovery-only case starts from a shared verified roster. Each of the
-  1,000 owners polls independently and verifies the new certificate binding.
+- All 1,000 discovery-only owners start from one verified roster and independently verify the new certificate binding.
+  Rotate again after convergence with a 300 ms delay on the renewed owner's
+  outbound receipts. Require supplemental requests, accepted replies and full coverage.
 
 The runner repeats the two-group case in a fresh process after the
 discovery-only case. Both trials must pass independently. A separate trial
