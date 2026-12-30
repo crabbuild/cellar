@@ -41,6 +41,8 @@ pub struct FleetServiceEndpoint {
     pub server_name: String,
     pub capability_digest: [u8; 32],
     pub discovery_certificate: [u8; 32],
+    /// Independent application TLS leaf for verified, single-use connections.
+    pub application_certificate: Option<[u8; 32]>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -63,6 +65,8 @@ pub(crate) struct Binding {
     capability_digest: [u8; 32],
     address: SocketAddr,
     pub(crate) ad: Advertisement,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) application_certificate: Option<[u8; 32]>,
 }
 
 fn valid_address(address: SocketAddr) -> bool {
@@ -85,6 +89,9 @@ impl Binding {
             || value.address == value.ad.address
             || !value.ad.valid()
             || value.ad.verified_by != value.ad.bundle
+            || value
+                .application_certificate
+                .is_some_and(|pin| pin == [0; 32] || pin == value.ad.certificate)
             || value.server_name.len() > 255
             || rustls::pki_types::ServerName::try_from(value.server_name.as_str()).is_err()
         {
@@ -177,6 +184,9 @@ impl FleetCatalog {
                 return Ok(None);
             };
             cut.require_discovery_boot(Some(row.ad)).await?;
+            if let Some(pin) = row.application_certificate {
+                cut.require_allowed_leaf(pin).await?;
+            }
             Ok(Some(FleetServiceEndpoint {
                 catalog: self.catalog_id()?,
                 revision: cut.revision(),
@@ -190,6 +200,7 @@ impl FleetCatalog {
                 server_name: row.server_name,
                 capability_digest: row.capability_digest,
                 discovery_certificate: row.ad.certificate,
+                application_certificate: row.application_certificate,
             }))
         })
         .await
@@ -279,7 +290,7 @@ impl FleetCatalog {
     ) -> Result<FleetCommit> {
         self.submit_service(
             cut,
-            Self::service_publication(request, service, options)?,
+            Self::service_publication(request, service, options, None)?,
             Some((options, service.reservation.spec.server_name.clone())),
             timeout,
         )
@@ -290,6 +301,7 @@ impl FleetCatalog {
         request: &FleetRequestIdentity,
         service: &FleetServiceRegistration,
         options: &RaftFocaOptions,
+        application_certificate: Option<[u8; 32]>,
     ) -> Result<FleetMutation> {
         let spec = &service.reservation.spec;
         if spec.server_name.len() > 255
@@ -313,6 +325,7 @@ impl FleetCatalog {
             capability_digest: spec.capability_digest,
             address: service.address,
             ad: options.advertise,
+            application_certificate,
         };
         let change = service_change(
             spec.node,
@@ -363,7 +376,7 @@ impl FleetCatalog {
         .await
     }
 
-    async fn submit_service(
+    pub(super) async fn submit_service(
         &self,
         cut: &FleetSnapshot,
         mutation: FleetMutation,
@@ -559,22 +572,29 @@ impl FleetCatalog {
                 return Err(FleetCatalogError::Conflict);
             }
             cut.require_discovery_boot(Some(row.ad)).await?;
-            // Separate permanent namespace by owner length. A service key
-            // can never impersonate a later managed owner of the same node.
-            let pin = hex::encode(row.ad.certificate);
-            if self
-                .inner
-                .lookup(next.discovery_pins, &pin)
-                .await?
-                .is_some()
-            {
-                return Err(FleetCatalogError::Conflict);
-            }
+            // Both leaves are permanent, single-boot claims. A service key
+            // cannot later impersonate a managed owner or switch TLS roles.
             let owner = [row.node, row.boot].concat();
-            next.discovery_pins = self
-                .inner
-                .update(next.discovery_pins, &pin, Some(owner), 0)
-                .await?;
+            if let Some(pin) = row.application_certificate {
+                cut.require_allowed_leaf(pin).await?;
+            }
+            for certificate in
+                std::iter::once(row.ad.certificate).chain(row.application_certificate)
+            {
+                let pin = hex::encode(certificate);
+                if self
+                    .inner
+                    .lookup(next.discovery_pins, &pin)
+                    .await?
+                    .is_some()
+                {
+                    return Err(FleetCatalogError::Conflict);
+                }
+                next.discovery_pins = self
+                    .inner
+                    .update(next.discovery_pins, &pin, Some(owner.clone()), 0)
+                    .await?;
+            }
             if old.is_none() {
                 if usize::from(size) >= PARTITION_LIMIT {
                     return Err(FleetCatalogError::Limit);

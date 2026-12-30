@@ -84,10 +84,13 @@ impl FleetCatalog {
         registration: &FleetServiceRegistration,
         options: &RaftFocaOptions,
         journal: Option<&FleetServiceJournal>,
+        application_certificate: Option<[u8; 32]>,
         stopped: impl Fn() -> bool,
     ) -> anyhow::Result<bool> {
         let deadline = Deadline::new(self, BUDGET)?;
         let mut attempt = 0;
+        let mutation =
+            Self::service_publication(request, registration, options, application_certificate)?;
         let mut entered = false;
         loop {
             let result = match self.read(deadline.remaining()?.min(TURN)).await {
@@ -103,17 +106,14 @@ impl FleetCatalog {
                             return Err(FleetCatalogError::Conflict.into());
                         }
                         if let Some(journal) = journal {
-                            let mutation =
-                                Self::service_publication(request, registration, options)?;
-                            journal.store(Some(mutation)).await?;
+                            journal.store(Some(mutation.clone())).await?;
                         }
                         entered = true;
                     }
-                    self.publish_discovery_service(
+                    self.submit_service(
                         &cut,
-                        request,
-                        registration,
-                        options,
+                        mutation.clone(),
+                        Some((options, registration.reservation.spec.server_name.clone())),
                         deadline.remaining()?.min(TURN),
                     )
                     .await

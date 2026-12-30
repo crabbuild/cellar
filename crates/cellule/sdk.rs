@@ -222,6 +222,9 @@ pub use crate::protocol::{
     AssetManifestRef, Manifest, ModuleKind, ModuleRef, NativeArtifact, NativeDeployment,
     NodeEnvironmentRef, PythonEnvironmentRef, QueueConsumerConfig, RunWorkerFirst,
 };
+pub use crate::raft::discovery::{
+    FleetServiceConnection, FleetServiceDialError, FleetServiceResolver,
+};
 pub use crate::replica_storage::{ReplicaStorage, ReplicaStorageOptions};
 pub use crate::replication_options::{CompactionConfig, ReplicationOptions};
 pub use crate::runtime_policy::RuntimePolicy;

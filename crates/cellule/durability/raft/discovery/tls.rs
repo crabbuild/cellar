@@ -103,27 +103,7 @@ impl RaftFocaOptions {
         trust: Vec<CertificateDer<'static>>,
         identity: Arc<rustls::sign::SingleCertAndKey>,
     ) -> anyhow::Result<Self> {
-        let mut roots = rustls::RootCertStore::empty();
-        for cert in trust {
-            roots.add(cert)?;
-        }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let clients = rustls::server::WebPkiClientVerifier::builder_with_provider(
-            Arc::new(roots.clone()),
-            provider.clone(),
-        )
-        .build()?;
-        let mut client = rustls::ClientConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(&[&rustls::version::TLS13])?
-            .with_root_certificates(roots)
-            .with_client_cert_resolver(identity.clone());
-        client.alpn_protocols = vec![PROTOCOL.to_vec()];
-        client.resumption = rustls::client::Resumption::disabled();
-        let mut server = rustls::ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])?
-            .with_client_cert_verifier(clients)
-            .with_cert_resolver(identity.clone());
-        server.alpn_protocols = client.alpn_protocols.clone();
+        let (client, server) = mutual_tls(trust, identity.clone(), PROTOCOL)?;
         Ok(Self {
             bind,
             advertise,
@@ -251,6 +231,35 @@ pub(super) async fn read_receipt(
         "trailing discovery reply"
     );
     Ok(reply)
+}
+
+pub(super) fn mutual_tls(
+    trust: Vec<CertificateDer<'static>>,
+    identity: Arc<rustls::sign::SingleCertAndKey>,
+    protocol: &[u8],
+) -> anyhow::Result<(rustls::ClientConfig, rustls::ServerConfig)> {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in trust {
+        roots.add(cert)?;
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let clients = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots.clone()),
+        provider.clone(),
+    )
+    .build()?;
+    let mut client = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(roots)
+        .with_client_cert_resolver(identity.clone());
+    client.alpn_protocols = vec![protocol.to_vec()];
+    client.resumption = rustls::client::Resumption::disabled();
+    let mut server = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_client_cert_verifier(clients)
+        .with_cert_resolver(identity.clone());
+    server.alpn_protocols = client.alpn_protocols.clone();
+    Ok((client, server))
 }
 
 fn leaf(session: &rustls::CommonState) -> anyhow::Result<[u8; 32]> {

@@ -6,11 +6,10 @@ Purpose: Register workloads automatically and connect callers to verified servic
 
 Status: **Proposed** · [Fleet durability](fleet-durability.md) · [Managed Foca](multi-raft/gossip-discovery.md) · [Service listeners](multi-raft/service-listeners.md)
 
-Today a provisioner can publish a service in a managed catalog and resolve
-it by node ID. The application verifies readiness and identity. Ordinary
-Fleet reads node leases independently. This proposal gives both paths a
-shared resolver and embeds Foca in the host. Each durability mode retains
-its own authority.
+A managed catalog can publish a service and verify an application
+connection by node ID. Ordinary Fleet reads node leases independently.
+This proposal gives both paths a shared resolver and embeds Foca in
+the host. Each durability mode retains its own authority.
 
 Use the [discovery contracts](discovery-contracts.md) for the record keys,
 state transitions, errors and adapter boundaries. The
@@ -101,9 +100,9 @@ ensure!(
 );
 ```
 
-The proposed resolver completes the connection check. A gossip certificate
-authenticates the discovery listener. The application protocol must prove
-the identity of the serving process independently.
+The [exact-ID resolver](multi-raft/service-listeners.md#resolve-a-dependency)
+supports one assignment over separate application TLS. Name selection,
+availability leases and pooled connections remain proposed.
 
 1. Resolve a scoped name through a paged index of candidate IDs, or read
    the requested ID directly. Verify current admission, boot, process,

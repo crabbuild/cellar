@@ -3,7 +3,10 @@
 //! Run both prepublished and listener-owned services against the managed
 //! test cluster. Only the provisioner serializes changes to the catalog head.
 use super::{
-    super::{service_owner_tests, FleetDiscoveryListener, Monitor, Peer, RaftFocaOptions},
+    super::{
+        service_owner_tests, FleetDiscoveryListener, FleetServiceApplication,
+        FleetServiceCredentials, FleetServiceResolver, Monitor, Peer, RaftFocaOptions,
+    },
     Fixture, Issuer, TIMEOUT,
 };
 use crate::{
@@ -15,8 +18,19 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use cellule_logic::consensus::{NodeId, ProcessGeneration, ProposalId};
-use std::{future::Future, num::NonZeroU64, sync::Arc, time::Duration};
-use tokio::{net::TcpListener, runtime::Handle, sync::watch};
+use std::{
+    future::Future,
+    net::SocketAddr,
+    num::{NonZeroU16, NonZeroU64},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    runtime::Handle,
+    sync::watch,
+};
 
 pub(super) enum Services {
     None,
@@ -151,6 +165,7 @@ impl Registration {
         domain: &ExecutionDomain,
         remote: &Handle,
         root: &std::path::Path,
+        application: &mut ApplicationProbe,
     ) -> Result<Running> {
         let directory = root.join(self.n.to_string());
         let node = self.reg.reservation.spec.node;
@@ -163,12 +178,20 @@ impl Registration {
         };
         let start = mono_ms();
         'publish: for attempt in 1u128..=4 {
-            let listener = FleetDiscoveryListener::for_durable_registration(
+            let app = if staged {
+                Some(application.bind(&mut self.reg).await?)
+            } else {
+                None
+            };
+            let mut listener = FleetDiscoveryListener::for_durable_registration(
                 journal,
                 request.clone(),
                 self.reg.clone(),
                 self.tls.clone(),
             )?;
+            if let Some(app) = app {
+                listener = listener.with_application(app)?;
+            }
             let monitor = listener.monitor();
             let (shutdown, stop) = watch::channel(false);
             let bound = socket.take();
@@ -223,8 +246,10 @@ impl Registration {
                 // Cancel a live listener without a stop signal. The new
                 // process has its own socket, identity and leaf. Recover
                 // before taking a fresh revision for its publication.
+                let initial = application.check(peer).await;
                 task.abort();
                 ensure!((&mut task).await.is_err() && task.was_cancelled());
+                initial.context("application before restart")?;
                 let old = catalog
                     .resolve_service(node, TIMEOUT)
                     .await?
@@ -286,6 +311,7 @@ impl Prepared {
             .collect();
         let manual = published.len();
         let total = manual + reservations.len();
+        let mut application = ApplicationProbe::new(&catalog, &pending[0].reg)?;
         let journals = tempfile::tempdir()?;
         let mut tasks = Vec::with_capacity(total);
         let start = mono_ms();
@@ -301,9 +327,15 @@ impl Prepared {
                     shutdown,
                     task,
                 } = if let Some(reg) = pending.next() {
-                    reg.start(&catalog, &domain, &remote, journals.path())
-                        .await
-                        .with_context(|| format!("service registration {index}"))?
+                    reg.start(
+                        &catalog,
+                        &domain,
+                        &remote,
+                        journals.path(),
+                        &mut application,
+                    )
+                    .await
+                    .with_context(|| format!("service registration {index}"))?
                 } else {
                     let (peer, listener, socket) =
                         published.next().context("missing prepublished boot")?;
@@ -351,7 +383,9 @@ impl Prepared {
                 reservations.len(),
                 mono_ms() - start
             );
-            exercise(monitors, expected).await
+            application
+                .during(expected[0], exercise(monitors, expected))
+                .await
         }
         .await;
         // Shut down externally managed listeners together. Serialize actual
@@ -384,6 +418,115 @@ impl Prepared {
             "verified {} withdrawals in {elapsed} ms, {manual} services retained",
             reservations.len()
         );
+        Ok(())
+    }
+}
+
+// Exercise exactly one application in both profiles. The lookup has no
+// gossip dependency and keeps the same client and address across restart.
+struct ApplicationProbe {
+    ca: Issuer,
+    ready: watch::Sender<bool>,
+    resolver: FleetServiceResolver,
+    address: Option<SocketAddr>,
+}
+
+fn credentials(ca: &Issuer) -> Result<FleetServiceCredentials> {
+    let key = rcgen::KeyPair::generate()?;
+    let leaf = rcgen::CertificateParams::new(vec!["localhost".into()])?.signed_by(&key, ca)?;
+    FleetServiceCredentials::new(
+        vec![ca.der().clone()],
+        vec![leaf.der().clone()],
+        rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+    )
+}
+
+impl ApplicationProbe {
+    fn new(catalog: &FleetCatalog, service: &FleetServiceRegistration) -> Result<Self> {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = Issuer::self_signed(params, rcgen::KeyPair::generate()?)?;
+        let spec = &service.reservation.spec;
+        let resolver = FleetServiceResolver::new(
+            catalog,
+            spec.node,
+            NonZeroU16::MIN,
+            spec.capability_digest,
+            credentials(&ca)?,
+            NonZeroU16::MIN,
+        )?;
+        Ok(Self {
+            ca,
+            ready: watch::channel(false).0,
+            resolver,
+            address: None,
+        })
+    }
+
+    async fn bind(
+        &mut self,
+        reg: &mut FleetServiceRegistration,
+    ) -> Result<FleetServiceApplication> {
+        let socket =
+            TcpListener::bind(self.address.unwrap_or_else(|| ([127, 0, 0, 1], 0).into())).await?;
+        reg.address = socket.local_addr()?;
+        self.address = Some(reg.address);
+        let process = reg.process.bytes();
+        self.ready.send_replace(true);
+        FleetServiceApplication::new(
+            socket,
+            credentials(&self.ca)?,
+            NonZeroU16::MIN,
+            self.ready.subscribe(),
+            NonZeroU16::new(4).unwrap(),
+            Duration::from_secs(2),
+            move |mut stream| async move {
+                if stream.read_u8().await.ok() == Some(9) {
+                    let _ = stream.write_all(&process).await;
+                    let _ = stream.shutdown().await;
+                }
+            },
+        )
+    }
+
+    async fn check(&self, peer: Peer) -> Result<()> {
+        asyncrt::timeout(Duration::from_secs(6), async {
+            let mut session = self.resolver.connect(Duration::from_secs(5)).await?;
+            ensure!(session.endpoint.boot == peer.boot && session.endpoint.process == peer.process);
+            ensure!(Some(session.endpoint.address) == self.address);
+            session.stream.write_u8(9).await?;
+            session.stream.flush().await?;
+            let mut process = [0; 16];
+            session.stream.read_exact(&mut process).await?;
+            ensure!(process == peer.process.bytes());
+            Ok(())
+        })
+        .await?
+    }
+
+    async fn during(&self, peer: Peer, exercise: impl Future<Output = Result<()>>) -> Result<()> {
+        self.check(peer).await?;
+        let mut exercise = Box::pin(exercise);
+        let mut count = 0u32;
+        let verify = async {
+            loop {
+                sleep(Duration::from_secs(1)).await;
+                if let Err(error) = self.check(peer).await {
+                    break error;
+                }
+                count += 1;
+            }
+        };
+        asyncrt::select! {
+            result = &mut exercise => result?,
+            failure = verify => {
+                exercise.await?;
+                return Err(failure);
+            },
+        }
+        self.check(peer).await?;
+        ensure!(count > 0);
+        eprintln!("verified {count} application calls during discovery renewal and RF3 repair");
         Ok(())
     }
 }

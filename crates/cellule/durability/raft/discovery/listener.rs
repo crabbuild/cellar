@@ -24,6 +24,12 @@ use tokio::{net::TcpListener, sync::watch};
 const READ: Duration = Duration::from_secs(4);
 const POLL_MS: u64 = 500;
 
+struct Startup {
+    options: RaftFocaOptions,
+    journal: Option<FleetServiceJournal>,
+    application: Option<FleetServiceApplication>,
+}
+
 /// A single-use listener for the exact published service boot. This has no
 /// Raft peer, group, capacity, recovery or engine registration authority.
 pub struct FleetDiscoveryListener {
@@ -31,7 +37,7 @@ pub struct FleetDiscoveryListener {
     local: NodeId,
     boot: ProposalId,
     process: ProcessGeneration,
-    startup: Mutex<Option<(RaftFocaOptions, Option<FleetServiceJournal>)>>,
+    startup: Mutex<Option<Startup>>,
     registration: Option<Box<(FleetRequestIdentity, FleetServiceRegistration)>>,
     monitor: Monitor,
     hints: Queue,
@@ -55,7 +61,11 @@ impl FleetDiscoveryListener {
             local: node,
             boot,
             process,
-            startup: Mutex::new(Some((options, None))),
+            startup: Mutex::new(Some(Startup {
+                options,
+                journal: None,
+                application: None,
+            })),
             registration: None,
             monitor: Monitor::default(),
             hints: Queue::default(),
@@ -100,13 +110,42 @@ impl FleetDiscoveryListener {
     ) -> anyhow::Result<Self> {
         let catalog = journal.catalog(registration.reservation.spec.node)?;
         let mut owner = Self::for_registration(catalog, request, registration, options)?;
-        let (_, slot) = owner
+        let startup = owner
             .startup
             .get_mut()
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("listener already used"))?;
-        *slot = Some(journal);
+        startup.journal = Some(journal);
         Ok(owner)
+    }
+
+    /// Attach the independently authenticated application endpoint before
+    /// starting a durable registration. Its pin is part of the journaled
+    /// publication. Graceful stop drains assignments before withdrawal.
+    pub fn with_application(
+        mut self,
+        application: FleetServiceApplication,
+    ) -> anyhow::Result<Self> {
+        let (_, registration) = self
+            .registration
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("missing service registration"))?;
+        let startup = self
+            .startup
+            .get_mut()
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("listener already used"))?;
+        ensure!(
+            startup.journal.is_some() && startup.application.is_none(),
+            "one application per durable service registration"
+        );
+        application.validate(
+            registration.address,
+            &registration.reservation.spec.server_name,
+            startup.options.advertise.certificate,
+        )?;
+        startup.application = Some(application);
+        Ok(self)
     }
 
     #[cfg(test)]
@@ -158,6 +197,9 @@ impl FleetDiscoveryListener {
                 && record.process == self.process.bytes()
                 && record.ad == options.advertise
                 && !cut.revoked(record.ad.certificate)
+                && !record
+                    .application_certificate
+                    .is_some_and(|pin| cut.revoked(pin))
                 && cut.node(self.local).is_none(),
             "superseded or revoked discovery service"
         );
@@ -186,7 +228,7 @@ impl FleetDiscoveryListener {
         bound: Option<TcpListener>,
         stop: watch::Receiver<bool>,
     ) -> anyhow::Result<()> {
-        let (options, journal) = self
+        let startup = self
             .startup
             .lock()
             .take()
@@ -194,7 +236,7 @@ impl FleetDiscoveryListener {
         let result = self
             .catalog
             .service_domain()
-            .run(self.run_owned(options, journal, bound, stop))
+            .run(self.run_owned(startup, bound, stop))
             .await?;
         self.monitor.phase("stopped");
         self.hints.lock().clear();
@@ -203,14 +245,18 @@ impl FleetDiscoveryListener {
 
     async fn run_owned(
         &self,
-        options: RaftFocaOptions,
-        journal: Option<FleetServiceJournal>,
+        startup: Startup,
         bound: Option<TcpListener>,
         stop: watch::Receiver<bool>,
     ) -> anyhow::Result<()> {
         if *stop.borrow() || stop.has_changed().is_err() {
             return Ok(());
         }
+        let Startup {
+            options,
+            journal,
+            application,
+        } = startup;
         let listener = match bound {
             Some(socket) => {
                 ensure!(
@@ -222,20 +268,25 @@ impl FleetDiscoveryListener {
             None => TcpListener::bind(options.bind).await?,
         };
         let Some((request, registration)) = self.registration.as_deref() else {
-            return self.listen(options, listener, stop).await;
+            return self.listen(options, listener, None, stop).await;
         };
         // A stop cannot cancel an entered publication. Resolve the same
         // journal request first, then retire it without opening traffic.
         if !self
             .catalog
-            .publish_listener(request, registration, &options, journal.as_ref(), || {
-                *stop.borrow() || stop.has_changed().is_err()
-            })
+            .publish_listener(
+                request,
+                registration,
+                &options,
+                journal.as_ref(),
+                application.as_ref().map(FleetServiceApplication::pin),
+                || *stop.borrow() || stop.has_changed().is_err(),
+            )
             .await?
         {
             return Ok(());
         }
-        let result = self.listen(options, listener, stop).await;
+        let result = self.listen(options, listener, application, stop).await;
         if let Err(error) = self
             .catalog
             .withdraw_listener(request, self.local, self.boot)
@@ -259,6 +310,7 @@ impl FleetDiscoveryListener {
         &self,
         options: RaftFocaOptions,
         listener: TcpListener,
+        application: Option<FleetServiceApplication>,
         mut stop: watch::Receiver<bool>,
     ) -> anyhow::Result<()> {
         if *stop.borrow() || stop.has_changed().is_err() {
@@ -306,46 +358,63 @@ impl FleetDiscoveryListener {
             hints: self.hints.clone(),
             revision: first.revision(),
         };
-        let mut current = first;
-        let mut renewals = VecDeque::<u64>::new();
-        loop {
-            if *stop.borrow() || stop.has_changed().is_err() {
-                return Ok(());
+        let application_stop = stop.clone();
+        let gossip = async {
+            let mut current = first;
+            let mut renewals = VecDeque::<u64>::new();
+            loop {
+                if *stop.borrow() || stop.has_changed().is_err() {
+                    return Ok(());
+                }
+                let result = self
+                    .serve(&owner, &mut current, &tx, rx.clone(), stop.clone())
+                    .await;
+                let cause = match result {
+                    Ok(()) => return Ok(()),
+                    Err(error) => match error.downcast_ref::<Renewal>() {
+                        Some(cause) => *cause,
+                        None => return Err(error),
+                    },
+                };
+                self.monitor.phase("renewing");
+                self.hints.lock().clear();
+                let now = asyncrt::mono_ms();
+                while renewals
+                    .front()
+                    .is_some_and(|at| now.saturating_sub(*at) >= WINDOW_MS)
+                {
+                    renewals.pop_front();
+                }
+                let not_before = if renewals.len() >= MAX_RENEWALS {
+                    renewals[0].saturating_add(WINDOW_MS)
+                } else {
+                    0
+                };
+                let Some((checked, cut)) = self
+                    .rejoin(&owner.options, &current, cause, not_before, &mut stop)
+                    .await?
+                else {
+                    return Ok(());
+                };
+                current = cut.clone();
+                tx.send_replace((checked, cut));
+                renewals.push_back(asyncrt::mono_ms());
+                self.monitor.renewed(cause);
             }
-            let result = self
-                .serve(&owner, &mut current, &tx, rx.clone(), stop.clone())
-                .await;
-            let cause = match result {
-                Ok(()) => return Ok(()),
-                Err(error) => match error.downcast_ref::<Renewal>() {
-                    Some(cause) => *cause,
-                    None => return Err(error),
-                },
-            };
-            self.monitor.phase("renewing");
-            self.hints.lock().clear();
-            let now = asyncrt::mono_ms();
-            while renewals
-                .front()
-                .is_some_and(|at| now.saturating_sub(*at) >= WINDOW_MS)
-            {
-                renewals.pop_front();
+        };
+        match application {
+            Some(application) => {
+                Box::pin(application.run(
+                    &self.catalog,
+                    self.local,
+                    self.boot,
+                    self.process,
+                    application_stop,
+                    Box::pin(gossip),
+                ))
+                .await
             }
-            let not_before = if renewals.len() >= MAX_RENEWALS {
-                renewals[0].saturating_add(WINDOW_MS)
-            } else {
-                0
-            };
-            let Some((checked, cut)) = self
-                .rejoin(&owner.options, &current, cause, not_before, &mut stop)
-                .await?
-            else {
-                return Ok(());
-            };
-            current = cut.clone();
-            tx.send_replace((checked, cut));
-            renewals.push_back(asyncrt::mono_ms());
-            self.monitor.renewed(cause);
+            None => gossip.await,
         }
     }
 

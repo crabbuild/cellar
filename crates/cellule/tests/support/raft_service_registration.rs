@@ -2,6 +2,9 @@
 
 //! Exercise the public listener against a shared real CAS store. The gate
 //! pauses one conditional head update without blocking an independent writer.
+#[path = "raft_service_application.rs"]
+mod application;
+
 use super::*;
 use cellule::asyncrt;
 use cellule::raft::hosting::{

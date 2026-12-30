@@ -2,6 +2,11 @@
 
 //! Managed Foca adapter. The caller supplies a single verified roster per
 //! cluster, fleet and catalog. No transport or voting authority is exposed.
+mod application;
+pub use application::{
+    FleetServiceApplication, FleetServiceConnection, FleetServiceCredentials,
+    FleetServiceDialError, FleetServiceResolver,
+};
 mod bundle;
 pub use bundle::RaftFocaTrustChange;
 mod codec;

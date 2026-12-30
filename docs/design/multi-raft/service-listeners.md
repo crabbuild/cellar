@@ -27,7 +27,8 @@ Authenticate the workload and [reserve its identity](discovery-scale.md#stage-id
 Choose separate application and discovery addresses. Give each service
 boot its own dual-role TLS leaf valid for the reserved server name. The
 discovery endpoint may be advertised through a different address from
-the local bind address.
+the local bind address. The optional application listener requires its
+exact bound address.
 
 ```rust
 use cellule::raft::hosting::{
@@ -96,20 +97,67 @@ accounts for staged reservations. The trust deadline stays at five seconds.
 
 ## Resolve a dependency
 
-1. Call `catalog.resolve_service(node, timeout)` for a known dependency.
-   A missing publication returns `None`. Revocation or an unverifiable
-   read returns an error.
-2. Verify the application protocol, server identity, process generation,
-   capability digest and readiness before using the endpoint.
-   The discovery fingerprint authenticates gossip traffic only.
-3. Drain `owner.next_refresh()` for local hints. Recheck active dependencies
-   independently, including after dial failures and across partitions.
-   Discard old connections when a boot or process changes.
+For a single authenticated assignment, provision a separate application
+CA policy and distinct `FleetServiceCredentials` for each server boot and
+caller. Pass only the intended peer roots to each side. The server accepts
+clients signed by those roots. Keep authorization of individual operations
+inside the application.
 
-The [catalog](../../../crates/cellule/durability/raft/fleet_catalog/discovery_services.rs)
-reads a fresh head and the selected record. A result describes one revision.
-Publication does not prove that the process is still running. Crashes leave
-the binding in place until recovery or external action. There is no service lease or automatic expiry.
+```rust
+use cellule::raft::hosting::{FleetServiceApplication, FleetServiceResolver};
+
+let application = FleetServiceApplication::new(
+    application_socket, server_credentials, protocol, readiness_rx,
+    max_assignments, drain_timeout, handle_assignment,
+)?;
+let owner = owner.with_application(application)?;
+owner.run_bound(discovery_socket, stop).await?;
+```
+
+Bind the application socket before registration. The
+[server](../../../crates/cellule/durability/raft/discovery/application/server.rs)
+checks the reserved server name and registers the application leaf and
+gossip leaf as distinct permanent claims in the same catalog commit.
+Use a fresh leaf of each kind on replacement.
+
+- Set the readiness watch to true after the application can serve the
+  configured protocol. False or sender closure refuses new assignments.
+- Keep the handler nonblocking and own all work in its returned future.
+  Graceful stop drops pending handshakes and closes the accept socket.
+  Admitted handlers have a shared drain deadline of 1 ms to 60 seconds.
+  Timeout cancels them and reports an error after attempting withdrawal.
+- Revocation, supersession or listener failure can cancel active work
+  immediately. Keep the normal durability and ambiguous-outcome checks.
+
+Give the calling application a scoped `cellule::sdk::FleetServiceResolver`.
+Configure the same nonzero protocol number on both sides. The host creates
+one resolver per dependency. Its clones share the dial limit.
+
+```rust
+let inventory = FleetServiceResolver::new(
+    &catalog, node, protocol, capability_digest, caller_credentials, max_dials,
+)?;
+let connection = inventory.connect(timeout).await?;
+```
+
+The [client](../../../crates/cellule/durability/raft/discovery/application/client.rs)
+reads the exact node, verifies the application TLS leaf and checks the
+challenge, scope, node, boot, process, capability and protocol on that
+connection. Both sides reread authority before dispatch. A gossip generation
+change alone preserves an assignment. The client needs no gossip listener.
+
+| Boundary | Behavior |
+| --- | --- |
+| Dial | One deadline of 1 ms to 5 seconds. A missing publication returns `NotFound`. A metadata-only endpoint lacks this protocol |
+| Capacity | Up to 32 pending handshakes per server. An unready service returns `NotReady`. Saturated dial or assignment limits return `Overloaded` |
+| Use | One assignment per stream. Do not pool it or use it for storage. Reconnect for the next assignment. The caller owns request timeouts |
+| Failure | Discard failed dials. Never infer the outcome of an application write from a dropped stream |
+
+For other application protocols, `catalog.resolve_service(node, timeout)`
+returns metadata for one revision. Authenticate the application and
+readiness separately. Treat `owner.next_refresh()` as a hint. A published
+boot can outlive a crash until recovery or external action. There is no
+service lease or automatic expiry.
 
 ## Replace or withdraw a boot
 
@@ -121,7 +169,7 @@ the binding in place until recovery or external action. There is no service leas
 | Unconfirmed withdrawal or crash without a local journal | Read the current binding. Retry withdrawal only for your boot. A revoked binding can still be withdrawn by its known boot ID |
 | Restart, changed address or new certificate | Set `replaces` to the current boot ID. Publish under a fresh request with a new leaf. The old listener stops on its next verified refresh |
 | Defunct owner or stale trust | Check the renewal reason, current binding and credentials. Let the listener rejoin. If it exits, publish a replacement before restarting |
-| Compromised credential | Revoke the discovery fingerprint. Replace or withdraw the binding by its known boot ID |
+| Compromised credential | Revoke the affected application or gossip fingerprint. Replace or withdraw the binding by its known boot ID |
 | Change trust anchors | Withdraw all service boots before opening a managed campaign. Republish only after the final floor with the new trust set |
 | Retire or promote | Call `withdraw_discovery_service` for the exact current boot. Then cancel the reservation or register it as a managed host |
 
