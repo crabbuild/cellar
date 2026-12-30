@@ -18,6 +18,9 @@ mod scale;
 #[path = "sandbox.rs"]
 mod sandbox;
 
+#[path = "shared_files.rs"]
+mod shared_files;
+
 #[path = "fork_transfer.rs"]
 mod fork_transfer;
 
@@ -91,11 +94,16 @@ impl Cell for Fixture {
                 phase if phase.starts_with("sdk-") => {
                     Box::pin(sandbox::invoke(provider, &context, phase)).await?;
                 }
+                phase if phase.starts_with("shm-") => {
+                    Box::pin(shared_files::invoke(provider, &context, phase)).await?;
+                }
                 step if step.starts_with("handoff-") => {
                     transfer::invoke(&context, self.as_ref(), step).await?;
                 }
                 phase if phase.starts_with("smp-") => {
-                    let (step, count) = phase.rsplit_once('-').context("missing SMP profile")?;
+                    let (action, count) = phase.rsplit_once('-').context("missing SMP profile")?;
+                    let compact = action.strip_suffix("-compact");
+                    let step = compact.unwrap_or(action);
                     let count = count.parse::<u32>()?;
                     ensure!(matches!(step, "smp-start" | "smp-recover"));
                     ensure!(matches!(count, 2 | 4 | 8 | 16));
@@ -109,8 +117,21 @@ impl Cell for Fixture {
                     } else {
                         "test \"$(cat /tmp/owner)\" = parent"
                     };
+                    // Only fresh compact boots should change the RCU default.
+                    // A guest override must survive the first checkpoint.
+                    let rcu = match compact {
+                        Some("smp-start") => {
+                            r#"f=/sys/module/rcutree/parameters/jiffies_till_first_fqs
+                               test "$(cat "$f")" = 0
+                               echo 1 > "$f""#
+                        }
+                        Some("smp-recover") => {
+                            r#"test "$(cat /sys/module/rcutree/parameters/jiffies_till_first_fqs)" = 1"#
+                        }
+                        _ => "",
+                    };
                     let script = format!(
-                        "{prefix}; cat /sys/devices/system/cpu/online; grep -c ^processor /proc/cpuinfo"
+                        "{prefix}\n{rcu}\ncat /sys/devices/system/cpu/online; grep -c ^processor /proc/cpuinfo"
                     );
                     let output = command(&mut ws, &context, &script).await?;
                     ensure!(
@@ -658,6 +679,42 @@ async fn run_smp(data: &[u8], count: u32) -> Result<()> {
     } else {
         Image::compile_with_cpus(data, count)?
     };
+    exercise_smp(image, count, false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned unkernel SMP bundle"]
+async fn workspace_compact_smp() -> Result<()> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/qualification/unkernel/unkernel.wasm");
+    let data = std::fs::read(path)?;
+    let cache = tempfile::tempdir()?;
+    let cold = Image::compile_cached_compact(&data, cache.path(), 2)?;
+    ensure!(!cold.rewrite_cache_hit() && !cold.cache_hit());
+    exercise_smp(cold, 2, true).await?;
+    // Compiler parallelism must not change the compiled kernel identity or
+    // guest topology. Restore both ways across the same private cache.
+    let parallel = Image::compile_cached_parallel(&data, cache.path(), 2, 3)?;
+    ensure!(parallel.rewrite_cache_hit() && parallel.cache_hit());
+    exercise_smp(parallel, 2, true).await?;
+    let parallel_cache = tempfile::tempdir()?;
+    let cold = Image::compile_cached_parallel(&data, parallel_cache.path(), 2, 3)?;
+    ensure!(!cold.rewrite_cache_hit() && !cold.cache_hit());
+    exercise_smp(cold, 2, true).await?;
+    let matrix = std::env::var_os("CELLAR_UNKERNEL_SMP_MATRIX").is_some();
+    for count in [2, 4, 8, 16] {
+        if count > 2 && !matrix {
+            break;
+        }
+        let warm = Image::compile_cached_compact(&data, parallel_cache.path(), count)?;
+        ensure!(warm.rewrite_cache_hit() && warm.cache_hit());
+        exercise_smp(warm, count, true).await?;
+    }
+    Ok(())
+}
+
+async fn exercise_smp(image: Image, count: u32, compact: bool) -> Result<()> {
+    ensure!(image.virtual_cpus() == count);
     let image = Arc::new(image);
     let limits = cellar_container::unkernel::RuntimeLimits::default()
         .max_vcpus(count as usize)
@@ -680,8 +737,9 @@ async fn run_smp(data: &[u8], count: u32) -> Result<()> {
         })
         .await?;
     let result = async {
-        step(&address, &format!("smp-start-{count}")).await?;
-        step(&address, &format!("smp-recover-{count}")).await
+        let profile = if compact { "-compact" } else { "" };
+        step(&address, &format!("smp-start{profile}-{count}")).await?;
+        step(&address, &format!("smp-recover{profile}-{count}")).await
     }
     .await;
     let shutdown = close(node).await;

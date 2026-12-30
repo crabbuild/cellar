@@ -122,6 +122,7 @@ fn main() -> Result<()> {
         }
         .with_hvf_checkpoints()?,
     );
+    drop(kernel);
     ensure!(!image.rewrite_cache_hit());
     let cfg = Config::wasmtime(CLASS, image.clone(), Ownership::LocalChecksAndExpiry)?
         .checkpoint_key([37; 32])

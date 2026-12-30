@@ -3,8 +3,11 @@
 //! Single-command WASI Preview 1 guest service. The Linux process is the
 //! only peer for descriptors. The invocation owns both futures, so dropping
 //! it cannot leave a detached program running after the VM is retired.
+mod directory;
+mod files;
 mod protocol;
 mod runtime;
+mod scratch;
 mod threads;
 pub use runtime::WasiProgram;
 
@@ -24,6 +27,58 @@ pub(super) const RESERVED_MIB: u32 = 18;
 const PATH: &str = "/tmp/cellar-guest.wasm";
 
 impl Unkernel {
+    /// Run a command approved by `WasiProgram::compile_with_inputs`.
+    /// Provide immutable relative paths below the guest preopen /mnt/input.
+    /// Up to 128 entries (including directories) and 64 MiB in total.
+    /// Only this invocation receives the file grant.
+    pub async fn run_wasi_with_inputs(
+        &self,
+        context: &Context,
+        program: &WasiProgram,
+        args: impl IntoIterator<Item = impl Into<String>>,
+        stdin: impl Into<Vec<u8>>,
+        inputs: impl IntoIterator<Item = (String, bytes::Bytes)>,
+    ) -> Result<ExecOutput> {
+        ensure!(
+            program.access == runtime::Access::Inputs,
+            "WASI command was not approved for inputs"
+        );
+        let mut invocation = program.clone();
+        invocation.inputs = Some(super::Input::new(inputs)?);
+        self.run_wasi(context, &invocation, args, stdin).await
+    }
+
+    /// Run a program approved with `WasiProgram::compile_with_scratch` in a
+    /// fresh Linux guest. Grant a private writable /tmp with a logical size
+    /// budget of 1 byte to 8 MiB and up to 128 live entries. Open files keep
+    /// their charge after removal. An empty input list omits /mnt/input.
+    /// Nothing under /tmp survives this call. Return results through stdout.
+    pub async fn run_wasi_with_scratch(
+        &self,
+        context: &Context,
+        program: &WasiProgram,
+        args: impl IntoIterator<Item = impl Into<String>>,
+        stdin: impl Into<Vec<u8>>,
+        inputs: impl IntoIterator<Item = (String, bytes::Bytes)>,
+        scratch_bytes: usize,
+    ) -> Result<ExecOutput> {
+        ensure!(
+            program.access == runtime::Access::Scratch,
+            "WASI command was not approved for scratch"
+        );
+        ensure!(
+            (1..=8 << 20).contains(&scratch_bytes),
+            "invalid WASI scratch budget"
+        );
+        let mut invocation = program.clone();
+        let mut inputs = inputs.into_iter().peekable();
+        if inputs.peek().is_some() {
+            invocation.inputs = Some(super::Input::new(inputs)?);
+        }
+        invocation.scratch_bytes = Some(scratch_bytes as u64);
+        self.run_wasi(context, &invocation, args, stdin).await
+    }
+
     /// Run a pre-approved WASI command through the base guest's kwwasi.
     /// Arguments follow argv[0]. Binary stdin shares the 1 MiB staging
     /// budget with the module. Output is bounded to 64 KiB. Linux supplies
@@ -36,6 +91,7 @@ impl Unkernel {
         args: impl IntoIterator<Item = impl Into<String>>,
         stdin: impl Into<Vec<u8>>,
     ) -> Result<ExecOutput> {
+        program.check_grant()?;
         let image = self
             .host
             .config
@@ -50,10 +106,11 @@ impl Unkernel {
             .into_iter()
             .map(str::to_owned)
             .chain(args.into_iter().map(Into::into));
-        let job = Job::new(argv)
+        let mut job = Job::new(argv)
             .file(PATH, program.bytes.to_vec())
             .stdin(stdin)
             .timeout(Duration::from_secs(30));
+        job.input = program.inputs.clone();
         Ok(
             Box::pin(self.execute_job(context, job, Mode::Wasi(program.clone())))
                 .await?

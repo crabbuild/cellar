@@ -4,7 +4,7 @@
 use super::*;
 use cellar::raft::hosting::{
     Catalog, CatalogError, CatalogOptions, DisasterFenceAuthority, FleetCatalog, FleetCatalogError,
-    FleetFencedTransitionRecovery, FleetNodeSpec, FleetRecoveryAttachRequest, FleetRequestIdentity,
+    FleetFencedTransitionRecovery, FleetNodeSpec, FleetRecoveryAttachRequest,
     FleetTransitionRecoveryFenceRequest, InitialMember, LogOpenMode, PartitionBasis,
     PartitionDecision, RaftCellsOperator, ReopenedManagedCellGroupTransition, RuntimeError,
     SplitReason,
@@ -26,8 +26,9 @@ mod archive_fault;
 #[path = "cell_group_managed_stable_recovery.rs"]
 pub(crate) mod stable;
 use cellar::fleet::management::{
-    RaftFleetControl, RaftFleetFailureCode, RaftFleetFirstGroupVoter, RaftFleetOutcome,
-    RaftFleetTransitionAdmission, RaftFleetTransitionAdmissionRequest, RaftFleetTransitionChild,
+    RaftFleetControl, RaftFleetFailure, RaftFleetFailureCode, RaftFleetFirstGroupVoter,
+    RaftFleetOutcome, RaftFleetTransitionAdmission, RaftFleetTransitionAdmissionRequest,
+    RaftFleetTransitionCancel, RaftFleetTransitionCancellation, RaftFleetTransitionChild,
     RaftFleetTransitionChildSetupRequest, RaftFleetTransitionChildSetupResult,
     RaftFleetTransitionChildStep, RaftFleetTransitionGroup, RaftFleetTransitionPartition,
     RaftFleetTransitionPrepareRequest, RaftFleetTransitionPublishRequest,
@@ -311,28 +312,85 @@ async fn check_operator_split_cancellation(cluster: &ManagedCluster) -> Result<(
     ))
     .await?;
     let fixture = &cluster.fixtures[0];
+    let domain = &fixture.domain;
     let directory = &cluster.directory;
-    let cut = fixture.catalog.read(TIMEOUT).await?;
+    // Leave what a preparation that stopped part way leaves: a hold on the
+    // source's archive. A hold never expires.
+    seed_source_archive(cluster).await?;
+    let archives = CellGroupArchivePool::new(Default::default())?;
+    let parent = domain
+        .run(directory.materialize_selected_history(cluster.history))
+        .await??;
+    let registry = directory
+        .open_group_archive(domain.as_ref(), &archives, &parent)
+        .await?;
+    preparation::allocate_preparation_holds(&fixture.catalog, directory, operation, &archives)
+        .await?;
+    let held = fixture
+        .catalog
+        .staged_managed_preparation_holds(directory, operation, TIMEOUT)
+        .await?
+        .context("staged preparation hold")?;
+
+    // The operator gives the split up, with the CLI against the console.
+    let principal = &split.selected.request.principal;
+    let mut request = RaftFleetTransitionCancel {
+        catalog_id: split.request.catalog_id.clone(),
+        namespace_id: split.request.namespace_id.clone(),
+        operation_id: split.request.operation_id.clone(),
+        request_id: hex::encode([235; 16]),
+        expected_revision: fixture.catalog.read(TIMEOUT).await?.revision(),
+        plan_digest: split.receipt.plan_digest.clone(),
+    };
+    // A mistake that writes nothing must not read as unknown.
+    let stale = RaftFleetTransitionCancel {
+        expected_revision: split.selected.request.expected_revision,
+        ..request.clone()
+    };
+    let reply = cancel_operator_split(cluster, principal, &stale).await?;
+    ensure!(reply.code == 3, "stale cancellation: {}", reply.value);
+    let failure: RaftFleetFailure = serde_json::from_value(reply.value["error"].clone())?;
+    ensure!(
+        failure.outcome == RaftFleetOutcome::NotSubmitted
+            && failure.message.contains("older than this split or merge"),
+        "stale cancellation: {failure:?}"
+    );
+    let cancelled: RaftFleetTransitionCancellation = serde_json::from_value(
+        cancel_operator_split(cluster, principal, &request)
+            .await?
+            .success()?,
+    )?;
+    ensure!(
+        cancelled.request == request && cancelled.applied_revision > request.expected_revision,
+        "cancellation receipt differs from its request: {cancelled:?}"
+    );
+    ensure!(domain.run(directory.active_transition()).await??.is_none());
+    preparation::verify_expired_holds(domain, directory, &registry, held).await?;
+    // The same request is answered again. A new one has nothing to cancel.
+    let replay: RaftFleetTransitionCancellation = serde_json::from_value(
+        cancel_operator_split(cluster, principal, &request)
+            .await?
+            .success()?,
+    )?;
+    ensure!(replay.applied_revision == cancelled.applied_revision);
+    request.request_id = hex::encode([236; 16]);
+    request.expected_revision = fixture.catalog.read(TIMEOUT).await?.revision();
+    let refused = cancel_operator_split(cluster, principal, &request).await?;
+    ensure!(refused.code == 3, "second cancellation: {}", refused.value);
+    let failure: RaftFleetFailure = serde_json::from_value(refused.value["error"].clone())?;
+    ensure!(
+        failure.code == RaftFleetFailureCode::Conflict
+            && failure.outcome == RaftFleetOutcome::NotSubmitted
+            && failure.message.contains("nothing to cancel"),
+        "second cancellation: {failure:?}"
+    );
+
     let control = RaftFleetControl::new(
         &fixture.domain,
         fixture.catalog.clone(),
         vec![directory.clone()],
     )?;
-    let cancellation = FleetRequestIdentity {
-        operation: operation.bytes(),
-        ..request(235, cut.revision())
-    };
-    fixture
-        .catalog
-        .cancel_managed_transition(
-            &cut,
-            &cancellation,
-            directory,
-            &split.selected.plan,
-            TIMEOUT,
-        )
-        .await?;
-    let cancelled = control
+    let replayed = control
         .admit_transition(
             &split.selected.request.principal,
             &split.request.namespace_id,
@@ -342,9 +400,43 @@ async fn check_operator_split_cancellation(cluster: &ManagedCluster) -> Result<(
         )
         .await?;
     ensure!(
-        cancelled.phase == TransitionPhase::Cancelled
-            && cancelled.plan_digest == split.receipt.plan_digest
+        replayed.phase == TransitionPhase::Cancelled
+            && replayed.plan_digest == split.receipt.plan_digest
     );
+    Ok(())
+}
+
+async fn cancel_operator_split(
+    cluster: &ManagedCluster,
+    principal: &str,
+    request: &RaftFleetTransitionCancel,
+) -> Result<crate::managed_fixture::operator::CliReply> {
+    crate::managed_fixture::operator::cancel_transition(
+        &cluster.fixtures[0],
+        &cluster.directory,
+        principal,
+        request,
+    )
+    .await
+}
+
+/// Write to the source group at S3 durability, so that it has an archive.
+async fn seed_source_archive(cluster: &ManagedCluster) -> Result<()> {
+    let seeded = seed_cells(&cluster.hosts, cluster.history).await?;
+    let leader = leader(&cluster.hosts[..3], cluster.history).await?;
+    let handle = cluster.hosts[leader].cell(seeded.cells[0].clone())?;
+    let mut options = CommandOptions::new(
+        CommandId::new(seeded.receipts[0].id.client, 2)?,
+        preparation::retry_deadline()?,
+    );
+    options.durability = Durability::S3;
+    handle
+        .command(
+            &handle.contract("Add")?,
+            2i64.to_be_bytes().to_vec(),
+            options,
+        )
+        .await?;
     Ok(())
 }
 
@@ -658,16 +750,43 @@ async fn run_inner(
         &request.principal,
         &cluster.hosts[0],
         &RaftFleetTransitionSealRequest {
-            catalog_id: prepare_request.catalog_id,
-            namespace_id: prepare_request.namespace_id,
-            operation_id: prepare_request.operation_id,
+            catalog_id: prepare_request.catalog_id.clone(),
+            namespace_id: prepare_request.namespace_id.clone(),
+            operation_id: prepare_request.operation_id.clone(),
             request_id: hex::encode([239; 16]),
-            plan_digest: prepare_request.plan_digest,
+            plan_digest: prepare_request.plan_digest.clone(),
             preparation_digest: preparation.preparation_digest,
         },
     )
     .await?;
     ensure!(authorization.phase == TransitionPhase::SealAuthorized);
+    // Past the seal there is only the way forward.
+    let refused = crate::managed_fixture::operator::cancel_transition(
+        fixture,
+        &reopened_directory,
+        &request.principal,
+        &RaftFleetTransitionCancel {
+            catalog_id: prepare_request.catalog_id,
+            namespace_id: prepare_request.namespace_id,
+            operation_id: prepare_request.operation_id,
+            request_id: hex::encode([238; 16]),
+            expected_revision: fixture.catalog.read(TIMEOUT).await?.revision(),
+            plan_digest: prepare_request.plan_digest,
+        },
+    )
+    .await?;
+    ensure!(
+        refused.code == 3,
+        "cancel after the seal: {}",
+        refused.value
+    );
+    let failure: RaftFleetFailure = serde_json::from_value(refused.value["error"].clone())?;
+    ensure!(
+        failure.code == RaftFleetFailureCode::Conflict
+            && failure.outcome == RaftFleetOutcome::NotSubmitted
+            && failure.message.contains("past its seal"),
+        "cancel after the seal: {failure:?}"
+    );
     let transition = Arc::new(
         fleet
             .reopen_managed_transition(directory, operation, TIMEOUT)

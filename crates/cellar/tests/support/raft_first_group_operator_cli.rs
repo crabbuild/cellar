@@ -117,6 +117,7 @@ impl OperatorCli {
                         Permission::FleetTopology,
                         Permission::FleetMaintenance,
                         Permission::FleetStop,
+                        Permission::FleetCancel,
                     ],
                 )?,
                 principal("reader", READER, vec![Permission::MetadataRead])?,

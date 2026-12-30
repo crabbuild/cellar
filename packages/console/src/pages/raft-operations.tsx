@@ -3,6 +3,7 @@
 import { useState } from "react"
 import { useParams } from "react-router-dom"
 import { Ban, Moon, Play, Search, Sprout, Sun, Workflow } from "lucide-react"
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import {
   Card,
@@ -28,6 +29,7 @@ import {
   PageHeading,
   Refresh,
   Status,
+  ToneIcon,
 } from "@/components/console-ui"
 import {
   RaftAction,
@@ -37,13 +39,18 @@ import {
 } from "@/components/raft-action"
 import { newId } from "@/lib/ids"
 import {
+  byLabel,
   catalogFact,
   short,
+  smallestKeepSet,
+  unqualified,
   useRaft,
   type RaftInventory,
   type RaftOperation,
+  type RaftPendingPark,
   type RaftStatus,
 } from "@/lib/raft"
+import { useSession } from "@/lib/session"
 import { useKept } from "@/lib/workspaces"
 import { range } from "@/pages/raft-topology"
 
@@ -58,20 +65,66 @@ const lookups = {
 } as const
 type Lookup = keyof typeof lookups
 
+/** The fewest nodes that a topology operation may keep. */
+
+/** In the order of the runbook. `setup-child` runs once more before
+ * `verify-child-archives`. */
 const transitionSteps = [
   "admit",
   "prepare",
   "authorize-seal",
   "seal-source",
-  "retire-source",
   "capture-source",
   "setup-child",
   "verify-archive",
-  "verify-child-archives",
   "publish",
   "activate",
+  "verify-child-archives",
+  "retire-source",
   "resume",
 ] as const
+
+/** What a step's request adds to the envelope. The server refuses any field
+ * that the step does not take, so each step names its own. */
+function stepFields(
+  step: (typeof transitionSteps)[number],
+  revision: number,
+  group: { group_id: string; incarnation_id: string },
+  cls: string
+) {
+  const plan = { plan_digest: "" }
+  const unnamed = { group_id: "", incarnation_id: "" }
+  switch (step) {
+    case "admit":
+      return {
+        expected_fleet_revision: revision,
+        expected_directory_digest: "",
+        class: cls,
+        partition: { split: { parent: group, pivot_cell: "" } },
+        children: [],
+      }
+    case "authorize-seal":
+      return { ...plan, preparation_digest: "" }
+    case "seal-source":
+    case "retire-source":
+    case "capture-source":
+      return { ...plan, source: group }
+    case "setup-child":
+      return { ...plan, child: unnamed, step: "install" }
+    case "publish":
+      return { ...plan, archive_digest: "" }
+    case "activate":
+      return { ...plan, ...unnamed }
+    case "resume":
+      return {
+        ...plan,
+        expected_revision: revision,
+        step: "confirm_children",
+      }
+    default:
+      return plan
+  }
+}
 
 export default function RaftOperations() {
   const { fleet = "" } = useParams()
@@ -101,6 +154,9 @@ function FleetWork({ fleet }: { fleet: string }) {
         />
       </PageHeading>
       <RaftUnsettled />
+      {data?.pending_park ? (
+        <UnfinishedPark inventory={data} park={data.pending_park} />
+      ) : null}
       <Feedback query={status}>
         {status.data ? (
           <TopologyStatus status={status.data} inventory={data} />
@@ -140,6 +196,63 @@ function OperationSummary({ value }: { value: RaftOperation }) {
   )
 }
 
+/** A park holds the fleet's one disruption slot until it settles. The plan may be
+ * lost with a reload, so the wake is built from what the fleet kept of it. */
+function UnfinishedPark({
+  inventory,
+  park,
+}: {
+  inventory: RaftInventory
+  park: RaftPendingPark
+}) {
+  const { session } = useSession()
+  const { group_id } = park.group
+  const cls =
+    inventory.namespaces.find((n) => n.namespace_id === park.namespace_id)
+      ?.class ?? short(park.namespace_id)
+  const mine = session.user === park.principal
+  return (
+    <Alert>
+      <ToneIcon tone="warning" />
+      <AlertTitle>A group park is not finished</AlertTitle>
+      <AlertDescription className="space-y-3">
+        <p>
+          The park of group {short(group_id)} in {cls} holds up the fleet: until
+          it ends, the fleet refuses maintenance, evacuation, topology changes
+          and other parks. Waking the group ends it.
+          {mine
+            ? ""
+            : ` Only ${park.principal}, who asked for the park, can wake it.`}
+        </p>
+        <RaftAction
+          label="Wake this group"
+          icon={<Sun data-icon="inline-start" />}
+          title={`Group ${short(group_id)}: wake`}
+          description="Waking restores the group from its archive and ends the park."
+          permission="fleet_topology"
+          path={`/namespaces/${park.namespace_id}/parks/${park.operation_id}/wake`}
+          facts={[
+            ["Group", group_id],
+            ["Namespace", `${cls} (${park.namespace_id})`],
+            ["Operation", park.operation_id],
+            catalogFact(inventory),
+          ]}
+          disabled={!mine}
+          template={() => ({
+            catalog_id: inventory.catalog_id,
+            namespace_id: park.namespace_id,
+            operation_id: park.operation_id,
+            request_id: park.request_id,
+            group: park.group,
+            settlement_request_id: newId(),
+            expected_revision: park.expected_revision,
+          })}
+        />
+      </AlertDescription>
+    </Alert>
+  )
+}
+
 function TopologyStatus({
   status,
   inventory,
@@ -149,6 +262,8 @@ function TopologyStatus({
 }) {
   const hold = status.automation_hold
   const active = inventory?.nodes.filter((n) => n.state === "Active") ?? []
+  const tooFew = inventory !== undefined && active.length < smallestKeepSet
+  const unfit = byLabel(active.filter(unqualified)).map((n) => n.label)
   return (
     <Card>
       <CardHeader>
@@ -204,12 +319,19 @@ function TopologyStatus({
           <section className="space-y-2">
             <h3 className="text-sm font-medium">Active operation</h3>
             <OperationSummary value={status.active} />
+            {status.active.phase === "cancelling" ? (
+              <p className="text-sm text-muted-foreground">
+                Cancellation was requested. The operation ends once the
+                movements already admitted have settled.
+              </p>
+            ) : null}
             <RaftAction
               label="Cancel operation"
               icon={<Ban data-icon="inline-start" />}
               title="Cancel topology operation"
               description="Stop admitting new movements. Movements already admitted settle before the operation reports cancelled."
               permission="fleet_cancel"
+              disabled={status.active.phase === "cancelling"}
               path={`/operations/${status.active.operation_id}/cancel`}
               facts={[
                 ["Operation", status.active.operation_id],
@@ -229,7 +351,9 @@ function TopologyStatus({
             description={
               hold
                 ? "Wait for the catalog to release the hold before starting a rebalance."
-                : "Begin an operation to rebalance across a keep set of at least four active nodes."
+                : tooFew
+                  ? `Placement is idle. An operation needs at least four active nodes to keep, and this fleet has ${active.length}.`
+                  : "Placement is idle. Begin an operation to rebalance across a keep set of at least four active nodes."
             }
           />
         )}
@@ -247,8 +371,15 @@ function TopologyStatus({
           description="Rebalance replicas onto the keep set. The keep set needs 4–1,024 distinct active nodes and a higher policy revision."
           permission="fleet_topology"
           path="/operations"
-          facts={[catalogFact(status)]}
-          disabled={Boolean(status.active || hold)}
+          facts={[
+            ...(unfit.length
+              ? [["Not qualified", unfit.join(", ")] as [string, string]]
+              : []),
+            catalogFact(status),
+          ]}
+          disabled={
+            Boolean(status.active || hold) || active.length < smallestKeepSet
+          }
           template={() => ({
             catalog_id: status.catalog_id,
             operation_id: newId(),
@@ -431,15 +562,27 @@ function NamespaceWork({
             </Select>
           </Field>
           <Field className="min-w-72 flex-1">
-            <FieldLabel htmlFor="ns-operation">
-              Operation ID (blank for a new one)
-            </FieldLabel>
-            <Input
-              id="ns-operation"
-              className="font-mono"
-              value={operation}
-              onChange={(e) => setOperation(e.target.value.trim())}
-            />
+            <FieldLabel htmlFor="ns-operation">Group operation ID</FieldLabel>
+            <div className="flex gap-2">
+              <Input
+                id="ns-operation"
+                className="font-mono"
+                placeholder="32 lowercase hexadecimal digits"
+                value={operation}
+                onChange={(e) => setOperation(e.target.value.trim())}
+              />
+              {/* Offered only when blank: it never replaces an ID that a later
+                  step has to repeat. */}
+              {operation ? null : (
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setOperation(newId())}
+                >
+                  New ID
+                </Button>
+              )}
+            </div>
           </Field>
         </FieldGroup>
         <section className="space-y-2">
@@ -504,6 +647,11 @@ function NamespaceWork({
         </section>
         <section className="space-y-2">
           <h3 className="text-sm font-medium">Hibernation</h3>
+          {target && operation ? null : (
+            <p className="text-sm text-muted-foreground">
+              Choose a live group and enter an operation ID to park or wake it.
+            </p>
+          )}
           {target ? (
             <div className="flex flex-wrap gap-2">
               {(
@@ -518,7 +666,7 @@ function NamespaceWork({
                   label={action[0].toUpperCase() + action.slice(1)}
                   icon={<Icon data-icon="inline-start" />}
                   title={`Group ${short(target.group)}: ${action}`}
-                  description="Parking archives an idle group and releases its replicas; waking restores it from the archive. Status and wake need the exact plan of the park, from the same user. The console remembers it until you reload or sign out, so keep a copy."
+                  description="Parking archives an idle group and releases its replicas; waking restores it from the archive. A wake also ends a park that stays “negotiating”. Status and wake need the exact plan of the park, from the same user. The console remembers it until you reload or sign out, so keep a copy."
                   permission={permission}
                   path={`${base}/parks/${operation}/${action}`}
                   facts={[
@@ -542,18 +690,16 @@ function NamespaceWork({
                 />
               ))}
             </div>
-          ) : (
-            <p className="text-sm text-muted-foreground">
-              Choose a live group and enter an operation ID to park or wake it.
-            </p>
-          )}
+          ) : null}
         </section>
         <section className="space-y-2">
           <h3 className="text-sm font-medium">Range transitions</h3>
           <p className="text-sm text-muted-foreground">
-            Split or merge ranges step by step. Each step body carries
-            step-specific fields; start from the transition basis and the
-            transition status.
+            Split or merge ranges step by step, in the order of the buttons,
+            with setup-child once more before verify-child-archives. Start from
+            the transition basis and the transition status. The status and every
+            step need the operation ID. An admitted split or merge holds the
+            fleet's disruption slot until it finishes or is cancelled.
           </p>
           <div className="flex flex-wrap gap-2">
             <RaftRead
@@ -561,7 +707,7 @@ function NamespaceWork({
               label="Transition basis"
               icon={<Search data-icon="inline-start" />}
               title="Transition basis"
-              description="The directory digest and groups a new transition must name."
+              description="The directory digest and revision that a new transition must name."
               path={`${base}/transition-basis`}
               facts={[place]}
             />
@@ -581,17 +727,45 @@ function NamespaceWork({
                 label={step}
                 icon={<Workflow data-icon="inline-start" />}
                 title={`Transition step: ${step}`}
-                description="Complete the step-specific fields before submitting."
+                description={
+                  step === "admit"
+                    ? "Fill in the empty fields before submitting. Once admitted, no maintenance, park or topology operation can start until this split or merge finishes or is cancelled."
+                    : "Fill in the empty fields before submitting."
+                }
                 permission="fleet_topology"
                 path={`${base}/transitions/${operation}/${step}`}
                 facts={facts}
                 disabled={!operation}
                 template={() => ({
                   ...identity(),
-                  expected_revision: inventory.observed_revision,
+                  ...stepFields(
+                    step,
+                    inventory.observed_revision,
+                    {
+                      group_id: target?.group ?? "",
+                      incarnation_id: target?.incarnation ?? "",
+                    },
+                    cls ?? ""
+                  ),
                 })}
               />
             ))}
+            <RaftAction
+              label="Cancel split or merge"
+              icon={<Ban data-icon="inline-start" />}
+              title="Cancel split or merge"
+              description="Give up an admitted split or merge. This works only before authorize-seal, and releases the fleet's disruption slot. The child groups stay reserved, so a new split or merge needs new IDs. Copy plan_digest from the transition status."
+              permission="fleet_cancel"
+              destructive
+              path={`${base}/transitions/${operation}/cancel`}
+              facts={facts}
+              disabled={!operation}
+              template={() => ({
+                ...identity(),
+                expected_revision: inventory.observed_revision,
+                plan_digest: "",
+              })}
+            />
           </div>
         </section>
       </CardContent>

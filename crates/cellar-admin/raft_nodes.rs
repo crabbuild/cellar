@@ -8,7 +8,7 @@ use axum::{
     Extension, Json,
 };
 use cellar::fleet::management::{
-    RaftFleetFailure, RaftFleetNodeAcceptance, RaftFleetNodeCapacity, RaftFleetRegisterNode,
+    RaftFleetNodeAcceptance, RaftFleetNodeCapacity, RaftFleetRegisterNode,
 };
 use std::sync::Arc;
 
@@ -36,9 +36,10 @@ pub(crate) async fn register(
     principal.require(&fleet, Permission::FleetRegister)?;
     let request = match body {
         Ok(Json(request)) => request,
-        Err(_) => {
-            return Ok(failure(RaftFleetFailure::invalid(
+        Err(rejected) => {
+            return Ok(failure(unreadable(
                 "invalid node registration request",
+                rejected,
             )))
         }
     };
@@ -101,9 +102,10 @@ async fn capacity(
     principal.require(&fleet, Permission::FleetCapacity)?;
     let request = match body {
         Ok(Json(request)) => request,
-        Err(_) => {
-            return Ok(failure(RaftFleetFailure::invalid(
+        Err(rejected) => {
+            return Ok(failure(unreadable(
                 "invalid node capacity request",
+                rejected,
             )))
         }
     };

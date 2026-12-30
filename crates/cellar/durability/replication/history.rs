@@ -27,14 +27,16 @@ use tracing::{info, warn};
 /// others keep their slots, so a large cell never delays the small ones.
 const LARGE_MERGE_BYTES: u64 = 256 << 20;
 
-/// How long a stopped merge has to abort its upload.
-const ABORT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a handoff, or a node that stops, waits for a stopped merge to abort
+/// its upload. Nobody can abort an upload that the store completes already, and
+/// for a large file that can take longer.
+pub(crate) const ABORT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The longest pause between two merges of a history that is still too long.
 const MAX_PAUSE: Duration = Duration::from_secs(2);
 
-/// The pause after a merge that failed. It doubles seven times, to about an
-/// hour, because every attempt can read a whole database.
+/// The pause after a merge that failed. It doubles three times, to four minutes.
+/// Level 1 is tried again as often, so few files gather after an outage.
 #[cfg(not(test))]
 const RETRY_PAUSE: Duration = Duration::from_secs(30);
 #[cfg(test)]
@@ -75,8 +77,8 @@ impl HistoryMerges {
         running.iter().any(|(cell, epoch)| which(cell, *epoch))
     }
 
-    /// Waits until no merge can. A merge of a closed history ends within
-    /// seconds.
+    /// Waits until no merge can. The merges of a closed history end soon, but not
+    /// before the store has answered.
     pub(crate) async fn ended(&self, which: impl Fn(&str, u64) -> bool) {
         let mut running = self.running.subscribe();
         // It fails only without a sender, and this node's merges hold one.
@@ -247,7 +249,7 @@ impl CellHistory {
                         "merging a cell's history failed"
                     );
                     let pause = RETRY_PAUSE * (1 << failures);
-                    failures = (failures + 1).min(7);
+                    failures = (failures + 1).min(3);
                     pause
                 }
             };
@@ -270,10 +272,12 @@ impl CellHistory {
             return Ok(None);
         };
         let started = asyncrt::mono_ms();
+        // A merge of a closed history also ends its upload, however long that
+        // takes: a file must not arrive after the cell's files are deleted.
         let result = asyncrt::select_biased! {
-            "a stopped merge that could not abort its upload in time is dropped";
+            "a node that stops drops a merge that could not end its upload in time";
             _ = async {
-                self.stopped().await;
+                self.node.tasks.stop_token().stopped().await;
                 asyncrt::sleep(ABORT_TIMEOUT).await;
             } => return Ok(None),
             result = self.merge(&merge) => result,
@@ -311,16 +315,19 @@ impl CellHistory {
     /// Waits until a merge can start. None if the history is short.
     async fn ready(&self) -> anyhow::Result<Option<(Merge, SemaphorePermit<'_>)>> {
         self.settle().await?;
+        let is_large = |merge: &Merge| merge.bytes() > LARGE_MERGE_BYTES;
         let Some(merge) = self.next_merge() else {
             return Ok(None);
         };
-        let slots = if merge.bytes() > LARGE_MERGE_BYTES {
-            &self.node.large_slot
-        } else {
-            &self.node.slots
-        };
-        let slot = slots.acquire().await?;
-        // More files can have arrived since.
+        if !is_large(&merge) {
+            let slot = self.node.slots.acquire().await?;
+            // More files can have arrived since, and made it a large merge.
+            let merge = self.next_merge();
+            if !merge.as_ref().is_some_and(is_large) {
+                return Ok(merge.map(|merge| (merge, slot)));
+            }
+        }
+        let slot = self.node.large_slot.acquire().await?;
         Ok(self.next_merge().map(|merge| (merge, slot)))
     }
 
@@ -499,5 +506,47 @@ fn file_info(file: &HistoryFile) -> FileInfo {
         max_txid: TXID(file.max_txid),
         size: file.size as i64,
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cellar_logic::history::MAX_FILES;
+    use futures_util::poll;
+    use std::pin::pin;
+
+    #[tokio::test]
+    async fn a_merge_that_grows_while_it_waits_leaves_the_slots_of_small_ones() {
+        let bucket = Arc::new(object_store::memory::InMemory::new());
+        let storage = ReplicaStorage::new(bucket, Default::default()).unwrap();
+        let tasks = TaskGroup::new(StopToken::new());
+        let node = HistoryMerges::new(storage, LtxHost::default(), tasks, 1);
+        let most = MAX_FILES as u64;
+        let file = |txid| HistoryFile {
+            epoch: 1,
+            level: 1,
+            min_txid: txid,
+            max_txid: txid,
+            size: LARGE_MERGE_BYTES / most,
+        };
+        let mut history = History::new(1, Vec::new());
+        history.set_level_one((1..=most).map(file), false, 0);
+        let cell = CellHistory::new(node.clone(), "Account:busy", 1, history);
+
+        let taken = node.slots.acquire().await.unwrap();
+        let mut ready = pin!(cell.ready());
+        assert!(poll!(ready.as_mut()).is_pending());
+        {
+            let mut state = cell.state.lock().unwrap();
+            let one_more = [file(most + 1)];
+            state.history.set_level_one(one_more, false, 0);
+        }
+        drop(taken);
+
+        let (merge, _slot) = ready.await.unwrap().unwrap();
+        assert!(merge.bytes() > LARGE_MERGE_BYTES);
+        assert_eq!(node.slots.available_permits(), 1);
+        assert_eq!(node.large_slot.available_permits(), 0);
     }
 }

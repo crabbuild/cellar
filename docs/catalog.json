@@ -456,6 +456,18 @@
       "category": "Design"
     },
     {
+      "path": "design/discovery-contracts.md",
+      "title": "Discovery contracts for Fleet and Multi-Raft",
+      "summary": "Define the records, checks and failure behavior that let a shared resolver connect to a current service or storage peer.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design"
+    },
+    {
       "path": "design/event-delivery.md",
       "title": "Event delivery",
       "summary": "Commit an event with business state, deliver it in order, and let each consumer resume without applying it twice.",
@@ -699,6 +711,18 @@
       "path": "design/pglite-wal.md",
       "title": "Optional PGlite databases and WAL replication",
       "summary": "Let a Rust application select PostgreSQL for a named SQL database while keeping SQLite and LTX as the default.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design"
+    },
+    {
+      "path": "design/shared-discovery.md",
+      "title": "Shared discovery for Fleet and Multi-Raft",
+      "summary": "Register workloads automatically and connect callers to verified services as discovery, storage and Raft groups grow independently.",
       "roles": [
         "builder",
         "platform",

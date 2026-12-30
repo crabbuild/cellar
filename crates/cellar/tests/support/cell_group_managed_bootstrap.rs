@@ -453,7 +453,8 @@ async fn cold_group(rooted: bool) -> Result<()> {
             TIMEOUT,
         )
         .await;
-    let blocked = matches!(attempted, Err(FleetCatalogError::Conflict));
+    // The new boot has no capacity yet: refused, and refused before any write.
+    let blocked = matches!(attempted, Err(FleetCatalogError::Refused(reason)) if reason.contains("capacity attestation"));
     let after = f.catalog.read(TIMEOUT).await?.revision();
     if !blocked || after != cut.revision() {
         close_group_nodes(nodes, &hosts).await?;

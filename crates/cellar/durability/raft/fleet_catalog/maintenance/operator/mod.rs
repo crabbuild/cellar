@@ -137,11 +137,20 @@ impl FleetCatalog {
                     .await
                     .map_err(|_| FleetCatalogError::Closed)??;
                 let node = self.host_from_record(snapshot, request.node).await?;
-                if node.state() != FleetNodeState::Active
-                    || node.record.isolation.is_some()
-                    || node.boot_binding()?.process != request.expected_process.bytes()
-                {
-                    return Err(FleetCatalogError::Conflict);
+                if node.state() != FleetNodeState::Active {
+                    return Err(FleetCatalogError::Refused(
+                        "Only an active node can be prepared for maintenance.",
+                    ));
+                }
+                if node.record.isolation.is_some() {
+                    return Err(FleetCatalogError::Refused(
+                        "This node is isolated, so maintenance cannot be prepared for it.",
+                    ));
+                }
+                if node.boot_binding()?.process != request.expected_process.bytes() {
+                    return Err(FleetCatalogError::Refused(
+                        "The node runs another process than the request names.",
+                    ));
                 }
                 self.confirm_boot(snapshot, &node.record).await?;
                 let record = Record {

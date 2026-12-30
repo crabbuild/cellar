@@ -318,11 +318,11 @@ For a 256 MiB round trip with 1 GiB of guest RAM, use `600 --transfer-test 2`.
 
 ## Benchmark Linux startup
 
-Use `Image::compile_cached_serial(&kernel, &cache, cpus)` for serial,
-optimizing Wasmtime compilation. The first build may take longer. Guest
-CPU count remains independent. Run the [profile benchmark](../../tools/qualification/unkernel/codegen.py)
-with `--scratch "$(mktemp -d)"` after building the release `unkernel-compare`
-example to compare first load and cache reuse across processes.
+Use `Image::compile_cached_parallel(&kernel, &cache, cpus, 4)` for four temporary compiler threads.
+One vCPU selects compute. Two to sixteen select compact dispatch. Both share the corresponding
+private serial cache. Parallel compilation can raise peak memory.
+Run the [profile benchmark](../../tools/qualification/unkernel/codegen.py) with `--scratch "$(mktemp -d)"`
+after building the release `unkernel-compare` example to compare cold and cached loads.
 
 The [pressure benchmark](governor.rs) takes a cell count, guest slots, rounds
 and mode. It holds admitted guests until every request returns, checks Linux
@@ -425,23 +425,26 @@ Startup excludes the command and teardown. Every timed run checks Linux output.
 RSS includes runtime overhead and allocator retention after template invalidation.
 Samples depend on host pressure and do not establish a peak or guest RAM limit.
 
-Latencies use nearest-rank percentiles in microseconds. Throughput counts
-completed commands over timed batches. Compare the first batch with later
-requests to decide where to compile the image.
+Latencies use nearest-rank percentiles in microseconds. Throughput counts completed commands over timed batches.
+Compare the first batch with later requests to decide where to compile the image.
 
-The [paired harness](../../tools/qualification/unkernel/compare.py) uses fresh caches and reverses process order in pass two.
-`optimized_over_baseline` compares serial with portable. Ratios below one in `relative_to_wasmkernel` favor Cellar.
+The [paired harness](../../tools/qualification/unkernel/compare.py) uses fresh caches and reverses process order. Ratios below one in `relative_to_wasmkernel` favor Cellar.
 
-At one vCPU, `--extended` adds raw file transfers (`native`, one extra boot) and uncached guest translation (`jit`, 256 blocks per VM) alongside full-scan `compute`.
+At one vCPU, `--extended` adds native transfers, parallel compilation and translation (`jit` and `jit-chained`, 256 blocks per VM). Each `jit_activity` row lists installed blocks, reused blocks and compilation nanoseconds per operation. The summary combines both passes.
 
 `repeatability` requires 20+ samples per pass, faster p50 and p95 on every workload in both orders and no increase in peak RSS, CPU or wall time.
 
 ```sh
 cargo build --release --locked -j1 -p cellar-container --features unkernel-wasmtime --example unkernel-compare
 python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellar-comparison" --rounds 20 --extended
+python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellar-comparison" --rounds 20 --native-transfer-bytes 1048576
+python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellar-comparison" --rounds 20 --shared-file-bytes 1048576
+python3 tools/qualification/unkernel/codegen.py --scratch "$HOME/Workspace/cellar-comparison" --rounds 20
 ```
 
-Each round verifies a distinct 65,553-byte upload and download including API codecs. `file_us` times a separate 64 KiB guest write and length check.
+The [compiler comparison](../../tools/qualification/unkernel/codegen.py) restarts the host with only the kernel cache. For `cached-jit`, compare kernel preparation (`compile_us`) with guest translation (`jit.compile_ns`) and the highest per-VM compiled image charge (`jit.peak_vm_bytes`).
 
-Both hosts use offline 256 MiB guests with one CPU by default. Kernels differ. Compare through a checked command and save to include lazy restoration.
-Cellar saves on success. The reference saves explicitly. Process peak RSS and CPU time include startup.
+Each round verifies a distinct 65,553-byte transfer by default. `--native-transfer-bytes` compares only native I/O and WasmKernel at 1–1,048,576 bytes on one vCPU. `file_us` measures a separate 64 KiB guest write and length check.
+
+The main comparison uses different kernels with 256 MiB and one CPU by default. Compare through save to include lazy restoration. Peak RSS and CPU time include startup.
+The separate kwshm test uses the same base kernel. Both hosts reopen, copy, check and close each time. File creation and one warmup round are outside the latency samples.

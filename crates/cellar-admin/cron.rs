@@ -132,7 +132,7 @@ pub(crate) async fn update(
             json!({"configuration":configuration,"operation":operation,"propagation":"pending"}),
         )),
         Err(error) => Ok(Json(
-            json!({"error":error.to_string(),"operation":operation}),
+            json!({"error":crate::api::failure_message(&error),"operation":operation}),
         )),
     }
 }

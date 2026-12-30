@@ -197,7 +197,9 @@ impl AuditStore {
     }
 
     /// Records what became of one attempt. A refusal says nothing about the other
-    /// attempts, so it never replaces what one of them left.
+    /// attempts, so it never replaces what one of them left. A Raft change records
+    /// the stage that the fleet confirmed, and a retry that got no answer says
+    /// nothing against that stage either.
     pub fn finish(&self, operation: &mut Operation, status: &str) -> Result<()> {
         let finished = now();
         let connection = self
@@ -205,7 +207,7 @@ impl AuditStore {
             .lock()
             .map_err(|_| anyhow::anyhow!("audit store unavailable"))?;
         connection.execute(
-                "UPDATE operations SET status=?1,finished_at=?2 WHERE fleet=?3 AND actor=?4 AND id=?5 AND (finished_at IS NULL OR ?1 NOT IN ('rejected','not_submitted')) AND (action NOT IN ('stop','outbox_retry','subscription_change','outbox_destroy','outbox_recreate','stream_retire') OR status NOT IN ('succeeded','incomplete','failed')) AND NOT (action IN ('raft_topology','raft_topology_cancel','raft_node_register','raft_node_qualify','raft_node_activate','raft_node_evacuate','raft_node_prepare_removal','raft_node_stop','raft_node_remove','raft_node_cancel') AND status='accepted')",
+                "UPDATE operations SET status=?1,finished_at=?2 WHERE fleet=?3 AND actor=?4 AND id=?5 AND (finished_at IS NULL OR ?1 NOT IN ('rejected','not_submitted')) AND (action NOT IN ('stop','outbox_retry','subscription_change','outbox_destroy','outbox_recreate','stream_retire') OR status NOT IN ('succeeded','incomplete','failed')) AND NOT (substr(action,1,5)='raft_' AND (status='accepted' OR (?1='outcome_unknown' AND status NOT IN ('outcome_unknown','rejected','not_submitted'))))",
                 params![
                     status,
                     finished,
@@ -244,6 +246,22 @@ impl AuditStore {
                 Err(error.context(both))
             }
         }
+    }
+
+    /// A wake says what became of the park that it ended. That settles the
+    /// record of a park whose own answer was lost.
+    pub(crate) fn reconcile_park(
+        &self,
+        fleet: &str,
+        actor: &str,
+        id: &str,
+        status: &str,
+    ) -> Result<()> {
+        self.connection.lock().map_err(|_| anyhow::anyhow!("audit store unavailable"))?.execute(
+            "UPDATE operations SET status=?,finished_at=COALESCE(finished_at,?) WHERE fleet=? AND actor=? AND id=? AND action='raft_group_park' AND status='outcome_unknown'",
+            params![status, now(), fleet, actor, id],
+        )?;
+        Ok(())
     }
 
     pub(crate) fn reconcile_stop(
@@ -915,6 +933,42 @@ mod lifecycle_tests {
             anyhow::bail!("recorded change expected")
         };
         assert_eq!(operation.status, "outcome_unknown");
+        Ok(())
+    }
+
+    #[test]
+    fn a_wake_settles_only_a_park_whose_answer_was_lost() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = AuditStore::open(&dir.path().join("raft.sqlite"))?;
+        for (id, action, left) in [
+            ("lost", "raft_group_park", "outcome_unknown"),
+            ("refused", "raft_group_park", "not_submitted"),
+            ("wake", "raft_group_wake", "outcome_unknown"),
+        ] {
+            let Begin::Started(mut operation) =
+                store.begin(id, "fleet", "alice", "catalog/park", action, "digest")?
+            else {
+                anyhow::bail!("new change expected")
+            };
+            store.finish(&mut operation, left)?;
+        }
+        // Someone else's wake, or another fleet's, says nothing about this one.
+        store.reconcile_park("fleet", "bob", "lost", "superseded")?;
+        store.reconcile_park("other", "alice", "lost", "superseded")?;
+        for id in ["lost", "refused", "wake"] {
+            store.reconcile_park("fleet", "alice", id, "superseded")?;
+        }
+        let status = |id: &str| -> Result<String> {
+            Ok(store
+                .list("fleet")?
+                .into_iter()
+                .find(|operation| operation.id == id)
+                .ok_or_else(|| anyhow::anyhow!("missing record"))?
+                .status)
+        };
+        assert_eq!(status("lost")?, "superseded");
+        assert_eq!(status("refused")?, "not_submitted");
+        assert_eq!(status("wake")?, "outcome_unknown");
         Ok(())
     }
 

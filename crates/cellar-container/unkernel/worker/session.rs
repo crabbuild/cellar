@@ -75,6 +75,7 @@ impl IsolatedWorker {
             config.class == self.class
                 && image.root_id() == self.root_id()
                 && !image.hardware()
+                && !image.shared_files
                 && image.virtual_cpus() == self.profile.cpus
                 && config.memory_mib == self.profile.mib,
             Validation

@@ -2,8 +2,7 @@
 
 # Disposable Linux guests with unkernel
 
-The Cellar Native Linux Runtime gives a root cell a temporary Linux shell and
-filesystem using upstream unkernel and Wasmtime. No Docker socket is needed.
+The native runtime gives a root cell a temporary Linux shell and filesystem using upstream unkernel and Wasmtime.
 
 Status: **Experimental** · [Provider](unkernel/mod.rs) · [Rust test](tests/unkernel.rs) · [Durable Object test](../cellar-javascript/tests/unkernel.rs)
 
@@ -17,8 +16,7 @@ flowchart LR
     N --> W
 ```
 
-Try the [runnable Rust example](../../examples/native-unkernel/README.md) to
-execute Linux commands and retrieve their results from SQLite after a restart.
+The [Rust example](../../examples/native-unkernel/README.md) stores command results in SQLite and reads them after restart.
 
 ## Configure the host
 
@@ -29,10 +27,14 @@ Compile once and share the image. Native execution needs neither Node.js nor Doc
 | --- | --- |
 | `Image::compile_cached(&bytes, directory)` | Verify the kernel on load. Protect the private absolute cache like executable code. Keys cover kernel, CPU profile and rewriter. Guest data stays out. |
 | `Image::compile_cached_compute(&bytes, directory)` | Scan RAM on capture. Restore private copy-on-write mappings on Linux and macOS when possible, otherwise copy saved pages. |
-| `Image::compile_jit(&bytes, 256)` | Experimental single-CPU acceleration for trusted jobs. Each VM gets 1–512 compilation attempts and up to 2 MiB of Wasm source. Budget native code separately. No disk cache. Exhaustion returns to the interpreter. |
+| `Image::compile_jit(&bytes, 256)` | Experimental single-CPU acceleration for trusted jobs. No disk cache. |
+| `Image::compile_cached_jit(&bytes, directory, 256)` | Reuse the compute kernel cache. Each VM compiles its own guest blocks in memory, including after recovery. |
 
-Check `image.guest_jit_stats()` for image-wide counters. This example uses `anyhow` and reads `unkernel.wasm` from the working directory.
-Keep the provider in your application and pass the cell context to each job.
+Each VM gets 1–512 compilation attempts, up to 2 MiB of Wasm source and 16 MiB of compiled guest images. Expensive compilation raises the hotness threshold. Each task waits for 16,384 interpreter stub calls before reusing other tasks’ blocks. Up to 1,024 extra bindings remain charged until their stores exit. Exhaustion returns to the interpreter.
+
+Optional `image.with_jit_chaining()?` links blocks through private task tables. In `image.guest_jit_stats()`, `chained` counts translations containing tail calls, `rebound` counts task reuse and `binding_limit` counts fallbacks at the binding cap. Budget separately for compiler scratch space, Wasmtime stores and the kernel.
+
+This example uses `anyhow` and reads `unkernel.wasm` from the working directory. Share the provider and pass the cell context to each job.
 
 ```rust,no_run
 use cellar::sdk::{containers::ExecOutput, Context};

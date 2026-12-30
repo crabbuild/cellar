@@ -45,7 +45,11 @@ mod template_memory;
 #[cfg(feature = "unkernel-wasmtime")]
 pub use template_memory::TemplateMemoryLimit;
 #[cfg(feature = "unkernel-wasmtime")]
+mod share_rows;
+#[cfg(feature = "unkernel-wasmtime")]
 mod shares;
+#[cfg(feature = "unkernel-wasmtime")]
+pub use shares::ShareLimits;
 #[cfg(feature = "unkernel-wasmtime")]
 mod volume;
 #[cfg(feature = "unkernel-wasmtime")]
@@ -60,8 +64,8 @@ mod workspace;
 pub use worker::IsolatedWorker;
 #[cfg(feature = "unkernel-wasmtime")]
 pub use workspace::{
-    CheckpointStats, GuestConsole, GuestProcess, GuestTcp, ManagedSession, Sandbox, SandboxManager,
-    Terminal, WindowSize, Workspace, WorkspaceFenced,
+    CheckpointPublication, CheckpointStats, GuestConsole, GuestProcess, GuestTcp, ManagedSession,
+    Sandbox, SandboxManager, Terminal, WindowSize, Workspace, WorkspaceFenced,
 };
 
 use crate::{

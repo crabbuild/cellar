@@ -2,7 +2,7 @@
 
 //! Each parked Linux task owns a Wasmtime async call and its own Store.
 //! Each virtual CPU polls one Linux task at a time on its own domain worker.
-use super::{host::Host, jit, vsock::Bus};
+use super::{compiler::CompilerPool, host::Host, jit, vsock::Bus};
 use anyhow::{ensure, Context as _, Result};
 use sha2::{Digest, Sha256};
 use std::{
@@ -30,6 +30,7 @@ pub(in crate::unkernel) const HASH: &str =
 enum Profile {
     Portable,
     Serial,
+    Compact,
     Compute,
     #[cfg(feature = "unkernel-hvf")]
     Hardware,
@@ -48,6 +49,7 @@ pub struct Image {
     iterations: Option<Arc<std::sync::atomic::AtomicU64>>,
     engine: Engine,
     kernel: Module,
+    ranks: Option<super::compact::Ranks>,
     initrd: Arc<[u8]>,
     template: Arc<super::disk::Template>,
     // Bytes adopts the verified Vec's allocation. Converting a large root
@@ -58,6 +60,7 @@ pub struct Image {
     rewrite_hit: bool,
     digest: &'static str,
     hardware_checkpoints: bool,
+    pub(in crate::unkernel) shared_files: bool,
     profile: Profile,
     jit: Option<Arc<jit::Settings>>,
 }
@@ -116,6 +119,25 @@ impl Image {
         Self::load(bytes, Some(directory), cpus, Profile::Serial)
     }
 
+    /// Experimental lower-memory task dispatch for the pinned 2–16 CPU
+    /// kernel. Replace its fixed indirect table with typed dispatch code.
+    /// Fresh boots start the first RCU quiescent-state scan without a tick
+    /// delay. Restores preserve guest changes to this setting. The profile
+    /// keeps separate task Stores, exact dirty tracking, interruption
+    /// and the Linux checkpoint ABI. Requires a trusted private compiler
+    /// cache as for [`Self::compile_cached_serial`].
+    pub fn compile_cached_compact(
+        bytes: &[u8],
+        directory: &std::path::Path,
+        cpus: u32,
+    ) -> Result<Self> {
+        ensure!(
+            (2..=16).contains(&cpus),
+            "compact dispatch requires 2–16 virtual CPUs"
+        );
+        Self::load(bytes, Some(directory), cpus, Profile::Compact)
+    }
+
     /// Optimize a single-CPU guest for long computations with infrequent
     /// snapshots. Skip store instrumentation and scan RAM on each checkpoint.
     /// Linux and macOS can restore a private copy-on-write image. Other
@@ -126,16 +148,70 @@ impl Image {
         Self::load(bytes, Some(directory), 1, Profile::Compute)
     }
 
+    /// Optimize the kernel using 2–16 temporary compiler threads at host setup.
+    /// One vCPU selects [compute](Self::compile_cached_compute), 2–16 select
+    /// [compact dispatch](Self::compile_cached_compact). In both cases the
+    /// usual private cache is shared with the corresponding serial compiler.
+    /// The threads join before returning, including on a cache hit or error.
+    /// Budget extra peak memory for each concurrent compilation.
+    pub fn compile_cached_parallel(
+        bytes: &[u8],
+        directory: &std::path::Path,
+        cpus: u32,
+        compiler_threads: usize,
+    ) -> Result<Self> {
+        let profile = match cpus {
+            1 => Profile::Compute,
+            2..=16 => Profile::Compact,
+            _ => anyhow::bail!("expected 1 to 16 virtual CPUs"),
+        };
+        let pool = CompilerPool::new(compiler_threads)?;
+        Self::load_with_pool(bytes, Some(directory), cpus, profile, Some(pool))
+    }
+
     /// Experimental kwemu acceleration for trusted single-CPU computations.
     /// Each VM can request 1–512 block compilations in total. Remaining
     /// blocks run in the interpreter. Budget host memory for generated code.
     /// The engine has no disk cache so guest code cannot populate it.
     /// A checkpoint scans RAM and never includes compiled code.
     pub fn compile_jit(bytes: &[u8], max_blocks: u32) -> Result<Self> {
+        Self::load_jit(bytes, None, max_blocks)
+    }
+
+    /// Reuse a trusted kernel cache across restarts with guest JIT enabled.
+    /// Shares the single-CPU compute profile's kernel and rewrite. Only the
+    /// verified kernel uses the private directory. Generated guest blocks
+    /// live in memory and are compiled again on a restored VM.
+    pub fn compile_cached_jit(
+        bytes: &[u8],
+        directory: &std::path::Path,
+        max_blocks: u32,
+    ) -> Result<Self> {
+        Self::load_jit(bytes, Some(directory), max_blocks)
+    }
+
+    fn load_jit(
+        bytes: &[u8],
+        directory: Option<&std::path::Path>,
+        max_blocks: u32,
+    ) -> Result<Self> {
         let settings = jit::Settings::new(max_blocks)?;
-        let mut image = Self::load(bytes, None, 1, Profile::Compute)?;
+        let mut image = Self::load(bytes, directory, 1, Profile::Compute)?;
         image.jit = Some(Arc::new(settings));
         Ok(image)
+    }
+
+    /// Allow experimental tail calls between guest JIT blocks. Each Linux
+    /// task allocates its own dispatch table on demand. This can increase
+    /// compilation costs. Opt in at setup on a single-CPU JIT image only.
+    pub fn with_jit_chaining(mut self) -> Result<Self> {
+        let settings = self
+            .jit
+            .as_mut()
+            .and_then(Arc::get_mut)
+            .context("chaining requires an unused guest JIT image")?;
+        settings.chaining = true;
+        Ok(self)
     }
 
     /// Cumulative block activity across all guests using this image.
@@ -192,6 +268,11 @@ impl Image {
     }
 
     pub(in crate::unkernel) fn bind_backend(&self, binding: &mut Vec<u8>) {
+        // The guest only probes kwshm during boot. A restored driver must
+        // find the same device even when a checkpoint has no open exports.
+        if self.shared_files {
+            binding.extend_from_slice(b"\0kwshm\0");
+        }
         #[cfg(feature = "unkernel-hvf")]
         if self.profile == Profile::Hardware {
             use wasmkernel_lane::contract::{KW_ABI_VERSION, WKCPU_VERSION};
@@ -199,8 +280,15 @@ impl Image {
             binding.extend_from_slice(&KW_ABI_VERSION.to_le_bytes());
             binding.extend_from_slice(&WKCPU_VERSION.to_le_bytes());
         }
-        #[cfg(not(feature = "unkernel-hvf"))]
-        let _ = binding;
+    }
+
+    /// Enable the pinned Linux kwshm driver for named files in /dev/shm.
+    /// Only embedded Wasmtime sessions can access these files. All nodes
+    /// restoring this image must enable the device. Off by default.
+    pub fn with_shared_files(mut self) -> Result<Self> {
+        ensure!(!self.hardware(), "shared files require portable Wasmtime");
+        self.shared_files = true;
+        Ok(self)
     }
 
     /// Compile the digest-pinned set R SMP kernel for one disposable Apple
@@ -278,9 +366,19 @@ impl Image {
         cpus: u32,
         profile: Profile,
     ) -> Result<Self> {
+        Self::load_with_pool(bytes, directory, cpus, profile, None)
+    }
+
+    fn load_with_pool(
+        bytes: &[u8],
+        directory: Option<&std::path::Path>,
+        cpus: u32,
+        profile: Profile,
+        pool: Option<CompilerPool>,
+    ) -> Result<Self> {
         let hardware = !matches!(
             profile,
-            Profile::Portable | Profile::Serial | Profile::Compute
+            Profile::Portable | Profile::Serial | Profile::Compact | Profile::Compute
         );
 
         const SET_R: &str = "ffa97f46e8530b18dd949fd2c2df3ae2519d7ed8e3f4673e2ed754f82998db6c";
@@ -309,9 +407,13 @@ impl Image {
             .wasm_multi_memory(true)
             .wasm_threads(true)
             .epoch_interruption(true);
-        if profile == Profile::Serial || compute {
+        let compact = profile == Profile::Compact;
+        if compact || compute {
+            config.wasm_tail_call(true);
+        }
+        if profile == Profile::Serial || compute || compact {
             config
-                .parallel_compilation(false)
+                .parallel_compilation(pool.is_some())
                 .cranelift_opt_level(wasmtime::OptLevel::Speed)
                 // Retain trap frames but omit the rewritten kernel's PC map.
                 .generate_address_map(false);
@@ -334,6 +436,7 @@ impl Image {
             let subtree = match profile {
                 Profile::Portable => "wasmtime",
                 Profile::Serial => "wasmtime-serial",
+                Profile::Compact => "wasmtime-compact",
                 Profile::Compute => "wasmtime-compute",
                 #[cfg(feature = "unkernel-hvf")]
                 Profile::Hardware => "wasmtime-hvf",
@@ -352,8 +455,12 @@ impl Image {
         // A hardware guest must never consume the portable profile's rewrite.
         let path = directory.filter(|_| !hardware).map(|dir| {
             let path = super::cache::path(dir, cpus > 1, paired_flags);
-            if compute {
-                path.with_extension("compute.wasm")
+            if compact {
+                let key = hex::encode(Sha256::digest(include_bytes!("compact.rs")));
+                path.with_extension(format!("compact-{key}.wasm"))
+            } else if compute {
+                let key = hex::encode(Sha256::digest(include_bytes!("jit_stubs.rs")));
+                path.with_extension(format!("compute-{key}.wasm"))
             } else {
                 path
             }
@@ -373,10 +480,26 @@ impl Image {
                 } else {
                     Some(Marks::Exact)
                 };
-                Self::rewrite(bytes, cpus, marks)?
+                let module = Self::rewrite(bytes, cpus, marks)?;
+                if compact {
+                    super::compact::rewrite(&module)?
+                } else {
+                    module
+                }
             }
         };
-        let kernel = Module::from_binary(&engine, &wasm)?;
+        let ranks = compact
+            .then(|| super::compact::Ranks::read(&wasm))
+            .transpose()?;
+        let compile = || Module::from_binary(&engine, &wasm);
+        let kernel = match pool {
+            Some(pool) => pool.compile(compile)??,
+            None => compile()?,
+        };
+        ensure!(
+            !compact || kernel.get_export("__indirect_function_table").is_none(),
+            "unexpected compact dispatch table"
+        );
         ensure!(
             kernel
                 .imports()
@@ -430,6 +553,7 @@ impl Image {
         }
         Ok(Self {
             cpus,
+            ranks,
             paired_flags,
             hardware,
             #[cfg(feature = "unkernel-hvf")]
@@ -445,6 +569,7 @@ impl Image {
             rewrite_hit,
             digest: expected,
             hardware_checkpoints: false,
+            shared_files: false,
             profile,
             jit: None,
             cache_hit: cache.is_some_and(|c| c.cache_hits() > 0),
@@ -461,6 +586,9 @@ impl Image {
         let bytes = smp.as_deref().unwrap_or(bytes);
         use super::rewrite::{Bodies, Module as Rewrite};
         let mut module = Rewrite::new();
+        let stubs = (marks == Some(super::dirty::Marks::FullScan))
+            .then(|| super::jit_stubs::Plan::read(bytes))
+            .transpose()?;
         let mut exports = ExportSection::new();
         let mut arities = Vec::new();
         let mut params = Vec::new();
@@ -516,6 +644,15 @@ impl Image {
                         data: &bytes[range.start as usize..range.end as usize],
                     });
                 }
+                Payload::GlobalSection(section) if stubs.is_some() => {
+                    let mut globals = wasm_encoder::GlobalSection::new();
+                    RoundtripReencoder.parse_global_section(&mut globals, section)?;
+                    stubs
+                        .as_ref()
+                        .context("missing kwemu plan")?
+                        .append_countdown(&mut globals)?;
+                    module.section(&globals);
+                }
                 Payload::CodeSectionStart { count, size, .. } => {
                     module.start_code(count, size);
                     functions = count;
@@ -526,7 +663,15 @@ impl Image {
                 Payload::CodeSectionEntry(body) => {
                     // The first function initializes the shared memory before
                     // any secondary CPU starts.
-                    if let Some(marks) = marks.filter(|_| !shared_init || module.written() != 0) {
+                    let stub = match &stubs {
+                        Some(plan) => plan.rewrite(module.written(), body.as_bytes())?,
+                        None => None,
+                    };
+                    if let Some(bytes) = stub {
+                        module.raw(&bytes);
+                    } else if let Some(marks) =
+                        marks.filter(|_| !shared_init || module.written() != 0)
+                    {
                         super::dirty::instrument(
                             body,
                             params[module.written() as usize],
@@ -632,6 +777,9 @@ impl Image {
         ensure!(meter.sample(), "CPU budget exhausted");
         let memory = SharedMemory::new(&self.engine, MemoryType::shared(mib * 16, mib * 16)?)?;
         let mut host = Host::new(bus, stop.clone(), self.initrd.clone());
+        if let Some(ranks) = &self.ranks {
+            host.ranks = Some(ranks.allocate(&self.engine)?);
+        }
         if self.profile == Profile::Compute {
             host.tracker = super::memory::Tracker::compute();
         } else {
@@ -652,7 +800,12 @@ impl Image {
         // The pinned single-CPU initializer only zeroes BSS. A restore
         // replaces the whole image, including data and all zero holes.
         if boot.restore.is_none() {
-            host.initialize(&memory, &self.initial)?;
+            // SAFETY: this allocation has just been created. No worker,
+            // guest instance or hardware mapping has access to it yet.
+            let ram = unsafe { super::ram::Ram::exclusive(&memory) };
+            for (at, data) in &self.initial {
+                ram.put(*at, data)?;
+            }
         }
         self.schedule(memory, host, boot.restore, None, Some(workers))
     }
@@ -677,6 +830,7 @@ impl Image {
         } else {
             host.dirty.clone()
         };
+        let ranks = host.ranks.clone();
         let state = Arc::new(Mutex::new(State {
             host,
             regs: [Val::I64(0); 4],
@@ -689,6 +843,9 @@ impl Image {
         linker.define(&store, "env", "memory", memory.clone())?;
         if let Some(flags) = dirty {
             linker.define(&store, "cellar", "dirty", flags)?;
+        }
+        if let Some(ranks) = ranks {
+            linker.define(&store, "cellar", "ranks", ranks)?;
         }
         #[cfg(feature = "unkernel-hvf")]
         let _native = if self.hardware && !self.is_kvm() {
@@ -820,6 +977,7 @@ impl Image {
                 "wasm_switch_to"
                     | "memory"
                     | "dirty"
+                    | "ranks"
                     | "wasm_stack_drop"
                     | "wasm_cpu_start"
                     | "wasm_cpu_count"
@@ -869,6 +1027,7 @@ impl Image {
                 && (imp.module() == wasmkernel_lane::contract::IMPORT_MODULE
                     || name == wasmkernel_lane::contract::PROBE);
             let op = name.to_owned();
+            let single = self.cpus == 1 && !self.hardware;
             let memory = memory.clone();
             linker.func_new(imp.module(), name, ty, move |c, args, result| {
                 let mut state = c.data().lock().unwrap();
@@ -882,7 +1041,15 @@ impl Image {
                     if native {
                         return super::hvf::call(host, &op, args);
                     }
-                    host.call(&op, &memory, args)
+                    let ram = if single {
+                        // SAFETY: there is one scheduler, suspended inside
+                        // this synchronous import. No secondary CPU or
+                        // hardware backend can access the allocation.
+                        unsafe { super::ram::Ram::exclusive(&memory) }
+                    } else {
+                        super::ram::Ram::from(&memory)
+                    };
+                    host.call(&op, ram, args)
                 };
                 let answer = dispatch();
                 let n = answer.map_err(|e| wasmtime::format_err!("{op}: {e:#}"))?;
@@ -972,12 +1139,25 @@ pub(super) struct Shared {
 }
 
 impl Shared {
-    pub(super) fn check_execution(&self) -> wasmtime::Result<()> {
+    #[cfg(test)]
+    pub(super) fn test_task(stop: CancellationToken) -> Self {
+        let (_client, bus) = Bus::new();
+        Self::new(Arc::new(Mutex::new(State {
+            host: Host::new(bus, stop, Arc::from([])),
+            regs: [Val::I64(0); 4],
+            dropped: Vec::new(),
+            prev: 0,
+            switch: None,
+        })))
+    }
+
+    /// Check cancellation and the shared CPU meter at both ends of compilation.
+    pub(super) fn checked_guest_time_ns(&self) -> wasmtime::Result<u64> {
         let mut state = self.lock().unwrap();
         if state.host.stop.is_cancelled() || state.host.check_cpu().is_err() {
             return Err(wasmtime::format_err!("guest execution stopped"));
         }
-        Ok(())
+        Ok(state.host.now(1))
     }
 
     fn new(cpu: Arc<Mutex<State>>) -> Self {

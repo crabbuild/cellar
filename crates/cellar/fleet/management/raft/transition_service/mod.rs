@@ -133,7 +133,7 @@ impl RaftFleetControl {
         timeout: Duration,
     ) -> Result<()> {
         self.check_catalog(&request.catalog_id)?;
-        records::catalog_id(&request.plan_digest)?;
+        records::digest("plan_digest", &request.plan_digest)?;
         records::revision(request.expected_revision)?;
         let operation = ProposalId::new(records::id(&request.operation_id)?)
             .map_err(|_| RaftFleetFailure::invalid("transition operation ID"))?;

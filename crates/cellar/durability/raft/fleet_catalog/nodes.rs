@@ -193,6 +193,8 @@ impl NodeRecord {
             operation: self.operation,
             process: self.boot.as_ref().map(|boot| boot.process),
             isolated: self.isolation.is_some(),
+            // Read from the capacity record, not from this one.
+            qualified: false,
         }
     }
 
@@ -1174,7 +1176,9 @@ impl FleetCatalog {
                 return Err(FleetCatalogError::Limit);
             }
             if !claims.insert(&record) {
-                return Err(FleetCatalogError::Conflict);
+                return Err(FleetCatalogError::Refused(
+                    "Another node already has this node ID, disk ID, storage instance or label.",
+                ));
             }
             let commit = self.commit_inner(snapshot, &mutation).await?;
             if commit.applied_revision == commit.snapshot.revision()

@@ -1527,6 +1527,7 @@ const raftNode = (digit: string, values = {}) => ({
   operation: null,
   process: id("f"),
   isolated: false,
+  qualified: true,
   voters: 1,
   ...values,
 })
@@ -1672,6 +1673,26 @@ const operators = {
   },
 }
 
+test("registering a node says where its capability digest comes from", async ({
+  page,
+}) => {
+  await open(page, "/fleets/main/nodes", {
+    ...raft,
+    "/session": {
+      ...session,
+      grants: {
+        ...session.grants,
+        main: [...session.grants.main, "fleet_register"],
+      },
+    },
+  })
+  await page.getByRole("button", { name: "Register node" }).click()
+  // The template leaves the digest empty.
+  await expect(
+    page.getByRole("dialog", { name: "Register a node" })
+  ).toContainText("Inspect an enrolled node to copy it")
+})
+
 test("a Raft change names its target, and keeps its request until it is settled", async ({
   page,
 }) => {
@@ -1752,7 +1773,7 @@ test("a refused Raft request says so, and waking repeats the plan of the park", 
   })
   await page.getByLabel("Live group").click()
   await page.getByRole("option", { name: /^bbbbbbbb/ }).click()
-  await page.getByLabel("Operation ID (blank for a new one)").fill(id("9"))
+  await page.getByLabel("Group operation ID").fill(id("9"))
   const dialog = page.getByRole("dialog")
   await page.getByRole("button", { name: "Park", exact: true }).click()
   await expect(dialog).toContainText(`Group: ${id("b")}`)
@@ -1767,6 +1788,13 @@ test("a refused Raft request says so, and waking repeats the plan of the park", 
   const built = await text.inputValue()
   await text.fill(built.replace("12345", "12346"))
   await expect(dialog).toContainText("it also needs a new request_id")
+  // With a new one the text is a new request, so there is no more to say.
+  await text.fill(
+    built
+      .replace("12345", "12346")
+      .replace(JSON.parse(built).request_id, id("c"))
+  )
+  await expect(dialog).not.toContainText("it also needs a new request_id")
   await text.fill(built)
   // It is settled, so the next one is built from what the page shows by then.
   await page.keyboard.press("Escape")
@@ -1787,6 +1815,7 @@ test("a later refusal does not settle a Raft request whose reply got lost", asyn
   const sent: string[] = []
   await open(page, `/fleets/main/nodes?node=${id("2")}`, {
     ...operators,
+    "/raft/status": placed("1", "3", "4", "5"),
     // The first try went through, so this node cannot be evacuated once more.
     "/raft/inventory": () => ({
       ...raft["/raft/inventory"],
@@ -1892,6 +1921,7 @@ test("a Raft change that ends unseen is reported, but not after sign-out", async
   let tries = 0
   await open(page, `/fleets/main/nodes?node=${id("2")}`, {
     ...operators,
+    "/raft/status": placed("1", "3", "4", "5"),
     [`/raft/nodes/${id("2")}/evacuate`]: async () => {
       await answers[tries++].released
       return refuse(502, "The console got no answer.")
@@ -1924,4 +1954,1021 @@ test("a Raft change that ends unseen is reported, but not after sign-out", async
   await (await late.response())!.finished()
   await drawn(page)
   expect(await report.count()).toBe(0)
+})
+
+/** The Raft inventory with other groups, or other facts about them. */
+const inventoryWith = (values: Record<string, unknown>) => ({
+  ...raft["/raft/inventory"],
+  ...values,
+})
+/** The status after a completed topology operation that kept these nodes. */
+const placed = (...keep: string[]) => ({
+  ...raft["/raft/status"],
+  placement: { phase: "complete", keep: keep.map(id) },
+})
+const [ledGroup] = raft["/raft/inventory"].groups
+const followed = (digit: string, leader: number | null) => ({
+  ...ledGroup,
+  group: id(digit),
+  local: { ...ledGroup.local, role: "voter", leader, ready: false },
+})
+
+test("only a group without a leader warns, and a replica says whom it follows", async ({
+  page,
+}) => {
+  await open(page, "/", {
+    ...raft,
+    // Only a leader is ready, so a follower is unready while all is well.
+    "/raft/inventory": inventoryWith({
+      groups: [ledGroup, followed("1", 2), followed("2", null)],
+    }),
+  })
+  const attention = page.getByRole("region", { name: "Needs attention" })
+  await expect(attention.getByRole("link")).toHaveText([
+    /Isolated nodes\s*1/,
+    /Groups without a leader\s*1/,
+  ])
+
+  await page.getByRole("link", { name: "Groups & replicas" }).click()
+  await expect(
+    page.getByRole("row", { name: /22222222/ }).getByText("No leader")
+  ).toBeVisible()
+  for (const [group, standing] of [
+    ["bbbbbbbb", "Member 1 · leader · ready"],
+    ["11111111", "Member 1 · voter · follows member 2"],
+    ["22222222", "Member 1 · voter · no leader"],
+  ]) {
+    await page.getByRole("button", { name: `Open group ${group}…` }).click()
+    const sheet = page.getByRole("dialog", { name: new RegExp(group) })
+    await expect(sheet.getByText(standing, { exact: true })).toBeVisible()
+    await page.keyboard.press("Escape")
+    await expect(sheet).toHaveCount(0)
+  }
+})
+
+test("a console node without samples reports no totals rather than zeros", async ({
+  page,
+}) => {
+  await open(page, "/", {
+    ...raft,
+    "/raft/inventory": inventoryWith({
+      live_samples: false,
+      groups: [{ ...ledGroup, local: null }],
+    }),
+  })
+  await expect(
+    page.getByText("Nothing needs attention in the catalog")
+  ).toHaveCount(0)
+  await expect(page.getByText("Not reported")).toHaveCount(2)
+  await expect(
+    page.getByRole("row", { name: /^Order/ }).getByRole("cell")
+  ).toHaveText(["Order", "1", "—", "—"])
+  await expect(
+    page
+      .getByRole("row", { name: /voter-1/ })
+      .getByRole("cell")
+      .nth(3)
+  ).toHaveText("—")
+
+  await page.getByRole("link", { name: "Groups & replicas" }).click()
+  await expect(page.getByText("Not reported")).toHaveCount(1)
+  await expect(
+    page
+      .getByRole("row", { name: /^Order aaaaaaaa/ })
+      .getByRole("cell")
+      .nth(3)
+  ).toHaveText("—")
+})
+
+test("Raft nodes are listed by their labels", async ({ page }) => {
+  await open(page, "/", {
+    ...raft,
+    // The catalog lists its nodes by ID, which says nothing to a person.
+    "/raft/inventory": inventoryWith({
+      nodes: [
+        raftNode("1", { label: "voter-10" }),
+        raftNode("2", { label: "voter-2" }),
+        raftNode("3", { label: "voter-1" }),
+      ],
+    }),
+  })
+  const first = page.getByRole("table").first().locator("tbody td:first-child")
+  // The overview puts the server name under each label.
+  await expect(first).toHaveText([
+    /^voter-1voter/,
+    /^voter-2voter/,
+    /^voter-10/,
+  ])
+  await page.getByRole("link", { name: "Raft nodes" }).click()
+  await expect(first).toHaveText(["voter-1", "voter-2", "voter-10"])
+})
+
+test("a topology operation needs four active nodes, and group work makes its ID", async ({
+  page,
+}) => {
+  let active = 2
+  await open(page, "/fleets/main/raft/operations", {
+    ...operators,
+    "/raft/inventory": () =>
+      inventoryWith({
+        nodes: ["1", "2", "3", "4"].map((digit, index) =>
+          raftNode(digit, { state: index < active ? "Active" : "Ready" })
+        ),
+      }),
+  })
+  const begin = page.getByRole("button", { name: "Begin topology operation" })
+  await expect(page.getByText("this fleet has 2.")).toBeVisible()
+  await expect(begin).toBeDisabled()
+  active = 4
+  await page.getByRole("button", { name: "Refresh", exact: true }).click()
+  await expect(begin).toBeEnabled()
+
+  const park = page.getByRole("button", { name: "Park", exact: true })
+  const operation = page.getByLabel("Group operation ID")
+  await page.getByLabel("Live group").click()
+  await page.getByRole("option", { name: /^bbbbbbbb/ }).click()
+  await expect(park).toBeDisabled()
+  await page.getByRole("button", { name: "New ID" }).click()
+  await expect(operation).toHaveValue(/^[a-f0-9]{32}$/)
+  await expect(park).toBeEnabled()
+  // It never replaces an ID that the later steps have to repeat.
+  await expect(page.getByRole("button", { name: "New ID" })).toHaveCount(0)
+})
+
+test("a phone shows the whole of a Raft change, and the whole environment", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 375, height: 812 })
+  await open(page, `/fleets/main/nodes?node=${id("2")}`, {
+    ...operators,
+    // A real catalog ID is a digest: one long line of the request.
+    "/raft/inventory": inventoryWith({ catalog_id: "c".repeat(64) }),
+    "/session": {
+      ...operators["/session"],
+      fleets: [
+        { id: "main", name: "Shop (quorum)", environment: "fleetcare-quorum" },
+      ],
+    },
+  })
+  const theme = (await page.locator(".theme-switcher").boundingBox())!
+  const badge = (await page
+    .locator(".topbar-fleet [data-slot='badge']")
+    .boundingBox())!
+  expect(
+    badge.x + badge.width <= theme.x ||
+      badge.y + badge.height <= theme.y ||
+      badge.y >= theme.y + theme.height
+  ).toBe(true)
+
+  await page.getByRole("button", { name: "Prepare maintenance" }).click()
+  const dialog = page.getByRole("dialog", {
+    name: "Prepare planned maintenance",
+  })
+  await expect(dialog.getByRole("textbox")).toBeVisible()
+  expect(
+    await dialog.evaluate((el) => el.scrollWidth - el.clientWidth)
+  ).toBeLessThanOrEqual(0)
+})
+
+test("a park that a wake ended is shown as superseded, and the park dialog says how", async ({
+  page,
+}) => {
+  await open(page, "/fleets/main/operations", {
+    ...operators,
+    "/operations": pageOf([
+      operation(1, {
+        action: "raft_group_park",
+        status: "superseded",
+        target: `raft/namespaces/${id("a")}/parks/${id("9")}/park`,
+      }),
+    ]),
+  })
+  await expect(page.getByRole("cell", { name: "Superseded" })).toBeVisible()
+  await page
+    .getByRole("button", { name: /^Details of Raft group park/ })
+    .click()
+  const record = page.getByRole("dialog", { name: "Raft group park" })
+  await expect(record).toContainText("It did not take effect.")
+  await expect(record).not.toContainText("one step of a longer")
+  await page.keyboard.press("Escape")
+
+  await page.getByRole("link", { name: "Raft operations" }).click()
+  await page.getByLabel("Live group").click()
+  await page.getByRole("option", { name: /^bbbbbbbb/ }).click()
+  await page.getByLabel("Group operation ID").fill(id("9"))
+  await page.getByRole("button", { name: "Park", exact: true }).click()
+  await expect(page.getByRole("dialog")).toContainText(
+    "A wake also ends a park that stays “negotiating”."
+  )
+})
+
+const pendingPark = {
+  namespace_id: id("a"),
+  group: { group_id: ledGroup.group, incarnation_id: ledGroup.incarnation },
+  operation_id: id("9"),
+  request_id: id("8"),
+  expected_revision: 12_000,
+  principal: "builder",
+}
+
+test("an unfinished park is named, and its user can wake it without the plan", async ({
+  page,
+}) => {
+  const woken: unknown[] = []
+  await open(page, "/", {
+    ...operators,
+    "/raft/inventory": inventoryWith({ pending_park: pendingPark }),
+    [`/raft/namespaces/${id("a")}/parks/${id("9")}/wake`]: (
+      request: Request
+    ) => {
+      woken.push(request.postDataJSON())
+      return { applied_index: 901 }
+    },
+  })
+  await page.getByRole("link", { name: /Unfinished group parks/ }).click()
+  const callout = page
+    .getByRole("alert")
+    .filter({ hasText: "A group park is not finished" })
+  await expect(callout).toContainText("in Order holds up the fleet")
+  await callout.getByRole("button", { name: "Wake this group" }).click()
+  const dialog = page.getByRole("dialog")
+  await dialog.getByRole("button", { name: "Submit" }).click()
+  await expect(dialog).toContainText("applied_index")
+  expect(woken).toEqual([
+    {
+      catalog_id: id("c"),
+      namespace_id: pendingPark.namespace_id,
+      operation_id: pendingPark.operation_id,
+      request_id: pendingPark.request_id,
+      group: pendingPark.group,
+      settlement_request_id: expect.stringMatching(/^[a-f0-9]{32}$/),
+      expected_revision: pendingPark.expected_revision,
+    },
+  ])
+})
+
+test("a park that another user asked for says who can wake it", async ({
+  page,
+}) => {
+  await open(page, "/fleets/main/raft/operations", {
+    ...operators,
+    "/raft/inventory": inventoryWith({
+      pending_park: { ...pendingPark, principal: "night-shift" },
+    }),
+  })
+  const callout = page
+    .getByRole("alert")
+    .filter({ hasText: "A group park is not finished" })
+  await expect(callout).toContainText(
+    "Only night-shift, who asked for the park, can wake it."
+  )
+  await expect(
+    callout.getByRole("button", { name: "Wake this group" })
+  ).toBeDisabled()
+})
+
+// The controller runs maintenance under an operation ID of its own, which is
+// what the node names. Steps and cancellation take the operator's ID.
+const openMaintenance = {
+  node_id: id("2"),
+  operation_id: id("7"),
+  principal: "builder",
+  process: id("f"),
+  phase: "ready",
+}
+const maintainedIn = (values: Record<string, unknown>, node = {}) =>
+  inventoryWith({
+    pending_maintenance: { ...openMaintenance, ...values },
+    nodes: [
+      raftNode("1"),
+      raftNode("2", { state: "RestartPending", operation: id("5"), ...node }),
+    ],
+  })
+const maintained = maintainedIn({})
+const stoppers = {
+  ...operators,
+  "/session": {
+    ...operators["/session"],
+    grants: {
+      ...operators["/session"].grants,
+      main: [...operators["/session"].grants.main, "fleet_stop"],
+    },
+  },
+}
+const stepsSent = (sent: Record<string, Record<string, unknown>>) => {
+  const taken = (action: string) => (request: Request) => {
+    sent[action] = request.postDataJSON()
+    return { applied_revision: 9 }
+  }
+  return {
+    [`/raft/nodes/${id("2")}/maintenance-actions`]: taken("step"),
+    [`/raft/nodes/${id("2")}/cancel-maintenance`]: taken("cancel"),
+  }
+}
+
+test("maintenance steps and cancellation take the open maintenance's ID", async ({
+  page,
+}) => {
+  const sent: Record<string, Record<string, unknown>> = {}
+  // The node restarted under another process after the maintenance was
+  // prepared for the one it stops.
+  await open(page, `/fleets/main/raft/nodes?node=${id("2")}`, {
+    ...stoppers,
+    "/raft/inventory": maintainedIn({}, { process: id("e") }),
+    ...stepsSent(sent),
+  })
+  const card = page.getByRole("region", { name: "voter-2" })
+  await expect(card).toContainText(
+    `Open maintenance ${openMaintenance.operation_id}, ready. It waits for a stop step.`
+  )
+  await expect(card).toContainText("another process")
+  await expect(
+    card.getByRole("button", { name: "Prepare maintenance" })
+  ).toBeDisabled()
+  for (const name of ["Maintenance step", "Cancel maintenance"]) {
+    await card.getByRole("button", { name }).click()
+    const dialog = page.getByRole("dialog")
+    await dialog.getByRole("button", { name: "Submit" }).click()
+    await expect(dialog).toContainText("applied_revision")
+    await page.keyboard.press("Escape")
+  }
+  for (const action of ["step", "cancel"]) {
+    expect(sent[action].operation).toMatchObject({
+      operation_id: openMaintenance.operation_id,
+    })
+  }
+  // A stop names the process that was prepared, not the node's current one.
+  expect(sent.step).toMatchObject({
+    action: "stop",
+    expected_process: openMaintenance.process,
+    stop_id: expect.stringMatching(/^[a-f0-9]{32}$/),
+  })
+  expect(sent.cancel.fence_id).toMatch(/^[a-f0-9]{32}$/)
+})
+
+for (const [phase, title, action, field] of [
+  ["offline", "Return from maintenance", "return", "next_process"],
+  ["await_returned", "Resume after maintenance", "resume", "resume_id"],
+]) {
+  test(`a maintenance that is ${phase} offers its ${action} step`, async ({
+    page,
+  }) => {
+    const sent: Record<string, Record<string, unknown>> = {}
+    await open(page, `/fleets/main/raft/nodes?node=${id("2")}`, {
+      ...stoppers,
+      "/raft/inventory": maintainedIn({ phase }),
+      ...stepsSent(sent),
+    })
+    const card = page.getByRole("region", { name: "voter-2" })
+    await expect(card).toContainText(`It waits for a ${action} step.`)
+    await card.getByRole("button", { name: "Maintenance step" }).click()
+    const dialog = page.getByRole("dialog", { name: title })
+    await dialog.getByRole("button", { name: "Submit" }).click()
+    await expect(dialog).toContainText("applied_revision")
+    expect(sent.step.action).toBe(action)
+    expect(Object.keys(sent.step)).toContain(field)
+    expect(Object.keys(sent.step)).not.toContain("stop_id")
+  })
+}
+
+test("a maintenance that waits for nothing offers no step", async ({
+  page,
+}) => {
+  await open(page, `/fleets/main/raft/nodes?node=${id("2")}`, {
+    ...stoppers,
+    "/raft/inventory": maintainedIn({ phase: "preparing" }),
+  })
+  const card = page.getByRole("region", { name: "voter-2" })
+  await expect(card).toContainText("preparing. No step is awaited now.")
+  await expect(
+    card.getByRole("button", { name: "Maintenance step" })
+  ).toBeDisabled()
+  await expect(
+    card.getByRole("button", { name: "Cancel maintenance" })
+  ).toBeEnabled()
+})
+
+test("a cancellation that was asked for cannot be asked again", async ({
+  page,
+}) => {
+  await open(page, `/fleets/main/raft/nodes?node=${id("2")}`, {
+    ...stoppers,
+    "/raft/inventory": maintainedIn({ phase: "cancel_requested" }),
+  })
+  const card = page.getByRole("region", { name: "voter-2" })
+  await expect(card).toContainText("cancel requested.")
+  await expect(
+    card.getByRole("button", { name: "Cancel maintenance" })
+  ).toBeDisabled()
+  await expect(
+    card.getByRole("button", { name: "Maintenance step" })
+  ).toBeDisabled()
+})
+
+test("a node that restarted is flagged to be qualified again", async ({
+  page,
+}) => {
+  const restarted = {
+    ...raft,
+    "/raft/inventory": inventoryWith({
+      nodes: [
+        raftNode("1"),
+        raftNode("2", { qualified: false }),
+        // Neither of these is expected to hold an attestation.
+        raftNode("3", { state: "Registered", qualified: false }),
+        raftNode("4", { state: "Removed", qualified: false }),
+      ],
+    }),
+  }
+  await open(page, "/", restarted)
+  const item = page.getByRole("link", { name: /Nodes to qualify again/ })
+  await expect(item).toContainText("1")
+  await item.click()
+  await expect(page.getByRole("row", { name: /voter-2/ })).toContainText(
+    "Not qualified"
+  )
+  await page.getByRole("button", { name: "voter-2" }).click()
+  for (const label of ["voter-1", "voter-3", "voter-4"])
+    await expect(
+      page.getByRole("row", { name: new RegExp(label) })
+    ).not.toContainText("Not qualified")
+  await expect(page.getByRole("region", { name: "voter-2" })).toContainText(
+    "No capacity attestation covers this boot"
+  )
+})
+
+test("only an active node is offered maintenance", async ({ page }) => {
+  await open(page, `/fleets/main/raft/nodes?node=${id("2")}`, {
+    ...operators,
+    "/raft/inventory": inventoryWith({
+      nodes: [raftNode("1"), raftNode("2", { state: "Registered" })],
+    }),
+  })
+  await expect(
+    page
+      .getByRole("region", { name: "voter-2" })
+      .getByRole("button", { name: "Prepare maintenance" })
+  ).toBeDisabled()
+})
+
+test("another node's open maintenance is named, and no second one starts", async ({
+  page,
+}) => {
+  await open(page, `/fleets/main/raft/nodes?node=${id("1")}`, {
+    ...operators,
+    "/raft/inventory": maintained,
+  })
+  const card = page.getByRole("region", { name: "voter-1" })
+  await expect(card).toContainText("Maintenance of voter-2 is open.")
+  await expect(
+    card.getByRole("button", { name: "Prepare maintenance" })
+  ).toBeDisabled()
+  await expect(
+    card.getByRole("button", { name: "Cancel maintenance" })
+  ).toBeDisabled()
+})
+
+test("a node is offered for evacuation once a topology operation left it out", async ({
+  page,
+}) => {
+  const card = page.getByRole("region", { name: "voter-2" })
+  const evacuate = card.getByRole("button", { name: "Evacuate", exact: true })
+  const two = [raftNode("1"), raftNode("2")]
+  const five = ["1", "2", "3", "4", "5"].map((digit) => raftNode(digit))
+  const cases: [object, object[], string | null][] = [
+    // Two active nodes cannot keep four.
+    [raft["/raft/status"], two, "needs five active ones"],
+    [raft["/raft/status"], five, "Run one on Raft operations."],
+    [placed("1", "2", "3", "4"), five, "Run one on Raft operations."],
+    [placed("1", "3", "4", "5"), five, null],
+  ]
+  for (const [status, nodes, reason] of cases) {
+    await open(page, `/fleets/main/raft/nodes?node=${id("2")}`, {
+      ...operators,
+      "/raft/status": status,
+      "/raft/inventory": inventoryWith({ nodes }),
+    })
+    if (reason) {
+      await expect(card).toContainText(reason)
+      await expect(evacuate).toBeDisabled()
+    } else {
+      await expect(evacuate).toBeEnabled()
+      await expect(card).not.toContainText("Evacuation needs")
+    }
+  }
+})
+
+test("each evacuation step is offered only in the state that takes it", async ({
+  page,
+}) => {
+  const card = page.getByRole("region", { name: "voter-2" })
+  const all = ["Cancel evacuation", "Prepare removal", "Stop", "Remove"]
+  const { grants } = operators["/session"]
+  const remover = {
+    ...operators["/session"],
+    grants: { ...grants, main: [...grants.main, "fleet_stop", "fleet_remove"] },
+  }
+  const cases: [Record<string, unknown>, string[]][] = [
+    // Maintenance names the node's operation too.
+    [{ state: "RestartPending" }, []],
+    [{ state: "Draining" }, ["Cancel evacuation", "Prepare removal"]],
+    [{ state: "Draining", isolated: true }, ["Prepare removal"]],
+    [{ state: "Finalizing" }, all],
+    [{ state: "Removed" }, []],
+  ]
+  for (const [values, offered] of cases) {
+    await open(page, `/fleets/main/raft/nodes?node=${id("2")}`, {
+      ...operators,
+      "/session": remover,
+      "/raft/inventory": inventoryWith({
+        nodes: [
+          raftNode("1"),
+          raftNode("2", { operation: id("7"), ...values }),
+        ],
+      }),
+    })
+    await expect(card).toContainText(id("7"))
+    for (const name of all) {
+      const button = card.getByRole("button", { name, exact: true })
+      if (offered.includes(name)) await expect(button).toBeEnabled()
+      else await expect(button).toBeDisabled()
+    }
+  }
+})
+
+test("a requested cancellation of a topology operation is not offered again", async ({
+  page,
+}) => {
+  await open(page, "/fleets/main/raft/operations", {
+    ...operators,
+    "/raft/status": {
+      ...raft["/raft/status"],
+      active: {
+        operation_id: id("7"),
+        phase: "cancelling",
+        principal: "builder",
+        keep: [id("1"), id("2")],
+        converged: false,
+        terminal: false,
+        admitted_movements: 1,
+        applied_revision: 12001,
+        observed_revision: 12345,
+      },
+    },
+  })
+  await expect(page.getByText("Cancellation was requested.")).toBeVisible()
+  await expect(
+    page.getByRole("button", { name: "Cancel operation" })
+  ).toBeDisabled()
+})
+
+test("a topology operation names the unqualified nodes before it is sent", async ({
+  page,
+}) => {
+  await open(page, "/fleets/main/raft/operations", {
+    ...operators,
+    "/raft/inventory": inventoryWith({
+      nodes: ["3", "2", "1", "4"].map((digit) =>
+        raftNode(digit, { qualified: digit === "2" || digit === "4" })
+      ),
+    }),
+  })
+  await page.getByRole("button", { name: "Begin topology operation" }).click()
+  await expect(page.getByRole("dialog")).toContainText(
+    "Not qualified: voter-1, voter-3"
+  )
+})
+
+// Each step is a request of its own on the server, which refuses a field that
+// it does not take. These are the fields of each, beyond the envelope.
+const transitionFields: Record<string, string[]> = {
+  admit: [
+    "expected_fleet_revision",
+    "expected_directory_digest",
+    "class",
+    "partition",
+    "children",
+  ],
+  prepare: ["plan_digest"],
+  "authorize-seal": ["plan_digest", "preparation_digest"],
+  "seal-source": ["plan_digest", "source"],
+  "retire-source": ["plan_digest", "source"],
+  "capture-source": ["plan_digest", "source"],
+  "setup-child": ["plan_digest", "child", "step"],
+  "verify-archive": ["plan_digest"],
+  "verify-child-archives": ["plan_digest"],
+  publish: ["plan_digest", "archive_digest"],
+  activate: ["plan_digest", "group_id", "incarnation_id"],
+  resume: ["plan_digest", "expected_revision", "step"],
+}
+
+test("each transition step starts with the fields that its request takes", async ({
+  page,
+}) => {
+  await open(page, "/fleets/main/raft/operations", operators)
+  await page.getByLabel("Live group").click()
+  await page.getByRole("option", { name: /^bbbbbbbb/ }).click()
+  await page.getByLabel("Group operation ID").fill(id("9"))
+  const envelope = ["catalog_id", "namespace_id", "operation_id", "request_id"]
+  const dialog = page.getByRole("dialog")
+  for (const [step, fields] of Object.entries(transitionFields)) {
+    await page.getByRole("button", { name: step, exact: true }).click()
+    const body = JSON.parse(
+      await dialog.getByLabel("Request (JSON)").inputValue()
+    )
+    expect(Object.keys(body).sort(), step).toEqual(
+      [...envelope, ...fields].sort()
+    )
+    await page.keyboard.press("Escape")
+    await expect(dialog).toHaveCount(0)
+  }
+})
+
+// The order of the runbook. A button that comes early invites its step early.
+const runbookOrder = [
+  "admit",
+  "prepare",
+  "authorize-seal",
+  "seal-source",
+  "capture-source",
+  "setup-child",
+  "verify-archive",
+  "publish",
+  "activate",
+  "verify-child-archives",
+  "retire-source",
+  "resume",
+]
+
+test("the split steps come in the order in which they are run", async ({
+  page,
+}) => {
+  await open(page, "/fleets/main/raft/operations", operators)
+  await expect(
+    page.getByRole("button", {
+      name: new RegExp(`^(${runbookOrder.join("|")})$`),
+    })
+  ).toHaveText(runbookOrder)
+})
+
+test("an admitted split can be given up, and admitting one says what it holds", async ({
+  page,
+}) => {
+  const sent: Record<string, unknown>[] = []
+  const path = `/raft/namespaces/${id("a")}/transitions/${id("9")}/cancel`
+  await open(page, "/fleets/main/raft/operations", {
+    ...operators,
+    [path]: (request: Request) => {
+      const body = JSON.parse(request.postData() ?? "{}")
+      sent.push(body)
+      return {
+        request: body,
+        applied_revision: 12346,
+        observed_fleet_revision: 12346,
+      }
+    },
+  })
+  await page.getByLabel("Group operation ID").fill(id("9"))
+  await page.getByRole("button", { name: "admit", exact: true }).click()
+  await expect(page.getByRole("dialog")).toContainText(
+    "until this split or merge finishes or is cancelled"
+  )
+  await page.keyboard.press("Escape")
+
+  await page.getByRole("button", { name: "Cancel split or merge" }).click()
+  const dialog = page.getByRole("dialog", { name: "Cancel split or merge" })
+  const box = dialog.getByLabel("Request (JSON)")
+  const body = JSON.parse(await box.inputValue())
+  expect(Object.keys(body).sort()).toEqual([
+    "catalog_id",
+    "expected_revision",
+    "namespace_id",
+    "operation_id",
+    "plan_digest",
+    "request_id",
+  ])
+  expect(body.expected_revision).toBe(12345)
+  await box.fill(JSON.stringify({ ...body, plan_digest: id("d") + id("d") }))
+  await dialog.getByRole("button", { name: "Submit" }).click()
+  await expect(dialog).toContainText('"applied_revision": 12346')
+  expect(sent).toHaveLength(1)
+  expect(sent[0].operation_id).toBe(id("9"))
+})
+
+test("cancelling a split needs the cancel permission", async ({ page }) => {
+  await open(page, "/fleets/main/raft/operations", {
+    ...raft,
+    "/session": {
+      ...session,
+      grants: {
+        ...session.grants,
+        main: [...session.grants.main, "fleet_topology"],
+      },
+    },
+  })
+  await page.getByLabel("Group operation ID").fill(id("9"))
+  await expect(
+    page.getByRole("button", { name: "admit", exact: true })
+  ).toBeEnabled()
+  await expect(
+    page.getByRole("button", { name: "Cancel split or merge" })
+  ).toBeDisabled()
+})
+
+test("the transition basis says what a new transition takes from it", async ({
+  page,
+}) => {
+  await open(page, "/fleets/main/raft/operations", operators)
+  await page.getByRole("button", { name: "Transition basis" }).click()
+  const dialog = page.getByRole("dialog", { name: "Transition basis" })
+  await expect(dialog).toContainText(
+    "The directory digest and revision that a new transition must name."
+  )
+})
+
+test("a console without replicas says where cells can be listed", async ({
+  page,
+}) => {
+  let asked = 0
+  await open(page, "/fleets/main/cells", {
+    ...raft,
+    "/raft/inventory": inventoryWith({
+      live_samples: false,
+      groups: [{ ...ledGroup, local: null }],
+    }),
+    [`/raft/groups/${id("b")}/cells`]: () => {
+      asked += 1
+      return refuse(503, "this server hosts no replicas")
+    },
+  })
+  await expect(page.getByText("This console hosts no replicas")).toBeVisible()
+  await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(0)
+  await page.getByRole("button", { name: "Refresh" }).click()
+  await drawn(page)
+  expect(asked).toBe(0)
+})
+
+test("cells open on a group that the console's node hosts", async ({
+  page,
+}) => {
+  // The first group by name has no replica on this node; the second has one.
+  await open(page, "/fleets/main/cells", {
+    ...raft,
+    "/raft/inventory": inventoryWith({
+      groups: [
+        { ...ledGroup, group: id("1"), upper: "m", local: null },
+        { ...ledGroup, group: id("2"), lower: "m" },
+      ],
+    }),
+    [`/raft/groups/${id("2")}/cells`]: {
+      namespace_id: id("a"),
+      group: id("2"),
+      incarnation: id("e"),
+      role: "leader",
+      applied: 900,
+      cells: 1,
+      start: 0,
+      next: null,
+      items: [
+        {
+          cell: "Order:big",
+          sequence: 3,
+          logical_bytes: 4096,
+          last_mutation_term: 3,
+          last_mutation_index: 899,
+        },
+      ],
+    },
+  })
+  await expect(page.getByRole("row", { name: /Order:big/ })).toBeVisible()
+})
+
+for (const [address, label] of [
+  ["/fleets/main/cells", "Cell group"],
+  ["/fleets/main/raft/topology", "Filter by namespace"],
+]) {
+  test(`on a phone the "${label}" selector has its own row`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 375, height: 812 })
+    await open(page, address, {
+      ...raft,
+      [`/raft/groups/${id("b")}/cells`]: {
+        namespace_id: id("a"),
+        group: id("b"),
+        incarnation: id("e"),
+        role: "leader",
+        applied: 900,
+        cells: 0,
+        start: 0,
+        next: null,
+        items: [],
+      },
+    })
+    const selector = page.getByRole("combobox", { name: label })
+    const card = page.locator('[data-slot="card"]').filter({ has: selector })
+    await expect(selector).toBeVisible()
+    const [outer, inner, title, about] = await Promise.all([
+      card.boundingBox(),
+      selector.boundingBox(),
+      card.locator('[data-slot="card-title"]').boundingBox(),
+      card.locator('[data-slot="card-description"]').boundingBox(),
+    ])
+    expect(inner!.x + inner!.width).toBeLessThanOrEqual(outer!.x + outer!.width)
+    // The heading reads from top to bottom, and not as two narrow columns.
+    expect(about!.y).toBeGreaterThanOrEqual(title!.y + title!.height - 1)
+    expect(inner!.y).toBeGreaterThanOrEqual(about!.y + about!.height - 1)
+  })
+}
+
+test("a logged node change leads to that node", async ({ page }) => {
+  const logged = {
+    id: "0".repeat(32),
+    actor: "operator",
+    target: `raft/nodes/${id("2")}/maintenance`,
+    action: "raft_maintenance_prepare",
+    status: "accepted",
+    started_at: 1_700_000_000_000,
+    finished_at: 1_700_000_000_500,
+  }
+  await open(page, "/fleets/main/operations", {
+    ...operators,
+    "/operations": pageOf([logged]),
+  })
+  await page.getByRole("link", { name: logged.target }).click()
+  await expect(page.getByRole("region", { name: "voter-2" })).toBeFocused()
+})
+
+// The catalog does not watch leases, so it keeps calling a dead voter Active.
+const oneDown = {
+  ...raft,
+  "/nodes": pageOf([
+    node("voter-1"),
+    node("voter-2", {}, false),
+    node("voter-3"),
+  ]),
+}
+
+test("a voter that stopped renewing its lease is called out", async ({
+  page,
+}) => {
+  await open(page, "/", {
+    ...oneDown,
+    "/raft/inventory": inventoryWith({
+      groups: [ledGroup, followed("1", 2)],
+    }),
+  })
+  const attention = page.getByRole("region", { name: "Needs attention" })
+  await expect(attention.getByRole("link")).toHaveText([
+    /Nodes with an expired lease\s*1/,
+    /Isolated nodes\s*1/,
+  ])
+  await expect(page.getByRole("row", { name: /voter-2/ })).toContainText(
+    "Lease expired"
+  )
+  await expect(page.getByRole("row", { name: /voter-1/ })).not.toContainText(
+    "Lease expired"
+  )
+
+  await page.getByRole("link", { name: "Raft nodes" }).click()
+  await expect(page.getByRole("row", { name: /voter-2/ })).toContainText(
+    "Lease expired"
+  )
+  await page.getByRole("button", { name: "voter-2", exact: true }).click()
+  await expect(page.getByRole("region", { name: "voter-2" })).toContainText(
+    "stopped renewing its lease"
+  )
+
+  // The console node follows this group, so only the lease says that a replica
+  // of it is down.
+  await page.getByRole("link", { name: "Groups & replicas" }).click()
+  const group = page.getByRole("row", { name: /11111111/ })
+  await expect(group).toContainText("voter-2 (lease expired)")
+  await expect(group).not.toContainText("voter-1 (lease expired)")
+  await group.getByRole("button", { name: "Open group 11111111…" }).click()
+  await expect(
+    page.getByRole("dialog").getByRole("row", { name: /voter-2/ })
+  ).toContainText("Lease expired")
+})
+
+test("a fleet whose leases cannot be read is not called healthy", async ({
+  page,
+}) => {
+  await open(page, "/", {
+    ...raft,
+    "/raft/inventory": inventoryWith({ nodes: [raftNode("1")] }),
+    "/nodes": refuse(503, "The bucket is unavailable."),
+  })
+  await expect(
+    page.getByText("Nothing needs attention in the catalog")
+  ).toBeVisible()
+  await expect(page.getByText("node leases not read")).toBeVisible()
+})
+
+// The sidebar takes a quarter of this width, and the replicas are the last
+// column: it is the one that shows which voter is down.
+test("the replicas of a group are in view beside the sidebar", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await open(page, "/", {
+    ...raft,
+    "/raft/inventory": inventoryWith({
+      nodes: [1, 2, 3].map((n) =>
+        raftNode(String(n), { label: `quorum-node${n}` })
+      ),
+      groups: [ledGroup, followed("1", 2)],
+    }),
+    "/nodes": pageOf([
+      node("quorum-node1"),
+      node("quorum-node2"),
+      node("quorum-node3", {}, false),
+    ]),
+  })
+  await page.getByRole("link", { name: "Groups & replicas" }).click()
+  const table = page.getByRole("table").filter({ hasText: "Replicas" })
+  await expect(table).toContainText("quorum-node3 (lease expired)")
+  expect(
+    await table.evaluate(
+      (t) => t.parentElement!.scrollWidth - t.parentElement!.clientWidth
+    )
+  ).toBe(0)
+})
+
+test("a large fleet says that only a part of its leases was read", async ({
+  page,
+}) => {
+  await open(page, "/", {
+    ...raft,
+    "/raft/inventory": inventoryWith({ nodes: [raftNode("1")] }),
+    "/nodes": { ...pageOf([node("voter-1")]), next_cursor: "more" },
+  })
+  const attention = page.getByRole("region", { name: "Needs attention" })
+  await expect(attention).toContainText(
+    "Nothing needs attention in the part shown"
+  )
+  await expect(attention).toContainText("leases of the first 100 nodes only")
+
+  await page.getByRole("link", { name: "Raft nodes" }).click()
+  await expect(
+    page.getByText("Leases are shown for the first 100 nodes only.")
+  ).toBeVisible()
+})
+
+test("a node that was meant to stop is not flagged for its lease", async ({
+  page,
+}) => {
+  await open(page, "/", {
+    ...raft,
+    "/raft/inventory": inventoryWith({
+      nodes: [
+        raftNode("1"),
+        raftNode("2", { state: "Removed" }),
+        raftNode("3", { state: "Evacuated" }),
+      ],
+    }),
+    "/nodes": pageOf([
+      node("voter-1"),
+      node("voter-2", {}, false),
+      node("voter-3", {}, false),
+    ]),
+  })
+  await page.getByRole("link", { name: "Raft nodes" }).click()
+  await expect(page.getByRole("row", { name: /voter-3/ })).toBeVisible()
+  await expect(page.getByText("Lease expired")).toHaveCount(0)
+})
+
+test("a log of Raft changes fits beside the sidebar", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 })
+  const change = (digit: string, action: string, target: string) => ({
+    id: digit.repeat(32),
+    actor: "fleetcare-operator",
+    target,
+    action,
+    status: "outcome_unknown",
+    started_at: 1_798_500_000_000,
+    finished_at: 1_798_500_132_000,
+  })
+  await open(page, "/fleets/main/operations", {
+    ...operators,
+    "/operations": pageOf([
+      change(
+        "1",
+        "raft_maintenance_prepare",
+        `raft/nodes/${id("2")}/maintenance`
+      ),
+      change(
+        "2",
+        "raft_group_park",
+        `raft/namespaces/${id("a")}/parks/${id("2")}/park`
+      ),
+    ]),
+  })
+  const table = page.getByRole("table")
+  await expect(table.getByRole("row")).toHaveCount(3)
+  expect(
+    await table.evaluate(
+      (t) => t.parentElement!.scrollWidth - t.parentElement!.clientWidth
+    )
+  ).toBe(0)
 })

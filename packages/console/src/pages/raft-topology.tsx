@@ -44,16 +44,20 @@ import {
   Nothing,
   PageHeading,
   Refresh,
+  selectorHeader,
   Status,
 } from "@/components/console-ui"
 import { Metrics } from "@/components/attention"
-import { bytes } from "@/lib/api"
+import { bytes, fleetPath, useApi, type Node, type Page } from "@/lib/api"
 import { RaftDiscoveryPanel } from "@/components/raft-discovery"
 import {
+  lostLease,
+  sampledTotal,
   short,
   useRaft,
   type RaftGroup,
   type RaftInventory,
+  type RaftSample,
   type RaftStatus,
 } from "@/lib/raft"
 import { counted, words } from "@/lib/status"
@@ -73,12 +77,20 @@ export default function RaftTopology() {
   const { fleet = "" } = useParams()
   const status = useRaft<RaftStatus>(fleet, "/status")
   const inventory = useRaft<RaftInventory>(fleet, "/inventory?limit=1024")
+  // Only a leader says which of its followers answer, so the lease is what shows
+  // that a replica of another group is down.
+  const leases = useApi<Page<Node>>(fleetPath(fleet, "/nodes?limit=100"), {
+    live: true,
+  })
   const [namespace, setNamespace] = useState("all")
   const [search, setSearch] = useSearchParams()
   const selected = search.get("group")
   const open = (group: string | null) =>
     setSearch(group ? { group } : {}, { replace: true })
   const data = inventory.data
+  const lost = new Set(
+    data?.nodes.filter(lostLease(leases.data)).map((n) => n.node)
+  )
   const labels = useMemo(
     () => new Map(data?.nodes.map((n) => [n.node, n.label]) ?? []),
     [data]
@@ -92,7 +104,7 @@ export default function RaftTopology() {
       (g) => namespace === "all" || g.namespace_id === namespace
     ) ?? []
   const live = data?.groups.filter((g) => g.state === "live") ?? []
-  const cells = live.reduce((sum, g) => sum + (g.local?.cells ?? 0), 0)
+  const cells = data ? sampledTotal(data, live, (s) => s.cells) : null
   const leaderNode = (group: RaftGroup) => {
     const leader = group.local?.leader
     const replica = group.replicas.find((r) => r.member === leader)
@@ -109,8 +121,9 @@ export default function RaftTopology() {
           onClick={() => {
             void inventory.refetch()
             void status.refetch()
+            void leases.refetch()
           }}
-          busy={inventory.isFetching || status.isFetching}
+          busy={inventory.isFetching || status.isFetching || leases.isFetching}
         />
       </PageHeading>
       {status.data?.automation_hold ? (
@@ -154,12 +167,12 @@ export default function RaftTopology() {
                 },
                 {
                   label: "Sampled cells",
-                  value: data.live_samples
-                    ? cells.toLocaleString()
-                    : "Not reported",
-                  note: data.live_samples
-                    ? "On the console node’s replicas"
-                    : "The console node has no live observer",
+                  value: cells?.toLocaleString() ?? "Not reported",
+                  note: !data.live_samples
+                    ? "The console node has no live observer"
+                    : cells === null
+                      ? "The console node hosts none of these groups"
+                      : "On the console node’s replicas",
                   icon: Box,
                 },
               ]}
@@ -198,6 +211,7 @@ export default function RaftTopology() {
                         const own = live.filter(
                           (g) => g.namespace_id === n.namespace_id
                         )
+                        const ownCells = sampledTotal(data, own, (s) => s.cells)
                         return (
                           <TableRow key={n.namespace_id}>
                             <TableCell className="font-medium">
@@ -217,9 +231,7 @@ export default function RaftTopology() {
                             </TableCell>
                             <TableCell>{own.length}</TableCell>
                             <TableCell>
-                              {own
-                                .reduce((s, g) => s + (g.local?.cells ?? 0), 0)
-                                .toLocaleString()}
+                              {ownCells?.toLocaleString() ?? "—"}
                             </TableCell>
                             <TableCell>
                               <Status
@@ -238,16 +250,16 @@ export default function RaftTopology() {
               </CardContent>
             </Card>
             <Card>
-              <CardHeader>
+              <CardHeader className={selectorHeader.header}>
                 <CardTitle>Groups and replicas</CardTitle>
                 <CardDescription>
                   Catalog membership with the console node&apos;s replica
                   sample. Leader progress appears only where that replica leads.
                 </CardDescription>
-                <CardAction>
+                <CardAction className={selectorHeader.action}>
                   <Select value={namespace} onValueChange={setNamespace}>
                     <SelectTrigger
-                      className="w-56"
+                      className={`w-56 ${selectorHeader.trigger}`}
                       aria-label="Filter by namespace"
                     >
                       <SelectValue />
@@ -275,13 +287,10 @@ export default function RaftTopology() {
                       <TableRow>
                         <TableHead>Namespace</TableHead>
                         <TableHead>Group</TableHead>
-                        <TableHead>Range</TableHead>
                         <TableHead>State</TableHead>
                         <TableHead>Leader</TableHead>
-                        <TableHead>Term</TableHead>
                         <TableHead>Applied / committed</TableHead>
                         <TableHead>Cells</TableHead>
-                        <TableHead>Size</TableHead>
                         <TableHead>Replicas</TableHead>
                       </TableRow>
                     </TableHeader>
@@ -301,9 +310,9 @@ export default function RaftTopology() {
                             >
                               {short(g.group)}
                             </Button>
-                          </TableCell>
-                          <TableCell className="font-mono text-xs">
-                            {range(g)}
+                            <div className="font-mono text-xs text-muted-foreground">
+                              {range(g)}
+                            </div>
                           </TableCell>
                           <TableCell>
                             <Status
@@ -311,8 +320,20 @@ export default function RaftTopology() {
                               tone={stateTone[g.state]}
                             />
                           </TableCell>
-                          <TableCell>{leaderNode(g) ?? "—"}</TableCell>
-                          <TableCell>{g.local?.term ?? "—"}</TableCell>
+                          <TableCell>
+                            {leaderNode(g) ??
+                              (g.state === "live" &&
+                              g.local?.leader === null ? (
+                                <Status label="No leader" tone="error" />
+                              ) : (
+                                "—"
+                              ))}
+                            {g.local ? (
+                              <div className="text-xs text-muted-foreground">
+                                term {g.local.term}
+                              </div>
+                            ) : null}
+                          </TableCell>
                           <TableCell>
                             {g.local
                               ? `${g.local.applied.toLocaleString()} / ${g.local.committed.toLocaleString()}`
@@ -329,34 +350,41 @@ export default function RaftTopology() {
                             ) : (
                               (g.local?.cells.toLocaleString() ?? "—")
                             )}
-                          </TableCell>
-                          <TableCell>
-                            {g.local?.logical_bytes != null
-                              ? bytes(g.local.logical_bytes)
-                              : "—"}
+                            {g.local?.logical_bytes != null ? (
+                              <div className="text-xs text-muted-foreground">
+                                {bytes(g.local.logical_bytes)}
+                              </div>
+                            ) : null}
                           </TableCell>
                           <TableCell>
                             <div className="flex flex-wrap gap-1">
-                              {g.replicas.map((r) => (
-                                <Badge
-                                  key={r.member}
-                                  variant={
-                                    r.recent_active === false
-                                      ? "destructive"
-                                      : "outline"
-                                  }
-                                  title={`member ${r.member}${r.matched != null ? ` · matched ${r.matched}` : ""}`}
-                                >
-                                  {g.local?.leader === r.member ? (
-                                    <Crown data-icon="inline-start" />
-                                  ) : null}
-                                  {labels.get(r.node) ?? short(r.node)}
-                                  {r.voter ? "" : " (learner)"}
-                                  {r.recent_active === false
-                                    ? " (not active)"
-                                    : ""}
-                                </Badge>
-                              ))}
+                              {g.replicas.map((r) => {
+                                const label =
+                                  labels.get(r.node) ?? short(r.node)
+                                const down = lost.has(r.node)
+                                return (
+                                  <Badge
+                                    key={r.member}
+                                    variant={
+                                      down || r.recent_active === false
+                                        ? "destructive"
+                                        : "outline"
+                                    }
+                                    title={`member ${r.member}${r.matched != null ? ` · matched ${r.matched}` : ""}`}
+                                  >
+                                    {g.local?.leader === r.member ? (
+                                      <Crown data-icon="inline-start" />
+                                    ) : null}
+                                    {label}
+                                    {r.voter ? "" : " (learner)"}
+                                    {down
+                                      ? " (lease expired)"
+                                      : r.recent_active === false
+                                        ? " (not active)"
+                                        : ""}
+                                  </Badge>
+                                )
+                              })}
                             </div>
                           </TableCell>
                         </TableRow>
@@ -380,6 +408,7 @@ export default function RaftTopology() {
                     group={detail}
                     namespace={classes.get(detail.namespace_id)}
                     label={(node) => labels.get(node) ?? short(node)}
+                    lost={lost}
                   />
                 ) : null}
               </SheetContent>
@@ -391,14 +420,25 @@ export default function RaftTopology() {
   )
 }
 
+/** What a replica knows of its group. Only a leader admits work, so only a
+ * leader is ready or not; any other replica follows one, or knows of none. */
+function standing({ leader, role, ready }: RaftSample) {
+  if (leader === null) return "no leader"
+  if (role !== "leader") return `follows member ${leader}`
+  return ready ? "ready" : "not ready"
+}
+
 function GroupDetails({
   group,
   namespace,
   label,
+  lost,
 }: {
   group: RaftGroup
   namespace?: string
   label: (node: string) => string
+  /** The IDs of the nodes that lost their lease. */
+  lost: Set<string>
 }) {
   const { local } = group
   return (
@@ -438,7 +478,14 @@ function GroupDetails({
             {group.replicas.map((r) => (
               <TableRow key={r.member}>
                 <TableCell>{r.member}</TableCell>
-                <TableCell>{label(r.node)}</TableCell>
+                <TableCell>
+                  <div className="flex flex-wrap items-center gap-1">
+                    {label(r.node)}
+                    {lost.has(r.node) ? (
+                      <Status label="Lease expired" tone="error" />
+                    ) : null}
+                  </div>
+                </TableCell>
                 <TableCell>
                   {local?.leader === r.member
                     ? "Leader"
@@ -467,8 +514,7 @@ function GroupDetails({
           <dl className="detail-grid">
             <dt>Replica of the console node</dt>
             <dd>
-              Member {local.member} · {local.role} ·{" "}
-              {local.ready ? "ready" : "not ready"}
+              Member {local.member} · {local.role} · {standing(local)}
             </dd>
             <dt>Persisted / retained</dt>
             <dd>

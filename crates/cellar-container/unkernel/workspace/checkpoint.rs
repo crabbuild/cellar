@@ -14,7 +14,10 @@ use cellar::{
 };
 use rand::RngCore;
 use ring::digest::{digest, Digest, SHA256};
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 pub(in crate::unkernel) struct Base {
     pub(super) id: String,
@@ -55,6 +58,27 @@ pub(super) struct Commit {
     pub base: Arc<Base>,
     pub bytes: Vec<u8>,
     pub stats: super::CheckpointStats,
+    seal: Duration,
+}
+
+impl Commit {
+    pub(super) async fn sync(
+        &self,
+        db: &Storage,
+        start: Instant,
+    ) -> Result<super::CheckpointPublication> {
+        let publish = start.elapsed();
+        let sync = asyncrt::instant();
+        db.sync().await?;
+        Ok(super::CheckpointPublication {
+            pages: self.stats,
+            seal: self.seal,
+            publish,
+            sync: sync.elapsed(),
+            sealed_bytes: self.bytes.len(),
+            incremental: self.base.id != self.artifact,
+        })
+    }
 }
 
 pub(super) async fn load(
@@ -112,9 +136,9 @@ pub(super) async fn seal(
     let mut nonces = [0; 24];
     asyncrt::rng("unkernel.workspace.checkpoint").try_fill_bytes(&mut nonces)?;
     asyncrt::try_blocking(move || {
+        let start = asyncrt::instant();
         if let Some(base) = base {
-            let memory = base.state.memory.difference(&state.memory)?;
-            if memory.retained() <= state.memory.retained() / 2 {
+            if let Some(memory) = base.state.memory.workspace_delta(&state.memory)? {
                 let change = Checkpoint {
                     memory,
                     template_charge: None,
@@ -126,6 +150,7 @@ pub(super) async fn seal(
                     .seal(&change, nonces[..12].try_into()?)?;
                 if bytes.len() <= store::CHUNK && bytes.len() < base.bytes {
                     return Ok(Commit {
+                        seal: start.elapsed(),
                         stats,
                         artifact,
                         bytes,
@@ -139,6 +164,7 @@ pub(super) async fn seal(
         let bytes = codec.seal(&state, nonces[12..].try_into()?)?;
         let base = Base::new(artifact.clone(), state, &bytes)?;
         Ok(Commit {
+            seal: start.elapsed(),
             stats,
             artifact,
             bytes,

@@ -1,23 +1,20 @@
 // Copyright 2026 Cellar Project Authors. Licensed under Apache-2.0.
 
 //! The pinned unkernel ABI. Only the bundled initramfs is visible to WASI.
-use super::vsock::{Bus, Park};
+use super::{
+    ram::Ram,
+    vsock::{Bus, Park},
+};
 use anyhow::{ensure, Context as _, Result};
 use cellar::asyncrt;
 use rand::RngCore;
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
 use wasmtime::{SharedMemory, Val};
-
-// Even with kwdata mounted, only /data should persist. Keep the root overlay in RAM.
-const ARGS: [&[u8]; 2] = [
-    b"vmlinux\0",
-    b"console=hvc0 rdinit=/init kw.root=initramfs\0",
-];
 
 pub(super) struct Host {
     pub meter: super::Worker,
@@ -26,6 +23,7 @@ pub(super) struct Host {
     pub data: Option<super::disk::Data>,
     pub disk: Option<bytes::Bytes>,
     pub dirty: Option<SharedMemory>,
+    pub ranks: Option<SharedMemory>,
     pub(super) tracker: super::memory::Tracker,
     pub irq: usize,
     pub stop: CancellationToken,
@@ -39,52 +37,21 @@ pub(super) struct Host {
     capture: Option<(super::vsock::Capture, u32, usize)>,
 }
 
-fn region(m: &SharedMemory, p: usize, len: usize) -> Result<&[AtomicU8]> {
-    let data = m
-        .data()
-        .get(p..)
-        .and_then(|s| s.get(..len))
-        .context("invalid Linux memory range")?;
-    // SAFETY: Wasmtime keeps the shared allocation fixed for the entire
-    // borrow. AtomicU8 and UnsafeCell<u8> have identical alignment and size.
-    // The host uses atomic accesses to memory shared with guest CPUs.
-    Ok(unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<AtomicU8>(), len) })
-}
-
 pub(super) fn get<const N: usize>(m: &SharedMemory, p: usize) -> Result<[u8; N]> {
-    let src = region(m, p, N)?;
+    let src = Ram::from(m).region(p, N)?;
     Ok(std::array::from_fn(|i| src[i].load(Ordering::Relaxed)))
 }
 
 pub(super) fn read(m: &SharedMemory, p: usize, len: usize) -> Result<Vec<u8>> {
-    Ok(region(m, p, len)?
-        .iter()
-        .map(|b| b.load(Ordering::Relaxed))
-        .collect())
-}
-
-pub(super) fn read_into(m: &SharedMemory, p: usize, bytes: &mut [u8]) -> Result<()> {
-    let source = region(m, p, bytes.len())?;
-    for (dst, src) in bytes.iter_mut().zip(source) {
-        *dst = src.load(Ordering::Relaxed);
-    }
-    Ok(())
+    Ram::from(m).read(p, len)
 }
 
 pub(super) fn put(m: &SharedMemory, p: usize, data: &[u8]) -> Result<()> {
-    store(region(m, p, data.len())?, data);
-    Ok(())
-}
-
-fn store(dest: &[AtomicU8], data: &[u8]) {
-    debug_assert_eq!(dest.len(), data.len());
-    for (dst, b) in dest.iter().zip(data) {
-        dst.store(*b, Ordering::Relaxed);
-    }
+    Ram::from(m).put(p, data)
 }
 
 fn put_packet(
-    m: &SharedMemory,
+    ram: Ram<'_>,
     dirty: Option<&SharedMemory>,
     at: usize,
     limit: usize,
@@ -93,20 +60,23 @@ fn put_packet(
     let n = limit.min(packet.len());
     // Validate the entire destination before writing even the header.
     // The ABI permits a truncated prefix and returns the full packet length.
-    let dest = region(m, at, n)?;
-    // Two contiguous loops keep a segment check out of each byte store.
-    let (header, payload) = dest.split_at(n.min(packet.header.len()));
-    store(header, &packet.header[..header.len()]);
-    store(payload, &packet.payload[..payload.len()]);
+    let header = n.min(packet.header.len());
+    ram.put_pair(at, &packet.header[..header], &packet.payload[..n - header])?;
     super::dirty::mark(dirty, at, n)
 }
 
 impl Host {
-    pub fn initialize(&mut self, m: &SharedMemory, initial: &[(usize, Vec<u8>)]) -> Result<()> {
-        for (p, data) in initial {
-            put(m, *p, data)?;
-        }
-        Ok(())
+    fn boot_args(&self) -> [&'static [u8]; 2] {
+        // Compact SMP guests can park immediately after a command. Let
+        // Linux start its first RCU quiescent-state scan without waiting
+        // a tick for each grace period. Set this only on boot so a restore
+        // preserves the guest's own tuning. Keep the root overlay in RAM.
+        let command: &[u8] = if self.ranks.is_some() {
+            b"console=hvc0 rdinit=/init kw.root=initramfs rcutree.jiffies_till_first_fqs=0\0"
+        } else {
+            b"console=hvc0 rdinit=/init kw.root=initramfs\0"
+        };
+        [b"vmlinux\0", command]
     }
 
     pub fn new(bus: Bus, stop: CancellationToken, initrd: Arc<[u8]>) -> Self {
@@ -123,6 +93,7 @@ impl Host {
             frame: None,
             data: None,
             dirty: None,
+            ranks: None,
             tracker: Default::default(),
             irq: 0,
             start: asyncrt::instant(),
@@ -139,6 +110,7 @@ impl Host {
         let mut host = Self::new(bus, self.stop.clone(), self.initrd.clone());
         host.bus.console = self.bus.console.clone();
         host.dirty = self.dirty.clone();
+        host.ranks = self.ranks.clone();
         host.disk = self.disk.clone();
         host.tasks = self.tasks.clone();
         host.meter = self.meter.secondary();
@@ -196,6 +168,14 @@ impl Host {
         if self.bus.pump(wait)? && !self.vsock_pending {
             self.vsock_pending = true;
             pending |= 1 << 6;
+        }
+        if self
+            .bus
+            .shm
+            .as_mut()
+            .is_some_and(|device| device.take_irq())
+        {
+            pending |= 1 << 7;
         }
         // Only the boot CPU owns the exported host IRQ word. Bit 1
         // reports console input or a character geometry change.
@@ -255,14 +235,20 @@ impl Host {
         )
     }
 
-    pub fn call(&mut self, op: &str, m: &SharedMemory, args: &[Val]) -> Result<i32> {
+    pub(super) fn call(&mut self, op: &str, ram: Ram<'_>, args: &[Val]) -> Result<i32> {
+        let m = ram.memory();
         let a = |i: usize| args[i].unwrap_i32() as u32 as usize;
         let p = |i: usize| args[i].unwrap_i64() as usize;
         let flags = self.dirty.clone();
-        let put = |memory: &SharedMemory, at, bytes: &[u8]| {
-            super::dirty::write(memory, flags.as_ref(), at, bytes)
-        };
+        let put = |at, bytes: &[u8]| ram.write(flags.as_ref(), at, bytes);
         match op {
+            // The compute kernel shares its rewrite with optional guest JIT.
+            // With translation disabled every stub takes the interpreter path.
+            "kw_host_jit_compile"
+                if p(0) == 0 && p(1) == 0 && args[3].unwrap_i32() == super::jit_stubs::BIND =>
+            {
+                return Ok(0)
+            }
             "kw_host_jit_caps"
             | "kw_host_jit_free"
             | "wasm_driver_virtio_init"
@@ -285,11 +271,15 @@ impl Host {
                 let saved = (|| {
                     ensure!(status == 0, "kernel refused checkpoint ({status})");
                     ensure!(self.bus.len() == 0, "vsock packets pending");
+                    ensure!(
+                        !self.bus.shm.as_ref().is_some_and(|device| device.busy()),
+                        "shared file request pending"
+                    );
                     Ok(super::Checkpoint {
                         template_charge: None,
                         monotonic: self.now(1),
                         memory: self.tracker.capture(
-                            m,
+                            ram,
                             self.dirty.as_ref(),
                             p(2),
                             p(3),
@@ -307,7 +297,7 @@ impl Host {
                 let Some(port) = &self.port else {
                     return Ok(-19);
                 };
-                put(m, p(0), &port.mac())?;
+                put(p(0), &port.mac())?;
             }
             "wasm_driver_net_send" => {
                 let Some(port) = &self.port else {
@@ -317,7 +307,7 @@ impl Host {
                 if !(14..=super::super::network::MAX_FRAME).contains(&len) {
                     return Ok(-22);
                 }
-                if port.send(&read(m, p(0), len)?).is_err() {
+                if port.send(&ram.read(p(0), len)?).is_err() {
                     return Ok(-22);
                 }
                 return Ok(len as i32);
@@ -328,7 +318,7 @@ impl Host {
             "wasm_driver_net_recv" => {
                 if let Some(frame) = self.frame.take() {
                     if p(0) != 0 {
-                        put(m, p(0), &frame[..frame.len().min(p(1))])?;
+                        put(p(0), &frame[..frame.len().min(p(1))])?;
                     }
                     self.frame = self.port.as_ref().and_then(|port| port.try_receive());
                     return Ok(frame.len() as i32);
@@ -336,13 +326,45 @@ impl Host {
             }
             "wasm_driver_console_size" => return Ok(self.bus.console.size() as i32),
             "wasm_driver_vsock_init" => self.bus.init(a(0) as u32, a(1)),
+            "wasm_driver_shm_init" => {
+                return Ok(match &self.bus.shm {
+                    None => -19,
+                    Some(_) if a(0) != super::shm::REQUEST_BYTES => -22,
+                    Some(_) => 0,
+                });
+            }
+            "wasm_driver_shm_request" => {
+                let device = self.bus.shm.as_mut().context("shared files disabled")?;
+                return device.request(ram, flags.as_ref(), p(0), a(1));
+            }
+            "wasm_driver_shm_attach" => {
+                self.bus
+                    .shm
+                    .as_mut()
+                    .context("shared files disabled")?
+                    .attach(ram, a(0) as u32, a(1) as u32, p(3), p(4), a(5))?;
+            }
+            "wasm_driver_shm_detach" => {
+                self.bus
+                    .shm
+                    .as_mut()
+                    .context("shared files disabled")?
+                    .detach(a(0) as u32)?;
+            }
+            "wasm_driver_shm_reply" => {
+                self.bus
+                    .shm
+                    .as_mut()
+                    .context("shared files disabled")?
+                    .reply(ram, flags.as_ref(), a(0) as u32, args[1].unwrap_i32())?;
+            }
             "wasm_driver_vsock_send" => {
                 self.check_cpu()?;
                 ensure!(
                     a(2) <= super::vsock::WINDOW as usize,
                     "vsock packet exceeds receive window"
                 );
-                let data = read(m, p(1), a(2))?;
+                let data = ram.read(p(1), a(2))?;
                 self.bus.send(get(m, p(0))?, data)?;
                 self.service(m, Duration::ZERO)?;
             }
@@ -351,7 +373,7 @@ impl Host {
                 if let Some(pkt) = self.bus.pop() {
                     self.vsock_pending = self.bus.len() != 0;
                     if p(0) != 0 {
-                        put_packet(m, flags.as_ref(), p(0), a(1), &pkt)?;
+                        put_packet(ram, flags.as_ref(), p(0), a(1), &pkt)?;
                     }
                     return Ok(pkt.len() as i32);
                 }
@@ -364,7 +386,7 @@ impl Host {
             }
             "wasm_driver_block_submit" => {
                 return match self.device(u32::from_le_bytes(get(m, p(0))?)) {
-                    Some(disk) => super::block::submit(m, p(0), disk, flags.as_ref()),
+                    Some(disk) => super::block::submit(ram, p(0), disk, flags.as_ref()),
                     None => Ok(-19),
                 }
             }
@@ -372,22 +394,20 @@ impl Host {
             name if name.starts_with("wasm_driver_") && name.ends_with("_init") => return Ok(-19),
             "wasm_dump_stacktrace" => {
                 if p(1) > 0 {
-                    put(m, p(0), &[0])?;
+                    put(p(0), &[0])?;
                 }
             }
             "args_sizes_get" => {
-                put(m, a(0), &2u32.to_le_bytes())?;
-                put(
-                    m,
-                    a(1),
-                    &((ARGS[0].len() + ARGS[1].len()) as u32).to_le_bytes(),
-                )?;
+                let argv = self.boot_args();
+                let size: usize = argv.iter().map(|arg| arg.len()).sum();
+                put(a(0), &(argv.len() as u32).to_le_bytes())?;
+                put(a(1), &(size as u32).to_le_bytes())?;
             }
             "args_get" => {
                 let mut buf = a(1);
-                for (i, arg) in ARGS.iter().enumerate() {
-                    put(m, a(0) + 4 * i, &(buf as u32).to_le_bytes())?;
-                    put(m, buf, arg)?;
+                for (i, arg) in self.boot_args().iter().enumerate() {
+                    put(a(0) + 4 * i, &(buf as u32).to_le_bytes())?;
+                    put(buf, arg)?;
                     buf += arg.len();
                 }
             }
@@ -395,20 +415,20 @@ impl Host {
                 ensure!(a(1) <= 65536, "random buffer too large");
                 let mut bytes = vec![0; a(1)];
                 asyncrt::rng("unkernel.random").try_fill_bytes(&mut bytes)?;
-                put(m, a(0), &bytes)?;
+                put(a(0), &bytes)?;
             }
             "fd_prestat_get" => {
                 if a(0) != 3 {
                     return Ok(8);
                 }
-                put(m, a(1), &[0, 0, 0, 0, 1, 0, 0, 0])?;
+                put(a(1), &[0, 0, 0, 0, 1, 0, 0, 0])?;
             }
             "path_open" => {
                 if a(0) != 3 || a(3) != 6 || read(m, a(2), a(3))? != b"initrd" {
                     return Ok(44);
                 }
                 self.pos = 0;
-                put(m, a(8), &4u32.to_le_bytes())?;
+                put(a(8), &4u32.to_le_bytes())?;
             }
             "fd_close" => {
                 if a(0) != 4 {
@@ -419,10 +439,10 @@ impl Host {
                 if a(0) != 4 {
                     return Ok(8);
                 }
-                put(m, a(1), &[0; 64])?;
-                put(m, a(1) + 16, &[4])?;
-                put(m, a(1) + 24, &1u64.to_le_bytes())?;
-                put(m, a(1) + 32, &(self.initrd.len() as u64).to_le_bytes())?;
+                put(a(1), &[0; 64])?;
+                put(a(1) + 16, &[4])?;
+                put(a(1) + 24, &1u64.to_le_bytes())?;
+                put(a(1) + 32, &(self.initrd.len() as u64).to_le_bytes())?;
             }
             "fd_read" | "fd_write" => {
                 let stdin = op == "fd_read" && a(0) == 0;
@@ -436,22 +456,22 @@ impl Host {
                         if len == 0 {
                             continue;
                         }
-                        region(m, ptr, len)?;
+                        ram.region(ptr, len)?;
                         let bytes = self.bus.console.input(len);
-                        put(m, ptr, &bytes)?;
+                        put(ptr, &bytes)?;
                         total += bytes.len() as u32;
                         if bytes.len() < len {
                             break;
                         }
                     } else if op == "fd_read" && a(0) == 4 {
                         let n = len.min(self.initrd.len() - self.pos);
-                        put(m, ptr, &self.initrd[self.pos..self.pos + n])?;
+                        put(ptr, &self.initrd[self.pos..self.pos + n])?;
                         self.pos += n;
                         total += n as u32;
                     } else if op == "fd_write" && matches!(a(0), 1 | 2) {
                         // Separate from kwtty stdout/stderr. No history
                         // exists until the owning session subscribes.
-                        self.bus.console.write(region(m, ptr, len)?);
+                        self.bus.console.write(ram.region(ptr, len)?);
                         total = total.checked_add(len as u32).context("invalid output")?;
                     } else {
                         return Ok(8);
@@ -460,7 +480,7 @@ impl Host {
                 if stdin && total == 0 {
                     return Ok(6); // WASI EAGAIN. There is no console EOF.
                 }
-                put(m, a(3), &total.to_le_bytes())?;
+                put(a(3), &total.to_le_bytes())?;
             }
             "poll_oneoff" => {
                 ensure!(a(2) <= 1024, "too many poll subscriptions");
@@ -512,10 +532,10 @@ impl Host {
                         _ => continue,
                     }
                     event[..8].copy_from_slice(&id);
-                    put(m, a(1) + 32 * count as usize, &event)?;
+                    put(a(1) + 32 * count as usize, &event)?;
                     count += 1;
                 }
-                put(m, a(3), &count.to_le_bytes())?;
+                put(a(3), &count.to_le_bytes())?;
             }
             "proc_exit" => anyhow::bail!("kernel exited with status {}", a(0)),
             _ => anyhow::bail!("unsupported kernel import {op}"),
@@ -546,7 +566,7 @@ mod tests {
         for limit in [0, 7, 44, 45, 46, usize::MAX] {
             put(&memory, start, &[0; 49])?;
             put(&dirty, 0, &[0; 3])?;
-            put_packet(&memory, Some(&dirty), start, limit, &packet)?;
+            put_packet((&memory).into(), Some(&dirty), start, limit, &packet)?;
             let n = limit.min(48);
             let mut expected = [0; 49];
             expected[..n.min(44)].fill(9);
@@ -558,7 +578,7 @@ mod tests {
         }
         // A valid header and invalid tail must leave no partial header.
         let last = memory.data_size() - 44;
-        assert!(put_packet(&memory, Some(&dirty), last, 48, &packet).is_err());
+        assert!(put_packet((&memory).into(), Some(&dirty), last, 48, &packet).is_err());
         assert_eq!(get::<44>(&memory, last)?, [0; 44]);
         assert_eq!(get::<1>(&dirty, 15)?, [0]);
         Ok(())
@@ -588,7 +608,7 @@ mod tests {
         put(&m, 112, &4u32.to_le_bytes())?;
         let poll = |host: &mut Host, bytes: u64| -> Result<()> {
             let args = [0, 256, 3, 400].map(Val::I32);
-            assert_eq!(host.call("poll_oneoff", &m, &args)?, 0);
+            assert_eq!(host.call("poll_oneoff", (&m).into(), &args)?, 0);
             let ready = bytes != 0;
             assert_eq!(u32::from_le_bytes(get(&m, 400)?), 1 + u32::from(ready));
             if ready {
@@ -608,13 +628,13 @@ mod tests {
         put(&m, 416, &512u32.to_le_bytes())?;
         put(&m, 420, &2u32.to_le_bytes())?;
         let read = [0, 416, 1, 424].map(Val::I32);
-        assert_eq!(host.call("fd_read", &m, &read)?, 0);
+        assert_eq!(host.call("fd_read", (&m).into(), &read)?, 0);
         assert_eq!(get::<2>(&m, 512)?, *b"ab");
         poll(&mut host, 1)?;
         drop(tap);
         let _other = host.bus.console.subscribe()?;
         poll(&mut host, 0)?;
-        assert_eq!(host.call("fd_read", &m, &read)?, 6);
+        assert_eq!(host.call("fd_read", (&m).into(), &read)?, 6);
         Ok(())
     }
 }

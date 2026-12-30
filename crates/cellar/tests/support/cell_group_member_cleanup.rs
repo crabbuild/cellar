@@ -2,6 +2,7 @@
 
 //! Targeted durable cleanup after two moves, including an interrupted root CAS.
 use super::*;
+use cellar::fleet::management::{RaftFleetControl, RaftFleetInventory};
 use cellar::raft::hosting::{
     FleetCatalog, FleetCatalogError, FleetMovementEvidence, FleetMovementService,
     FleetMovementServiceOptions, NodeRaft, RaftCellsOperator,
@@ -367,7 +368,33 @@ async fn restart_and_qualify(
             == observed.node.groups
     );
     ensure!(catalog.read(TIMEOUT).await?.revision() == before.revision());
+    // The inventory says that the new boot is not qualified, and stops saying
+    // so once it is.
+    let control = RaftFleetControl::new(
+        &fixture.domain,
+        managed_fixture::Fixture::open_catalog(
+            &fixture.domain,
+            fixture.store.clone(),
+            cluster.history.cluster,
+        )?,
+        vec![cluster.directory.clone()],
+    )?;
+    let qualified = |inventory: RaftFleetInventory| {
+        inventory
+            .nodes
+            .iter()
+            .find(|row| row.node == hex::encode(boot.node))
+            .map(|row| row.qualified)
+    };
+    ensure!(
+        qualified(control.inventory(64, TIMEOUT).await?) == Some(false),
+        "a restarted node kept its qualification"
+    );
     managed_fixture::admit_capacity(fixture, &host, &cluster.directory, capacity_id).await?;
+    ensure!(
+        qualified(control.inventory(64, TIMEOUT).await?) == Some(true),
+        "a node stayed unqualified after its activation"
+    );
     if !automatic && observed.node.groups != 0 {
         let witness = reads
             .keys()

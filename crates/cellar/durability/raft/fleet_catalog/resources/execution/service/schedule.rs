@@ -94,7 +94,10 @@ pub(super) fn retry_delay(
 
 pub(super) fn classify(error: &FleetCatalogError) -> FleetMovementServiceFailure {
     match error {
-        FleetCatalogError::Conflict => FleetMovementServiceFailure::Conflict,
+        // A refusal found before any write is a conflict with current inputs.
+        FleetCatalogError::Conflict | FleetCatalogError::Refused(_) => {
+            FleetMovementServiceFailure::Conflict
+        }
         FleetCatalogError::Overloaded => FleetMovementServiceFailure::Overloaded,
         FleetCatalogError::Unconfirmed => FleetMovementServiceFailure::Unconfirmed,
         FleetCatalogError::Storage(_) => FleetMovementServiceFailure::Storage,

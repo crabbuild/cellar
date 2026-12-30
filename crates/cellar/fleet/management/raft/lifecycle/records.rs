@@ -152,12 +152,13 @@ impl RaftFleetEvacuationProgress {
         for id in self.stop_id.iter().chain(self.fence_id.iter()) {
             super::super::records::id(id)?;
         }
-        for digest in self
-            .candidate_digest
-            .iter()
-            .chain(self.closure_digest.iter())
-        {
-            super::super::records::catalog_id(digest)?;
+        for (field, value) in [
+            ("candidate_digest", &self.candidate_digest),
+            ("closure_digest", &self.closure_digest),
+        ] {
+            if let Some(value) = value {
+                super::super::records::digest(field, value)?;
+            }
         }
         let admitted = matches!(
             self.phase,

@@ -46,6 +46,10 @@ export const permissions: {
     allows: "Move everything off a Raft node",
     raft: true,
   },
-  { name: "fleet_stop", allows: "Stop an evacuated Raft node", raft: true },
+  {
+    name: "fleet_stop",
+    allows: "Stop a Raft node that is evacuated or under maintenance",
+    raft: true,
+  },
   { name: "fleet_remove", allows: "Remove a stopped Raft node", raft: true },
 ]

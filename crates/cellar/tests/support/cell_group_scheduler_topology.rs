@@ -2,14 +2,15 @@
 
 //! Real shared histories through the rooted topology owner and movement worker.
 use super::*;
-use cellar::fleet::management::RaftFleetBegin;
+use cellar::fleet::management::{RaftFleetBegin, RaftFleetCancel, RaftFleetFailure};
 use cellar::raft::hosting::{
-    CellGroupControllerError, FleetCatalogError, FleetMovementEvidence,
-    FleetMovementExecutionRequest, FleetMovementService, FleetMovementServiceOptions,
-    FleetPendingMovement, FleetPermitPhase, FleetResourceAttestation, FleetResourceBounds,
-    FleetTopologyEvidence, FleetTopologyHistoryResources, FleetTopologyNodeResources,
-    FleetTopologyOperation, FleetTopologyPhase, FleetTopologyPolicy, FleetTopologyRequest,
-    FleetTopologyServiceInputs, NamespaceCommandOrigin, NamespaceQueryOrigin, RaftCellsOperator,
+    CellGroupBirthSpec, CellGroupControllerError, CellRange, FleetCatalogError,
+    FleetMovementEvidence, FleetMovementExecutionRequest, FleetMovementService,
+    FleetMovementServiceOptions, FleetPendingMovement, FleetPermitPhase, FleetResourceAttestation,
+    FleetResourceBounds, FleetTopologyEvidence, FleetTopologyHistoryResources,
+    FleetTopologyNodeResources, FleetTopologyOperation, FleetTopologyPhase, FleetTopologyPolicy,
+    FleetTopologyRequest, FleetTopologyServiceInputs, InitialMember, NamespaceCommandOrigin,
+    NamespaceQueryOrigin, RaftCellsOperator, RouteEpoch,
 };
 use cellar::raft::verification::{
     cell_groups::RangeDirectory, FleetChange, FleetMutation, FleetTable, RuntimeError,
@@ -168,6 +169,235 @@ async fn start(cluster: &ManagedCluster, evidence: Arc<Evidence>) -> Result<Flee
             },
         )
         .await?)
+}
+
+/// A request that was refused before any write says so, so that the operator may
+/// send a new one.
+pub async fn exercise_refusals(cluster: &ManagedCluster) -> Result<()> {
+    fn refused<T>(result: std::result::Result<T, RaftFleetFailure>, reason: &str) -> Result<()> {
+        let failure = result
+            .err()
+            .with_context(|| format!("accepted: {reason}"))?;
+        ensure!(
+            failure.code == RaftFleetFailureCode::Conflict
+                && failure.outcome == RaftFleetOutcome::NotSubmitted
+                && failure.message.contains(reason),
+            "{failure:?}"
+        );
+        Ok(())
+    }
+    let first = &cluster.fixtures[0];
+    let control = RaftFleetControl::new(
+        &first.domain,
+        managed_fixture::Fixture::open_catalog(
+            &first.domain,
+            first.store.clone(),
+            cluster.history.cluster,
+        )?,
+        vec![cluster.directory.clone()],
+    )?;
+    let status = control.status(TIMEOUT).await?;
+    let nodes = cluster
+        .fixtures
+        .iter()
+        .map(|fixture| hex::encode(fixture.spec.node.bytes()))
+        .collect::<Vec<_>>();
+    let begin = |keep: Vec<String>| RaftFleetBegin {
+        catalog_id: status.catalog_id.clone(),
+        operation_id: hex::encode([231; 16]),
+        expected_revision: status.observed_revision,
+        keep,
+        policy: FleetTopologyPolicy {
+            revision: 1,
+            distinct_zones: false,
+            distinct_regions: false,
+            max_work: 1_000_000,
+        },
+    };
+    let mut stranger = nodes.clone();
+    stranger[3] = hex::encode([238; 32]);
+    refused(
+        control.begin("fixture", begin(stranger), TIMEOUT).await,
+        "keep set",
+    )?;
+    ensure!(control.status(TIMEOUT).await?.observed_revision == status.observed_revision);
+
+    let running = control.begin("fixture", begin(nodes), TIMEOUT).await?;
+    ensure!(running.phase == FleetTopologyPhase::Running);
+    let revision = control.status(TIMEOUT).await?.observed_revision;
+    let cancel = |request: u8, expected_revision: u64| RaftFleetCancel {
+        catalog_id: status.catalog_id.clone(),
+        request_id: hex::encode([request; 16]),
+        expected_revision,
+    };
+    let elsewhere = hex::encode([232; 16]);
+    refused(
+        control
+            .cancel("fixture", &elsewhere, cancel(233, revision), TIMEOUT)
+            .await,
+        "not running",
+    )?;
+    let operation = &running.operation_id;
+    let cancelling = control
+        .cancel("fixture", operation, cancel(234, revision), TIMEOUT)
+        .await?;
+    ensure!(cancelling.phase == FleetTopologyPhase::Cancelling);
+    let settled = control.status(TIMEOUT).await?.observed_revision;
+    refused(
+        control
+            .cancel("fixture", operation, cancel(235, settled), TIMEOUT)
+            .await,
+        "already requested",
+    )?;
+    ensure!(control.status(TIMEOUT).await?.observed_revision == settled);
+    // The first cancellation is still answered for its unchanged request.
+    let again = control
+        .cancel("fixture", operation, cancel(234, revision), TIMEOUT)
+        .await?;
+    ensure!(again.phase == FleetTopologyPhase::Cancelling);
+    Ok(())
+}
+
+/// A birth names the voter that it cannot use before it writes anything. A
+/// split reserves its children one at a time, so a refusal of the second one
+/// follows a write and cannot report that nothing was submitted.
+pub async fn exercise_birth_refusals(cluster: &ManagedCluster) -> Result<()> {
+    let first = &cluster.fixtures[0];
+    let catalog = &first.catalog;
+    // Two registered nodes that no host serves: one on the first voter's
+    // machine, one on a machine of its own.
+    let mut registered = Vec::new();
+    for (id, host) in [
+        (221_u8, first.spec.physical_host),
+        (222, IncarnationId::new([222; 16])?),
+    ] {
+        let mut spec = first.spec.clone();
+        spec.node = NodeId::new([id; 16])?;
+        spec.disk = DiskLineage::new([id; 16])?;
+        spec.physical_host = host;
+        spec.label = format!("unserved-{id}");
+        let cut = catalog.read(TIMEOUT).await?;
+        catalog
+            .register_node(&cut, &request(id, cut.revision()), &spec, TIMEOUT)
+            .await?;
+        registered.push(spec.node);
+    }
+    let own = [0, 1, 2].map(|index| cluster.fixtures[index].spec.node);
+    let stranger = NodeId::new([238; 16])?;
+    let birth = |nodes: [NodeId; 3]| -> Result<CellGroupBirthSpec> {
+        Ok(CellGroupBirthSpec {
+            history: GroupHistory {
+                group: GroupId::new([223; 16])?,
+                incarnation: IncarnationId::new([223; 16])?,
+                ..cluster.history
+            },
+            range: CellRange::all(),
+            epoch: RouteEpoch::new(2)?,
+            creation: ProposalId::new([223; 16])?,
+            voters: nodes
+                .into_iter()
+                .enumerate()
+                .map(|(index, node)| {
+                    Ok(InitialMember {
+                        node,
+                        member: MemberId::new(index as u64 + 1)?,
+                    })
+                })
+                .collect::<Result<_>>()?,
+            learners: vec![],
+        })
+    };
+    let cut = catalog.read(TIMEOUT).await?;
+    for (nodes, reason) in [
+        ([own[0], own[1], stranger], "not a node of this fleet"),
+        ([own[0], registered[0], own[1]], "share a physical host"),
+        ([own[0], own[1], registered[1]], "not an active node"),
+    ] {
+        let failure = catalog
+            .reserve_birth(
+                &cut,
+                &request(224, cut.revision()),
+                &cluster.directory,
+                birth(nodes)?,
+                "Counter",
+                TIMEOUT,
+            )
+            .await
+            .err()
+            .with_context(|| format!("reserved although a voter is {reason}"))?;
+        ensure!(
+            matches!(failure, FleetCatalogError::Refused(message) if message.contains(reason)),
+            "{reason}: {failure:?}"
+        );
+        ensure!(catalog.read(TIMEOUT).await?.revision() == cut.revision());
+    }
+
+    let _seed = seed_cells(&cluster.hosts[..3], cluster.history).await?;
+    let replica = leader(&cluster.hosts[..3], cluster.history).await?;
+    let control = RaftFleetControl::new(
+        &first.domain,
+        managed_fixture::Fixture::open_catalog(
+            &first.domain,
+            first.store.clone(),
+            cluster.history.cluster,
+        )?,
+        vec![cluster.directory.clone()],
+    )?
+    .with_node_observer(cluster.hosts[replica].clone());
+    let namespace = hex::encode(cluster.history.namespace.bytes());
+    let basis = control.transition_basis(&namespace, TIMEOUT).await?;
+    let admission = RaftFleetTransitionAdmissionRequest {
+        catalog_id: basis.catalog_id,
+        namespace_id: namespace.clone(),
+        operation_id: hex::encode([227; 16]),
+        request_id: hex::encode([228; 16]),
+        expected_fleet_revision: basis.fleet_revision,
+        expected_directory_digest: basis.directory_digest,
+        class: "Counter".into(),
+        partition: RaftFleetTransitionPartition::Split {
+            parent: RaftFleetTransitionGroup {
+                group_id: hex::encode(cluster.history.group.bytes()),
+                incarnation_id: hex::encode(cluster.history.incarnation.bytes()),
+            },
+            pivot_cell: "Counter:refused-pivot".into(),
+        },
+        children: [(225_u8, own), (226, [own[0], own[1], stranger])]
+            .into_iter()
+            .map(|(id, nodes)| RaftFleetTransitionChild {
+                group: RaftFleetTransitionGroup {
+                    group_id: hex::encode([id; 16]),
+                    incarnation_id: hex::encode([id; 16]),
+                },
+                request_id: hex::encode([id; 16]),
+                creation_id: hex::encode([id; 16]),
+                voters: std::array::from_fn(|member| RaftFleetFirstGroupVoter {
+                    node_id: hex::encode(nodes[member].bytes()),
+                    member_id: member as u64 + 1,
+                }),
+            })
+            .collect(),
+    };
+    let principal = request(227, basis.fleet_revision).principal;
+    let failure = control
+        .admit_transition(
+            &principal,
+            &namespace,
+            &admission.operation_id,
+            &admission,
+            TIMEOUT,
+        )
+        .await
+        .err()
+        .context("admitted a child with a voter outside the fleet")?;
+    ensure!(
+        failure.code == RaftFleetFailureCode::Conflict
+            && failure.outcome == RaftFleetOutcome::Unknown
+            && failure.message.contains("not a node of this fleet"),
+        "{failure:?}"
+    );
+    // The first child was reserved, so something was submitted.
+    ensure!(control.status(TIMEOUT).await?.observed_revision == basis.fleet_revision + 1);
+    Ok(())
 }
 
 pub async fn exercise(cluster: &mut ManagedCluster) -> Result<()> {

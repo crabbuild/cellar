@@ -38,7 +38,7 @@ pub struct RaftFleetStableRecoveryRequest {
 impl RaftFleetStableRecoveryRequest {
     pub fn validate(&self, namespace: &str) -> Result<()> {
         records::catalog_id(&self.catalog_id)?;
-        records::catalog_id(&self.directory_digest)?;
+        records::digest("directory_digest", &self.directory_digest)?;
         for id in [namespace, &self.operation_id, &self.request_id] {
             records::id(id)?;
         }
@@ -151,8 +151,8 @@ fn group(history: cellar_logic::cell_group::GroupHistory) -> RaftFleetTransition
     }
 }
 
-fn digest(value: &str) -> Result<[u8; 32]> {
-    records::catalog_id(value)?;
+fn directory_digest(value: &str) -> Result<[u8; 32]> {
+    records::digest("directory_digest", value)?;
     let mut bytes = [0; 32];
     hex::decode_to_slice(value, &mut bytes)
         .map_err(|_| RaftFleetFailure::invalid("stable recovery digest"))?;
@@ -269,7 +269,7 @@ impl RaftFleetControl {
                 &identity,
                 directory,
                 &histories,
-                (digest(&request.directory_digest)?, predecessor),
+                (directory_digest(&request.directory_digest)?, predecessor),
                 turn.remaining()?,
             )
             .await?;
