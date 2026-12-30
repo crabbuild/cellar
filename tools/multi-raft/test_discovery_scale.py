@@ -59,6 +59,8 @@ class DiscoveryScaleTests(unittest.TestCase):
             "raft::discovery::quorum_tests::thousand_partitioned_owners_rotate_repair_and_remove",))
         self.assertEqual(scale.PARTITION_FALLBACK, (
             "raft::discovery::quorum_tests::thousand_partitioned_owners_rejoin_after_managed_voter_loss",))
+        self.assertEqual(scale.REGISTERED_QUORUM, (
+            "raft::discovery::quorum_tests::listener_registered_services_repair_across_seven_partitions",))
 
         self.assertEqual(scale.SERVICE_EXTENDED, (
             "raft::discovery::service_owner_tests::ten_thousand_service_owners_and_a_managed_boot",))
@@ -80,7 +82,8 @@ class DiscoveryScaleTests(unittest.TestCase):
                 groups.extend((scale.RESERVATIONS, scale.SERVICE_BINDINGS))
             if set(flags) & {"--quorum-loopback", "--loopback"}:
                 groups.extend((scale.INVENTORY, scale.LOOPBACK, scale.MANAGED_LOOPBACK, scale.FALLBACK_LOOPBACK,
-                               scale.PARTITION_LOOPBACK, scale.PARTITION_FALLBACK, scale.SERVICE_QUORUM))
+                               scale.PARTITION_LOOPBACK, scale.PARTITION_FALLBACK, scale.SERVICE_QUORUM,
+                               scale.REGISTERED_QUORUM))
             if "--loopback" in flags:
                 groups.append(scale.SERVICE_LOOPBACK)
             if "--extended-loopback" in flags:
@@ -92,7 +95,8 @@ class DiscoveryScaleTests(unittest.TestCase):
                 self.assertIn("--test-threads=1", argv)
                 self.assertEqual(argv[-len(group):], list(group))
                 stream = group in (scale.RESERVATIONS, scale.SERVICE_BINDINGS, scale.SERVICE_QUORUM, scale.SERVICE_LOOPBACK,
-                                   scale.SERVICE_EXTENDED, scale.INVENTORY, scale.LOOPBACK, scale.MANAGED_LOOPBACK, scale.FALLBACK_LOOPBACK,
+                                   scale.REGISTERED_QUORUM, scale.SERVICE_EXTENDED, scale.INVENTORY,
+                                   scale.LOOPBACK, scale.MANAGED_LOOPBACK, scale.FALLBACK_LOOPBACK,
                                    scale.PARTITION_LOOPBACK, scale.PARTITION_FALLBACK)
                 self.assertEqual("--ignored" in argv, group == scale.SCALE or stream)
                 self.assertEqual("--nocapture" in argv, stream or group == scale.MANAGED)

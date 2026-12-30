@@ -112,6 +112,9 @@ SERVICE_EXTENDED = (
 SERVICE_QUORUM = (
     "raft::discovery::quorum_tests::service_only_fleet_repairs_across_seven_partitions",
 )
+REGISTERED_QUORUM = (
+    "raft::discovery::quorum_tests::listener_registered_services_repair_across_seven_partitions",
+)
 INVENTORY = (
     "raft::catalog::range_directory::inventory::tests::inventory_walks_8192_groups_on_1000_nodes",
 )
@@ -147,7 +150,7 @@ def run(target, cases, *, ignored=False):
             "--exact", "--test-threads=1", "--color=never", "--format=pretty"]
     if ignored:
         argv.append("--ignored")
-    if cases in (MANAGED, RESERVATIONS, SERVICE_BINDINGS, SERVICE_LOOPBACK, SERVICE_QUORUM, SERVICE_EXTENDED,
+    if cases in (MANAGED, RESERVATIONS, SERVICE_BINDINGS, SERVICE_LOOPBACK, SERVICE_QUORUM, REGISTERED_QUORUM, SERVICE_EXTENDED,
                  INVENTORY, LOOPBACK, MANAGED_LOOPBACK, FALLBACK_LOOPBACK,
                  PARTITION_LOOPBACK, PARTITION_FALLBACK):
         # Stream recovery, convergence and overload samples separately from libtest.
@@ -192,6 +195,7 @@ def main():
         run(library, PARTITION_LOOPBACK, ignored=True)
         run(library, PARTITION_FALLBACK, ignored=True)
         run(library, SERVICE_QUORUM, ignored=True)
+        run(library, REGISTERED_QUORUM, ignored=True)
     if args.loopback:
         run(library, SERVICE_LOOPBACK, ignored=True)
     if args.extended_loopback:
