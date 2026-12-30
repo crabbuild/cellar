@@ -77,6 +77,7 @@ MANAGED = (
     "targeted_standby_inspects_more_hosts_than_its_pool_limit",
     "group_endpoint::targeted_foca_control_host_discovers_restarted_voter",
     "bootstrap::lifecycle::recovery::foca_thousand_enrollments_voter_rotation_repair_and_archive_verification",
+    "bootstrap::lifecycle::recovery::foca_targeted_repair_preserves_writes_through_voter_replacement",
     "bootstrap::lifecycle::recovery::foca_overlapping_failures_survive_controller_handoff_and_review",
     "bootstrap::lifecycle::recovery::foca_overlapping_loss_preserves_dispatched_isolation_and_repair",
     "bootstrap::lifecycle::trust_rollout::foca_suspended_voter_rejects_revoked_leaf_and_rotates_offline",

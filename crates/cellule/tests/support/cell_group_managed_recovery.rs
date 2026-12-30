@@ -5,7 +5,7 @@
 use super::*;
 use cellule::raft::hosting::{
     Catalog, CatalogOptions, DirectoryLimits, FleetFailureRecoveryPhase, FleetResourceBounds,
-    FleetTopologyPolicy, NodeRaft, RaftCellsOperator,
+    FleetTopologyPolicy, LeadershipTransfer, NodeRaft, RaftCellsOperator, RaftDiscoveryMode,
 };
 use cellule::raft::verification::cell_groups::RangeDirectory;
 use std::sync::{
@@ -72,6 +72,16 @@ async fn foca_thousand_enrollments_voter_rotation_repair_and_archive_verificatio
         false,
         Arc::new(fault::Store::default()),
         Discovery::ThousandEnrollments,
+    ))
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn foca_targeted_repair_preserves_writes_through_voter_replacement() -> Result<()> {
+    Box::pin(recover_with_discovery(
+        false,
+        Arc::new(fault::Store::default()),
+        Discovery::TargetedWrites,
     ))
     .await
 }
@@ -174,6 +184,148 @@ enum Discovery {
     Disabled,
     FourHosts,
     ThousandEnrollments,
+    TargetedWrites,
+}
+
+// Keep the quiet repair cases independent. This workload requires a quorum
+// receipt for every increment while the old voter is down. After removal,
+// replay the last pair with their exact IDs and original retry deadline.
+struct RepairWrites {
+    retry_until: u64,
+    next: u64,
+    latest: Vec<CommandReceipt>,
+}
+
+impl RepairWrites {
+    fn new() -> Result<Self> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+        Ok(Self {
+            retry_until: u64::try_from(now.as_millis())?
+                .checked_add(300_000)
+                .context("repair write deadline")?,
+            next: 2,
+            latest: Vec::new(),
+        })
+    }
+
+    async fn append(&mut self, observer: &RaftCells, seed: &SeededCells) -> Result<()> {
+        let mut latest = Vec::new();
+        for (i, cell) in seed.cells.iter().enumerate() {
+            let handle = observer.cell(cell.clone())?;
+            let id = CommandId::new(seed.receipts[i].id.client, self.next)?;
+            let receipt = handle
+                .command(
+                    &handle.contract("Add")?,
+                    1i64.to_be_bytes().to_vec(),
+                    CommandOptions::new(id, self.retry_until),
+                )
+                .await
+                .with_context(|| format!("quorum increment {} on cell {i}", self.next))?;
+            let previous = self.latest.get(i).unwrap_or(&seed.receipts[i]);
+            ensure!(
+                receipt.id == id
+                    && receipt.durability == Durability::Quorum
+                    && receipt.result == ([7i64, 11][i] + self.next as i64 - 1).to_be_bytes()
+                    && receipt.version.history == *cell
+                    && receipt.version.sequence > previous.version.sequence
+                    && receipt.witness.group == previous.witness.group
+                    && receipt.witness.position.index > previous.witness.position.index
+            );
+            latest.push(receipt);
+        }
+        self.latest = latest;
+        self.next += 1;
+        Ok(())
+    }
+
+    async fn verify(&self, observer: &RaftCells, seed: &SeededCells) -> Result<()> {
+        ensure!(self.latest.len() == 2 && self.next >= 4);
+        for (i, (cell, original)) in seed.cells.iter().zip(&self.latest).enumerate() {
+            let handle = observer.cell(cell.clone())?;
+            let replay = handle
+                .command(
+                    &handle.contract("Add")?,
+                    1i64.to_be_bytes().to_vec(),
+                    CommandOptions::new(original.id, self.retry_until),
+                )
+                .await?;
+            // Version tokens include their issuance time. Verify both on
+            // the replacement and compare the durable decision exactly.
+            ensure!(
+                replay.id == original.id
+                    && replay.result == original.result
+                    && replay.version == original.version
+                    && replay.witness == original.witness
+                    && replay.durability == original.durability,
+                "replacement changed a quorum decision"
+            );
+            for (n, consistency) in [
+                QueryConsistency::AtLeast(original.version_token.clone()),
+                QueryConsistency::AtLeast(replay.version_token.clone()),
+                QueryConsistency::Linearizable,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let read = handle
+                    .query(
+                        ProposalId::new([204 + (3 * i + n) as u8; 16])?,
+                        &handle.contract("Get")?,
+                        Vec::new(),
+                        QueryOptions {
+                            routing: QueryRouting::Local,
+                            consistency,
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                ensure!(
+                    read.result == original.result
+                        && read.version == original.version
+                        && read.served_by.get() == 4
+                );
+            }
+        }
+        eprintln!(
+            "verified {} quorum increments across targeted repair",
+            (self.next - 2) * 2
+        );
+        Ok(())
+    }
+}
+
+async fn transfer_to_replacement(
+    hosts: &[RaftCells],
+    obsolete: usize,
+    history: GroupHistory,
+) -> Result<()> {
+    let members: Vec<_> = (1..=4).filter(|id| *id != obsolete as u64 + 1).collect();
+    let leader = current_leader(hosts, &members, history).await?;
+    let group = RaftCellsOperator::new(&hosts[leader]).group(history)?;
+    let proof = group.quorum_membership(TIMEOUT).await?;
+    let mut voters = proof.configuration().voters.clone();
+    voters.sort_unstable();
+    ensure!(
+        voters == members
+            && proof.configuration().voters_outgoing.is_empty()
+            && proof.configuration().learners.is_empty()
+    );
+    if members[leader] != 4 {
+        let progress = group.replication_status(TIMEOUT).await?;
+        group
+            .transfer_leadership(
+                LeadershipTransfer {
+                    target: MemberId::new(4)?,
+                    expected_term: progress.term,
+                    expected_revision: progress.membership_revision,
+                },
+                TIMEOUT,
+            )
+            .await?;
+    }
+    // Query only the original spare so the outgoing leader cannot satisfy the wait.
+    current_leader(&hosts[2..], &[4], history).await?;
+    Ok(())
 }
 
 // Four active owners plus one registered observer join these unbooted
@@ -200,8 +352,7 @@ async fn enroll_standbys(first: &Fixture) -> Result<()> {
 }
 
 async fn archive_seed(observer: &RaftCells, seed: &managed_fixture::SeededCells) -> Result<()> {
-    // Establish an explicit complete S3 cut before failing a voter; do not
-    // execute new business mutations to drive the subsequent repair.
+    // Establish an explicit complete S3 cut before failing a voter.
     for (i, original) in seed.receipts.iter().enumerate() {
         let handle = observer.cell(seed.cells[i].clone())?;
         let mut options = CommandOptions::new(original.id, seed.retry);
@@ -228,8 +379,12 @@ async fn recover_with_discovery(
     mode: Discovery,
 ) -> Result<()> {
     let foca = !matches!(mode, Discovery::Disabled);
+    let loaded = matches!(mode, Discovery::TargetedWrites);
     let mut first = Fixture::with_store(rooted, managed_fixture::counter_class()?, store).await?;
-    if matches!(mode, Discovery::ThousandEnrollments) {
+    if matches!(
+        mode,
+        Discovery::ThousandEnrollments | Discovery::TargetedWrites
+    ) {
         Box::pin(enroll_standbys(&first)).await?;
     }
     if foca {
@@ -267,6 +422,15 @@ async fn recover_with_discovery(
         let obsolete = (index + 1) % 3;
         let observer = &cluster.hosts[index];
         archive_seed(observer, &seed).await?;
+        if loaded {
+            for host in &cluster.hosts {
+                let op = RaftCellsOperator::new(host);
+                op.set_discovery_mode(RaftDiscoveryMode::TargetedOnly)
+                    .await?;
+                let page = op.discovery(None, 1)?.context("suspended owner")?;
+                ensure!(page.mode == RaftDiscoveryMode::TargetedOnly && page.phase == "suspended");
+            }
+        }
         let boot = RaftCellsOperator::new(&cluster.hosts[obsolete])
             .observe_node(TIMEOUT)
             .await?
@@ -423,6 +587,14 @@ async fn recover_with_discovery(
                 "early isolation during cross-zone grace"
             );
         }
+        let mut writes = if loaded {
+            let mut writes = RepairWrites::new()?;
+            writes.append(observer, &seed).await?;
+            ensure!(platform.contexts.lock().unwrap().is_empty());
+            Some(writes)
+        } else {
+            None
+        };
         tokio::time::timeout(
             TIMEOUT * if foca { 10 } else { 4 },
             platform.entered.notified(),
@@ -473,7 +645,8 @@ async fn recover_with_discovery(
         ensure!(f.catalog.pending_movements(&cut, TIMEOUT).await?.is_empty());
         platform.hold.store(false, Ordering::Release);
         service = Some(start(&f.catalog, observer, &inputs, &platform, &verifier).await?);
-        wait(service.as_ref().unwrap(), |status| {
+        let worker = service.as_ref().unwrap();
+        let finalization = wait(worker, |status| {
             status
                 .failure_recovery
                 .as_ref()
@@ -482,8 +655,27 @@ async fn recover_with_discovery(
                     .denied_group_payload_reads
                     .load(Ordering::Acquire)
                     > 0
-        })
-        .await?;
+        });
+        if let Some(load) = &mut writes {
+            let mut finalization = std::pin::pin!(finalization);
+            loop {
+                // Only race the interval against the observer. Always settle
+                // an issued mutation before polling for the next phase.
+                cellule::asyncrt::select! {
+                    result = &mut finalization => break result?,
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                        if worker.status().failure_recovery.is_some_and(|r| {
+                            r.phase == FleetFailureRecoveryPhase::Repairing
+                        }) {
+                            load.append(observer, &seed).await?;
+                        }
+                    }
+                }
+            }
+            ensure!(load.next > 3, "no writes overlapped automatic voter repair");
+        } else {
+            finalization.await?;
+        }
         let cut = f.catalog.read(TIMEOUT).await?;
         ensure!(f
             .catalog
@@ -568,7 +760,20 @@ async fn recover_with_discovery(
             independent.group_payload_reads.load(Ordering::Acquire) > payload_reads,
             "terminal proof borrowed serving state instead of S3 replay"
         );
-        verify_cells(observer, &seed, 2).await?;
+        if let Some(load) = writes {
+            for host in &inputs.hosts {
+                let page = RaftCellsOperator::new(host)
+                    .discovery(None, 1)?
+                    .context("survivor")?;
+                ensure!(page.mode == RaftDiscoveryMode::TargetedOnly && page.phase == "suspended");
+            }
+            transfer_to_replacement(&inputs.hosts, obsolete, cluster.history).await?;
+            let replacement = &cluster.hosts[3];
+            load.verify(replacement, &seed).await?;
+            verify_cells(replacement, &seed, load.next).await?;
+        } else {
+            verify_cells(observer, &seed, 2).await?;
+        }
         Ok::<_, anyhow::Error>(())
     }
     .await;

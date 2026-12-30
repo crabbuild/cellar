@@ -139,9 +139,9 @@ The runner covers these scenarios.
 - Interrupt planning and each movement's evidence source, then require retries
   against the same reservations and check both groups after removal.
   Repeat with gossip suspended during both repairs, then rejoin the survivors.
-- Managed repair with four active hosts, one observer and 995 unbooted
-  enrollments. This checks witness selection, budget refusal, live rotation
-  and S3 verification in memory.
+- Repair with four active hosts, one observer and 995 unbooted enrollments.
+  Check witnesses, budget refusal, rotation and S3 replay. Separately suspend
+  Foca, write during repair and verify receipts after the spare becomes leader.
 - Stable history recovery with an empty slot or an isolated evacuation.
   After two voter losses and verified isolation, retirement must restore
   the original operation. The fixture owns the disks and simulates platform
