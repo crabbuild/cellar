@@ -55,7 +55,7 @@ before releasing resources. The application owns shutdown of its service.
 
 Startup rechecks an expired catalog read after certificate verification.
 Only a fresh cut with the identical service binding can open traffic.
-In large partitions, congested listeners retry cold joins one seed at a
+Congested listeners retry cold joins one seed at a
 time with randomized delays of five to eight seconds. Probe and trust
 deadlines remain unchanged.
 

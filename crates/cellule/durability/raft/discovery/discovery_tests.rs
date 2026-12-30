@@ -951,11 +951,23 @@ fn partition_rejoin_limits_silent_dials_and_preserves_direct_attempts() {
         assert!(!service::sample_connected(total, 0, &mut turn));
         let mut deadline = u64::MAX;
         for now in 0..2100 {
-            let next = service::changed_deadline(now, deadline, total, &mut rng);
+            let next = service::changed_deadline(now, deadline, total, false, &mut rng);
             assert!((2100..=30_000).contains(&next) && next <= deadline);
             deadline = next;
         }
-        assert_eq!(service::changed_deadline(99, 100, total, &mut rng), 100);
+        assert_eq!(
+            service::changed_deadline(99, 100, total, false, &mut rng),
+            100
+        );
+    }
+    for total in [2, 16, 64, 65, 1000] {
+        let mut deadline = 8000;
+        for now in 0..5000 {
+            let next = service::changed_deadline(now, deadline, total, true, &mut rng);
+            assert!((5000..=deadline).contains(&next));
+            deadline = next;
+        }
+        assert_eq!(service::changed_deadline(99, 90, total, true, &mut rng), 90);
     }
 }
 
@@ -1864,20 +1876,21 @@ fn local_pressure_slows_gossip_without_extending_probe_deadlines() {
 
     let roster = roster(65);
     let pending = Pending::default();
-    for started_large in [true, false] {
-        let normal = service::discovery_config(true, started_large, false).unwrap();
-        let limited = service::discovery_config(true, started_large, true).unwrap();
+    for (large, started_large) in [(true, true), (true, false), (false, true), (false, false)] {
+        let normal = service::discovery_config(large, started_large, false).unwrap();
+        let limited = service::discovery_config(large, started_large, true).unwrap();
         assert_eq!(normal.probe_period, limited.probe_period);
         assert_eq!(normal.probe_rtt, limited.probe_rtt);
         assert_eq!(normal.suspect_to_down_after, limited.suspect_to_down_after);
         assert_eq!(normal.remove_down_after, limited.remove_down_after);
+        let slow = limited.periodic_gossip.as_ref().unwrap();
+        let steady = normal.periodic_gossip.as_ref().unwrap();
+        assert_eq!(slow.frequency, Duration::from_secs(4));
+        assert_eq!(slow.num_members.get(), 1);
+        assert_eq!(steady.num_members.get(), if large { 1 } else { 2 });
         assert_eq!(
-            limited.periodic_gossip.as_ref().unwrap().frequency,
-            Duration::from_secs(4)
-        );
-        assert_eq!(
-            normal.periodic_gossip.as_ref().unwrap().frequency,
-            Duration::from_secs(1)
+            steady.frequency,
+            Duration::from_millis(if large { 1000 } else { 500 })
         );
         let mut owner = Foca::with_custom_broadcast(
             peer(1),

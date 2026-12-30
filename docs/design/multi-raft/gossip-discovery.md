@@ -208,13 +208,13 @@ before starting. Measure the entire probe path, including cold TLS handshakes.
 | --- | --- |
 | Membership | Allow 1,024 managed slots per fleet and 512 service-only slots per partition. Above 2,048 live and retained identities, switch to targeted lookup and request a signed renewal with cause `membership_capacity` |
 | Probes | Above 64 participants start with 3 s probes, 750 ms RTT and 30 s suspicion. Smaller fleets start with 1 s, 200 ms and 5 s. Both use three indirect helpers |
-| Dissemination | Up to 10 transmissions. Above 64 participants gossip to one peer per second, otherwise three every 500 ms. Reserve two outgoing slots for other traffic |
+| Dissemination | Up to 10 transmissions. Above 64 participants gossip to one peer per second, otherwise two every 500 ms. Reserve two outgoing slots for other traffic |
 | Rejoin | Notify down members and remember down identities for one hour. Stagger announcements every 20–40 s at full coverage |
 | Sessions | Four inbound and four outbound connections, including handshake, receipt and any reply. Close after each exchange |
 | Memory | 8 KiB maximum frame including envelope. Set Foca's packet limit to the remaining payload. Trial 8 MiB for adapter state, timers, packets and Foca |
 | I/O | 64 KiB/s outbound with 128 KiB burst. Up to 256 pending hints, four background reads in flight and eight background endpoint lookups per second |
 
-Above 64 participants, reduce traffic for five seconds when timers lag by 125 ms, transfers take 250 ms, send slots fill or trust samples age one second.
+In every partition, reduce traffic for five seconds when timers lag by 125 ms, transfers take 250 ms, send slots fill or trust samples age one second.
 Gossip slows to once every four seconds. Supplemental feeds pause. Direct announcements, probes and trust checks continue.
 
 Throttle excess packets and advisory refreshes first. Reserve separate work for
