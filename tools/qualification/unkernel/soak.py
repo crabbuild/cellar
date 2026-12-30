@@ -2,6 +2,7 @@
 """Run one resident Linux host and verify its resource and RSS history."""
 
 import argparse
+from bisect import bisect_left
 import hashlib
 import json
 import os
@@ -17,12 +18,15 @@ MIB = 1 << 20
 
 
 def verify(report, seconds, growth_mib):
-    """Compare settled medians after warmup and at the end, before any final trim."""
+    """Check sustained growth throughout the run, before any final allocator trim."""
     history = report["soak"]
     points = history["samples"]
     elapsed = history["elapsed_us"]
     usage = report["governor"]
-    if not report["cache_hit"] or not report["rewrite_hit"]:
+    if (type(elapsed) is not int or type(history["cycles"]) is not int
+            or type(history["max_settled_rss"]) is not int or not isinstance(points, list)):
+        raise ValueError("invalid resident history")
+    if report["cache_hit"] is not True or report["rewrite_hit"] is not True:
         raise ValueError("the warmed compiler or rewrite cache was missed")
     if (report["cells"], report["rounds"], report["warm_per_round"]) != (4, 3, 10):
         raise ValueError("unexpected workload")
@@ -39,35 +43,50 @@ def verify(report, seconds, growth_mib):
         raise ValueError("unreleased or refused guest resources")
     if elapsed < seconds * 1_000_000 or history["cycles"] < 2:
         raise ValueError("incomplete resident run")
+    last_time = last_cycle = 0
+    for sample in points:
+        if (not isinstance(sample, dict)
+                or any(type(sample.get(key)) is not int for key in ("cycle", "elapsed_us", "rss_bytes"))
+                or sample["cycle"] <= last_cycle or not 0 < sample["elapsed_us"] - last_time <= 2 * MINUTE
+                or not 0 < sample["rss_bytes"] <= history["max_settled_rss"]):
+            raise ValueError("invalid or interrupted sampling history")
+        last_time, last_cycle = sample["elapsed_us"], sample["cycle"]
     if (len(points) < 2 or points[0]["cycle"] != 1 or points[-1]["cycle"] != history["cycles"]
             or points[-1]["elapsed_us"] != elapsed
             or points[0]["rss_bytes"] != history["first_settled_rss"]
             or points[-1]["rss_bytes"] != history["last_settled_rss"]):
         raise ValueError("missing endpoints")
-    last_time = last_cycle = 0
-    for sample in points:
-        if (sample["cycle"] <= last_cycle or not 0 < sample["elapsed_us"] - last_time <= 2 * MINUTE
-                or not 0 < sample["rss_bytes"] <= history["max_settled_rss"]):
-            raise ValueError("invalid or interrupted sampling history")
-        last_time, last_cycle = sample["elapsed_us"], sample["cycle"]
 
-    # For a day, compare the second hour against the last. For shorter
-    # qualification runs use the second and final quarters instead.
+    # Hour two is the baseline for a day. Short runs use quarter-length
+    # windows. A long plateau can disappear before the final sample, so
+    # check every full window starting at a sample after the baseline.
     span = min(60 * MINUTE, elapsed // 4)
+    times = [p["elapsed_us"] for p in points]
+
     def median(start):
-        window = [p["rss_bytes"] for p in points if start <= p["elapsed_us"] < start + span]
-        if len(window) < max(2, span // MINUTE - 1):
+        left = bisect_left(times, start)
+        right = bisect_left(times, start + span)
+        if right - left < max(2, span // MINUTE - 1):
             raise ValueError("insufficient settled samples")
-        return statistics.median(window)
+        return statistics.median(p["rss_bytes"] for p in points[left:right])
 
     early = median(span)
-    late = median(elapsed - span + 1)
+    final_start = elapsed - span + 1
+    late = median(final_start)
+    worst, worst_start = late, final_start
+    for start in times:
+        if 2 * span <= start < final_start:
+            value = median(start)
+            if value > worst:
+                worst, worst_start = value, start
     return {
         "cycles": history["cycles"], "elapsed_us": elapsed, "samples": len(points),
         "window_us": span, "early_median_bytes": early, "late_median_bytes": late,
         "growth_mib": (late - early) / MIB, "max_growth_mib": growth_mib,
         "max_settled_rss_bytes": history["max_settled_rss"],
-        "passed": late - early <= growth_mib * MIB,
+        "worst_window_start_us": worst_start, "worst_median_bytes": worst,
+        "worst_growth_mib": (worst - early) / MIB,
+        "passed": worst - early <= growth_mib * MIB,
     }
 
 

@@ -1,7 +1,6 @@
 // Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 mod block;
-mod bundle;
 mod cache;
 mod compact;
 mod compiler;
@@ -23,15 +22,20 @@ pub(super) use input::Input;
 mod jit;
 pub use jit::GuestJitStats;
 mod jit_dispatch;
+mod jit_region;
 mod jit_stubs;
 mod kernel;
 #[cfg(feature = "unkernel-kvm")]
 mod kvm;
+#[cfg(target_os = "linux")]
+mod memfd;
 mod memory;
 pub(super) use memory::Memory;
 mod port;
 mod ram;
 mod rewrite;
+mod session_files;
+pub(super) use session_files::SessionFiles;
 mod share;
 mod share_index;
 mod shm;
@@ -62,7 +66,7 @@ use tokio::sync::{oneshot, watch, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tty::Env;
 pub(super) use tty::Process;
-pub(super) use vsock::Stream as TcpStream;
+pub(super) use vsock::{Stream as TcpStream, MAX_VSOCK_PAYLOAD, VSOCK_HEADER};
 
 #[derive(Clone, Default)]
 pub(super) struct Boot {
@@ -465,7 +469,7 @@ impl Guest {
                 return Ok(crate::values::exec_output(code, out, err));
             }
             ReadFile | WriteFile | ListFiles | StatFile => {
-                return files::execute(&self.client, op, &input, limit).await
+                return files::execute(self, op, &input, limit).await
             }
             WaitPort => {
                 port::wait(&self.client, number("port")? as u16, number("timeout_ms")?).await?

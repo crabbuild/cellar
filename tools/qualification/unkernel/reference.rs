@@ -90,13 +90,14 @@ fn shared_files(kernel: PathBuf, cache: PathBuf, rounds: usize, size: usize) -> 
 
 // Match run_prepared: start before restoring a fresh guest and stop after
 // closing it. The probe and one fully verified warmup precede the samples.
-fn pipes(runtime: &Sandboxes, rounds: usize, size: usize) -> Result<Vec<[u128; 2]>> {
+fn pipes(runtime: &Sandboxes, rounds: usize, size: usize) -> Result<Vec<[u128; 3]>> {
     let mut samples = Vec::with_capacity(rounds);
     for round in 0..=rounds {
         let expected = payload(size, round);
         let command = Cmd::new("exec cat").root().stdin(expected.clone());
         let mut received = Vec::with_capacity(size);
         let mut first = None;
+        let mut last = None;
         let mut invalid = false;
         let start = Instant::now();
         let fresh = runtime.open("fresh")?;
@@ -105,7 +106,13 @@ fn pipes(runtime: &Sandboxes, rounds: usize, size: usize) -> Result<Vec<[u128; 2
                 invalid = true;
                 return;
             }
-            first.get_or_insert_with(|| start.elapsed().as_micros());
+            if received.is_empty() || bytes.len() == size - received.len() {
+                let elapsed = start.elapsed().as_micros();
+                first.get_or_insert(elapsed);
+                if bytes.len() == size - received.len() {
+                    last = Some(elapsed);
+                }
+            }
             received.extend_from_slice(bytes);
         });
         fresh.close()?;
@@ -114,8 +121,9 @@ fn pipes(runtime: &Sandboxes, rounds: usize, size: usize) -> Result<Vec<[u128; 2
             return Err(format!("invalid pipe echo in round {round}").into());
         }
         let first = first.ok_or("missing pipe output")?;
+        let last = last.ok_or("incomplete pipe output")?;
         if round != 0 {
-            samples.push([first, total]);
+            samples.push([first, last, total]);
         }
     }
     Ok(samples)

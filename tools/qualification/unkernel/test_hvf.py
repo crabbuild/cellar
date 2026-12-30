@@ -4,7 +4,7 @@
 import unittest
 from unittest.mock import Mock
 
-from tools.qualification.unkernel import compare, hvf
+from tools.qualification.unkernel import compare, fetch, hvf
 
 
 def process(hit=True, times=(10, 20)):
@@ -16,6 +16,8 @@ def process(hit=True, times=(10, 20)):
 
 class Hardware(unittest.TestCase):
     def test_pins_match_the_portable_comparison(self):
+        self.assertEqual(fetch.SMP_URL, hvf.KERNEL)
+        self.assertEqual(fetch.SMP_SHA256, hvf.SHA256)
         self.assertEqual(hvf.REVISION, compare.REVISION)
         self.assertEqual(hvf.SHA256, compare.DIGESTS["smp.wasm"])
 

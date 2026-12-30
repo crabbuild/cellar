@@ -102,8 +102,7 @@ impl Cell for Fixture {
                 }
                 phase if phase.starts_with("smp-") => {
                     let (action, count) = phase.rsplit_once('-').context("missing SMP profile")?;
-                    let compact = action.strip_suffix("-compact");
-                    let step = compact.unwrap_or(action);
+                    let step = action.strip_suffix("-compact").unwrap_or(action);
                     let count = count.parse::<u32>()?;
                     ensure!(matches!(step, "smp-start" | "smp-recover"));
                     ensure!(matches!(count, 2 | 4 | 8 | 16));
@@ -117,18 +116,15 @@ impl Cell for Fixture {
                     } else {
                         "test \"$(cat /tmp/owner)\" = parent"
                     };
-                    // Only fresh compact boots should change the RCU default.
+                    // Every fresh SMP boot should use the same RCU setting.
                     // A guest override must survive the first checkpoint.
-                    let rcu = match compact {
-                        Some("smp-start") => {
-                            r#"f=/sys/module/rcutree/parameters/jiffies_till_first_fqs
+                    let restored_rcu = r#"test "$(cat /sys/module/rcutree/parameters/jiffies_till_first_fqs)" = 1"#;
+                    let rcu = if step == "smp-start" {
+                        r#"f=/sys/module/rcutree/parameters/jiffies_till_first_fqs
                                test "$(cat "$f")" = 0
                                echo 1 > "$f""#
-                        }
-                        Some("smp-recover") => {
-                            r#"test "$(cat /sys/module/rcutree/parameters/jiffies_till_first_fqs)" = 1"#
-                        }
-                        _ => "",
+                    } else {
+                        restored_rcu
                     };
                     let script = format!(
                         "{prefix}\n{rcu}\ncat /sys/devices/system/cpu/online; grep -c ^processor /proc/cpuinfo"
@@ -156,6 +152,20 @@ impl Cell for Fixture {
                         ensure!(
                             command(&mut child, &context, "cat /tmp/owner").await? == b"child\n"
                         );
+                        // Also restore from storage after dropping the handle.
+                        // The paired workload commits again on this path.
+                        let generation = child.generation();
+                        child.hibernate(&context).await?;
+                        drop(child);
+                        ensure!(provider.active_guests() == 0);
+                        let mut child = provider.workspace(&context, "smp-child").await?;
+                        ensure!(child.generation() == generation);
+                        let check = format!(
+                            "{restored_rcu}\ncat /tmp/owner; cat /sys/devices/system/cpu/online"
+                        );
+                        let reopened = command(&mut child, &context, &check).await?;
+                        ensure!(reopened == format!("child\n0-{}\n", count - 1).as_bytes());
+                        ensure!(child.generation() == generation + 1);
                         child.delete(&context).await?;
                         keep(ws);
                     } else {
@@ -647,15 +657,49 @@ fn workspace_fleet_recovers_after_lease_loss() -> Result<()> {
     })
 }
 
+// Check the actual cached code, after instrumentation and dispatch rewriting.
+// Counting raw bytes would also count immediates and custom sections.
+fn check_smp_fences(cache: &std::path::Path) -> Result<()> {
+    let mut modules = 0;
+    for entry in std::fs::read_dir(cache)? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|ext| ext != "wasm") {
+            continue;
+        }
+        let data = std::fs::read(path)?;
+        let code = data.get(32..).context("missing rewrite checksum")?;
+        let mut fences = 0;
+        for part in wasmparser::Parser::new(0).parse_all(code) {
+            if let wasmparser::Payload::CodeSectionEntry(body) = part? {
+                for op in body.get_operators_reader()? {
+                    if matches!(op?, wasmparser::Operator::AtomicFence { .. }) {
+                        fences += 1;
+                    }
+                }
+            }
+        }
+        ensure!(fences == 6530, "SMP rewrite contains {fences} fences");
+        modules += 1;
+    }
+    ensure!(modules == 1);
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the pinned unkernel SMP bundle"]
 async fn workspace_smp() -> Result<()> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tools/qualification/unkernel/unkernel.wasm");
+        .join("../../tools/qualification/unkernel/smp.wasm");
     let data = std::fs::read(path)?;
     ensure!(
         Image::compile_with_cpus(&data, 0).is_err() && Image::compile_with_cpus(&data, 17).is_err()
     );
+    let single = std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools/qualification/unkernel/unkernel.wasm"),
+    )?;
+    ensure!(Image::compile_with_cpus(&single, 2).is_err());
+    ensure!(Image::compile_with_cpus(&data, 1).is_err());
     run_smp(&data, 2).await?;
     if std::env::var_os("CELLULE_UNKERNEL_SMP_MATRIX").is_some() {
         for count in [4, 8, 16] {
@@ -671,7 +715,8 @@ async fn run_smp(data: &[u8], count: u32) -> Result<()> {
         let cold = Image::compile_cached_with_cpus(data, cache.path(), count)?;
         ensure!(!cold.rewrite_cache_hit() && !cold.cache_hit());
         drop(cold);
-        // Boot, fork and recover from the cache without deriving the SMP
+        check_smp_fences(cache.path())?;
+        // Boot, fork and recover from the cache without rewriting the SMP
         // kernel a second time. Device assets still use the pinned input.
         let warm = Image::compile_cached_with_cpus(data, cache.path(), count)?;
         ensure!(warm.rewrite_cache_hit() && warm.cache_hit());
@@ -686,11 +731,12 @@ async fn run_smp(data: &[u8], count: u32) -> Result<()> {
 #[ignore = "requires the pinned unkernel SMP bundle"]
 async fn workspace_compact_smp() -> Result<()> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tools/qualification/unkernel/unkernel.wasm");
+        .join("../../tools/qualification/unkernel/smp.wasm");
     let data = std::fs::read(path)?;
     let cache = tempfile::tempdir()?;
     let cold = Image::compile_cached_compact(&data, cache.path(), 2)?;
     ensure!(!cold.rewrite_cache_hit() && !cold.cache_hit());
+    check_smp_fences(cache.path())?;
     exercise_smp(cold, 2, true).await?;
     // Compiler parallelism must not change the compiled kernel identity or
     // guest topology. Restore both ways across the same private cache.
@@ -749,5 +795,6 @@ async fn exercise_smp(image: Image, count: u32, compact: bool) -> Result<()> {
     let usage = provider.resource_usage().unwrap();
     ensure!(usage.peak_vcpus == count as usize && usage.peak_checkpoint_bytes > 0);
     ensure!(usage.vcpus == 0 && usage.memory_bytes == 0);
+    ensure!(usage.guests == 0 && usage.checkpoint_bytes == 0 && usage.refusals == 0);
     Ok(())
 }

@@ -237,7 +237,10 @@ impl Codec {
         let monotonic = u64::from_le_bytes(meta[..8].try_into()?);
         let cid = u32::from_le_bytes(meta[8..12].try_into()?);
         let max = u32::from_le_bytes(meta[12..].try_into()?) as usize;
-        ensure!((1..=4096).contains(&max), "invalid checkpoint vsock");
+        ensure!(
+            (1..=super::wasm::MAX_VSOCK_PAYLOAD).contains(&max),
+            "invalid checkpoint vsock"
+        );
         use super::wasm::Memory;
         let memory = if base {
             Memory::decode_base(&mut decoder, self.size, self.account, || {

@@ -15,8 +15,12 @@ fn packet(port: u32, op: u16, flags: u32) -> [u8; 44] {
 }
 
 async fn connection() -> Result<(Bus, Stream)> {
+    connection_with_rx_max(4096 + 44).await
+}
+
+async fn connection_with_rx_max(rx_max: usize) -> Result<(Bus, Stream)> {
     let (client, mut bus) = Bus::new();
-    bus.init(3, 8192);
+    bus.init(3, rx_max);
     let mut open = std::pin::pin!(client.connect());
     assert!(futures_util::poll!(&mut open).is_pending());
     bus.pump(Duration::ZERO)?;
@@ -24,6 +28,58 @@ async fn connection() -> Result<(Bus, Stream)> {
     let port = u32::from_le_bytes(req.header[16..20].try_into()?);
     bus.send(packet(port, RESPONSE, 0), Vec::new())?;
     Ok((bus, open.now_or_never().unwrap()?.into_tcp()))
+}
+
+#[tokio::test]
+async fn cancelled_park_never_issues_an_irq_or_blocks_the_next_request() -> Result<()> {
+    let (client, mut bus) = Bus::new();
+    bus.init(3, 32448);
+    // Drop before the CPU sees the request.
+    {
+        let mut abandoned = std::pin::pin!(client.checkpoint(8));
+        assert!(futures_util::poll!(&mut abandoned).is_pending());
+    }
+    bus.pump(Duration::ZERO)?;
+    assert!(bus.take_checkpoint().is_none());
+
+    // Drop while waiting for device traffic to drain, both with and
+    // without another checkpoint already waiting in the request queue.
+    for replace in [false, true] {
+        bus.enqueue(1, PORT, RESET, Bytes::new(), 0, 0)?;
+        {
+            let mut waiting = std::pin::pin!(client.checkpoint(8));
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            bus.pump(Duration::ZERO)?;
+            assert!(bus.take_checkpoint().is_none());
+        }
+        let mut next = std::pin::pin!(client.checkpoint(8));
+        if replace {
+            assert!(futures_util::poll!(&mut next).is_pending());
+            bus.pump(Duration::ZERO)?;
+        }
+        bus.pop().unwrap();
+        if replace {
+            let (reply, _, _) = bus.take_checkpoint().unwrap();
+            assert!(!reply.is_closed());
+        }
+        assert!(bus.take_checkpoint().is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn duplicate_live_checkpoints_are_still_rejected() -> Result<()> {
+    let (client, mut bus) = Bus::new();
+    bus.init(3, 32448);
+    let mut first = std::pin::pin!(client.checkpoint(8));
+    let mut second = std::pin::pin!(client.checkpoint(8));
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(futures_util::poll!(&mut second).is_pending());
+    assert_eq!(
+        bus.pump(Duration::ZERO).unwrap_err().to_string(),
+        "duplicate checkpoint"
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -338,6 +394,50 @@ async fn queued_fragments_share_one_write_until_all_credits_arrive() -> Result<(
     assert_eq!(last.payload.as_ptr(), bytes[4103..].as_ptr());
     assert_eq!(last.payload, &bytes[4103..]);
     assert_eq!(bus.len(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pipe_batch_uses_negotiated_packet_size_and_stops_at_credit() -> Result<()> {
+    let (mut bus, stream) = connection_with_rx_max(32448).await?;
+    let mut grant = packet(stream.port, CREDIT_UPDATE, 0);
+    grant[36..40].copy_from_slice(&32768u32.to_le_bytes());
+    bus.send(grant, Vec::new())?;
+
+    // One full stdin batch with eight kwtty frame headers.
+    let data = Bytes::from((0..32800).map(|n| n as u8).collect::<Vec<_>>());
+    let writer = stream.writer();
+    let mut write = std::pin::pin!(writer.send(data.clone()));
+    assert!(futures_util::poll!(&mut write).is_pending());
+    bus.pump(Duration::ZERO)?;
+    assert!(futures_util::poll!(&mut write).is_pending());
+    assert_eq!(bus.len(), 32448);
+    assert_eq!(bus.pop().unwrap().payload, data[..32404]);
+    assert_eq!(bus.pop().unwrap().payload, data[32404..32768]);
+    assert_eq!(bus.len(), 0);
+    grant[40..44].copy_from_slice(&32u32.to_le_bytes());
+    bus.send(grant, Vec::new())?;
+    write.now_or_never().unwrap()?;
+    assert_eq!(bus.pop().unwrap().payload, data[32768..]);
+    assert_eq!(bus.len(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn large_packets_preserve_the_queue_byte_budget() -> Result<()> {
+    let (mut bus, stream) = connection_with_rx_max(usize::MAX).await?;
+    assert_eq!(bus.max, 65536 - 44);
+    let data = Bytes::from(vec![9; 32768]);
+    for _ in 0..512 {
+        bus.packet(stream.port, DATA, data.clone())?;
+    }
+    assert!(bus
+        .packet(stream.port, DATA, Bytes::from_static(b"x"))
+        .is_err());
+    // Control traffic can still advance credit at the payload limit.
+    bus.packet(stream.port, CREDIT_UPDATE, Bytes::new())?;
+    assert_eq!(bus.pop().unwrap().payload, data);
+    bus.packet(stream.port, DATA, data)?;
     Ok(())
 }
 

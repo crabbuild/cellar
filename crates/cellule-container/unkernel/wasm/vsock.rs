@@ -15,6 +15,14 @@ use std::{
 use tokio::sync::{mpsc as channel, oneshot};
 
 pub(super) const WINDOW: u32 = 128 * 1024;
+
+// The guest reports the whole receive buffer, including the virtio header.
+// Use the same 64 KiB wire bound for live devices and checkpoint exchange.
+pub(in crate::unkernel) const VSOCK_HEADER: usize = 44;
+pub(in crate::unkernel) const MAX_VSOCK_PAYLOAD: usize = 65536 - VSOCK_HEADER;
+
+// Larger negotiated packets must not grow the previous 4096 x 4 KiB queue.
+const QUEUE_BYTES: usize = 16 << 20;
 const PORT: u32 = 1022;
 
 const INPUT_PORT: u32 = 564;
@@ -33,8 +41,29 @@ const CREDIT_REQUEST: u16 = 7;
 
 type Ack = oneshot::Sender<()>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Blocker {
+    Cpu,
+    Task,
+    Unknown,
+}
+
+impl Blocker {
+    pub(super) fn settle(self) -> Duration {
+        // The pinned SMP kernel gives its workqueues HZ/2 to drain before
+        // parking kernel threads. After a failed cycle, let a blocked worker
+        // run with its dependencies awake for that interval. A missing CPU
+        // needs only another scheduling opportunity after the idle rendezvous.
+        Duration::from_millis(match self {
+            Self::Task => 500,
+            Self::Cpu => 100,
+            Self::Unknown => 10,
+        })
+    }
+}
+
 pub(super) enum Park {
-    Busy,
+    Busy(Blocker),
     Saved(super::Checkpoint),
 }
 
@@ -157,14 +186,16 @@ impl Client {
                 .map_err(|_| anyhow::anyhow!("kernel stopped"))?;
             match rx.await.context("kernel stopped during checkpoint")?? {
                 Park::Saved(saved) => return Ok(saved),
-                Park::Busy if retry => {
+                Park::Busy(blocker) if retry => {
                     // A secondary CPU can miss Linux's park deadline under
                     // load. Give the resumed tasks a turn, then raise IRQ 8
                     // once more inside the same cancellable operation.
                     retry = false;
-                    asyncrt::sleep(Duration::from_millis(10)).await;
+                    asyncrt::sleep(blocker.settle()).await;
                 }
-                Park::Busy => anyhow::bail!("kernel refused checkpoint (-16) on {cpus} vCPUs"),
+                Park::Busy(blocker) => anyhow::bail!(
+                    "kernel refused checkpoint (-16) on {cpus} vCPUs (blocker {blocker:?})"
+                ),
             }
         }
     }
@@ -354,7 +385,7 @@ struct Export {
 // Keep the wire header inline. Data packets share a bounded write until
 // Linux copies them into RAM. Control packets never need a body allocation.
 pub(super) struct Packet {
-    pub(super) header: [u8; 44],
+    pub(super) header: [u8; VSOCK_HEADER],
     pub(super) payload: Bytes,
 }
 
@@ -375,6 +406,7 @@ pub(super) struct Bus {
     rx: mpsc::Receiver<(u32, Request)>,
     sockets: HashMap<u32, Socket>,
     packets: VecDeque<Packet>,
+    queued_bytes: usize,
 }
 
 impl Drop for Bus {
@@ -418,6 +450,7 @@ impl Bus {
                 rx,
                 sockets: HashMap::new(),
                 packets: VecDeque::new(),
+                queued_bytes: 0,
             },
         )
     }
@@ -434,14 +467,17 @@ impl Bus {
 
     pub fn init(&mut self, cid: u32, max: usize) {
         self.cid = cid;
-        self.max = max.saturating_sub(44).min(4096);
+        self.max = max.saturating_sub(VSOCK_HEADER).min(MAX_VSOCK_PAYLOAD);
     }
 
     pub(super) fn take_checkpoint(&mut self) -> Option<(Capture, u32, usize)> {
         if !self.packets.is_empty() || self.shm.as_ref().is_some_and(|device| device.busy()) {
             return None;
         }
-        self.capture.take().map(|tx| (tx, self.cid, self.max))
+        self.capture
+            .take()
+            .filter(|tx| !tx.is_closed())
+            .map(|tx| (tx, self.cid, self.max))
     }
 
     pub(super) fn restore(&mut self, state: &super::Checkpoint) {
@@ -458,7 +494,9 @@ impl Bus {
     }
 
     pub fn pop(&mut self) -> Option<Packet> {
-        self.packets.pop_front()
+        let packet = self.packets.pop_front()?;
+        self.queued_bytes -= packet.payload.len();
+        Some(packet)
     }
 
     fn packet(&mut self, port: u32, op: u16, data: Bytes) -> Result<()> {
@@ -484,8 +522,11 @@ impl Bus {
         forwarded: u32,
         flags: u32,
     ) -> Result<()> {
-        ensure!(self.packets.len() < 4096, "vsock queue full");
-        let mut header = [0; 44];
+        ensure!(
+            self.packets.len() < 4096 && data.len() <= QUEUE_BYTES - self.queued_bytes,
+            "vsock queue full"
+        );
+        let mut header = [0; VSOCK_HEADER];
         let fields = [
             2,
             0,
@@ -503,6 +544,7 @@ impl Bus {
         for (dst, field) in words.iter_mut().zip(fields) {
             *dst = field.to_le_bytes();
         }
+        self.queued_bytes += data.len();
         self.packets.push_back(Packet {
             header,
             payload: data,
@@ -736,7 +778,15 @@ impl Bus {
                         .start(*request)?;
                 }
                 Request::Checkpoint(reply) => {
-                    ensure!(self.capture.is_none(), "duplicate checkpoint");
+                    // A caller may time out before this CPU polls, or while
+                    // device traffic prevents us from issuing the park IRQ.
+                    if reply.is_closed() {
+                        continue;
+                    }
+                    ensure!(
+                        self.capture.as_ref().is_none_or(Capture::is_closed),
+                        "duplicate checkpoint"
+                    );
                     self.capture = Some(reply);
                 }
                 Request::Open(tx, consumed, ack) => {

@@ -101,7 +101,7 @@ fn kernel(engine: &Engine) -> Result<Module> {
     Ok(Module::from_binary(engine, &m.finish())?)
 }
 
-fn block(n: i64) -> Vec<u8> {
+fn block(n: i64, linked: bool) -> Vec<u8> {
     let mut m = Wasm::new();
     let mut types = TypeSection::new();
     types.ty().function([I64; 4], [I64]);
@@ -118,7 +118,9 @@ fn block(n: i64) -> Vec<u8> {
             page_size_log2: None,
         },
     );
-    imports.import("env", "table", table_type(0, None));
+    if linked {
+        imports.import("env", "table", table_type(0, None));
+    }
     m.section(&imports);
     m.section(FunctionSection::new().function(0));
     m.section(ExportSection::new().export("f", ExportKind::Func, 0));
@@ -135,6 +137,14 @@ fn block(n: i64) -> Vec<u8> {
             I64Add,
             I64Const(n),
             I64Add,
+            I32Const(0),
+            I64Load8U(wasm_encoder::MemArg {
+                offset: 0,
+                align: 0,
+                target: wasm_encoder::MemArgTarget::Memory(0),
+                ordering: None,
+            }),
+            I64Add,
         ],
     );
     m.section(&code);
@@ -146,15 +156,18 @@ async fn task_rebinds_only_live_blocks_and_releases_permits_on_teardown() -> Res
     let domain = cellule::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
     let result = domain
         .run(async {
-            exercise(false).await?;
-            exercise(true).await
+            for linked in [false, true] {
+                exercise(false, linked).await?;
+                exercise(true, linked).await?;
+            }
+            Ok(())
         })
         .await;
     domain.shutdown().await;
     result?
 }
 
-async fn exercise(fast: bool) -> Result<()> {
+async fn exercise(fast: bool, linked: bool) -> Result<()> {
     let engine = Engine::new(
         Config::new()
             .wasm_threads(true)
@@ -163,10 +176,8 @@ async fn exercise(fast: bool) -> Result<()> {
     )?;
     let ram = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
     let mut settings = Settings::new(2)?;
-    if fast {
-        settings.enable_fast_compilation(&engine)?;
-    }
-    settings.chaining = true;
+    settings.configure_compiler(&engine, fast)?;
+    settings.chaining = linked;
     let settings = Arc::new(settings);
     let mut linker = Linker::new(&engine);
     let vm = link(&mut linker, ram.clone(), settings.clone())?;
@@ -193,16 +204,20 @@ async fn exercise(fast: bool) -> Result<()> {
     assert_eq!(remaining.get(&mut second).unwrap_i32(), WARMUP - 1);
     assert_eq!(owner_count.get(&mut first).unwrap_i32(), WARMUP);
     for n in [2, 5] {
-        let bytes = block(n);
+        let bytes = block(n, linked);
         host::put(&ram, 128, &bytes)?;
         let input = (128, bytes.len() as i64, FIRST as i32, 0);
         assert!(compile.call_async(&mut first, input).await? >= 0);
         refresh.call_async(&mut second, ()).await?;
         if n == 2 {
             // Exercise the exact transition while a valid translation exists.
-            remaining.set(&mut second, wasmtime::Val::I32(1))?;
+            for _ in 2..WARMUP {
+                assert_eq!(call.call_async(&mut second, args).await?, -1);
+            }
+            assert_eq!(remaining.get(&mut second).unwrap_i32(), 1);
             assert_eq!(call.call_async(&mut second, args).await?, -1);
             assert_eq!(remaining.get(&mut second).unwrap_i32(), 0);
+            assert_eq!(owner_count.get(&mut first).unwrap_i32(), WARMUP);
             assert_eq!(settings.stats().rebound, 0);
             let held = vm
                 .bindings
@@ -212,8 +227,13 @@ async fn exercise(fast: bool) -> Result<()> {
             assert_eq!(settings.stats().binding_limit, 1);
             drop(held);
         }
-        for _ in 0..2 {
-            assert_eq!(call.call_async(&mut second, args).await?, 10 + n);
+        // The initial binding and later calls must both see live VM memory.
+        for byte in [3, 0] {
+            host::put(&ram, 0, &[byte])?;
+            assert_eq!(
+                call.call_async(&mut second, args).await?,
+                10 + n + i64::from(byte)
+            );
         }
         assert_eq!(settings.stats().rebound, settings.stats().installed);
     }
@@ -239,11 +259,25 @@ async fn exercise(fast: bool) -> Result<()> {
     refresh.call_async(&mut second, ()).await?;
     assert_eq!(call.call_async(&mut second, args).await?, -1);
     assert_eq!(settings.stats().rebound, 2);
-    assert_eq!(settings.stats().dispatch_tables, 2);
+    assert_eq!(settings.stats().dispatch_tables, if linked { 2 } else { 0 });
     assert_eq!(vm.bindings.available_permits(), VM_REBINDINGS - 2);
+    assert!(first.data().slots.bindings.is_none());
+    assert_eq!(
+        second.data().slots.bindings.as_ref().unwrap().num_permits(),
+        2
+    );
     stop.cancel();
     assert!(call.call_async(&mut second, args).await.is_err());
+    // Both replaced and explicitly freed images survive in both Stores,
+    // but each image is charged only once. Only the last drop can refund it.
+    let charged = settings.stats().native_bytes;
+    assert!(charged > 0);
+    assert_eq!(u64::from(vm.native.load(Relaxed)), charged);
+    drop(first);
+    assert_eq!(u64::from(vm.native.load(Relaxed)), charged);
     drop(second);
+    assert_eq!(vm.native.load(Relaxed), 0);
+    assert_eq!(settings.stats().native_bytes, charged);
     assert_eq!(vm.bindings.available_permits(), VM_REBINDINGS);
     Ok(())
 }

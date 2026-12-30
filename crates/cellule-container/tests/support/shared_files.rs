@@ -118,11 +118,9 @@ pub(super) async fn invoke(provider: &Unkernel, ctx: &Context, phase: &str) -> R
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the pinned unkernel kernel"]
 async fn shared_files_survive_fork_and_restart() -> Result<()> {
-    let kernel = std::fs::read(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tools/qualification/unkernel/unkernel.wasm"),
-    )?;
-    for cpus in [1, 2] {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/qualification/unkernel");
+    for (cpus, file) in [(1, "unkernel.wasm"), (2, "smp.wasm")] {
+        let kernel = std::fs::read(root.join(file))?;
         let directory = tempfile::tempdir()?;
         let cache = tempfile::tempdir()?;
         for phase in ["shm-create", "shm-mismatch", "shm-recover"] {

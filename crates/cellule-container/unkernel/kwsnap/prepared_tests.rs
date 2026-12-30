@@ -53,7 +53,9 @@ fn sparse_exchange_preserves_pages_and_normalizes_legacy_up_metadata() -> Result
         h.as_object_mut().unwrap().remove("cpus");
         h["devices"]["vsock"]["rxMax"] = 32448.into();
     })?;
-    assert_eq!(read(&up)?.max, 4096);
+    let restored = read(&up)?;
+    assert_eq!(restored.max, 32448 - 44);
+    assert_eq!(read(&encode(&restored, None)?)?.max, restored.max);
     Ok(())
 }
 
@@ -73,6 +75,7 @@ fn refuses_unrepresentable_devices_inputs_and_machine_state() -> Result<()> {
         ("disks", "[{}]"),
         ("chunks", "4294967295"),
         ("devices", r#"{"vsock":{"guestCid":3,"rxMax":44}}"#),
+        ("devices", r#"{"vsock":{"guestCid":3,"rxMax":65537}}"#),
         (
             "devices",
             r#"{"vsock":{"guestCid":3,"rxMax":2048},"network":null}"#,

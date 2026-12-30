@@ -1347,13 +1347,30 @@ async fn jit_workload(provider: &Unkernel, ctx: &Context, recover: bool) -> Resu
         echo "$sum" >>/tmp/history
         cat /tmp/history"#;
     let mut ws = provider.sandbox(ctx, "hot").await?;
-    ensure!(ws.generation() == i64::from(recover));
+    let generation = if recover { 2 } else { 0 };
+    ensure!(ws.generation() == generation);
     let output = ws.run(Job::new(["sh", "-ec", script])).await?;
+    ensure!(ws.generation() == generation + 1);
     let history = b"2001000\n".repeat(if recover { 2 } else { 1 });
     ensure!(
         output.exit_code == 0 && output.stdout == history,
         "{output:?}"
     );
+    // Cross an exec boundary with a non-block-aligned file. A fresh shell
+    // must see both the zero-filled prefix and the current generation's
+    // history, even when it reuses code compiled by the first job.
+    let round_trip = r#"
+        cat /tmp/data /tmp/history >/tmp/mixed
+        gzip -c /tmp/mixed >/tmp/mixed.gz
+        gzip -dc /tmp/mixed.gz >/tmp/unpacked
+        cmp /tmp/mixed /tmp/unpacked
+        tail -c +65537 /tmp/unpacked"#;
+    let output = ws.run(Job::new(["sh", "-ec", round_trip])).await?;
+    ensure!(
+        output.exit_code == 0 && output.stderr.is_empty() && output.stdout == history,
+        "{output:?}"
+    );
+    ensure!(ws.generation() == generation + 2);
     if recover {
         ws.hibernate().await?;
         let mut fork = ws.fork("trial").await?;
@@ -1410,8 +1427,9 @@ async fn exercise_jit_recovery(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tools/qualification/unkernel/unkernel.wasm"),
     )?;
-    let compile = || -> Result<Image> {
+    let compile = |parallel: bool| -> Result<Image> {
         let image = match cache {
+            Some(path) if parallel => Image::compile_cached_parallel_jit(&kernel, path, 8, 3)?,
             Some(path) => Image::compile_cached_jit(&kernel, path, 8)?,
             None => Image::compile_jit(&kernel, 8)?,
         };
@@ -1426,13 +1444,14 @@ async fn exercise_jit_recovery(
             Ok(image)
         }
     };
-    let image = Arc::new(compile()?);
+    let image = Arc::new(compile(chaining)?);
     ensure!(!image.cache_hit() && !image.rewrite_cache_hit());
     let directory = tempfile::tempdir()?;
     for phase in ["jit-seed", "jit-recover"] {
         let image = match cache {
             Some(_) if phase == "jit-recover" => {
-                let fresh = compile()?;
+                // Switch compiler parallelism across recovery in both directions.
+                let fresh = compile(!chaining)?;
                 ensure!(fresh.cache_hit() && fresh.rewrite_cache_hit());
                 ensure!(fresh.guest_jit_stats() == Some(Default::default()));
                 Arc::new(fresh)

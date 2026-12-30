@@ -67,7 +67,7 @@ async fn restart_pair(image: Arc<Image>, mib: u32, phase: &str) -> Result<()> {
 async fn parallel_guests() -> Result<()> {
     let kernel = std::fs::read(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tools/qualification/unkernel/unkernel.wasm"),
+            .join("../../tools/qualification/unkernel/smp.wasm"),
     )?;
     let cache = tempfile::tempdir()?;
     for count in [4, 8, 16] {

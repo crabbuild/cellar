@@ -7,23 +7,33 @@
 use super::{
     host,
     jit_dispatch::{self, BlockArgs, END, FIRST},
+    jit_region::{self, Region},
     kernel::Shared,
 };
 use anyhow::{ensure, Context as _, Result};
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed},
         Arc, Mutex,
     },
 };
 use wasmparser::Payload;
 use wasmtime::{
-    Caller, Engine, Extern, ExternType, Func, Instance, Linker, Module, Ref, SharedMemory, Table,
+    Caller, Engine, Extern, ExternType, Func, Instance, InstancePre, Linker, Module, ModuleExport,
+    Ref, SharedMemory, Table,
 };
 
 const BLOCK_BYTES: usize = 32 * 1024;
 const VM_BYTES: u32 = 2 * 1024 * 1024;
+
+// A growing region can be replaced on the next exit. Spend less time
+// optimizing those intermediate versions and more on full dispatch tables.
+// Even full regions must switch to quick compilation to bound stalls.
+// Preserve the higher standalone cutoff for independent self-loops.
+const FAST_BLOCK_BYTES: usize = 4 * 1024;
+const FAST_GROWING_REGION_BYTES: usize = 3 * 1024;
+const FAST_FULL_REGION_BYTES: usize = 12 * 1024;
 
 // Wasmtime keeps compiled code alive in instantiated Stores. Count the
 // entire compilation image, including metadata, before instantiation.
@@ -61,7 +71,7 @@ pub struct GuestJitStats {
     pub source_bytes: u64,
     /// Cumulative compiled image bytes charged before instantiation.
     pub native_bytes: u64,
-    /// Largest cumulative compiled image charge in any single VM.
+    /// Largest simultaneous compiled image charge in any single VM.
     pub peak_vm_bytes: u64,
     /// Monotonic time spent compiling and installing blocks, including failures.
     pub compile_ns: u64,
@@ -73,7 +83,8 @@ pub struct GuestJitStats {
 pub(super) struct Settings {
     limit: u32,
     pub(super) chaining: bool,
-    fast_compiler: Option<Engine>,
+    block_compiler: Option<Engine>,
+    region_compiler: Option<Engine>,
     installed: AtomicU64,
     rebound: AtomicU64,
     binding_limit: AtomicU64,
@@ -100,22 +111,58 @@ impl Settings {
         })
     }
 
-    pub(super) fn enable_fast_compilation(&mut self, engine: &Engine) -> Result<()> {
-        // Compile short-lived blocks once per VM. Keep the optimized kernel
-        // engine, including its interruption and memory settings, for execution.
+    pub(super) fn configure_compiler(&mut self, engine: &Engine, fast: bool) -> Result<()> {
+        // After host setup the scoped kernel pool is gone. Compiling on a
+        // parallel engine here could dispatch guest work to global workers.
+        // Keep the original engine for execution and its interruption policy.
         let mut config = engine.config().clone();
-        config
-            .cache(None)
-            .parallel_compilation(false)
-            .cranelift_opt_level(wasmtime::OptLevel::None);
-        self.fast_compiler = Some(Engine::new(&config)?);
+        config.cache(None).parallel_compilation(false);
+        let optimized = if engine.get_parallel_compilation() && !fast {
+            Some(Engine::new(&config)?)
+        } else {
+            None
+        };
+        config.cranelift_opt_level(wasmtime::OptLevel::None);
+        let quick = Engine::new(&config)?;
+        if fast {
+            self.block_compiler = Some(quick);
+            self.region_compiler = None;
+        } else {
+            self.block_compiler = optimized;
+            self.region_compiler = Some(quick);
+        }
         Ok(())
     }
 
-    fn transient_module(&self, engine: &Engine, wasm: &[u8]) -> Result<Module> {
+    fn compiler<'a>(&'a self, engine: &'a Engine, bytes: usize, region: Region) -> &'a Engine {
+        let cutoff = match region {
+            Region::Growing => FAST_GROWING_REGION_BYTES,
+            Region::Full => FAST_FULL_REGION_BYTES,
+            Region::Other => FAST_BLOCK_BYTES,
+        };
+        if bytes >= cutoff {
+            if let Some(quick) = &self.region_compiler {
+                return quick;
+            }
+        }
+        self.block_compiler.as_ref().unwrap_or(engine)
+    }
+
+    fn transient_module(&self, engine: &Engine, wasm: &mut [u8]) -> Result<Module> {
         // precompile_module bypasses the cache even on the kernel engine.
-        let compiler = self.fast_compiler.as_ref().unwrap_or(engine);
+        let region = jit_region::simplify(wasm)?;
+        let compiler = self.compiler(engine, wasm.len(), region);
         let compiled = compiler.precompile_module(wasm)?;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(file) = super::memfd::sparse_code(&compiled) {
+            // SAFETY: sparse_code verified every byte against this engine-
+            // compatible compiler's output after sealing against all writes
+            // and size changes. Wasmtime owns the immutable mapping.
+            if let Ok(module) = unsafe { Module::deserialize_open_file(engine, file) } {
+                return Ok(module);
+            }
+            // A host may permit anonymous JIT memory but deny executable files.
+        }
         // SAFETY: Only the exact, unmodified output of this Wasmtime build's
         // precompile_module reaches deserialize. It stays in host memory.
         // Wasmtime checks compatibility with the executing engine on load.
@@ -146,36 +193,65 @@ pub(super) struct Machine {
     settings: Arc<Settings>,
     remaining: AtomicU32,
     bytes: AtomicU32,
-    native: AtomicU32,
+    native: Arc<AtomicU32>,
+    retry_bytes: AtomicUsize,
     compile_ns: AtomicU64,
     changes: AtomicU64,
-    versions: Box<[AtomicU64]>,
-    translations: Mutex<HashMap<u32, Translation>>,
+    // Exactly the pinned kernel's contiguous guest dispatch slots.
+    translations: Mutex<Box<[Option<Arc<Translation>>]>>,
     bindings: Arc<tokio::sync::Semaphore>,
 }
 
-#[derive(Clone)]
+// The VM slot and every Store that started instantiating this code share
+// one charge. Replacing the slot cannot reclaim a still-bound module.
+struct NativeCharge {
+    total: Arc<AtomicU32>,
+    bytes: u32,
+}
+
+impl Drop for NativeCharge {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.bytes, Relaxed);
+    }
+}
+
 struct Translation {
-    module: Module,
-    linked: bool,
-    version: u64,
+    code: Code,
+    entry: ModuleExport,
+    _charge: NativeCharge,
+}
+
+// Resolve the common RAM-only imports once for the lifetime of this slot.
+// A private table, unlike shared memory, belongs to a specific task's Store.
+enum Code {
+    Memory(InstancePre<Shared>),
+    WithTable(Module),
 }
 
 // Func handles cannot cross Stores. Each entry holds the original stub
-// and the installation generation observed by this task.
+// and the index of the installed translation in this Store's retained list.
 #[derive(Default)]
 pub(super) struct Slots {
-    entries: HashMap<u32, (Func, u64)>,
-    bindings: Vec<tokio::sync::OwnedSemaphorePermit>,
+    entries: HashMap<u32, (Func, usize)>,
+    retained: Vec<Arc<Translation>>,
+    bindings: Option<tokio::sync::OwnedSemaphorePermit>,
+    kernel: Option<Table>,
     links: Option<Table>,
     observed: u64,
 }
 
 fn table(caller: &mut Caller<'_, Shared>) -> wasmtime::Result<Table> {
-    caller
+    // Each task has exactly one kernel instance. A handle must never
+    // cross to the next task, even when both bind the same translation.
+    if let Some(table) = caller.data().slots.kernel {
+        return Ok(table);
+    }
+    let table = caller
         .get_export("__indirect_function_table")
         .and_then(Extern::into_table)
-        .ok_or_else(|| wasmtime::format_err!("missing kwemu function table"))
+        .ok_or_else(|| wasmtime::format_err!("missing kwemu function table"))?;
+    caller.data_mut().slots.kernel = Some(table);
+    Ok(table)
 }
 
 impl Machine {
@@ -183,23 +259,25 @@ impl Machine {
         Self {
             remaining: AtomicU32::new(settings.limit),
             bytes: AtomicU32::new(VM_BYTES),
-            native: AtomicU32::new(0),
+            native: Arc::default(),
+            retry_bytes: AtomicUsize::new(0),
             compile_ns: AtomicU64::new(0),
             changes: AtomicU64::new(0),
             settings,
-            versions: (FIRST..END).map(|_| AtomicU64::new(0)).collect(),
-            translations: Mutex::default(),
+            translations: Mutex::new((FIRST..END).map(|_| None).collect()),
             bindings: Arc::new(tokio::sync::Semaphore::new(VM_REBINDINGS)),
         }
     }
 
     fn admit(&self, len: usize) -> bool {
-        // Wasmtime may retain instances until Store teardown. Never refund
-        // slots on free or guest compilation errors.
-        if self
-            .remaining
-            .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
-            .is_err()
+        // After a refused image, avoid compiling again until one of that
+        // size would fit. Attempts and source bytes are never refunded.
+        let available = VM_NATIVE_BYTES - self.native.load(Relaxed);
+        if self.retry_bytes.load(Relaxed) > available as usize
+            || self
+                .remaining
+                .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+                .is_err()
             || self
                 .bytes
                 .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(len as u32))
@@ -212,24 +290,28 @@ impl Machine {
         true
     }
 
-    fn charge(&self, size: usize) -> bool {
+    fn charge(&self, size: usize) -> Option<NativeCharge> {
         let charged = self.native.fetch_update(Relaxed, Relaxed, |total| {
             total
                 .checked_add(u32::try_from(size).ok()?)
                 .filter(|n| *n <= VM_NATIVE_BYTES)
         });
         let Ok(before) = charged else {
-            // Stop requesting compilation after the first oversize image.
-            // No Store or table is changed, and interpreter fallback is normal.
-            self.remaining.store(0, Relaxed);
+            // Only the single guest scheduler can install code. A Store
+            // dropping the last reference can make room between requests.
+            self.retry_bytes.store(size, Relaxed);
             self.settings.exhausted.fetch_add(1, Relaxed);
-            return false;
+            return None;
         };
+        self.retry_bytes.store(0, Relaxed);
         self.settings.native_bytes.fetch_add(size as u64, Relaxed);
         self.settings
             .peak_vm_bytes
             .fetch_max(u64::from(before) + size as u64, Relaxed);
-        true
+        Some(NativeCharge {
+            total: self.native.clone(),
+            bytes: size as u32,
+        })
     }
 
     // The pinned kwemu ABI accepts 1 for normal cost and 2 to double
@@ -249,8 +331,16 @@ impl Machine {
         }
     }
 
-    fn version(&self, index: u32) -> &AtomicU64 {
-        &self.versions[(index - FIRST) as usize]
+    fn replace(&self, index: u32, image: Option<Arc<Translation>>) {
+        // Release a replaced image outside the lock. A task that bound
+        // it still owns a reference even after the slot is reused.
+        let old = {
+            let mut slots = self.translations.lock().unwrap();
+            std::mem::replace(&mut slots[(index - FIRST) as usize], image)
+        };
+        if old.is_some() {
+            self.changes.fetch_add(1, Relaxed);
+        }
     }
 
     // A task can be parked while another frees or replaces a slot.
@@ -261,17 +351,20 @@ impl Machine {
             return Ok(());
         }
         let mut stale = Vec::new();
-        c.data_mut()
-            .slots
-            .entries
-            .retain(|&index, &mut (func, version)| {
-                if self.version(index).load(Relaxed) == version {
-                    true
-                } else {
+        {
+            let slots = &mut c.data_mut().slots;
+            let live = self.translations.lock().unwrap();
+            slots.entries.retain(|&index, &mut (func, bound)| {
+                // The retained Arc prevents address reuse across generations.
+                let current = live[(index - FIRST) as usize]
+                    .as_ref()
+                    .is_some_and(|image| Arc::ptr_eq(image, &slots.retained[bound]));
+                if !current {
                     stale.push((index, func));
-                    false
                 }
+                current
             });
+        }
         if !stale.is_empty() {
             let table = table(c)?;
             let links = c.data().slots.links;
@@ -285,9 +378,7 @@ impl Machine {
 
     fn release(&self, c: &mut Caller<'_, Shared>, index: u32) -> wasmtime::Result<()> {
         if (FIRST..END).contains(&index) {
-            self.translations.lock().unwrap().remove(&index);
-            self.version(index).fetch_add(1, Relaxed);
-            self.changes.fetch_add(1, Relaxed);
+            self.replace(index, None);
             if let Some((stub, _)) = c.data_mut().slots.entries.remove(&index) {
                 let kernel = table(c)?;
                 let links = c.data().slots.links;
@@ -369,13 +460,13 @@ async fn install(
 ) -> Result<bool> {
     let bytes = host::read(ram, ptr, len)?;
     let linked = validate(&bytes)?;
-    let (bytes, chained) = if linked {
+    let (mut bytes, chained) = if linked {
         ensure!(vm.settings.chaining, "guest chaining is disabled");
         jit_dispatch::lower(&bytes)?
     } else {
         (bytes, false)
     };
-    let module = vm.settings.transient_module(c.engine(), &bytes)?;
+    let module = vm.settings.transient_module(c.engine(), &mut bytes)?;
     let mut imports = module.imports();
     let import = imports.next().context("missing guest RAM")?;
     ensure!(
@@ -385,9 +476,9 @@ async fn install(
         "unexpected guest block imports"
     );
     let image = module.image_range();
-    if !vm.charge(image.end as usize - image.start as usize) {
+    let Some(charge) = vm.charge(image.end as usize - image.start as usize) else {
         return Ok(false);
-    }
+    };
     if linked {
         let t = imports.next().context("missing guest call table")?;
         ensure!(
@@ -399,16 +490,23 @@ async fn install(
     drop(imports);
     // This scheduler runs one guest continuation at a time. Installation
     // has no Wasm start function, host callbacks or guest task switches.
-    let version = vm.version(index).load(Relaxed) + 1;
-    let translation = Translation {
-        module,
-        linked,
-        version,
+    let entry = module
+        .get_export_index("f")
+        .context("missing guest entry")?;
+    let code = if linked {
+        Code::WithTable(module)
+    } else {
+        let mut linker = Linker::<Shared>::new(c.engine());
+        linker.define(&*c, "env", "memory", ram.clone())?;
+        Code::Memory(linker.instantiate_pre(&module)?)
     };
+    let translation = Arc::new(Translation {
+        code,
+        entry,
+        _charge: charge,
+    });
     bind(c, ram, vm, index, &translation).await?;
-    vm.translations.lock().unwrap().insert(index, translation);
-    vm.version(index).store(version, Relaxed);
-    vm.changes.fetch_add(1, Relaxed);
+    vm.replace(index, Some(translation));
     if chained {
         vm.settings.chained.fetch_add(1, Relaxed);
     }
@@ -420,7 +518,7 @@ async fn bind(
     ram: &SharedMemory,
     vm: &Machine,
     index: u32,
-    translation: &Translation,
+    translation: &Arc<Translation>,
 ) -> Result<()> {
     let table = table(c)?;
     ensure!(table.size(&*c) == u64::from(END), "wrong kwemu table");
@@ -428,31 +526,39 @@ async fn bind(
         anyhow::bail!("missing kwemu stub");
     };
     previous.typed::<BlockArgs, i64>(&*c)?;
-    let memory = Extern::SharedMemory(ram.clone());
-    let instance = if translation.linked {
-        let view = match c.data().slots.links {
-            Some(view) => view,
-            None => {
-                let view = jit_dispatch::view(&mut *c, table)?;
-                c.data_mut().slots.links = Some(view);
-                vm.settings.dispatch_tables.fetch_add(1, Relaxed);
-                view
-            }
-        };
-        Instance::new_async(&mut *c, &translation.module, &[memory, Extern::Table(view)]).await?
-    } else {
-        Instance::new_async(&mut *c, &translation.module, &[memory]).await?
+    // Instantiation can leave state in the Store even if it fails. Like
+    // the binding permits, keep this reference until the whole task exits.
+    let bound = c.data().slots.retained.len();
+    c.data_mut().slots.retained.push(translation.clone());
+    let instance = match &translation.code {
+        Code::Memory(pre) => pre.instantiate_async(&mut *c).await?,
+        Code::WithTable(module) => {
+            let view = match c.data().slots.links {
+                Some(view) => view,
+                None => {
+                    let view = jit_dispatch::view(&mut *c, table)?;
+                    c.data_mut().slots.links = Some(view);
+                    vm.settings.dispatch_tables.fetch_add(1, Relaxed);
+                    view
+                }
+            };
+            let memory = Extern::SharedMemory(ram.clone());
+            Instance::new_async(&mut *c, module, &[memory, Extern::Table(view)]).await?
+        }
     };
-    let compiled = instance.get_typed_func::<BlockArgs, i64>(&mut *c, "f")?;
+    let compiled = instance
+        .get_module_export(&mut *c, &translation.entry)
+        .and_then(Extern::into_func)
+        .context("missing guest function")?
+        .typed::<BlockArgs, i64>(&*c)?;
     let links = c.data().slots.links;
     jit_dispatch::publish(&mut *c, table, links, index, *compiled.func())?;
-    let version = translation.version;
     c.data_mut()
         .slots
         .entries
         .entry(index)
-        .or_insert((previous, version))
-        .1 = version;
+        .or_insert((previous, bound))
+        .1 = bound;
     Ok(())
 }
 
@@ -467,18 +573,20 @@ async fn rebind(
     if !(FIRST..END).contains(&index) || c.data().slots.entries.contains_key(&index) {
         return Ok(0);
     }
-    let translation = vm.translations.lock().unwrap().get(&index).cloned();
+    let translation = vm.translations.lock().unwrap()[(index - FIRST) as usize].clone();
     let Some(translation) = translation else {
         return Ok(0);
     };
-    if translation.version != vm.version(index).load(Relaxed) {
-        return Ok(0);
-    }
     let Ok(permit) = vm.bindings.clone().try_acquire_owned() else {
         vm.settings.binding_limit.fetch_add(1, Relaxed);
         return Ok(0);
     };
-    c.data_mut().slots.bindings.push(permit);
+    // A task only binds translations from this VM. Keep their entire
+    // charge until Store teardown, with one release for all its binds.
+    match &mut c.data_mut().slots.bindings {
+        Some(held) => held.merge(permit),
+        slot @ None => *slot = Some(permit),
+    }
     bind(c, ram, vm, index, &translation)
         .await
         .map_err(|e| wasmtime::format_err!("kwemu task binding failed: {e:#}"))?;
@@ -564,25 +672,70 @@ mod tests {
         cfg.with_directory(directory.path().to_owned());
         let cache = wasmtime::Cache::new(cfg)?;
         let mut settings = wasmtime::Config::new();
-        settings.cache(Some(cache.clone()));
+        settings
+            .cache(Some(cache.clone()))
+            .parallel_compilation(true);
         let engine = Engine::new(&settings)?;
-        let wasm = wasm_encoder::Module::new().finish();
+        let mut wasm = wasm_encoder::Module::new().finish();
         let normal = Settings::new(8)?;
+        let mut isolated = Settings::new(8)?;
+        isolated.configure_compiler(&engine, false)?;
         let mut fast = Settings::new(8)?;
-        fast.enable_fast_compilation(&engine)?;
-        assert!(!Engine::same(fast.fast_compiler.as_ref().unwrap(), &engine));
-        for compiler in [&normal, &fast] {
-            let module = compiler.transient_module(&engine, &wasm)?;
+        fast.configure_compiler(&engine, true)?;
+        let small = isolated.compiler(&engine, FAST_BLOCK_BYTES - 1, Region::Other);
+        let large = isolated.compiler(&engine, FAST_BLOCK_BYTES, Region::Other);
+        assert!(!Engine::same(small, large));
+        assert!(Engine::same(
+            small,
+            isolated.compiler(&engine, FAST_GROWING_REGION_BYTES - 1, Region::Growing)
+        ));
+        assert!(Engine::same(
+            large,
+            isolated.compiler(&engine, FAST_GROWING_REGION_BYTES, Region::Growing)
+        ));
+        assert!(Engine::same(
+            small,
+            isolated.compiler(&engine, FAST_FULL_REGION_BYTES - 1, Region::Full)
+        ));
+        assert!(Engine::same(
+            large,
+            isolated.compiler(&engine, FAST_FULL_REGION_BYTES, Region::Full)
+        ));
+        assert!(Engine::same(
+            fast.compiler(&engine, 1, Region::Other),
+            fast.compiler(&engine, FAST_BLOCK_BYTES, Region::Full)
+        ));
+        assert!(!Engine::same(large, &engine));
+        assert!(!large.get_parallel_compilation());
+        assert!(Engine::same(
+            fast.compiler(&engine, 1, Region::Other),
+            fast.compiler(&engine, BLOCK_BYTES, Region::Other)
+        ));
+        let mut region = wasm_encoder::Module::new();
+        region.section(&wasm_encoder::CustomSection {
+            name: "padding".into(),
+            data: vec![0; FAST_BLOCK_BYTES].into(),
+        });
+        let large_module = isolated.transient_module(&engine, &mut region.finish())?;
+        assert!(Engine::same(large_module.engine(), &engine));
+        for compiler in [&isolated, &fast] {
+            let blocks = compiler.block_compiler.as_ref().unwrap();
+            assert!(!Engine::same(blocks, &engine));
+            assert!(!blocks.get_parallel_compilation());
+        }
+        for compiler in [&normal, &isolated, &fast] {
+            let module = compiler.transient_module(&engine, &mut wasm)?;
             assert!(Engine::same(module.engine(), &engine));
-            assert!(compiler.transient_module(&engine, b"invalid").is_err());
+            let mut invalid = *b"invalid";
+            assert!(compiler.transient_module(&engine, &mut invalid).is_err());
         }
         assert_eq!((cache.cache_hits(), cache.cache_misses()), (0, 0));
         Module::from_binary(&engine, &wasm)?;
         Module::from_binary(&engine, &wasm)?;
         assert_eq!((cache.cache_hits(), cache.cache_misses()), (1, 1));
         // A guest must also bypass an existing compiled entry.
-        for compiler in [&normal, &fast] {
-            compiler.transient_module(&engine, &wasm)?;
+        for compiler in [&normal, &isolated, &fast] {
+            compiler.transient_module(&engine, &mut wasm)?;
         }
         assert_eq!((cache.cache_hits(), cache.cache_misses()), (1, 1));
         Ok(())
@@ -593,14 +746,55 @@ mod tests {
         let settings = Arc::new(Settings::new(512).unwrap());
         let vm = Machine::new(settings.clone());
         let next = Machine::new(settings.clone());
-        assert!(vm.charge(VM_NATIVE_BYTES as usize - 1));
-        assert!(!vm.charge(2));
+        let _live = vm.charge(VM_NATIVE_BYTES as usize - 1).unwrap();
+        assert!(vm.charge(2).is_none());
         assert!(!vm.admit(128));
-        assert!(next.admit(128) && next.charge(1024));
+        assert!(next.admit(128) && next.charge(1024).is_some());
         let stats = settings.stats();
         assert_eq!(stats.exhausted, 2);
         assert_eq!(stats.peak_vm_bytes, u64::from(VM_NATIVE_BYTES - 1));
         assert_eq!(stats.native_bytes, stats.peak_vm_bytes + 1024);
+    }
+
+    #[test]
+    fn refused_images_wait_for_space_without_spending_the_next_attempt() {
+        let settings = Arc::new(Settings::new(4).unwrap());
+        let vm = Machine::new(settings.clone());
+        assert!(vm.admit(128));
+        let large = vm.charge(VM_NATIVE_BYTES as usize - 2).unwrap();
+        assert!(vm.admit(128));
+        let small = vm.charge(2).unwrap();
+        assert!(vm.admit(128));
+        assert!(vm.charge(3).is_none());
+        drop(small);
+        assert!(!vm.admit(128));
+        drop(large);
+        assert!(vm.admit(128));
+        let _live = vm.charge(3).unwrap();
+        assert!(!vm.admit(128));
+        assert_eq!(settings.stats().exhausted, 3);
+        assert_eq!(settings.stats().source_bytes, 4 * 128);
+        assert_eq!(settings.stats().peak_vm_bytes, u64::from(VM_NATIVE_BYTES));
+    }
+
+    #[test]
+    fn retiring_native_code_only_reclaims_the_live_charge() {
+        let settings = Arc::new(Settings::new(2).unwrap());
+        let vm = Machine::new(settings.clone());
+        for _ in 0..2 {
+            assert!(vm.admit(128));
+            let charge = vm.charge(VM_NATIVE_BYTES as usize).unwrap();
+            assert_eq!(vm.native.load(Relaxed), VM_NATIVE_BYTES);
+            drop(charge);
+            assert_eq!(vm.native.load(Relaxed), 0);
+        }
+        assert!(!vm.admit(128));
+        assert_eq!(
+            settings.stats().native_bytes,
+            2 * u64::from(VM_NATIVE_BYTES)
+        );
+        assert_eq!(settings.stats().peak_vm_bytes, u64::from(VM_NATIVE_BYTES));
+        assert_eq!(settings.stats().source_bytes, 256);
     }
 
     #[test]

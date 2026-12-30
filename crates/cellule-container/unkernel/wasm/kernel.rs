@@ -25,6 +25,8 @@ use wasmtime::{
 
 pub(in crate::unkernel) const HASH: &str =
     "462be42ae29e3b0797dbb49fd55bf1a092d8b7f31c4dcd781c42038edd52d61b";
+pub(super) const SMP_HASH: &str =
+    "ffa97f46e8530b18dd949fd2c2df3ae2519d7ed8e3f4673e2ed754f82998db6c";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Profile {
@@ -97,7 +99,8 @@ impl Image {
     }
 
     /// Compile the pinned Linux image for 1–16 CPUs. More than one CPU uses
-    /// the SMP kernel embedded in the upstream bundle.
+    /// the pinned fence-preserving smp.wasm. Fresh SMP boots
+    /// start the first RCU quiescent-state scan without a tick delay.
     pub fn compile_with_cpus(bytes: &[u8], cpus: u32) -> Result<Self> {
         Self::load(bytes, None, cpus, Profile::Portable)
     }
@@ -166,6 +169,24 @@ impl Image {
         Self::load(bytes, Some(directory), 1, Profile::CompactCompute)
     }
 
+    /// Compile [compact compute](Self::compile_cached_compact_compute) with
+    /// 2–16 temporary kernel compiler threads. Shares the serial profile's
+    /// private cache. Budget for higher peak memory during compilation.
+    pub fn compile_cached_parallel_compact_compute(
+        bytes: &[u8],
+        directory: &std::path::Path,
+        compiler_threads: usize,
+    ) -> Result<Self> {
+        let pool = CompilerPool::new(compiler_threads)?;
+        Self::load_with_pool(
+            bytes,
+            Some(directory),
+            1,
+            Profile::CompactCompute,
+            Some(pool),
+        )
+    }
+
     /// Optimize the kernel using 2–16 temporary compiler threads at host setup.
     /// One vCPU selects [compute](Self::compile_cached_compute), 2–16 select
     /// [compact dispatch](Self::compile_cached_compact). In both cases the
@@ -193,7 +214,7 @@ impl Image {
     /// The engine has no disk cache so guest code cannot populate it.
     /// A checkpoint scans RAM and never includes compiled code.
     pub fn compile_jit(bytes: &[u8], max_blocks: u32) -> Result<Self> {
-        Self::load_jit(bytes, None, max_blocks)
+        Self::load_jit(bytes, None, max_blocks, None)
     }
 
     /// Reuse a trusted kernel cache across restarts with guest JIT enabled.
@@ -205,16 +226,31 @@ impl Image {
         directory: &std::path::Path,
         max_blocks: u32,
     ) -> Result<Self> {
-        Self::load_jit(bytes, Some(directory), max_blocks)
+        Self::load_jit(bytes, Some(directory), max_blocks, None)
+    }
+
+    /// Like [cached JIT](Self::compile_cached_jit), with 2–16 temporary
+    /// compiler threads for the trusted kernel only. Budget extra peak
+    /// memory at setup. Guest block compilation stays serial and private.
+    pub fn compile_cached_parallel_jit(
+        bytes: &[u8],
+        directory: &std::path::Path,
+        max_blocks: u32,
+        compiler_threads: usize,
+    ) -> Result<Self> {
+        let pool = CompilerPool::new(compiler_threads)?;
+        Self::load_jit(bytes, Some(directory), max_blocks, Some(pool))
     }
 
     fn load_jit(
         bytes: &[u8],
         directory: Option<&std::path::Path>,
         max_blocks: u32,
+        pool: Option<CompilerPool>,
     ) -> Result<Self> {
-        let settings = jit::Settings::new(max_blocks)?;
-        let mut image = Self::load(bytes, directory, 1, Profile::Compute)?;
+        let mut settings = jit::Settings::new(max_blocks)?;
+        let mut image = Self::load_with_pool(bytes, directory, 1, Profile::Compute, pool)?;
+        settings.configure_compiler(&image.engine, false)?;
         image.jit = Some(Arc::new(settings));
         Ok(image)
     }
@@ -228,7 +264,7 @@ impl Image {
             .as_mut()
             .and_then(Arc::get_mut)
             .context("fast compilation requires an unused guest JIT image")?
-            .enable_fast_compilation(&self.engine)?;
+            .configure_compiler(&self.engine, true)?;
         Ok(self)
     }
 
@@ -416,11 +452,16 @@ impl Image {
                 | Profile::CompactCompute
         );
 
-        const SET_R: &str = "ffa97f46e8530b18dd949fd2c2df3ae2519d7ed8e3f4673e2ed754f82998db6c";
-        let expected = if hardware { SET_R } else { HASH };
+        // The older bundled SMP patch lost its atomic fences during lowering.
+        // Never admit that code or restore its checkpoints on another kernel.
+        let (name, expected) = if hardware || cpus > 1 {
+            ("smp.wasm", SMP_HASH)
+        } else {
+            ("unkernel.wasm", HASH)
+        };
         ensure!(
             hex::encode(Sha256::digest(bytes)) == expected,
-            "expected the pinned unkernel.wasm ({expected})"
+            "expected the pinned {name} ({expected})"
         );
         ensure!(!hardware || cpus == 1, "invalid hardware CPU profile");
         #[cfg(feature = "unkernel-hvf")]
@@ -547,8 +588,7 @@ impl Image {
             let _ = super::cache::save(&path, &wasm);
         }
         // Avoid keeping the rewrite, initramfs, disk template and initial
-        // RAM resident together at the compiler's peak. The SMP patch only
-        // changes code. Device assets come from the same pinned input.
+        // RAM resident together at the compiler's peak.
         drop(wasm);
         let mut initrd = None;
         let mut template = None;
@@ -611,8 +651,6 @@ impl Image {
         })
     }
 
-    // A cached rewrite already includes the SMP relocations. Only derive
-    // the secondary kernel and allocate encoding buffers on a miss.
     fn rewrite(
         bytes: &[u8],
         cpus: u32,
@@ -620,10 +658,6 @@ impl Image {
         compact: bool,
     ) -> Result<Vec<u8>> {
         let shared_init = cpus > 1 || marks.is_none();
-        let smp = (cpus > 1)
-            .then(|| super::bundle::derive(bytes))
-            .transpose()?;
-        let bytes = smp.as_deref().unwrap_or(bytes);
         use super::rewrite::{Bodies, Module as Rewrite};
         let mut module = Rewrite::new();
         // Guest translation stubs update an indirect table. The static
@@ -819,6 +853,7 @@ impl Image {
         ensure!(meter.sample(), "CPU budget exhausted");
         let memory = SharedMemory::new(&self.engine, MemoryType::shared(mib * 16, mib * 16)?)?;
         let mut host = Host::new(bus, stop.clone(), self.initrd.clone());
+        host.smp = self.cpus > 1;
         if let Some(ranks) = &self.ranks {
             host.ranks = Some(ranks.allocate(&self.engine)?);
         }

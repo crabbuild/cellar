@@ -296,7 +296,7 @@ fn workspace_handoff() -> Result<()> {
     let core = runtime(2)?;
     let host = runtime(4)?;
     let kernel = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tools/qualification/unkernel/unkernel.wasm");
+        .join("../../tools/qualification/unkernel/smp.wasm");
     let image = Arc::new(Image::compile_with_cpus(&std::fs::read(kernel)?, 2)?);
     let run = |path: &Path, stage: &str, from: &str| {
         host.block_on(phase(
