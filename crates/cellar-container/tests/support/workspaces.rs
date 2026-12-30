@@ -658,6 +658,33 @@ async fn run_smp(data: &[u8], count: u32) -> Result<()> {
     } else {
         Image::compile_with_cpus(data, count)?
     };
+    exercise_smp(image, count).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned unkernel SMP bundle"]
+async fn workspace_compact_smp() -> Result<()> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/qualification/unkernel/unkernel.wasm");
+    let data = std::fs::read(path)?;
+    let cache = tempfile::tempdir()?;
+    let cold = Image::compile_cached_compact(&data, cache.path(), 2)?;
+    ensure!(!cold.rewrite_cache_hit() && !cold.cache_hit());
+    exercise_smp(cold, 2).await?;
+    let matrix = std::env::var_os("CELLAR_UNKERNEL_SMP_MATRIX").is_some();
+    for count in [2, 4, 8, 16] {
+        if count > 2 && !matrix {
+            break;
+        }
+        let warm = Image::compile_cached_compact(&data, cache.path(), count)?;
+        ensure!(warm.rewrite_cache_hit() && warm.cache_hit());
+        exercise_smp(warm, count).await?;
+    }
+    Ok(())
+}
+
+async fn exercise_smp(image: Image, count: u32) -> Result<()> {
+    ensure!(image.virtual_cpus() == count);
     let image = Arc::new(image);
     let limits = cellar_container::unkernel::RuntimeLimits::default()
         .max_vcpus(count as usize)

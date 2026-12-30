@@ -35,7 +35,7 @@ class Paired(unittest.TestCase):
 
     def test_order_and_cpu_eligibility(self):
         for cpus in (1, 2, 4, 8, 16):
-            expected = ["portable", None, "serial"] + (["compute"] if cpus == 1 else [])
+            expected = ["portable", None, "serial", "compute" if cpus == 1 else "compact"]
             with patch("tools.qualification.unkernel.compare.measure") as run:
                 reports = paired("cellar", "kernel", ("reference", "images"), Path("work"), 20, cpus)
                 self.assertEqual([c.args[-1] for c in run.call_args_list], expected + expected[::-1])
@@ -45,6 +45,7 @@ class Paired(unittest.TestCase):
                     self.assertEqual(c.args[:2], ("cellar", "kernel") if c.args[-1]
                                      else ("reference", "images"))
                 self.assertEqual("compute" in reports, cpus == 1)
+                self.assertEqual("compact" in reports, cpus > 1)
                 self.assertTrue(all(len(runs) == 2 for runs in reports.values()))
 
     def test_reference_gate_requires_both_orders_and_all_resources(self):
@@ -102,7 +103,7 @@ class Paired(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
             partial = root / "partial.json"
-            for index, name in enumerate(("cellar", "wasmkernel", "optimized")):
+            for index, name in enumerate(("cellar", "wasmkernel", "optimized", "compact")):
                 results = [dict(samples=[i]) for i in range(index)]
                 results.append(subprocess.CalledProcessError(1, "benchmark"))
                 with patch("tools.qualification.unkernel.compare.measure", side_effect=results):

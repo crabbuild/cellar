@@ -3,6 +3,7 @@
 mod block;
 mod bundle;
 mod cache;
+mod compact;
 mod console;
 pub(super) use console::Subscription;
 mod cow;

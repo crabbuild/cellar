@@ -30,6 +30,7 @@ pub(in crate::unkernel) const HASH: &str =
 enum Profile {
     Portable,
     Serial,
+    Compact,
     Compute,
     #[cfg(feature = "unkernel-hvf")]
     Hardware,
@@ -114,6 +115,23 @@ impl Image {
         cpus: u32,
     ) -> Result<Self> {
         Self::load(bytes, Some(directory), cpus, Profile::Serial)
+    }
+
+    /// Experimental lower-memory task dispatch for the pinned 2–16 CPU
+    /// kernel. Replace its fixed indirect table with typed dispatch code.
+    /// Preserves separate task Stores, exact dirty tracking, interruption
+    /// and the Linux checkpoint ABI. Requires a trusted private compiler
+    /// cache as for [`Self::compile_cached_serial`].
+    pub fn compile_cached_compact(
+        bytes: &[u8],
+        directory: &std::path::Path,
+        cpus: u32,
+    ) -> Result<Self> {
+        ensure!(
+            (2..=16).contains(&cpus),
+            "compact dispatch requires 2–16 virtual CPUs"
+        );
+        Self::load(bytes, Some(directory), cpus, Profile::Compact)
     }
 
     /// Optimize a single-CPU guest for long computations with infrequent
@@ -300,7 +318,7 @@ impl Image {
     ) -> Result<Self> {
         let hardware = !matches!(
             profile,
-            Profile::Portable | Profile::Serial | Profile::Compute
+            Profile::Portable | Profile::Serial | Profile::Compact | Profile::Compute
         );
 
         const SET_R: &str = "ffa97f46e8530b18dd949fd2c2df3ae2519d7ed8e3f4673e2ed754f82998db6c";
@@ -329,7 +347,11 @@ impl Image {
             .wasm_multi_memory(true)
             .wasm_threads(true)
             .epoch_interruption(true);
-        if profile == Profile::Serial || compute {
+        let compact = profile == Profile::Compact;
+        if compact {
+            config.wasm_tail_call(true);
+        }
+        if profile == Profile::Serial || compute || compact {
             config
                 .parallel_compilation(false)
                 .cranelift_opt_level(wasmtime::OptLevel::Speed)
@@ -354,6 +376,7 @@ impl Image {
             let subtree = match profile {
                 Profile::Portable => "wasmtime",
                 Profile::Serial => "wasmtime-serial",
+                Profile::Compact => "wasmtime-compact",
                 Profile::Compute => "wasmtime-compute",
                 #[cfg(feature = "unkernel-hvf")]
                 Profile::Hardware => "wasmtime-hvf",
@@ -372,7 +395,10 @@ impl Image {
         // A hardware guest must never consume the portable profile's rewrite.
         let path = directory.filter(|_| !hardware).map(|dir| {
             let path = super::cache::path(dir, cpus > 1, paired_flags);
-            if compute {
+            if compact {
+                let key = hex::encode(Sha256::digest(include_bytes!("compact.rs")));
+                path.with_extension(format!("compact-{key}.wasm"))
+            } else if compute {
                 path.with_extension("compute.wasm")
             } else {
                 path
@@ -393,10 +419,19 @@ impl Image {
                 } else {
                     Some(Marks::Exact)
                 };
-                Self::rewrite(bytes, cpus, marks)?
+                let module = Self::rewrite(bytes, cpus, marks)?;
+                if compact {
+                    super::compact::rewrite(&module)?
+                } else {
+                    module
+                }
             }
         };
         let kernel = Module::from_binary(&engine, &wasm)?;
+        ensure!(
+            !compact || kernel.get_export("__indirect_function_table").is_none(),
+            "unexpected compact dispatch table"
+        );
         ensure!(
             kernel
                 .imports()

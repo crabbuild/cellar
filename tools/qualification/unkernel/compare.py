@@ -113,8 +113,8 @@ def validate(data, rounds, profile, hit):
 
 
 def profiles(cpus, extended=False):
-    # Full-scan capture requires a single CPU. Preserve the same tracked
-    # profiles and workload order for the entire SMP matrix.
+    # Keep the tracked serial profile as a control for compact dispatch.
+    # The two profiles use the same optimizer, exact marks and CPU count.
     order = {"cellar": "portable", "wasmkernel": None, "optimized": "serial"}
     if cpus == 1:
         order["compute"] = "compute"
@@ -122,6 +122,8 @@ def profiles(cpus, extended=False):
             order.update(native="native", jit="jit")
     elif extended:
         raise ValueError("native file and JIT comparisons require one vCPU")
+    else:
+        order["compact"] = "compact"
     return order
 
 

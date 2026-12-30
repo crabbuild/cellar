@@ -310,6 +310,12 @@ delta. With a resident base, capture reuses clean pages. Unavailable
 backing storage and expired bases can require a full scan. The serialized
 format stays independent of host memory mappings.
 
+- For 2–16 vCPUs, try `Image::compile_cached_compact(&kernel, &cache, cpus)`
+  with a private absolute cache path. This experimental [dispatch profile](unkernel/wasm/compact.rs)
+  retains separate task Stores and excludes guest JIT blocks.
+- Same-account saves reuse charged pages and record explicit clears. Changing
+  more than half the retained RAM triggers a full checkpoint.
+
 Use `last_checkpoint()` on a workspace or sandbox for the most recent
 acknowledged capture time, bytes read and nonzero bytes reused. Capture time
 excludes encoding and storage sync. See the [load test](tests/support/incremental.rs).

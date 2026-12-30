@@ -232,6 +232,7 @@ fn main() -> Result<()> {
         Some("jit") if cpus == 1 => Image::compile_jit(&kernel, 256)?,
         Some("cached-jit") if cpus == 1 => Image::compile_cached_jit(&kernel, &cache, 256)?,
         Some("serial") => Image::compile_cached_serial(&kernel, &cache, cpus)?,
+        Some("compact") => Image::compile_cached_compact(&kernel, &cache, cpus)?,
         None | Some("portable") => Image::compile_cached_with_cpus(&kernel, &cache, cpus)?,
         _ => anyhow::bail!("unknown compiler profile"),
     };
