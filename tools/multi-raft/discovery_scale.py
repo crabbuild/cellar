@@ -22,6 +22,11 @@ PARTITION_POLICY = (
     "service_registration::unavailable_catalog_reports_unconfirmed_withdrawal",
     "service_registration::reissue_requires_an_uncommitted_request_and_unchanged_reservation",
     "service_registration::invalid_startup_never_publishes_a_binding",
+    "service_registration::journal_write_failure_prevents_publication",
+    "service_registration::restart_retires_unconfirmed_boot_and_resumes_interrupted_cleanup",
+    "service_registration::restart_fences_a_late_replacement_without_removing_the_predecessor",
+    "service_registration::restart_rechecks_the_receipt_when_publication_beats_the_fence",
+    "service_registration::restart_preserves_a_newer_boot_and_rejects_damaged_state",
 )
 LIBRARY = (
     "raft::discovery::service_owner_tests::convergence_waits_for_the_last_boot_revision_even_in_reverse_order",

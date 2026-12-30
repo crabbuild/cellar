@@ -9,11 +9,12 @@ use super::{
 use crate::{
     asyncrt::{self, mono_ms, sleep, ExecutionDomain, TaskHandle},
     raft::fleet_catalog::{
-        FleetCatalog, FleetCatalogError, FleetRequestIdentity, FleetServiceRegistration,
+        FleetCatalog, FleetCatalogError, FleetRequestIdentity, FleetServiceJournal,
+        FleetServiceRegistration,
     },
 };
 use anyhow::{ensure, Context, Result};
-use cellule_logic::consensus::{NodeId, ProposalId};
+use cellule_logic::consensus::{NodeId, ProcessGeneration, ProposalId};
 use std::{future::Future, num::NonZeroU64, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, runtime::Handle, sync::watch};
 
@@ -73,7 +74,19 @@ impl Services {
                 // Issue one request before managed startup advances the head.
                 // The challenged owner must reconcile this real stale request.
                 let staged = challenge.then(|| service_owner_tests::request(&cut, (1 << 64) + n));
+                let restart = if challenge {
+                    let next = first
+                        .domain
+                        .spawn_on(&cohort.remote, async {
+                            TcpListener::bind("127.0.0.1:0").await
+                        })?
+                        .await??;
+                    Some((service_owner_tests::options(ca, next.local_addr()?)?, next))
+                } else {
+                    None
+                };
                 cohort.pending.push(Registration {
+                    restart,
                     n,
                     reg,
                     tls,
@@ -121,6 +134,7 @@ struct Registration {
     tls: RaftFocaOptions,
     socket: TcpListener,
     staged: Option<FleetRequestIdentity>,
+    restart: Option<(RaftFocaOptions, TcpListener)>,
 }
 
 struct Running {
@@ -132,11 +146,15 @@ struct Running {
 
 impl Registration {
     async fn start(
-        self,
+        mut self,
         catalog: &FleetCatalog,
         domain: &ExecutionDomain,
         remote: &Handle,
+        root: &std::path::Path,
     ) -> Result<Running> {
+        let directory = root.join(self.n.to_string());
+        let node = self.reg.reservation.spec.node;
+        let mut journal = FleetServiceJournal::open(catalog, node, directory.clone()).await?;
         let mut socket = Some(self.socket);
         let staged = self.staged.is_some();
         let mut request = match self.staged {
@@ -145,8 +163,8 @@ impl Registration {
         };
         let start = mono_ms();
         'publish: for attempt in 1u128..=4 {
-            let listener = FleetDiscoveryListener::for_registration(
-                catalog,
+            let listener = FleetDiscoveryListener::for_durable_registration(
+                journal,
                 request.clone(),
                 self.reg.clone(),
                 self.tls.clone(),
@@ -183,6 +201,7 @@ impl Registration {
                 // The provisioner owns operation identity and retry policy.
                 // Never rebase an ambiguous or previously committed write.
                 sleep(Duration::from_millis(25 * attempt as u64)).await;
+                journal = FleetServiceJournal::open(catalog, node, directory.clone()).await?;
                 let next_id = (((attempt + 1) << 64) + self.n).to_be_bytes();
                 request = catalog
                     .reissue_service_registration(&request, &self.reg, next_id, TIMEOUT)
@@ -199,8 +218,34 @@ impl Registration {
                 task.await??;
                 anyhow::bail!("provisioner accepted the stale request");
             }
-            if attempt > 1 {
+            if let Some((tls, next)) = self.restart.take() {
                 eprintln!("verified registration reissue on attempt {attempt}");
+                // Cancel a live listener without a stop signal. The new
+                // process has its own socket, identity and leaf. Recover
+                // before taking a fresh revision for its publication.
+                task.abort();
+                ensure!((&mut task).await.is_err() && task.was_cancelled());
+                let old = catalog
+                    .resolve_service(node, TIMEOUT)
+                    .await?
+                    .context("interrupted boot")?;
+                ensure!(old.boot == peer.boot && old.process == peer.process);
+                journal = FleetServiceJournal::open(catalog, node, directory.clone()).await?;
+                ensure!(catalog.resolve_service(node, TIMEOUT).await?.is_none());
+                let cut = catalog.read(TIMEOUT).await?;
+                ensure!(
+                    catalog
+                        .node_reservation(&cut, node, TIMEOUT)
+                        .await?
+                        .as_ref()
+                        == Some(&self.reg.reservation)
+                );
+                self.reg.process = ProcessGeneration::new(((1u128 << 96) + self.n).to_be_bytes())?;
+                self.tls = tls;
+                socket = Some(next);
+                request = service_owner_tests::request(&cut, ((attempt + 1) << 64) + self.n);
+                eprintln!("verified recovery of an interrupted service boot before replacement");
+                continue 'publish;
             }
             return Ok(Running {
                 peer,
@@ -241,6 +286,7 @@ impl Prepared {
             .collect();
         let manual = published.len();
         let total = manual + reservations.len();
+        let journals = tempfile::tempdir()?;
         let mut tasks = Vec::with_capacity(total);
         let start = mono_ms();
         let outcome = async {
@@ -255,7 +301,7 @@ impl Prepared {
                     shutdown,
                     task,
                 } = if let Some(reg) = pending.next() {
-                    reg.start(&catalog, &domain, &remote)
+                    reg.start(&catalog, &domain, &remote, journals.path())
                         .await
                         .with_context(|| format!("service registration {index}"))?
                 } else {

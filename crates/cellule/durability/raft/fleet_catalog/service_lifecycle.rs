@@ -83,41 +83,47 @@ impl FleetCatalog {
         request: &FleetRequestIdentity,
         registration: &FleetServiceRegistration,
         options: &RaftFocaOptions,
+        journal: Option<&FleetServiceJournal>,
         stopped: impl Fn() -> bool,
-    ) -> Result<bool> {
+    ) -> anyhow::Result<bool> {
         let deadline = Deadline::new(self, BUDGET)?;
         let mut attempt = 0;
         let mut entered = false;
         loop {
-            let result = async {
-                let cut = self.read(deadline.remaining()?.min(TURN)).await?;
-                if !entered {
-                    if stopped() {
-                        return Ok(false);
+            let result = match self.read(deadline.remaining()?.min(TURN)).await {
+                Ok(cut) => {
+                    if !entered {
+                        if stopped() {
+                            return Ok(false);
+                        }
+                        // A fresh listener must never adopt a prior invocation's
+                        // live boot (and then withdraw it on exit). Only our own
+                        // entered write can require a journal replay.
+                        if cut.revision() != request.expected_revision {
+                            return Err(FleetCatalogError::Conflict.into());
+                        }
+                        if let Some(journal) = journal {
+                            let mutation =
+                                Self::service_publication(request, registration, options)?;
+                            journal.store(Some(mutation)).await?;
+                        }
+                        entered = true;
                     }
-                    // A fresh listener must never adopt a prior invocation's
-                    // live boot (and then withdraw it on exit). Only our own
-                    // entered write can require a journal replay.
-                    if cut.revision() != request.expected_revision {
-                        return Err(FleetCatalogError::Conflict);
-                    }
-                    entered = true;
+                    self.publish_discovery_service(
+                        &cut,
+                        request,
+                        registration,
+                        options,
+                        deadline.remaining()?.min(TURN),
+                    )
+                    .await
                 }
-                self.publish_discovery_service(
-                    &cut,
-                    request,
-                    registration,
-                    options,
-                    deadline.remaining()?.min(TURN),
-                )
-                .await?;
-                Ok(true)
-            }
-            .await;
+                Err(error) => Err(error),
+            };
             match result {
-                Ok(published) => return Ok(published),
+                Ok(_) => return Ok(true),
                 Err(e) if retryable(&e) => (),
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             }
             pause(&deadline, attempt).await?;
             attempt += 1;

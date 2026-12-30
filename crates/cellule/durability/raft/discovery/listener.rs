@@ -10,8 +10,8 @@ use super::{
 use crate::{
     asyncrt,
     raft::fleet_catalog::{
-        FleetCatalog, FleetCatalogError, FleetRequestIdentity, FleetServiceRegistration,
-        FleetTrustSnapshot,
+        FleetCatalog, FleetCatalogError, FleetRequestIdentity, FleetServiceJournal,
+        FleetServiceRegistration, FleetTrustSnapshot,
     },
 };
 use anyhow::ensure;
@@ -31,7 +31,7 @@ pub struct FleetDiscoveryListener {
     local: NodeId,
     boot: ProposalId,
     process: ProcessGeneration,
-    options: Mutex<Option<RaftFocaOptions>>,
+    startup: Mutex<Option<(RaftFocaOptions, Option<FleetServiceJournal>)>>,
     registration: Option<Box<(FleetRequestIdentity, FleetServiceRegistration)>>,
     monitor: Monitor,
     hints: Queue,
@@ -55,7 +55,7 @@ impl FleetDiscoveryListener {
             local: node,
             boot,
             process,
-            options: Mutex::new(Some(options)),
+            startup: Mutex::new(Some((options, None))),
             registration: None,
             monitor: Monitor::default(),
             hints: Queue::default(),
@@ -86,6 +86,26 @@ impl FleetDiscoveryListener {
             options,
         )?;
         owner.registration = Some(Box::new((request, registration)));
+        Ok(owner)
+    }
+
+    /// Consume an exclusive journal for this reservation. The exact catalog
+    /// mutation is synced before publication. After cancellation, failure or
+    /// process loss, reopen the same directory before issuing a fresh request.
+    pub fn for_durable_registration(
+        journal: FleetServiceJournal,
+        request: FleetRequestIdentity,
+        registration: FleetServiceRegistration,
+        options: RaftFocaOptions,
+    ) -> anyhow::Result<Self> {
+        let catalog = journal.catalog(registration.reservation.spec.node)?;
+        let mut owner = Self::for_registration(catalog, request, registration, options)?;
+        let (_, slot) = owner
+            .startup
+            .get_mut()
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("listener already used"))?;
+        *slot = Some(journal);
         Ok(owner)
     }
 
@@ -166,15 +186,15 @@ impl FleetDiscoveryListener {
         bound: Option<TcpListener>,
         stop: watch::Receiver<bool>,
     ) -> anyhow::Result<()> {
-        let options = self
-            .options
+        let (options, journal) = self
+            .startup
             .lock()
             .take()
             .ok_or_else(|| anyhow::anyhow!("listener already used"))?;
         let result = self
             .catalog
             .service_domain()
-            .run(self.run_owned(options, bound, stop))
+            .run(self.run_owned(options, journal, bound, stop))
             .await?;
         self.monitor.phase("stopped");
         self.hints.lock().clear();
@@ -184,6 +204,7 @@ impl FleetDiscoveryListener {
     async fn run_owned(
         &self,
         options: RaftFocaOptions,
+        journal: Option<FleetServiceJournal>,
         bound: Option<TcpListener>,
         stop: watch::Receiver<bool>,
     ) -> anyhow::Result<()> {
@@ -207,7 +228,7 @@ impl FleetDiscoveryListener {
         // journal request first, then retire it without opening traffic.
         if !self
             .catalog
-            .publish_listener(request, registration, &options, || {
+            .publish_listener(request, registration, &options, journal.as_ref(), || {
                 *stop.borrow() || stop.has_changed().is_err()
             })
             .await?
@@ -227,6 +248,9 @@ impl FleetDiscoveryListener {
                 }
             };
             return Err(anyhow::Error::new(error).context(context));
+        }
+        if let Some(journal) = journal {
+            journal.store(None).await?;
         }
         result
     }

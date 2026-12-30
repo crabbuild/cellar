@@ -34,6 +34,11 @@ class DiscoveryScaleTests(unittest.TestCase):
             "service_registration::unavailable_catalog_reports_unconfirmed_withdrawal",
             "service_registration::reissue_requires_an_uncommitted_request_and_unchanged_reservation",
             "service_registration::invalid_startup_never_publishes_a_binding",
+            "service_registration::journal_write_failure_prevents_publication",
+            "service_registration::restart_retires_unconfirmed_boot_and_resumes_interrupted_cleanup",
+            "service_registration::restart_fences_a_late_replacement_without_removing_the_predecessor",
+            "service_registration::restart_rechecks_the_receipt_when_publication_beats_the_fence",
+            "service_registration::restart_preserves_a_newer_boot_and_rejects_damaged_state",
         })
         for mode in ("targeted", "active"):
             self.assertIn(f"bootstrap::lifecycle::recovery::foca_{mode}_repair_preserves_writes_through_voter_replacement",

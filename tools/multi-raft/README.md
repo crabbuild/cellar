@@ -163,9 +163,9 @@ Live trials run last to avoid exhausting ports.
 ### Mixed fleets on loopback
 
 Compare 1,024 services and 16 managed owners with one or all services
-registering at startup. Measure launch, convergence and withdrawal separately.
-Check every renewal, both RF3 repairs and retained reservations. Admission
-and withdrawal are serialized. Use `--loopback` for catalog stress and 2,049 listeners.
+registering serially with local journals. Interrupt one live owner, recover
+and renew its replacement. Check both RF3 repairs and retained reservations.
+Time launch, convergence and serialized withdrawals separately. Use `--loopback` for catalog stress and 2,049 listeners.
 
 Use `--extended-loopback` on a dedicated host for 10,000 service listeners
 and one managed owner across 80 partitions. It includes the catalog trials.

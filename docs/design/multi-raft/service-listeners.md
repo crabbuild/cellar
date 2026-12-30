@@ -30,7 +30,13 @@ discovery endpoint may be advertised through a different address from
 the local bind address.
 
 ```rust
-use cellule::raft::hosting::{FleetDiscoveryListener, FleetServiceRegistration};
+use cellule::raft::hosting::{
+    FleetDiscoveryListener, FleetServiceJournal, FleetServiceRegistration,
+};
+
+let journal = FleetServiceJournal::open(&catalog, node, directory).await?;
+let mut request = new_process_request();
+request.expected_revision = catalog.read(timeout).await?.revision();
 
 let registration = FleetServiceRegistration {
     reservation,
@@ -38,14 +44,16 @@ let registration = FleetServiceRegistration {
     address: application_address,
     replaces: None,
 };
-let owner = FleetDiscoveryListener::for_registration(
-    &catalog, request, registration, options,
+let owner = FleetDiscoveryListener::for_durable_registration(
+    journal, request, registration, options,
 )?;
 owner.run_bound(socket, stop).await?;
 ```
 
-1. Persist a unique request and its exact payload for this process. Use the
-   current catalog revision. The request ID becomes the boot ID.
+1. Open a dedicated absolute directory on trusted persistent node storage.
+   Use the same directory and a single writer for each reserved node.
+   After recovery, issue a fresh process identity, leaf and request.
+   The request ID becomes the boot ID.
 2. Keep the socket bound until startup, or use `run(stop)` to bind the
    configured port. Both paths check the socket before publication.
    A fresh invocation rejects a stale revision, even on a journal hit.
@@ -55,13 +63,29 @@ owner.run_bound(socket, stop).await?;
    confirmed publication, stop or failure triggers withdrawal of that
    exact boot. A replacement survives.
 
-For an externally managed binding, call `publish_discovery_service`
-and attach with `FleetDiscoveryListener::new`. The provisioner then
-owns withdrawal. Dropping a running future skips cleanup in either mode.
+The [local journal](../../../crates/cellule/durability/raft/fleet_catalog/service_journal.rs)
+locks the directory and syncs the exact catalog mutation before publication.
+It stores public endpoint data and fingerprints. Private keys stay outside it.
+Use a filesystem with exclusive file locks, atomic rename and durable file
+and directory sync. The catalog time budgets cannot bound a stalled disk.
+
+Cancellation skips shutdown. Reopen the journal before preparing a new request.
+
+- If the original write could still win, recovery competes for that revision
+  with a catalog entry that leaves all bindings intact.
+- Once the revision advances, recovery checks the original receipt and
+  digest. It withdraws only a committed boot that still matches.
+- Retry a failed open with the same directory. Stop on a damaged journal
+  or identity mismatch. Never delete, restore or share the directory to
+  bypass a failure.
+
+Use `for_registration` when the provisioner already persists and reconciles
+the request. To own withdrawal too, call `publish_discovery_service` and
+attach with `FleetDiscoveryListener::new`.
 
 Startup rechecks an expired catalog read after certificate verification.
 Only a fresh cut with the identical service binding can open traffic.
-With `for_registration`, each generation accepts authenticated traffic
+With listener-owned publication, each generation accepts authenticated traffic
 immediately and waits 500–750 ms before announcing itself. This
 gives peers one normal polling interval to learn the binding. Each peer
 still needs its own verified catalog read.
@@ -85,15 +109,16 @@ accounts for staged reservations. The trust deadline stays at five seconds.
 The [catalog](../../../crates/cellule/durability/raft/fleet_catalog/discovery_services.rs)
 reads a fresh head and the selected record. A result describes one revision.
 Publication does not prove that the process is still running. Crashes leave
-the binding in place. There is no service lease or automatic expiry.
+the binding in place until recovery or external action. There is no service lease or automatic expiry.
 
 ## Replace or withdraw a boot
 
 | Event | Required action |
 | --- | --- |
 | Initial registration conflicts | Call `reissue_service_registration` with a fresh ID. Persist before retrying. Require an advanced revision, neither ID in the journal, an unchanged reservation and no published boot |
-| Unconfirmed publication | Reconcile through `publish_discovery_service` with the original ID and payload. Check the current boot before attaching or replacing |
-| Unconfirmed withdrawal or crash | Read the current binding. Retry withdrawal only for your boot. A revoked binding can still be withdrawn by its known boot ID |
+| Interrupted journaled listener | Reopen the same journal. Once recovery succeeds, reread the binding before deciding whether to replace a predecessor |
+| Unconfirmed publication without a local journal | Reconcile through `publish_discovery_service` with the original ID and payload. Check the current boot before attaching or replacing |
+| Unconfirmed withdrawal or crash without a local journal | Read the current binding. Retry withdrawal only for your boot. A revoked binding can still be withdrawn by its known boot ID |
 | Restart, changed address or new certificate | Set `replaces` to the current boot ID. Publish under a fresh request with a new leaf. The old listener stops on its next verified refresh |
 | Defunct owner or stale trust | Check the renewal reason, current binding and credentials. Let the listener rejoin. If it exits, publish a replacement before restarting |
 | Compromised credential | Revoke the discovery fingerprint. Replace or withdraw the binding by its known boot ID |

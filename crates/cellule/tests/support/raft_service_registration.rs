@@ -5,8 +5,8 @@
 use super::*;
 use cellule::asyncrt;
 use cellule::raft::hosting::{
-    FleetDiscoveryListener, FleetNodeSpec, FleetRequestIdentity, FleetServiceRegistration,
-    RaftFocaOptions,
+    FleetDiscoveryListener, FleetNodeSpec, FleetRequestIdentity, FleetServiceJournal,
+    FleetServiceRegistration, RaftFocaOptions,
 };
 use cellule_logic::consensus::{DiskLineage, NodeId, ProcessGeneration, ProposalId};
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
@@ -496,6 +496,265 @@ async fn invalid_startup_never_publishes_a_binding() -> Result<()> {
         .resolve_service(service.reservation.spec.node, TIMEOUT)
         .await?
         .is_none());
+    f.close().await;
+    Ok(())
+}
+
+// Cancel while the first conditional write is blocked, optionally allowing
+// the backend to commit and then blocking its confirmation read.
+async fn abandon(
+    f: &Fixture,
+    root: &tempfile::TempDir,
+    publish: &FleetRequestIdentity,
+    service: &FleetServiceRegistration,
+    commit: bool,
+) -> Result<RaftFocaOptions> {
+    let node = service.reservation.spec.node;
+    let journal = FleetServiceJournal::open(&f.catalog, node, root.path().into()).await?;
+    let socket = TcpListener::bind("127.0.0.1:0").await?;
+    let tls = options(&socket, "localhost")?;
+    let owner = Arc::new(FleetDiscoveryListener::for_durable_registration(
+        journal,
+        publish.clone(),
+        service.clone(),
+        tls.clone(),
+    )?);
+    let (_hold, stop) = watch::channel(false);
+    block_next_commit(f);
+    let listener = owner.clone();
+    let task = f
+        .domain
+        .spawn(async move { listener.run_bound(socket, stop).await })?;
+    wait(f, || Ok(f.store.fleet_cas_waiting.load(Ordering::Acquire))).await?;
+    ensure!(
+        FleetServiceJournal::open(&f.catalog, node, root.path().into())
+            .await
+            .is_err()
+    );
+    if commit {
+        f.store.fleet_read_hang.store(true, Ordering::Release);
+        f.store.hold_next_fleet_read.store(true, Ordering::Release);
+        release(f);
+        wait(f, || {
+            Ok(f.store.active_fleet_reads.load(Ordering::Acquire) == 1)
+        })
+        .await?;
+    }
+    task.abort();
+    ensure!(task.await.unwrap_err().message.contains("cancel"));
+    ensure!(owner.page(None, 1)?.is_none());
+    release(f);
+    f.store.fleet_read_hang.store(false, Ordering::Release);
+    f.store.fleet_read_resume.notify_waiters();
+    let cut = f.catalog.read(TIMEOUT).await?;
+    ensure!(cut.revision() == publish.expected_revision + u64::from(commit));
+    Ok(tls)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_retires_unconfirmed_boot_and_resumes_interrupted_cleanup() -> Result<()> {
+    let f = Fixture::new().await?;
+    let root = tempfile::tempdir()?;
+    let (publish, service) = reserve(&f).await?;
+    let node = service.reservation.spec.node;
+    drop(abandon(&f, &root, &publish, &service, true).await?);
+    let live = f.catalog.resolve_service(node, TIMEOUT).await?.unwrap();
+    ensure!(live.boot.bytes() == publish.id);
+    let cold = Fixture::catalog(&f.domain, f.bucket.clone())?;
+    let directory = root.path().to_owned();
+    block_next_commit(&f);
+    let interrupted = f
+        .domain
+        .spawn(async move { FleetServiceJournal::open(&cold, node, directory).await })?;
+    wait(&f, || Ok(f.store.fleet_cas_waiting.load(Ordering::Acquire))).await?;
+    interrupted.abort();
+    ensure!(interrupted.await.is_err());
+    release(&f);
+    f.store
+        .fail_fleet_confirmation
+        .store(true, Ordering::Release);
+    let cold = Fixture::catalog(&f.domain, f.bucket.clone())?;
+    let journal = FleetServiceJournal::open(&cold, node, root.path().into()).await?;
+    ensure!(!f.store.fail_fleet_confirmation.load(Ordering::Acquire));
+    let cut = cold.read(TIMEOUT).await?;
+    ensure!(cut.revision() == live.revision + 1 && cut.discovery_service_count() == 0);
+    ensure!(cold.resolve_service(node, TIMEOUT).await?.is_none());
+    ensure!(cold.node_reservation(&cut, node, TIMEOUT).await? == Some(service.reservation));
+    ensure!(matches!(
+        cold.authorize_host(&cut, node, TIMEOUT).await,
+        Err(FleetCatalogError::Conflict)
+    ));
+    drop(journal);
+    drop(FleetServiceJournal::open(&cold, node, root.path().into()).await?);
+    ensure!(cold.read(TIMEOUT).await?.revision() == cut.revision());
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_fences_a_late_replacement_without_removing_the_predecessor() -> Result<()> {
+    let f = Fixture::new().await?;
+    let root = tempfile::tempdir()?;
+    let (first, mut service) = reserve(&f).await?;
+    let node = service.reservation.spec.node;
+    let socket = TcpListener::bind("127.0.0.1:0").await?;
+    let cut = f.catalog.read(TIMEOUT).await?;
+    let before = f
+        .catalog
+        .publish_discovery_service(
+            &cut,
+            &first,
+            &service,
+            &options(&socket, "localhost")?,
+            TIMEOUT,
+        )
+        .await?
+        .snapshot;
+    let publish = request(3, before.revision());
+    service.replaces = Some(ProposalId::new(first.id)?);
+    service.process = ProcessGeneration::new([8; 16])?;
+    let tls = abandon(&f, &root, &publish, &service, false).await?;
+    let mut forged = mutation(
+        4,
+        before.revision(),
+        &format!("discovery-service/fence/{}", hex::encode(publish.id)),
+        &[],
+    );
+    forged.changes[0].value = None;
+    ensure!(matches!(
+        f.catalog.commit(&before, &forged, TIMEOUT).await,
+        Err(FleetCatalogError::Invalid(_))
+    ));
+    // Reproduce the original in-flight CAS using the identical request. It
+    // must lose even if the recovery fence itself loses its reply.
+    block_next_commit(&f);
+    let writer = f.catalog.clone();
+    let late = f.domain.spawn(async move {
+        writer
+            .publish_discovery_service(&before, &publish, &service, &tls, TIMEOUT)
+            .await
+    })?;
+    wait(&f, || Ok(f.store.fleet_cas_waiting.load(Ordering::Acquire))).await?;
+    f.store
+        .fail_fleet_confirmation
+        .store(true, Ordering::Release);
+    let cold = Fixture::catalog(&f.domain, f.bucket.clone())?;
+    drop(FleetServiceJournal::open(&cold, node, root.path().into()).await?);
+    ensure!(!f.store.fail_fleet_confirmation.load(Ordering::Acquire));
+    release(&f);
+    ensure!(matches!(late.await?, Err(FleetCatalogError::Conflict)));
+    let current = cold.resolve_service(node, TIMEOUT).await?.unwrap();
+    ensure!(current.boot.bytes() == first.id && current.revision == first.expected_revision + 2);
+    ensure!(cold.read(TIMEOUT).await?.discovery_service_count() == 1);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_rechecks_the_receipt_when_publication_beats_the_fence() -> Result<()> {
+    let f = Fixture::new().await?;
+    let root = tempfile::tempdir()?;
+    let (publish, service) = reserve(&f).await?;
+    let node = service.reservation.spec.node;
+    let tls = abandon(&f, &root, &publish, &service, false).await?;
+    let cold = Fixture::catalog(&f.domain, f.bucket.clone())?;
+    let directory = root.path().to_owned();
+    block_next_commit(&f);
+    let restart = f
+        .domain
+        .spawn(async move { FleetServiceJournal::open(&cold, node, directory).await })?;
+    wait(&f, || Ok(f.store.fleet_cas_waiting.load(Ordering::Acquire))).await?;
+    let before = f.catalog.read(TIMEOUT).await?;
+    let late = f
+        .catalog
+        .publish_discovery_service(&before, &publish, &service, &tls, TIMEOUT)
+        .await?;
+    release(&f);
+    drop(restart.await??);
+    ensure!(f.catalog.resolve_service(node, TIMEOUT).await?.is_none());
+    ensure!(f.catalog.read(TIMEOUT).await?.revision() == late.applied_revision + 1);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_preserves_a_newer_boot_and_rejects_damaged_state() -> Result<()> {
+    let f = Fixture::new().await?;
+    let root = tempfile::tempdir()?;
+    let (publish, mut service) = reserve(&f).await?;
+    let node = service.reservation.spec.node;
+    drop(abandon(&f, &root, &publish, &service, true).await?);
+    let cold = Fixture::catalog(&f.domain, f.bucket.clone())?;
+    ensure!(
+        FleetServiceJournal::open(&cold, NodeId::new([9; 16])?, root.path().into())
+            .await
+            .is_err()
+    );
+    let other = FleetCatalog::new(
+        &f.domain,
+        f.bucket.clone(),
+        ClusterId::new([1; 16])?,
+        IncarnationId::new([7; 16])?,
+        "coordination/",
+    )?;
+    ensure!(FleetServiceJournal::open(&other, node, root.path().into())
+        .await
+        .is_err());
+    let cut = f.catalog.read(TIMEOUT).await?;
+    let next = request(3, cut.revision());
+    service.replaces = Some(ProposalId::new(publish.id)?);
+    service.process = ProcessGeneration::new([8; 16])?;
+    let socket = TcpListener::bind("127.0.0.1:0").await?;
+    let replacement = f
+        .catalog
+        .publish_discovery_service(
+            &cut,
+            &next,
+            &service,
+            &options(&socket, "localhost")?,
+            TIMEOUT,
+        )
+        .await?;
+    drop(FleetServiceJournal::open(&cold, node, root.path().into()).await?);
+    let state = root.path().join("state");
+    let fs = f.domain.run(async { asyncrt::fs() }).await?;
+    f.domain
+        .blocking(move || fs.write(&state, b"truncated"))?
+        .await??;
+    ensure!(FleetServiceJournal::open(&cold, node, root.path().into())
+        .await
+        .is_err());
+    let current = cold.resolve_service(node, TIMEOUT).await?.unwrap();
+    ensure!(current.boot.bytes() == next.id && current.revision == replacement.applied_revision);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn journal_write_failure_prevents_publication() -> Result<()> {
+    let f = Fixture::new().await?;
+    let root = tempfile::tempdir()?;
+    let (publish, service) = reserve(&f).await?;
+    let node = service.reservation.spec.node;
+    let journal = FleetServiceJournal::open(&f.catalog, node, root.path().into()).await?;
+    let next = root.path().join("next");
+    let fs = f.domain.run(async { asyncrt::fs() }).await?;
+    f.domain
+        .blocking(move || fs.create_dir_all(&next))?
+        .await??;
+    let socket = TcpListener::bind("127.0.0.1:0").await?;
+    let owner = FleetDiscoveryListener::for_durable_registration(
+        journal,
+        publish.clone(),
+        service,
+        options(&socket, "localhost")?,
+    )?;
+    let (_hold, stop) = watch::channel(false);
+    let err = owner.run_bound(socket, stop).await.unwrap_err();
+    ensure!(err.downcast_ref::<std::io::Error>().is_some());
+    drop(FleetServiceJournal::open(&f.catalog, node, root.path().into()).await?);
+    ensure!(f.catalog.read(TIMEOUT).await?.revision() == publish.expected_revision);
+    ensure!(f.catalog.resolve_service(node, TIMEOUT).await?.is_none());
     f.close().await;
     Ok(())
 }

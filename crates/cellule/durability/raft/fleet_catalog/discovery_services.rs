@@ -277,6 +277,20 @@ impl FleetCatalog {
         options: &RaftFocaOptions,
         timeout: Duration,
     ) -> Result<FleetCommit> {
+        self.submit_service(
+            cut,
+            Self::service_publication(request, service, options)?,
+            Some((options, service.reservation.spec.server_name.clone())),
+            timeout,
+        )
+        .await
+    }
+
+    pub(super) fn service_publication(
+        request: &FleetRequestIdentity,
+        service: &FleetServiceRegistration,
+        options: &RaftFocaOptions,
+    ) -> Result<FleetMutation> {
         let spec = &service.reservation.spec;
         if spec.server_name.len() > 255
             || !valid_address(service.address)
@@ -305,14 +319,30 @@ impl FleetCatalog {
             service.replaces,
             Some(encode(SERVICE, &row, 4096)?),
         );
-        self.submit_service(
-            cut,
-            request,
-            change,
-            Some((options, row.server_name)),
-            timeout,
-        )
-        .await
+        service_mutation(request, change)
+    }
+
+    // A cancelled publication may still be in flight. Advance exactly its
+    // expected head without touching the predecessor, pins or service table.
+    pub(super) async fn fence_service_publication(
+        &self,
+        cut: &FleetSnapshot,
+        request: &FleetRequestIdentity,
+        digest: [u8; 32],
+        timeout: Duration,
+    ) -> Result<FleetCommit> {
+        let key = hash(&[b"service-fence-1".as_slice(), &self.catalog_id()?, &digest].concat());
+        let fence = FleetRequestIdentity {
+            id: key[..16].try_into().map_err(|_| FleetCatalogError::Limit)?,
+            ..request.clone()
+        };
+        let change = FleetChange {
+            table: FleetTable::Operations,
+            key: format!("{PREFIX}fence/{}", hex::encode(request.id)),
+            value: None,
+        };
+        self.submit_service(cut, service_mutation(&fence, change)?, None, timeout)
+            .await
     }
 
     /// Remove only the named boot. This keeps the underlying reservation.
@@ -326,8 +356,7 @@ impl FleetCatalog {
     ) -> Result<FleetCommit> {
         self.submit_service(
             cut,
-            request,
-            service_change(node, Some(boot), None),
+            service_mutation(request, service_change(node, Some(boot), None))?,
             None,
             timeout,
         )
@@ -337,27 +366,17 @@ impl FleetCatalog {
     async fn submit_service(
         &self,
         cut: &FleetSnapshot,
-        request: &FleetRequestIdentity,
-        change: FleetChange,
+        mutation: FleetMutation,
         proof: Option<(&RaftFocaOptions, String)>,
         timeout: Duration,
     ) -> Result<FleetCommit> {
         self.check_snapshot(cut)?;
-        histories::validate_request(request)?;
-        let mutation = FleetMutation {
-            id: request.id,
-            operation: request.operation,
-            expected_revision: request.expected_revision,
-            principal: request.principal.clone(),
-            changes: vec![change],
-        };
-        mutation.validate()?;
         self.run(timeout, async {
             if let Some((options, name)) = proof {
                 let digest = hash(&encode(REQUEST_KIND, &mutation, REQUEST_LIMIT)?);
                 if self
                     .inner
-                    .committed(&cut.head, &hex::encode(request.id), digest)
+                    .committed(&cut.head, &hex::encode(mutation.id), digest)
                     .await?
                     .is_none()
                 {
@@ -479,6 +498,11 @@ impl FleetCatalog {
             .and_then(|s| s.split_once('/'))
             .ok_or_else(invalid)?;
         let mut bytes = [0; 16];
+        if key == "fence" && authority == Authority::DiscoveryService && change.value.is_none() {
+            hex::decode_to_slice(prior, &mut bytes).map_err(|_| invalid())?;
+            ProposalId::new(bytes).map_err(|_| invalid())?;
+            return Ok(());
+        }
         hex::decode_to_slice(key, &mut bytes).map_err(|_| invalid())?;
         let id = NodeId::new(bytes).map_err(|_| invalid())?;
         let partition = cut.discovery_partition(id);
@@ -607,4 +631,52 @@ fn service_change(node: NodeId, prior: Option<ProposalId>, value: Option<Vec<u8>
         ),
         value,
     }
+}
+
+fn service_mutation(request: &FleetRequestIdentity, change: FleetChange) -> Result<FleetMutation> {
+    histories::validate_request(request)?;
+    let mutation = FleetMutation {
+        id: request.id,
+        operation: request.operation,
+        expected_revision: request.expected_revision,
+        principal: request.principal.clone(),
+        changes: vec![change],
+    };
+    mutation.validate()?;
+    Ok(mutation)
+}
+
+pub(super) fn checked_publication(
+    node: NodeId,
+    mutation: &FleetMutation,
+) -> Result<FleetRequestIdentity> {
+    mutation.validate()?;
+    let invalid = || FleetCatalogError::Corrupt("service journal publication");
+    let [change] = mutation.changes.as_slice() else {
+        return Err(invalid());
+    };
+    let key = hex::encode(node.bytes());
+    let prefix = format!("{PREFIX}{key}/");
+    let prior = change.key.strip_prefix(&prefix).ok_or_else(invalid)?;
+    let mut bytes = [0; 16];
+    hex::decode_to_slice(prior, &mut bytes).map_err(|_| invalid())?;
+    let epoch = mutation
+        .expected_revision
+        .checked_add(1)
+        .ok_or_else(invalid)?;
+    let (_, row) = Binding::read(change.value.as_deref().ok_or_else(invalid)?, &key, epoch)?;
+    if change.table != FleetTable::Operations
+        || prior != hex::encode(bytes)
+        || row.boot != mutation.id
+        || row.epoch != epoch
+        || row.generation != NonZeroU64::MIN
+    {
+        return Err(invalid());
+    }
+    Ok(FleetRequestIdentity {
+        id: mutation.id,
+        operation: mutation.operation,
+        principal: mutation.principal.clone(),
+        expected_revision: mutation.expected_revision,
+    })
 }
