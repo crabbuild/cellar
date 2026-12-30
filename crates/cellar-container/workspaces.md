@@ -277,11 +277,10 @@ URL without credentials or query parameters. Plain WebSocket transport is
 limited to IPv4 loopback. The relay sees plaintext application traffic
 unless the guest uses its own end-to-end encryption.
 
-Each flow owns a WebSocket. TCP uses Wisp credit and a full close, with no
-half-close guarantee. UDP preserves datagrams. The existing per-cell flow
-and payload limits apply to guest data in both directions. WebSocket and
-Wisp framing bytes are excluded. Fragmented WebSocket messages and Wisp v2
-negotiation are unsupported. There is no direct connection fallback.
+Each flow owns a WebSocket. TCP uses Wisp credit without guaranteed half-close.
+UDP preserves datagrams. Cell limits cover both directions and exclude framing.
+Fragmented binary messages support 64 KiB of data per packet.
+Wisp v2 negotiation and direct connection fallback are unavailable.
 
 ## Hibernation and retention
 
