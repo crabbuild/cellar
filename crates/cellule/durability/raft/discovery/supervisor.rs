@@ -221,7 +221,7 @@ impl Service {
                 0
             };
             let mut resume = None;
-            let (rotation, cause) = asyncrt::select! {
+            let (mut rotation, cause) = asyncrt::select! {
                 result = self.run(trust.clone(),stop.clone()) => {
                     match result {
                         Ok(())=> return Ok(()),
@@ -260,9 +260,9 @@ impl Service {
             };
             self.monitor.phase("renewing");
             self.hints.lock().clear();
-            let ad = rotation
+            let mut ad = rotation
                 .as_ref()
-                .map_or(self.options.advertise, |r| r.advertise);
+                .map_or(self.options.advertise, |r| r.options.advertise);
             let mut jitter = asyncrt::rng("raft-discovery-rejoin");
             let (spread, ranked) = if rotation.is_some() || resume.is_some() {
                 (0, None)
@@ -361,6 +361,17 @@ impl Service {
                 // that an earlier CAS lost. A new generation instead requires
                 // reconciliation against the original journal request.
                 if current == old {
+                    // A local peer joined after preflight. Renew the current
+                    // dual bundle so the retired owner can exchange traffic
+                    // on a fresh generation. Keep the issuer request staged.
+                    // Never rewrite a possibly committed journal replay.
+                    if rotation
+                        .as_ref()
+                        .is_some_and(|r| r.needs_exchange(&cut, self.local))
+                    {
+                        rotation = None;
+                        ad = self.options.advertise;
+                    }
                     if cut.revoked(ad.certificate) {
                         self.monitor.phase(if self.listener.is_none() {
                             "suspended"
@@ -440,8 +451,8 @@ impl Service {
                 self.monitor.renewed(cause);
             }
             admitted.push_back(asyncrt::mono_ms());
-            if let Some(options) = rotation {
-                self.options = options;
+            if let Some(prepared) = rotation {
+                self.options = prepared.options;
                 if staged.as_ref().is_some_and(|r| r.options.advertise == ad) {
                     if let Some(request) = staged.take() {
                         let _ = request.reply.send(Ok(generation.get()));

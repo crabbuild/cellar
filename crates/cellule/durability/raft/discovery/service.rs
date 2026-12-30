@@ -30,6 +30,18 @@ use tokio::{net::TcpListener, sync::watch};
 pub(crate) type Queue = Arc<Mutex<BTreeSet<NodeId>>>;
 pub(crate) type Trust = (u64, FleetTrustSnapshot);
 
+// Check both directions before crediting an exchange, including a receipt
+// with no reply body. A pending roster change must be installed first.
+pub(super) fn current_exchange(
+    trust: &watch::Receiver<Trust>,
+    roster: &FleetTrustSnapshot,
+    checked: u64,
+    now: u64,
+) -> anyhow::Result<bool> {
+    Ok(now.checked_sub(checked).is_some_and(|age| age < 5000)
+        && (!trust.has_changed()? || roster.same_discovery(&trust.borrow().1)))
+}
+
 const TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_TIMERS: usize = 8192;
 const MAX_HINTS: usize = 256;
@@ -782,6 +794,9 @@ impl Service {
                         tracing::debug!("discovery send failed");
                         continue;
                     };
+                    if !current_exchange(&trust, &roster_cut, checked, finished)? {
+                        continue;
+                    }
                     if missing {
                         // A TLS receipt establishes reachability only. Keep
                         // verifying any reply before handing it to Foca.
@@ -801,16 +816,13 @@ impl Service {
                         self.monitor.failed(observation::Direction::Inbound, result.is_err());
                         continue;
                     };
+                    if !current_exchange(&trust, &roster_cut, checked, asyncrt::mono_ms())? {
+                        continue;
+                    }
                     (leaf,packet,Source::Request(Box::new(receipt),deadline))
                 },
             };
-            // Recheck both directions after asynchronous I/O. The server
-            // certificate on a dial does not authorize a different sender.
-            if (trust.has_changed()? && !roster_cut.same_discovery(&trust.borrow().1))
-                || asyncrt::mono_ms().saturating_sub(checked) >= 5000
-            {
-                continue;
-            }
+            // The server certificate on a dial does not authorize a different sender.
             let mut body = packet.as_slice();
             let Ok(header) = Wire(&roster).decode_header(&mut body) else {
                 self.monitor.rejected();

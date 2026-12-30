@@ -536,6 +536,26 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
         );
         assert_eq!(patched.discovery_for(&auth), trust.discovery_for(&auth));
         assert!(patched.discovery_changes_since(&trust).is_none());
+        // A second participant arriving between TLS preflight and the
+        // publication CAS invalidates a peerless root retirement. No
+        // observation from the new owner is required to enforce the gate.
+        let owner = &owners[0];
+        let retirement = rollout::Prepared {
+            options: owner.options.clone(),
+            requires_singleton: true,
+        };
+        assert!(!retirement.needs_exchange(&before, owner.local));
+        assert!(retirement.needs_exchange(&patched, owner.local));
+        let (tx, mut rx) = watch::channel((10, before.clone()));
+        assert!(service::current_exchange(&rx, &before, 10, 5009)?);
+        assert!(!service::current_exchange(&rx, &before, 10, 5010)?);
+        assert!(!service::current_exchange(&rx, &before, 10, 9)?);
+        tx.send_replace((11, patched.clone()));
+        assert!(!service::current_exchange(&rx, &before, 10, 12)?);
+        rx.borrow_and_update();
+        assert!(service::current_exchange(&rx, &patched, 11, 12)?);
+        drop(tx);
+        assert!(service::current_exchange(&rx, &patched, 11, 12).is_err());
     }
     assert_eq!(trust.nodes().len(), 1000);
     assert!(trust.node(peer(1).node).is_some() && trust.node(peer(1000).node).is_some());
@@ -753,7 +773,12 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
     probe.feed_request(observation::Feed::Supplemental);
     probe.feed_reply();
     probe.phase("active");
-    probe.accepted(target, clock.mono_ms()?);
+    let at = clock.mono_ms()?;
+    probe.accepted(target, at);
+    assert!(!probe.exchanged(&trust, at));
+    probe.sent(target, at);
+    assert!(probe.exchanged(&trust, at + 30_000));
+    assert!(!probe.exchanged(&trust, at + 30_001));
     probe.backoff(Some("dial_timeout"));
     let page = probe.page(None, 1)?.unwrap();
     assert_eq!(page.backoff_reason.as_deref(), Some("dial_timeout"));

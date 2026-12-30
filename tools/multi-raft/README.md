@@ -140,8 +140,8 @@ The runner covers these scenarios.
   against the same reservations and check both groups after removal.
   Repeat with gossip suspended during both repairs, then rejoin the survivors.
 - Repair with four active hosts, one observer and 995 unbooted enrollments.
-  Check witnesses, budget refusal, rotation and S3 replay. Separately suspend
-  Foca, write during repair and verify receipts after the spare becomes leader.
+  Check witnesses, budget refusal, rotation and S3 replay. Run writes with Foca active
+  and suspended. Compare head and view reads, repair times and trust age at removal.
 - Stable history recovery with an empty slot or an isolated evacuation.
   After two voter losses and verified isolation, retirement must restore
   the original operation. The fixture owns the disks and simulates platform
@@ -218,12 +218,12 @@ Check the raw observers against independently calculated partition rosters
 and verify the public member pages and remote counts. Keep the original
 single-partition all-peer checks.
 
-`managed-foca-recovery` tests leader revocation, reissue and four-host issuer
-rotation with a delayed standby against RustFS. Allow five healthy minutes
-after review for two-voter rejoin with local images.
+`managed-foca-recovery` tests revocation, reissue and four-host issuer rotation
+with a delayed standby in one and three gossip partitions against RustFS.
+Allow five healthy minutes after review for two-voter rejoin with local images.
 
-Both image modes cover single-voter repair and writes with Foca suspended.
-The write test uses 1,000 registrations. Qualify network convergence independently.
+Both image modes replay all acknowledged increments on the replacement voter
+with Foca active and suspended at 1,000 registrations. Qualify convergence separately.
 
 The `native-docker*` suites also need the Docker socket of the same VM, and an image
 with BusyBox that the VM already holds:

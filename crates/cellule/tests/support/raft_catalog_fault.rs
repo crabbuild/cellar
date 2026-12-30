@@ -380,6 +380,7 @@ pub struct Store {
     pub hold_next_fleet_read: AtomicBool,
     pub hold_fleet_reads: AtomicBool,
     pub fleet_read_hang: AtomicBool,
+    pub fleet_head_reads: AtomicUsize,
     pub active_fleet_reads: AtomicUsize,
     pub fleet_read_resume: tokio::sync::Notify,
     pub registry_before: RegistryGate,
@@ -984,6 +985,9 @@ impl ObjectStore for Store {
     }
 
     async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+        if path.as_ref().ends_with("/fleet/head") {
+            self.fleet_head_reads.fetch_add(1, Ordering::AcqRel);
+        }
         if path.as_ref().ends_with("/cell-groups/head") {
             self.range_head_reads.fetch_add(1, Ordering::AcqRel);
         }

@@ -45,10 +45,10 @@ modulo the pinned count. Check the distribution of proposed IDs before
 enrollment. Adding, removing or rotating other nodes never moves a member.
 There is no online repartitioning.
 
-Only local peers can exchange Foca messages. A voter can replicate to
-another partition through the verified Raft directory. Keep enough peers
-in each partition for bidirectional exchanges after a failure. An isolated
-participant can stall a fleet-wide issuer rollout.
+Foca exchanges stay local. Voters replicate across partitions through
+the verified Raft directory. A host alone in its catalog partition can
+[retire old roots](discovery-operations.md#replace-the-fleet-trust-roots)
+without peer traffic. A silent peer can stall rotation.
 
 The [seed index](../../../crates/cellule/durability/raft/discovery/seeds.rs)
 selects up to three local peers. A changed generation reenters the

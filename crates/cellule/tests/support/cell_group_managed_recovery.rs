@@ -87,20 +87,33 @@ async fn foca_targeted_repair_preserves_writes_through_voter_replacement() -> Re
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn foca_active_repair_preserves_writes_through_voter_replacement() -> Result<()> {
+    Box::pin(recover_with_discovery(
+        false,
+        Arc::new(fault::Store::default()),
+        Discovery::ActiveWrites,
+    ))
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires explicit owned RustFS endpoint, bucket and isolated prefix"]
 async fn rustfs_foca_targeted_repair_preserves_writes_through_voter_replacement() -> Result<()> {
+    rustfs_repair_writes("foca-repair-writes", Discovery::TargetedWrites).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires explicit owned RustFS endpoint, bucket and isolated prefix"]
+async fn rustfs_foca_active_repair_preserves_writes_through_voter_replacement() -> Result<()> {
+    rustfs_repair_writes("foca-active-writes", Discovery::ActiveWrites).await
+}
+
+async fn rustfs_repair_writes(prefix: &str, mode: Discovery) -> Result<()> {
     for rooted in [false, true] {
-        let store = Arc::new(fault::Store::around(rustfs::store(
-            "foca-repair-writes",
-            rooted,
-        )?));
-        Box::pin(recover_with_discovery(
-            rooted,
-            store,
-            Discovery::TargetedWrites,
-        ))
-        .await
-        .with_context(|| format!("targeted repair under writes, extents={rooted}"))?;
+        let store = Arc::new(fault::Store::around(rustfs::store(prefix, rooted)?));
+        Box::pin(recover_with_discovery(rooted, store, mode))
+            .await
+            .with_context(|| format!("{mode:?} repair under writes, extents={rooted}"))?;
     }
     Ok(())
 }
@@ -199,20 +212,22 @@ async fn rotate_serving_voter(cluster: &ManagedCluster, index: usize) -> Result<
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug)]
 enum Discovery {
     Disabled,
     FourHosts,
     ThousandEnrollments,
     TargetedWrites,
+    ActiveWrites,
 }
 
 // Keep the quiet repair cases independent. This workload requires a quorum
 // receipt for every increment while the old voter is down. After removal,
-// replay the last pair with their exact IDs and original retry deadline.
+// replay every pair with their exact IDs and original retry deadline.
 struct RepairWrites {
     retry_until: u64,
     next: u64,
-    latest: Vec<CommandReceipt>,
+    ledger: Vec<Vec<CommandReceipt>>,
 }
 
 impl RepairWrites {
@@ -223,7 +238,7 @@ impl RepairWrites {
                 .checked_add(300_000)
                 .context("repair write deadline")?,
             next: 2,
-            latest: Vec::new(),
+            ledger: Vec::new(),
         })
     }
 
@@ -240,7 +255,7 @@ impl RepairWrites {
                 )
                 .await
                 .with_context(|| format!("quorum increment {} on cell {i}", self.next))?;
-            let previous = self.latest.get(i).unwrap_or(&seed.receipts[i]);
+            let previous = &self.ledger.last().unwrap_or(&seed.receipts)[i];
             ensure!(
                 receipt.id == id
                     && receipt.durability == Durability::Quorum
@@ -252,63 +267,68 @@ impl RepairWrites {
             );
             latest.push(receipt);
         }
-        self.latest = latest;
+        ensure!(latest.len() == 2);
+        self.ledger.push(latest);
         self.next += 1;
         Ok(())
     }
 
     async fn verify(&self, observer: &RaftCells, seed: &SeededCells) -> Result<()> {
-        ensure!(self.latest.len() == 2 && self.next >= 4);
-        for (i, (cell, original)) in seed.cells.iter().zip(&self.latest).enumerate() {
+        ensure!(self.next >= 4 && self.ledger.len() as u64 == self.next - 2);
+        let latest = self.ledger.last().context("empty repair ledger")?;
+        for (i, cell) in seed.cells.iter().enumerate() {
             let handle = observer.cell(cell.clone())?;
-            let replay = handle
-                .command(
-                    &handle.contract("Add")?,
-                    1i64.to_be_bytes().to_vec(),
-                    CommandOptions::new(original.id, self.retry_until),
-                )
-                .await?;
-            // Version tokens include their issuance time. Verify both on
-            // the replacement and compare the durable decision exactly.
-            ensure!(
-                replay.id == original.id
-                    && replay.result == original.result
-                    && replay.version == original.version
-                    && replay.witness == original.witness
-                    && replay.durability == original.durability,
-                "replacement changed a quorum decision"
-            );
-            for (n, consistency) in [
-                QueryConsistency::AtLeast(original.version_token.clone()),
-                QueryConsistency::AtLeast(replay.version_token.clone()),
-                QueryConsistency::Linearizable,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let read = handle
-                    .query(
-                        ProposalId::new([204 + (3 * i + n) as u8; 16])?,
-                        &handle.contract("Get")?,
-                        Vec::new(),
-                        QueryOptions {
-                            routing: QueryRouting::Local,
-                            consistency,
-                            ..Default::default()
-                        },
+            let last = &latest[i];
+            for (step, pair) in self.ledger.iter().enumerate() {
+                let original = &pair[i];
+                let replay = handle
+                    .command(
+                        &handle.contract("Add")?,
+                        1i64.to_be_bytes().to_vec(),
+                        CommandOptions::new(original.id, self.retry_until),
                     )
                     .await?;
+                // Replays return the stored result and the selected image
+                // covering it. Every replay must leave the final version
+                // and its commit witness unchanged, even for older commands.
                 ensure!(
-                    read.result == original.result
-                        && read.version == original.version
-                        && read.served_by.get() == 4
+                    replay.id == original.id
+                        && replay.result == original.result
+                        && replay.version == last.version
+                        && replay.witness == last.witness
+                        && replay.durability == original.durability,
+                    "replacement changed quorum decision for cell {i} at step {step}"
                 );
+                for (n, consistency) in [
+                    QueryConsistency::AtLeast(original.version_token.clone()),
+                    QueryConsistency::AtLeast(replay.version_token.clone()),
+                    QueryConsistency::Linearizable,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let invocation = (step as u128) * 256 + 204 + (3 * i + n) as u128;
+                    let read = handle
+                        .query(
+                            ProposalId::new(invocation.to_be_bytes())?,
+                            &handle.contract("Get")?,
+                            Vec::new(),
+                            QueryOptions {
+                                routing: QueryRouting::Local,
+                                consistency,
+                                ..Default::default()
+                            },
+                        )
+                        .await?;
+                    ensure!(
+                        read.result == last.result
+                            && read.version == last.version
+                            && read.witness == last.witness
+                            && read.served_by.get() == 4
+                    );
+                }
             }
         }
-        eprintln!(
-            "verified {} quorum increments across targeted repair",
-            (self.next - 2) * 2
-        );
         Ok(())
     }
 }
@@ -398,12 +418,9 @@ async fn recover_with_discovery(
     mode: Discovery,
 ) -> Result<()> {
     let foca = !matches!(mode, Discovery::Disabled);
-    let loaded = matches!(mode, Discovery::TargetedWrites);
+    let loaded = matches!(mode, Discovery::TargetedWrites | Discovery::ActiveWrites);
     let mut first = Fixture::with_store(rooted, managed_fixture::counter_class()?, store).await?;
-    if matches!(
-        mode,
-        Discovery::ThousandEnrollments | Discovery::TargetedWrites
-    ) {
+    if loaded || matches!(mode, Discovery::ThousandEnrollments) {
         Box::pin(enroll_standbys(&first)).await?;
     }
     if foca {
@@ -441,7 +458,7 @@ async fn recover_with_discovery(
         let obsolete = (index + 1) % 3;
         let observer = &cluster.hosts[index];
         archive_seed(observer, &seed).await?;
-        if loaded {
+        if matches!(mode, Discovery::TargetedWrites) {
             for host in &cluster.hosts {
                 let op = RaftCellsOperator::new(host);
                 op.set_discovery_mode(RaftDiscoveryMode::TargetedOnly)
@@ -450,6 +467,10 @@ async fn recover_with_discovery(
                 ensure!(page.mode == RaftDiscoveryMode::TargetedOnly && page.phase == "suspended");
             }
         }
+        let started = std::time::Instant::now();
+        let store = &cluster.fixtures[0].store;
+        let head_reads = store.fleet_head_reads.load(Ordering::Acquire);
+        let view_reads = store.view_reads.load(Ordering::Acquire);
         let boot = RaftCellsOperator::new(&cluster.hosts[obsolete])
             .observe_node(TIMEOUT)
             .await?
@@ -620,6 +641,7 @@ async fn recover_with_discovery(
         )
         .await
         .context("failure detector did not enter rooted platform isolation")?;
+        let detection_elapsed = started.elapsed();
         let context = platform
             .contexts
             .lock()
@@ -780,16 +802,31 @@ async fn recover_with_discovery(
             "terminal proof borrowed serving state instead of S3 replay"
         );
         if let Some(load) = writes {
+            let removal_elapsed = started.elapsed();
+            let head_reads = store.fleet_head_reads.load(Ordering::Acquire) - head_reads;
+            let view_reads = store.view_reads.load(Ordering::Acquire) - view_reads;
+            let mut max_age_ms = 0;
             for host in &inputs.hosts {
                 let page = RaftCellsOperator::new(host)
-                    .discovery(None, 1)?
+                    .discovery(None, 4)?
                     .context("survivor")?;
-                ensure!(page.mode == RaftDiscoveryMode::TargetedOnly && page.phase == "suspended");
+                ensure!(page.fresh);
+                max_age_ms = max_age_ms.max(page.trust_age_ms);
+                if matches!(mode, Discovery::TargetedWrites) {
+                    ensure!(page.mode == RaftDiscoveryMode::TargetedOnly && page.phase == "suspended");
+                } else {
+                    ensure!(page.mode == RaftDiscoveryMode::Active && page.phase == "active");
+                    ensure!(page.exchange_age_ms.is_some_and(|age| Duration::from_millis(age) < removal_elapsed));
+                }
             }
             transfer_to_replacement(&inputs.hosts, obsolete, cluster.history).await?;
             let replacement = &cluster.hosts[3];
             load.verify(replacement, &seed).await?;
             verify_cells(replacement, &seed, load.next).await?;
+            eprintln!(
+                "{mode:?} extents={rooted} verified_increments={} isolation_ms={} removal_ms={} fleet_head_reads={head_reads} view_reads={view_reads} survivor_max_trust_age_ms={max_age_ms}",
+                load.ledger.len() * 2, detection_elapsed.as_millis(), removal_elapsed.as_millis()
+            );
         } else {
             verify_cells(observer, &seed, 2).await?;
         }

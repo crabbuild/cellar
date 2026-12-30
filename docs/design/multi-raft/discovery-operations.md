@@ -10,7 +10,7 @@ When [Foca](../../../crates/cellule/durability/raft/discovery/service.rs) become
 The [managed supervisor](../../../crates/cellule/durability/raft/discovery/supervisor.rs) requests a signed successor. [Service listeners](service-listeners.md) renew their gossip generation within the existing boot.
 Changing the address or boot key requires a managed restart. The platform supplies certificates and Cellule orders installation.
 
-Check [partition assignment](discovery-scale.md#choose-the-gossip-partitions) for missing peers. Issuer changes need local bidirectional traffic.
+Check [partition assignment](discovery-scale.md#choose-the-gossip-partitions) for missing peers. Issuer changes need bidirectional traffic when the catalog lists a local peer.
 
 ## Recover discovery without restarting Raft
 
@@ -173,14 +173,15 @@ for rate limits, active disruptions, conflicts and issuer outages.
 | --- | --- |
 | Original | The new identity passes a local handshake under the next roots |
 | Overlap | Every participating boot accepts both trust sets before switching leaves |
-| Reissued | Every participating leaf passed verification under the next roots alone. Each host with peers checks recent inbound and outbound traffic before withdrawing old roots |
+| Reissued | Verify every participating leaf under the next roots alone. Require inbound and outbound traffic within 30 seconds from current local peers before withdrawing old roots |
 | Final | Keep only the new roots. Confirm all current boots have reached this stage |
 
-Inspect `discovery status` and `discovery members` for counts and lagging boots.
-Silence never removes a participant. Resume with the same operation and leaf.
-On restart during overlap, build options under the leaf's verifying roots
-and call `with_overlap(&change)` before attaching the rotation handle.
-An incompatible boot must update its credentials before retrying.
+A host alone in its catalog partition can rely on local TLS preflight.
+Silent, suspended and revoked peers count. If a peer joins before publication,
+the host spends another renewal on both roots and waits for traffic.
+
+Check `discovery members` for lagging boots. Resume with the same operation and leaf.
+During overlap, restart under the leaf's verifying roots and call `with_overlap(&change)` before attaching the rotation handle.
 
 ## Bound memory and traffic
 

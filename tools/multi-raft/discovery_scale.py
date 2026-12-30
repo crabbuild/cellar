@@ -78,11 +78,13 @@ MANAGED = (
     "group_endpoint::targeted_foca_control_host_discovers_restarted_voter",
     "bootstrap::lifecycle::recovery::foca_thousand_enrollments_voter_rotation_repair_and_archive_verification",
     "bootstrap::lifecycle::recovery::foca_targeted_repair_preserves_writes_through_voter_replacement",
+    "bootstrap::lifecycle::recovery::foca_active_repair_preserves_writes_through_voter_replacement",
     "bootstrap::lifecycle::recovery::foca_overlapping_failures_survive_controller_handoff_and_review",
     "bootstrap::lifecycle::recovery::foca_overlapping_loss_preserves_dispatched_isolation_and_repair",
     "bootstrap::lifecycle::trust_rollout::foca_suspended_voter_rejects_revoked_leaf_and_rotates_offline",
     "bootstrap::lifecycle::trust_rollout::foca_revocation_blocks_only_discovery_until_reissue",
     "bootstrap::lifecycle::trust_rollout::foca_trust_rollout_waits_for_standby_and_preserves_quorum",
+    "bootstrap::lifecycle::trust_rollout::foca_trust_rollout_preserves_quorum_across_sparse_partitions",
 )
 DISASTER = (
     "foca_second_loss_restores_stable_group_without_releasing_evacuation",
@@ -138,10 +140,10 @@ def run(target, cases, *, ignored=False):
             "--exact", "--test-threads=1", "--color=never", "--format=pretty"]
     if ignored:
         argv.append("--ignored")
-    if cases in (RESERVATIONS, SERVICE_BINDINGS, SERVICE_LOOPBACK, SERVICE_QUORUM, SERVICE_EXTENDED,
+    if cases in (MANAGED, RESERVATIONS, SERVICE_BINDINGS, SERVICE_LOOPBACK, SERVICE_QUORUM, SERVICE_EXTENDED,
                  INVENTORY, LOOPBACK, MANAGED_LOOPBACK, FALLBACK_LOOPBACK,
                  PARTITION_LOOPBACK, PARTITION_FALLBACK):
-        # Stream convergence and overload samples on stderr, separate from libtest.
+        # Stream recovery, convergence and overload samples separately from libtest.
         argv.append("--nocapture")
     print(" ".join([*argv, *cases]), flush=True)
     result = subprocess.run([*argv, *cases], cwd=ROOT, stdout=subprocess.PIPE, text=True)

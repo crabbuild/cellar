@@ -25,6 +25,11 @@ class DiscoveryScaleTests(unittest.TestCase):
                 scale.verify(output, cases)
 
     def test_ignored_suites_and_live_listeners_are_separate(self):
+        for mode in ("targeted", "active"):
+            self.assertIn(f"bootstrap::lifecycle::recovery::foca_{mode}_repair_preserves_writes_through_voter_replacement",
+                          scale.MANAGED)
+        self.assertIn("bootstrap::lifecycle::trust_rollout::foca_trust_rollout_preserves_quorum_across_sparse_partitions",
+                      scale.MANAGED)
         self.assertIn("raft::catalog::range_directory::inventory::tests::inventory_rejects_unrooted_routes_and_missing_births",
                       scale.LIBRARY)
         self.assertIn("raft::catalog::range_directory::inventory::tests::inventory_walks_8192_groups_on_1000_nodes",
@@ -81,7 +86,7 @@ class DiscoveryScaleTests(unittest.TestCase):
                                    scale.SERVICE_EXTENDED, scale.INVENTORY, scale.LOOPBACK, scale.MANAGED_LOOPBACK, scale.FALLBACK_LOOPBACK,
                                    scale.PARTITION_LOOPBACK, scale.PARTITION_FALLBACK)
                 self.assertEqual("--ignored" in argv, group == scale.SCALE or stream)
-                self.assertEqual("--nocapture" in argv, stream)
+                self.assertEqual("--nocapture" in argv, stream or group == scale.MANAGED)
 
     def test_second_managed_trial_must_pass_independently(self):
         def cargo(argv, **kwargs):
