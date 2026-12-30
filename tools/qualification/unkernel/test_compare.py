@@ -8,7 +8,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from tools.qualification.unkernel.compare import METRICS, paired, relative_to_reference, summarize, validate
+from tools.qualification.unkernel.compare import (
+    METRICS, paired, relative_to_reference, repeatability, summarize, validate,
+)
 
 
 def measurements(scale):
@@ -44,6 +46,35 @@ class Paired(unittest.TestCase):
                                      else ("reference", "images"))
                 self.assertEqual("compute" in reports, cpus == 1)
                 self.assertTrue(all(len(runs) == 2 for runs in reports.values()))
+
+    def test_reference_gate_requires_both_orders_and_all_resources(self):
+        def process(n):
+            return dict(samples=[[n] * len(METRICS) for _ in range(20)],
+                        peak_rss_bytes=1 << 20, seconds=n, cpu_seconds=n)
+
+        runs = dict(compute=[process(1), process(1)], wasmkernel=[process(2), process(2)])
+        self.assertTrue(repeatability(runs)["compute"]["meets_reference_gate"])
+        # Pooled medians and p95s can mask a regression in one order.
+        runs["compute"][1]["samples"][-1][-1] = 3
+        runs["compute"][1]["samples"][-2][-1] = 3
+        runs["compute"][0]["peak_rss_bytes"] += 1
+        result = repeatability(runs)["compute"]
+        self.assertFalse(result["meets_reference_gate"])
+        self.assertEqual(result["latency_gaps"], {"download_us": ["p95"]})
+        self.assertEqual(result["resource_regressions"], ["mean_peak_mib"])
+        self.assertEqual(result["faster_in_both_orders"], list(METRICS[:-1]))
+        runs["compute"][1]["samples"].pop()
+        with self.assertRaisesRegex(ValueError, "unequal"):
+            repeatability(runs)
+        runs["compute"].pop()
+        with self.assertRaisesRegex(ValueError, "two passes"):
+            repeatability(runs)
+
+    def test_short_smoke_cannot_pass_reference_gate(self):
+        def single(n):
+            return dict(samples=[[n] * len(METRICS)], peak_rss_bytes=n, seconds=n, cpu_seconds=n)
+        runs = dict(compute=[single(1), single(1)], wasmkernel=[single(2), single(2)])
+        self.assertFalse(repeatability(runs)["compute"]["meets_reference_gate"])
 
     def test_abort_keeps_only_complete_processes_and_raises(self):
         with tempfile.TemporaryDirectory() as work:

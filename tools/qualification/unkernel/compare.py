@@ -165,7 +165,7 @@ def relative_to_reference(summary):
             for percentile in ("p50", "p95", "p99"):
                 value = candidate[metric][percentile]
                 denominator = reference[metric][percentile]
-                if min(value, denominator) <= 0:
+                if not all(math.isfinite(n) and n > 0 for n in (value, denominator)):
                     raise ValueError(f"invalid timing for {metric}")
                 ratios[metric][percentile] = value / denominator
         for metric in ("mean_peak_mib", "mean_cpu_seconds", "mean_wall_seconds"):
@@ -174,6 +174,31 @@ def relative_to_reference(summary):
             ratios[metric] = candidate[metric] / reference[metric]
         report[name] = ratios
     return report
+
+
+def repeatability(runs):
+    """Compare each profile with its peer in both execution orders."""
+    if "wasmkernel" not in runs or len(runs) < 2 or any(len(pair) != 2 for pair in runs.values()):
+        raise ValueError("expected two passes for every profile and the reference")
+    counts = {len(run["samples"]) for pair in runs.values() for run in pair}
+    if len(counts) != 1 or 0 in counts:
+        raise ValueError("unequal or empty passes")
+    passes = [relative_to_reference({k: summarize([v[i]]) for k, v in runs.items()})
+              for i in range(2)]
+    result = {}
+    for name in passes[0]:
+        pair = [p[name] for p in passes]
+        slower_or_tied = {
+            metric: [p for p in ("p50", "p95") if any(r[metric][p] >= 1 for r in pair)]
+            for metric in METRICS
+        }
+        resources = [m for m in ("mean_peak_mib", "mean_cpu_seconds", "mean_wall_seconds")
+                     if any(r[m] > 1 for r in pair)]
+        gaps = {m: p for m, p in slower_or_tied.items() if p}
+        result[name] = dict(passes=pair, latency_gaps=gaps, resource_regressions=resources,
+                            faster_in_both_orders=[m for m in METRICS if m not in gaps],
+                            meets_reference_gate=not gaps and not resources and min(counts) >= 20)
+    return result
 
 
 def main():
@@ -203,7 +228,8 @@ def main():
                           binaries=binaries,
                           metrics=METRICS, runs=runs,
                           summary=summary, optimized_over_baseline=ratios,
-                          relative_to_wasmkernel=relative_to_reference(summary)),
+                          relative_to_wasmkernel=relative_to_reference(summary),
+                          repeatability=repeatability(runs)),
                      indent=2))
 
 
