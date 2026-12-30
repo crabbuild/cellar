@@ -30,6 +30,7 @@ struct Live {
     guest: Arc<JobGuest>,
     base: Option<Arc<Base>>,
     slots: Arc<Semaphore>,
+    files: wasm::SessionFiles,
     timeout: Duration,
 }
 
@@ -115,6 +116,7 @@ impl Sandbox<'_> {
                 base,
                 timeout,
                 slots: Arc::new(Semaphore::new(HANDLES)),
+                files: wasm::SessionFiles::default(),
             }),
             retire,
         ))
@@ -192,7 +194,7 @@ impl ManagedSession {
         let _slot = self.0.slots.try_acquire().context("session handle limit")?;
         let vm = self.0.run()?.wasm()?;
         self.0
-            .checked(ctx, vm.write_file(path.as_str(), bytes))
+            .checked(ctx, self.0.files.write(vm, path.as_str(), bytes))
             .await
     }
 
@@ -204,7 +206,7 @@ impl ManagedSession {
         let _slot = self.0.slots.try_acquire().context("session handle limit")?;
         let vm = self.0.run()?.wasm()?;
         self.0
-            .checked(ctx, vm.read_file(path.as_str(), max_bytes))
+            .checked(ctx, self.0.files.read(vm, path.as_str(), max_bytes))
             .await
     }
 
@@ -337,7 +339,10 @@ impl ManagedSession {
         let live = &self.0;
         let source = &live.workspace;
         let commit = live
-            .checked(ctx, source.capture(ctx, &live.guest, live.base.clone()))
+            .checked(ctx, async {
+                live.files.close().await?;
+                source.capture(ctx, &live.guest, live.base.clone()).await
+            })
             .await?;
         // Revalidate after encoding. The source remains private and its
         // committed generation stays untouched, even for a brand new session.
@@ -373,6 +378,7 @@ impl ManagedSession {
             mut workspace,
             guest,
             base,
+            files,
             timeout,
             ..
         } = Arc::try_unwrap(self.0).map_err(|_| WorkspaceFenced)?;
@@ -383,7 +389,11 @@ impl ManagedSession {
             Workspace::stop(&guest).await?;
             return Err(WorkspaceFenced.into());
         }
-        let captured = asyncrt::timeout(timeout, workspace.capture(ctx, &guest, base)).await;
+        let captured = asyncrt::timeout(timeout, async {
+            files.close().await?;
+            workspace.capture(ctx, &guest, base).await
+        })
+        .await;
         Workspace::stop(&guest).await?;
         let commit = captured.context(CommandTimeout)??;
         let db = workspace.storage(ctx)?;

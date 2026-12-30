@@ -104,7 +104,11 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         .transpose()?
         .unwrap_or(1);
     ensure!(args.next().is_none(), USAGE);
-    let kernel = std::fs::read("tools/qualification/unkernel/unkernel.wasm")?;
+    let kernel = std::fs::read(if cpus > 1 {
+        "tools/qualification/unkernel/smp.wasm"
+    } else {
+        "tools/qualification/unkernel/unkernel.wasm"
+    })?;
     let image = Arc::new(match std::env::var_os("CELLULE_UNKERNEL_CACHE") {
         Some(path) => Image::compile_cached_with_cpus(&kernel, &PathBuf::from(path), cpus)?,
         None => Image::compile_with_cpus(&kernel, cpus)?,

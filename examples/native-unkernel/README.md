@@ -40,7 +40,7 @@ filesystem. The history command works even if you move the kernel file away.
 
 The default data directory is `examples/.cellule/native-unkernel`. To choose paths,
 use `run DATA_DIR KERNEL` and `history DATA_DIR`. Pass the same directory both times.
-The default kernel is `tools/qualification/unkernel/unkernel.wasm`.
+Use `tools/qualification/unkernel/unkernel.wasm` for one vCPU and `smp.wasm` from the same directory for 2–16.
 
 ## Fork and recover a Linux workspace
 
@@ -313,7 +313,7 @@ Linux RAM and writable files remain private to each boot.
 
 [Prepare the worker](../../crates/cellule-container/managed-sandboxes.md#try-the-cli) for [streaming and recovery](../../crates/cellule-container/workspaces.md#supervised-process-workers) with trusted jobs.
 Run `unkernel-worker /absolute/path/to/unkernel.wasm /absolute/private/cache 180 --self-test`.
-Try `--profile-test 4` or `--confined-test 2` with the [Linux launcher](../../crates/cellule-container/managed-sandboxes.md#confine-a-linux-worker).
+Switch the kernel argument to `smp.wasm` for `--profile-test 4` or `--confined-test 2` with the [Linux launcher](../../crates/cellule-container/managed-sandboxes.md#confine-a-linux-worker).
 For a 256 MiB round trip with 1 GiB of guest RAM, use `600 --transfer-test 2`.
 
 ## Benchmark Linux startup

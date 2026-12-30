@@ -657,15 +657,49 @@ fn workspace_fleet_recovers_after_lease_loss() -> Result<()> {
     })
 }
 
+// Check the actual cached code, after instrumentation and dispatch rewriting.
+// Counting raw bytes would also count immediates and custom sections.
+fn check_smp_fences(cache: &std::path::Path) -> Result<()> {
+    let mut modules = 0;
+    for entry in std::fs::read_dir(cache)? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|ext| ext != "wasm") {
+            continue;
+        }
+        let data = std::fs::read(path)?;
+        let code = data.get(32..).context("missing rewrite checksum")?;
+        let mut fences = 0;
+        for part in wasmparser::Parser::new(0).parse_all(code) {
+            if let wasmparser::Payload::CodeSectionEntry(body) = part? {
+                for op in body.get_operators_reader()? {
+                    if matches!(op?, wasmparser::Operator::AtomicFence { .. }) {
+                        fences += 1;
+                    }
+                }
+            }
+        }
+        ensure!(fences == 6530, "SMP rewrite contains {fences} fences");
+        modules += 1;
+    }
+    ensure!(modules == 1);
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the pinned unkernel SMP bundle"]
 async fn workspace_smp() -> Result<()> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tools/qualification/unkernel/unkernel.wasm");
+        .join("../../tools/qualification/unkernel/smp.wasm");
     let data = std::fs::read(path)?;
     ensure!(
         Image::compile_with_cpus(&data, 0).is_err() && Image::compile_with_cpus(&data, 17).is_err()
     );
+    let single = std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools/qualification/unkernel/unkernel.wasm"),
+    )?;
+    ensure!(Image::compile_with_cpus(&single, 2).is_err());
+    ensure!(Image::compile_with_cpus(&data, 1).is_err());
     run_smp(&data, 2).await?;
     if std::env::var_os("CELLULE_UNKERNEL_SMP_MATRIX").is_some() {
         for count in [4, 8, 16] {
@@ -681,7 +715,8 @@ async fn run_smp(data: &[u8], count: u32) -> Result<()> {
         let cold = Image::compile_cached_with_cpus(data, cache.path(), count)?;
         ensure!(!cold.rewrite_cache_hit() && !cold.cache_hit());
         drop(cold);
-        // Boot, fork and recover from the cache without deriving the SMP
+        check_smp_fences(cache.path())?;
+        // Boot, fork and recover from the cache without rewriting the SMP
         // kernel a second time. Device assets still use the pinned input.
         let warm = Image::compile_cached_with_cpus(data, cache.path(), count)?;
         ensure!(warm.rewrite_cache_hit() && warm.cache_hit());
@@ -696,11 +731,12 @@ async fn run_smp(data: &[u8], count: u32) -> Result<()> {
 #[ignore = "requires the pinned unkernel SMP bundle"]
 async fn workspace_compact_smp() -> Result<()> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tools/qualification/unkernel/unkernel.wasm");
+        .join("../../tools/qualification/unkernel/smp.wasm");
     let data = std::fs::read(path)?;
     let cache = tempfile::tempdir()?;
     let cold = Image::compile_cached_compact(&data, cache.path(), 2)?;
     ensure!(!cold.rewrite_cache_hit() && !cold.cache_hit());
+    check_smp_fences(cache.path())?;
     exercise_smp(cold, 2, true).await?;
     // Compiler parallelism must not change the compiled kernel identity or
     // guest topology. Restore both ways across the same private cache.

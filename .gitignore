@@ -22,6 +22,7 @@ console-audit.sqlite*
 !/tools/javascript/package-lock.json
 !/tools/qualification/unkernel/package-lock.json
 /tools/qualification/unkernel/unkernel.wasm
+/tools/qualification/unkernel/smp.wasm
 !/tools/sandbox/compat/package-lock.json
 !/tools/sandbox/cloudflare-v1/package-lock.json
 !/tools/rpc/package-lock.json

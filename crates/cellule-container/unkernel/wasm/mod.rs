@@ -1,7 +1,6 @@
 // Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 mod block;
-mod bundle;
 mod cache;
 mod compact;
 mod compiler;
@@ -32,6 +31,8 @@ pub(super) use memory::Memory;
 mod port;
 mod ram;
 mod rewrite;
+mod session_files;
+pub(super) use session_files::SessionFiles;
 mod share;
 mod share_index;
 mod shm;

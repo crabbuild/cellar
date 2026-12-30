@@ -25,6 +25,8 @@ use wasmtime::{
 
 pub(in crate::unkernel) const HASH: &str =
     "462be42ae29e3b0797dbb49fd55bf1a092d8b7f31c4dcd781c42038edd52d61b";
+pub(super) const SMP_HASH: &str =
+    "ffa97f46e8530b18dd949fd2c2df3ae2519d7ed8e3f4673e2ed754f82998db6c";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Profile {
@@ -97,7 +99,7 @@ impl Image {
     }
 
     /// Compile the pinned Linux image for 1–16 CPUs. More than one CPU uses
-    /// the SMP kernel embedded in the upstream bundle. Fresh SMP boots
+    /// the pinned fence-preserving smp.wasm. Fresh SMP boots
     /// start the first RCU quiescent-state scan without a tick delay.
     pub fn compile_with_cpus(bytes: &[u8], cpus: u32) -> Result<Self> {
         Self::load(bytes, None, cpus, Profile::Portable)
@@ -450,11 +452,16 @@ impl Image {
                 | Profile::CompactCompute
         );
 
-        const SET_R: &str = "ffa97f46e8530b18dd949fd2c2df3ae2519d7ed8e3f4673e2ed754f82998db6c";
-        let expected = if hardware { SET_R } else { HASH };
+        // The older bundled SMP patch lost its atomic fences during lowering.
+        // Never admit that code or restore its checkpoints on another kernel.
+        let (name, expected) = if hardware || cpus > 1 {
+            ("smp.wasm", SMP_HASH)
+        } else {
+            ("unkernel.wasm", HASH)
+        };
         ensure!(
             hex::encode(Sha256::digest(bytes)) == expected,
-            "expected the pinned unkernel.wasm ({expected})"
+            "expected the pinned {name} ({expected})"
         );
         ensure!(!hardware || cpus == 1, "invalid hardware CPU profile");
         #[cfg(feature = "unkernel-hvf")]
@@ -581,8 +588,7 @@ impl Image {
             let _ = super::cache::save(&path, &wasm);
         }
         // Avoid keeping the rewrite, initramfs, disk template and initial
-        // RAM resident together at the compiler's peak. The SMP patch only
-        // changes code. Device assets come from the same pinned input.
+        // RAM resident together at the compiler's peak.
         drop(wasm);
         let mut initrd = None;
         let mut template = None;
@@ -645,8 +651,6 @@ impl Image {
         })
     }
 
-    // A cached rewrite already includes the SMP relocations. Only derive
-    // the secondary kernel and allocate encoding buffers on a miss.
     fn rewrite(
         bytes: &[u8],
         cpus: u32,
@@ -654,10 +658,6 @@ impl Image {
         compact: bool,
     ) -> Result<Vec<u8>> {
         let shared_init = cpus > 1 || marks.is_none();
-        let smp = (cpus > 1)
-            .then(|| super::bundle::derive(bytes))
-            .transpose()?;
-        let bytes = smp.as_deref().unwrap_or(bytes);
         use super::rewrite::{Bodies, Module as Rewrite};
         let mut module = Rewrite::new();
         // Guest translation stubs update an indirect table. The static

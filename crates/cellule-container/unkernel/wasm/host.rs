@@ -253,6 +253,11 @@ impl Host {
             {
                 return Ok(0)
             }
+            // The fenced SMP image also supports an optional native CPU.
+            // The interpreter explicitly declines the probe with ENODEV.
+            // A subsequent native CPU call remains an unsupported import.
+            "wasm_driver_wkcpu_init" => return Ok(-19),
+            "wasm_sync_begin" | "wasm_sync_end" => {}
             "kw_host_jit_caps"
             | "kw_host_jit_free"
             | "wasm_driver_virtio_init"

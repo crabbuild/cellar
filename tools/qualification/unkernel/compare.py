@@ -453,7 +453,7 @@ def main():
         parser.error("--native-transfer-bytes requires one vCPU and 1–1048576 bytes")
     root = args.scratch.resolve()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    kernel = HERE / "unkernel.wasm"
+    kernel = HERE / ("smp.wasm" if args.cpus > 1 else "unkernel.wasm")
     cellule = args.cellule.resolve(strict=True)
     host = reference(root / "wk")
     with tempfile.TemporaryDirectory(dir=root) as tmp:

@@ -232,6 +232,15 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Verify the resident guest helper matches its AArch64 source
+        if: matrix.arch == 'x86_64'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y binutils-aarch64-linux-gnu
+          cd crates/cellule-container/unkernel/wasm
+          aarch64-linux-gnu-as session_files.S -o "$RUNNER_TEMP/helper.o"
+          aarch64-linux-gnu-objcopy -O binary -j .text "$RUNNER_TEMP/helper.o" "$RUNNER_TEMP/helper.elf"
+          cmp session_files.elf "$RUNNER_TEMP/helper.elf"
       - name: Build once and run each guest CPU count on this host
         shell: bash
         run: |
@@ -257,6 +266,7 @@ jobs:
               (.summary | keys) == ($profiles + ["wasmkernel"]) and
               (.repeatability | keys) == $profiles and
               (if $n == 1 then true else
+                .kernel_sha256 == "ffa97f46e8530b18dd949fd2c2df3ae2519d7ed8e3f4673e2ed754f82998db6c" and
                 (.runs.compact | length) == 2 and
                 all(.runs.compact[]; .profile == "compact" and .compile_us > 0 and
                     .cache_hit == false and .rewrite_hit == false) end) and
@@ -623,7 +633,7 @@ jobs:
             "$(mktemp -d)" 180 --self-test
       - name: Check isolated SMP, bidirectional streaming and the parent gateway inside Linux namespaces
         run: |
-          "target/$SOAK_PROFILE/examples/unkernel-worker" "$PWD/tools/qualification/unkernel/unkernel.wasm" \
+          "target/$SOAK_PROFILE/examples/unkernel-worker" "$PWD/tools/qualification/unkernel/smp.wasm" \
             "$(mktemp -d)" 240 --confined-test 2
       - name: Check process retirement and repeated resident-host cycles
         env:
@@ -922,13 +932,13 @@ jobs:
           set -euo pipefail
           cache="$(mktemp -d)"
           for cpus in 4 8 16; do
-            target/debug/examples/unkernel-worker "$PWD/tools/qualification/unkernel/unkernel.wasm" \
+            target/debug/examples/unkernel-worker "$PWD/tools/qualification/unkernel/smp.wasm" \
               "$cache" 240 --profile-test "$cpus"
             echo "passed supervised CPU count $cpus, live pipes, 2 MiB file, recovery and release"
           done
       - name: Stream 256 MiB across isolated processes and recover the committed file
         run: |
-          target/debug/examples/unkernel-worker "$PWD/tools/qualification/unkernel/unkernel.wasm" \
+          target/debug/examples/unkernel-worker "$PWD/tools/qualification/unkernel/smp.wasm" \
             "$(mktemp -d)" 600 --transfer-test 2
       - name: Check guest scale, stream boundaries, snapshot recovery and revocation
         shell: bash

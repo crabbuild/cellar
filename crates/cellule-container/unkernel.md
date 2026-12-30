@@ -199,9 +199,9 @@ are unavailable. Use a one-use checkpoint for a live session.
 
 `Image::compile` uses one CPU. Use `Image::compile_with_cpus(&bytes, 2)?`
 or `Image::compile_cached_with_cpus(&bytes, &directory, 2)?` to select
-1–16 CPUs. Cellule derives and verifies the bundled SMP kernel in Rust,
-shares RAM within one VM and runs a scheduler per CPU. Boot and resume
-check the online CPU set.
+1–16 CPUs. Use `unkernel.wasm` for one CPU and the pinned `smp.wasm` from
+`fetch.py` for 2–16 CPUs. The latter preserves memory fences on ARM64.
+Boot and resume check the CPU set. Older SMP checkpoints have a different kernel digest.
 
 Budget one blocking worker per CPU plus capacity for host work. The
 512-task limit applies across the VM. Guest RAM defaults to 96 MiB through
