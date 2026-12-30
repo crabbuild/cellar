@@ -219,6 +219,19 @@ impl Image {
         Ok(image)
     }
 
+    /// Prefer lower compilation latency for short-lived guest JIT blocks.
+    /// Disables optional Cranelift optimizations for those blocks only. Hot
+    /// loops may run more slowly. The kernel keeps its optimized compiler
+    /// and cache. Select at setup on a single-CPU JIT image only.
+    pub fn with_fast_jit_compilation(mut self) -> Result<Self> {
+        self.jit
+            .as_mut()
+            .and_then(Arc::get_mut)
+            .context("fast compilation requires an unused guest JIT image")?
+            .enable_fast_compilation(&self.engine)?;
+        Ok(self)
+    }
+
     /// Allow experimental tail calls between guest JIT blocks. Each Linux
     /// task allocates its own dispatch table on demand. This can increase
     /// compilation costs. Opt in at setup on a single-CPU JIT image only.

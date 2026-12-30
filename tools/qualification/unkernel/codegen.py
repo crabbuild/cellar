@@ -29,7 +29,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=args.scratch.resolve(strict=True)) as tmp:
         root = Path(tmp)
         profiles = ("portable", "serial", "compute", "compact-compute", "parallel",
-                    "cached-jit", "cached-jit-chained")
+                    "cached-jit", "cached-jit-fast", "cached-jit-chained")
         reports = [measure(binary, kernel, root, profile, args.rounds, hit)
                    for hit in (False, True)
                    for profile in (reversed(profiles) if hit else profiles)]

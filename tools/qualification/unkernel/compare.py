@@ -172,7 +172,7 @@ def validate(data, rounds, profile, hit, transfer_bytes=DEFAULT_TRANSFER_BYTES):
     elif "compiler_threads" in data:
         raise ValueError("unexpected compiler threads in control")
     rows = data.get("samples")
-    if profile in ("jit", "cached-jit", "jit-chained", "cached-jit-chained"):
+    if profile in ("jit", "cached-jit", "jit-fast", "cached-jit-fast", "jit-chained", "cached-jit-chained"):
         stats = data.get("jit")
         chaining = profile.endswith("-chained")
         if (not isinstance(stats, dict)
@@ -246,7 +246,7 @@ def profiles(cpus, extended=False):
     if cpus == 1:
         order["compute"] = "compute"
         if extended:
-            order.update(native="native", jit="jit", chained="jit-chained", parallel="parallel",
+            order.update(native="native", jit="jit", fast="jit-fast", chained="jit-chained", parallel="parallel",
                          compact_compute="compact-compute")
     elif extended:
         raise ValueError("native file and JIT comparisons require one vCPU")
@@ -295,6 +295,15 @@ def summarize(runs, metrics=METRICS):
     if all("save_admission_waits" in run for run in runs):
         latencies["save_admission_waits"] = sum(run["save_admission_waits"] for run in runs)
     if all("jit_activity" in run for run in runs):
+        # Hotness feedback can change how much code each process translates.
+        # Include startup and recovery here. The operation deltas below exclude them.
+        compiled = sum(run["jit"]["source_bytes"] for run in runs)
+        elapsed = sum(run["jit"]["compile_ns"] for run in runs)
+        latencies["jit_cost"] = dict(
+            source_bytes=compiled, compile_ns=elapsed,
+            ns_per_source_byte=elapsed / compiled,
+            mean_compile_seconds=elapsed / len(runs) / 1e9,
+        )
         activity = {}
         for op in JIT_OPERATIONS:
             samples = [sample for run in runs for sample in run["jit_activity"][op]]

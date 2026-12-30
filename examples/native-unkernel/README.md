@@ -429,7 +429,7 @@ Latencies use nearest-rank percentiles in microseconds. Throughput counts comple
 
 The [paired harness](../../tools/qualification/unkernel/compare.py) uses fresh caches and reverses process order. Ratios below one in `relative_to_wasmkernel` favor Cellar. Peak RSS and CPU include startup. Compare through save to include lazy restoration.
 
-At one vCPU, `--extended` adds native transfers, parallel compilation, static dispatch (`compact_compute`) and translation (`jit` and `jit-chained`, 256 blocks per VM). Each `jit_activity` row lists installed blocks, reused blocks and compilation nanoseconds per operation. The summary combines both passes.
+At one vCPU, `--extended` adds native transfers, parallel compilation, static dispatch and guest translation (256 blocks per VM). Compare `fast` with `jit` for block optimization and `chained` for tail calls. `jit_cost` includes startup and recovery. `jit_activity` tracks installs, reuse and compilation nanoseconds per operation.
 
 `repeatability` requires 20+ samples per pass, faster p50 and p95 on every workload in both orders and no increase in peak RSS, CPU or wall time.
 

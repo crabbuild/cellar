@@ -311,17 +311,19 @@ jobs:
           python3 -m unittest tools.qualification.unkernel.test_compare
           python3 tools/qualification/unkernel/compare.py --scratch "$RUNNER_TEMP/paired-workload" --rounds 20 --extended \
             > "$RUNNER_TEMP/paired.json"
-          jq -e '["cellar","chained","compact_compute","compute","jit","native","optimized","parallel"] as $profiles |
+          jq -e '["cellar","chained","compact_compute","compute","fast","jit","native","optimized","parallel"] as $profiles |
             (.runs | keys) == ($profiles + ["wasmkernel"]) and
             (.relative_to_wasmkernel | keys) == $profiles and
             (.repeatability | keys) == $profiles and
             all(.repeatability[]; (.passes | length) == 2 and
               ((.latency_gaps | length) + (.faster_in_both_orders | length)) == 11) and
-            all(.summary.jit, .summary.chained;
+            all(.summary.jit, .summary.fast, .summary.chained;
+                .jit_cost.ns_per_source_byte > 0 and .jit_cost.mean_compile_seconds > 0 and
                 (.jit_activity | length) == 7 and
                 .jit_activity.shell.rebound > 0 and .jit_activity.shell.compile_ns > 0) and
-            all(.runs.jit[]; .profile == "jit" and .jit.installed > 0 and .jit.rejected == 0 and
-                .jit.rebound > 0 and .jit.binding_limit == 0 and
+            all(.runs.jit[]; .profile == "jit") and all(.runs.fast[]; .profile == "jit-fast") and
+            all(.runs.jit[], .runs.fast[]; .jit.installed > 0 and .jit.rejected == 0 and
+                .jit.compile_ns > 0 and .jit.rebound > 0 and .jit.binding_limit == 0 and
                 .jit.chained == 0 and .jit.dispatch_tables == 0) and
             all(.runs.chained[]; .profile == "jit-chained" and .jit.installed > 0 and .jit.rejected == 0 and
                 .jit.rebound > 0 and .jit.binding_limit == 0 and
@@ -455,6 +457,7 @@ jobs:
             guest_jit_survives_budget_exhaustion_restart_and_fork \
             guest_jit_rebuilds_private_blocks_on_a_kernel_cache_hit \
             guest_jit_rebuilds_private_dispatch_after_restore \
+            fast_guest_jit_rebuilds_after_exhaustion_restart_and_fork \
             shared_tree::expanded_tree_preserves_unchanged_files_and_rolls_back_after_restart \
             wasi_reads_only_explicit_inputs_through_linux \
             workspaces::incremental::workspace_forks_under_load \
@@ -463,7 +466,7 @@ jobs:
             workspaces::shared_files::shared_files_survive_fork_and_restart \
             workspaces::transfer::workspace_handoff \
             workspaces::sandbox::sandbox_sdk_end_to_end 2>&1 | tee "$RUNNER_TEMP/guest-recovery.log"
-          grep -F 'test result: ok. 11 passed;' "$RUNNER_TEMP/guest-recovery.log"
+          grep -F 'test result: ok. 12 passed;' "$RUNNER_TEMP/guest-recovery.log"
       - name: Exercise read-only inputs and disposable scratch with Rust Preview 1 commands
         shell: bash
         run: |
@@ -491,7 +494,7 @@ jobs:
           jq -e '[.runs[] | select(.profile == "parallel")] |
             map(.cache_hit) == [false,true] and map(.rewrite_hit) == [false,true] and
             all(.[]; .compiler_threads == 4 and .compile_us > 0 and .peak_rss_bytes > 0)' "$RUNNER_TEMP/codegen.json"
-          jq -e '.runs as $runs | all(["cached-jit", "cached-jit-chained"][];
+          jq -e '.runs as $runs | all(["cached-jit", "cached-jit-fast", "cached-jit-chained"][];
             . as $profile | [$runs[] | select(.profile == $profile)] |
             map(.cache_hit) == [false,true] and map(.rewrite_hit) == [false,true] and
             all(.[]; .jit.installed > 0 and .jit.rejected == 0 and .jit.compile_ns > 0 and

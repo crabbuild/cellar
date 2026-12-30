@@ -170,7 +170,7 @@ class Paired(unittest.TestCase):
 
     def test_extended_comparison_requires_real_guest_compilation(self):
         with patch("tools.qualification.unkernel.compare.measure") as run:
-            expected = ["portable", None, "serial", "compute", "native", "jit", "jit-chained", "parallel",
+            expected = ["portable", None, "serial", "compute", "native", "jit", "jit-fast", "jit-chained", "parallel",
                         "compact-compute"]
             paired("host", "kernel", ("peer", "set"), Path("test"), 20, 1, extended=True)
             self.assertEqual([c.args[-1] for c in run.call_args_list], expected + expected[::-1])
@@ -179,6 +179,7 @@ class Paired(unittest.TestCase):
         data = dict(profile="jit", transfer_bytes=65553, compile_us=1, cache_hit=False, rewrite_hit=False,
                     samples=[[1] * len(METRICS)], publications=publications())
         for profile, hit in [("jit", False), ("cached-jit", False), ("cached-jit", True),
+                             ("jit-fast", False), ("cached-jit-fast", False), ("cached-jit-fast", True),
                              ("jit-chained", False), ("cached-jit-chained", False), ("cached-jit-chained", True)]:
             links = int(profile.endswith("-chained"))
             stats = dict(installed=1, rebound=0, binding_limit=0, chained=links, dispatch_tables=links,
@@ -201,8 +202,12 @@ class Paired(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "guest JIT"):
                 validate(dict(long_run, jit=stats), 20, profile, hit)
             validate(dict(long_run, jit=reused), 20, profile, hit)
-            sample = dict(long_run, peak_rss_bytes=1, seconds=1, cpu_seconds=1)
-            by_op = summarize([sample, sample])["jit_activity"]
+            sample = dict(long_run, jit=reused, peak_rss_bytes=1, seconds=1, cpu_seconds=1)
+            other = dict(sample, jit=dict(reused, compile_ns=12000, source_bytes=4096))
+            summary = summarize([sample, other])
+            self.assertEqual(summary["jit_cost"], dict(source_bytes=6144, compile_ns=22000,
+                             ns_per_source_byte=22000 / 6144, mean_compile_seconds=11000 / 1e9))
+            by_op = summary["jit_activity"]
             self.assertEqual(by_op["shell"], dict(installed=2, rebound=6, compile_ns=20000, rounds_compiling=2))
             self.assertEqual(by_op["uname"], dict(installed=0, rebound=0, compile_ns=0, rounds_compiling=0))
             for bad in (None, dict(stats, rejected=1), dict(stats, installed=0),

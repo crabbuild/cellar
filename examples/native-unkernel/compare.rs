@@ -19,7 +19,7 @@ use std::{
     collections::BTreeMap,
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const WORKLOADS: [&str; 3] = ["head -c 65536 /dev/zero >/tmp/bench && [ \"$(wc -c </tmp/bench)\" -eq 65536 ] && echo ok", "sha256sum /tmp/bench | grep -q ^de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc31 && echo ok", "gzip -c /tmp/bench >/tmp/bench.gz && gzip -dc /tmp/bench.gz >/tmp/unpacked && cmp /tmp/bench /tmp/unpacked && echo ok"];
@@ -32,7 +32,26 @@ struct Comparison {
     mode: TransferMode,
     matched: bool,
     transfer_bytes: usize,
-    progress: Arc<Mutex<(usize, &'static str)>>,
+    progress: Arc<Mutex<Progress>>,
+}
+
+// Every round shares one handler deadline. Record the latest transition
+// outside the sampled operations, without capturing any command or payload.
+#[derive(Clone, Copy)]
+struct Progress {
+    round: usize,
+    phase: &'static str,
+    since: Instant,
+}
+
+impl Progress {
+    fn enter(&mut self, round: usize, phase: &'static str) {
+        *self = Self {
+            round,
+            phase,
+            since: cellar::asyncrt::instant(),
+        };
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,6 +66,7 @@ impl Comparison {
     // checking the mapping and releasing the kernel's export. Neither
     // creating the file nor the first verified round contributes samples.
     async fn shared_files(&self, ctx: &Context) -> Result<Output> {
+        self.progress.lock().unwrap().enter(0, "create shared file");
         let live = self
             .runtime
             .sandbox(ctx, "transfer")
@@ -58,12 +78,12 @@ impl Comparison {
         let mut samples = Vec::new();
         for round in 0..=self.rounds {
             let bytes = payload(self.transfer_bytes, round);
-            *self.progress.lock().unwrap() = (round, "shared write");
+            self.progress.lock().unwrap().enter(round, "shared write");
             let start = cellar::asyncrt::instant();
             live.write_shared_file_at(ctx, "transfer", 0, &bytes)
                 .await?;
             let upload = start.elapsed().as_micros();
-            *self.progress.lock().unwrap() = (round, "shared read");
+            self.progress.lock().unwrap().enter(round, "shared read");
             let start = cellar::asyncrt::instant();
             let copy = live
                 .read_shared_file_at(ctx, "transfer", 0, bytes.len())
@@ -74,6 +94,10 @@ impl Comparison {
                 samples.push([upload, download]);
             }
         }
+        self.progress
+            .lock()
+            .unwrap()
+            .enter(0, "close shared session");
         live.abort().await?;
         ensure!(
             self.runtime.active_guests() == 0,
@@ -129,7 +153,7 @@ impl Cell for Comparison {
             // The host may cancel this future at the handler deadline.
             // Record only static labels, outside each timed operation.
             let progress = |round, operation: &'static str| {
-                *self.progress.lock().unwrap() = (round, operation);
+                self.progress.lock().unwrap().enter(round, operation);
             };
             progress(0, "start");
             let session = self.adapter.session();
@@ -240,6 +264,7 @@ impl Cell for Comparison {
             if self.mode == TransferMode::Native {
                 // Use a private session only for the byte API. Keep one VM
                 // resident at a time. The extra boot counts in process totals.
+                progress(0, "start native transfer session");
                 let live = self
                     .runtime
                     .sandbox(&ctx, "transfer")
@@ -259,6 +284,7 @@ impl Cell for Comparison {
                     ensure!(data == payload, "native transfer mismatch");
                     transfers.push((upload, download));
                 }
+                progress(0, "close native transfer session");
                 live.abort().await?;
             }
             ensure!(transfers.len() == warm.len());
@@ -334,6 +360,7 @@ impl Cell for Comparison {
             ensure!(
                 self.runtime.active_guests() == 0 && self.runtime.retained_template_bytes() == 0
             );
+            progress(0, "serialize results");
             report["samples"] = json!(samples);
             report["publications"] = json!(publications);
             if !activity.is_empty() {
@@ -389,10 +416,16 @@ fn main() -> Result<()> {
             Image::compile_cached_compute(&kernel, &cache)?
         }
         Some("jit") if cpus == 1 => Image::compile_jit(&kernel, 256)?,
+        Some("jit-fast") if cpus == 1 => {
+            Image::compile_jit(&kernel, 256)?.with_fast_jit_compilation()?
+        }
         Some("jit-chained") if cpus == 1 => {
             Image::compile_jit(&kernel, 256)?.with_jit_chaining()?
         }
         Some("cached-jit") if cpus == 1 => Image::compile_cached_jit(&kernel, &cache, 256)?,
+        Some("cached-jit-fast") if cpus == 1 => {
+            Image::compile_cached_jit(&kernel, &cache, 256)?.with_fast_jit_compilation()?
+        }
         Some("cached-jit-chained") if cpus == 1 => {
             Image::compile_cached_jit(&kernel, &cache, 256)?.with_jit_chaining()?
         }
@@ -431,7 +464,11 @@ fn main() -> Result<()> {
         .limits(2, 256, Duration::from_secs(300))?
         .checkpoint_key([42; 32]);
     let runtime = Arc::new(Unkernel::new(config));
-    let progress = Arc::new(Mutex::new((0, "start host")));
+    let progress = Arc::new(Mutex::new(Progress {
+        round: 0,
+        phase: "start handler",
+        since: Instant::now(),
+    }));
     let result = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -452,13 +489,18 @@ fn main() -> Result<()> {
                 })
             })
             .await?;
+            let started = Instant::now();
+            progress.lock().unwrap().since = started;
             let result = host.call("compare", "POST", Default::default()).await;
-            let last = *progress.lock().unwrap();
+            let finished = Instant::now();
+            let result = result.with_context(|| {
+                let Progress { round, phase, since } = *progress.lock().unwrap();
+                let phase_ms = finished.saturating_duration_since(since).as_millis();
+                let call_ms = finished.duration_since(started).as_millis();
+                format!("comparison failed at {phase} (round {round}/{rounds}, {cpus} vCPUs, {phase_ms} ms in phase, {call_ms} ms in call)")
+            });
             host.shutdown().await?;
-            result.with_context(|| {
-                let (round, phase) = last;
-                format!("comparison failed at {phase} (round {round}/{rounds}, {cpus} vCPUs)")
-            })
+            result
         })?;
     let result = if let Some(profile) = profile {
         let mut report = result;
