@@ -198,9 +198,13 @@ async fn exercise(fast: bool) -> Result<()> {
         refresh.call_async(&mut second, ()).await?;
         if n == 2 {
             // Exercise the exact transition while a valid translation exists.
-            remaining.set(&mut second, wasmtime::Val::I32(1))?;
+            for _ in 2..WARMUP {
+                assert_eq!(call.call_async(&mut second, args).await?, -1);
+            }
+            assert_eq!(remaining.get(&mut second).unwrap_i32(), 1);
             assert_eq!(call.call_async(&mut second, args).await?, -1);
             assert_eq!(remaining.get(&mut second).unwrap_i32(), 0);
+            assert_eq!(owner_count.get(&mut first).unwrap_i32(), WARMUP);
             assert_eq!(settings.stats().rebound, 0);
             let held = vm
                 .bindings

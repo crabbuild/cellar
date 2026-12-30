@@ -1347,13 +1347,30 @@ async fn jit_workload(provider: &Unkernel, ctx: &Context, recover: bool) -> Resu
         echo "$sum" >>/tmp/history
         cat /tmp/history"#;
     let mut ws = provider.sandbox(ctx, "hot").await?;
-    ensure!(ws.generation() == i64::from(recover));
+    let generation = if recover { 2 } else { 0 };
+    ensure!(ws.generation() == generation);
     let output = ws.run(Job::new(["sh", "-ec", script])).await?;
+    ensure!(ws.generation() == generation + 1);
     let history = b"2001000\n".repeat(if recover { 2 } else { 1 });
     ensure!(
         output.exit_code == 0 && output.stdout == history,
         "{output:?}"
     );
+    // Cross an exec boundary with a non-block-aligned file. A fresh shell
+    // must see both the zero-filled prefix and the current generation's
+    // history, even when it reuses code compiled by the first job.
+    let round_trip = r#"
+        cat /tmp/data /tmp/history >/tmp/mixed
+        gzip -c /tmp/mixed >/tmp/mixed.gz
+        gzip -dc /tmp/mixed.gz >/tmp/unpacked
+        cmp /tmp/mixed /tmp/unpacked
+        tail -c +65537 /tmp/unpacked"#;
+    let output = ws.run(Job::new(["sh", "-ec", round_trip])).await?;
+    ensure!(
+        output.exit_code == 0 && output.stderr.is_empty() && output.stdout == history,
+        "{output:?}"
+    );
+    ensure!(ws.generation() == generation + 2);
     if recover {
         ws.hibernate().await?;
         let mut fork = ws.fork("trial").await?;

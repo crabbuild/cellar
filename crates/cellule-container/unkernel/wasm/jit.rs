@@ -25,6 +25,10 @@ use wasmtime::{
 const BLOCK_BYTES: usize = 32 * 1024;
 const VM_BYTES: u32 = 2 * 1024 * 1024;
 
+// Large kwemu regions can stall a synchronous guest call while Cranelift
+// optimizes them. Keep optimization for small, frequently reused blocks.
+const FAST_REGION_BYTES: usize = 8 * 1024;
+
 // Wasmtime keeps compiled code alive in instantiated Stores. Count the
 // entire compilation image, including metadata, before instantiation.
 const VM_NATIVE_BYTES: u32 = 16 * 1024 * 1024;
@@ -74,6 +78,7 @@ pub(super) struct Settings {
     limit: u32,
     pub(super) chaining: bool,
     block_compiler: Option<Engine>,
+    region_compiler: Option<Engine>,
     installed: AtomicU64,
     rebound: AtomicU64,
     binding_limit: AtomicU64,
@@ -104,22 +109,37 @@ impl Settings {
         // After host setup the scoped kernel pool is gone. Compiling on a
         // parallel engine here could dispatch guest work to global workers.
         // Keep the original engine for execution and its interruption policy.
-        if !fast && !engine.get_parallel_compilation() {
-            self.block_compiler = None;
-            return Ok(());
-        }
         let mut config = engine.config().clone();
         config.cache(None).parallel_compilation(false);
+        let optimized = if engine.get_parallel_compilation() && !fast {
+            Some(Engine::new(&config)?)
+        } else {
+            None
+        };
+        config.cranelift_opt_level(wasmtime::OptLevel::None);
+        let quick = Engine::new(&config)?;
         if fast {
-            config.cranelift_opt_level(wasmtime::OptLevel::None);
+            self.block_compiler = Some(quick);
+            self.region_compiler = None;
+        } else {
+            self.block_compiler = optimized;
+            self.region_compiler = Some(quick);
         }
-        self.block_compiler = Some(Engine::new(&config)?);
         Ok(())
+    }
+
+    fn compiler<'a>(&'a self, engine: &'a Engine, bytes: usize) -> &'a Engine {
+        if bytes >= FAST_REGION_BYTES {
+            if let Some(quick) = &self.region_compiler {
+                return quick;
+            }
+        }
+        self.block_compiler.as_ref().unwrap_or(engine)
     }
 
     fn transient_module(&self, engine: &Engine, wasm: &[u8]) -> Result<Module> {
         // precompile_module bypasses the cache even on the kernel engine.
-        let compiler = self.block_compiler.as_ref().unwrap_or(engine);
+        let compiler = self.compiler(engine, wasm.len());
         let compiled = compiler.precompile_module(wasm)?;
         // SAFETY: Only the exact, unmodified output of this Wasmtime build's
         // precompile_module reaches deserialize. It stays in host memory.
@@ -579,6 +599,22 @@ mod tests {
         isolated.configure_compiler(&engine, false)?;
         let mut fast = Settings::new(8)?;
         fast.configure_compiler(&engine, true)?;
+        let small = isolated.compiler(&engine, FAST_REGION_BYTES - 1);
+        let large = isolated.compiler(&engine, FAST_REGION_BYTES);
+        assert!(!Engine::same(small, large));
+        assert!(!Engine::same(large, &engine));
+        assert!(!large.get_parallel_compilation());
+        assert!(Engine::same(
+            fast.compiler(&engine, 1),
+            fast.compiler(&engine, BLOCK_BYTES)
+        ));
+        let mut region = wasm_encoder::Module::new();
+        region.section(&wasm_encoder::CustomSection {
+            name: "padding".into(),
+            data: vec![0; FAST_REGION_BYTES].into(),
+        });
+        let large_module = isolated.transient_module(&engine, &region.finish())?;
+        assert!(Engine::same(large_module.engine(), &engine));
         for compiler in [&isolated, &fast] {
             let blocks = compiler.block_compiler.as_ref().unwrap();
             assert!(!Engine::same(blocks, &engine));

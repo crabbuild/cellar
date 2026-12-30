@@ -17,7 +17,7 @@ pub(super) const BIND: i32 = -1;
 // Short-lived tasks can spend more time instantiating other tasks' blocks
 // than they save running them. Count stub calls in Wasm without entering
 // the host. Direct installs and already-bound calls bypass this counter.
-pub(super) const WARMUP: i32 = 16 * 1024;
+pub(super) const WARMUP: i32 = 2 * 1024;
 
 pub(super) struct Plan {
     compile: u32,
