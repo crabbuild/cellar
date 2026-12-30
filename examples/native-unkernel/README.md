@@ -422,13 +422,13 @@ inside the verified root. It does not invoke the image entrypoint.
 | `batch_us` | Time for all cells in one batch to respond |
 | `rss_bytes` | Whole-process resident memory around each round, including shared runtime overhead |
 
-Startup excludes the command and teardown. Every timed run checks Linux output.
-RSS includes runtime overhead and allocator retention after template invalidation. Samples depend on host pressure and do not establish a peak or guest RAM limit.
+Startup excludes command execution and teardown. Timed runs check Linux output. RSS samples include runtime and retained allocations after invalidation. Host pressure affects samples, which establish neither peak usage nor a guest RAM limit.
 
-Latencies use nearest-rank percentiles in microseconds. Throughput counts completed commands over timed batches.
-The [paired harness](../../tools/qualification/unkernel/compare.py) uses fresh caches and reverses process order. Ratios below one in `relative_to_wasmkernel` favor Cellule. Peak RSS and CPU include startup. Compare through save to include lazy restoration.
+Latencies use nearest-rank percentiles in microseconds. Throughput counts completed commands over timed batches. The [paired harness](../../tools/qualification/unkernel/compare.py) uses fresh caches and reverses process order. Ratios below one in `relative_to_wasmkernel` favor Cellule. Peak RSS and CPU include startup. Compare through save to include lazy restoration.
 
-At one vCPU, `--extended` adds native transfers, parallel compilation, static dispatch and guest translation (256 blocks per VM). Compare `fast` with `jit` for block optimization and `chained` for tail calls. `jit_cost` includes startup and recovery. `jit_activity` tracks installs, reuse and compilation nanoseconds per operation.
+- Single-vCPU `--extended` adds native transfers, parallel compilation, static dispatch and guest translation (256 blocks per VM). Compare `fast` with `jit` for optimization and `chained` for tail calls.
+- `jit_cost` includes startup and recovery. `jit_activity` tracks installs, reuse and compilation per operation.
+- `jit_shell` splits calls by compilation activity. `shell_calls_per_second` uses all timed shell calls and their combined duration.
 
 `repeatability` requires 20+ samples per pass, faster p50 and p95 on every workload in both orders and no increase in peak RSS, CPU or wall time.
 

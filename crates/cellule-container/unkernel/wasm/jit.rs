@@ -7,6 +7,7 @@
 use super::{
     host,
     jit_dispatch::{self, BlockArgs, END, FIRST},
+    jit_region::{self, Region},
     kernel::Shared,
 };
 use anyhow::{ensure, Context as _, Result};
@@ -25,9 +26,11 @@ use wasmtime::{
 const BLOCK_BYTES: usize = 32 * 1024;
 const VM_BYTES: u32 = 2 * 1024 * 1024;
 
-// Large kwemu regions can stall a synchronous guest call while Cranelift
-// optimizes them. Keep optimization for small, frequently reused blocks.
-const FAST_REGION_BYTES: usize = 8 * 1024;
+// A growing region can be replaced on the next exit. Spend less time
+// optimizing those intermediate versions and more on full dispatch tables.
+// Even full regions must switch to quick compilation to bound stalls.
+const FAST_REGION_BYTES: usize = 4 * 1024;
+const FAST_FULL_REGION_BYTES: usize = 16 * 1024;
 
 // Wasmtime keeps compiled code alive in instantiated Stores. Count the
 // entire compilation image, including metadata, before instantiation.
@@ -128,8 +131,12 @@ impl Settings {
         Ok(())
     }
 
-    fn compiler<'a>(&'a self, engine: &'a Engine, bytes: usize) -> &'a Engine {
-        if bytes >= FAST_REGION_BYTES {
+    fn compiler<'a>(&'a self, engine: &'a Engine, bytes: usize, region: Region) -> &'a Engine {
+        let cutoff = match region {
+            Region::Full => FAST_FULL_REGION_BYTES,
+            Region::Other => FAST_REGION_BYTES,
+        };
+        if bytes >= cutoff {
             if let Some(quick) = &self.region_compiler {
                 return quick;
             }
@@ -137,9 +144,10 @@ impl Settings {
         self.block_compiler.as_ref().unwrap_or(engine)
     }
 
-    fn transient_module(&self, engine: &Engine, wasm: &[u8]) -> Result<Module> {
+    fn transient_module(&self, engine: &Engine, wasm: &mut [u8]) -> Result<Module> {
         // precompile_module bypasses the cache even on the kernel engine.
-        let compiler = self.compiler(engine, wasm.len());
+        let region = jit_region::simplify(wasm)?;
+        let compiler = self.compiler(engine, wasm.len(), region);
         let compiled = compiler.precompile_module(wasm)?;
         // SAFETY: Only the exact, unmodified output of this Wasmtime build's
         // precompile_module reaches deserialize. It stays in host memory.
@@ -394,13 +402,13 @@ async fn install(
 ) -> Result<bool> {
     let bytes = host::read(ram, ptr, len)?;
     let linked = validate(&bytes)?;
-    let (bytes, chained) = if linked {
+    let (mut bytes, chained) = if linked {
         ensure!(vm.settings.chaining, "guest chaining is disabled");
         jit_dispatch::lower(&bytes)?
     } else {
         (bytes, false)
     };
-    let module = vm.settings.transient_module(c.engine(), &bytes)?;
+    let module = vm.settings.transient_module(c.engine(), &mut bytes)?;
     let mut imports = module.imports();
     let import = imports.next().context("missing guest RAM")?;
     ensure!(
@@ -593,27 +601,39 @@ mod tests {
             .cache(Some(cache.clone()))
             .parallel_compilation(true);
         let engine = Engine::new(&settings)?;
-        let wasm = wasm_encoder::Module::new().finish();
+        let mut wasm = wasm_encoder::Module::new().finish();
         let normal = Settings::new(8)?;
         let mut isolated = Settings::new(8)?;
         isolated.configure_compiler(&engine, false)?;
         let mut fast = Settings::new(8)?;
         fast.configure_compiler(&engine, true)?;
-        let small = isolated.compiler(&engine, FAST_REGION_BYTES - 1);
-        let large = isolated.compiler(&engine, FAST_REGION_BYTES);
+        let small = isolated.compiler(&engine, FAST_REGION_BYTES - 1, Region::Other);
+        let large = isolated.compiler(&engine, FAST_REGION_BYTES, Region::Other);
         assert!(!Engine::same(small, large));
+        assert!(Engine::same(
+            small,
+            isolated.compiler(&engine, FAST_FULL_REGION_BYTES - 1, Region::Full)
+        ));
+        assert!(Engine::same(
+            large,
+            isolated.compiler(&engine, FAST_FULL_REGION_BYTES, Region::Full)
+        ));
+        assert!(Engine::same(
+            fast.compiler(&engine, 1, Region::Other),
+            fast.compiler(&engine, FAST_REGION_BYTES, Region::Full)
+        ));
         assert!(!Engine::same(large, &engine));
         assert!(!large.get_parallel_compilation());
         assert!(Engine::same(
-            fast.compiler(&engine, 1),
-            fast.compiler(&engine, BLOCK_BYTES)
+            fast.compiler(&engine, 1, Region::Other),
+            fast.compiler(&engine, BLOCK_BYTES, Region::Other)
         ));
         let mut region = wasm_encoder::Module::new();
         region.section(&wasm_encoder::CustomSection {
             name: "padding".into(),
             data: vec![0; FAST_REGION_BYTES].into(),
         });
-        let large_module = isolated.transient_module(&engine, &region.finish())?;
+        let large_module = isolated.transient_module(&engine, &mut region.finish())?;
         assert!(Engine::same(large_module.engine(), &engine));
         for compiler in [&isolated, &fast] {
             let blocks = compiler.block_compiler.as_ref().unwrap();
@@ -621,9 +641,10 @@ mod tests {
             assert!(!blocks.get_parallel_compilation());
         }
         for compiler in [&normal, &isolated, &fast] {
-            let module = compiler.transient_module(&engine, &wasm)?;
+            let module = compiler.transient_module(&engine, &mut wasm)?;
             assert!(Engine::same(module.engine(), &engine));
-            assert!(compiler.transient_module(&engine, b"invalid").is_err());
+            let mut invalid = *b"invalid";
+            assert!(compiler.transient_module(&engine, &mut invalid).is_err());
         }
         assert_eq!((cache.cache_hits(), cache.cache_misses()), (0, 0));
         Module::from_binary(&engine, &wasm)?;
@@ -631,7 +652,7 @@ mod tests {
         assert_eq!((cache.cache_hits(), cache.cache_misses()), (1, 1));
         // A guest must also bypass an existing compiled entry.
         for compiler in [&normal, &isolated, &fast] {
-            compiler.transient_module(&engine, &wasm)?;
+            compiler.transient_module(&engine, &mut wasm)?;
         }
         assert_eq!((cache.cache_hits(), cache.cache_misses()), (1, 1));
         Ok(())

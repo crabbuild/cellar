@@ -27,6 +27,36 @@ def publications():
 
 
 class Paired(unittest.TestCase):
+    def test_shell_latency_keeps_cold_calls_and_splits_out_compilation(self):
+        def process(calls):
+            rows = []
+            activity = {op: [[0, 0, 0]] * len(calls) for op in JIT_OPERATIONS}
+            activity["shell"] = []
+            for duration, counters in calls:
+                row = [1] * len(METRICS)
+                row[METRICS.index("shell_loop_us")] = duration
+                rows.append(row)
+                activity["shell"].append(counters)
+            return dict(samples=rows, jit_activity=activity, jit=dict(source_bytes=64, compile_ns=200),
+                        seconds=1, cpu_seconds=1, peak_rss_bytes=1)
+
+        # A rebind is not a compile. An install with a zero clock delta or
+        # a timed failed attempt must not enter the no-compilation group.
+        first = process([(70, [1, 1, 100]), (30, [0, 3, 0]), (10, [0, 0, 0])])
+        second = process([(90, [1, 0, 0]), (80, [0, 0, 100])])
+        summary = summarize([first, second])
+        self.assertEqual(summary["shell_loop_us"], dict(p50=70, p95=90, p99=90))
+        self.assertAlmostEqual(summary["shell_calls_per_second"], 5_000_000 / 280)
+        self.assertAlmostEqual(measurements(1)["shell_calls_per_second"], 40_000_000 / 820)
+        self.assertEqual(summary["jit_shell"]["without_compilation_us"],
+                         dict(observations=2, p50=10, p95=30, p99=30))
+        self.assertEqual(summary["jit_shell"]["with_compilation_us"],
+                         dict(observations=3, p50=80, p95=90, p99=90))
+        self.assertEqual(summary["jit_shell"]["compile_ns_when_active"], dict(p50=100, p95=100, p99=100))
+        self.assertEqual(summarize([second])["jit_shell"]["without_compilation_us"],
+                         dict(observations=0))
+        self.assertNotIn("jit_shell", measurements(1))
+
     def test_matched_alpine_pins_both_inputs_and_checks_each_boot(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

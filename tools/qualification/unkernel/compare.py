@@ -314,6 +314,33 @@ def paired(cellule, kernel, reference_host, scratch, rounds, cpus, partial=None,
     return runs
 
 
+def percentiles(values):
+    ordered = sorted(values)
+    if not ordered:
+        return {}
+    return {f"p{p}": ordered[math.ceil(len(ordered) * p / 100) - 1] for p in (50, 95, 99)}
+
+
+def compiled_during_call(counters):
+    installed, _, compile_ns = counters
+    return installed > 0 or compile_ns > 0
+
+
+def shell_activity(runs, shell):
+    # Use actual calls rather than subtracting timers or assuming a fixed warmup.
+    active, inactive, compilation = [], [], []
+    for run in runs:
+        for row, counters in zip(run["samples"], run["jit_activity"]["shell"], strict=True):
+            if compiled_during_call(counters):
+                active.append(row[shell])
+                compilation.append(counters[2])
+            else:
+                inactive.append(row[shell])
+    return dict(with_compilation_us=dict(observations=len(active), **percentiles(active)),
+                without_compilation_us=dict(observations=len(inactive), **percentiles(inactive)),
+                compile_ns_when_active=percentiles(compilation))
+
+
 def summarize(runs, metrics=METRICS):
     rows = [row for run in runs for row in run["samples"]]
     if metrics == PIPE_METRICS:
@@ -321,8 +348,16 @@ def summarize(runs, metrics=METRICS):
         # since the fastest restore and fastest drain may be different guests.
         metrics += ("stdout_span_us", "after_stdout_us")
         rows = [(first, last, total, last - first, total - last) for first, last, total in rows]
-    latencies = {name: {f"p{p}": sorted(values)[math.ceil(len(rows) * p / 100) - 1]
-                   for p in (50, 95, 99)} for name, values in zip(metrics, zip(*rows))}
+    latencies = {name: percentiles(values) for name, values in zip(metrics, zip(*rows))}
+    if "shell_loop_us" in metrics:
+        # Count complete shell invocations over their combined service time,
+        # including compilation and outliers, in both hosts and both orders.
+        shell = metrics.index("shell_loop_us")
+        elapsed_us = sum(row[shell] for row in rows)
+        if elapsed_us:
+            latencies["shell_calls_per_second"] = len(rows) * 1_000_000 / elapsed_us
+        if all("jit_activity" in run for run in runs):
+            latencies["jit_shell"] = shell_activity(runs, shell)
     if all("save_admission_waits" in run for run in runs):
         latencies["save_admission_waits"] = sum(run["save_admission_waits"] for run in runs)
     if all("jit_activity" in run for run in runs):
@@ -339,7 +374,7 @@ def summarize(runs, metrics=METRICS):
         for op in JIT_OPERATIONS:
             samples = [sample for run in runs for sample in run["jit_activity"][op]]
             activity[op] = {key: sum(values) for key, values in zip(JIT_COUNTERS, zip(*samples))}
-            activity[op]["rounds_compiling"] = sum(row[2] > 0 for row in samples)
+            activity[op]["rounds_compiling"] = sum(map(compiled_during_call, samples))
         latencies["jit_activity"] = activity
     if all("publications" in run for run in runs):
         publications = {}

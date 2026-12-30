@@ -32,7 +32,7 @@ Compile once and share the image. Native execution needs neither Node.js nor Doc
 
 Each VM gets 1–512 compilation attempts, up to 2 MiB of Wasm source and 16 MiB of compiled guest images. Expensive compilation raises the hotness threshold. Each task waits for 2,048 interpreter stub calls before reusing other tasks’ blocks. Up to 1,024 extra bindings remain charged until their stores exit. Exhaustion returns to the interpreter.
 
-Guest JIT skips optional optimizations for regions ≥8 KiB, or all blocks with `with_fast_jit_compilation()?`. Long loops may slow down. `with_jit_chaining()?` enables private task tables. In `guest_jit_stats()`, `chained` counts tail-call translations, `rebound` counts task reuse and `binding_limit` counts fallbacks at capacity. Budget separately for compiler scratch space, Wasmtime stores and the kernel.
+Guest JIT optimizes blocks below 4 KiB and full 16-member regions below 16 KiB. Larger blocks and `with_fast_jit_compilation()?` skip optional compiler passes, which can slow loops. `with_jit_chaining()?` enables private task tables. In `guest_jit_stats()`, `chained` counts tail-call translations, `rebound` counts task reuse and `binding_limit` counts fallbacks at capacity. Budget separately for compiler scratch space, Wasmtime stores and the kernel.
 
 This example uses `anyhow` and reads `unkernel.wasm` from the working directory. Share the provider and pass the cell context to each job.
 
