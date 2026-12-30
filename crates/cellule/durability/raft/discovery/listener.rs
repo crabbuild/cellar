@@ -1,7 +1,7 @@
 // Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! A foreground, discovery-only owner. All network and polling work is
-//! scoped to run(). A stopped boot stays reserved until explicitly withdrawn.
+//! scoped to run(). A registered listener owns its publication through shutdown.
 use super::{
     observation::Renewal,
     supervisor::{renewal_spread_ms, MAX_RENEWALS, WINDOW_MS},
@@ -9,7 +9,10 @@ use super::{
 };
 use crate::{
     asyncrt,
-    raft::fleet_catalog::{FleetCatalog, FleetCatalogError, FleetTrustSnapshot},
+    raft::fleet_catalog::{
+        FleetCatalog, FleetCatalogError, FleetRequestIdentity, FleetServiceRegistration,
+        FleetTrustSnapshot,
+    },
 };
 use anyhow::ensure;
 use parking_lot::Mutex;
@@ -28,11 +31,13 @@ pub struct FleetDiscoveryListener {
     boot: ProposalId,
     process: ProcessGeneration,
     options: Mutex<Option<RaftFocaOptions>>,
+    registration: Option<Box<(FleetRequestIdentity, FleetServiceRegistration)>>,
     monitor: Monitor,
     hints: Queue,
 }
 
 impl FleetDiscoveryListener {
+    /// Attach to an existing publication. The provisioner owns withdrawal.
     pub fn new(
         catalog: &FleetCatalog,
         node: NodeId,
@@ -50,9 +55,37 @@ impl FleetDiscoveryListener {
             boot,
             process,
             options: Mutex::new(Some(options)),
+            registration: None,
             monitor: Monitor::default(),
             hints: Queue::default(),
         })
+    }
+
+    /// Publish a reserved service when `run` or `run_bound` starts. The caller
+    /// supplies a durable, unique request for this process and must keep its
+    /// original payload for reconciliation. The request ID becomes the boot.
+    /// A new listener requires the exact expected revision. Reconcile an
+    /// interrupted run through the catalog before creating a replacement.
+    ///
+    /// After a successful publication, returning from the listener attempts
+    /// bounded withdrawal of that boot even on startup or transport errors.
+    /// Signal stop and await the result. Dropping the future or crashing cannot
+    /// run cleanup. The reservation survives, with no storage or voting rights.
+    pub fn for_registration(
+        catalog: &FleetCatalog,
+        request: FleetRequestIdentity,
+        registration: FleetServiceRegistration,
+        options: RaftFocaOptions,
+    ) -> anyhow::Result<Self> {
+        let mut owner = Self::new(
+            catalog,
+            registration.reservation.spec.node,
+            ProposalId::new(request.id)?,
+            registration.process,
+            options,
+        )?;
+        owner.registration = Some(Box::new((request, registration)));
+        Ok(owner)
     }
 
     #[cfg(test)]
@@ -140,27 +173,22 @@ impl FleetDiscoveryListener {
         let result = self
             .catalog
             .service_domain()
-            .run(self.listen(options, bound, stop))
+            .run(self.run_owned(options, bound, stop))
             .await?;
         self.monitor.phase("stopped");
         self.hints.lock().clear();
         result
     }
 
-    async fn listen(
+    async fn run_owned(
         &self,
         options: RaftFocaOptions,
         bound: Option<TcpListener>,
-        mut stop: watch::Receiver<bool>,
+        stop: watch::Receiver<bool>,
     ) -> anyhow::Result<()> {
         if *stop.borrow() || stop.has_changed().is_err() {
             return Ok(());
         }
-        let (mut at, mut first) = self.read(None).await?;
-        let name = self.check(&first, &options)?.to_owned();
-        asyncrt::timeout(READ, options.preflight(name))
-            .await
-            .map_err(|_| anyhow::anyhow!("discovery TLS preflight timed out"))??;
         let listener = match bound {
             Some(socket) => {
                 ensure!(
@@ -171,7 +199,53 @@ impl FleetDiscoveryListener {
             }
             None => TcpListener::bind(options.bind).await?,
         };
-        // Binding the port and TLS preflight can consume the entire trust
+        let Some((request, registration)) = self.registration.as_deref() else {
+            return self.listen(options, listener, stop).await;
+        };
+        // A stop cannot cancel an entered publication. Resolve the same
+        // journal request first, then retire it without opening traffic.
+        if !self
+            .catalog
+            .publish_listener(request, registration, &options, || {
+                *stop.borrow() || stop.has_changed().is_err()
+            })
+            .await?
+        {
+            return Ok(());
+        }
+        let result = self.listen(options, listener, stop).await;
+        if let Err(error) = self
+            .catalog
+            .withdraw_listener(request, self.local, self.boot)
+            .await
+        {
+            let context = match result {
+                Ok(()) => "service withdrawal unconfirmed".to_owned(),
+                Err(cause) => {
+                    format!("service withdrawal unconfirmed after listener error: {cause:#}")
+                }
+            };
+            return Err(anyhow::Error::new(error).context(context));
+        }
+        result
+    }
+
+    async fn listen(
+        &self,
+        options: RaftFocaOptions,
+        listener: TcpListener,
+        mut stop: watch::Receiver<bool>,
+    ) -> anyhow::Result<()> {
+        if *stop.borrow() || stop.has_changed().is_err() {
+            return Ok(());
+        }
+        // A receipt may refer to a superseded boot. Always reread authority.
+        let (mut at, mut first) = self.read(None).await?;
+        let name = self.check(&first, &options)?.to_owned();
+        asyncrt::timeout(READ, options.preflight(name))
+            .await
+            .map_err(|_| anyhow::anyhow!("discovery TLS preflight timed out"))??;
+        // Catalog reads and TLS preflight can consume the entire trust
         // window under load. Re-read authority before starting any traffic.
         // The old cut remains the rollback fence, never a source of freshness.
         if asyncrt::mono_ms().saturating_sub(at) >= 5000 {

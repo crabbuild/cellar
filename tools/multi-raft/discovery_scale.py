@@ -14,6 +14,13 @@ PLACEMENT = ("balance_thousand_nodes_and_verify_each_single_loss",)
 PARTITION_POLICY = (
     "discovery_partitions_are_pinned_and_independent_of_enrollment_order",
     "reservation_and_promotion_reconcile_lost_root_responses",
+    "service_registration::lost_publication_and_withdrawal_replies_preserve_one_boot",
+    "service_registration::shutdown_during_publication_reconciles_before_releasing",
+    "service_registration::concurrent_replacement_survives_late_withdrawal",
+    "service_registration::a_fresh_listener_cannot_take_over_a_journaled_boot",
+    "service_registration::revocation_stops_the_owner_and_retires_its_binding",
+    "service_registration::unavailable_catalog_reports_unconfirmed_withdrawal",
+    "service_registration::invalid_startup_never_publishes_a_binding",
 )
 LIBRARY = (
     "raft::discovery::service_owner_tests::service_defunct_renews_the_exact_boot_and_rejects_stale_replay",

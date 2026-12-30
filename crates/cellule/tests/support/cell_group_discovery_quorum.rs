@@ -302,6 +302,7 @@ async fn boot(
     }
     let mut listeners = Vec::new();
     let mut expected = Vec::new();
+    let mut pending = None;
     if services != 0 {
         ensure!(!fallback);
         let mut cut = first.catalog.read(TIMEOUT).await?;
@@ -313,6 +314,16 @@ async fn boot(
                 })?
                 .await??;
             let tls = super::service_owner_tests::options(&ca, socket.local_addr()?)?;
+            // Join the challenge target only after the managed hosts are up.
+            // Keep the other boots prepublished to exercise both lifecycles.
+            if pending.is_none()
+                && cut.discovery_partition(NodeId::new(n.to_be_bytes())?)
+                    == cut.discovery_partition(owners[0].local)
+            {
+                let reg = super::service_owner_tests::reserve(&first.catalog, &mut cut, n).await?;
+                pending = Some((n, reg, tls, socket));
+                continue;
+            }
             let (reg, boot) =
                 super::service_owner_tests::publish(&first.catalog, &mut cut, n, &tls).await?;
             let node = reg.reservation.spec.node;
@@ -329,10 +340,7 @@ async fn boot(
                 socket,
             ));
         }
-        eprintln!(
-            "verified {} service-only publications outside the managed roster",
-            listeners.len()
-        );
+        ensure!(pending.is_some());
     }
     let domain = first.domain.clone();
     let mut cluster = Box::pin(ManagedCluster::start_with_applications(
@@ -354,6 +362,24 @@ async fn boot(
         ensure!(trust.nodes().len() == owners.len() + 4);
         let previous = trust.clone();
         let challenge = super::partition_tests::Challenge::prepare(&owners, &trust)?;
+        let registered = pending.as_ref().map(|(_, reg, _, _)| reg.reservation.spec.node);
+        if let Some((n, reg, tls, socket)) = pending {
+            let cut = catalog.read(TIMEOUT).await?;
+            let req = super::service_owner_tests::request(&cut, (1 << 64) + n);
+            // rejoin_service targets the first peer in the sender's partition.
+            expected.insert(0, super::Peer {
+                service_only: true,
+                node: reg.reservation.spec.node,
+                boot: ProposalId::new(req.id)?,
+                process: reg.process,
+                epoch: cut.revision() + 1,
+                generation: std::num::NonZeroU64::MIN,
+            });
+            listeners.insert(0, (
+                super::FleetDiscoveryListener::for_registration(catalog, req, reg, tls)?,
+                socket,
+            ));
+        }
         let cluster = &mut cluster;
         let fixture = &cluster.fixtures[0];
         let catalog = fixture.catalog.clone();
@@ -390,6 +416,20 @@ async fn boot(
                             );
                             crate::asyncrt::sleep(Duration::from_millis(50)).await;
                         }
+                        if let Some(node) = registered {
+                            let catalog = &cluster.fixtures[0].catalog;
+                            let live = catalog.resolve_service(node, TIMEOUT).await?
+                                .context("live registration")?;
+                            ensure!(live.boot == expected[0].boot);
+                            ensure!(live.process == expected[0].process);
+                            let cut = catalog.read(TIMEOUT).await?;
+                            ensure!(cut.discovery_service_count() as u128 == services);
+                            ensure!(matches!(
+                                catalog.authorize_host(&cut, node, TIMEOUT).await,
+                                Err(FleetCatalogError::Conflict)
+                            ));
+                            eprintln!("verified {services} service-only publications outside the managed roster");
+                        }
                         Box::pin(exercise(
                             cluster, rx, monitors, &ca, fallback, challenge, &expected,
                         ))
@@ -404,6 +444,13 @@ async fn boot(
                 },
             ))
             .await??;
+        if let Some(node) = registered {
+            let cut = catalog.read(TIMEOUT).await?;
+            ensure!(cut.discovery_service_count() as u128 == services - 1);
+            ensure!(catalog.resolve_service(node, TIMEOUT).await?.is_none());
+            ensure!(catalog.node_reservation(&cut, node, TIMEOUT).await?.is_some());
+            eprintln!("verified listener withdrew its renewed boot and retained its reservation");
+        }
         if !fallback {
             Box::pin(replace_after_removal(&catalog, &auth, previous, spec)).await?;
         }

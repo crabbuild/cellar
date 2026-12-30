@@ -12,6 +12,7 @@ mod capacity;
 mod deadline;
 mod discovery_index;
 mod discovery_services;
+mod service_lifecycle;
 pub(crate) use discovery_services::{Binding as ServiceBinding, ServicePartition};
 pub use discovery_services::{FleetServiceEndpoint, FleetServiceRegistration};
 mod disruption;

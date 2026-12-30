@@ -2,6 +2,8 @@
 //! This qualifies the catalog adapter, not the future fleet operating envelope.
 #[path = "support/raft_catalog_fault.rs"]
 pub mod fault;
+#[path = "support/raft_service_registration.rs"]
+mod service_registration;
 
 use anyhow::{ensure, Result};
 use cellule::bucket::{Bucket, StorageBackend};

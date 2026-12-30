@@ -25,6 +25,15 @@ class DiscoveryScaleTests(unittest.TestCase):
                 scale.verify(output, cases)
 
     def test_ignored_suites_and_live_listeners_are_separate(self):
+        self.assertEqual({case for case in scale.PARTITION_POLICY if case.startswith("service_registration::")}, {
+            "service_registration::lost_publication_and_withdrawal_replies_preserve_one_boot",
+            "service_registration::shutdown_during_publication_reconciles_before_releasing",
+            "service_registration::concurrent_replacement_survives_late_withdrawal",
+            "service_registration::a_fresh_listener_cannot_take_over_a_journaled_boot",
+            "service_registration::revocation_stops_the_owner_and_retires_its_binding",
+            "service_registration::unavailable_catalog_reports_unconfirmed_withdrawal",
+            "service_registration::invalid_startup_never_publishes_a_binding",
+        })
         for mode in ("targeted", "active"):
             self.assertIn(f"bootstrap::lifecycle::recovery::foca_{mode}_repair_preserves_writes_through_voter_replacement",
                           scale.MANAGED)

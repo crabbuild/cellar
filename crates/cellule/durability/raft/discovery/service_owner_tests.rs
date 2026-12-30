@@ -66,7 +66,7 @@ async fn setup(domain: &ExecutionDomain, count: u16) -> Result<(FleetCatalog, Fl
     Ok((catalog, cut))
 }
 
-fn request(cut: &FleetSnapshot, n: u128) -> FleetRequestIdentity {
+pub(super) fn request(cut: &FleetSnapshot, n: u128) -> FleetRequestIdentity {
     FleetRequestIdentity {
         id: n.to_be_bytes(),
         operation: (n + 500_000).to_be_bytes(),
@@ -87,19 +87,18 @@ fn spec(n: u128) -> FleetNodeSpec {
     }
 }
 
-pub(super) async fn publish(
+pub(super) async fn reserve(
     catalog: &FleetCatalog,
     cut: &mut FleetSnapshot,
     n: u128,
-    tls: &RaftFocaOptions,
-) -> Result<(FleetServiceRegistration, ProposalId)> {
+) -> Result<FleetServiceRegistration> {
     let spec = spec(n);
     let reserve = request(cut, n);
     *cut = catalog
         .reserve_node(cut, &reserve, &spec, TIMEOUT)
         .await?
         .snapshot;
-    let registration = FleetServiceRegistration {
+    Ok(FleetServiceRegistration {
         reservation: FleetNodeReservation {
             id: reserve.id,
             spec,
@@ -107,7 +106,16 @@ pub(super) async fn publish(
         process: ProcessGeneration::new(n.to_be_bytes())?,
         address: ([127, 0, 0, 1], (n + 2000) as u16).into(),
         replaces: None,
-    };
+    })
+}
+
+pub(super) async fn publish(
+    catalog: &FleetCatalog,
+    cut: &mut FleetSnapshot,
+    n: u128,
+    tls: &RaftFocaOptions,
+) -> Result<(FleetServiceRegistration, ProposalId)> {
+    let registration = reserve(catalog, cut, n).await?;
     // Use a distinct request space from the managed fixture's retirement
     // probes (71,000..71,002) even in the full mixed-role run.
     let req = request(cut, (1 << 64) + n);

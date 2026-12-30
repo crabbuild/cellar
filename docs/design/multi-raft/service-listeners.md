@@ -12,7 +12,7 @@ hosts appear in the storage trust roster or qualify for recovery probes.
 Ordinary lease-based fleets still use their existing directory.
 
 ```text
-provisioner → reservation → service publication → local Foca listener
+provisioner → reservation → bind and publish → local Foca listener
                                    │                    │
                                    ↓                    ↓
                       targeted lookup by node ID ← refresh hint
@@ -38,20 +38,26 @@ let registration = FleetServiceRegistration {
     address: application_address,
     replaces: None,
 };
-let node = registration.reservation.spec.node;
-let commit = catalog.publish_discovery_service(
-    &cut, &request, &registration, &options, timeout,
-).await?;
-let boot = ProposalId::new(request.id)?;
-let owner = FleetDiscoveryListener::new(&catalog, node, boot, process, options)?;
+let owner = FleetDiscoveryListener::for_registration(
+    &catalog, request, registration, options,
+)?;
 owner.run_bound(socket, stop).await?;
 ```
 
-Supply a fresh request against the reservation cut. Keep the socket bound
-until the listener takes ownership. Alternatively, `run(stop)` binds the
-configured port after reading the publication. The listener runs in the
-catalog execution domain. Signal the watch channel and await its return
-before releasing resources. The application owns shutdown of its service.
+1. Persist a unique request and its exact payload for this process. Use the
+   current catalog revision. The request ID becomes the boot ID.
+2. Keep the socket bound until startup, or use `run(stop)` to bind the
+   configured port. Both paths check the socket before publication.
+   A fresh invocation rejects a stale revision, even on a journal hit.
+3. Signal the watch channel and await the result before closing the
+   execution domain. The [listener lifecycle](../../../crates/cellule/durability/raft/fleet_catalog/service_lifecycle.rs)
+   allows eight seconds each for publication and withdrawal. After a
+   confirmed publication, stop or failure triggers withdrawal of that
+   exact boot. A replacement survives.
+
+For an externally managed binding, call `publish_discovery_service`
+and attach with `FleetDiscoveryListener::new`. The provisioner then
+owns withdrawal. Dropping a running future skips cleanup in either mode.
 
 Startup rechecks an expired catalog read after certificate verification.
 Only a fresh cut with the identical service binding can open traffic.
@@ -80,7 +86,8 @@ the binding in place. There is no service lease or automatic expiry.
 
 | Event | Required action |
 | --- | --- |
-| Lost response | Retry the original ID and payload. Read current authority before starting the listener |
+| Unconfirmed publication | Reconcile through `publish_discovery_service` with the original ID and payload. Check the current boot before attaching or replacing |
+| Unconfirmed withdrawal or crash | Read the current binding. Retry withdrawal only for your boot. A revoked binding can still be withdrawn by its known boot ID |
 | Restart, changed address or new certificate | Set `replaces` to the current boot ID. Publish under a fresh request with a new leaf. The old listener stops on its next verified refresh |
 | Defunct owner or stale trust | Check the renewal reason, current binding and credentials. Let the listener rejoin. If it exits, publish a replacement before restarting |
 | Compromised credential | Revoke the discovery fingerprint. Replace or withdraw the binding by its known boot ID |

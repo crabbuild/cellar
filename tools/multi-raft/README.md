@@ -122,9 +122,9 @@ The runner covers these scenarios.
   identities. These are local index tests, without sockets or fleet admission.
 - Race two provisioners, reconcile retries and test stale cancellation,
   first-boot engine conflicts and promotion into a live TLS discovery pair.
-- Test service-only TLS replacement, revocation, targeted lookup and withdrawal.
-  Run two managed RF3 groups alongside 24 service listeners. Require the
-  failure detector to inspect only managed hosts.
+- Exercise automatic service registration, lost replies, revocation, targeted
+  lookup, replacement and shutdown. Run two RF3 groups with 24 services.
+  Require the failure detector to inspect only managed hosts.
 - Verify the catalog pin and compute assignments for 50,000 proposed IDs.
   Run 16 live owners across three partitions. Reject an authenticated
   cross-partition announcement and verify cross-partition Raft repair.
@@ -162,9 +162,9 @@ Live trials run last to avoid exhausting ports.
 
 ### Mixed fleets on loopback
 
-The final trial combines 1,024 services with 16 managed registrations,
-forces a service rejoin and repairs two groups. Check every local generation
-against the catalog and confirmed renewals. Use `--loopback` to also run
+The final trial combines 1,023 prepublished services and 16 managed owners.
+One more service registers live, rejoins and withdraws after two RF3 repairs.
+Verify every local generation and renewal. Use `--loopback` to also run
 both catalog stress trials and 2,049 listeners without storage groups.
 
 Use `--extended-loopback` on a dedicated host for 10,000 service listeners
