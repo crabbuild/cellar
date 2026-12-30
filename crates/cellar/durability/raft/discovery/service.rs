@@ -34,6 +34,10 @@ const MAX_TIMERS: usize = 8192;
 const MAX_HINTS: usize = 256;
 const MAX_SENDS: usize = 4;
 
+// Leave half the dial slots for probes, replies and direct announcements.
+// A single gossip tick must fit even when the event loop drains it at once.
+const OPTIONAL_DIALS: usize = MAX_SENDS / 2;
+
 // A roster change can invalidate a TLS handshake. Cancel just those sends,
 // preserving unrelated in-flight probes and replies. Slot identity matters
 // when several simultaneous frames are going to the same destination.
@@ -151,11 +155,19 @@ pub(super) fn sample_connected(total: usize, active: usize, turn: &mut u8) -> bo
     *turn != 0
 }
 
-pub(super) fn changed_deadline(now: u64, due: u64, total: usize, rng: &mut impl Rng) -> u64 {
+pub(super) fn changed_deadline(
+    now: u64,
+    due: u64,
+    total: usize,
+    shedding: bool,
+    rng: &mut impl Rng,
+) -> u64 {
     // A stream of signed successors must not compress the cold retry
     // interval. An already-due ordinary attempt must never be postponed.
     let spread = (total as u64).saturating_mul(30).clamp(1000, 30_000);
-    let wait = if total > 64 {
+    let wait = if shedding {
+        rng.gen_range(5000..=spread.max(8000))
+    } else if total > 64 {
         rng.gen_range(2100..=spread.max(3100))
     } else {
         rng.gen_range(0..=spread)
@@ -287,11 +299,11 @@ pub(super) fn discovery_config(
         max_packet_size: tls::MAX_PACKET.try_into()?,
         periodic_gossip: Some(PeriodicParams {
             frequency: Duration::from_millis(match (large, shedding) {
-                (true, true) => 4000,
+                (_, true) => 4000,
                 (true, false) => 1000,
-                (false, _) => 500,
+                (false, false) => 500,
             }),
-            num_members: (if large { 1usize } else { 3usize }).try_into()?,
+            num_members: (if large || shedding { 1 } else { OPTIONAL_DIALS }).try_into()?,
         }),
         ..Config::simple()
     })
@@ -492,14 +504,19 @@ impl Service {
                     if !obsolete.is_empty() {
                         owner.apply_many(obsolete.into_iter(), false, &mut rt)?;
                     }
-                    announce = changed_deadline(now, announce, destinations.len(), &mut schedule);
+                    announce = changed_deadline(
+                        now,
+                        announce,
+                        destinations.len(),
+                        shedding,
+                        &mut schedule,
+                    );
                     roster_cut = cut;
                 }
             }
             anyhow::ensure!(now.saturating_sub(checked) < 5000, Renewal::TrustExpired);
             let next_large = destinations.len() > 64;
-            let next_shedding =
-                next_large && pressure.shedding(now, checked, timers.peek().map(|t| t.0 .0));
+            let next_shedding = pressure.shedding(now, checked, timers.peek().map(|t| t.0 .0));
             if (large, shedding) != (next_large, next_shedding) {
                 large = next_large;
                 shedding = next_shedding;
@@ -629,12 +646,13 @@ impl Service {
             for ((target, packet), sample) in regular.chain(extra) {
                 let bytes = packet.len() as u64 + 66;
                 let optional = sample || super::codec::is_dissemination(&packet);
-                if outgoing.len() >= MAX_SENDS
-                    || optional && (outgoing.len() >= 2 || tokens < bytes + 2 * 8192)
+                let full = outgoing.len() >= if optional { OPTIONAL_DIALS } else { MAX_SENDS };
+                if full
+                    || optional && tokens < bytes + 2 * 8192
                     || bytes > tokens
                     || roster.lookup(target.node) != Some(target)
                 {
-                    if large && (outgoing.len() >= MAX_SENDS || optional && outgoing.len() >= 2) {
+                    if full {
                         pressure.congested(now);
                     }
                     self.monitor.dropped();
