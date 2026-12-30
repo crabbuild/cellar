@@ -324,8 +324,8 @@ The serialized format stays independent of host mappings.
 - For 2–16 vCPUs, try `Image::compile_cached_compact(&kernel, &cache, cpus)`
   with a private absolute cache path. This experimental [profile](unkernel/wasm/compact.rs)
   shares one 64 KiB dispatch page per VM across separate task Stores.
-  It excludes guest JIT blocks.
-- Compact boots set `rcutree.jiffies_till_first_fqs=0` to reduce checkpoint
+  For one vCPU, `Image::compile_cached_compact_compute(&kernel, &cache)` uses the same dispatch and scans live pages on capture. Both exclude guest JIT blocks.
+- Compact SMP boots set `rcutree.jiffies_till_first_fqs=0` to reduce checkpoint
   waits after a command. Restores preserve guest settings and rebuild the
   dispatch page from the verified kernel.
 - Same-account saves reuse charged pages and record explicit clears. Changing

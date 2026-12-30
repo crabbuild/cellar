@@ -28,12 +28,11 @@ def main():
     binary = args.cellar.resolve(strict=True)
     with tempfile.TemporaryDirectory(dir=args.scratch.resolve(strict=True)) as tmp:
         root = Path(tmp)
+        profiles = ("portable", "serial", "compute", "compact-compute", "parallel",
+                    "cached-jit", "cached-jit-chained")
         reports = [measure(binary, kernel, root, profile, args.rounds, hit)
-                   for profile, hit in [("portable", False), ("serial", False),
-                                        ("compute", False), ("parallel", False), ("cached-jit", False),
-                                        ("cached-jit-chained", False), ("cached-jit-chained", True),
-                                        ("cached-jit", True), ("parallel", True), ("compute", True),
-                                        ("serial", True), ("portable", True)]]
+                   for hit in (False, True)
+                   for profile in (reversed(profiles) if hit else profiles)]
     print(json.dumps(dict(host=platform.platform(), cpus=1, memory_mib=256,
                           kernel_sha256=digest(kernel), binary_sha256=digest(binary),
                           metrics=METRICS, runs=reports), indent=2))

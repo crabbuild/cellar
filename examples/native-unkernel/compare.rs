@@ -30,6 +30,7 @@ struct Comparison {
     adapter: Adapter,
     rounds: usize,
     mode: TransferMode,
+    matched: bool,
     transfer_bytes: usize,
     progress: Arc<Mutex<(usize, &'static str)>>,
 }
@@ -137,6 +138,26 @@ impl Cell for Comparison {
             };
             let call = async |op, input| session.execute(&ctx, op, input, &limits).await;
             call(Operation::Start, json!({"options":{}})).await?;
+            let mut report = json!({});
+            if self.matched {
+                progress(0, "verify Alpine guest");
+                let probe =
+                    "uname -r && cat /etc/alpine-release && id -u && sha256sum /bin/busybox";
+                let result = call(
+                    Operation::ExecOutput,
+                    json!({
+                        "options":{"cmd":["sh","-ec",probe]}, "max_bytes":512
+                    }),
+                )
+                .await?;
+                ensure!(
+                    result["exit_code"] == 0 && result["stderr"] == "",
+                    "Alpine probe failed: {result}"
+                );
+                report["guest"] = json!(String::from_utf8(
+                    STANDARD.decode(result["stdout"].as_str().context("missing Alpine probe")?)?
+                )?);
+            }
             let command = json!({"options":{"cmd":["uname","-s"]},"max_bytes":64});
             let arithmetic = json!({
                 "options":{"cmd":["sh","-ec","i=0; while [ $i -lt 1000 ]; do i=$((i+1)); done; echo $i"]},
@@ -313,7 +334,8 @@ impl Cell for Comparison {
             ensure!(
                 self.runtime.active_guests() == 0 && self.runtime.retained_template_bytes() == 0
             );
-            let mut report = json!({"samples":samples, "publications":publications});
+            report["samples"] = json!(samples);
+            report["publications"] = json!(publications);
             if !activity.is_empty() {
                 report["jit_activity"] = json!(activity);
             }
@@ -325,12 +347,18 @@ impl Cell for Comparison {
 #[allow(clippy::disallowed_methods)] // CLI setup before starting the host.
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let kernel = std::fs::read(args.next().context("kernel")?)?;
+    let input = PathBuf::from(args.next().context("kernel")?);
     let directory = PathBuf::from(args.next().context("scratch")?);
     let rounds: usize = args.next().context("rounds")?.parse()?;
     let cpus = args.next().context("cpus")?.parse()?;
     ensure!((1..=100).contains(&rounds));
     let profile = args.next();
+    let matched = profile.as_deref() == Some("matched");
+    let kernel = std::fs::read(if matched {
+        input.join("smp.wasm")
+    } else {
+        input.clone()
+    })?;
     let cache = match &profile {
         None => directory.join("cache"),
         Some(_) => PathBuf::from(args.next().context("private compiler cache")?),
@@ -357,7 +385,9 @@ fn main() -> Result<()> {
         Some("kwshm") if cpus == 1 => {
             Image::compile_cached(&kernel, &cache)?.with_shared_files()?
         }
-        Some("compute" | "native") if cpus == 1 => Image::compile_cached_compute(&kernel, &cache)?,
+        Some("compute" | "native" | "matched") if cpus == 1 => {
+            Image::compile_cached_compute(&kernel, &cache)?
+        }
         Some("jit") if cpus == 1 => Image::compile_jit(&kernel, 256)?,
         Some("jit-chained") if cpus == 1 => {
             Image::compile_jit(&kernel, 256)?.with_jit_chaining()?
@@ -371,16 +401,29 @@ fn main() -> Result<()> {
             Image::compile_cached_parallel(&kernel, &cache, cpus, COMPILER_THREADS)?
         }
         Some("compact") => Image::compile_cached_compact(&kernel, &cache, cpus)?,
+        Some("compact-compute") if cpus == 1 => {
+            Image::compile_cached_compact_compute(&kernel, &cache)?
+        }
         None | Some("portable") => Image::compile_cached_with_cpus(&kernel, &cache, cpus)?,
         _ => anyhow::bail!("unknown compiler profile"),
     };
     let compile_us = start.elapsed().as_micros();
     drop(kernel);
+    let image = if matched {
+        // Use set R's Alpine image with the pinned upstream kernel. Keep
+        // the ordinary runtime's distro and kernel checks unchanged.
+        image.with_rootfs(
+            std::fs::read(input.join("alpine.erofs"))?,
+            "ec3c3a141b4b0be202b526b9217a7bc2c9cedce99a7ee0764b6913629375ab3c",
+        )?
+    } else {
+        image
+    };
     let cache_hit = image.cache_hit();
     let rewrite_hit = image.rewrite_cache_hit();
     let image = Arc::new(image);
     let mode = match profile.as_deref() {
-        Some("native") => TransferMode::Native,
+        Some("native" | "matched") => TransferMode::Native,
         Some("kwshm") => TransferMode::Shared,
         _ => TransferMode::Adapter,
     };
@@ -403,6 +446,7 @@ fn main() -> Result<()> {
                     adapter: Adapter::new(runtime.clone()),
                     rounds,
                     mode,
+                    matched,
                     transfer_bytes,
                     progress: current.clone(),
                 })

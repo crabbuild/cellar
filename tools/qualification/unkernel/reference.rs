@@ -3,7 +3,7 @@
 //! Built only in the independent, pinned WasmKernel checkout by compare.py.
 use serde_json::json;
 use std::{error::Error, path::PathBuf, time::Instant};
-use wasmkernel_sandbox::{Config, Exit, KernelSet, Kernels, Limits, Sandbox, Sandboxes, Who};
+use wasmkernel_sandbox::{Cmd, Config, Exit, KernelSet, Kernels, Limits, Sandbox, Sandboxes, Who};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -97,12 +97,13 @@ fn payload(size: usize, round: usize) -> Vec<u8> {
 
 const WORKLOADS: [&str; 3] = ["head -c 65536 /dev/zero >/tmp/bench && [ \"$(wc -c </tmp/bench)\" -eq 65536 ] && echo ok", "sha256sum /tmp/bench | grep -q ^de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc31 && echo ok", "gzip -c /tmp/bench >/tmp/bench.gz && gzip -dc /tmp/bench.gz >/tmp/unpacked && cmp /tmp/bench /tmp/unpacked && echo ok"];
 
-fn check(machine: &Sandbox, command: &str, expected: &[u8]) -> Result<()> {
-    let result = machine.run(command, Limits::default())?;
-    if result.exit != Exit::Status(0) || result.stdout != expected || !result.stderr.is_empty() {
+fn run(machine: &Sandbox, command: &str, root: bool) -> Result<Vec<u8>> {
+    let cmd = Cmd::new(command);
+    let result = machine.run(if root { cmd.root() } else { cmd }, Limits::default())?;
+    if result.exit != Exit::Status(0) || !result.stderr.is_empty() {
         return Err(format!("failed command {command}: {:?}", result.exit).into());
     }
-    Ok(())
+    Ok(result.stdout)
 }
 
 fn main() -> Result<()> {
@@ -119,12 +120,18 @@ fn main() -> Result<()> {
     if !(1..=1 << 20).contains(&transfer_bytes) {
         return Err("invalid transfer size".into());
     }
-    if let Some(mode) = args.next() {
-        if mode == "kwshm" && args.next().is_none() && cpus == 1 && (1..=100).contains(&rounds) {
-            return shared_files(set, directory.join("cache"), rounds, transfer_bytes);
-        }
+    let mode = args.next();
+    if args.next().is_some() || !(1..=100).contains(&rounds) {
         return Err("invalid transfer size or extra arguments".into());
     }
+    let matched = match mode.as_deref() {
+        Some("kwshm") if cpus == 1 => {
+            return shared_files(set, directory.join("cache"), rounds, transfer_bytes);
+        }
+        Some("matched") if cpus == 1 => true,
+        None => false,
+        _ => return Err("invalid comparison mode".into()),
+    };
     let runtime = Sandboxes::new(Config {
         kernels: Kernels::Set(KernelSet::from_dir(&set)?),
         memory_mib: 256,
@@ -135,6 +142,20 @@ fn main() -> Result<()> {
         ..Default::default()
     })?;
     let session = runtime.open("session")?;
+    // The product comparison keeps WasmKernel's default user. In the
+    // matched pair, run as guest root on both hosts and prove which
+    // kernel and userspace actually booted before starting any timers.
+    let mut report = json!({"transfer_bytes": transfer_bytes});
+    if matched {
+        let probe = "uname -r && cat /etc/alpine-release && id -u && sha256sum /bin/busybox";
+        report["guest"] = json!(String::from_utf8(run(&session, probe, true)?)?);
+    }
+    let check = |machine: &Sandbox, command: &str, expected: &[u8]| -> Result<()> {
+        if run(machine, command, matched)? != expected {
+            return Err(format!("wrong output from {command}").into());
+        }
+        Ok(())
+    };
     let mut timings = Vec::new();
     for round in 1..=rounds {
         let start = Instant::now();
@@ -208,9 +229,7 @@ fn main() -> Result<()> {
     }
     parent.close()?;
     runtime.shutdown();
-    println!(
-        "{}",
-        json!({"transfer_bytes": transfer_bytes, "samples": samples})
-    );
+    report["samples"] = json!(samples);
+    println!("{report}");
     Ok(())
 }

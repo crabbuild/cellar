@@ -426,17 +426,17 @@ RSS includes runtime overhead and allocator retention after template invalidatio
 Samples depend on host pressure and do not establish a peak or guest RAM limit.
 
 Latencies use nearest-rank percentiles in microseconds. Throughput counts completed commands over timed batches.
-Compare the first batch with later requests to decide where to compile the image.
 
-The [paired harness](../../tools/qualification/unkernel/compare.py) uses fresh caches and reverses process order. Ratios below one in `relative_to_wasmkernel` favor Cellar.
+The [paired harness](../../tools/qualification/unkernel/compare.py) uses fresh caches and reverses process order. Ratios below one in `relative_to_wasmkernel` favor Cellar. Peak RSS and CPU include startup. Compare through save to include lazy restoration.
 
-At one vCPU, `--extended` adds native transfers, parallel compilation and translation (`jit` and `jit-chained`, 256 blocks per VM). Each `jit_activity` row lists installed blocks, reused blocks and compilation nanoseconds per operation. The summary combines both passes.
+At one vCPU, `--extended` adds native transfers, parallel compilation, static dispatch (`compact_compute`) and translation (`jit` and `jit-chained`, 256 blocks per VM). Each `jit_activity` row lists installed blocks, reused blocks and compilation nanoseconds per operation. The summary combines both passes.
 
 `repeatability` requires 20+ samples per pass, faster p50 and p95 on every workload in both orders and no increase in peak RSS, CPU or wall time.
 
 ```sh
 cargo build --release --locked -j1 -p cellar-container --features unkernel-wasmtime --example unkernel-compare
 python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellar-comparison" --rounds 20 --extended
+python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellar-comparison" --rounds 20 --matched-alpine
 python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellar-comparison" --rounds 20 --native-transfer-bytes 1048576
 python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellar-comparison" --rounds 20 --shared-file-bytes 1048576
 python3 tools/qualification/unkernel/codegen.py --scratch "$HOME/Workspace/cellar-comparison" --rounds 20
@@ -446,5 +446,5 @@ The [compiler comparison](../../tools/qualification/unkernel/codegen.py) restart
 
 Each round verifies a distinct 65,553-byte transfer by default. `--native-transfer-bytes` compares only native I/O and WasmKernel at 1–1,048,576 bytes on one vCPU. `file_us` measures a separate 64 KiB guest write and length check.
 
-The main comparison uses different kernels with 256 MiB and one CPU by default. Compare through save to include lazy restoration. Peak RSS and CPU time include startup.
-The separate kwshm test uses the same base kernel. Both hosts reopen, copy, check and close each time. File creation and one warmup round are outside the latency samples.
+- The default uses different kernels. `--matched-alpine` uses the upstream kernel and set R Alpine on both hosts (one CPU, 256 MiB, guest root). Each checks the Linux release, Alpine version, UID and BusyBox digest. JIT and shell behavior remain host-specific.
+- The separate kwshm test uses the same base kernel. Both hosts reopen, copy, check and close each time. File creation and one warmup round are outside the latency samples.

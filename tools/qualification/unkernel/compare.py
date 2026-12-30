@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import shutil
 import statistics
 import subprocess
 import sys
@@ -33,6 +34,10 @@ SHARED_METRICS = ("write_us", "read_us")
 JIT_OPERATIONS = ("uname", "shell", "file", "sha256", "gzip", "upload", "download")
 JIT_COUNTERS = ("installed", "rebound", "compile_ns")
 BASE_KERNEL = "462be42ae29e3b0797dbb49fd55bf1a092d8b7f31c4dcd781c42038edd52d61b"
+# Verify the booted filesystem and effective UID independently of the input
+# digests. Neither falling back to the initramfs nor changing user is valid.
+ALPINE_PROBE = ("7.3.8+\n3.24.4\n0\n"
+                "97d52efa149563c8d886e3670e2496d4140d3c54138017afd3a105e0397fae2e  /bin/busybox\n")
 
 
 def digest(path):
@@ -71,17 +76,35 @@ def reference(root):
     return root / "target/release/examples/cellar_reference", fixture
 
 
+def matched_fixture(kernel, fixture, target):
+    """Build a private kernel set without modifying either host's release inputs."""
+    target.mkdir(mode=0o700)
+    manifest = []
+    for name, source, expected in (("smp.wasm", kernel, BASE_KERNEL),
+                                   ("alpine.erofs", fixture / "alpine.erofs", DIGESTS["alpine.erofs"])):
+        shutil.copyfile(source, target / name)
+        if digest(target / name) != expected:
+            raise ValueError(f"unexpected matched {name} digest")
+        manifest.append(f"{expected}  {name}\n")
+    (target / "SHA256SUMS").write_text("".join(manifest), encoding="ascii")
+    return target
+
+
 def measure(binary, kernel, directory, rounds, cpus, profile=None, *, cache=None, hit=False,
-            transfer_bytes=DEFAULT_TRANSFER_BYTES):
+            transfer_bytes=DEFAULT_TRANSFER_BYTES, matched=False):
     directory.mkdir()
     args = [binary, kernel, directory, str(rounds), str(cpus)]
     if profile:
         args += [profile, cache or directory / "cache"]
+    elif matched:
+        args += [str(DEFAULT_TRANSFER_BYTES), "matched"]
     if transfer_bytes != DEFAULT_TRANSFER_BYTES:
         if profile not in (None, "native"):
             raise ValueError("custom payload requires the native pair")
         args.append(str(transfer_bytes))
     data = execute(directory, args)
+    if matched and data.get("guest") != ALPINE_PROBE:
+        raise ValueError("unexpected kernel, Alpine release, UID or BusyBox digest")
     return validate(data, rounds, profile, hit, transfer_bytes)
 
 
@@ -218,7 +241,8 @@ def profiles(cpus, extended=False):
     if cpus == 1:
         order["compute"] = "compute"
         if extended:
-            order.update(native="native", jit="jit", chained="jit-chained", parallel="parallel")
+            order.update(native="native", jit="jit", chained="jit-chained", parallel="parallel",
+                         compact_compute="compact-compute")
     elif extended:
         raise ValueError("native file and JIT comparisons require one vCPU")
     else:
@@ -227,8 +251,14 @@ def profiles(cpus, extended=False):
 
 
 def paired(cellar, kernel, reference_host, scratch, rounds, cpus, partial=None, *, extended=False,
-           native_transfer_bytes=None):
-    if native_transfer_bytes is not None:
+           native_transfer_bytes=None, matched=False):
+    if matched:
+        if cpus != 1 or extended or native_transfer_bytes is not None:
+            raise ValueError("matched Alpine requires the dedicated one-vCPU pair")
+        kernel = matched_fixture(kernel, reference_host[1], scratch / "matched")
+        reference_host = reference_host[0], kernel
+        order = {"matched": "matched", "wasmkernel": None}
+    elif native_transfer_bytes is not None:
         if (type(native_transfer_bytes) is not int or not 1 <= native_transfer_bytes <= 1 << 20
                 or cpus != 1 or extended):
             raise ValueError("native pair requires one vCPU and 1–1048576 bytes")
@@ -241,7 +271,7 @@ def paired(cellar, kernel, reference_host, scratch, rounds, cpus, partial=None, 
         binary, image = reference_host if name == "wasmkernel" else (cellar, kernel)
         try:
             runs[name].append(measure(binary, image, scratch / str(i), rounds, cpus, order[name],
-                                      transfer_bytes=transfer_bytes))
+                                      transfer_bytes=transfer_bytes, matched=matched))
         except (OSError, ValueError, subprocess.CalledProcessError) as exc:
             # A partial run has no ratios. Preserve successful processes for
             # diagnosis without passing them to the comparison or its gates.
@@ -352,11 +382,15 @@ def main():
     choice = parser.add_mutually_exclusive_group()
     choice.add_argument("--extended", action="store_true",
                         help="include native file operations and guest JIT as separate one-vCPU profiles")
+    choice.add_argument("--matched-alpine", action="store_true",
+                        help="boot both one-vCPU hosts with the same kernel, Alpine root and guest UID")
     choice.add_argument("--native-transfer-bytes", type=int,
                         help="compare the native file API and WasmKernel on a single vCPU, up to 1 MiB")
     choice.add_argument("--shared-file-bytes", type=int,
                         help="compare named kwshm transfers on one vCPU, up to 1 MiB")
     args = parser.parse_args()
+    if args.matched_alpine and args.cpus != 1:
+        parser.error("--matched-alpine requires one vCPU")
     if args.shared_file_bytes is not None and (
             args.cpus != 1 or not 1 <= args.shared_file_bytes <= 1 << 20 or args.partial):
         parser.error("--shared-file-bytes requires one vCPU, 1–1048576 bytes and no partial report")
@@ -374,15 +408,20 @@ def main():
                                           args.shared_file_bytes), indent=2))
             return
         runs = paired(cellar, kernel, host, Path(tmp), args.rounds, args.cpus, args.partial,
-                      extended=args.extended, native_transfer_bytes=args.native_transfer_bytes)
+                      extended=args.extended, native_transfer_bytes=args.native_transfer_bytes,
+                      matched=args.matched_alpine)
     cellar_digest = digest(cellar)
     binaries = {name: cellar_digest for name in runs}
     binaries["wasmkernel"] = digest(host[0])
     summary = {name: summarize(data) for name, data in runs.items()}
     ratios = (compare_profiles(summary["cellar"], summary["optimized"])
-              if args.native_transfer_bytes is None else None)
+              if "optimized" in summary else None)
+    inputs = dict(reference_set=SET)
+    if args.matched_alpine:
+        inputs = dict(rootfs_set=SET, rootfs_sha256=DIGESTS["alpine.erofs"], guest_uid=0,
+                      order=["matched", "wasmkernel", "wasmkernel", "matched"])
     print(json.dumps(dict(host=platform.platform(), cpus=args.cpus, memory_mib=256,
-                          reference=REVISION, reference_set=SET, kernel_sha256=digest(kernel),
+                          reference=REVISION, kernel_sha256=digest(kernel), **inputs,
                           transfer_bytes=args.native_transfer_bytes or DEFAULT_TRANSFER_BYTES,
                           binaries=binaries,
                           metrics=METRICS, runs=runs,

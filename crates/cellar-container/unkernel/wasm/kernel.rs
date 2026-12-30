@@ -31,11 +31,18 @@ enum Profile {
     Portable,
     Serial,
     Compact,
+    CompactCompute,
     Compute,
     #[cfg(feature = "unkernel-hvf")]
     Hardware,
     #[cfg(feature = "unkernel-kvm")]
     KvmLoops,
+}
+
+impl Profile {
+    fn full_scan(self) -> bool {
+        matches!(self, Self::Compute | Self::CompactCompute)
+    }
 }
 
 /// A compile-once, shareable unkernel image. Each boot allocates private RAM.
@@ -146,6 +153,17 @@ impl Image {
     /// the same reduced debug metadata as [`Self::compile_cached_serial`].
     pub fn compile_cached_compute(bytes: &[u8], directory: &std::path::Path) -> Result<Self> {
         Self::load(bytes, Some(directory), 1, Profile::Compute)
+    }
+
+    /// Experimental single-CPU compute profile with static kernel dispatch.
+    /// Avoid a function table per Linux task by sharing one immutable lookup
+    /// page within each VM. Guest block JIT is unavailable. Checkpoints scan
+    /// RAM as in [compute](Self::compile_cached_compute). Use a private cache.
+    pub fn compile_cached_compact_compute(
+        bytes: &[u8],
+        directory: &std::path::Path,
+    ) -> Result<Self> {
+        Self::load(bytes, Some(directory), 1, Profile::CompactCompute)
     }
 
     /// Optimize the kernel using 2–16 temporary compiler threads at host setup.
@@ -378,7 +396,11 @@ impl Image {
     ) -> Result<Self> {
         let hardware = !matches!(
             profile,
-            Profile::Portable | Profile::Serial | Profile::Compact | Profile::Compute
+            Profile::Portable
+                | Profile::Serial
+                | Profile::Compact
+                | Profile::Compute
+                | Profile::CompactCompute
         );
 
         const SET_R: &str = "ffa97f46e8530b18dd949fd2c2df3ae2519d7ed8e3f4673e2ed754f82998db6c";
@@ -396,7 +418,7 @@ impl Image {
         }
         // Limit full scans to the single-CPU profile. Tracked SMP guests
         // always use exact marks to avoid overlapping multi-byte writes.
-        let compute = profile == Profile::Compute;
+        let compute = profile.full_scan();
         ensure!(!compute || cpus == 1, "compute requires one virtual CPU");
         let paired_flags = profile == Profile::Serial && cpus == 1;
         let shared_init = cpus > 1 || hardware;
@@ -407,7 +429,7 @@ impl Image {
             .wasm_multi_memory(true)
             .wasm_threads(true)
             .epoch_interruption(true);
-        let compact = profile == Profile::Compact;
+        let compact = matches!(profile, Profile::Compact | Profile::CompactCompute);
         if compact || compute {
             config.wasm_tail_call(true);
         }
@@ -436,7 +458,7 @@ impl Image {
             let subtree = match profile {
                 Profile::Portable => "wasmtime",
                 Profile::Serial => "wasmtime-serial",
-                Profile::Compact => "wasmtime-compact",
+                Profile::Compact | Profile::CompactCompute => "wasmtime-compact",
                 Profile::Compute => "wasmtime-compute",
                 #[cfg(feature = "unkernel-hvf")]
                 Profile::Hardware => "wasmtime-hvf",
@@ -480,7 +502,7 @@ impl Image {
                 } else {
                     Some(Marks::Exact)
                 };
-                let module = Self::rewrite(bytes, cpus, marks)?;
+                let module = Self::rewrite(bytes, cpus, marks, compact)?;
                 if compact {
                     super::compact::rewrite(&module)?
                 } else {
@@ -578,7 +600,12 @@ impl Image {
 
     // A cached rewrite already includes the SMP relocations. Only derive
     // the secondary kernel and allocate encoding buffers on a miss.
-    fn rewrite(bytes: &[u8], cpus: u32, marks: Option<super::dirty::Marks>) -> Result<Vec<u8>> {
+    fn rewrite(
+        bytes: &[u8],
+        cpus: u32,
+        marks: Option<super::dirty::Marks>,
+        compact: bool,
+    ) -> Result<Vec<u8>> {
         let shared_init = cpus > 1 || marks.is_none();
         let smp = (cpus > 1)
             .then(|| super::bundle::derive(bytes))
@@ -586,7 +613,9 @@ impl Image {
         let bytes = smp.as_deref().unwrap_or(bytes);
         use super::rewrite::{Bodies, Module as Rewrite};
         let mut module = Rewrite::new();
-        let stubs = (marks == Some(super::dirty::Marks::FullScan))
+        // Guest translation stubs update an indirect table. The static
+        // dispatch rewrite removes that table and checks it is never changed.
+        let stubs = (!compact && marks == Some(super::dirty::Marks::FullScan))
             .then(|| super::jit_stubs::Plan::read(bytes))
             .transpose()?;
         let mut exports = ExportSection::new();
@@ -780,7 +809,7 @@ impl Image {
         if let Some(ranks) = &self.ranks {
             host.ranks = Some(ranks.allocate(&self.engine)?);
         }
-        if self.profile == Profile::Compute {
+        if self.profile.full_scan() {
             host.tracker = super::memory::Tracker::compute();
         } else {
             // Reserve one sentinel byte for a paired mark on the final page.

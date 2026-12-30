@@ -296,3 +296,19 @@ async fn compute_forks_with_one_checkpoint_budget() -> Result<()> {
     let kernel = Image::compile_cached_compute(&std::fs::read(path)?, cache.path())?;
     stages(Arc::new(kernel), &["inc-compute"]).await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned unkernel kernel"]
+async fn compact_compute_forks_with_one_checkpoint_budget() -> Result<()> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/qualification/unkernel/unkernel.wasm");
+    let bytes = std::fs::read(path)?;
+    let cache = tempfile::tempdir()?;
+    let cold = Image::compile_cached_compact_compute(&bytes, cache.path())?;
+    ensure!(!cold.cache_hit() && !cold.rewrite_cache_hit());
+    ensure!(cold.virtual_cpus() == 1 && cold.guest_jit_stats().is_none());
+    drop(cold);
+    let warm = Image::compile_cached_compact_compute(&bytes, cache.path())?;
+    ensure!(warm.cache_hit() && warm.rewrite_cache_hit());
+    stages(Arc::new(warm), &["inc-compute"]).await
+}

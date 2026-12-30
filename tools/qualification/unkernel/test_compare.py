@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from tools.qualification.unkernel import compare
 from tools.qualification.unkernel.compare import (
     BASE_KERNEL, JIT_OPERATIONS, METRICS, paired, relative_to_reference, repeatability, shared_files,
     summarize, validate,
@@ -26,6 +27,57 @@ def publications():
 
 
 class Paired(unittest.TestCase):
+    def test_matched_alpine_pins_both_inputs_and_checks_each_boot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kernel = root / "kernel"
+            disk = root / "alpine.erofs"
+            kernel.write_bytes(b"upstream")
+            disk.write_bytes(b"Alpine")
+            original = root / "SHA256SUMS"
+            original.write_text("production fixture")
+            image_hash = compare.digest(disk)
+            kernel_hash = compare.digest(kernel)
+
+            def run(directory, args):
+                self.assertEqual(args[1], root / "matched")
+                self.assertEqual(args[2:5], [directory, "1", "1"])
+                data = dict(guest=compare.ALPINE_PROBE, transfer_bytes=65553, samples=[[10] * len(METRICS)])
+                if args[0] == "host":
+                    self.assertEqual(args[5:], ["matched", directory / "cache"])
+                    data.update(profile="matched", cache_hit=False, rewrite_hit=False,
+                                compile_us=100, publications=publications())
+                else:
+                    self.assertEqual(args[5:], ["65553", "matched"])
+                return data
+
+            with (patch.object(compare, "BASE_KERNEL", kernel_hash),
+                  patch.dict(compare.DIGESTS, {"alpine.erofs": image_hash}),
+                  patch.object(compare, "execute", side_effect=run) as execute):
+                paired("host", kernel, ("peer", root), root, 1, 1, matched=True)
+                self.assertEqual([c.args[1][0] for c in execute.call_args_list], ["host", "peer", "peer", "host"])
+                self.assertEqual(len({c.args[0] for c in execute.call_args_list}), 4)
+                self.assertEqual(original.read_text(), "production fixture")
+                self.assertEqual((root / "matched/SHA256SUMS").read_text(),
+                                 f"{kernel_hash}  smp.wasm\n{image_hash}  alpine.erofs\n")
+                for path in (kernel, disk):
+                    old = path.read_bytes()
+                    path.write_bytes(b"changed")
+                    with self.assertRaisesRegex(ValueError, "digest"):
+                        compare.matched_fixture(kernel, root, root / ("bad-" + path.name))
+                    path.write_bytes(old)
+
+    def test_matched_alpine_refuses_wrong_uid_or_image_and_mixed_profiles(self):
+        for opts in (dict(cpus=2), dict(cpus=1, extended=True), dict(cpus=1, native_transfer_bytes=1)):
+            with self.assertRaisesRegex(ValueError, "matched Alpine"):
+                paired("host", "kernel", ("peer", "set"), Path("unused"), 1, matched=True, **opts)
+        for profile in ("matched", None):
+            for guest in ("", compare.ALPINE_PROBE.replace("\n0\n", "\n1000\n"), compare.ALPINE_PROBE[:-3]):
+                with (tempfile.TemporaryDirectory() as tmp,
+                      patch.object(compare, "execute", return_value={"guest": guest}),
+                      self.assertRaisesRegex(ValueError, "BusyBox")):
+                    compare.measure("binary", "set", Path(tmp) / "work", 1, 1, profile, matched=True)
+
     def setUp(self):
         self.data = dict(cellar=measurements(4), optimized=measurements(1),
                          compute=measurements(3), wasmkernel=measurements(2))
@@ -117,7 +169,8 @@ class Paired(unittest.TestCase):
 
     def test_extended_comparison_requires_real_guest_compilation(self):
         with patch("tools.qualification.unkernel.compare.measure") as run:
-            expected = ["portable", None, "serial", "compute", "native", "jit", "jit-chained", "parallel"]
+            expected = ["portable", None, "serial", "compute", "native", "jit", "jit-chained", "parallel",
+                        "compact-compute"]
             paired("host", "kernel", ("peer", "set"), Path("test"), 20, 1, extended=True)
             self.assertEqual([c.args[-1] for c in run.call_args_list], expected + expected[::-1])
             with self.assertRaisesRegex(ValueError, "one vCPU"):
