@@ -433,6 +433,7 @@ The [paired harness](../../tools/qualification/unkernel/compare.py) uses fresh c
 `optimized_over_baseline` compares serial with portable. Ratios below one in `relative_to_wasmkernel` favor Cellar.
 
 At one vCPU, `--extended` adds raw file transfers (`native`, one extra boot) and uncached guest translation (`jit`, 256 blocks per VM) alongside full-scan `compute`.
+
 `repeatability` requires 20+ samples per pass, faster p50 and p95 on every workload in both orders and no increase in peak RSS, CPU or wall time.
 
 ```sh
