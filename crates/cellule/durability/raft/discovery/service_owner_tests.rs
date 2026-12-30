@@ -21,7 +21,7 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 
 type Issuer = CertifiedIssuer<'static, KeyPair>;
 
-fn issuer() -> Result<Issuer> {
+pub(super) fn issuer() -> Result<Issuer> {
     let mut params = CertificateParams::new(Vec::<String>::new())?;
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     Ok(CertifiedIssuer::self_signed(params, KeyPair::generate()?)?)
@@ -39,7 +39,10 @@ pub(super) fn options(ca: &Issuer, addr: SocketAddr) -> Result<RaftFocaOptions> 
     )
 }
 
-async fn setup(domain: &ExecutionDomain, count: u16) -> Result<(FleetCatalog, FleetSnapshot)> {
+pub(super) async fn setup(
+    domain: &ExecutionDomain,
+    count: u16,
+) -> Result<(FleetCatalog, FleetSnapshot)> {
     let store = Arc::new(object_store::memory::InMemory::new());
     let bucket = Bucket::from_clients(
         store.clone(),

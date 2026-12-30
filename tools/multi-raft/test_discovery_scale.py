@@ -57,6 +57,8 @@ class DiscoveryScaleTests(unittest.TestCase):
                       scale.MANAGED)
         self.assertIn("raft::catalog::range_directory::inventory::tests::inventory_rejects_unrooted_routes_and_missing_births",
                       scale.LIBRARY)
+        self.assertIn("raft::discovery::listener::tests::renewal_backoff_polls_trust_and_rejects_revocation_before_the_next_write",
+                      scale.LIBRARY)
         self.assertIn("raft::catalog::range_directory::inventory::tests::inventory_walks_8192_groups_on_1000_nodes",
                       scale.INVENTORY)
         self.assertIn("raft::discovery::quorum_tests::live_owners_rotate_repair_and_remove",

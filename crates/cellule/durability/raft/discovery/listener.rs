@@ -400,7 +400,7 @@ impl FleetDiscoveryListener {
                     0
                 };
                 let Some((checked, cut)) = self
-                    .rejoin(&owner.options, &current, cause, not_before, &mut stop)
+                    .rejoin(&owner.options, &tx, cause, not_before, &mut stop)
                     .await?
                 else {
                     return Ok(());
@@ -493,11 +493,12 @@ impl FleetDiscoveryListener {
     async fn rejoin(
         &self,
         options: &RaftFocaOptions,
-        previous: &FleetTrustSnapshot,
+        tx: &watch::Sender<Trust>,
         cause: Renewal,
         not_before: u64,
         stop: &mut watch::Receiver<bool>,
     ) -> anyhow::Result<Option<Trust>> {
+        let previous = tx.borrow().1.clone();
         let generation = previous
             .services
             .entries
@@ -512,20 +513,29 @@ impl FleetDiscoveryListener {
             cause,
             previous.service_count as usize + previous.nodes().len(),
         );
-        let mut delay = rng.gen_range(1000..=spread);
+        let mut attempt_at = asyncrt::mono_ms()
+            .saturating_add(rng.gen_range(1000..=spread))
+            .max(not_before);
         let mut pending: Option<FleetTrustSnapshot> = None;
         let mut confirmed = None;
         loop {
             if *stop.borrow() || stop.has_changed().is_err() {
                 return Ok(None);
             }
-            delay = delay.max(not_before.saturating_sub(asyncrt::mono_ms()));
+            // Stagger the generation write, never the trust poll. Backoff
+            // can outlast the five-second trust window by several minutes.
+            let delay = attempt_at.saturating_sub(asyncrt::mono_ms()).min(POLL_MS);
             asyncrt::select! {
                 _ = stop.changed()=>return Ok(None),
                 _ = asyncrt::sleep(Duration::from_millis(delay))=>(),
             }
-            delay = rng.gen_range(1000..=spread);
-            let (checked, cut) = match self.read(Some(previous)).await {
+            let now = asyncrt::mono_ms();
+            let due = now >= attempt_at;
+            if due {
+                attempt_at = now.saturating_add(rng.gen_range(1000..=spread));
+            }
+            let prior = tx.borrow().1.clone();
+            let (checked, cut) = match self.read(Some(&prior)).await {
                 Ok(next) => next,
                 Err(
                     FleetCatalogError::Overloaded
@@ -547,7 +557,10 @@ impl FleetDiscoveryListener {
                 return Ok(Some((checked, cut)));
             }
             if observed == generation {
-                if cut.disruption_held {
+                // Only a complete read of our unchanged generation can
+                // refresh the monitor while the Foca instance is retired.
+                tx.send_replace((checked, cut.clone()));
+                if !due || cut.disruption_held {
                     continue;
                 }
                 // An intervening commit still carrying the old generation
@@ -555,6 +568,10 @@ impl FleetDiscoveryListener {
                 pending = Some(cut);
             } else {
                 ensure!(observed == successor, "unexpected service generation");
+                ensure!(pending.is_some(), "foreign service successor");
+                if !due {
+                    continue;
+                }
             }
             let request = pending
                 .as_ref()
@@ -572,7 +589,7 @@ impl FleetDiscoveryListener {
             {
                 Ok(at) => {
                     confirmed = Some(at);
-                    delay = 0;
+                    attempt_at = 0;
                 }
                 Err(FleetCatalogError::Conflict) if observed == generation => (),
                 Err(
@@ -583,5 +600,68 @@ impl FleetDiscoveryListener {
                 Err(e) => return Err(e.into()),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::raft::discovery::service_owner_tests as fixture;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn renewal_backoff_polls_trust_and_rejects_revocation_before_the_next_write(
+    ) -> anyhow::Result<()> {
+        let domain = asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+        let (catalog, mut cut) = fixture::setup(&domain, 1).await?;
+        let socket = TcpListener::bind("127.0.0.1:0").await?;
+        let options = fixture::options(&fixture::issuer()?, socket.local_addr()?)?;
+        let (reg, boot) = fixture::publish(&catalog, &mut cut, 1, &options).await?;
+        let node = reg.reservation.spec.node;
+        let listener =
+            FleetDiscoveryListener::new(&catalog, node, boot, reg.process, options.clone())?;
+        let result = domain
+            .run(async {
+                let (tx, mut rx) = watch::channel(listener.read(None).await?);
+                let (_end, mut stop) = watch::channel(false);
+                let hold = asyncrt::mono_ms() + 60_000;
+                let rejoin = listener.rejoin(&options, &tx, Renewal::Defunct, hold, &mut stop);
+                let observe = async {
+                    asyncrt::sleep(Duration::from_millis(5_500)).await;
+                    let (at, trust) = rx.borrow_and_update().clone();
+                    ensure!(
+                        asyncrt::mono_ms() - at < 5000,
+                        "trust expired during backoff"
+                    );
+                    ensure!(trust.revision() == cut.revision());
+                    ensure!(trust.services.entries[&node].generation.get() == 1);
+                    let request = fixture::request(&cut, 3);
+                    catalog
+                        .revoke_discovery_certificate(
+                            &cut,
+                            &request,
+                            options.advertise.certificate,
+                            READ,
+                        )
+                        .await?;
+                    Ok::<_, anyhow::Error>(())
+                };
+                let mut rejoin = Box::pin(rejoin);
+                asyncrt::select! {
+                    result = &mut rejoin => {
+                        result?;
+                        anyhow::bail!("rejoined before release")
+                    },
+                    ready = observe => ready?,
+                }
+                let rejection = asyncrt::timeout(READ, rejoin).await?;
+                ensure!(
+                    matches!(rejection, Err(e) if e.to_string().contains("superseded or revoked"))
+                );
+                ensure!(catalog.read(READ).await?.revision() == cut.revision() + 1);
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?;
+        domain.shutdown().await;
+        result
     }
 }

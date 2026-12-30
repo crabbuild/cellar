@@ -136,7 +136,24 @@ fn service_peer(reg: &FleetServiceRegistration, boot: ProposalId, epoch: u64) ->
 async fn wait_for_owners(monitors: &[Monitor]) -> Result<()> {
     let waiting = mono_ms();
     while !monitors.iter().all(|m| m.loopback_trust().is_some()) {
-        ensure!(mono_ms() - waiting < 15_000, "owner startup deadline");
+        if mono_ms() - waiting >= 15_000 {
+            let mut phases = std::collections::BTreeMap::new();
+            let mut oldest = 0;
+            for monitor in monitors {
+                let phase = match monitor.page(None, 1)? {
+                    Some(page) if page.fresh => continue,
+                    Some(page) => {
+                        oldest = oldest.max(page.trust_age_ms);
+                        page.phase
+                    }
+                    None => "unattached".to_owned(),
+                };
+                *phases.entry(phase).or_insert(0usize) += 1;
+            }
+            anyhow::bail!(
+                "owner startup deadline, stale phases {phases:?}, oldest trust {oldest} ms"
+            );
+        }
         sleep(Duration::from_millis(50)).await;
     }
     Ok(())

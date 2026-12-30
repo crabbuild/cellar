@@ -91,6 +91,10 @@ immediately and waits 500–750 ms before announcing itself. This
 gives peers one normal polling interval to learn the binding. Each peer
 still needs its own verified catalog read.
 
+During rejoin backoff the listener still checks trust every 500 ms. A
+revocation stops the owner even while its generation write is delayed.
+Gossip resumes only after the listener verifies its committed successor.
+
 Congested listeners retry cold joins one seed at a time with randomized
 delays of five to eight seconds. The [probe profile](fleet-scale.md)
 accounts for staged reservations. The trust deadline stays at five seconds.
