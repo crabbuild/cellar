@@ -70,6 +70,22 @@ class Paired(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "two passes"):
             repeatability(runs)
 
+    def test_extended_comparison_requires_real_guest_compilation(self):
+        with patch("tools.qualification.unkernel.compare.measure") as run:
+            expected = ["portable", None, "serial", "compute", "native", "jit"]
+            paired("host", "kernel", ("peer", "set"), Path("test"), 20, 1, extended=True)
+            self.assertEqual([c.args[-1] for c in run.call_args_list], expected + expected[::-1])
+            with self.assertRaisesRegex(ValueError, "one vCPU"):
+                paired("host", "kernel", ("peer", "set"), Path("test"), 20, 2, extended=True)
+        data = dict(profile="jit", compile_us=1, cache_hit=False, rewrite_hit=False,
+                    samples=[[1] * len(METRICS)])
+        stats = dict(installed=1, rejected=0, exhausted=2, source_bytes=2048)
+        validate(dict(data, jit=stats), 1, "jit", False)
+        for bad in (None, dict(stats, rejected=1), dict(stats, installed=0),
+                    dict(stats, exhausted=-1), dict(stats, source_bytes=True)):
+            with self.assertRaisesRegex(ValueError, "guest JIT"):
+                validate(dict(data, jit=bad), 1, "jit", False)
+
     def test_short_smoke_cannot_pass_reference_gate(self):
         def single(n):
             return dict(samples=[[n] * len(METRICS)], peak_rss_bytes=n, seconds=n, cpu_seconds=n)
