@@ -327,6 +327,8 @@ fn main() -> Result<()> {
         "invalid transfer size"
     );
     ensure!(args.next().is_none(), "unexpected arguments");
+
+    const COMPILER_THREADS: usize = 4;
     let start = std::time::Instant::now();
     let image = match profile.as_deref() {
         Some("kwshm") if cpus == 1 => {
@@ -342,6 +344,9 @@ fn main() -> Result<()> {
             Image::compile_cached_jit(&kernel, &cache, 256)?.with_jit_chaining()?
         }
         Some("serial") => Image::compile_cached_serial(&kernel, &cache, cpus)?,
+        Some("parallel") => {
+            Image::compile_cached_parallel(&kernel, &cache, cpus, COMPILER_THREADS)?
+        }
         Some("compact") => Image::compile_cached_compact(&kernel, &cache, cpus)?,
         None | Some("portable") => Image::compile_cached_with_cpus(&kernel, &cache, cpus)?,
         _ => anyhow::bail!("unknown compiler profile"),
@@ -391,6 +396,9 @@ fn main() -> Result<()> {
         report["profile"] = json!(profile);
         report["transfer_bytes"] = json!(transfer_bytes);
         report["compile_us"] = json!(compile_us);
+        if profile == "parallel" {
+            report["compiler_threads"] = json!(COMPILER_THREADS);
+        }
         report["cache_hit"] = json!(cache_hit);
         report["rewrite_hit"] = json!(rewrite_hit);
         if let Some(stats) = image.guest_jit_stats() {

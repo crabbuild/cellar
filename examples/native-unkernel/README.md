@@ -318,11 +318,11 @@ For a 256 MiB round trip with 1 GiB of guest RAM, use `600 --transfer-test 2`.
 
 ## Benchmark Linux startup
 
-Use `Image::compile_cached_serial(&kernel, &cache, cpus)` for serial,
-optimizing Wasmtime compilation. The first build may take longer. Guest
-CPU count remains independent. Run the [profile benchmark](../../tools/qualification/unkernel/codegen.py)
-with `--scratch "$(mktemp -d)"` after building the release `unkernel-compare`
-example to compare first load and cache reuse across processes.
+Use `Image::compile_cached_parallel(&kernel, &cache, cpus, 4)` for four temporary compiler threads.
+One vCPU selects compute. Two to sixteen select compact dispatch. Both share the corresponding
+private serial cache. Parallel compilation can raise peak memory.
+Run the [profile benchmark](../../tools/qualification/unkernel/codegen.py) with `--scratch "$(mktemp -d)"`
+after building the release `unkernel-compare` example to compare cold and cached loads.
 
 The [pressure benchmark](governor.rs) takes a cell count, guest slots, rounds
 and mode. It holds admitted guests until every request returns, checks Linux

@@ -141,6 +141,11 @@ def validate(data, rounds, profile, hit, transfer_bytes=DEFAULT_TRANSFER_BYTES):
             data.get("cache_hit") is not hit or data.get("rewrite_hit") is not hit
             or type(data.get("compile_us")) is not int or data["compile_us"] <= 0)):
         raise ValueError("unexpected profile, compilation time or cache reuse")
+    if profile == "parallel":
+        if type(data.get("compiler_threads")) is not int or data["compiler_threads"] != 4:
+            raise ValueError("expected four kernel compiler threads")
+    elif "compiler_threads" in data:
+        raise ValueError("unexpected compiler threads in control")
     rows = data.get("samples")
     if profile in ("jit", "cached-jit", "jit-chained", "cached-jit-chained"):
         stats = data.get("jit")
@@ -187,7 +192,7 @@ def profiles(cpus, extended=False):
     if cpus == 1:
         order["compute"] = "compute"
         if extended:
-            order.update(native="native", jit="jit", chained="jit-chained")
+            order.update(native="native", jit="jit", chained="jit-chained", parallel="parallel")
     elif extended:
         raise ValueError("native file and JIT comparisons require one vCPU")
     else:

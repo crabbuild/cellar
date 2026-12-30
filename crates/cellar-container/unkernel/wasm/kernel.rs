@@ -2,7 +2,7 @@
 
 //! Each parked Linux task owns a Wasmtime async call and its own Store.
 //! Each virtual CPU polls one Linux task at a time on its own domain worker.
-use super::{host::Host, jit, vsock::Bus};
+use super::{compiler::CompilerPool, host::Host, jit, vsock::Bus};
 use anyhow::{ensure, Context as _, Result};
 use sha2::{Digest, Sha256};
 use std::{
@@ -146,6 +146,27 @@ impl Image {
     /// the same reduced debug metadata as [`Self::compile_cached_serial`].
     pub fn compile_cached_compute(bytes: &[u8], directory: &std::path::Path) -> Result<Self> {
         Self::load(bytes, Some(directory), 1, Profile::Compute)
+    }
+
+    /// Optimize the kernel using 2–16 temporary compiler threads at host setup.
+    /// One vCPU selects [compute](Self::compile_cached_compute), 2–16 select
+    /// [compact dispatch](Self::compile_cached_compact). In both cases the
+    /// usual private cache is shared with the corresponding serial compiler.
+    /// The threads join before returning, including on a cache hit or error.
+    /// Budget extra peak memory for each concurrent compilation.
+    pub fn compile_cached_parallel(
+        bytes: &[u8],
+        directory: &std::path::Path,
+        cpus: u32,
+        compiler_threads: usize,
+    ) -> Result<Self> {
+        let profile = match cpus {
+            1 => Profile::Compute,
+            2..=16 => Profile::Compact,
+            _ => anyhow::bail!("expected 1 to 16 virtual CPUs"),
+        };
+        let pool = CompilerPool::new(compiler_threads)?;
+        Self::load_with_pool(bytes, Some(directory), cpus, profile, Some(pool))
     }
 
     /// Experimental kwemu acceleration for trusted single-CPU computations.
@@ -345,6 +366,16 @@ impl Image {
         cpus: u32,
         profile: Profile,
     ) -> Result<Self> {
+        Self::load_with_pool(bytes, directory, cpus, profile, None)
+    }
+
+    fn load_with_pool(
+        bytes: &[u8],
+        directory: Option<&std::path::Path>,
+        cpus: u32,
+        profile: Profile,
+        pool: Option<CompilerPool>,
+    ) -> Result<Self> {
         let hardware = !matches!(
             profile,
             Profile::Portable | Profile::Serial | Profile::Compact | Profile::Compute
@@ -382,7 +413,7 @@ impl Image {
         }
         if profile == Profile::Serial || compute || compact {
             config
-                .parallel_compilation(false)
+                .parallel_compilation(pool.is_some())
                 .cranelift_opt_level(wasmtime::OptLevel::Speed)
                 // Retain trap frames but omit the rewritten kernel's PC map.
                 .generate_address_map(false);
@@ -459,7 +490,11 @@ impl Image {
         let ranks = compact
             .then(|| super::compact::Ranks::read(&wasm))
             .transpose()?;
-        let kernel = Module::from_binary(&engine, &wasm)?;
+        let compile = || Module::from_binary(&engine, &wasm);
+        let kernel = match pool {
+            Some(pool) => pool.compile(compile)??,
+            None => compile()?,
+        };
         ensure!(
             !compact || kernel.get_export("__indirect_function_table").is_none(),
             "unexpected compact dispatch table"

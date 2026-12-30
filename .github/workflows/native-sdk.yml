@@ -311,7 +311,7 @@ jobs:
           python3 -m unittest tools.qualification.unkernel.test_compare
           python3 tools/qualification/unkernel/compare.py --scratch "$RUNNER_TEMP/paired-workload" --rounds 20 --extended \
             > "$RUNNER_TEMP/paired.json"
-          jq -e '["cellar","chained","compute","jit","native","optimized"] as $profiles |
+          jq -e '["cellar","chained","compute","jit","native","optimized","parallel"] as $profiles |
             (.runs | keys) == ($profiles + ["wasmkernel"]) and
             (.relative_to_wasmkernel | keys) == $profiles and
             (.repeatability | keys) == $profiles and
@@ -322,6 +322,8 @@ jobs:
             all(.runs.chained[]; .profile == "jit-chained" and .jit.installed > 0 and .jit.rejected == 0 and
                 .jit.chained > 0 and .jit.chained <= .jit.installed and .jit.dispatch_tables > 0) and
             all(.runs.native[]; .profile == "native" and .cache_hit == false) and
+            all(.runs.parallel[]; .profile == "parallel" and .compiler_threads == 4 and
+              .compile_us > 0 and .cache_hit == false and .rewrite_hit == false) and
             all(.runs.compute[]; .profile == "compute" and .compile_us > 0 and
               .cache_hit == false and .rewrite_hit == false) and
             .transfer_bytes == 65553 and
@@ -436,9 +438,12 @@ jobs:
             --example unkernel-wasi -- tools/qualification/unkernel/unkernel.wasm \
             --scratch "$RUNNER_TEMP/scratch.wasm" | tee "$RUNNER_TEMP/wasi-scratch.json"
           jq -e '. == {"exit":0,"stderr":"","stdout":"b25lAHR3bwo="}' "$RUNNER_TEMP/wasi-scratch.json"
-      - name: Compare portable, serial, compute and JIT kernel compilation across process restarts
+      - name: Compare portable, serial, compute, parallel and JIT compilation across restarts
         run: |
           python3 tools/qualification/unkernel/codegen.py --scratch "$(mktemp -d)" > "$RUNNER_TEMP/codegen.json"
+          jq -e '[.runs[] | select(.profile == "parallel")] |
+            map(.cache_hit) == [false,true] and map(.rewrite_hit) == [false,true] and
+            all(.[]; .compiler_threads == 4 and .compile_us > 0 and .peak_rss_bytes > 0)' "$RUNNER_TEMP/codegen.json"
           jq -e '.runs as $runs | all(["cached-jit", "cached-jit-chained"][];
             . as $profile | [$runs[] | select(.profile == $profile)] |
             map(.cache_hit) == [false,true] and map(.rewrite_hit) == [false,true] and

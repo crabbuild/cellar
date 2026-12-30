@@ -692,12 +692,21 @@ async fn workspace_compact_smp() -> Result<()> {
     let cold = Image::compile_cached_compact(&data, cache.path(), 2)?;
     ensure!(!cold.rewrite_cache_hit() && !cold.cache_hit());
     exercise_smp(cold, 2, true).await?;
+    // Compiler parallelism must not change the compiled kernel identity or
+    // guest topology. Restore both ways across the same private cache.
+    let parallel = Image::compile_cached_parallel(&data, cache.path(), 2, 3)?;
+    ensure!(parallel.rewrite_cache_hit() && parallel.cache_hit());
+    exercise_smp(parallel, 2, true).await?;
+    let parallel_cache = tempfile::tempdir()?;
+    let cold = Image::compile_cached_parallel(&data, parallel_cache.path(), 2, 3)?;
+    ensure!(!cold.rewrite_cache_hit() && !cold.cache_hit());
+    exercise_smp(cold, 2, true).await?;
     let matrix = std::env::var_os("CELLAR_UNKERNEL_SMP_MATRIX").is_some();
     for count in [2, 4, 8, 16] {
         if count > 2 && !matrix {
             break;
         }
-        let warm = Image::compile_cached_compact(&data, cache.path(), count)?;
+        let warm = Image::compile_cached_compact(&data, parallel_cache.path(), count)?;
         ensure!(warm.rewrite_cache_hit() && warm.cache_hit());
         exercise_smp(warm, count, true).await?;
     }

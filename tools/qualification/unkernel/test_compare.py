@@ -116,7 +116,7 @@ class Paired(unittest.TestCase):
 
     def test_extended_comparison_requires_real_guest_compilation(self):
         with patch("tools.qualification.unkernel.compare.measure") as run:
-            expected = ["portable", None, "serial", "compute", "native", "jit", "jit-chained"]
+            expected = ["portable", None, "serial", "compute", "native", "jit", "jit-chained", "parallel"]
             paired("host", "kernel", ("peer", "set"), Path("test"), 20, 1, extended=True)
             self.assertEqual([c.args[-1] for c in run.call_args_list], expected + expected[::-1])
             with self.assertRaisesRegex(ValueError, "one vCPU"):
@@ -141,6 +141,18 @@ class Paired(unittest.TestCase):
                         dict(stats, native_bytes=1 << 26, peak_vm_bytes=(16 << 20) + 1)):
                 with self.assertRaisesRegex(ValueError, "guest JIT"):
                     validate(dict(report, jit=bad), 1, profile, hit)
+
+    def test_parallel_compiler_cannot_report_a_serial_control(self):
+        data = dict(profile="parallel", transfer_bytes=65553, compile_us=1, compiler_threads=4,
+                    samples=[[1] * len(METRICS)], publications=publications())
+        for hit in (False, True):
+            run = dict(data, cache_hit=hit, rewrite_hit=hit)
+            validate(run, 1, "parallel", hit)
+            for threads in (None, True, 1, 4.0, 16):
+                with self.assertRaisesRegex(ValueError, "compiler threads"):
+                    validate(dict(run, compiler_threads=threads), 1, "parallel", hit)
+            with self.assertRaisesRegex(ValueError, "compiler threads"):
+                validate(dict(run, profile="compute"), 1, "compute", hit)
 
     def test_short_smoke_cannot_pass_reference_gate(self):
         def single(n):
