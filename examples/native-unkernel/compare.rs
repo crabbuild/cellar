@@ -82,17 +82,27 @@ impl Comparison {
             let start = cellule::asyncrt::instant();
             let drain = async {
                 let mut first = None;
+                let mut last = None;
                 while let Some(chunk) = rx.recv().await {
                     let OutputChunk::Stdout(bytes) = chunk else {
                         anyhow::bail!("unexpected stderr from cat");
                     };
                     ensure!(!bytes.is_empty() && bytes.len() <= expected.len() - received.len());
-                    first.get_or_insert_with(|| start.elapsed().as_micros());
+                    if received.is_empty() || bytes.len() == expected.len() - received.len() {
+                        let elapsed = start.elapsed().as_micros();
+                        first.get_or_insert(elapsed);
+                        if bytes.len() == expected.len() - received.len() {
+                            last = Some(elapsed);
+                        }
+                    }
                     received.extend_from_slice(&bytes);
                 }
-                first.context("missing pipe output")
+                Ok::<_, anyhow::Error>((
+                    first.context("missing pipe output")?,
+                    last.context("incomplete pipe output")?,
+                ))
             };
-            let (exit, first) = futures_util::future::try_join(
+            let (exit, (first, last)) = futures_util::future::try_join(
                 self.runtime.run_prepared(ctx, &template, job),
                 drain,
             )
@@ -105,7 +115,7 @@ impl Comparison {
                 "pipe guest still running"
             );
             if round != 0 {
-                samples.push([first, total]);
+                samples.push([first, last, total]);
             }
         }
         report["samples"] = json!(samples);

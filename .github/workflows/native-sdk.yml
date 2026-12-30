@@ -391,16 +391,20 @@ jobs:
             .guest_uid == 0 and .binaries.cellule == $base.binaries.matched and
             .binaries.wasmkernel == $base.binaries.wasmkernel and
             .order == ["cellule", "wasmkernel", "wasmkernel", "cellule"] and
-            .metrics == ["first_stdout_us", "echo_close_us"] and
+            .metrics == ["first_stdout_us", "last_stdout_us", "echo_close_us"] and
+            .relative_to_wasmkernel.cellule.echo_close_us.p50 > 0 and
+            (.repeatability.cellule.passes | length == 2 and
+              all(.[]; .first_stdout_us.p50 > 0 and .last_stdout_us.p50 > 0 and .echo_close_us.p95 > 0)) and
             (.runs | keys) == ["cellule", "wasmkernel"] and
             (.summary | keys) == ["cellule", "wasmkernel"] and
             all(.runs[]; length == 2 and all(.[];
               .profile == "pipe" and .guest == $base.runs.matched[0].guest and
               .transfer_bytes == 1048576 and (.samples | length) == 20 and
-              all(.samples[]; length == 2 and .[0] > 0 and .[0] <= .[1]))) and
+              all(.samples[]; length == 3 and .[0] > 0 and .[0] <= .[1] and .[1] <= .[2]))) and
             all(.summary[]; .observations == 40 and .first_stdout_us.p50 > 0 and
-              .echo_close_us.p95 >= .first_stdout_us.p95)' "$RUNNER_TEMP/paired-pipe.json"
-          jq '.summary' "$RUNNER_TEMP/paired-pipe.json"
+              .stdout_span_us.p50 >= 0 and .after_stdout_us.p50 >= 0 and
+              .echo_close_us.p95 >= .last_stdout_us.p95 and .last_stdout_us.p95 >= .first_stdout_us.p95)' "$RUNNER_TEMP/paired-pipe.json"
+          jq '.summary, .relative_to_wasmkernel, .repeatability' "$RUNNER_TEMP/paired-pipe.json"
       - uses: actions/upload-artifact@v6
         with:
           name: unkernel-paired-pipe-1mib

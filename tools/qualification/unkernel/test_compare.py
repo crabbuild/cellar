@@ -84,7 +84,7 @@ class Paired(unittest.TestCase):
                          compute=measurements(3), wasmkernel=measurements(2))
 
     def test_pipe_pair_times_only_echo_on_fresh_matched_guests(self):
-        sample = dict(samples=[[3, 8], [7, 9]], profile="pipe", transfer_bytes=1 << 20,
+        sample = dict(samples=[[3, 7, 8], [7, 7, 9]], profile="pipe", transfer_bytes=1 << 20,
                       guest=compare.ALPINE_PROBE, seconds=3, cpu_seconds=2, peak_rss_bytes=2**20)
         host = dict(sample, cache_hit=False, rewrite_hit=False, compile_us=100)
         with (tempfile.TemporaryDirectory() as tmp,
@@ -104,16 +104,41 @@ class Paired(unittest.TestCase):
         for summary in report["summary"].values():
             self.assertEqual(summary["observations"], 4)
             self.assertEqual(summary["first_stdout_us"]["p50"], 3)
+            self.assertEqual(summary["last_stdout_us"]["p50"], 7)
             self.assertEqual(summary["echo_close_us"]["p95"], 9)
+            # Subtract within each observation before taking percentiles.
+            self.assertEqual(summary["stdout_span_us"]["p50"], 0)
+            self.assertEqual(summary["stdout_span_us"]["p95"], 4)
+            self.assertEqual(summary["after_stdout_us"]["p95"], 2)
             self.assertNotIn("warm_us", summary)
 
+    def test_pipe_comparison_exposes_order_sensitive_regressions(self):
+        def echo(total):
+            return dict(samples=[[2, 2, total]] * 20, profile="pipe", transfer_bytes=1,
+                        guest=compare.ALPINE_PROBE, seconds=3, cpu_seconds=2, peak_rss_bytes=2**20,
+                        cache_hit=False, rewrite_hit=False)
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(compare, "matched_fixture", return_value="verified"),
+              patch.object(compare, "digest", return_value=BASE_KERNEL),
+              patch.object(compare, "execute", side_effect=[echo(4), echo(8), echo(8), echo(12)])):
+            report = compare.pipes("host", ("peer", "set"), "kernel", Path(tmp), 20, 1)
+        self.assertEqual(report["summary"]["cellule"]["stdout_span_us"]["p50"], 0)
+        ratios = report["relative_to_wasmkernel"]["cellule"]
+        self.assertEqual(ratios["echo_close_us"]["p50"], 0.5)
+        pair = report["repeatability"]["cellule"]
+        self.assertEqual([p["echo_close_us"]["p50"] for p in pair["passes"]], [0.5, 1.5])
+        self.assertIn("echo_close_us", pair["latency_gaps"])
+        self.assertFalse(pair["meets_reference_gate"])
+
     def test_pipe_pair_rejects_invalid_pass_on_either_host(self):
-        peer = dict(samples=[[3, 8]], profile="pipe", transfer_bytes=101, guest=compare.ALPINE_PROBE,
+        peer = dict(samples=[[3, 7, 8]], profile="pipe", transfer_bytes=101, guest=compare.ALPINE_PROBE,
                     seconds=3, cpu_seconds=2, peak_rss_bytes=2**20)
         host = dict(peer, cache_hit=False, rewrite_hit=False, compile_us=100)
         for index in range(4):
-            for bad in [dict(samples=[]), dict(samples=[[3, 8], [3, 8]]), dict(samples=[[9, 8]]),
-                        dict(samples=[[0, 3]]), dict(samples=[[True, 3]]), dict(samples=[[3]]),
+            for bad in [dict(samples=[]), dict(samples=[[3, 7, 8], [3, 7, 8]]),
+                        dict(samples=[[9, 8, 10]]), dict(samples=[[1, 9, 8]]), dict(samples=[[3, 8]]),
+                        dict(samples=[[0, 2, 3]]), dict(samples=[[True, 2, 3]]), dict(samples=[[3]]),
                         dict(guest="wrong"), dict(transfer_bytes=100), dict(profile="kwshm")]:
                 reports = [host, peer, peer, host]
                 reports[index] = reports[index] | bad
