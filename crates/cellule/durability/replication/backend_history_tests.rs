@@ -992,8 +992,8 @@ async fn a_merge_can_outlive_the_epoch_that_it_read() -> anyhow::Result<()> {
             min_txid: TXID(1),
         };
         let never = std::future::pending();
-        let image = image.run(&direct(&upload, 2), &LtxHost::default(), never);
         let (level, min, max) = image
+            .run(&direct(&upload, 2), &LtxHost::default(), never)
             .await
             .map(|file| (file.level, file.min_txid, file.max_txid))?;
         let late = direct(&upload, 2).open_ltx_file(level, min, max).await?;

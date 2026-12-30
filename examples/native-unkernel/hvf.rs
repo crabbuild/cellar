@@ -1,6 +1,9 @@
 // Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 //! Check cancellation, hardware syscall exits, accounting and guest retirement.
+// The combined cancellation and host futures hold a fleet context.
+#![recursion_limit = "256"]
+
 mod host;
 use anyhow::{ensure, Context as _, Result};
 use cellule::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
