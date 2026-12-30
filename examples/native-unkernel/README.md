@@ -429,22 +429,19 @@ Latencies use nearest-rank percentiles in microseconds. Throughput counts
 completed commands over timed batches. Compare the first batch with later
 requests to decide where to compile the image.
 
-The [paired harness](../../tools/qualification/unkernel/compare.py) reverses host order on the second pass and uses fresh caches.
-Cellule profiles include portable (`cellule`), serial (`optimized`) and single-vCPU full-scan (`compute`).
-Ratios below one in `relative_to_wasmkernel` favor Cellule. The `optimized_over_baseline` gate compares serial with portable.
+The [paired harness](../../tools/qualification/unkernel/compare.py) uses fresh caches and reverses process order in pass two.
+`optimized_over_baseline` compares serial with portable. Ratios below one in `relative_to_wasmkernel` favor Cellule.
+
+At one vCPU, `--extended` adds raw file transfers (`native`, one extra boot) and uncached guest translation (`jit`, 256 blocks per VM) alongside full-scan `compute`.
+
+`repeatability` requires 20+ samples per pass, faster p50 and p95 on every workload in both orders and no increase in peak RSS, CPU or wall time.
 
 ```sh
 cargo build --release --locked -j1 -p cellule-container --features unkernel-wasmtime --example unkernel-compare
-python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellule-comparison" --rounds 10
+python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellule-comparison" --rounds 20 --extended
 ```
 
-Each warm session writes and reads a different 65,553-byte binary file per
-round. `upload_us` and `download_us` include host API encoding and decoding.
-Both hosts verify every byte. `file_us` measures a separate 64 KiB write
-and length check entirely inside Linux.
+Each round verifies a distinct 65,553-byte upload and download including API codecs. `file_us` times a separate 64 KiB guest write and length check.
 
-Both use one CPU by default, 256 MiB, offline commands and fresh state.
-The kernel builds and persistence guarantees differ. Compare time through
-a verified child command and save, including lazy restoration. Handle latency
-alone omits work. Peak RSS and CPU time cover the process including startup.
-Cellule saves on successful commands. The reference calls save explicitly.
+Both hosts use offline 256 MiB guests with one CPU by default. Kernels differ. Compare through a checked command and save to include lazy restoration.
+Cellule saves on success. The reference saves explicitly. Process peak RSS and CPU time include startup.

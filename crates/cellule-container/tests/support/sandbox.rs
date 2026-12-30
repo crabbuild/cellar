@@ -229,7 +229,47 @@ impl Cell for Activation {
     }
 }
 
+async fn session_files(provider: &Unkernel, ctx: &Context, restart: bool) -> Result<()> {
+    let path = "/tmp/binary ' $(false)";
+    let bytes: Vec<u8> = (0..1 << 20).map(|i| (i ^ (i >> 12)) as u8).collect();
+    let mut sandbox = provider.sandbox(ctx, "session-files").await?;
+    let timeout = Duration::from_secs(10);
+    if !restart {
+        let live = sandbox.session(timeout).await?;
+        ensure!(live.write_file(ctx, "/", b"").await.is_err());
+        ensure!(live.write_file(ctx, "/tmp/../bad", b"").await.is_err());
+        ensure!(live
+            .write_file(ctx, path, &vec![0; bytes.len() + 1])
+            .await
+            .is_err());
+        ensure!(live.read_file(ctx, path, bytes.len() + 1).await.is_err());
+        live.write_file(ctx, path, b"").await?;
+        ensure!(live.read_file(ctx, path, 0).await?.is_empty());
+        live.write_file(ctx, path, &bytes).await?;
+        ensure!(live.read_file(ctx, path, bytes.len()).await? == bytes);
+        ensure!(live.quiescent());
+        ensure!(live.commit(ctx).await?.generation() == 1);
+        return Ok(());
+    }
+    ensure!(sandbox.generation() == 1 && sandbox.stat_file(path).await?.mode == 0o600);
+    let live = sandbox.session(timeout).await?;
+    ensure!(live.read_file(ctx, path, bytes.len()).await? == bytes);
+    live.write_file(ctx, path, b"uncommitted").await?;
+    ensure!(live.read_file(ctx, path, 2).await.is_err());
+    ensure!(live.commit(ctx).await.is_err());
+    let mut saved = provider.sandbox(ctx, "session-files").await?;
+    ensure!(saved.generation() == 1 && saved.read_file(path, bytes.len()).await? == bytes);
+    let stale = saved.session(timeout).await?;
+    let mut owner = provider.sandbox(ctx, "session-files").await?;
+    ensure!(stale.write_file(ctx, path, b"late").await.is_err());
+    ensure!(owner.read_file(path, bytes.len()).await? == bytes);
+    owner.delete().await
+}
+
 pub(super) async fn invoke(provider: &Unkernel, ctx: &Context, phase: &str) -> Result<()> {
+    if matches!(phase, "sdk-bytes" | "sdk-bytes-restart") {
+        return Box::pin(session_files(provider, ctx, phase == "sdk-bytes-restart")).await;
+    }
     let bytes = vec![0, 255, 10, 0];
     let mut sb = provider.sandbox(ctx, "project").await?;
     match phase {
@@ -579,6 +619,7 @@ async fn sandbox_sdk_end_to_end() -> Result<()> {
             "sdk-stream",
             "sdk-errors",
             "sdk-file",
+            "sdk-bytes",
             "sdk-live-fork",
             "sdk-batch",
             "sdk-terminal",
@@ -587,6 +628,7 @@ async fn sandbox_sdk_end_to_end() -> Result<()> {
         ][..],
         &[
             "sdk-live-restart",
+            "sdk-bytes-restart",
             "sdk-restart",
             "sdk-disposable",
             "sdk-console-readonly",

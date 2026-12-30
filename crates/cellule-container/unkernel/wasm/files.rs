@@ -6,7 +6,40 @@ use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 
-// File names are always positional arguments, never shell source.
+const READ: &str = r#"test -f "$1"; test ! -L "$1"; cat "$1""#;
+const WRITE: &str = r#"test ! -L "$1"; if test -e "$1"; then test -f "$1"; fi; umask 077; cat > "$1"; chmod "$2" "$1""#;
+
+// File names are always positional arguments, never shell source. Only the
+// portable adapter needs to encode file contents in JSON.
+async fn transfer(
+    client: &Client,
+    script: &str,
+    path: &str,
+    mode: &str,
+    input: &[u8],
+    max: usize,
+) -> Result<Vec<u8>> {
+    let options = json!({"cmd":["/bin/sh","-ec",script,"file",path,mode]});
+    let (out, _, code) = tty::output(client, &tty::Env::new(), &options, input, max).await?;
+    ensure!(code == 0, "guest file operation failed");
+    Ok(out)
+}
+
+impl super::Guest {
+    pub(in crate::unkernel) async fn write_file(&self, path: &str, data: &[u8]) -> Result<()> {
+        let _admission = self.pending.try_acquire().context("guest busy")?;
+        self.env.get().context("guest not started")?;
+        transfer(&self.client, WRITE, path, "600", data, 8192).await?;
+        Ok(())
+    }
+
+    pub(in crate::unkernel) async fn read_file(&self, path: &str, max: usize) -> Result<Vec<u8>> {
+        let _admission = self.pending.try_acquire().context("guest busy")?;
+        self.env.get().context("guest not started")?;
+        transfer(&self.client, READ, path, "", &[], max).await
+    }
+}
+
 pub(super) async fn execute(
     client: &Client,
     op: Operation,
@@ -15,38 +48,32 @@ pub(super) async fn execute(
 ) -> Result<Value> {
     use Operation::*;
     let path = field(input, "path")?;
-    let mut data = Vec::new();
-    let mut max = limit * 2 + 8192;
-    let mut mode = String::new();
-    let script = match op {
+    let max = limit * 2 + 8192;
+    match op {
         ReadFile => {
-            max = input["max_bytes"].as_u64().context("missing limit")? as usize;
-            r#"test -f "$1"; test ! -L "$1"; cat "$1""#.to_owned()
+            let max = input["max_bytes"].as_u64().context("missing limit")? as usize;
+            let bytes = transfer(client, READ, path, "", &[], max).await?;
+            Ok(Value::String(STANDARD.encode(bytes)))
         }
         WriteFile => {
-            data = STANDARD.decode(field(input, "data")?)?;
-            mode = format!("{:o}", input["mode"].as_u64().context("missing mode")?);
-            r#"test ! -L "$1"; if test -e "$1"; then test -f "$1"; fi; umask 077; cat > "$1"; chmod "$2" "$1""#.to_owned()
+            let data = STANDARD.decode(field(input, "data")?)?;
+            let mode = format!("{:o}", input["mode"].as_u64().context("missing mode")?);
+            transfer(client, WRITE, path, &mode, &data, max).await?;
+            Ok(Value::Null)
         }
         StatFile | ListFiles => {
             let stat = r#"stat -c "%f %s %Y" "$p"; printf "%s\0" "$p"; if test -L "$p"; then readlink -n "$p"; fi; printf "\0""#;
-            if op == StatFile {
+            let script = if op == StatFile {
                 format!(r#"p="$1"; {stat}"#)
             } else {
                 format!(
                     r#"test -d "$1"; test ! -L "$1"; for p in "$1"/* "$1"/.[!.]* "$1"/..?*; do if test -e "$p" || test -L "$p"; then {stat}; fi; done"#
                 )
-            }
+            };
+            let out = transfer(client, &script, path, "", &[], max).await?;
+            metadata(&out, op == ListFiles)
         }
         _ => anyhow::bail!("invalid file operation"),
-    };
-    let options = json!({"cmd":["/bin/sh","-ec",script,"file",path,mode]});
-    let (out, _, code) = tty::output(client, &tty::Env::new(), &options, &data, max).await?;
-    ensure!(code == 0, "guest file operation failed");
-    match op {
-        ReadFile => Ok(Value::String(STANDARD.encode(out))),
-        WriteFile => Ok(Value::Null),
-        _ => metadata(&out, op == ListFiles),
     }
 }
 

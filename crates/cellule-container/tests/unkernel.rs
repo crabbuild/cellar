@@ -412,6 +412,15 @@ impl Cell for Root {
                     large_volume(&self.0, &context, phase).await?;
                 }
                 #[cfg(feature = "unkernel-wasmtime")]
+                "jit-seed" | "jit-recover" => {
+                    Box::pin(jit_workload(
+                        &self.0,
+                        &context,
+                        request.url.ends_with("jit-recover"),
+                    ))
+                    .await?;
+                }
+                #[cfg(feature = "unkernel-wasmtime")]
                 "mount-input" => {
                     use sha2::{Digest, Sha256};
                     let data = vec![7u8; (2 << 20) + 1];
@@ -1244,6 +1253,65 @@ async fn exercise_large_volume(
 #[test]
 fn refuse_a_different_kernel_before_compilation() {
     assert!(cellule_container::unkernel::Image::compile(b"not unkernel").is_err());
+}
+
+#[cfg(feature = "unkernel-wasmtime")]
+async fn jit_workload(provider: &Unkernel, ctx: &Context, recover: bool) -> Result<()> {
+    let script = r#"
+        i=0; sum=0
+        while [ $i -lt 2000 ]; do i=$((i+1)); sum=$((sum+i)); done
+        test "$sum" = 2001000
+        head -c 65536 /dev/zero >/tmp/data
+        gzip -c /tmp/data | gzip -dc | sha256sum | grep -q ^de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc31
+        echo "$sum" >>/tmp/history
+        cat /tmp/history"#;
+    let mut ws = provider.sandbox(ctx, "hot").await?;
+    ensure!(ws.generation() == i64::from(recover));
+    let output = ws.run(Job::new(["sh", "-ec", script])).await?;
+    let history = b"2001000\n".repeat(if recover { 2 } else { 1 });
+    ensure!(
+        output.exit_code == 0 && output.stdout == history,
+        "{output:?}"
+    );
+    if recover {
+        ws.hibernate().await?;
+        let mut fork = ws.fork("trial").await?;
+        let result = fork.run(Job::new(["sh", "-ec", script])).await?;
+        ensure!(result.exit_code == 0 && result.stdout == b"2001000\n".repeat(3));
+        fork.delete().await?;
+        ensure!(ws.read_file("/tmp/history", 128).await? == history);
+        ws.delete().await?;
+    } else {
+        ws.hibernate().await?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "unkernel-wasmtime")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned unkernel kernel"]
+async fn guest_jit_survives_budget_exhaustion_restart_and_fork() -> Result<()> {
+    use cellule_container::unkernel::Image;
+    let kernel = std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools/qualification/unkernel/unkernel.wasm"),
+    )?;
+    let image = Arc::new(Image::compile_jit(&kernel, 8)?);
+    let directory = tempfile::tempdir()?;
+    for phase in ["jit-seed", "jit-recover"] {
+        let config = Config::wasmtime("Counter", image.clone(), Ownership::LocalChecksAndExpiry)?
+            .checkpoint_key([42; 32]);
+        let before = image.guest_jit_stats().unwrap();
+        exercise(&directory, config, 1, 120, &[(phase, 0)]).await?;
+        let after = image.guest_jit_stats().unwrap();
+        ensure!(
+            after.installed > before.installed
+                && after.exhausted > before.exhausted
+                && after.rejected == 0,
+            "{phase}: {after:?}"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(feature = "unkernel-wasmtime")]

@@ -99,8 +99,10 @@ Command deadlines include pipe backpressure and exclude setup and persistence.
 
 [Interactive sessions](unkernel/workspace/session.rs) support `session.terminal_with(ctx, argv, terminal)`.
 
-| Handle | Behavior |
+| Session API | Behavior |
 | --- | --- |
+| `session.write_file(ctx, path, bytes)` | Stages up to 1 MiB in mode 0600. Only `session.commit(ctx)` publishes changes. |
+| `session.read_file(ctx, path, maximum)` | Reads up to 1 MiB. Both file calls refuse final symlinks and discard the session on transfer failure. |
 | `Terminal::new(WindowSize::new(100, 30)?)` | Requests a Linux PTY with merged binary output. Use `resize_window` after opening. |
 | `session.console(ctx)` | Use `read` to poll or `next_output` to wait for the latest 64 KiB and loss count. `write_input` queues up to 4 KiB for the system console. `resize` sets rows and columns. |
 
@@ -309,7 +311,11 @@ the successor from WasmKernel's snapshot. Both raw files stay on the runner.
 The [worker](../../examples/native-unkernel/worker.rs) starts a fresh process
 per command. Match `worker.with_profile(cpus, memory_mib)?` to the provider's
 base image. The default is one vCPU and 96 MiB. The maximum is 16 vCPUs and
-1 GiB. Budget for the checkpoint and private pipe buffers separately. Attached volumes and custom roots require embedded execution.
+1 GiB. Budget for the checkpoint and private pipe buffers separately.
+
+`worker.with_root(path, image)` checks the operator's root against the provider.
+Fresh isolated jobs can attach a volume with up to 32 MiB of changed blocks.
+Durable workspaces exclude writable volumes.
 
 ```rust,no_run
 use cellule::sdk::Context;

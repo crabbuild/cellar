@@ -90,7 +90,7 @@ use std::{
     time::Duration,
 };
 #[cfg(feature = "unkernel-wasmtime")]
-pub use wasm::{Distro, Image, WasiProgram};
+pub use wasm::{Distro, GuestJitStats, Image, WasiProgram};
 
 enum Runtime {
     #[cfg(feature = "unkernel")]

@@ -292,10 +292,17 @@ jobs:
       - name: Build the pinned reference separately and alternate workloads
         run: |
           set -euo pipefail
-          python3 tools/qualification/unkernel/compare.py --scratch "$RUNNER_TEMP/paired-workload" --rounds 20 \
+          python3 -m unittest tools.qualification.unkernel.test_compare
+          python3 tools/qualification/unkernel/compare.py --scratch "$RUNNER_TEMP/paired-workload" --rounds 20 --extended \
             > "$RUNNER_TEMP/paired.json"
-          jq -e '(.runs | keys) == ["cellule","compute","optimized","wasmkernel"] and
-            (.relative_to_wasmkernel | keys) == ["cellule","compute","optimized"] and
+          jq -e '["cellule","compute","jit","native","optimized"] as $profiles |
+            (.runs | keys) == ($profiles + ["wasmkernel"]) and
+            (.relative_to_wasmkernel | keys) == $profiles and
+            (.repeatability | keys) == $profiles and
+            all(.repeatability[]; (.passes | length) == 2 and
+              ((.latency_gaps | length) + (.faster_in_both_orders | length)) == 11) and
+            all(.runs.jit[]; .profile == "jit" and .jit.installed > 0 and .jit.rejected == 0) and
+            all(.runs.native[]; .profile == "native" and .cache_hit == false) and
             all(.runs.compute[]; .profile == "compute" and .compile_us > 0 and
               .cache_hit == false and .rewrite_hit == false) and
             .transfer_bytes == 65553 and
@@ -304,7 +311,8 @@ jobs:
                 .mean_peak_mib > 0 and .mean_cpu_seconds > 0) and
             all(.runs[]; length == 2 and all(.[]; (.samples | length) == 20 and .peak_rss_bytes > 0))' \
             "$RUNNER_TEMP/paired.json"
-          jq '.summary, .optimized_over_baseline, .relative_to_wasmkernel' "$RUNNER_TEMP/paired.json"
+          jq '.summary, .optimized_over_baseline, .relative_to_wasmkernel,
+              (.repeatability | map_values(del(.passes)))' "$RUNNER_TEMP/paired.json"
       - uses: actions/upload-artifact@v6
         with:
           name: unkernel-paired-release
@@ -326,6 +334,15 @@ jobs:
             --test unkernel -- --ignored --exact prepared_guests_are_disposable_and_cell_bound \
             2>&1 | tee "$RUNNER_TEMP/prepared-exchange.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/prepared-exchange.log"
+      - name: Check guest code exhaustion, binary transfers and workspace recovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -j2 -p cellule-container --features unkernel-wasmtime \
+            --test unkernel -- --ignored --exact --test-threads=1 \
+            guest_jit_survives_budget_exhaustion_restart_and_fork \
+            workspaces::sandbox::sandbox_sdk_end_to_end 2>&1 | tee "$RUNNER_TEMP/guest-recovery.log"
+          grep -F 'test result: ok. 2 passed;' "$RUNNER_TEMP/guest-recovery.log"
       - name: Compare portable, serial and compute kernel compilation across process restarts
         run: |
           python3 tools/qualification/unkernel/codegen.py --scratch "$(mktemp -d)" > "$RUNNER_TEMP/codegen.json"

@@ -4,12 +4,7 @@ use super::{
     checkpoint::{self, Commit},
     Base, Batch, Completed, Workspace,
 };
-use crate::unkernel::{
-    gateway,
-    job::{file_input, LIMITS},
-    wasm::Boot,
-    JobGuest, Run, Session, Unkernel,
-};
+use crate::unkernel::{gateway, job::LIMITS, wasm::Boot, JobGuest, Run, Session, Unkernel};
 use crate::{Adapter, Operation};
 use anyhow::{Context as _, Result};
 use cellule::{
@@ -184,13 +179,12 @@ impl Workspace {
             .await?;
         }
         for (path, data) in &batch.first.files {
-            session
-                .execute(
-                    context,
-                    Operation::WriteFile,
-                    file_input(path, data),
-                    &LIMITS,
-                )
+            self.head.check(db)?;
+            guest
+                .run
+                .get()
+                .context("missing workspace VM")?
+                .stage_file(&session, context, path, data)
                 .await?;
         }
         self.head.check(db)?;

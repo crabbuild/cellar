@@ -22,18 +22,16 @@ execute Linux commands and retrieve their results from SQLite after a restart.
 
 ## Configure the host
 
-Enable `cellule-container/unkernel-wasmtime` (Rust 1.98+). Fetch the [pinned kernel](../../tools/qualification/unkernel/fetch.py)
-at packaging time. Supply its bytes from a file or `include_bytes!`. Compile once
-and share the image. The native host runs without Node.js or Docker.
+Enable `cellule-container/unkernel-wasmtime` (Rust 1.98+). Package the [pinned kernel](../../tools/qualification/unkernel/fetch.py) as a file or with `include_bytes!`.
+Compile once and share the image. Native execution needs neither Node.js nor Docker.
 
-Use `Image::compile_cached(&bytes, directory)` with a private absolute path.
-Protect it like executable code. Cellule verifies the kernel on each load.
-It caches compiled code and checksummed Wasm by kernel, CPU profile and rewriter. It excludes guest data.
+| Image constructor | Behavior |
+| --- | --- |
+| `Image::compile_cached(&bytes, directory)` | Verify the kernel on load. Protect the private absolute cache like executable code. Keys cover kernel, CPU profile and rewriter. Guest data stays out. |
+| `Image::compile_cached_compute(&bytes, directory)` | Scan RAM on capture. Restore private copy-on-write mappings on Linux and macOS when possible, otherwise copy saved pages. |
+| `Image::compile_jit(&bytes, 256)` | Experimental single-CPU acceleration for trusted jobs. Each VM gets 1–512 compilation attempts and up to 2 MiB of Wasm source. Budget native code separately. No disk cache. Exhaustion returns to the interpreter. |
 
-`Image::compile_cached_compute(&bytes, directory)` scans RAM on each checkpoint.
-Linux and macOS can restore private copy-on-write mappings. Other restores copy saved pages.
-
-This example uses `anyhow` and reads `unkernel.wasm` from the working directory.
+Check `image.guest_jit_stats()` for image-wide counters. This example uses `anyhow` and reads `unkernel.wasm` from the working directory.
 Keep the provider in your application and pass the cell context to each job.
 
 ```rust,no_run

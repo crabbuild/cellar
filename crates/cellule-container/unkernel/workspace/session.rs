@@ -4,11 +4,14 @@
 //! needs fresh event authority. No handle owns a Context or a durable grant.
 use super::{Base, Job, JobGuest, Sandbox, Terminal, WindowSize, Workspace, WorkspaceFenced};
 use crate::{
-    unkernel::{wasm, CommandTimeout, Run},
+    unkernel::{wasm, CommandTimeout, Run, MAX_BYTES},
     Validation,
 };
 use anyhow::{ensure, Context as _, Result};
-use cellule::{asyncrt, sdk::Context};
+use cellule::{
+    asyncrt,
+    sdk::{containers::FilePath, Context},
+};
 use std::{
     future::Future,
     sync::{Arc, Weak},
@@ -130,6 +133,31 @@ impl super::Config {
 }
 
 impl ManagedSession {
+    /// Write up to 1 MiB in the private guest with mode 0600. The parent
+    /// directory must exist. Only commit publishes the session's changes.
+    /// A failed or interrupted transfer retires the session.
+    pub async fn write_file(&self, ctx: &Context, path: &str, bytes: &[u8]) -> Result<()> {
+        ensure!(path != "/" && bytes.len() <= MAX_BYTES, Validation);
+        let path = FilePath::new(path).context(Validation)?;
+        let _slot = self.0.slots.try_acquire().context("session handle limit")?;
+        let vm = self.0.run()?.wasm()?;
+        self.0
+            .checked(ctx, vm.write_file(path.as_str(), bytes))
+            .await
+    }
+
+    /// Read a regular file without publishing a generation. The maximum is
+    /// 1 MiB. A failed transfer, including output overflow, retires the session.
+    pub async fn read_file(&self, ctx: &Context, path: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        ensure!(max_bytes <= MAX_BYTES, Validation);
+        let path = FilePath::new(path).context(Validation)?;
+        let _slot = self.0.slots.try_acquire().context("session handle limit")?;
+        let vm = self.0.run()?.wasm()?;
+        self.0
+            .checked(ctx, vm.read_file(path.as_str(), max_bytes))
+            .await
+    }
+
     /// Attach the Linux console. Only one attachment may be active per VM.
     /// Drop the tap before publishing or forking this session.
     pub async fn console(&self, ctx: &Context) -> Result<GuestConsole> {
@@ -300,6 +328,10 @@ impl ManagedSession {
         let authority = ctx.container_provider_authority()?;
         workspace.storage(ctx)?;
         authority.before_effect(ctx).await?;
+        if !guest.run.get().is_some_and(|run| run.running()) {
+            Workspace::stop(&guest).await?;
+            return Err(WorkspaceFenced.into());
+        }
         let captured = asyncrt::timeout(timeout, workspace.capture(ctx, &guest, base)).await;
         Workspace::stop(&guest).await?;
         let commit = captured.context(CommandTimeout)??;

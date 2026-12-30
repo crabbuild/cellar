@@ -6,7 +6,6 @@ use crate::{
     Operation,
 };
 use anyhow::{ensure, Context as _, Result};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellule::sdk::{
     containers::{ExecOutput, FileMetadata, FilePath},
     Context,
@@ -154,7 +153,9 @@ impl<'a> Sandbox<'a> {
         job.io.download(max_bytes, sink)?;
         let input = job.prepare()?;
         let result = self
-            .inspect_inner(Operation::ExecOutput, input, Some(&job))
+            .inspect_inner(async move |session, _, context| {
+                Box::pin(job.io.execute(session, context, input)).await
+            })
             .await?;
         ensure!(result["exit_code"] == 0, "sandbox download failed");
         Ok(())
@@ -209,13 +210,21 @@ impl<'a> Sandbox<'a> {
 
     /// Read a regular file without publishing a new generation.
     pub async fn read_file(&mut self, path: &str, max_bytes: usize) -> Result<Vec<u8>> {
-        let data = self
-            .inspect(
-                Operation::ReadFile,
-                json!({"path":path,"max_bytes":max_bytes}),
-            )
-            .await?;
-        Ok(STANDARD.decode(data.as_str().context("missing file data")?)?)
+        let path = FilePath::new(path)?;
+        ensure!(
+            max_bytes <= LIMITS.max_body_bytes,
+            "file byte limit exceeds host limit"
+        );
+        self.inspect_inner(async move |_, guest, _| {
+            let run = guest.run.get().context("missing workspace VM")?;
+            ensure!(run.running(), super::WorkspaceFenced);
+            let vm = run.wasm()?;
+            vm.check_cpu()?;
+            let data = vm.read_file(path.as_str(), max_bytes).await?;
+            vm.check_cpu()?;
+            Ok(data)
+        })
+        .await
     }
 
     /// Inspect one path without following a final symlink.
@@ -245,15 +254,16 @@ impl<'a> Sandbox<'a> {
 
     async fn inspect(&mut self, operation: Operation, input: Value) -> Result<Value> {
         crate::files::validate(operation, &input, &LIMITS)?;
-        self.inspect_inner(operation, input, None).await
+        self.inspect_inner(async move |session, _, context| {
+            session.execute(context, operation, input, &LIMITS).await
+        })
+        .await
     }
 
-    async fn inspect_inner(
+    async fn inspect_inner<T>(
         &mut self,
-        operation: Operation,
-        input: Value,
-        download: Option<&Job>,
-    ) -> Result<Value> {
+        inspect: impl AsyncFnOnce(&crate::Session, &super::JobGuest, &Context) -> Result<T>,
+    ) -> Result<T> {
         let context = self.context;
         let workspace = &mut self.workspace;
         let db = workspace.storage(context)?;
@@ -266,11 +276,7 @@ impl<'a> Sandbox<'a> {
         let result = async {
             let session = workspace.session(context, &guest).await?;
             workspace.storage(context)?;
-            let data = if let Some(job) = download {
-                Box::pin(job.io.execute(&session, context, input)).await?
-            } else {
-                session.execute(context, operation, input, &LIMITS).await?
-            };
+            let data = inspect(&session, &guest, context).await?;
             workspace.head.check(&db)?;
             workspace.storage(context)?;
             Ok::<_, anyhow::Error>(data)
