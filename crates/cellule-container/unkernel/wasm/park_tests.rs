@@ -72,6 +72,7 @@ async fn exercise() -> Result<()> {
     put(&ram, 128, b"cpu3\0")?;
     for (cpus, blocker, replies, expected) in [
         (8, 128, &[-16, 0][..], None),
+        (8, 64, &[-16, 0][..], None),
         (16, 64, &[-16, -16][..], Some("blocker Task")),
         (8, 0, &[-16, 0][..], None),
         (
@@ -105,6 +106,9 @@ async fn exercise() -> Result<()> {
         }
         if replies.len() > 1 {
             assert!(start.elapsed() >= park_blocker(&ram, blocker).settle());
+            if blocker == 64 {
+                assert!(start.elapsed() >= Duration::from_secs(1));
+            }
         }
         let outcome = futures_util::poll!(&mut request);
         let std::task::Poll::Ready(result) = outcome else {
