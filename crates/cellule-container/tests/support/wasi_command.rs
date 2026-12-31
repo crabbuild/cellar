@@ -419,10 +419,22 @@ pub fn input() -> Vec<u8> {
             ],
             errno,
         );
-        if errno == 0 {
+        if offset == 4 {
+            expect(&[I32Const(8), load.clone()], 0);
+        } else if offset == 2 {
+            // Both the three- and four-byte fixtures must return exactly
+            // the remainder reported by fd_filestat_get, without seeking.
             expect(
-                &[I32Const(8), load.clone()],
-                if offset == 4 { 0 } else { 2 },
+                &[
+                    I32Const(8),
+                    load.clone(),
+                    I32Const(2),
+                    I32Add,
+                    I32Const(280),
+                    load.clone(),
+                    I32Eq,
+                ],
+                1,
             );
         }
     }
