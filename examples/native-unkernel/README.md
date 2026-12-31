@@ -296,9 +296,9 @@ for synthetic data only.
 
 ## Prepare a cold launch
 
-Compile the pinned kernel once on each deployment host before accepting jobs.
-Use the same executable and private cache for preparation and launch. `prepare` warms the portable profile. Cached OCI jobs compile separately.
-Trust the cache like executable code. Never let guests or tenants write to it.
+Run `prepare` per host with the launch executable and private cache to warm the default portable profile.
+For `logs`, `orders` and `stage`, `CELLULE_UNKERNEL_FILE_PROFILE=compute` requires `CELLULE_UNKERNEL_CACHE` and shares the separate OCI compute cache. First compilation can take longer.
+Treat caches as executable code. Never allow guests or tenants to write them.
 
 ```sh
 job=./target/debug/examples/native-unkernel
@@ -370,32 +370,32 @@ The probe checks resource release each cycle and reports first, last, maximum an
 On Linux glibc it trims once after timing and records `rss_after_trim` while resident. Other platforms report null.
 
 [Native qualification](../../tools/qualification/unkernel/native.py) uses Docker to package an ARM64 guest on each native host.
-Cached OCI jobs use the compute profile, a 60-second guest lifetime and a 70-second handler. Use `linux-native-10k` for 10,000 commits per host.
-`mixed` overlaps lower-priority single-CPU npm with SMP on all CPUs (minimum two). `--unrestricted` preserves both workloads’ affinity and priority.
+OCI guests default to 60 seconds. `CELLULE_UNKERNEL_OCI_SECONDS` accepts 1–120. Handlers get ten extra seconds.
+Controlled `mixed` lowers npm priority on one CPU. `--unrestricted` preserves scheduling. Both need two CPUs.
 
 | SDK workflow mode | Minimum duration | Coverage |
 | --- | --- | --- |
 | `linux-managed-load` | 3 minutes | Two cells sharing a sandbox name, stale epochs, failed-command rollback and resource reclamation |
 | `linux-soak` | 15 minutes | Worker retirement, cache reuse and repeated guest lifecycles |
 | `linux-native` | 15 minutes | ARM64 and x86-64 hosts, [applications](../../tools/qualification/unkernel/applications.py), 20 commits per topology, concurrent npm builds, cold staging, SMP KWSNAP1 and a 64 MiB RSS growth budget |
-| `linux-native-day` | 24 hours | Same checks on dedicated Linux runners labeled `cellule-unkernel-soak` and `ARM64` or `X64` |
+| `linux-native-10k` | Workload dependent | 10,000 isolated commits per host plus 350 commits in five `mixed --unrestricted` rounds at 8 and 16 vCPUs with inherited scheduling |
+| `linux-native-extended` | 1 hour | `linux-native-10k` with paired CPU, JIT and restore measurements, wire and guest 9P benchmarks, a resident soak and an ARM64 KVM probe |
+| `linux-native-2h` | 2 hours | `linux-native-10k` with one continuous two-hour resident process per host and a 64 MiB growth budget across rolling half-hour windows |
+| `linux-native-day` | 24 hours | `linux-native` plus the 350 unrestricted commits on dedicated Linux runners labeled `cellule-unkernel-soak` and `ARM64` or `X64` |
 | `linux-coverage` | Workload dependent | Scale tests, managed worker recovery, dashboard leases and ARM64 image compatibility |
 | `linux-scale` | Workload dependent | Worker revocation, SMP forks, disk restore, large streams and gateway stress |
 | `linux-release-soak` | 2 hours | The release soak and memory samples alone |
 | `linux-release` | 2 hours | Release build soak plus a paired benchmark, resource pressure, macOS gateways, OCI, PDF and bidirectional Linux ARM64 and x86-64 recovery |
 
-For a full day in one release process, choose a settled RSS growth budget
-and a new output directory. The [soak harness](../../tools/qualification/unkernel/soak.py)
-compares hour two’s median with every later rolling hour and the final hour before allocator trimming.
+For a full day, give the [soak harness](../../tools/qualification/unkernel/soak.py) a new directory and a settled RSS growth budget.
+It compares hour two’s median with every later rolling hour and the final hour before allocator trimming.
 
 ```sh
 python3 tools/qualification/unkernel/soak.py target/release/examples/unkernel-bench ~/Workspace/soak --max-growth-mib 64
 ```
 
-Each round boots one fresh 96 MiB guest per named cell, checks that `uname -s`
-returns `Linux`, then repeats that command in separate invocations. All cells
-run concurrently in each batch. Every guest is destroyed before the next round.
-The probe omits the example's SQL insert.
+Each round boots a fresh 96 MiB guest per cell concurrently, checks that `uname -s` returns `Linux`, then repeats the command in separate invocations.
+The probe omits the SQL insert and destroys every guest before the next round.
 
 Set `CELLULE_UNKERNEL_TEMPLATES` to add one preparation per cell followed by
 one disposable restore per round. To measure the same commands on the

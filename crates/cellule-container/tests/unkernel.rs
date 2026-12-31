@@ -856,6 +856,13 @@ impl Cell for Root {
                     let missing = Job::new(["true"]).file("/no-such-dir/data", b"x");
                     ensure!(self.0.run(&context, missing).await.is_err());
                     ensure!(self.0.active_guests() == 0);
+                    let partial = Job::new(["true"])
+                        .file("/tmp/first", [1])
+                        .file("/no-such-dir/data", [])
+                        .file("/tmp/third", [3])
+                        .file("/tmp/fourth", [4]);
+                    ensure!(self.0.run(&context, partial).await.is_err());
+                    ensure!(self.0.active_guests() == 0);
                     let large =
                         Job::new(["sh", "-ec", "printf ab; printf cd >&2"]).max_output_bytes(3);
                     ensure!(self.0.run(&context, large).await.is_err());

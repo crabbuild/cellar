@@ -51,6 +51,22 @@ class Endurance(unittest.TestCase):
             point["rss_bytes"] += 1
         self.assertFalse(verify(self.report, 900, 64)["passed"])
 
+    def test_two_hours_requires_continuous_samples_and_checks_rolling_half_hours(self):
+        self.history.update(cycles=120, elapsed_us=120 * MINUTE, verified_roundtrips=960)
+        self.history["samples"] = self.history["samples"][:120]
+        with self.assertRaisesRegex(ValueError, "incomplete resident run"):
+            verify(self.report, 7201, 64)
+        self.assertTrue(verify(self.report, 7200, 64)["passed"])
+        for point in self.history["samples"][59:89]:
+            point["rss_bytes"] += 65 * MIB
+        result = verify(self.report, 7200, 64)
+        self.assertEqual(result["window_us"], 30 * MINUTE)
+        self.assertEqual(result["growth_mib"], 0)
+        self.assertFalse(result["passed"])
+        del self.history["samples"][60:63]
+        with self.assertRaisesRegex(ValueError, "interrupted sampling"):
+            verify(self.report, 7200, 64)
+
     def test_reject_non_integer_measurements(self):
         for key, value in (("cycle", True), ("rss_bytes", float("nan")), ("elapsed_us", 61.5 * MINUTE)):
             samples = self.history["samples"].copy()

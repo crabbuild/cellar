@@ -1110,8 +1110,8 @@ impl Image {
                 continue;
             }
             if name == "sched_yield" {
-                let smp = self.cpus > 1;
                 let ram = memory.clone();
+                let smp = self.cpus > 1;
                 linker.func_wrap(imp.module(), name, move |c: Caller<'_, Shared>| {
                     c.data()
                         .lock()
@@ -1119,8 +1119,9 @@ impl Image {
                         .host
                         .service(&ram, std::time::Duration::ZERO)
                         .map_err(|e| wasmtime::format_err!("sched_yield: {e:#}"))?;
-                    // Let runnable sibling vCPUs make progress on a busy
-                    // host. Never yield with the host service lock held.
+                    // A vCPU runs on its own blocking worker. Polling devices
+                    // alone never yields that worker to a runnable peer. Drop
+                    // the state lock before honoring Linux's scheduling point.
                     if smp {
                         std::thread::yield_now();
                     }

@@ -326,9 +326,9 @@ The serialized format stays independent of host mappings.
   with a private absolute cache path. This experimental [profile](unkernel/wasm/compact.rs)
   shares one 64 KiB dispatch page per VM across separate task Stores.
   For one vCPU, `Image::compile_cached_compact_compute(&kernel, &cache)` uses the same dispatch and scans live pages on capture. Both exclude guest JIT blocks.
-- SMP boots set `rcutree.jiffies_till_first_fqs=0` to reduce checkpoint
-  waits after a command. Restores preserve guest settings. Compact profiles
-  rebuild the dispatch page from the verified kernel.
+- Fresh SMP boots set `rcutree.jiffies_till_first_fqs=0` and keep unbound Linux kernel workers on guest CPU 0
+  with `workqueue.unbound_cpus=0`. User tasks retain all vCPUs. Restores preserve guest settings.
+  Compact profiles rebuild the dispatch page from the verified kernel.
 - Same-account saves reuse charged pages and record explicit clears. Changing
   more than half the retained RAM triggers a full checkpoint.
 

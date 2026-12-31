@@ -73,6 +73,7 @@ async fn exercise() -> Result<()> {
     for (cpus, blocker, replies, expected) in [
         (8, 128, &[-16, 0][..], None),
         (8, 128, &[-16, -16][..], Some("blocker Cpu")),
+        (8, 64, &[-16, 0][..], None),
         (8, 64, &[-16, -16, 0][..], None),
         (8, 64, &[-16, -16, -16, 0][..], None),
         (16, 64, &[-16, -16, -16, -16][..], Some("blocker Task")),
