@@ -37,7 +37,7 @@ class Paired(unittest.TestCase):
                 row[METRICS.index("shell_loop_us")] = duration
                 rows.append(row)
                 activity["shell"].append(counters)
-            return dict(samples=rows, jit_activity=activity, jit=dict(source_bytes=64, compile_ns=200),
+            return dict(samples=rows, jit_activity=activity, jit=dict(source_bytes=64, compile_ns=200, reused=0),
                         seconds=1, cpu_seconds=1, peak_rss_bytes=1)
 
         # A rebind is not a compile. An install with a zero clock delta or
@@ -308,7 +308,7 @@ class Paired(unittest.TestCase):
                              ("jit-fast", False), ("cached-jit-fast", False), ("cached-jit-fast", True),
                              ("jit-chained", False), ("cached-jit-chained", False), ("cached-jit-chained", True)]:
             links = int(profile.endswith("-chained"))
-            stats = dict(installed=1, rebound=0, binding_limit=0, chained=links, dispatch_tables=links,
+            stats = dict(installed=1, reused=0, rebound=0, binding_limit=0, chained=links, dispatch_tables=links,
                          rejected=0, exhausted=2,
                          source_bytes=2048, native_bytes=16384, peak_vm_bytes=16384, compile_ns=10000, backoffs=1)
             activity = {k: [[0, 0, 0]] for k in JIT_OPERATIONS}
@@ -333,14 +333,16 @@ class Paired(unittest.TestCase):
                 validate(dict(long_run, jit=stats), 20, profile, hit)
             validate(dict(long_run, jit=reused), 20, profile, hit)
             sample = dict(long_run, jit=reused, peak_rss_bytes=1, seconds=1, cpu_seconds=1)
-            other = dict(sample, jit=dict(reused, compile_ns=12000, source_bytes=4096))
+            other = dict(sample, jit=dict(reused, installed=2, reused=1, compile_ns=12000, source_bytes=4096))
             summary = summarize([sample, other])
-            self.assertEqual(summary["jit_cost"], dict(source_bytes=6144, compile_ns=22000,
+            self.assertEqual(summary["jit_cost"], dict(source_bytes=6144, compile_ns=22000, reused=1,
                              ns_per_source_byte=22000 / 6144, mean_compile_seconds=11000 / 1e9))
             by_op = summary["jit_activity"]
             self.assertEqual(by_op["shell"], dict(installed=2, rebound=6, compile_ns=20000, rounds_compiling=2))
             self.assertEqual(by_op["uname"], dict(installed=0, rebound=0, compile_ns=0, rounds_compiling=0))
             for bad in (None, dict(stats, rejected=1), dict(stats, installed=0),
+                        dict(stats, reused=True), dict(stats, reused=-1), dict(stats, reused=1),
+                        {k: v for k, v in stats.items() if k != "reused"},
                         dict(stats, rebound=True), dict(stats, rebound=-1), dict(stats, binding_limit=1),
                         dict(reused, dispatch_tables=5), dict(reused, chained=2),
                         {k: v for k, v in stats.items() if k != "rebound"},

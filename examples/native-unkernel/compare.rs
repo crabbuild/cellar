@@ -597,7 +597,7 @@ fn main() -> Result<()> {
                 "guest JIT: {stats:?}"
             );
             report["jit"] = json!({"installed":stats.installed, "exhausted":stats.exhausted,
-                "rebound":stats.rebound,"binding_limit":stats.binding_limit,
+                "reused":stats.reused,"rebound":stats.rebound,"binding_limit":stats.binding_limit,
                 "chained":stats.chained, "dispatch_tables":stats.dispatch_tables,
                 "rejected":stats.rejected, "source_bytes":stats.source_bytes,
                 "native_bytes":stats.native_bytes, "peak_vm_bytes":stats.peak_vm_bytes,

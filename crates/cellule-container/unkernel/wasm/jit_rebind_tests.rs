@@ -72,7 +72,7 @@ fn kernel(engine: &Engine) -> Result<Module> {
     elements.active(
         Some(0),
         &ConstExpr::i32_const(FIRST as i32 - 3),
-        Elements::Functions(std::borrow::Cow::Borrowed(&[3; 4])),
+        Elements::Functions(std::borrow::Cow::Borrowed(&[3; 5])),
     );
     m.section(&elements);
     let mut code = CodeSection::new();
@@ -279,5 +279,108 @@ async fn exercise(fast: bool, linked: bool) -> Result<()> {
     assert_eq!(vm.native.load(Relaxed), 0);
     assert_eq!(settings.stats().native_bytes, charged);
     assert_eq!(vm.bindings.available_permits(), VM_REBINDINGS);
+    Ok(())
+}
+
+#[tokio::test]
+async fn identical_installs_share_code_but_invalidate_old_bindings() -> Result<()> {
+    let domain = cellule::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain
+        .run(async {
+            for linked in [false, true] {
+                duplicate_installs(linked).await?;
+            }
+            Ok(())
+        })
+        .await;
+    domain.shutdown().await;
+    result?
+}
+
+async fn duplicate_installs(linked: bool) -> Result<()> {
+    let engine = Engine::new(
+        Config::new()
+            .wasm_threads(true)
+            .shared_memory(true)
+            .wasm_tail_call(true),
+    )?;
+    let mut settings = Settings::new(4)?;
+    settings.configure_compiler(&engine, false)?;
+    settings.chaining = linked;
+    let settings = Arc::new(settings);
+    let kernel = kernel(&engine)?;
+    let bytes = block(4, linked);
+    for boot in 0..2 {
+        let ram = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
+        let mut linker = Linker::new(&engine);
+        let vm = link(&mut linker, ram.clone(), settings.clone())?;
+        let parked = vm.clone();
+        linker.func_wrap("check", "refresh", move |mut c: Caller<'_, Shared>| {
+            parked.refresh(&mut c)
+        })?;
+        let pre = linker.instantiate_pre(&kernel)?;
+        let task = || Store::new(&engine, Shared::test_task(CancellationToken::new()));
+        let (mut owner, mut peer) = (task(), task());
+        let first = pre.instantiate_async(&mut owner).await?;
+        let second = pre.instantiate_async(&mut peer).await?;
+
+        type Request = (i64, i64, i32, i32);
+        let install = first.get_typed_func::<Request, i32>(&mut owner, "compile")?;
+        let bind = second.get_typed_func::<Request, i32>(&mut peer, "compile")?;
+        let refresh = second.get_typed_func::<(), ()>(&mut peer, "refresh")?;
+        let free = first.get_typed_func::<i32, ()>(&mut owner, "free")?;
+        let call = first.get_typed_func::<BlockArgs, i64>(&mut owner, "call")?;
+        host::put(&ram, 128, &bytes)?;
+        let input = |slot: u32| (128, bytes.len() as i64, slot as i32, 0);
+        let before = settings.stats();
+        for slot in [FIRST, FIRST + 1] {
+            assert!(install.call_async(&mut owner, input(slot)).await? >= 0);
+            let request = (0, 0, slot as i32, super::super::jit_stubs::BIND);
+            assert_eq!(bind.call_async(&mut peer, request).await?, 1);
+        }
+        let charge = vm.native.load(Relaxed);
+        assert!(charge > 0);
+        assert_eq!(
+            settings.stats().native_bytes - before.native_bytes,
+            u64::from(charge)
+        );
+        assert_eq!(settings.stats().reused - before.reused, 1);
+        // Even byte-identical replacement must invalidate the old instance.
+        assert!(install.call_async(&mut owner, input(FIRST)).await? >= 0);
+        refresh.call_async(&mut peer, ()).await?;
+        assert!(!peer.data().slots.entries.contains_key(&FIRST));
+        assert!(peer.data().slots.entries.contains_key(&(FIRST + 1)));
+        assert_eq!(settings.stats().reused - before.reused, 2);
+        assert_eq!(vm.native.load(Relaxed), charge);
+        // Changing one immediate must compile a distinct image.
+        host::put(&ram, 128, &block(7, linked))?;
+        host::put(&ram, 0, &[boot])?;
+        assert!(install.call_async(&mut owner, input(FIRST)).await? >= 0);
+        assert_eq!(
+            call.call_async(&mut owner, (1, 2, 3, 4)).await?,
+            17 + i64::from(boot)
+        );
+        assert!(vm.native.load(Relaxed) > charge);
+        assert_eq!(install.call_async(&mut owner, input(FIRST)).await?, -1);
+        assert_eq!(
+            settings.stats().source_bytes - before.source_bytes,
+            4 * bytes.len() as u64
+        );
+        for slot in [FIRST, FIRST + 1] {
+            free.call_async(&mut owner, slot as i32).await?;
+        }
+        refresh.call_async(&mut peer, ()).await?;
+        assert!(peer.data().slots.entries.is_empty());
+        drop(owner);
+        assert_eq!(vm.native.load(Relaxed), charge);
+        drop(peer);
+        assert_eq!(vm.native.load(Relaxed), 0);
+        assert!(vm
+            .compiled
+            .lock()
+            .unwrap()
+            .values()
+            .all(|image| image.upgrade().is_none()));
+    }
     Ok(())
 }

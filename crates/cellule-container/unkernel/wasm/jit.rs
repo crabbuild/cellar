@@ -11,11 +11,12 @@ use super::{
     kernel::Shared,
 };
 use anyhow::{ensure, Context as _, Result};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed},
-        Arc, Mutex,
+        Arc, Mutex, Weak,
     },
 };
 use wasmparser::Payload;
@@ -54,6 +55,8 @@ const CHAIN_CAPS: i32 = 16 | 128 | 512;
 pub struct GuestJitStats {
     /// Successfully installed blocks, including later replacements.
     pub installed: u64,
+    /// Installs that reused live native code in this VM without compilation.
+    pub reused: u64,
     /// Existing translations reused by another warmed task in the VM.
     pub rebound: u64,
     /// Interpreter fallbacks because the live task binding cap was reached.
@@ -86,6 +89,7 @@ pub(super) struct Settings {
     block_compiler: Option<Engine>,
     region_compiler: Option<Engine>,
     installed: AtomicU64,
+    reused: AtomicU64,
     rebound: AtomicU64,
     binding_limit: AtomicU64,
     chained: AtomicU64,
@@ -172,6 +176,7 @@ impl Settings {
     pub(super) fn stats(&self) -> GuestJitStats {
         GuestJitStats {
             installed: self.installed.load(Relaxed),
+            reused: self.reused.load(Relaxed),
             rebound: self.rebound.load(Relaxed),
             binding_limit: self.binding_limit.load(Relaxed),
             chained: self.chained.load(Relaxed),
@@ -197,8 +202,11 @@ pub(super) struct Machine {
     retry_bytes: AtomicUsize,
     compile_ns: AtomicU64,
     changes: AtomicU64,
-    // Exactly the pinned kernel's contiguous guest dispatch slots.
-    translations: Mutex<Box<[Option<Arc<Translation>>]>>,
+    dispatch: Mutex<Dispatch>,
+    // The key covers the whole guest request before lowering. The engine,
+    // chaining policy and shared memory are fixed for this VM. Never pin
+    // code, retain guest source or share a binding across VM boundaries.
+    compiled: Mutex<HashMap<[u8; 32], Weak<Compiled>>>,
     bindings: Arc<tokio::sync::Semaphore>,
 }
 
@@ -215,7 +223,21 @@ impl Drop for NativeCharge {
     }
 }
 
+struct Dispatch {
+    live: Box<[Option<Arc<Translation>>]>,
+    // Every removal invalidates one previous installation. Both the log
+    // and the weak index are bounded by the VM's 512 nonrefundable attempts.
+    invalidated: Vec<u32>,
+}
+
+// Reinstalling the same code creates a new slot identity. Parked tasks
+// must still discard their old instances, including private depth globals.
 struct Translation {
+    image: Arc<Compiled>,
+}
+
+struct Compiled {
+    chained: bool,
     code: Code,
     entry: ModuleExport,
     _charge: NativeCharge,
@@ -264,7 +286,11 @@ impl Machine {
             compile_ns: AtomicU64::new(0),
             changes: AtomicU64::new(0),
             settings,
-            translations: Mutex::new((FIRST..END).map(|_| None).collect()),
+            dispatch: Mutex::new(Dispatch {
+                live: (FIRST..END).map(|_| None).collect(),
+                invalidated: Vec::new(),
+            }),
+            compiled: Mutex::default(),
             bindings: Arc::new(tokio::sync::Semaphore::new(VM_REBINDINGS)),
         }
     }
@@ -335,12 +361,16 @@ impl Machine {
         // Release a replaced image outside the lock. A task that bound
         // it still owns a reference even after the slot is reused.
         let old = {
-            let mut slots = self.translations.lock().unwrap();
-            std::mem::replace(&mut slots[(index - FIRST) as usize], image)
+            let mut dispatch = self.dispatch.lock().unwrap();
+            let old = std::mem::replace(&mut dispatch.live[(index - FIRST) as usize], image);
+            if old.is_some() {
+                dispatch.invalidated.push(index);
+                self.changes
+                    .store(dispatch.invalidated.len() as u64, Relaxed);
+            }
+            old
         };
-        if old.is_some() {
-            self.changes.fetch_add(1, Relaxed);
-        }
+        drop(old);
     }
 
     // A task can be parked while another frees or replaces a slot.
@@ -353,17 +383,32 @@ impl Machine {
         let mut stale = Vec::new();
         {
             let slots = &mut c.data_mut().slots;
-            let live = self.translations.lock().unwrap();
-            slots.entries.retain(|&index, &mut (func, bound)| {
-                // The retained Arc prevents address reuse across generations.
-                let current = live[(index - FIRST) as usize]
+            let dispatch = self.dispatch.lock().unwrap();
+            let pending = &dispatch.invalidated[slots.observed as usize..];
+            let current = |index, bound: usize| {
+                dispatch.live[(index - FIRST) as usize]
                     .as_ref()
-                    .is_some_and(|image| Arc::ptr_eq(image, &slots.retained[bound]));
-                if !current {
-                    stale.push((index, func));
+                    .is_some_and(|image| Arc::ptr_eq(image, &slots.retained[bound]))
+            };
+            // A long-parked task may have fewer entries than changes.
+            if pending.len() < slots.entries.len() {
+                for &index in pending {
+                    if let Some(&(func, bound)) = slots.entries.get(&index) {
+                        if !current(index, bound) {
+                            slots.entries.remove(&index);
+                            stale.push((index, func));
+                        }
+                    }
                 }
-                current
-            });
+            } else {
+                slots.entries.retain(|&index, &mut (func, bound)| {
+                    let keep = current(index, bound);
+                    if !keep {
+                        stale.push((index, func));
+                    }
+                    keep
+                });
+            }
         }
         if !stale.is_empty() {
             let table = table(c)?;
@@ -459,6 +504,46 @@ async fn install(
     index: u32,
 ) -> Result<bool> {
     let bytes = host::read(ram, ptr, len)?;
+    let key: [u8; 32] = Sha256::digest(&bytes).into();
+    let cached = vm
+        .compiled
+        .lock()
+        .unwrap()
+        .get(&key)
+        .and_then(Weak::upgrade);
+    let reused = cached.is_some();
+    let image = match cached {
+        Some(image) => image,
+        None => {
+            let Some(image) = compile(c, ram, vm, bytes)? else {
+                return Ok(false);
+            };
+            Arc::new(image)
+        }
+    };
+    let translation = Arc::new(Translation { image });
+    bind(c, ram, vm, index, &translation).await?;
+    if reused {
+        vm.settings.reused.fetch_add(1, Relaxed);
+    } else {
+        vm.compiled
+            .lock()
+            .unwrap()
+            .insert(key, Arc::downgrade(&translation.image));
+    }
+    if translation.image.chained {
+        vm.settings.chained.fetch_add(1, Relaxed);
+    }
+    vm.replace(index, Some(translation));
+    Ok(true)
+}
+
+fn compile(
+    c: &Caller<'_, Shared>,
+    ram: &SharedMemory,
+    vm: &Machine,
+    bytes: Vec<u8>,
+) -> Result<Option<Compiled>> {
     let linked = validate(&bytes)?;
     let (mut bytes, chained) = if linked {
         ensure!(vm.settings.chaining, "guest chaining is disabled");
@@ -477,7 +562,7 @@ async fn install(
     );
     let image = module.image_range();
     let Some(charge) = vm.charge(image.end as usize - image.start as usize) else {
-        return Ok(false);
+        return Ok(None);
     };
     if linked {
         let t = imports.next().context("missing guest call table")?;
@@ -497,20 +582,15 @@ async fn install(
         Code::WithTable(module)
     } else {
         let mut linker = Linker::<Shared>::new(c.engine());
-        linker.define(&*c, "env", "memory", ram.clone())?;
+        linker.define(c, "env", "memory", ram.clone())?;
         Code::Memory(linker.instantiate_pre(&module)?)
     };
-    let translation = Arc::new(Translation {
+    Ok(Some(Compiled {
+        chained,
         code,
         entry,
         _charge: charge,
-    });
-    bind(c, ram, vm, index, &translation).await?;
-    vm.replace(index, Some(translation));
-    if chained {
-        vm.settings.chained.fetch_add(1, Relaxed);
-    }
-    Ok(true)
+    }))
 }
 
 async fn bind(
@@ -530,7 +610,7 @@ async fn bind(
     // the binding permits, keep this reference until the whole task exits.
     let bound = c.data().slots.retained.len();
     c.data_mut().slots.retained.push(translation.clone());
-    let instance = match &translation.code {
+    let instance = match &translation.image.code {
         Code::Memory(pre) => pre.instantiate_async(&mut *c).await?,
         Code::WithTable(module) => {
             let view = match c.data().slots.links {
@@ -547,7 +627,7 @@ async fn bind(
         }
     };
     let compiled = instance
-        .get_module_export(&mut *c, &translation.entry)
+        .get_module_export(&mut *c, &translation.image.entry)
         .and_then(Extern::into_func)
         .context("missing guest function")?
         .typed::<BlockArgs, i64>(&*c)?;
@@ -573,7 +653,7 @@ async fn rebind(
     if !(FIRST..END).contains(&index) || c.data().slots.entries.contains_key(&index) {
         return Ok(0);
     }
-    let translation = vm.translations.lock().unwrap()[(index - FIRST) as usize].clone();
+    let translation = vm.dispatch.lock().unwrap().live[(index - FIRST) as usize].clone();
     let Some(translation) = translation else {
         return Ok(0);
     };

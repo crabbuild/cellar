@@ -202,11 +202,11 @@ def validate(data, rounds, profile, hit, transfer_bytes=DEFAULT_TRANSFER_BYTES):
         chaining = profile.endswith("-chained")
         if (not isinstance(stats, dict)
                 or any(type(stats.get(k)) is not int or stats[k] < 0
-                       for k in ("installed", "rebound", "binding_limit", "chained", "dispatch_tables",
+                       for k in ("installed", "reused", "rebound", "binding_limit", "chained", "dispatch_tables",
                                  "exhausted", "rejected", "source_bytes", "native_bytes",
                                  "peak_vm_bytes", "compile_ns", "backoffs"))
                 or any((stats[k] > 0) != chaining for k in ("chained", "dispatch_tables"))
-                or stats["chained"] > stats["installed"]
+                or stats["reused"] >= stats["installed"] or stats["chained"] > stats["installed"]
                 or stats["dispatch_tables"] > stats["installed"] + stats["rebound"]
                 or stats["binding_limit"] or (rounds >= 20 and not stats["rebound"])
                 or not stats["installed"] or stats["rejected"] or not stats["source_bytes"]
@@ -381,6 +381,7 @@ def summarize(runs, metrics=METRICS):
         elapsed = sum(run["jit"]["compile_ns"] for run in runs)
         latencies["jit_cost"] = dict(
             source_bytes=compiled, compile_ns=elapsed,
+            reused=sum(run["jit"]["reused"] for run in runs),
             ns_per_source_byte=elapsed / compiled,
             mean_compile_seconds=elapsed / len(runs) / 1e9,
         )
