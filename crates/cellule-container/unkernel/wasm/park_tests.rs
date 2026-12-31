@@ -74,7 +74,15 @@ async fn exercise() -> Result<()> {
         (8, 128, &[-16, 0][..], None),
         (8, 128, &[-16, -16][..], Some("blocker Cpu")),
         (8, 64, &[-16, -16, 0][..], None),
-        (16, 64, &[-16, -16, -16][..], Some("blocker Task")),
+        (8, 64, &[-16, -16, -16, 0][..], None),
+        (16, 64, &[-16, -16, -16, -16][..], Some("blocker Task")),
+        (
+            8,
+            64,
+            &[-16, -22][..],
+            Some("kernel refused checkpoint (-22)"),
+        ),
+        (8, 64, &[-16, 0][..], Some("invalid Linux memory range")),
         (1, 64, &[-16][..], Some("blocker Task")),
         (16, 64, &[-22][..], Some("kernel refused checkpoint (-22)")),
         (8, 0, &[-16, 0][..], None),
@@ -88,7 +96,12 @@ async fn exercise() -> Result<()> {
         (8, 0, &[-22][..], Some("kernel refused checkpoint (-22)")),
         (8, 0, &[0][..], Some("invalid Linux memory range")),
     ] {
-        let mut request = std::pin::pin!(client.checkpoint(cpus));
+        // Keep the watchdog local to each park sequence, including the
+        // case where the guest refuses all four attempts.
+        let mut request = std::pin::pin!(asyncrt::timeout(
+            Duration::from_secs(5),
+            client.checkpoint(cpus)
+        ));
         let start = asyncrt::instant();
         for &status in replies {
             loop {
@@ -108,13 +121,14 @@ async fn exercise() -> Result<()> {
             )?;
         }
         if replies.len() > 1 {
-            let intervals = if replies.len() == 3 { 3 } else { 1 };
+            let intervals = (1u32 << (replies.len() - 1)) - 1;
             assert!(start.elapsed() >= park_blocker(&ram, blocker).settle() * intervals);
         }
         let outcome = futures_util::poll!(&mut request);
         let std::task::Poll::Ready(result) = outcome else {
             anyhow::bail!("extra checkpoint attempt for {replies:?}");
         };
+        let result = result?;
         match expected {
             None => assert_eq!(result?.cid, 42),
             Some(message) => {
@@ -162,9 +176,7 @@ async fn exercise() -> Result<()> {
 #[tokio::test]
 async fn smp_park_retries_are_bounded_by_blocker() -> Result<()> {
     let domain = asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
-    let result = domain
-        .run(async { asyncrt::timeout(Duration::from_secs(5), exercise()).await })
-        .await;
+    let result = domain.run(exercise()).await;
     domain.shutdown().await;
-    result??
+    result?
 }

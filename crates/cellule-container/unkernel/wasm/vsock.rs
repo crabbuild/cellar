@@ -178,7 +178,7 @@ impl Client {
     }
 
     pub(super) async fn checkpoint(&self, cpus: u32) -> Result<super::Checkpoint> {
-        let mut retries = 0;
+        let mut retries = 0u32;
         loop {
             let (tx, rx) = oneshot::channel();
             self.tx
@@ -186,19 +186,16 @@ impl Client {
                 .map_err(|_| anyhow::anyhow!("kernel stopped"))?;
             match rx.await.context("kernel stopped during checkpoint")?? {
                 Park::Saved(saved) => return Ok(saved),
-                Park::Busy(blocker) if cpus > 1 && retries == 0 => {
-                    // The guest abandoned the park before capture. Let the
-                    // resumed tasks run, then request a new rendezvous.
+                Park::Busy(blocker)
+                    if cpus > 1 && (retries == 0 || (blocker == Blocker::Task && retries < 3)) =>
+                {
+                    // Linux abandoned the park before capture. A workqueue
+                    // can need several drain intervals with all CPUs awake
+                    // under contention. Back off for 1, 2, then 4 intervals
+                    // only for task blockers. Keep the original future and
+                    // deadline. No command, capture or publication is replayed.
+                    asyncrt::sleep(blocker.settle() * (1 << retries)).await;
                     retries += 1;
-                    asyncrt::sleep(blocker.settle()).await;
-                }
-                Park::Busy(Blocker::Task) if retries == 1 => {
-                    // An SMP workqueue can still be blocked after one drain
-                    // interval under contention. Give it two intervals with
-                    // all CPUs awake. Retry only IRQ 8 in the original future,
-                    // never the command, memory capture or publication.
-                    retries += 1;
-                    asyncrt::sleep(Blocker::Task.settle() * 2).await;
                 }
                 Park::Busy(blocker) => anyhow::bail!(
                     "kernel refused checkpoint (-16) on {cpus} vCPUs (blocker {blocker:?})"
