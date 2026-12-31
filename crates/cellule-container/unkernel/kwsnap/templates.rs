@@ -12,18 +12,15 @@ use cellule::{asyncrt, sdk::Context};
 
 impl Config {
     /// Enable plaintext KWSNAP1 import and export for trusted setup code.
-    /// Only the pinned one-CPU initramfs without attached devices is supported.
+    /// Only the pinned base initramfs without attached devices is supported.
     /// Leave disabled for tenants that can supply their own setup artifacts.
     pub fn trusted_template_exchange(mut self, scope: impl Into<String>) -> Result<Self> {
         let scope = scope.into();
         ensure!(!scope.is_empty() && self.kwsnap.is_none(), Validation);
         let image = self.runtime.image().context(Validation)?;
         ensure!(
-            image.virtual_cpus() == 1
-                && image.root_id() == "base"
-                && !image.hardware()
-                && !image.shared_files,
-            "KWSNAP1 requires the one-CPU Wasmtime base kernel"
+            image.root_id() == "base" && !image.hardware() && !image.shared_files,
+            "KWSNAP1 requires the Wasmtime base kernel"
         );
         self.template_exchange = Some(scope);
         Ok(self)
@@ -68,8 +65,15 @@ impl Unkernel {
         authority.check(context)?;
         let snapshot = template.offline_snapshot()?;
         snapshot.check_owner(self, context)?;
+        let cpus = self
+            .host
+            .config
+            .runtime
+            .image()
+            .context(Validation)?
+            .virtual_cpus();
         let artifact = asyncrt::try_blocking(move || {
-            let raw = wire::encode(&snapshot.saved, account.clone())?;
+            let raw = wire::encode(&snapshot.saved, cpus, account.clone())?;
             if compress {
                 wire::compress(raw, account)
             } else {
@@ -96,14 +100,12 @@ impl Unkernel {
         let size = (config.memory_mib as usize) << 20;
         let authority = context.container_provider_authority()?;
         authority.check(context)?;
-        let fingerprint = config
-            .runtime
-            .image()
-            .context(Validation)?
-            .fingerprint()?
-            .to_owned();
+        let image = config.runtime.image().context(Validation)?;
+        let cpus = image.virtual_cpus();
+        let fingerprint = image.fingerprint()?.to_owned();
         let saved = asyncrt::try_blocking(move || {
-            let mut saved = wire::decode(&artifact, trusted_sha256, size, account, &fingerprint)?;
+            let mut saved =
+                wire::decode(&artifact, trusted_sha256, size, account, &fingerprint, cpus)?;
             saved.memory.freeze()?;
             Ok::<_, anyhow::Error>(saved)
         })?

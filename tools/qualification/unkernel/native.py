@@ -1,13 +1,15 @@
 # Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
-"""Run the native Linux application or multi-CPU checkpoint qualification."""
+"""Qualify native Linux applications, cold staging and multi-CPU checkpoints."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import platform
 import subprocess
 import tempfile
+import time
 
 from . import applications
 from .compare import BASE_KERNEL
@@ -82,9 +84,129 @@ def checkpoints(binary, output, rounds, commits=None):
     }, indent=2))
 
 
+def overlap_us(batch, invocation_us, wall_us):
+    """A conservative lower bound without comparing process clock origins.
+
+    Sequential checkpoint intervals and the single OCI call are both inside
+    the wall interval. Setup, shutdown and inter-call gaps only lower the bound.
+    """
+    busy = sum(sample["elapsed_us"] for sample in batch["samples"])
+    if (type(invocation_us) is not int or not 0 < invocation_us <= wall_us
+            or not 0 < busy <= wall_us or busy + invocation_us <= wall_us):
+        raise ValueError("no verified overlap between checkpoints and application")
+    return busy + invocation_us - wall_us
+
+
+def cpu_sets(available):
+    """Confine the build to one CPU, keeping all allowed CPUs available to SMP."""
+    cpus = sorted(available)
+    if len(cpus) < 2:
+        raise ValueError("mixed qualification requires at least two available host CPUs")
+    return cpus[:1], cpus
+
+
+def run_on(cpus, command, **kwargs):
+    # On Linux pid 0 targets only this calling thread. The child inherits
+    # its mask across exec and creates its runtime workers within that set.
+    # Restore even on launch errors. Avoid preexec_fn in a threaded parent.
+    original = os.sched_getaffinity(0)
+    try:
+        os.sched_setaffinity(0, cpus)
+        if os.sched_getaffinity(0) != set(cpus):
+            raise RuntimeError("mixed workload CPU allocation changed")
+        return subprocess.check_output(command, **kwargs)
+    finally:
+        os.sched_setaffinity(0, original)
+
+
+def mixed(binary, kernel, disk, disk_hash, output):
+    build_cpus, checkpoint_cpus = cpu_sets(os.sched_getaffinity(0))
+    suite = next(s for s in applications.SUITES if s.image == applications.NODE)
+    cases = {case.name: case for case in suite.cases}
+    with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=1) as pool:
+        root = Path(tmp).resolve()
+        key = root / "key"
+        key.write_bytes(os.urandom(32))
+        cache = root / "app-cache"
+        cache.mkdir(mode=0o700)
+
+        def launch(name, directory):
+            case = cases[name]
+            command = [binary, "oci", "timed", directory, kernel, disk, disk_hash,
+                       *applications.launch(suite, case)]
+            env = dict(os.environ, PATH=str(root), CELLULE_UNKERNEL_CACHE=str(cache))
+            # A single-core mask for the SMP host can strand a Linux park
+            # under contention. Restrict only the background OCI workload.
+            command = ["/usr/bin/nice", "-n", "6", *command]
+            report = json.loads(run_on(build_cpus, command, cwd=root, env=env, timeout=240))
+            applications.check(case, report["records"])
+            return report["invocation_us"]
+
+        # Warm the two independent compiler caches before measuring. Each
+        # operation still uses a new guest and reopens the durable workspace.
+        launch("node-io", "warm")
+        for cpus in (8, 16):
+            smp = root / f"smp-{cpus}"
+            smp.mkdir(mode=0o700)
+            env = dict(os.environ, CELLULE_UNKERNEL_CACHE=str(smp))
+
+            def cycle(start, count):
+                command = [binary, "workspace", "cycle", root / f"data-{cpus}", key,
+                           str(cpus), str(start), str(count)]
+                raw = run_on(checkpoint_cpus, command, cwd=ROOT, env=env, timeout=300 + 20 * count)
+                report = json.loads(raw)
+                check_batch(report, cpus, start, count)
+                return report
+
+            primer = cycle(0, 2)
+            began = time.monotonic_ns()
+            future = pool.submit(cycle, 2, 32)
+            invocation = launch("npm-build", f"build-{cpus}")
+            report = future.result()
+            wall = (time.monotonic_ns() - began + 999) // 1000
+            overlap = overlap_us(report, invocation, wall)
+            result = dict(image=suite.image, rootfs_sha256=disk_hash, case="npm-build",
+                          build_cpus=build_cpus, build_nice_increment=6, checkpoint_cpus=checkpoint_cpus,
+                          primer=primer, concurrent=report, invocation_us=invocation,
+                          wall_us=wall, minimum_overlap_us=overlap, reopened=cycle(34, 1))
+            (output / f"mixed-{cpus}.json").write_text(json.dumps(result, indent=2))
+            print(f"{cpus} vCPUs: npm build and checkpoints overlapped for >= {overlap} us", flush=True)
+
+
+def stage_summary(report, rounds):
+    counts = (1, 3, 4, 16, 32)
+    samples = report["samples"]
+    expected = [(r, reverse, files) for r in range(rounds) for reverse in (False, True)
+                for files in (counts[::-1] if reverse else counts)]
+    if (report["bytes"] != 65536 or len(samples) != len(expected)
+            or any(type(s["round"]) is not int or type(s["reverse"]) is not bool
+                   or type(s["files"]) is not int or type(s["elapsed_us"]) is not int
+                   or s["elapsed_us"] <= 0 or (s["round"], s["reverse"], s["files"]) != key
+                   for s, key in zip(samples, expected))):
+        raise ValueError("invalid cold staging measurements")
+    result = []
+    for reverse in (False, True):
+        for files in counts:
+            times = sorted(s["elapsed_us"] for s in samples if s["files"] == files and s["reverse"] == reverse)
+            result.append(dict(files=files, reverse=reverse, p50_us=times[(rounds - 1) // 2],
+                               p95_us=times[(95 * rounds - 1) // 100]))
+    return result
+
+
+def staging(binary, kernel, output):
+    rounds = 20
+    with tempfile.TemporaryDirectory() as tmp:
+        env = dict(os.environ, CELLULE_UNKERNEL_CACHE=tmp)
+        command = [binary, "stage", kernel, str(rounds)]
+        raw = subprocess.check_output(command, env=env, cwd=ROOT, timeout=900)
+        report = json.loads(raw)
+        report["summary"] = stage_summary(report, rounds)
+        (output / "staging.json").write_text(json.dumps(report, indent=2))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=("applications", "checkpoints"))
+    parser.add_argument("suite", choices=("applications", "checkpoints", "staging", "mixed"))
     parser.add_argument("binary", type=Path)
     parser.add_argument("output", type=Path, help="new directory for JSON reports only")
     parser.add_argument("--expect-arch", choices=ELF_MACHINES, required=True)
@@ -103,19 +225,30 @@ def main():
         args.rounds = 20
     binary = args.binary.resolve()
     require_native(binary, args.expect_arch)
-    if args.suite == "applications":
+    if args.suite != "checkpoints":
         kernel, expected = HERE / "unkernel.wasm", BASE_KERNEL
     else:
         kernel, expected = HERE / "smp.wasm", SMP_SHA256
     if digest(kernel) != expected:
         raise ValueError(f"unexpected {kernel.name} digest")
+    if args.suite == "mixed" and digest(HERE / "smp.wasm") != SMP_SHA256:
+        raise ValueError("unexpected smp.wasm digest")
     args.output.mkdir(mode=0o700, parents=True, exist_ok=False)
     (args.output / "host.json").write_text(json.dumps({
         "os": platform.system(), "arch": platform.machine(), "kernel_sha256": expected,
         "binary_sha256": digest(binary), "suite": args.suite,
+        **({"smp_kernel_sha256": SMP_SHA256} if args.suite == "mixed" else {}),
     }, indent=2))
     if args.suite == "applications":
         applications.run(binary, kernel, args.output)
+    elif args.suite == "staging":
+        staging(binary, kernel, args.output)
+    elif args.suite == "mixed":
+        suite = next(s for s in applications.SUITES if s.image == applications.NODE)
+        with tempfile.TemporaryDirectory() as tmp:
+            disk = Path(tmp).resolve() / "root.ext4"
+            disk_hash = applications.prepare(suite, disk)
+            mixed(binary, kernel, disk, disk_hash, args.output)
     else:
         checkpoints(binary, args.output, args.rounds, args.commits)
 

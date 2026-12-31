@@ -114,7 +114,8 @@ class Native(unittest.TestCase):
                     self.assertEqual((argv[0], argv[-1]), ("-c", "compat"))
                 else:
                     self.assertEqual(argv[:2], ["/bin/sh", "-ec"])
-        self.assertTrue({"git-history", "node-io", "npm-build"}.issubset(names))
+        self.assertTrue({"git-history", "git-release", "pip-wheel", "node-io",
+                         "npm-build", "npm-ci-test"}.issubset(names))
 
     def test_failed_save_is_not_retried_or_counted(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, "check_output") as launch:
@@ -146,3 +147,40 @@ class Native(unittest.TestCase):
             result = json.loads((output / "python.json").read_text())
             self.assertFalse(result["complete"])
             self.assertEqual(len(result["measurements"]), 1)
+
+    def test_overlap_excludes_host_startup_and_rejects_impossible_timings(self):
+        report = batch()
+        self.assertEqual(native.overlap_us(report, 70, 100), 10)
+        for elapsed, wall in [(60, 100), (50, 100), (101, 100), (32, 35), (True, 40)]:
+            with self.subTest(elapsed=elapsed, wall=wall), self.assertRaises(ValueError):
+                native.overlap_us(report, elapsed, wall)
+
+    def test_cold_stage_orders_samples_and_percentiles(self):
+        counts = (1, 3, 4, 16, 32)
+        samples = [dict(round=r, reverse=rev, files=n, elapsed_us=1+r)
+                   for r in range(20) for rev in (False, True)
+                   for n in (counts[::-1] if rev else counts)]
+        report = dict(bytes=65536, samples=samples)
+        summary = native.stage_summary(report, 20)
+        self.assertEqual(len(summary), 10)
+        self.assertTrue(all(row["p50_us"] == 10 and row["p95_us"] == 19 for row in summary))
+        for edit in (dict(elapsed_us=0), dict(files=True), dict(reverse=0), dict(round=1)):
+            with self.subTest(edit=edit), self.assertRaises(ValueError):
+                native.stage_summary(dict(report, samples=[{**samples[0], **edit}, *samples[1:]]), 20)
+        with self.assertRaises(ValueError):
+            native.stage_summary(dict(report, samples=samples[:-1]), 20)
+
+    def test_mixed_keeps_all_allowed_cpus_for_checkpoints(self):
+        self.assertEqual(native.cpu_sets({7, 3, 10}), ([3], [3, 7, 10]))
+        self.assertEqual(native.cpu_sets({7, 3}), ([3], [3, 7]))
+        with self.assertRaises(ValueError):
+            native.cpu_sets({3})
+
+    def test_mixed_restores_thread_affinity_after_timeout_without_retry(self):
+        with patch.object(native.os, "sched_getaffinity", create=True, side_effect=[{2, 5}, {5}]), \
+                patch.object(native.os, "sched_setaffinity", create=True) as pin, \
+                patch.object(subprocess, "check_output", side_effect=subprocess.TimeoutExpired("cycle", 1)) as run:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                native.run_on([5], ["cycle"], timeout=1)
+            run.assert_called_once_with(["cycle"], timeout=1)
+            self.assertEqual([call.args for call in pin.call_args_list], [(0, [5]), (0, {2, 5})])

@@ -27,6 +27,7 @@ pub fn scratch() -> Vec<u8> {
     types.ty().function([I32, I64], [I32]);
     types.ty().function([I32; 3], [I32]);
     types.ty().function([], []);
+    types.ty().function([I32, I32, I32, I64, I32], [I32]);
     module.section(&types);
     let mut imports = ImportSection::new();
     for (name, ty) in [
@@ -36,6 +37,7 @@ pub fn scratch() -> Vec<u8> {
         ("fd_filestat_set_size", 3),
         ("fd_read", 1),
         ("path_create_directory", 4),
+        ("fd_pwrite", 6),
     ] {
         imports.import("wasi_snapshot_preview1", name, EntityType::Function(ty));
     }
@@ -50,7 +52,7 @@ pub fn scratch() -> Vec<u8> {
     }));
     let mut exports = ExportSection::new();
     exports.export("memory", ExportKind::Memory, 0);
-    exports.export("_start", ExportKind::Func, 6);
+    exports.export("_start", ExportKind::Func, 7);
     module.section(&exports);
     let mut f = Function::new([(2, I32)]);
     let load = I32Load(MemArg {
@@ -127,6 +129,22 @@ pub fn scratch() -> Vec<u8> {
     expect(&seek(0), 0);
     expect(&io(LocalGet(0), 1), 0);
     expect(&[I32Const(8), load.clone()], 4);
+    let positional = |at, out| {
+        [
+            LocalGet(0),
+            I32Const(0),
+            I32Const(1),
+            I64Const(at),
+            I32Const(out),
+            Call(6),
+        ]
+    };
+    expect(&positional(1, 8), 51);
+    expect(&positional(-1, 8), 28);
+    expect(&positional(0, -1), 21);
+    expect(&positional(0, 8), 0);
+    expect(&[I32Const(8), load.clone()], 4);
+    // The ordinary write is still at byte four and exceeds quota.
     expect(&io(LocalGet(0), 1), 51);
     expect(&seek(0), 0);
     expect(

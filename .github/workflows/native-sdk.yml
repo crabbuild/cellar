@@ -613,7 +613,24 @@ jobs:
         run: |
           python3 -m tools.qualification.unkernel.native applications target/release/examples/native-unkernel \
             "$REPORTS/apps" --expect-arch "${{ matrix.arch }}"
-      - name: Exercise cold file staging, WASI positional reads, PTYs and TCP records
+      - name: Verify overlapping npm builds and durable checkpoints
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          python3 -m tools.qualification.unkernel.native mixed target/release/examples/native-unkernel \
+            "$REPORTS/mixed" --expect-arch "${{ matrix.arch }}"
+      - name: Benchmark fresh guest file staging in both orders
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          python3 -m tools.qualification.unkernel.native staging target/release/examples/native-unkernel \
+            "$REPORTS/staging" --expect-arch "${{ matrix.arch }}"
+      - name: Check SMP KWSNAP1 topology and single-use redemption
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          for cpus in 2 8 16; do
+            python3 examples/native-unkernel/checkpoint_smoke.py --binary target/release/examples/native-unkernel \
+              --kernel tools/qualification/unkernel/smp.wasm --kwsnap-cpus "$cpus"
+          done
+      - name: Exercise cold file staging, WASI positional I/O, PTYs and TCP records
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         run: |

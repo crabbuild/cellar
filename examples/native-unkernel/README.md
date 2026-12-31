@@ -297,7 +297,7 @@ for synthetic data only.
 ## Prepare a cold launch
 
 Compile the pinned kernel once on each deployment host before accepting jobs.
-Use the same executable and private cache directory for preparation and launch.
+Use the same executable and private cache for preparation and launch. `prepare` warms the portable profile. Cached OCI jobs compile separately.
 Trust the cache like executable code. Never let guests or tenants write to it.
 
 ```sh
@@ -366,18 +366,18 @@ done
 ```
 
 Repeat cycles with `CELLULE_UNKERNEL_SOAK_SECONDS`, `CELLULE_UNKERNEL_GOVERNOR=1` and `CELLULE_UNKERNEL_TEMPLATES=1`.
-The probe checks for unreturned capacity each cycle and reports the final cycle,
-first, last, maximum and per-minute settled RSS. After timing, Linux glibc trims
-once and records `rss_after_trim` while resident. Other platforms report null.
+The probe checks resource release each cycle and reports first, last, maximum and per-minute settled RSS.
+On Linux glibc it trims once after timing and records `rss_after_trim` while resident. Other platforms report null.
 
 [Native qualification](../../tools/qualification/unkernel/native.py) uses Docker to package an ARM64 guest on each native host.
-Each launch uses a fresh guest and process with a shared compiler cache. Use `linux-native-10k` for 10,000 commits per host split across the three CPU counts.
+Cached OCI jobs use the compute profile, a 60-second guest lifetime and a 70-second handler. Use `linux-native-10k` for 10,000 commits per host.
+`mixed` needs two CPUs minimum. It verifies overlap with lower-priority npm on one CPU and SMP on all allowed CPUs.
 
 | SDK workflow mode | Minimum duration | Coverage |
 | --- | --- | --- |
 | `linux-managed-load` | 3 minutes | Two cells sharing a sandbox name, stale epochs, failed-command rollback and resource reclamation |
 | `linux-soak` | 15 minutes | Worker retirement, cache reuse and repeated guest lifecycles |
-| `linux-native` | 15 minutes | ARM64 and x86-64 hosts, [applications](../../tools/qualification/unkernel/applications.py), 20 commits and rollback across restarts at each of 2, 8 and 16 vCPUs, 64 MiB RSS growth budget |
+| `linux-native` | 15 minutes | ARM64 and x86-64 hosts, [applications](../../tools/qualification/unkernel/applications.py), 20 commits per topology, concurrent npm builds, cold staging, SMP KWSNAP1 and a 64 MiB RSS growth budget |
 | `linux-native-day` | 24 hours | Same checks on dedicated Linux runners labeled `cellule-unkernel-soak` and `ARM64` or `X64` |
 | `linux-coverage` | Workload dependent | Scale tests, managed worker recovery, dashboard leases and ARM64 image compatibility |
 | `linux-scale` | Workload dependent | Worker revocation, SMP forks, disk restore, large streams and gateway stress |

@@ -545,6 +545,22 @@ impl GuestProcess {
             self.is_terminal() && (1..=CHUNK).contains(&max_bytes),
             Validation
         );
+        Ok(self.terminal_bytes(ctx, max_bytes).await?.into())
+    }
+
+    /// Read a merged PTY frame into a reusable, nonempty buffer of at most
+    /// 64 KiB. A short buffer preserves the remaining bytes. Zero means EOF.
+    pub async fn read_terminal_into(&self, ctx: &Context, buf: &mut [u8]) -> Result<usize> {
+        ensure!(
+            self.is_terminal() && (1..=CHUNK).contains(&buf.len()),
+            Validation
+        );
+        let bytes = self.terminal_bytes(ctx, buf.len()).await?;
+        buf[..bytes.len()].copy_from_slice(&bytes);
+        Ok(bytes.len())
+    }
+
+    async fn terminal_bytes(&self, ctx: &Context, max_bytes: usize) -> Result<bytes::Bytes> {
         self.owner
             .upgrade()
             .context(WorkspaceFenced)?
@@ -554,7 +570,7 @@ impl GuestProcess {
                     *tail = self.process.read(false, CHUNK).await?.into();
                 }
                 let take = tail.len().min(max_bytes);
-                Ok(tail.split_to(take).into())
+                Ok(tail.split_to(take))
             })
             .await
     }
@@ -642,14 +658,20 @@ impl GuestTcp {
     }
 
     pub async fn read_chunk(&mut self, ctx: &Context) -> Result<Vec<u8>> {
+        let mut bytes = vec![0; CHUNK];
+        let n = self.read_into(ctx, &mut bytes).await?;
+        bytes.truncate(n);
+        Ok(bytes)
+    }
+
+    /// Read into a reusable buffer of 1–65536 bytes. Zero means peer EOF.
+    pub async fn read_into(&mut self, ctx: &Context, buf: &mut [u8]) -> Result<usize> {
+        ensure!((1..=CHUNK).contains(&buf.len()), Validation);
         self.owner
             .upgrade()
             .context(WorkspaceFenced)?
             .checked(ctx, async {
-                let mut bytes = vec![0; CHUNK];
-                let n = AsyncReadExt::read(&mut self.stream, &mut bytes).await?;
-                bytes.truncate(n);
-                Ok(bytes)
+                Ok(AsyncReadExt::read(&mut self.stream, buf).await?)
             })
             .await
     }

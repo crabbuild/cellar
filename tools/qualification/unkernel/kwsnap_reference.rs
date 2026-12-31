@@ -18,10 +18,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some(_) => return Err("unexpected exchange mode".into()),
     };
     let saved = Snapshot::read_file(&before).map_err(|e| format!("decode: {e:?}"))?;
+    let cpus = saved.cpus();
     let options = Options {
         kernel: Some(kernel),
         restore: Some(Arc::new(saved)),
-        cpus: 1,
+        cpus,
         jit: false,
         vsock: Some(Vsock::closed()),
         net: None,

@@ -83,7 +83,7 @@ impl Cell for Worker {
 #[allow(clippy::disallowed_methods)] // CLI file IO occurs outside the running node.
 pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     const USAGE: &str =
-        "usage: native-unkernel checkpoint (save|resume) DATA_DIR FILE KEY_FILE [KERNEL] or checkpoint (kwsnap-save|kwsnap-resume) DATA_DIR FILE [TRUSTED_DIGEST_FILE_FOR_RESUME] [KERNEL]";
+        "usage: native-unkernel checkpoint (save|resume) DATA_DIR FILE KEY_FILE [KERNEL] or checkpoint (kwsnap-save|kwsnap-resume) DATA_DIR FILE [TRUSTED_DIGEST_FILE_FOR_RESUME] [KERNEL [CPUS]]";
     let (save, raw) = match args.next().as_deref().and_then(|s| s.to_str()) {
         Some("save") => (true, false),
         Some("resume") => (false, false),
@@ -109,19 +109,29 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     let kernel = args
         .next()
         .unwrap_or_else(|| "tools/qualification/unkernel/unkernel.wasm".into());
-    ensure!(args.next().is_none(), USAGE);
+    let cpus = match args.next() {
+        Some(value) if raw => value.to_str().context(USAGE)?.parse::<u32>()?,
+        Some(_) => anyhow::bail!(USAGE),
+        None => 1,
+    };
+    ensure!((1..=16).contains(&cpus) && args.next().is_none(), USAGE);
+    let limit = if raw && cpus > 8 {
+        258 << 20
+    } else {
+        110 << 20
+    };
     let bytes = if save {
         ensure!(!path.try_exists()?, "checkpoint already exists");
         None
     } else {
         let mut bytes = Vec::new();
         std::fs::File::open(&path)?
-            .take((110 << 20) + 1)
+            .take(limit + 1)
             .read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= 110 << 20, "checkpoint too large");
+        ensure!(bytes.len() as u64 <= limit, "checkpoint too large");
         Some(bytes)
     };
-    let image = Arc::new(super::load_image(&std::fs::read(kernel)?)?);
+    let image = Arc::new(super::load_image(&std::fs::read(kernel)?, cpus, false)?);
     let config = Config::wasmtime(CLASS, image, Ownership::LocalChecksAndExpiry)?;
     let compute = Unkernel::new(if raw {
         let name = super::host::NAME;

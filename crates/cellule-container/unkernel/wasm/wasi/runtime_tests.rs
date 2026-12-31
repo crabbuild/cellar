@@ -81,6 +81,19 @@ async fn scratch_opens_only_the_validated_name_and_checks_quota_before_dispatch(
         }
         assert_eq!(read(&mut guest, 18).await?, [4, 0, 0, 0, 1, 0, 255, 10]);
         send(&mut guest, 2, &[0, 0, 0, 0, 4, 0, 0, 0]).await?;
+        // Invalid positional writes must issue no Linux calls.
+        for offset in [0u64, 4] {
+            let req = read(&mut guest, 20).await?;
+            assert_eq!(&req[..8], &[4, 0, 0, 0, 0, 0, 0, 0]);
+            assert_eq!(req[8..], offset.to_le_bytes());
+            let mut response = vec![0; 4];
+            response.extend(offset.to_le_bytes());
+            send(&mut guest, 2, &response).await?;
+            if offset == 0 {
+                assert_eq!(read(&mut guest, 18).await?, [4, 0, 0, 0, 1, 0, 255, 10]);
+                send(&mut guest, 2, &[0, 0, 0, 0, 4, 0, 0, 0]).await?;
+            }
+        }
         assert_eq!(
             read(&mut guest, 20).await?,
             [4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
