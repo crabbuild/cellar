@@ -420,6 +420,11 @@ impl Monitor {
         (s.automatic_renewals, s.last_renewal)
     }
 
+    #[cfg(test)]
+    pub(super) fn loopback_renewing(&self) -> bool {
+        self.0.lock().phase == "renewing"
+    }
+
     pub(super) fn accepted(&self, peer: Peer, now: u64) {
         let mut s = self.0.lock();
         s.last = Some(now);

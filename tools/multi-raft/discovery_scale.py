@@ -101,6 +101,7 @@ LIBRARY = (
     "raft::coordination_index::tests::batched_reads_share_paths_and_preserve_missing_and_repeated_slots",
     "raft::catalog::range_directory::inventory::tests::inventory_rejects_unrooted_routes_and_missing_births",
     "raft::discovery::tests::cold_join_spreads_across_catalog_and_visits_every_seed",
+    "raft::discovery::partition_tests::churn_timing_counts_only_new_automatic_renewals",
     "raft::discovery::tests::seed_selection_covers_large_rosters_and_tracks_changed_generations",
     "raft::discovery::tests::automatic_renewal_spreads_shared_failures_without_delaying_operator_actions",
     "raft::discovery::tests::automatic_writers_keep_distinct_slots_across_a_shared_outage",
@@ -535,8 +536,16 @@ def verify_recovery(output, *, load=False, churn=False):
         elif line.startswith("verified churn convergence "):
             view = json.loads(line.removeprefix("verified churn convergence "))
             if (view["owners"] != 1000 or not 0 < view["edges"] == view["expected_edges"] < 999000
-                    or not 0 < view["p99_ms"] <= view["last_ms"] or view["p99_ms"] >= 30_000):
-                raise ValueError("Incomplete or slow per-owner convergence after churn")
+                    or not 0 < view["p99_ms"] <= view["last_ms"]):
+                raise ValueError("Incomplete per-owner convergence after churn")
+            window = view.get("renewals", {})
+            counts = [window.get(k) for k in ("peak_renewing", "roster_changes", "confirmed")]
+            if not all(type(n) is int and n >= 0 for n in counts) or counts[0] > view["owners"]:
+                raise ValueError("Invalid churn renewal counts")
+            if view["p99_ms"] >= 30_000:
+                raise ValueError(f"Churn convergence p99 {view['p99_ms']} ms exceeds the <30 s target, "
+                                 f"last owner {view['last_ms']} ms, {counts[0]} renewing at peak, "
+                                 f"{counts[1]} roster changes, {counts[2]} confirmed automatic renewals")
             proofs.append("convergence")
         elif line.startswith("verified service churn "):
             trial = json.loads(line.removeprefix("verified service churn "))

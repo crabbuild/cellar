@@ -208,6 +208,82 @@ pub(super) async fn after_join(
     wait_for_convergence(rx, observers, 1000, revision, services, Some(scheduled)).await
 }
 
+// Diagnostics only. Keep the deadline anchored to the scheduled handoff
+// even when an unrelated owner has to retire and publish a new generation.
+struct RenewalWindow {
+    initial: Vec<u64>,
+    peak_renewing: usize,
+    last_renewing_ms: Option<u64>,
+    roster_changes: usize,
+    last_change_ms: Option<u64>,
+}
+
+impl RenewalWindow {
+    fn start(observers: &[Monitor]) -> Self {
+        Self {
+            initial: observers.iter().map(|m| m.loopback_renewals().0).collect(),
+            peak_renewing: 0,
+            last_renewing_ms: None,
+            roster_changes: 0,
+            last_change_ms: None,
+        }
+    }
+
+    fn sample(&mut self, observers: &[Monitor], elapsed: u64, changed: bool) {
+        let renewing = observers.iter().filter(|m| m.loopback_renewing()).count();
+        if renewing > 0 {
+            self.peak_renewing = self.peak_renewing.max(renewing);
+            self.last_renewing_ms = Some(elapsed);
+        }
+        if changed {
+            self.roster_changes += 1;
+            self.last_change_ms = Some(elapsed);
+        }
+    }
+
+    fn report(self, observers: &[Monitor]) -> Result<serde_json::Value> {
+        let mut confirmed = 0;
+        let mut causes = BTreeMap::<String, usize>::new();
+        for (monitor, before) in observers.iter().zip(self.initial) {
+            let (after, last) = monitor.loopback_renewals();
+            let delta = after.checked_sub(before).context("renewal counter reset")?;
+            if delta > 0 {
+                confirmed += delta;
+                let reason = last.context("missing renewal reason")?.to_string();
+                *causes.entry(reason).or_default() += 1;
+            }
+        }
+        Ok(serde_json::json!({
+            "peak_renewing": self.peak_renewing, "last_renewing_ms": self.last_renewing_ms,
+            "roster_changes": self.roster_changes, "last_change_ms": self.last_change_ms,
+            "confirmed": confirmed, "owners_by_last_cause": causes,
+        }))
+    }
+}
+
+#[test]
+fn churn_timing_counts_only_new_automatic_renewals() -> Result<()> {
+    use super::observation::Renewal;
+    let owners = [Monitor::default(), Monitor::default()];
+    owners[0].renewed(Renewal::TrustExpired);
+    let mut window = RenewalWindow::start(&owners);
+    owners[0].phase("renewing");
+    window.sample(&owners, 2700, false);
+    owners[0].renewed(Renewal::Defunct);
+    owners[1].renewed(Renewal::Rotation);
+    window.sample(&owners, 3100, true);
+    window.sample(&owners, 3600, false);
+    assert_eq!(
+        window.report(&owners)?,
+        serde_json::json!({
+            "peak_renewing":1, "last_renewing_ms":2700,
+            "roster_changes":1, "last_change_ms":3100,
+            "confirmed":1, "owners_by_last_cause":{"defunct":1}
+        })
+    );
+    Ok(())
+}
+
 async fn wait_for_convergence(
     rx: &watch::Receiver<Trust>,
     observers: &[Monitor],
@@ -217,6 +293,7 @@ async fn wait_for_convergence(
     scheduled: Option<u64>,
 ) -> Result<()> {
     let start = asyncrt::mono_ms();
+    let mut window = scheduled.map(|_| RenewalWindow::start(observers));
     let mut matches_since = vec![None; observers.len()];
     let mut prior = None;
     asyncrt::timeout(
@@ -280,9 +357,17 @@ async fn wait_for_convergence(
         let mut samples = Vec::new();
         let mut seen = BTreeSet::new();
         let mut pending_renewals = 0;
-        if scheduled.is_some() && prior.as_ref() != Some(&rosters) {
-            matches_since.fill(None);
-            prior = Some(rosters.clone());
+        if let (Some(origin), Some(window)) = (scheduled, &mut window) {
+            let changed = prior.as_ref() != Some(&rosters);
+            window.sample(
+                observers,
+                asyncrt::mono_ms().saturating_sub(origin),
+                changed && prior.is_some(),
+            );
+            if changed {
+                matches_since.fill(None);
+                prior = Some(rosters.clone());
+            }
         }
         for (index, observer) in observers.iter().enumerate() {
             let (id, observed) = observer.loopback_members();
@@ -367,7 +452,7 @@ async fn wait_for_convergence(
                             && p.epoch == member.epoch));
                 }
             }
-            if scheduled.is_some() {
+            if let Some(window) = window {
                 let mut times = matches_since
                     .into_iter()
                     .collect::<Option<Vec<_>>>()
@@ -379,6 +464,7 @@ async fn wait_for_convergence(
                     serde_json::json!({
                         "owners": times.len(), "p99_ms": p99, "last_ms": times.last(),
                         "edges": edges, "expected_edges": target,
+                        "renewals": window.report(observers)?,
                     })
                 );
             }
@@ -386,7 +472,12 @@ async fn wait_for_convergence(
             super::tests::failures(observers);
             return Ok(());
         }
-        ensure!(elapsed < 180_000, "partition convergence timeout");
+        if elapsed >= 180_000 {
+            if let Some(window) = window {
+                eprintln!("churn timeout renewals {}", window.report(observers)?);
+            }
+            anyhow::bail!("partition convergence timeout");
+        }
         let interval = if scheduled.is_some() { 250 } else { 5000 };
         asyncrt::sleep(Duration::from_millis(interval)).await;
     }

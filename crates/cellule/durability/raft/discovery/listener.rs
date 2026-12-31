@@ -608,7 +608,16 @@ impl FleetDiscoveryListener {
         } else {
             rng.gen_range(1000..=spread)
         };
-        let mut attempt_at = asyncrt::mono_ms().saturating_add(initial).max(not_before);
+        let now = asyncrt::mono_ms();
+        let mut attempt_at = now.saturating_add(initial).max(not_before);
+        if spread != 0 {
+            tracing::info!(
+                event = "service_discovery_renewal_scheduled",
+                reason = %cause,
+                delay_ms = attempt_at.saturating_sub(now),
+                "waiting for the first service generation write"
+            );
+        }
         let mut pending: Option<FleetTrustSnapshot> = None;
         let mut confirmed = None;
         loop {

@@ -214,7 +214,7 @@ Require exact read-back after a lost response. A missed deadline stops the liste
 | Unconfirmed publication without a local journal | Reconcile through `publish_discovery_service` with the original ID and payload. Check the current boot before attaching or replacing |
 | Unconfirmed withdrawal or crash without a local journal | Read the current binding. Retry withdrawal only for your boot. A revoked binding can still be withdrawn by its known boot ID |
 | Restart, changed address or new certificate | Set `replaces` to the current boot ID. Publish under a fresh request with a new leaf. The old listener stops on its next verified refresh |
-| Defunct owner or stale trust | Check the renewal reason, current binding and credentials. Let the listener rejoin. If it exits, publish a replacement before restarting |
+| Defunct owner or stale trust | Check `service_discovery_renewal_scheduled` for the cause and initial delay. Verify binding and credentials. Let the listener rejoin. Replace it if it exits |
 | Compromised credential | Revoke the affected application or gossip fingerprint. Replace or withdraw the binding by its known boot ID |
 | Change trust anchors | Drain services or use `begin_mixed_discovery_rollout`. Replace exact boots with fresh leaves at each barrier. Use both roots with old then new issuer, then the new root alone |
 | Retire or promote | Call `withdraw_discovery_service` for the exact current boot. Then cancel the reservation or register it as a managed host |
@@ -236,7 +236,7 @@ Rejection stops the listener. Failed reads cannot extend trust. Certificate clai
 - Run [`--hybrid-load --load-repetitions 2`](../../../tools/multi-raft/discovery_scale.py) on isolated versioned RustFS. Exercise hot and uniform traffic for individual and batched heartbeats with direct and shared reads, first with active Foca and again with all 1,000 listeners suspended.
 - Steady state requires zero authority PUTs and zero automatic renewals. Check `activity.discovery_renewal` for managed and service generation writes. A generation change needs a fenced catalog commit. Replaying that exact change checks its receipt without another write.
 - `--availability-prices` takes GET/HEAD and PUT rates per thousand and the rate per GiB read.
-  Run `--hybrid-recovery` for suspended repair or `--hybrid-churn` for ten replacements under writes. Only availability uses RustFS.
+  Run `--hybrid-recovery` for suspended repair or `--hybrid-churn` for ten replacements under writes. Only availability uses RustFS. Compare observed renewals and roster changes with convergence time after the last scheduled replacement.
 
 Each partition allows 512 service publications alongside managed hosts. Size for peak skew and churn. Partition count is immutable.
 

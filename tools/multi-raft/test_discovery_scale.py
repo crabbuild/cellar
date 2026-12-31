@@ -210,7 +210,8 @@ class DiscoveryScaleTests(unittest.TestCase):
                 yield f"verified automatic heartbeat takeover shards=32 epoch={epoch}"
             if mode == "active":
                 yield "verified churn convergence " + json.dumps(dict(
-                    owners=1000, p99_ms=12500, last_ms=34000, edges=142300, expected_edges=142300))
+                    owners=1000, p99_ms=12500, last_ms=34000, edges=142300, expected_edges=142300,
+                    renewals=dict(peak_renewing=1, confirmed=2, roster_changes=3)))
             else:
                 yield "all 1000 Foca listeners suspended before loss"
             yield "verified service churn " + json.dumps(dict(
@@ -226,6 +227,10 @@ class DiscoveryScaleTests(unittest.TestCase):
         rows = [*evidence("targeted"), *evidence("active")]
         output = "\n".join(rows)
         scale.verify_recovery(output, churn=True)
+        with self.assertRaisesRegex(ValueError, "30000 ms.*34000 ms.*1 renewing.*3 roster changes.*2 confirmed"):
+            scale.verify_recovery(output.replace("12500", "30000"), churn=True)
+        with self.assertRaisesRegex(ValueError, "renewal counts"):
+            scale.verify_recovery(output.replace('"confirmed": 2', '"confirmed": -1'), churn=True)
         for row in set(rows):
             for replacement in ("", row + "\n" + row):
                 with self.assertRaises(ValueError):
