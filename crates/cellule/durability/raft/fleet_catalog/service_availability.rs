@@ -236,8 +236,8 @@ impl FleetCatalog {
             deadline: now.mono.saturating_add(5000),
             renew_at: now.mono,
         };
-        lease
-            .publish(now)
+        crate::bucket::CatalogPurpose::Heartbeat
+            .during(lease.publish(now))
             .await
             .context("commit and verify first heartbeat")?;
         Ok(lease)
@@ -267,7 +267,9 @@ impl ServiceHeartbeat {
             self.body.sequence = next.sequence;
             self.body.issued = next.issued;
             self.body.predecessor_expiry = next.predecessor_expiry;
-            self.publish(now).await?;
+            crate::bucket::CatalogPurpose::Heartbeat
+                .during(self.publish(now))
+                .await?;
         }
     }
 

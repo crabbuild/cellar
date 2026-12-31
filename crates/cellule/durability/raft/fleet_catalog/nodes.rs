@@ -577,7 +577,9 @@ impl FleetHostAuthorization {
         previous: Option<&FleetTrustSnapshot>,
         timeout: Duration,
     ) -> Result<FleetTrustSnapshot> {
-        let verified = self.catalog.base_trust(previous, timeout).await?;
+        let verified = crate::bucket::CatalogPurpose::ManagedTrust
+            .during(self.catalog.base_trust(previous, timeout))
+            .await?;
         self.require_running_successor(
             verified
                 .node(self.node)

@@ -3,6 +3,7 @@
 //! A queue, never a cache. Each resolver or bound server owns its own
 //! queue. A read leaves the queue before its first authority operation.
 use super::*;
+use crate::bucket::CatalogPurpose;
 use crate::raft::fleet_catalog::{FleetCatalogError, FleetServiceStatus};
 use cellule_logic::consensus::NodeId;
 use futures_util::{
@@ -16,6 +17,16 @@ pub(super) enum Phase {
     Resolve,
     Confirm,
     Admit([u8; 32]),
+}
+
+impl Phase {
+    fn purpose(self) -> CatalogPurpose {
+        match self {
+            Self::Resolve => CatalogPurpose::ClientResolve,
+            Self::Confirm => CatalogPurpose::ClientConfirm,
+            Self::Admit(_) => CatalogPurpose::ServerAdmit,
+        }
+    }
 }
 
 type Answer = Result<Option<FleetServiceStatus>, Arc<FleetCatalogError>>;
@@ -70,7 +81,11 @@ impl Reads {
                 }
                 q.pending.retain(|p| p.phase != phase);
             }
-            let result = reader.service_status(node, LIMIT).await.map_err(Arc::new);
+            let result = phase
+                .purpose()
+                .during(reader.service_status(node, LIMIT))
+                .await
+                .map_err(Arc::new);
             let mut q = state.0.lock();
             if epoch != q.epoch {
                 return Err(Arc::new(FleetCatalogError::Conflict));
@@ -107,7 +122,10 @@ pub(super) async fn status(
     timeout: Duration,
 ) -> Result<Option<FleetServiceStatus>, FleetServiceDialError> {
     let Some(reads) = reads else {
-        return Ok(catalog.service_status(node, timeout).await?);
+        return Ok(phase
+            .purpose()
+            .during(catalog.service_status(node, timeout))
+            .await?);
     };
     // Each waiter is already inside its own absolute handshake deadline.
     let (epoch, read) = reads.enqueue(phase, catalog, node)?;

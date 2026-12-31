@@ -280,9 +280,8 @@ impl FleetDiscoveryListener {
         let signer = self.catalog.heartbeat_signer();
         // A stop cannot cancel an entered publication. Resolve the same
         // journal request first, then retire it without opening traffic.
-        if !self
-            .catalog
-            .publish_listener(
+        if !crate::bucket::CatalogPurpose::Registration
+            .during(self.catalog.publish_listener(
                 request,
                 registration,
                 &options,
@@ -292,7 +291,7 @@ impl FleetDiscoveryListener {
                     signer.as_ref(),
                 ),
                 || *stop.borrow() || stop.has_changed().is_err(),
-            )
+            ))
             .await
             .context("service publication")?
         {
@@ -301,9 +300,11 @@ impl FleetDiscoveryListener {
         let result = self
             .listen(options, listener, application, signer, stop)
             .await;
-        if let Err(error) = self
-            .catalog
-            .withdraw_listener(request, self.local, self.boot)
+        if let Err(error) = crate::bucket::CatalogPurpose::Registration
+            .during(
+                self.catalog
+                    .withdraw_listener(request, self.local, self.boot),
+            )
             .await
         {
             let context = match result {

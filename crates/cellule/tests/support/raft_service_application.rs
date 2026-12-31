@@ -555,6 +555,48 @@ async fn replacement_during_final_read_fences_an_authenticated_dial() -> Result<
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revocation_during_shared_confirmation_never_dispatches() -> Result<()> {
+    let f = Fixture::new().await?;
+    let mut live = serve(&f, TIMEOUT).await?;
+    live.resolver = live.resolver.with_shared_reads();
+    live.ready.send_replace(true);
+    let node = live.reg.reservation.spec.node;
+    let current = f.catalog.resolve_service(node, TIMEOUT).await?.unwrap();
+    let before = f.catalog.object_traffic().activity;
+    let (gate, task) = paused_dial(&f, &live).await?;
+    let waiting = f.catalog.object_traffic().activity;
+    ensure!(waiting.client_resolve.gets > before.client_resolve.gets);
+    ensure!(waiting.client_confirm.gets > before.client_confirm.gets);
+    ensure!(waiting.server_admit.gets == before.server_admit.gets);
+    let cut = f.catalog.read(TIMEOUT).await?;
+    let denied = f
+        .catalog
+        .revoke_discovery_certificate(
+            &cut,
+            &request(3, cut.revision()),
+            current.application_certificate.unwrap(),
+            TIMEOUT,
+        )
+        .await;
+    gate.resume.notify_one();
+    denied?;
+    ensure!(matches!(
+        task.await?,
+        Err(DialError::Unauthorized | DialError::Superseded)
+    ));
+    ensure!(live
+        .task
+        .await?
+        .unwrap_err()
+        .to_string()
+        .contains("superseded or revoked"));
+    ensure!(live.calls.load(Ordering::Acquire) == 0);
+    ensure!(f.catalog.object_traffic().activity.server_admit.gets == before.server_admit.gets);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn denial_and_dial_timeout_do_not_admit_work() -> Result<()> {
     let f = Fixture::new().await?;
     let live = serve(&f, TIMEOUT).await?;
