@@ -200,6 +200,7 @@ pub(super) struct Machine {
     bytes: AtomicU32,
     native: Arc<AtomicU32>,
     retry_bytes: AtomicUsize,
+    probe_bytes: AtomicU32,
     compile_ns: AtomicU64,
     changes: AtomicU64,
     dispatch: Mutex<Dispatch>,
@@ -283,6 +284,7 @@ impl Machine {
             bytes: AtomicU32::new(VM_BYTES),
             native: Arc::default(),
             retry_bytes: AtomicUsize::new(0),
+            probe_bytes: AtomicU32::new(VM_BYTES),
             compile_ns: AtomicU64::new(0),
             changes: AtomicU64::new(0),
             settings,
@@ -295,11 +297,25 @@ impl Machine {
         }
     }
 
-    fn admit(&self, len: usize) -> bool {
-        // After a refused image, avoid compiling again until one of that
-        // size would fit. Attempts and source bytes are never refunded.
+    fn waiting_for_space(&self) -> bool {
         let available = VM_NATIVE_BYTES - self.native.load(Relaxed);
-        if self.retry_bytes.load(Relaxed) > available as usize
+        self.retry_bytes.load(Relaxed) > available as usize
+    }
+
+    // After a refused image we can still bind a live translation. Bound
+    // these extra lookups independently so repeated misses cannot trigger
+    // unbounded guest reads or hashing, or consume the next compile attempt.
+    fn probe(&self, len: usize) -> bool {
+        self.remaining.load(Relaxed) > 0
+            && self.bytes.load(Relaxed) >= len as u32
+            && self
+                .probe_bytes
+                .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(len as u32))
+                .is_ok()
+    }
+
+    fn admit(&self, len: usize, reused: bool) -> bool {
+        if (!reused && self.waiting_for_space())
             || self
                 .remaining
                 .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
@@ -345,11 +361,14 @@ impl Machine {
     // Use the VM's cumulative cost after 16 KiB to smooth individual stalls.
     fn feedback(&self) -> i32 {
         let bytes = u64::from(VM_BYTES - self.bytes.load(Relaxed));
-        if bytes < 16 * 1024 {
+        // Large page alignment can fill the image budget before enough
+        // source has accumulated for a useful timing estimate.
+        let pressure = self.native.load(Relaxed) >= VM_NATIVE_BYTES * 3 / 4;
+        if !pressure && bytes < 16 * 1024 {
             return 0;
         }
         // 200 ns per source byte is about 205 us per KiB.
-        if self.compile_ns.load(Relaxed) > bytes * 200 {
+        if pressure || self.compile_ns.load(Relaxed) > bytes * 200 {
             self.settings.backoffs.fetch_add(1, Relaxed);
             2
         } else {
@@ -502,6 +521,7 @@ async fn install(
     ptr: usize,
     len: usize,
     index: u32,
+    probing: bool,
 ) -> Result<bool> {
     let bytes = host::read(ram, ptr, len)?;
     let key: [u8; 32] = Sha256::digest(&bytes).into();
@@ -512,6 +532,9 @@ async fn install(
         .get(&key)
         .and_then(Weak::upgrade);
     let reused = cached.is_some();
+    if probing && !vm.admit(len, reused) {
+        return Ok(false);
+    }
     let image = match cached {
         Some(image) => image,
         None => {
@@ -713,10 +736,12 @@ pub(super) fn link(
                     vm.settings.rejected.fetch_add(1, Relaxed);
                     return Ok(-1);
                 }
-                if !vm.admit(len as usize) {
+                let len = len as usize;
+                let probing = vm.waiting_for_space() && vm.probe(len);
+                if !probing && !vm.admit(len, false) {
                     return Ok(-1);
                 }
-                let result = install(&mut c, &memory, &vm, ptr as usize, len as usize, index).await;
+                let result = install(&mut c, &memory, &vm, ptr as usize, len, index, probing).await;
                 let elapsed = c.data().checked_guest_time_ns()?.saturating_sub(start);
                 vm.compile_ns.fetch_add(elapsed, Relaxed);
                 vm.settings.compile_ns.fetch_add(elapsed, Relaxed);
@@ -828,8 +853,8 @@ mod tests {
         let next = Machine::new(settings.clone());
         let _live = vm.charge(VM_NATIVE_BYTES as usize - 1).unwrap();
         assert!(vm.charge(2).is_none());
-        assert!(!vm.admit(128));
-        assert!(next.admit(128) && next.charge(1024).is_some());
+        assert!(!vm.admit(128, false));
+        assert!(next.admit(128, false) && next.charge(1024).is_some());
         let stats = settings.stats();
         assert_eq!(stats.exhausted, 2);
         assert_eq!(stats.peak_vm_bytes, u64::from(VM_NATIVE_BYTES - 1));
@@ -840,18 +865,18 @@ mod tests {
     fn refused_images_wait_for_space_without_spending_the_next_attempt() {
         let settings = Arc::new(Settings::new(4).unwrap());
         let vm = Machine::new(settings.clone());
-        assert!(vm.admit(128));
+        assert!(vm.admit(128, false));
         let large = vm.charge(VM_NATIVE_BYTES as usize - 2).unwrap();
-        assert!(vm.admit(128));
+        assert!(vm.admit(128, false));
         let small = vm.charge(2).unwrap();
-        assert!(vm.admit(128));
+        assert!(vm.admit(128, false));
         assert!(vm.charge(3).is_none());
         drop(small);
-        assert!(!vm.admit(128));
+        assert!(!vm.admit(128, false));
         drop(large);
-        assert!(vm.admit(128));
+        assert!(vm.admit(128, false));
         let _live = vm.charge(3).unwrap();
-        assert!(!vm.admit(128));
+        assert!(!vm.admit(128, false));
         assert_eq!(settings.stats().exhausted, 3);
         assert_eq!(settings.stats().source_bytes, 4 * 128);
         assert_eq!(settings.stats().peak_vm_bytes, u64::from(VM_NATIVE_BYTES));
@@ -862,13 +887,13 @@ mod tests {
         let settings = Arc::new(Settings::new(2).unwrap());
         let vm = Machine::new(settings.clone());
         for _ in 0..2 {
-            assert!(vm.admit(128));
+            assert!(vm.admit(128, false));
             let charge = vm.charge(VM_NATIVE_BYTES as usize).unwrap();
             assert_eq!(vm.native.load(Relaxed), VM_NATIVE_BYTES);
             drop(charge);
             assert_eq!(vm.native.load(Relaxed), 0);
         }
-        assert!(!vm.admit(128));
+        assert!(!vm.admit(128, false));
         assert_eq!(
             settings.stats().native_bytes,
             2 * u64::from(VM_NATIVE_BYTES)
@@ -878,15 +903,34 @@ mod tests {
     }
 
     #[test]
+    fn pressure_limits_probes_and_backs_off_even_for_small_sources() {
+        let settings = Arc::new(Settings::new(2).unwrap());
+        let vm = Machine::new(settings.clone());
+        let live = vm.charge(VM_NATIVE_BYTES as usize).unwrap();
+        assert_eq!(vm.feedback(), 2);
+        assert!(vm.charge(1).is_none());
+        for _ in 0..VM_BYTES as usize / BLOCK_BYTES {
+            assert!(vm.probe(BLOCK_BYTES));
+        }
+        assert!(!vm.probe(1));
+        assert!(!vm.admit(1, false));
+        assert_eq!(vm.remaining.load(Relaxed), 2);
+        assert_eq!(vm.bytes.load(Relaxed), VM_BYTES);
+        drop(live);
+        assert_eq!(vm.feedback(), 0);
+        assert!(vm.admit(1, false));
+    }
+
+    #[test]
     fn kwemu_cost_feedback_is_local_and_can_recover() {
         let settings = Arc::new(Settings::new(8).unwrap());
         let vm = Machine::new(settings.clone());
         vm.compile_ns.store(4_000_000, Relaxed);
-        assert!(vm.admit(8192));
+        assert!(vm.admit(8192, false));
         assert_eq!(vm.feedback(), 0);
-        assert!(vm.admit(8192));
+        assert!(vm.admit(8192, false));
         assert_eq!(vm.feedback(), 2);
-        assert!(vm.admit(8192));
+        assert!(vm.admit(8192, false));
         assert_eq!(vm.feedback(), 1);
         assert_eq!(Machine::new(settings.clone()).feedback(), 0);
         assert_eq!(settings.stats().backoffs, 1);
@@ -898,15 +942,15 @@ mod tests {
         let settings = Arc::new(Settings::new(2).unwrap());
         let a = Machine::new(settings.clone());
         let b = Machine::new(settings.clone());
-        assert!(a.admit(20) && a.admit(30) && !a.admit(10));
-        assert!(b.admit(40) && b.admit(50));
+        assert!(a.admit(20, false) && a.admit(30, false) && !a.admit(10, false));
+        assert!(b.admit(40, false) && b.admit(50, false));
         assert_eq!(settings.stats().source_bytes, 140);
         assert_eq!(settings.stats().exhausted, 1);
         let vm = Machine::new(Arc::new(Settings::new(512).unwrap()));
         for _ in 0..VM_BYTES as usize / BLOCK_BYTES {
-            assert!(vm.admit(BLOCK_BYTES));
+            assert!(vm.admit(BLOCK_BYTES, false));
         }
-        assert!(!vm.admit(1));
+        assert!(!vm.admit(1, false));
     }
 
     #[test]

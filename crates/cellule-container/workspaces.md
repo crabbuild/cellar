@@ -207,8 +207,8 @@ until unmount. Concurrent generation changes prevent publication.
 - The guest can change ordinary permission bits on private files and
   directories. Modes follow the inode through renames, hard links and
   successful commits. The mount root and host grants keep fixed permissions.
-- Hard links to private files or symlinks share one payload. Each name counts
-  toward the entry limit. Host grants exclude links and special files.
+- Hard links share private file or symlink data. Each name counts toward the entry limit.
+  Appends use the shared length under lock. Host grants exclude links and special files.
 
 On Unix, `Job::host_files` accepts an open directory and explicit relative
 paths to existing regular files, such as `reports/summary.csv`. Only the

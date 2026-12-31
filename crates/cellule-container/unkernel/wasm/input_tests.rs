@@ -434,7 +434,7 @@ fn trees_validate_parents_and_directory_budgets() -> Result<()> {
     assert_eq!(replies[4], 111);
     assert_eq!(&replies[7..9], &[3, 0]);
     assert_eq!([replies[9], replies[22], replies[35]], [0x80, 0x80, 0]);
-    assert_eq!(server.fids[&2], 2);
+    assert_eq!(server.fids[&2].id, 2);
     Ok(())
 }
 
@@ -475,9 +475,9 @@ fn expanded_private_tree_paginates_by_stable_slot_after_a_move() -> Result<()> {
         tree::rename(&mut files, 1, 2, "renamed").unwrap();
         assert_eq!(tree::walk(&files, 1, ".."), Ok(2));
         assert_eq!(tree::walk(&files, 1, "f4093"), Ok(4096));
-        assert_eq!(tree::links(&files, ROOT), 3);
-        assert_eq!(tree::links(&files, 2), 3);
-        assert_eq!(tree::links(&files, 3), 0);
+        assert_eq!(files.links(ROOT), 3);
+        assert_eq!(files.links(2), 3);
+        assert_eq!(files.links(3), 0);
         assert_eq!(files.used, 4094);
     }
     assert!(page(&mut server, cookie)?.ends_with(b"f0001"));
@@ -511,7 +511,7 @@ fn larger_shares_charge_each_private_inode_once_and_require_an_explicit_grant() 
             Err(28)
         );
         tree::unlink(&mut files, 1, false).unwrap();
-        assert_eq!(tree::links(&files, 1), 1);
+        assert_eq!(files.links(1), 1);
         assert_eq!(files.used, 9 << 20);
         share::change(&mut files, 0, 0, None)?;
         assert_eq!(files.used, 1 << 20);
@@ -617,7 +617,7 @@ fn hard_links_share_io_and_survive_rename_replacement_and_unlink() -> Result<()>
         assert_eq!(tree::inode(&files, alias), owner);
         let d = tree::create(&mut files, ROOT, "d", File::Private(vec![1], 0o600)).unwrap();
         tree::rename(&mut files, d, ROOT, "b").unwrap();
-        assert_eq!(tree::links(&files, owner), 1);
+        assert_eq!(files.links(owner), 1);
     }
     let mut records = next.contents()?;
     records.sort();
@@ -662,7 +662,7 @@ fn hard_links_cannot_escape_grants_form_cycles_or_double_charge_data() -> Result
             tree::link(&mut files, ROOT, i, &format!("alias{i}")).unwrap();
         }
         assert_eq!(tree::link(&mut files, ROOT, 1, "extra"), Err(28));
-        assert_eq!(tree::links(&files, 1), 128);
+        assert_eq!(files.links(1), 128);
         share::change(&mut files, 0, 0, Some(b"x"))?;
         assert!(share::change(&mut files, 0, share::MAX, Some(b"x")).is_err());
     }
@@ -855,5 +855,101 @@ fn directory_mount_freezes_names_and_rejects_links_and_overflow() -> Result<()> 
         std::fs::write(tmp.path().join(i.to_string()), [])?;
     }
     assert!(Input::directory(&root, false).is_err());
+    Ok(())
+}
+
+#[test]
+fn append_is_per_fid_and_tracks_eof_through_hard_links_and_truncation() -> Result<()> {
+    let input = Input::private(vec![
+        ("a".into(), b"abc".to_vec()),
+        ("//b//a".into(), vec![]),
+    ])?;
+    let mut server = Server::new(input.clone());
+    server.bind(1, 1).unwrap();
+    server.bind(2, 2).unwrap();
+    let mut open = 1u32.to_le_bytes().to_vec();
+    open.extend((DOTL_APPEND | 1).to_le_bytes());
+    assert_eq!(exchange(&mut server, 12, &open)?[4], 13);
+    let write = |server: &mut Server, fid: u32, byte: u8| -> Result<()> {
+        let mut request = fid.to_le_bytes().to_vec();
+        request.extend(0u64.to_le_bytes());
+        request.extend(1u32.to_le_bytes());
+        request.push(byte);
+        assert_eq!(
+            exchange(server, 118, &request)?,
+            frame(119, &1u32.to_le_bytes())
+        );
+        Ok(())
+    };
+    write(&mut server, 1, b'd')?;
+    write(&mut server, 2, b'X')?;
+    assert_eq!(attributes(&mut server, 1)?.2, 4);
+    assert_eq!(exchange(&mut server, 26, &setattr(2, 8, 0, 2))?[4], 27);
+    write(&mut server, 1, b'e')?;
+    assert_eq!(exchange(&mut server, 120, &1u32.to_le_bytes())?[4], 121);
+    server.bind(1, 1).unwrap();
+    write(&mut server, 1, b'Y')?;
+    let mut stored = input.contents()?;
+    stored.sort();
+    assert_eq!(
+        stored,
+        vec![("//b//a".into(), vec![]), ("a".into(), b"Ybe".to_vec())]
+    );
+    Ok(())
+}
+
+#[test]
+fn directory_only_opens_fail_before_truncation_and_create_preserves_append() -> Result<()> {
+    let input = Input::private(vec![("a".into(), b"abc".to_vec())])?;
+    let mut server = Server::new(input.clone());
+    server.bind(1, 1).unwrap();
+    server.bind(2, ROOT).unwrap();
+    let mut open = 1u32.to_le_bytes().to_vec();
+    open.extend((DOTL_DIRECTORY | 0o1000).to_le_bytes());
+    assert_eq!(
+        exchange(&mut server, 12, &open)?,
+        frame(7, &20u32.to_le_bytes())
+    );
+    let mut create = b"\x02\0\0\0\x01\0b".to_vec();
+    create.extend((DOTL_APPEND | 1).to_le_bytes());
+    create.extend(0o600u32.to_le_bytes());
+    create.extend(0u32.to_le_bytes());
+    assert_eq!(exchange(&mut server, 14, &create)?[4], 15);
+    for _ in 0..2 {
+        assert_eq!(
+            exchange(&mut server, 118, b"\x02\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0x")?[4],
+            119
+        );
+    }
+    assert_eq!(
+        input.contents()?,
+        vec![("a".into(), b"abc".to_vec()), ("b".into(), b"xx".to_vec())]
+    );
+    Ok(())
+}
+
+#[test]
+fn directory_link_counts_follow_replacement_detach_and_inferred_parents() -> Result<()> {
+    let frozen = Input::new([
+        ("x/y/z".into(), Bytes::new()),
+        ("x/w/t".into(), Bytes::new()),
+    ])?;
+    let files = frozen.files.lock().unwrap();
+    assert_eq!(files.links(ROOT), 3);
+    assert_eq!(files.links(files.resolve("x").unwrap()), 4);
+    drop(files);
+    let input = Input::private(vec![("x/".into(), vec![]), ("y/".into(), vec![])])?;
+    let mut files = input.files.lock().unwrap();
+    let a = tree::create(&mut files, 1, "a", File::Directory(0o700)).unwrap();
+    let b = tree::create(&mut files, 2, "b", File::Directory(0o700)).unwrap();
+    assert_eq!((files.links(1), files.links(2)), (3, 3));
+    tree::rename(&mut files, a, 2, "b").unwrap();
+    assert_eq!((files.links(1), files.links(2)), (2, 3));
+    assert_eq!((files.links(a), files.links(b)), (2, 0));
+    tree::unlink(&mut files, a, true).unwrap();
+    assert_eq!(
+        (files.links(a), files.links(2), files.links(ROOT)),
+        (0, 2, 4)
+    );
     Ok(())
 }

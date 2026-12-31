@@ -1106,6 +1106,7 @@ impl Image {
                 continue;
             }
             if name == "sched_yield" {
+                let smp = self.cpus > 1;
                 let ram = memory.clone();
                 linker.func_wrap(imp.module(), name, move |c: Caller<'_, Shared>| {
                     c.data()
@@ -1114,6 +1115,11 @@ impl Image {
                         .host
                         .service(&ram, std::time::Duration::ZERO)
                         .map_err(|e| wasmtime::format_err!("sched_yield: {e:#}"))?;
+                    // Let runnable sibling vCPUs make progress on a busy
+                    // host. Never yield with the host service lock held.
+                    if smp {
+                        std::thread::yield_now();
+                    }
                     Ok::<_, wasmtime::Error>(0i32)
                 })?;
                 continue;

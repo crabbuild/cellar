@@ -385,6 +385,13 @@ def summarize(runs, metrics=METRICS):
             ns_per_source_byte=elapsed / compiled,
             mean_compile_seconds=elapsed / len(runs) / 1e9,
         )
+        # A VM can retire and replace images. Keep its peak live charge
+        # separate from cumulative image bytes and whole-process peak RSS.
+        latencies["jit_memory"] = dict(
+            peak_vm_bytes=max(run["jit"]["peak_vm_bytes"] for run in runs),
+            **{key: sum(run["jit"][key] for run in runs)
+               for key in ("native_bytes", "installed", "rebound", "exhausted")},
+        )
         activity = {}
         for op in JIT_OPERATIONS:
             samples = [sample for run in runs for sample in run["jit_activity"][op]]

@@ -345,12 +345,28 @@ async fn duplicate_installs(linked: bool) -> Result<()> {
             u64::from(charge)
         );
         assert_eq!(settings.stats().reused - before.reused, 1);
+        // A refused new image must not block a live hit. A miss still
+        // waits for room without consuming the last install attempt.
+        let pressure = if boot == 1 {
+            let full = vm.charge((VM_NATIVE_BYTES - charge) as usize).unwrap();
+            assert!(vm.charge(1).is_none());
+            host::put(&ram, 128, &block(7, linked))?;
+            assert_eq!(install.call_async(&mut owner, input(FIRST)).await?, -1);
+            host::put(&ram, 128, &bytes)?;
+            Some(full)
+        } else {
+            None
+        };
         // Even byte-identical replacement must invalidate the old instance.
         assert!(install.call_async(&mut owner, input(FIRST)).await? >= 0);
         refresh.call_async(&mut peer, ()).await?;
         assert!(!peer.data().slots.entries.contains_key(&FIRST));
         assert!(peer.data().slots.entries.contains_key(&(FIRST + 1)));
         assert_eq!(settings.stats().reused - before.reused, 2);
+        if pressure.is_some() {
+            assert_eq!(vm.native.load(Relaxed), VM_NATIVE_BYTES);
+        }
+        drop(pressure);
         assert_eq!(vm.native.load(Relaxed), charge);
         // Changing one immediate must compile a distinct image.
         host::put(&ram, 128, &block(7, linked))?;

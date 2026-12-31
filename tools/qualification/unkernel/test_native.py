@@ -170,6 +170,31 @@ class Native(unittest.TestCase):
         with self.assertRaises(ValueError):
             native.stage_summary(dict(report, samples=samples[:-1]), 20)
 
+    def test_unrestricted_mixed_preserves_scheduling_and_checks_reopen(self):
+        def execute(command, **kwargs):
+            self.assertEqual(command[0], "host")
+            if command[1] == "oci":
+                return json.dumps(dict(invocation_us=400, records=[]))
+            return json.dumps(batch(*map(int, command[-3:])))
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(native, "time") as clock, \
+                patch.object(native, "run_on", side_effect=AssertionError("unexpected affinity change")), \
+                patch.object(subprocess, "check_output", side_effect=execute) as run, \
+                patch.object(applications, "check") as check:
+            clock.monotonic_ns.side_effect = [0, 700000, 1000000, 1700000]
+            root = Path(directory)
+            native.mixed("host", "kernel", "disk", "digest", root, unrestricted=True)
+            self.assertEqual(run.call_count, 9)
+            self.assertEqual(check.call_count, 3)
+            for cpus in (8, 16):
+                result = json.loads((root / f"mixed-{cpus}.json").read_text())
+                self.assertEqual(result["scheduling"], "unrestricted")
+                self.assertEqual(result["build_nice_increment"], 0)
+                self.assertIsNone(result["build_cpus"])
+                self.assertIsNone(result["checkpoint_cpus"])
+                self.assertEqual(result["minimum_overlap_us"], 340)
+                self.assertEqual(result["reopened"], batch(cpus, 34, 1))
+
     def test_mixed_keeps_all_allowed_cpus_for_checkpoints(self):
         self.assertEqual(native.cpu_sets({7, 3, 10}), ([3], [3, 7, 10]))
         self.assertEqual(native.cpu_sets({7, 3}), ([3], [3, 7]))

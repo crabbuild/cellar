@@ -37,7 +37,8 @@ class Paired(unittest.TestCase):
                 row[METRICS.index("shell_loop_us")] = duration
                 rows.append(row)
                 activity["shell"].append(counters)
-            return dict(samples=rows, jit_activity=activity, jit=dict(source_bytes=64, compile_ns=200, reused=0),
+            return dict(samples=rows, jit_activity=activity, jit=dict(source_bytes=64, compile_ns=200, reused=0,
+                        peak_vm_bytes=64, native_bytes=64, installed=1, rebound=0, exhausted=0),
                         seconds=1, cpu_seconds=1, peak_rss_bytes=1)
 
         # A rebind is not a compile. An install with a zero clock delta or
@@ -337,6 +338,8 @@ class Paired(unittest.TestCase):
             summary = summarize([sample, other])
             self.assertEqual(summary["jit_cost"], dict(source_bytes=6144, compile_ns=22000, reused=1,
                              ns_per_source_byte=22000 / 6144, mean_compile_seconds=11000 / 1e9))
+            self.assertEqual(summary["jit_memory"], dict(peak_vm_bytes=16384, native_bytes=32768,
+                             installed=3, rebound=6, exhausted=4))
             by_op = summary["jit_activity"]
             self.assertEqual(by_op["shell"], dict(installed=2, rebound=6, compile_ns=20000, rounds_compiling=2))
             self.assertEqual(by_op["uname"], dict(installed=0, rebound=0, compile_ns=0, rounds_compiling=0))

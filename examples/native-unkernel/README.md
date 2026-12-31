@@ -371,7 +371,7 @@ On Linux glibc it trims once after timing and records `rss_after_trim` while res
 
 [Native qualification](../../tools/qualification/unkernel/native.py) uses Docker to package an ARM64 guest on each native host.
 Cached OCI jobs use the compute profile, a 60-second guest lifetime and a 70-second handler. Use `linux-native-10k` for 10,000 commits per host.
-`mixed` needs two CPUs minimum. It verifies overlap with lower-priority npm on one CPU and SMP on all allowed CPUs.
+`mixed` overlaps lower-priority single-CPU npm with SMP on all CPUs (minimum two). `--unrestricted` preserves both workloads’ affinity and priority.
 
 | SDK workflow mode | Minimum duration | Coverage |
 | --- | --- | --- |

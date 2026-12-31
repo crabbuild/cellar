@@ -119,8 +119,19 @@ def run_on(cpus, command, **kwargs):
         os.sched_setaffinity(0, original)
 
 
-def mixed(binary, kernel, disk, disk_hash, output):
-    build_cpus, checkpoint_cpus = cpu_sets(os.sched_getaffinity(0))
+def mixed(binary, kernel, disk, disk_hash, output, *, unrestricted=False):
+    # Leave the process scheduler untouched in the contention campaign.
+    # The controlled comparison still reserves capacity for checkpoints.
+    if unrestricted:
+        build_cpus = checkpoint_cpus = None
+    else:
+        build_cpus, checkpoint_cpus = cpu_sets(os.sched_getaffinity(0))
+
+    def execute(cpus, command, **kwargs):
+        if cpus is None:
+            return subprocess.check_output(command, **kwargs)
+        return run_on(cpus, command, **kwargs)
+
     suite = next(s for s in applications.SUITES if s.image == applications.NODE)
     cases = {case.name: case for case in suite.cases}
     with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=1) as pool:
@@ -137,8 +148,9 @@ def mixed(binary, kernel, disk, disk_hash, output):
             env = dict(os.environ, PATH=str(root), CELLULE_UNKERNEL_CACHE=str(cache))
             # A single-core mask for the SMP host can strand a Linux park
             # under contention. Restrict only the background OCI workload.
-            command = ["/usr/bin/nice", "-n", "6", *command]
-            report = json.loads(run_on(build_cpus, command, cwd=root, env=env, timeout=240))
+            if not unrestricted:
+                command = ["/usr/bin/nice", "-n", "6", *command]
+            report = json.loads(execute(build_cpus, command, cwd=root, env=env, timeout=240))
             applications.check(case, report["records"])
             return report["invocation_us"]
 
@@ -153,7 +165,7 @@ def mixed(binary, kernel, disk, disk_hash, output):
             def cycle(start, count):
                 command = [binary, "workspace", "cycle", root / f"data-{cpus}", key,
                            str(cpus), str(start), str(count)]
-                raw = run_on(checkpoint_cpus, command, cwd=ROOT, env=env, timeout=300 + 20 * count)
+                raw = execute(checkpoint_cpus, command, cwd=ROOT, env=env, timeout=300 + 20 * count)
                 report = json.loads(raw)
                 check_batch(report, cpus, start, count)
                 return report
@@ -166,7 +178,9 @@ def mixed(binary, kernel, disk, disk_hash, output):
             wall = (time.monotonic_ns() - began + 999) // 1000
             overlap = overlap_us(report, invocation, wall)
             result = dict(image=suite.image, rootfs_sha256=disk_hash, case="npm-build",
-                          build_cpus=build_cpus, build_nice_increment=6, checkpoint_cpus=checkpoint_cpus,
+                          scheduling="unrestricted" if unrestricted else "controlled",
+                          build_cpus=build_cpus, build_nice_increment=0 if unrestricted else 6,
+                          checkpoint_cpus=checkpoint_cpus,
                           primer=primer, concurrent=report, invocation_us=invocation,
                           wall_us=wall, minimum_overlap_us=overlap, reopened=cycle(34, 1))
             (output / f"mixed-{cpus}.json").write_text(json.dumps(result, indent=2))
@@ -209,11 +223,15 @@ def main():
     parser.add_argument("suite", choices=("applications", "checkpoints", "staging", "mixed"))
     parser.add_argument("binary", type=Path)
     parser.add_argument("output", type=Path, help="new directory for JSON reports only")
+    parser.add_argument("--unrestricted", action="store_true",
+                        help="run mixed without changing CPU affinity or priority")
     parser.add_argument("--expect-arch", choices=ELF_MACHINES, required=True)
     counts = parser.add_mutually_exclusive_group()
     counts.add_argument("--commits", type=int, help="total commits split across 2, 8 and 16 vCPUs")
     counts.add_argument("--rounds", type=int, help="checkpoint commits per guest CPU count (20 by default)")
     args = parser.parse_args()
+    if args.unrestricted and args.suite != "mixed":
+        parser.error("--unrestricted requires mixed")
     if args.rounds is not None or args.commits is not None:
         if args.suite != "checkpoints":
             parser.error("commit counts apply only to checkpoints")
@@ -248,7 +266,7 @@ def main():
         with tempfile.TemporaryDirectory() as tmp:
             disk = Path(tmp).resolve() / "root.ext4"
             disk_hash = applications.prepare(suite, disk)
-            mixed(binary, kernel, disk, disk_hash, args.output)
+            mixed(binary, kernel, disk, disk_hash, args.output, unrestricted=args.unrestricted)
     else:
         checkpoints(binary, args.output, args.rounds, args.commits)
 

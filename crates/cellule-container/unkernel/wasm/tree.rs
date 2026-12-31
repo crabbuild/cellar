@@ -38,20 +38,6 @@ pub(super) fn inode(files: &Files, id: usize) -> usize {
     id
 }
 
-pub(super) fn links(files: &Files, node: usize) -> u64 {
-    if is_dir(files, node) {
-        if directory(files, node).is_err() {
-            return 0;
-        }
-        // "." plus the parent entry, and ".." in each direct subdirectory.
-        return 2 + files
-            .children(node, 0)
-            .filter(|&child| is_dir(files, child))
-            .count() as u64;
-    }
-    files.links(node)
-}
-
 fn linkable(files: &Files, node: usize) -> bool {
     node != 0 && matches!(files[node - 1].1, File::Private(_, _) | File::Symlink(_))
 }
@@ -61,7 +47,7 @@ pub(super) fn link(files: &mut Files, dir: usize, source: usize, name: &str) -> 
     if !linkable(files, node) {
         return Err(1); // EPERM
     }
-    if links(files, node) == 0 {
+    if files.links(node) == 0 {
         return Err(ENOENT);
     }
     create(files, dir, name, File::HardLink(node))?;
@@ -109,6 +95,7 @@ pub(super) fn walk(files: &Files, dir: usize, name: &str) -> Reply<usize> {
             Ok(dir)
         }
         ".." => resolve(files, parent(directory(files, dir)?)),
+        _ if dir == 0 && share::valid(name) => resolve(files, name),
         _ => resolve(files, &child(files, dir, name)?),
     }
 }
