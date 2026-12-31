@@ -197,7 +197,39 @@ impl Managed {
                     let cut = self.fleet.read(TIMEOUT).await?;
                     for voter in 0..VOTERS {
                         cluster.inspect(voter, voter, cut.revision()).await?;
-                        RaftCellsOperator::new(cluster.service(voter)?)
+                        let operator = RaftCellsOperator::new(cluster.service(voter)?);
+                        if cluster.targeted && index == 0 && voter == 0 {
+                            // No route has ever been installed. Losing the process
+                            // directory must expire before submitting genesis.
+                            let outage = &cluster.store.hold_view_reads;
+                            outage.store(true, Ordering::Release);
+                            let attempt = operator
+                                .activate_managed_initial_group(
+                                    group.clone(),
+                                    Duration::from_millis(250),
+                                )
+                                .await;
+                            let waiting = cluster.store.active_view_reads.load(Ordering::Acquire);
+                            outage.store(false, Ordering::Release);
+                            cluster.store.view_reads_resume.notify_waiters();
+                            ensure!(waiting > 0, "no directory reads were in flight");
+                            ensure!(
+                                matches!(
+                                    &attempt,
+                                    Err(CellGroupStartupError::Refused(
+                                        CellGroupControllerError::Transport(
+                                            TransportError::Timeout
+                                        ) | CellGroupControllerError::Runtime(
+                                            RuntimeError::DeadlineExceeded
+                                        )
+                                    ))
+                                ),
+                                "cold activation during a directory outage: {attempt:?}"
+                            );
+                            let local = operator.observe_node(TIMEOUT).await?;
+                            ensure!(local.node.groups == 0 && local.registered_histories == 0);
+                        }
+                        operator
                             .activate_managed_initial_group(group.clone(), TIMEOUT)
                             .await?;
                     }

@@ -82,11 +82,9 @@ the old endpoint. D can probe C over discovery without opening a Raft session.
    address and certificate fingerprint to the exact boot in the node index.
    Require the existing engine sync, process publication and local checks
    before starting discovery. A boot claim alone cannot establish readiness.
-2. Resolve retained and assigned group peers, including learners and both
-   voter sets during joint consensus. Preserve recovery and attachment checks.
-   [Cold voters](../../../crates/cellule/application/consensus/group_client/startup.rs) request
-   missing birth endpoints together under the startup deadline. Recheck group
-   authorization before attachment. Bootstrapping never waits for SWIM.
+2. Resolve retained peers, learners and both voter sets during joint consensus.
+   [Cold voters](../../../crates/cellule/application/consensus/group_client/startup.rs) request missing birth endpoints
+   together under the startup deadline and recheck authority before attachment. They never wait for SWIM.
 3. Spread up to three contacts from a random offset. On [resume](discovery-operations.md#bound-rejoin-storms), prefer renewed peers once.
    Advance one roster position per cold retry. Above 64 owners in a partition,
    wait 2.1–3.1 seconds between attempts. Signed changes preserve the minimum.
