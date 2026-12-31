@@ -89,6 +89,64 @@ class DiscoveryScaleTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "500 ms"):
             scale.run_hybrid(case, None)
 
+    def test_version_inventory_follows_both_markers_and_counts_payloads_once(self):
+        def row(key, version, size, current="true"):
+            return (f"<Version><Key>private/{key}</Key><VersionId>{version}</VersionId>"
+                    f"<IsLatest>{current}</IsLatest><Size>{size}</Size></Version>")
+
+        def page(body, cursor=""):
+            return (200, {}, (f'<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                    f'<Name>bucket</Name><Prefix>private/</Prefix>{body}'
+                    f'<IsTruncated>{str(bool(cursor)).lower()}</IsTruncated>{cursor}'
+                    '</ListVersionsResult>').encode())
+
+        def inventory():
+            return store_probe.version_inventory("local", "bucket", "access", "secret", "private/")
+
+        key = "<NextKeyMarker>private/a</NextKeyMarker>"
+        cursor = key + "<NextVersionIdMarker>a+/1</NextVersionIdMarker>"
+        first = row("a", "a+/1", 3)
+        history = row("a", "prior", 7, "false")
+        last = row("b", "last", 5) + row("b", "original", 1, "false")
+        with patch("store_probe._client") as client:
+            client.return_value.side_effect = [page(first, cursor), page(history + last)]
+            self.assertEqual(inventory(), dict(objects=2, versions=4, historical_versions=2, min_versions=2,
+                                               current_bytes=8, historical_bytes=8, list_pages=2))
+            self.assertEqual(client.return_value.call_args.kwargs["query"],
+                             "key-marker=private%2Fa&max-keys=1000&prefix=private%2F&version-id-marker=a%2B%2F1&versions=")
+        for responses in (
+                [(403, {}, b"")], [(200, {}, b"<partial>")], [page("")], [page(first, key)],
+                [page(first, cursor), page(history, cursor)], [page(last + first)],
+                [page(history)], [page(first + first)], [page(first + row("a", "a+/1", 3, "false"))],
+                [page(first.replace("private/", "foreign/"))], [page(row("a", "null", 1))],
+                [page(first + "<DeleteMarker/>")], [page(first.replace("3", "-1"))]):
+            with patch("store_probe._client") as client, self.assertRaises(RuntimeError):
+                client.return_value.side_effect = responses
+                inventory()
+
+    def test_retained_versions_require_every_shard_or_individual_history(self):
+        env = dict(CELLULE_CELL_GROUPS_RUSTFS_ENDPOINT="local", CELLULE_CELL_GROUPS_RUSTFS_BUCKET="isolated",
+                   CELLULE_CELL_GROUPS_RUSTFS_PREFIX="comparison", AWS_ACCESS_KEY_ID="access",
+                   AWS_SECRET_ACCESS_KEY="secret")
+
+        def counts(endpoint, bucket, access, secret, prefix):
+            self.assertEqual((endpoint, bucket, access, secret), ("local", "isolated", "access", "secret"))
+            return dict(objects=32 if "996-true-" in prefix else 996, min_versions=2)
+
+        with patch("store_probe.version_inventory", side_effect=counts) as observe:
+            for cases in (scale.LOAD, scale.RECOVERY, scale.HYBRID):
+                report = scale.retained_heartbeats(env, cases)
+                self.assertEqual([item["case"] for item in report], list(cases))
+                self.assertNotIn("secret", json.dumps(report))
+            prefixes = {call.args[-1] for call in observe.call_args_list}
+            self.assertEqual(len(prefixes), 11)
+            self.assertIn("comparison/services-996-true-default-true/materialized/", prefixes)
+            self.assertIn("comparison/services-996-false-shared-true/materialized/", prefixes)
+        for n, minimum in ((31, 10), (32, 1), (996, 3)):
+            with patch("store_probe.version_inventory", return_value=dict(objects=n, min_versions=minimum)), \
+                    self.assertRaisesRegex(ValueError, "Incomplete retained"):
+                scale.retained_heartbeats(env, scale.RECOVERY)
+
     def test_versioned_probe_requires_the_original_bytes_and_version(self):
         def reply(status=200, body=b"", etag=None, version=None, modified="now", length="6"):
             response = MagicMock(status=status, headers={"ETag": etag, "x-amz-version-id": version,

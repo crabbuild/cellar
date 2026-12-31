@@ -7,6 +7,8 @@ For all hybrid trials use the optimized workflow profile and a dedicated host.
 With --backend, provide a running local.py backend. The runner allocates a
 fresh versioned bucket and checks guest clock offset before and after the run.
 Sample clock steps throughout the trial on each controlled kernel.
+After withdrawal, --backend inventories retained versions and payload bytes for
+each full trial. Its LIST calls are separate from timed workload traffic.
 Keep host and guest clocks within 500 ms throughout. Without --backend supply
 the explicit loopback RustFS fixture environment and a fresh versioned prefix.
 
@@ -308,6 +310,9 @@ def run_hybrid(selected, backend):
     if context:
         check_store_clock(context)
     trial_clock.verify(*clocks, offset_ns=bound)
+    if backend:
+        inventory = retained_heartbeats(env, selected)
+        print("retained heartbeat versions", json.dumps(inventory), file=sys.stderr)
     return result.stderr
 
 
@@ -395,6 +400,28 @@ def compare_load(output, prices=None):
 
 
 RECOVERY = ("raft::discovery::quorum_tests::rustfs_hybrid_suspended_thousand",)
+
+
+def retained_heartbeats(env, selected):
+    """Match each isolated RustFS prefix to its Rust fixture after withdrawal."""
+    from store_probe import version_inventory
+
+    if selected not in (LOAD, RECOVERY, HYBRID):
+        raise ValueError("Unknown heartbeat profile")
+    inventory = []
+    for case in selected:
+        batch = "_individual_" not in case
+        targeted = case.endswith("_targeted") or selected == RECOVERY
+        profile = ("shared" if "_shared" in case else "direct") if selected == LOAD else "default"
+        label = f"services-996-{str(batch).lower()}-{profile}-{str(targeted).lower()}"
+        prefix = env["CELLULE_CELL_GROUPS_RUSTFS_PREFIX"] + "/" + label + "/materialized/"
+        counts = version_inventory(env["CELLULE_CELL_GROUPS_RUSTFS_ENDPOINT"],
+                                   env["CELLULE_CELL_GROUPS_RUSTFS_BUCKET"],
+                                   env["AWS_ACCESS_KEY_ID"], env["AWS_SECRET_ACCESS_KEY"], prefix)
+        if counts["objects"] != (32 if batch else 996) or counts["min_versions"] < 2:
+            raise ValueError(f"Incomplete retained heartbeat history for {case}")
+        inventory.append(dict(case=case, **counts))
+    return inventory
 
 
 def verify_recovery(output):
