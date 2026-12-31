@@ -16,6 +16,7 @@ mod discovery_services;
 mod service_availability;
 mod service_batches;
 mod service_names;
+mod service_observations;
 mod service_reads;
 pub use service_availability::{
     FleetHeartbeatPressure, FleetServiceAvailability, FleetServiceStatus,

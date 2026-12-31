@@ -51,6 +51,18 @@ const MAX_SENDS: usize = 4;
 // A single gossip tick must fit even when the event loop drains it at once.
 const OPTIONAL_DIALS: usize = MAX_SENDS / 2;
 
+// A catch-up round can coincide with a probe timer. Once connected,
+// reserve one outgoing slot and one packet for the next probe or reply.
+pub(super) fn dial_budget(optional: bool, announce: bool, connected: bool) -> (usize, u64) {
+    if optional {
+        (OPTIONAL_DIALS, 2 * 8192)
+    } else if announce && connected {
+        (MAX_SENDS - 1, 8192)
+    } else {
+        (MAX_SENDS, 0)
+    }
+}
+
 // A roster change can invalidate a TLS handshake. Cancel just those sends,
 // preserving unrelated in-flight probes and replies. Slot identity matters
 // when several simultaneous frames are going to the same destination.
@@ -474,6 +486,7 @@ impl Service {
         let mut seed = schedule.gen_range(0..usize::MAX);
         let mut rejoin = Rejoin::new(own, last, schedule.gen_range(0..usize::MAX));
         rejoin.next = rejoin.next.max(announce_after);
+        let mut announcements = AccumulatingRuntime::new();
         let mut samples = AccumulatingRuntime::new();
         loop {
             if *stop.borrow() {
@@ -636,7 +649,7 @@ impl Service {
                 // Cursor advancement is one rank per cold round. A congested
                 // listener can still visit every seed with a single dial.
                 for target in targets.into_iter().take(if shedding { 1 } else { 3 }) {
-                    owner.announce(target, &mut rt)?;
+                    owner.announce(target, &mut announcements)?;
                 }
                 announce = now.saturating_add(if owner.num_members() == 0 {
                     // Leave room for an outstanding handshake and a probe reply.
@@ -729,19 +742,20 @@ impl Service {
                     owner.announce(peer, &mut samples)?;
                 }
             }
-            // Drain probes, replies and ordinary announcements first. A
-            // supplemental request has the same limits as optional gossip.
-            let regular = std::iter::from_fn(|| rt.to_send()).map(|packet| (packet, false));
-            let extra = std::iter::from_fn(|| samples.to_send()).map(|packet| (packet, true));
-            for ((target, packet), sample) in regular.chain(extra) {
+            // Drain protocol traffic before the seed fanout. A delayed
+            // announcement must not starve a probe and trigger a spurious
+            // Defunct transition followed by a catalog generation write.
+            let regular = std::iter::from_fn(|| rt.to_send()).map(|packet| (packet, false, false));
+            let seed_dials =
+                std::iter::from_fn(|| announcements.to_send()).map(|packet| (packet, true, false));
+            let extra = std::iter::from_fn(|| samples.to_send()).map(|packet| (packet, true, true));
+            for ((target, packet), announcement, sample) in regular.chain(seed_dials).chain(extra) {
                 let bytes = packet.len() as u64 + 66;
                 let optional = sample || super::codec::is_dissemination(&packet);
-                let full = outgoing.len() >= if optional { OPTIONAL_DIALS } else { MAX_SENDS };
-                if full
-                    || optional && tokens < bytes + 2 * 8192
-                    || bytes > tokens
-                    || roster.lookup(target.node) != Some(target)
-                {
+                let (capacity, reserve) =
+                    dial_budget(optional, announcement, large && owner.num_members() > 0);
+                let full = outgoing.len() >= capacity;
+                if full || tokens < bytes + reserve || roster.lookup(target.node) != Some(target) {
                     if full {
                         pressure.congested(now, "dial_slots");
                     }

@@ -148,9 +148,9 @@ change alone preserves an assignment. The client needs no gossip listener.
 | Use | One assignment per stream. Do not pool it or use it for storage. Reconnect for the next assignment. The caller owns request timeouts |
 | Failure | Discard failed dials. Never infer the outcome of an application write from a dropped stream |
 
-Named resolvers and enrolled applications share concurrent checks for one instance, credential
-and phase. Select `with_shared_reads()` for manual applications and exact-ID resolvers.
-The 1 ms window uses the original deadline. Later checks always issue a fresh read.
+Named resolvers and enrolled applications group checks by instance, credential and phase. Manual applications and exact-ID resolvers opt in with `with_shared_reads()`.
+Within the original deadline, the 1 ms queue precedes [catalog and shard reads](../../../crates/cellule/durability/raft/fleet_catalog/service_observations.rs) shared across concurrent instances.
+Queues close before I/O. Each instance verifies its grant, signature, expiry and connection independently.
 
 - Use `catalog.set_service_read_mode(generation, mode)` with the generation from `service_read_status()`. Reapply overrides on each catalog open.
 - Start in `Direct`. In [Shadow](../../../crates/cellule/durability/raft/fleet_catalog/service_reads.rs), each proposed check needs a fresh direct confirmation.

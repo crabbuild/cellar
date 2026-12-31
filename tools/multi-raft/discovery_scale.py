@@ -104,6 +104,10 @@ LIBRARY = (
     "raft::discovery::tests::automatic_renewal_spreads_shared_failures_without_delaying_operator_actions",
     "raft::discovery::tests::automatic_writers_keep_distinct_slots_across_a_shared_outage",
     "raft::discovery::tests::local_pressure_slows_gossip_without_extending_probe_deadlines",
+    "raft::discovery::tests::connected_seed_fanout_leaves_capacity_for_a_probe",
+    "raft::fleet_catalog::service_observations::tests::seal_before_io_and_never_reuse_completed_reads",
+    "raft::fleet_catalog::service_observations::tests::isolate_phase_owner_policy_and_read_generation",
+    "raft::fleet_catalog::service_observations::tests::cancellation_and_failure_do_not_authorize_or_retry",
     "raft::discovery::tests::suspension_during_renewal_closes_transport_and_preserves_publication",
     "raft::discovery::tests::renewal_samples_are_spread_bounded_and_stop_at_convergence",
     "raft::discovery::tests::slow_successes_pace_rejoin_without_overriding_local_overload",
@@ -368,6 +372,9 @@ def compare_load(output, prices=None):
         # counter is an independent check and excludes the server.
         client = row["resolve_reads"] + row["confirm_reads"]
         row["application_reads"] = client + row["admit_reads"]
+        # The application breakdown overlaps the object families. Never add
+        # it to the availability request count. Historical GETs are a subset.
+        row["availability_reads"] = row["availability_gets"] + row["availability_heads"]
         if (row["owners"] != 996 or row["callers"] != 100 or row["verified"] != 10_000
                 or min(row["resolve_reads"], row["confirm_reads"], row["admit_reads"],
                        row["managed_trust_reads"], row["heartbeat_reads"]) == 0
@@ -406,7 +413,7 @@ def compare_load(output, prices=None):
         get, put, read = prices
         for row in rows.values():
             row["estimated_availability_cost"] = (
-                ((row["availability_gets"] + row["availability_heads"]) * get
+                (row["availability_reads"] * get
                  + row["availability_puts"] * put) / 1000
                 + row["availability_read_bytes"] * read / (1024**3)
             )

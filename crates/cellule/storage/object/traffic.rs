@@ -53,7 +53,7 @@ tokio::task_local! {
     static PURPOSE: CatalogPurpose;
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub(crate) enum CatalogPurpose {
     ClientResolve,
     ClientConfirm,

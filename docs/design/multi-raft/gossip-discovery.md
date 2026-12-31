@@ -210,6 +210,7 @@ before starting. Measure the entire probe path, including cold TLS handshakes.
 | Dissemination | Up to 10 transmissions. Above 64 participants gossip to one peer per second, otherwise two every 500 ms. Reserve two outgoing slots for other traffic |
 | Rejoin | Notify down members and remember down identities for one hour. Stagger announcements every 20–40 s at full coverage |
 | Sessions | Four inbound and four outbound connections, including handshake, receipt and any reply. Close after each exchange |
+| Probes | Send protocol traffic before seed announcements. Above 64 participants, connected owners reserve one outbound slot and 8 KiB for probes and replies |
 | Memory | 8 KiB maximum frame including envelope. Set Foca's packet limit to the remaining payload. Trial 8 MiB for adapter state, timers, packets and Foca |
 | I/O | 64 KiB/s outbound with 128 KiB burst. Up to 256 pending hints, four background reads in flight and eight background endpoint lookups per second |
 
