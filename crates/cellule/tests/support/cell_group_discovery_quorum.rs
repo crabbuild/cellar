@@ -711,7 +711,8 @@ async fn exercise(
                     [7i64, 11][i].to_be_bytes().to_vec(),
                     options,
                 )
-                .await?;
+                .await
+                .with_context(|| format!("confirm S3 receipt for group {number}, cell {i}"))?;
             ensure!(
                 durable.result == previous.result
                     && durable.version == previous.version

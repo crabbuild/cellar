@@ -5,7 +5,7 @@
 use super::observation::{Feed, Renewal};
 use super::{
     codec::Wire,
-    exchange::{Capture, Expected},
+    exchange::{suspicion_notice, Capture, Expected},
     hints::{Hint, Hints},
     seeds::{MissingRetry, ResumeSeeds, Round},
     *,
@@ -720,8 +720,12 @@ impl Service {
                     self.enqueue(node);
                 }
             }
+            let mut notice = None;
             while let Some((delay, event)) = rt.to_schedule() {
                 anyhow::ensure!(timers.len() < MAX_TIMERS, Renewal::TimerCapacity);
+                if large && !shedding && notice.is_none() {
+                    notice = suspicion_notice(&mut owner, &roster, &event)?;
+                }
                 timers.push(Reverse((
                     now.saturating_add(u64::try_from(delay.as_millis())?),
                     event,
@@ -746,10 +750,15 @@ impl Service {
             // announcement must not starve a probe and trigger a spurious
             // Defunct transition followed by a catalog generation write.
             let regular = std::iter::from_fn(|| rt.to_send()).map(|packet| (packet, false, false));
+            // Keep the original suspicion timer and prioritize normal probes.
+            // A notice uses the same optional slots and byte reserve as gossip.
+            let notice = notice.into_iter().map(|packet| (packet, false, false));
             let seed_dials =
                 std::iter::from_fn(|| announcements.to_send()).map(|packet| (packet, true, false));
             let extra = std::iter::from_fn(|| samples.to_send()).map(|packet| (packet, true, true));
-            for ((target, packet), announcement, sample) in regular.chain(seed_dials).chain(extra) {
+            for ((target, packet), announcement, sample) in
+                regular.chain(notice).chain(seed_dials).chain(extra)
+            {
                 let bytes = packet.len() as u64 + 66;
                 let optional = sample || super::codec::is_dissemination(&packet);
                 let (capacity, reserve) =
@@ -766,8 +775,9 @@ impl Service {
                     continue;
                 };
                 let mut missing = false;
+                let mut body = packet.as_ref();
                 let expected = Wire(&roster)
-                    .decode_header(&mut packet.as_ref())
+                    .decode_header(&mut body)
                     .ok()
                     .filter(|h| h.src == own && h.dst == target)
                     .and_then(|h| {
@@ -782,7 +792,7 @@ impl Service {
                             missing = purpose == Feed::Missing;
                             self.monitor.feed_request(purpose);
                         }
-                        Expected::for_request(&h)
+                        Expected::for_request(&roster, &h, body)
                     });
                 tokens -= bytes;
                 let send = self.options.send(*ad, name.clone(), scope, packet);
@@ -881,11 +891,14 @@ impl Service {
                 || !destinations
                     .get(&header.src.node)
                     .is_some_and(|(ad, _)| ad.certificate == leaf)
-                || matches!(&source, Source::Reply(expected) if !expected.matches(own, &header))
+                || matches!(&source, Source::Reply(expected) if !expected.matches(own, &header, body))
             {
                 self.monitor.rejected();
                 continue;
             }
+            // Determine receipt eligibility from the original frame. Pruning
+            // must not turn a mixed gossip packet into a direct suspicion.
+            let mut capture = Capture::new(&mut rt, &roster, &header, body);
             let header_len = packet.len() - body.len();
             if Wire(&*roster.read())
                 .prune_stale_members(&mut packet, header_len, &header.message, &retired)
@@ -902,19 +915,27 @@ impl Service {
                     tracing::debug!(%error, "discovery reply refused");
                 } else {
                     self.monitor.accepted_reply(&header.message);
+                    if header.message == foca::Message::Gossip {
+                        tracing::debug!(
+                            target: "cellule::raft::discovery::exchange",
+                            event = "foca_suspicion_response_processed",
+                            "Foca processed a direct suspicion response"
+                        );
+                    }
                 }
                 continue;
             };
-            let mut capture = Capture::new(&mut rt, &roster, &header);
             if let Err(error) = owner.handle_data(&packet, &mut capture) {
                 self.monitor.rejected();
                 tracing::debug!(%error, "discovery packet refused");
                 continue;
             }
             self.monitor.accepted(header.src, asyncrt::mono_ms());
-            let reply = capture.reply.filter(|packet| {
+            let reply = capture.finish()?.filter(|packet| {
                 let bytes = packet.len() as u64 + 66;
-                if tokens < bytes {
+                let (_, reserve) =
+                    dial_budget(super::codec::is_dissemination(packet), false, false);
+                if tokens < bytes + reserve {
                     self.monitor.dropped();
                     return false;
                 }

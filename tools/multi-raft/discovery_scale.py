@@ -116,6 +116,8 @@ LIBRARY = (
     "raft::discovery::tests::slow_successes_pace_rejoin_without_overriding_local_overload",
     "raft::discovery::tests::roster_change_cancels_only_matching_discovery_dials",
     "raft::discovery::tests::same_connection_replies_preserve_foca_routing_and_timers",
+    "raft::discovery::tests::failed_probe_notifies_only_the_exact_suspect_and_preserves_the_down_timer",
+    "raft::discovery::tests::a_missed_suspicion_notice_cannot_delay_or_reverse_down",
     "raft::discovery::tests::receipt_rejects_truncated_oversized_and_multiple_replies",
     "raft::discovery::tests::delayed_rumor_cannot_discard_a_current_probe_reply",
     "raft::discovery::tests::retired_member_cannot_poison_live_probes_or_authorize_relays",
