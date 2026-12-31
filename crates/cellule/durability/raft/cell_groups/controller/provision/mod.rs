@@ -283,6 +283,54 @@ impl CellGroupController {
         self.provision_authorized(directory, route, Authority::Initial)
     }
 
+    /// Cold voters have no installed physical route to drive targeted reads.
+    /// Request every missing birth peer in the same pass. The directory owns
+    /// the reads and verifies their process and storage bindings. A retained
+    /// attachment can already have a different committed voter set.
+    pub(crate) async fn await_managed_birth_views(
+        &self,
+        transport: &RaftTransport,
+        birth: &crate::raft::cell_groups::CellGroupBirth,
+        minimum_revision: u64,
+        deadline: u64,
+    ) -> Result<(), CellGroupControllerError> {
+        let shared = &self.handle.0;
+        let history = &birth.route().history;
+        let mut delay = 10;
+        loop {
+            if shared.closing.load(Ordering::Acquire) {
+                return Err(CellGroupControllerError::Closed);
+            }
+            let now = shared
+                .domain
+                .mono_ms()
+                .map_err(|_| CellGroupControllerError::Closed)?;
+            if now >= deadline {
+                return Err(RuntimeError::DeadlineExceeded.into());
+            }
+            if shared.groups.contains(history)? {
+                return Ok(());
+            }
+            let mut missing = false;
+            for peer in birth.voters().iter().chain(birth.learners()) {
+                match transport.managed_group_peer(history, peer.node, minimum_revision) {
+                    Ok(_) => (),
+                    Err(TransportError::StalePeer) => missing = true,
+                    Err(error) => return Err(CellGroupControllerError::Transport(error)),
+                }
+            }
+            if !missing {
+                return Ok(());
+            }
+            shared
+                .domain
+                .sleep_until(deadline.min(now.saturating_add(delay)))
+                .map_err(|_| CellGroupControllerError::Closed)?
+                .await;
+            delay = (delay * 2).min(100);
+        }
+    }
+
     /// Initial members require their exact managed boot and fresh rooted birth.
     /// The caller's deadline controls admission and delivery; accepted physical
     /// work remains owned and joined after response loss or deadline expiry.
