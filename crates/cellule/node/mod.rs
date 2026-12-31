@@ -3357,7 +3357,28 @@ async fn internal_lease(request: Request<Incoming>, app: AppHandle) -> HttpReply
     peer_response(if parts.method != hyper::Method::GET {
         response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
     } else if let Some(lease) = crate::ownership_store::live_lease() {
-        response(StatusCode::OK, lease)
+        if let Some(challenge) = parts.headers.get(crate::peer_lease::CHALLENGE) {
+            let proof = challenge.to_str().ok().and_then(|challenge| {
+                crate::asyncrt::services()
+                    .peer_probe_signer()
+                    .ok()?
+                    .lease_proof(challenge, &lease)
+                    .ok()?
+                    .parse()
+                    .ok()
+            });
+            let Some(proof) = proof else {
+                return peer_response(response(
+                    StatusCode::BAD_REQUEST,
+                    "lease challenge rejected",
+                ));
+            };
+            let mut reply = response(StatusCode::OK, lease);
+            reply.headers_mut().insert(crate::peer_lease::PROOF, proof);
+            reply
+        } else {
+            response(StatusCode::OK, lease)
+        }
     } else {
         response(StatusCode::SERVICE_UNAVAILABLE, "no live node lease")
     })

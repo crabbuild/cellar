@@ -104,3 +104,94 @@ fn signed_pulses_bind_the_precise_publication_and_predecessor() {
         .validate(batch.catalog, batch.policy, batch.shard)
         .is_err());
 }
+
+fn pending(n: u8, deadline: u64) -> (Pending, oneshot::Receiver<Result<Receipt>>) {
+    let (reply, rx) = oneshot::channel();
+    let grant = Grant {
+        policy: NonZeroU64::MIN,
+        shard: 0,
+        publisher: [2; 32],
+    };
+    let pulse = Pulse {
+        op: Operation {
+            policy: grant.policy,
+            shard: grant.shard,
+            predecessor: None,
+            body: Heartbeat {
+                catalog: [1; 32],
+                node: [n; 16],
+                boot: [3; 16],
+                process: [4; 16],
+                issued: 1,
+                predecessor_expiry: 0,
+                sequence: 1,
+            },
+        },
+        signature: "a".repeat(128),
+    };
+    (
+        Pending {
+            pulse,
+            grant,
+            deadline,
+            reply,
+        },
+        rx,
+    )
+}
+
+#[test]
+fn deadline_during_encoding_preserves_old_receipt_and_healthy_neighbors() {
+    let mut initial = batch();
+    let (late, mut lost) = pending(1, 10);
+    let (valid, _live) = pending(2, 30);
+    let mut old = late.pulse.clone();
+    old.op.body.boot = [9; 16];
+    initial.rows.push(Row {
+        pulse: old,
+        origin: Some("unchanged".into()),
+    });
+    let clock = std::cell::Cell::new(8);
+    let (result, wire, admitted) = prepare_batch(&initial, vec![late, valid], || {
+        let next = clock.get() + 1;
+        clock.set(next);
+        next
+    })
+    .unwrap()
+    .unwrap();
+    assert!(matches!(
+        lost.try_recv(),
+        Ok(Err(FleetCatalogError::Unconfirmed))
+    ));
+    assert_eq!(result.rows.len(), 2);
+    assert!(result.rows[0] == initial.rows[0]);
+    assert_eq!(admitted.len(), 1);
+    assert_eq!(admitted[0].pulse.op.body.node, [2; 16]);
+    assert_eq!(wire, encode(SHARD, &result, BYTES).unwrap());
+}
+
+#[test]
+fn shard_overflow_and_cancelled_publishers_do_not_abort_renewals() {
+    let mut initial = batch();
+    for i in 1..=ROWS as u8 {
+        initial.rows.push(Row {
+            pulse: pending(i, 42).0.pulse,
+            origin: Some("v".into()),
+        });
+    }
+    let (new, mut refused) = pending(200, 42);
+    let (renew, _reply) = pending(2, 42);
+    let (cancelled, rx) = pending(3, 42);
+    drop(rx);
+    let (result, _, admitted) = prepare_batch(&initial, vec![new, cancelled, renew], || 1)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        refused.try_recv(),
+        Ok(Err(FleetCatalogError::Limit))
+    ));
+    assert_eq!(result.rows.len(), ROWS);
+    assert_eq!(admitted.len(), 1);
+    assert_eq!(admitted[0].pulse.op.body.node, [2; 16]);
+    assert!(result.rows[2] == initial.rows[2]);
+}

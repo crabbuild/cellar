@@ -638,6 +638,15 @@ impl Monitor {
             let peer = Peer::from_host(host, generation)?;
             append(&mut page, peer, revoked, trust_stage);
         }
+        if let (Some(policy), Some(status)) = (&trust.rollout, &mut page.rollout) {
+            // The final barrier releases the counters. All subsequent boots
+            // must already use the new issuer.
+            let counts = policy.services.unwrap_or([0, 0, 0, trust.service_count]);
+            status.participants += counts.iter().map(|&n| n as usize).sum::<usize>();
+            status.overlap_ready += counts[1..].iter().map(|&n| n as usize).sum::<usize>();
+            status.leaves_ready += counts[2..].iter().map(|&n| n as usize).sum::<usize>();
+            status.retired += counts[3] as usize;
+        }
         for (&node, row) in &trust.services.entries {
             let revoked = trust.revoked(row.ad.certificate);
             if node == local {
@@ -650,7 +659,13 @@ impl Monitor {
                 }
             } else {
                 page.revoked_peers += usize::from(revoked);
-                append(&mut page, Peer::from_service(node, row)?, revoked, None);
+                let stage = trust
+                    .rollout
+                    .as_ref()
+                    .map(|p| p.stage(row.ad))
+                    .transpose()?
+                    .map(|s| s.label().to_owned());
+                append(&mut page, Peer::from_service(node, row)?, revoked, stage);
             }
         }
         anyhow::ensure!(

@@ -223,7 +223,8 @@ pub use crate::protocol::{
     NodeEnvironmentRef, PythonEnvironmentRef, QueueConsumerConfig, RunWorkerFirst,
 };
 pub use crate::raft::discovery::{
-    FleetServiceConnection, FleetServiceDialError, FleetServiceResolver,
+    FleetNamedService, FleetServiceConnection, FleetServiceDialError, FleetServiceInstances,
+    FleetServiceName, FleetServiceResolver, FleetServiceWatch,
 };
 pub use crate::replica_storage::{ReplicaStorage, ReplicaStorageOptions};
 pub use crate::replication_options::{CompactionConfig, ReplicationOptions};

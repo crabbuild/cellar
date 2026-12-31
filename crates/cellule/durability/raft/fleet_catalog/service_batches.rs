@@ -14,6 +14,7 @@ use cellule_logic::consensus::NodeId;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::RngCore;
 use serde::Deserialize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{collections::BTreeSet, num::NonZeroU64};
 use tokio::sync::oneshot;
 
@@ -116,7 +117,11 @@ struct Batch {
 }
 
 fn valid_version(s: &str) -> bool {
-    !s.is_empty() && s != "null" && s.len() <= 256
+    !s.is_empty()
+        && s != "null"
+        && s.len() <= 256
+        && s.bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
 }
 
 impl Batch {
@@ -179,6 +184,7 @@ struct Pending {
 
 #[derive(Default)]
 struct Lane {
+    standby: AtomicBool,
     pending: parking_lot::Mutex<Vec<Pending>>,
     flush: Mutex<()>,
 }
@@ -191,7 +197,133 @@ pub(super) struct Writer {
     lanes: [Lane; SHARDS],
 }
 
+type Dispatch = (Batch, Vec<u8>, Vec<Pending>);
+
+fn prepare_batch(
+    base: &Batch,
+    mut pending: Vec<Pending>,
+    now: impl Fn() -> u64,
+) -> Result<Option<Dispatch>> {
+    pending.sort_by_key(|p| p.pulse.op.body.sequence == 1);
+    loop {
+        let at = now();
+        let mut batch = base.clone();
+        let mut admitted = Vec::new();
+        // Charge JSON separators, framing and any future carried-version IDs.
+        // Serialize each row once instead of encoding the shard per candidate.
+        let mut size = encode(SHARD, base, usize::MAX)?.len()
+            + base.rows.iter().filter(|r| r.origin.is_none()).count() * ORIGIN_GROWTH;
+        for p in pending {
+            if p.reply.is_closed() || p.deadline <= at {
+                let _ = p.reply.send(Err(FleetCatalogError::Unconfirmed));
+                continue;
+            }
+            let id = p.pulse.op.body.node;
+            let index = batch.rows.iter().position(|r| r.pulse.op.body.node == id);
+            if index.is_none() && batch.rows.len() >= ROWS {
+                let _ = p.reply.send(Err(FleetCatalogError::Limit));
+                continue;
+            }
+            let next = Row {
+                pulse: p.pulse.clone(),
+                origin: None,
+            };
+            let old_size = match index {
+                Some(i) => row_size(&batch.rows[i])?,
+                None => 0,
+            };
+            let separator = usize::from(index.is_none() && !batch.rows.is_empty());
+            let proposed = size - old_size + row_size(&next)? + separator;
+            if proposed > BYTES {
+                let _ = p.reply.send(Err(FleetCatalogError::Limit));
+                continue;
+            }
+            size = proposed;
+            match index {
+                Some(i) => batch.rows[i] = next,
+                None => batch.rows.push(next),
+            }
+            admitted.push(p);
+        }
+        if admitted.is_empty() {
+            return Ok(None);
+        }
+        let bytes = encode(SHARD, &batch, BYTES)?;
+        let at = now();
+        if admitted
+            .iter()
+            .all(|p| p.deadline > at && !p.reply.is_closed())
+        {
+            return Ok(Some((batch, bytes, admitted)));
+        }
+        // Each pass discards at least one entry. Re-check the original
+        // deadlines even if constructing the wire representation was slow.
+        pending = admitted;
+    }
+}
+
+// JSON null becomes a quoted, at most 256-byte unescaped version ID.
+const ORIGIN_GROWTH: usize = 256 + 2 - 4;
+
+fn row_size(row: &Row) -> Result<usize> {
+    let bytes = serde_json::to_vec(row).map_err(|_| FleetCatalogError::Corrupt("heartbeat row"))?;
+    Ok(bytes.len()
+        + if row.origin.is_none() {
+            ORIGIN_GROWTH
+        } else {
+            0
+        })
+}
+
+/// Observed shard occupancy and fencing metadata. This is not an
+/// availability proof. Use service_status for the signed row and its expiry.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct FleetHeartbeatShard {
+    pub policy: NonZeroU64,
+    pub shard: u8,
+    pub writer_epoch: NonZeroU64,
+    pub revision: u64,
+    pub rows: usize,
+    pub carried: usize,
+    pub encoded_bytes: usize,
+    pub modified_ms: u64,
+}
+
 impl FleetCatalog {
+    /// Inspect the current shard of a published service, without scanning
+    /// other partitions. None indicates no batched publication or shard.
+    pub async fn heartbeat_shard(
+        &self,
+        node: NodeId,
+        timeout: Duration,
+    ) -> Result<Option<FleetHeartbeatShard>> {
+        self.run(timeout, async {
+            let Some(grant) = self.service_endpoint(node).await?.and_then(|e| e.batch) else {
+                return Ok(None);
+            };
+            let Some(current) = self.read_batch(grant, None).await? else {
+                return Ok(None);
+            };
+            let batch = current.batch;
+            Ok(Some(FleetHeartbeatShard {
+                policy: batch.policy,
+                shard: batch.shard,
+                writer_epoch: batch.writer,
+                revision: batch.revision,
+                rows: batch.rows.len(),
+                carried: batch.rows.iter().filter(|r| r.origin.is_some()).count(),
+                encoded_bytes: encode(SHARD, &batch, BYTES)?.len(),
+                modified_ms: current.modified,
+            }))
+        })
+        .await
+    }
+
+    /// Deterministic placement, independent of the gossip partition.
+    pub fn heartbeat_shard_for(node: NodeId) -> u8 {
+        shard(node)
+    }
+
     /// Opt new listener registrations into a shared versioned S3 writer.
     /// Clone this handle for all publishers in one execution domain. Use
     /// a new policy only for fresh boots. A replacement writer must be
@@ -367,6 +499,7 @@ impl FleetCatalog {
         previous: Option<&str>,
         key: &SigningKey,
         deadline: u64,
+        primary_unconfirmed: &mut bool,
     ) -> Result<Receipt> {
         let node = NodeId::new(body.node).map_err(|_| FleetCatalogError::Conflict)?;
         let grant = self
@@ -389,13 +522,37 @@ impl FleetCatalog {
             let bytes = encode(SUBMISSION, &(grant, &pulse), FRAME)?;
             // No reply authorizes renewal, even over authenticated TLS.
             // Read the receipt on an ambiguous transport result as well.
-            let response =
-                asyncrt::timeout(Duration::from_millis(2100), route.submit(&bytes)).await;
+            let lane = &writer.lanes[usize::from(grant.shard)];
+            let standby = route.standby();
+            let failed_over = lane.standby.load(Ordering::Acquire);
+            let active = standby.filter(|_| failed_over).unwrap_or(route);
+            let fallback = standby.filter(|_| !failed_over);
+            // A single slow response, including a lost acknowledgment, is
+            // not reason to fence a healthy writer. Give it the full RPC
+            // window first. Require a missing store receipt, a jittered
+            // retry of the identical pulse and a second failed RPC before
+            // dispatching to the provisioned higher epoch.
+            let retry = *primary_unconfirmed && fallback.is_some();
+            let first_budget = if retry { 650 } else { 2100 };
+            let mut response =
+                asyncrt::timeout(Duration::from_millis(first_budget), active.submit(&bytes)).await;
+            let mut switched = false;
+            if let Some(next) = fallback.filter(|_| retry) {
+                if !matches!(response, Ok(Ok(true))) && asyncrt::mono_ms() < deadline {
+                    response =
+                        asyncrt::timeout(Duration::from_millis(1100), next.submit(&bytes)).await;
+                    switched = matches!(response, Ok(Ok(true)));
+                }
+            }
             let Some((endpoint, receipt)) = self.read_service_state(node).await? else {
                 return Err(FleetCatalogError::Conflict);
             };
             pulse.verify(&endpoint, grant)?;
             let Some(proof) = receipt.filter(|r| r.body == *body) else {
+                if fallback.is_some() && !retry {
+                    *primary_unconfirmed = true;
+                    return Err(FleetCatalogError::Unconfirmed);
+                }
                 return Err(if matches!(response, Ok(Ok(false))) {
                     FleetCatalogError::Conflict
                 } else {
@@ -404,6 +561,9 @@ impl FleetCatalog {
             };
             if proof.token != hex::encode(pulse.op.id()?) {
                 return Err(FleetCatalogError::Conflict);
+            }
+            if switched {
+                lane.standby.store(true, Ordering::Release);
             }
             return Ok(proof);
         }
@@ -563,65 +723,60 @@ impl FleetCatalog {
             }
         };
         let cut = self.inner.current().await?;
-        let mut admitted = Vec::new();
+        let mut checked = Vec::new();
         let mut seen = BTreeSet::new();
         let mut origin = None;
         for p in pending {
-            let node = p.pulse.op.body.node;
             match self
                 .check_pulse(&cut, current.as_ref(), &mut origin, &p)
                 .await
             {
-                Ok(None) if seen.insert(node) => (),
+                Ok(None) if seen.insert(p.pulse.op.body.node) => checked.push(p),
                 Ok(None) => {
                     let _ = p.reply.send(Err(FleetCatalogError::Conflict));
-                    continue;
                 }
                 Ok(Some(r)) => {
                     let _ = p.reply.send(Ok(r));
-                    continue;
                 }
                 Err(e) => {
                     let _ = p.reply.send(Err(e));
-                    continue;
                 }
             }
-            batch.rows.retain(|r| r.pulse.op.body.node != node);
-            if batch.rows.len() == ROWS {
-                // Slots may only be reclaimed after definitive withdrawal
-                // or replacement, never on a timeout or gossip suspicion.
-                for i in 0..batch.rows.len() {
-                    let old = &batch.rows[i].pulse.op.body;
-                    let id = NodeId::new(old.node).map_err(|_| FleetCatalogError::Conflict)?;
-                    if self
-                        .service_at(&cut, id)
-                        .await?
-                        .is_none_or(|r| r.boot != old.boot)
-                    {
-                        batch.rows.swap_remove(i);
-                        break;
-                    }
-                }
-                if batch.rows.len() == ROWS {
-                    let _ = p.reply.send(Err(FleetCatalogError::Limit));
-                    continue;
-                }
-            }
-            batch.rows.push(Row {
-                pulse: p.pulse.clone(),
-                origin: None,
-            });
-            admitted.push(p);
         }
-        if admitted.is_empty() {
+        // Reserve room for renewals before admitting new identities. Reclaim
+        // only a binding definitively gone from this checked authority cut.
+        let additions = checked
+            .iter()
+            .filter(|p| {
+                !batch
+                    .rows
+                    .iter()
+                    .any(|r| r.pulse.op.body.node == p.pulse.op.body.node)
+            })
+            .count();
+        if batch.rows.len() + additions > ROWS {
+            let mut retained = Vec::new();
+            for row in batch.rows {
+                let old = &row.pulse.op.body;
+                let id = NodeId::new(old.node).map_err(|_| FleetCatalogError::Conflict)?;
+                if self
+                    .service_at(&cut, id)
+                    .await?
+                    .is_some_and(|r| r.boot == old.boot)
+                {
+                    retained.push(row);
+                }
+            }
+            batch.rows = retained;
+        }
+        // A slow check can consume another publisher's remaining budget.
+        // Rebuild from the unmodified carried rows so an expired replacement
+        // cannot delete, refresh or supersede the previous signed receipt.
+        let Some((batch, bytes, admitted)) = prepare_batch(&batch, checked, asyncrt::mono_ms)?
+        else {
             return Ok(());
-        }
-        let bytes = encode(SHARD, &batch, BYTES)?;
+        };
         let token = current.as_ref().map(|r| r.token.as_str());
-        let now = asyncrt::mono_ms();
-        if admitted.iter().any(|p| now >= p.deadline) {
-            return Err(FleetCatalogError::Unconfirmed);
-        }
         let put = self
             .inner
             .bucket

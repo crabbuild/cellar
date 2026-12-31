@@ -39,12 +39,14 @@ pub(super) enum Services {
     Registered(u128),
     Hybrid(u128),
     Individual(u128),
+    Load { batch: bool, shared: bool },
 }
 
 pub(super) struct Prepared {
     catalog: FleetCatalog,
     metered: Option<Arc<super::fixture::fault::Store>>,
     batch: bool,
+    load: Option<bool>,
     domain: Arc<ExecutionDomain>,
     remote: Handle,
     pending: Vec<Registration>,
@@ -52,22 +54,55 @@ pub(super) struct Prepared {
 }
 
 impl Services {
+    pub(super) fn versioned(&self) -> Option<(u128, bool)> {
+        match self {
+            Self::Hybrid(n) => Some((*n, true)),
+            Self::Individual(n) => Some((*n, false)),
+            Self::Load { batch, .. } => Some((996, *batch)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn profile(&self) -> &'static str {
+        match self {
+            Self::Load { shared: true, .. } => "shared",
+            Self::Load { shared: false, .. } => "direct",
+            _ => "default",
+        }
+    }
+
     pub(super) async fn prepare(
         self,
         first: &Fixture,
         remote: Handle,
         ca: &Issuer,
         owners: &[super::Service],
+        observe_only: bool,
     ) -> Result<Prepared> {
+        // Match managed owners from the first packet, including replacement
+        // boots. Changing policy during automatic renewal is correctly refused.
+        let options = |address| -> Result<RaftFocaOptions> {
+            let tls = service_owner_tests::options(ca, address)?;
+            Ok(if observe_only {
+                tls.observe_only()
+            } else {
+                tls
+            })
+        };
         let mut cohort = Prepared {
-            catalog: if matches!(self, Self::Hybrid(_)) {
+            catalog: if matches!(self, Self::Hybrid(_) | Self::Load { batch: true, .. }) {
                 first
                     .catalog
                     .with_service_heartbeat_batches(NonZeroU64::MIN, NonZeroU64::MIN)?
             } else {
                 first.catalog.clone()
             },
-            batch: matches!(self, Self::Hybrid(_)),
+            batch: matches!(self, Self::Hybrid(_) | Self::Load { batch: true, .. }),
+            load: if let Self::Load { shared, .. } = self {
+                Some(shared)
+            } else {
+                None
+            },
             metered: owners.is_empty().then(|| first.store.clone()),
             domain: first.domain.clone(),
             remote,
@@ -76,6 +111,7 @@ impl Services {
         };
         let count = match self {
             Self::None => return Ok(cohort),
+            Self::Load { .. } => 996,
             Self::Mixed(count)
             | Self::Registered(count)
             | Self::Hybrid(count)
@@ -93,7 +129,7 @@ impl Services {
                     TcpListener::bind("127.0.0.1:0").await
                 })?
                 .await??;
-            let tls = service_owner_tests::options(ca, socket.local_addr()?)?;
+            let tls = options(socket.local_addr()?)?;
             let id = NodeId::new(n.to_be_bytes())?;
             let challenge = target.is_none() && cut.discovery_partition(id) == partition;
             if challenge {
@@ -111,7 +147,7 @@ impl Services {
                             TcpListener::bind("127.0.0.1:0").await
                         })?
                         .await??;
-                    Some((service_owner_tests::options(ca, next.local_addr()?)?, next))
+                    Some((options(next.local_addr()?)?, next))
                 } else {
                     None
                 };
@@ -211,7 +247,7 @@ impl Registration {
         };
         let start = mono_ms();
         'publish: for attempt in 1u128..=4 {
-            let app = if staged {
+            let app = if staged || application.load.is_some() {
                 Some(application.bind(&mut self.reg).await?)
             } else {
                 None
@@ -327,7 +363,7 @@ impl Prepared {
         Fut: Future<Output = Result<()>>,
     {
         if !self.batch {
-            return self.exercise_owners(monitors, exercise).await;
+            return self.exercise_owners(monitors, exercise, None).await;
         }
         use super::super::{FleetHeartbeatCredentials, FleetHeartbeatRoute};
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
@@ -350,25 +386,62 @@ impl Prepared {
                 TcpListener::bind("127.0.0.1:0").await
             })?
             .await??;
+        let replacement = credentials()?;
+        let client = credentials()?;
+        let spare = self
+            .domain
+            .spawn_on(&self.remote, async {
+                TcpListener::bind("127.0.0.1:0").await
+            })?
+            .await??;
         let route = FleetHeartbeatRoute::new(
             socket.local_addr()?,
             "localhost".into(),
             server.fingerprint(),
-            credentials()?,
-        )?;
+            client.clone(),
+        )?
+        .with_standby(FleetHeartbeatRoute::new(
+            spare.local_addr()?,
+            "localhost".into(),
+            replacement.fingerprint(),
+            client,
+        )?)?;
         let writer = self.catalog.clone();
+        let standby =
+            writer.with_service_heartbeat_batches(NonZeroU64::MIN, NonZeroU64::new(2).unwrap())?;
         self.catalog = writer.with_remote_heartbeat_batches(NonZeroU64::MIN, route)?;
         let (close, stop) = watch::channel(false);
         let task = self.domain.spawn_on(&self.remote, async move {
             writer.serve_heartbeat_batches(socket, server, stop).await
         })?;
-        let result = Box::pin(self.exercise_owners(monitors, exercise)).await;
-        drop(close);
-        task.await??;
+        let (exit, stopped) = watch::channel(false);
+        let secondary = self.domain.spawn_on(&self.remote, async move {
+            standby
+                .serve_heartbeat_batches(spare, replacement, stopped)
+                .await
+        });
+        let secondary = match secondary {
+            Ok(task) => task,
+            Err(error) => {
+                drop(close);
+                task.await??;
+                return Err(error.into());
+            }
+        };
+        let result = Box::pin(self.exercise_owners(monitors, exercise, Some(close))).await;
+        drop(exit);
+        let (primary, secondary) = futures_util::join!(task, secondary);
+        primary??;
+        secondary??;
         result
     }
 
-    async fn exercise_owners<F, Fut>(self, mut monitors: Vec<Monitor>, exercise: F) -> Result<()>
+    async fn exercise_owners<F, Fut>(
+        self,
+        mut monitors: Vec<Monitor>,
+        exercise: F,
+        primary: Option<watch::Sender<bool>>,
+    ) -> Result<()>
     where
         F: FnOnce(Vec<Monitor>, Vec<Peer>) -> Fut,
         Fut: Future<Output = Result<()>>,
@@ -377,6 +450,7 @@ impl Prepared {
             catalog,
             metered,
             batch,
+            load,
             domain,
             remote,
             pending,
@@ -393,7 +467,11 @@ impl Prepared {
             .collect();
         let manual = published.len();
         let total = manual + reservations.len();
-        let mut application = ApplicationProbe::new(&catalog, &pending[0].reg)?;
+        let mut applications = Vec::new();
+        let targets = if load.is_some() { pending.len() } else { 1 };
+        for registration in pending.iter().take(targets) {
+            applications.push(ApplicationProbe::new(&catalog, &registration.reg, load)?);
+        }
         let journals = tempfile::tempdir()?;
         let mut tasks = Vec::with_capacity(total);
         let start = mono_ms();
@@ -414,7 +492,7 @@ impl Prepared {
                         &domain,
                         &remote,
                         journals.path(),
-                        &mut application,
+                        &mut applications[if load.is_some() { index } else { 0 }],
                     )
                     .await
                     .with_context(|| format!("service registration {index}"))?
@@ -472,12 +550,69 @@ impl Prepared {
                 mono_ms() - start
             );
             let registered = expected[..reservations.len()].to_vec();
-            if let Some(store) = metered {
-                application
-                    .measure(expected[0], &store, batch, registered.len())
-                    .await?;
+            if let Some(store) = metered.as_ref() {
+                if let Some(shared) = load {
+                    for hot in [true, false] {
+                        Box::pin(assignment_load(
+                            (&domain, &remote),
+                            &catalog,
+                            &applications,
+                            &registered,
+                            hot,
+                            batch,
+                            shared,
+                        ))
+                        .await?;
+                    }
+                } else {
+                    applications[0]
+                        .measure(expected[0], store, batch, registered.len())
+                        .await?;
+                }
             }
-            application
+            if let Some(stop) = primary {
+                let mut representatives = std::collections::BTreeMap::new();
+                for peer in &registered {
+                    representatives.insert(FleetCatalog::heartbeat_shard_for(peer.node), peer.node);
+                }
+                if total == 996 {
+                    ensure!(representatives.len() == 32);
+                }
+                for &node in representatives.values() {
+                    let shard = catalog
+                        .heartbeat_shard(node, TIMEOUT)
+                        .await?
+                        .context("missing primary shard")?;
+                    ensure!(
+                        shard.writer_epoch.get() == 1,
+                        "premature writer replacement"
+                    );
+                }
+                stop.send_replace(true);
+                let end = mono_ms() + 12_000;
+                let count = representatives.len();
+                while let Some((&index, &node)) = representatives.first_key_value() {
+                    ensure!(
+                        mono_ms() < end,
+                        "standby missed {} shards",
+                        representatives.len()
+                    );
+                    let shard = catalog
+                        .heartbeat_shard(node, TIMEOUT)
+                        .await?
+                        .context("missing standby shard")?;
+                    ensure!(
+                        shard.shard == index && shard.rows <= 64 && shard.encoded_bytes <= 65536
+                    );
+                    if shard.writer_epoch.get() == 2 {
+                        representatives.remove(&index);
+                    } else {
+                        sleep(Duration::from_millis(100)).await;
+                    }
+                }
+                eprintln!("verified automatic heartbeat takeover shards={count} epoch=2");
+            }
+            applications[0]
                 .during(expected[0], exercise(monitors, expected))
                 .await?;
             let mut minimum = u64::MAX;
@@ -512,6 +647,15 @@ impl Prepared {
         for (shutdown, task) in tasks {
             drop(shutdown);
             results.push(task.await);
+        }
+        if let Err(error) = &outcome {
+            eprintln!("service exercise failed before teardown: {error:#}");
+        }
+        if metered.is_some() {
+            eprintln!(
+                "service traffic through shutdown {}",
+                serde_json::to_string(&catalog.object_traffic())?
+            );
         }
         for result in results {
             result??;
@@ -586,6 +730,7 @@ fn heartbeat_sample_requires_the_current_version_of_each_written_key() {
 // gossip dependency and keeps the same client and address across restart.
 struct ApplicationProbe {
     ca: Issuer,
+    load: Option<bool>,
     ready: watch::Sender<bool>,
     resolver: FleetServiceResolver,
     address: Option<SocketAddr>,
@@ -602,7 +747,11 @@ fn credentials(ca: &Issuer) -> Result<FleetServiceCredentials> {
 }
 
 impl ApplicationProbe {
-    fn new(catalog: &FleetCatalog, service: &FleetServiceRegistration) -> Result<Self> {
+    fn new(
+        catalog: &FleetCatalog,
+        service: &FleetServiceRegistration,
+        load: Option<bool>,
+    ) -> Result<Self> {
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         let ca = Issuer::self_signed(params, rcgen::KeyPair::generate()?)?;
@@ -617,8 +766,13 @@ impl ApplicationProbe {
         )?;
         Ok(Self {
             ca,
+            load,
             ready: watch::channel(false).0,
-            resolver,
+            resolver: if load == Some(true) {
+                resolver.with_shared_reads()
+            } else {
+                resolver
+            },
             address: None,
         })
     }
@@ -647,7 +801,11 @@ impl ApplicationProbe {
                 }
             },
         )?;
-        Ok(application.with_shared_reads())
+        Ok(if self.load == Some(false) {
+            application
+        } else {
+            application.with_shared_reads()
+        })
     }
 
     async fn measure(
@@ -695,10 +853,18 @@ impl ApplicationProbe {
     }
 
     async fn check(&self, peer: Peer) -> Result<()> {
+        Self::assign(&self.resolver, self.address, peer).await
+    }
+
+    async fn assign(
+        resolver: &FleetServiceResolver,
+        address: Option<SocketAddr>,
+        peer: Peer,
+    ) -> Result<()> {
         asyncrt::timeout(Duration::from_secs(6), async {
-            let mut session = self.resolver.connect(Duration::from_secs(5)).await?;
+            let mut session = resolver.connect(Duration::from_secs(5)).await?;
             ensure!(session.endpoint.boot == peer.boot && session.endpoint.process == peer.process);
-            ensure!(Some(session.endpoint.address) == self.address);
+            ensure!(Some(session.endpoint.address) == address);
             session.stream.write_u8(9).await?;
             session.stream.flush().await?;
             let mut process = [0; 16];
@@ -734,4 +900,95 @@ impl ApplicationProbe {
         eprintln!("verified {count} application calls during discovery renewal and RF3 repair");
         Ok(())
     }
+}
+
+// 100 logical callers, one caller credential per target. A fixed schedule
+// makes dropped work and late arrivals visible, even if the provider stalls.
+async fn assignment_load(
+    (domain, remote): (&ExecutionDomain, &Handle),
+    catalog: &FleetCatalog,
+    applications: &[ApplicationProbe],
+    peers: &[Peer],
+    hot: bool,
+    batch: bool,
+    shared: bool,
+) -> Result<()> {
+    ensure!(peers.len() == 996 && applications.len() == peers.len());
+    let targets = Arc::new(
+        applications
+            .iter()
+            .zip(peers)
+            .map(|(app, &peer)| (app.resolver.clone(), app.address, peer))
+            .collect::<Vec<_>>(),
+    );
+    // Bound in-flight work below the 32-dial limit per endpoint. Queueing
+    // counts against the scheduled request's latency and the overall rate.
+    // Each logical caller gets a task on the service pool and a read meter.
+    let capacity = Arc::new(tokio::sync::Semaphore::new(if hot { 28 } else { 100 }));
+    let mut tasks = Vec::with_capacity(100);
+    let start = mono_ms();
+    let before = catalog.object_traffic();
+    for caller in 0..100usize {
+        let targets = targets.clone();
+        let capacity = capacity.clone();
+        let work = async move {
+            let mut samples = Vec::with_capacity(100);
+            for turn in 0..100usize {
+                let at = start + (turn * 100 + caller / 20 * 20) as u64;
+                asyncrt::sleep_until(at).await;
+                let id = if hot {
+                    0
+                } else {
+                    (turn * 100 + caller) % targets.len()
+                };
+                let _permit = capacity.acquire().await?;
+                let (resolver, address, peer) = &targets[id];
+                ApplicationProbe::assign(resolver, *address, *peer)
+                    .await
+                    .with_context(|| {
+                        format!("assignment caller={caller} turn={turn} target={id}")
+                    })?;
+                samples.push(mono_ms().saturating_sub(at));
+            }
+            Ok::<_, anyhow::Error>(samples)
+        };
+        match domain.spawn_on(remote, super::fixture::fault::count_reads(work)) {
+            Ok(task) => tasks.push(task),
+            Err(error) => {
+                drop(futures_util::future::join_all(tasks).await);
+                return Err(error.into());
+            }
+        }
+    }
+    let mut samples = Vec::with_capacity(10_000);
+    let mut client_reads = 0usize;
+    for joined in futures_util::future::join_all(tasks).await {
+        let (calls, reads) = joined?;
+        samples.extend(calls?);
+        client_reads += reads.values().sum::<usize>();
+    }
+    ensure!(samples.len() == 10_000);
+    asyncrt::sleep_until(start + 10_000).await;
+    let elapsed = mono_ms() - start;
+    let after = catalog.object_traffic();
+    let traffic = |t: crate::bucket::CatalogTraffic| if batch { t.batches } else { t.individual };
+    let a = traffic(after);
+    let b = traffic(before);
+    samples.sort_unstable();
+    let target = if hot { "hot" } else { "uniform" };
+    ensure!(client_reads > 0);
+    eprintln!(
+        "verified assignment load {}",
+        serde_json::json!({
+            "target": target, "batch": batch, "shared": shared, "owners": peers.len(),
+            "callers": 100, "verified": samples.len(), "elapsed_ms": elapsed, "p99_ms": samples[9899],
+            "client_reads": client_reads, "availability_gets": a.gets-b.gets,
+            "availability_puts": a.puts-b.puts, "historical_gets": a.historical_gets-b.historical_gets,
+            "availability_read_bytes": a.read_bytes-b.read_bytes, "availability_write_bytes": a.attempted_write_bytes-b.attempted_write_bytes,
+            "conflicts": a.conflicts-b.conflicts, "cancelled": a.cancelled-b.cancelled,
+            "errors": a.failures-b.failures, "authority_gets": after.authority.gets-before.authority.gets,
+            "authority_puts": after.authority.puts-before.authority.puts,
+        })
+    );
+    Ok(())
 }

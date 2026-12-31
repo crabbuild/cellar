@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -51,6 +52,22 @@ class DiscoveryScaleTests(unittest.TestCase):
                 scale.hybrid(backend)
             run.assert_not_called()
 
+    def test_load_and_recovery_use_the_selected_backend_and_recheck_its_clock(self):
+        root = Path("private")
+        env = {"CELLULE_CELL_GROUPS_RUSTFS_BUCKET": "isolated"}
+        for flag, cases in (("--hybrid-load", scale.LOAD), ("--hybrid-recovery", scale.RECOVERY)):
+            with self.subTest(flag=flag), patch("sys.argv", ["test", flag, "--backend", str(root)]), \
+                    patch("discovery_scale.heartbeat_environment", return_value=(env, "vm")) as setup, \
+                    patch("discovery_scale.check_store_clock", side_effect=ValueError("drift")) as clock, \
+                    patch("subprocess.run", return_value=subprocess.CompletedProcess(
+                        [], 0, results(cases), "")) as run, contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(ValueError, "drift"):
+                    scale.main()
+                setup.assert_called_once_with(root.resolve())
+                self.assertEqual(run.call_args.kwargs["env"], env)
+                self.assertEqual(run.call_args.args[0][-len(cases):], list(cases))
+                clock.assert_called_once_with("vm")
+
     def test_versioned_probe_requires_the_original_bytes_and_version(self):
         def reply(status=200, body=b"", etag=None, version=None):
             response = MagicMock(status=status, headers={"ETag": etag, "x-amz-version-id": version})
@@ -79,6 +96,51 @@ class DiscoveryScaleTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 scale.verify_heartbeat_rates(invalid)
 
+    def test_suspended_recovery_requires_all_owners_and_both_groups(self):
+        rows = [
+            "verified automatic heartbeat takeover shards=32 epoch=2",
+            "all 1000 Foca listeners suspended before loss",
+            "verified two repaired RF3 groups, four cell receipts and terminal removal",
+            "verified 999 survivors with gossip suspended after both repairs",
+            "verified 996 current service heartbeats after repair, minimum sequence 3",
+            "verified 996 withdrawals in 8000 ms, 0 services retained",
+        ]
+        output = "\n".join(rows)
+        scale.verify_recovery(output)
+        for row in rows:
+            with self.assertRaises(ValueError):
+                scale.verify_recovery(output.replace(row, ""))
+            with self.assertRaises(ValueError):
+                scale.verify_recovery(output + "\n" + row)
+
+    def test_load_requires_complete_profiles_and_price_units(self):
+        def sample(batch, shared, target):
+            return dict(target=target, batch=batch, shared=shared, owners=996, callers=100,
+                        verified=10_000, elapsed_ms=10_000, p99_ms=200,
+                        client_reads=500 if shared else 1000, availability_gets=3000,
+                        availability_puts=200 if batch else 2000, historical_gets=20,
+                        availability_read_bytes=1024**3, availability_write_bytes=23,
+                        authority_gets=123, authority_puts=0, errors=0, conflicts=0, cancelled=0)
+        rows = [sample(b, s, t) for b in (False, True) for s in (False, True)
+                for t in ("hot", "uniform")]
+
+        def report(items):
+            return "\n".join("verified assignment load " + json.dumps(x) for x in items)
+
+        result = scale.compare_load(report(rows), (1, 2, 3))
+        self.assertEqual(len(result), 8)
+        self.assertEqual(result[0]["estimated_availability_cost"], 10.0)
+        for invalid in (rows[:-1], rows + rows[:1]):
+            with self.assertRaises(ValueError):
+                scale.compare_load(report(invalid))
+        for field, value in [("verified", 9999), ("p99_ms", 250), ("cancelled", 1),
+                             ("elapsed_ms", 10300), ("availability_puts", 201),
+                             ("authority_puts", 1), ("client_reads", 501), ("batch", 1)]:
+            bad = [dict(row) for row in rows]
+            bad[-2][field] = value
+            with self.assertRaises(ValueError, msg=field):
+                scale.compare_load(report(bad))
+
     def test_exact_case_inventory(self):
         cases = ("first", "second")
         scale.verify(results(cases[::-1]), cases)
@@ -99,6 +161,7 @@ class DiscoveryScaleTests(unittest.TestCase):
             "service_registration::reissue_requires_an_uncommitted_request_and_unchanged_reservation",
             "service_registration::invalid_startup_never_publishes_a_binding",
             "service_registration::journal_write_failure_prevents_publication",
+            "service_registration::application::named_watch_tracks_publication_and_withdrawal_but_does_not_authorize",
             "service_registration::application::untrusted_heartbeat_timestamp_stops_listener_and_withdraws_boot",
             "service_registration::application::admission_checks_readiness_identity_and_drains_before_withdrawal",
             "service_registration::application::drain_timeout_cancels_work_and_retires_only_the_service",

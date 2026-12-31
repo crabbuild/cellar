@@ -14,7 +14,9 @@ mod discovery_index;
 mod discovery_services;
 mod service_availability;
 mod service_batches;
+mod service_names;
 pub use service_availability::{FleetServiceAvailability, FleetServiceStatus};
+pub use service_batches::FleetHeartbeatShard;
 mod service_journal;
 mod service_lifecycle;
 pub(crate) use discovery_services::{Binding as ServiceBinding, ServicePartition};
@@ -371,6 +373,12 @@ pub struct FleetCommit {
 }
 
 impl FleetCatalog {
+    /// Object-store adapter traffic for this catalog and its owned clients.
+    /// Includes failed and cancelled attempts, excluding SDK-internal retries.
+    pub fn object_traffic(&self) -> crate::bucket::CatalogTraffic {
+        self.inner.bucket.traffic()
+    }
+
     // A registered worker shares installed addressing and backend authority,
     // with its own bounded request turn under the owning node's domain.
     pub(crate) fn owned_client(&self, domain: DomainToken) -> Self {
@@ -410,14 +418,15 @@ impl FleetCatalog {
         if prefix.len() > 1024 {
             return Err(FleetCatalogError::Limit);
         }
+        let domain = domain
+            .services()
+            .domain_token()
+            .ok_or(FleetCatalogError::Closed)?;
         Ok(Self {
             inner: Arc::new(Inner {
-                bucket,
+                bucket: bucket.metered(domain.clone()),
                 service_batches: None,
-                domain: domain
-                    .services()
-                    .domain_token()
-                    .ok_or(FleetCatalogError::Closed)?,
+                domain,
                 prefix: format!("{prefix}raft/{}/fleet/", hex::encode(cluster.bytes())),
                 cluster: cluster.bytes(),
                 incarnation: incarnation.bytes(),
@@ -698,11 +707,11 @@ impl FleetCatalog {
             .await?;
         let mut next = snapshot.head.clone();
         next.automation_hold = hold;
+        next.trust_rollout = Box::pin(self.check_rollout(snapshot, mutation, movement)).await?;
         Box::pin(self.apply_service_change(snapshot, &mut next, mutation, movement)).await?;
         Box::pin(self.apply_reservations(snapshot, &mut next, mutation, movement)).await?;
         next.discovery_denials =
             Box::pin(self.check_revocation(snapshot, mutation, movement)).await?;
-        next.trust_rollout = Box::pin(self.check_rollout(snapshot, mutation, movement)).await?;
         Box::pin(self.reserve_discovery_leaves(&mut next, mutation, movement)).await?;
         // Denied disruption requests must not reserve immutable IDs. The
         // journal replay check above still resolves already entered work.
@@ -881,14 +890,15 @@ impl Inner {
             || head.control_revision == 0
             || head.control_revision > head.revision
             || head.services == Some([0; 32])
+            || head.service_names == Some([0; 32])
+            || (head.services.is_none() && head.service_names.is_some())
             || head.services.is_some() != (head.service_count != 0)
             || u64::from(head.service_count) > head.reservation_count
-            || head.services.is_some()
-                && (head.discovery_pins.is_none()
-                    || head
-                        .trust_rollout
-                        .as_ref()
-                        .is_some_and(|r| r.floor != TrustStage::Final))
+            || head.services.is_some() && head.discovery_pins.is_none()
+            || head
+                .trust_rollout
+                .as_ref()
+                .is_some_and(|r| r.validate_services(head.service_count).is_err())
             || head.reservations == Some([0; 32])
             || head.reservations.is_some() != (head.reservation_count > 0)
             || head.reservation_count >= head.revision

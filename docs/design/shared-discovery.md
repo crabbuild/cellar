@@ -30,11 +30,11 @@ flowchart LR
     V --> C
 ```
 
-Services and groups share one Foca instance per host identity, scope and
-partition. Isolate caches, credentials and queues by deployment, fleet
-incarnation, authority kind and authority identifier.
+An embedded node can run `Node::follow_service_discovery` alongside one existing listener.
+Supply a fixed map of discovery IDs to ordinary Fleet names. Only live cached leases due for refresh
+qualify. Stop the consumer before shutdown. The host owns the listener and the mapping.
 
-The proposed SDK adds service selection and bounded watches. A name can
+The SDK supports scoped service selection and bounded pull watches. A name can
 select another ready instance. A voter or installed follower lookup must
 resolve that exact peer.
 
@@ -102,7 +102,14 @@ supports one assignment over separate application TLS. The
 checks status before and after the challenge. The
 [server](../../crates/cellule/durability/raft/discovery/application/server.rs)
 checks independently before dispatch. Preserve all three checks.
-Name selection, batching and pooled connections remain proposed.
+[Named resolution](../../crates/cellule/durability/raft/discovery/application/names.rs)
+uses the same checks. Batch heartbeats are opt-in. Connections are single use.
+
+For [ordinary Fleet](../../crates/cellule/fleet/peer/lease.rs), direct
+lease refresh requires a fresh response signed by the previously observed
+process key over the challenge and exact lease bytes. A different address,
+lineage, generation or incompatible protocol requires a bucket read.
+The actor still enforces the lease deadline and ownership checks.
 
 1. Resolve a scoped name through a paged index of candidate IDs, or read
    the requested ID directly. Verify current admission, boot, process,
@@ -169,12 +176,10 @@ because resolution verifies each selected record.
 When admission and publication occupy different keys, verify the admission
 epoch around the partition read. Retry on a changed epoch. Reject rows
 from an obsolete grant even if a delayed write succeeded. Revocation
-overrides overlapping trust bundles. Only updates proven irrelevant to
-storage recovery may bypass its control revision.
+overrides overlapping trust bundles. Only updates proven irrelevant to storage recovery may bypass its control revision.
 
 Follow the [read and renewal contracts](discovery-contracts.md#resolve-authenticate-and-reuse).
-Reserve independent budgets for leases, revocation and Raft control.
-Shed elective joins and hint work first.
+Reserve independent budgets for leases, revocation and Raft control. Shed elective joins and hint work first.
 
 ### Protect admission during churn
 
@@ -185,8 +190,7 @@ No heartbeat changes the fleet head, grants a storage role or clears a denial.
 If admission itself saturates, assign each unique claim a canonical owner.
 Reserve claims in deterministic order against one durable intent. Prepared
 claims exclude competitors. Activate only after every reservation is
-confirmed. Reconcile incomplete intents by receipt. Release unused claims
-only after an irreversible abort.
+confirmed. Reconcile incomplete intents by receipt. Release unused claims only after an irreversible abort.
 
 ### Move a partition safely
 
@@ -201,8 +205,7 @@ After cutover, rollback requires a fresh forward migration.
 Controllers need a complete, revision-consistent inventory even when a host
 reads only its active peers. Validate reverse placement indexes against the
 authoritative group inventory. Block removal on missing or stale evidence.
-Preserve fencing, learner catch-up, committed membership changes and final
-archive checks through a controller handoff.
+Preserve fencing, learner catch-up, committed membership changes and final archive checks through a controller handoff.
 
 Before raising storage capacity, check authorization, transport, inspection,
 placement, recovery and management for fixed roster assumptions. Budget
@@ -230,13 +233,11 @@ Vary read sharing and heartbeat batching independently. Replay identical
 writes and faults with active Foca and targeted-only discovery.
 Vary participants, instances per participant, storage hosts and group count
 independently. Keep failed starters in the denominator. A partition of
-size N needs N × (N − 1) directed observations for full local coverage.
-Verify remote connections separately.
+size N needs N × (N − 1) directed observations for full local coverage. Verify remote connections separately.
 
 Require the same durability guarantees, rejection of stale identities and
 bounded shutdown. Combine service churn with voter loss and controller
-replacement. Test real isolation and archive recovery across independent
-machines before advertising a combined capacity.
+replacement. Test real isolation and archive recovery across independent machines before advertising a combined capacity.
 
 ## Code map
 

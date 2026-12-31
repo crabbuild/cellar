@@ -46,6 +46,10 @@ pub(crate) struct Rollout {
     both: [u8; 32],
     to: [u8; 32],
     pub(crate) floor: Stage,
+    // Exact number of provisioned service boots at each stage. Service
+    // changes and this barrier use the same conditional head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) services: Option<[u32; 4]>,
 }
 
 impl Rollout {
@@ -59,6 +63,41 @@ impl Rollout {
             return Err(FleetCatalogError::Corrupt("discovery trust rollout"));
         }
         Ok(())
+    }
+
+    pub(super) fn validate_services(&self, count: u32) -> Result<()> {
+        match self.services {
+            None if count == 0 || self.floor == Stage::Final => Ok(()),
+            Some(counts)
+                if self.floor != Stage::Final
+                    && counts.iter().map(|&n| u64::from(n)).sum::<u64>() == u64::from(count)
+                    && counts.iter().enumerate().all(|(i, &n)| {
+                        n == 0 || (self.floor as usize..=self.floor.next() as usize).contains(&i)
+                    }) =>
+            {
+                Ok(())
+            }
+            _ => Err(FleetCatalogError::Corrupt("mixed discovery rollout")),
+        }
+    }
+
+    pub(crate) fn service_floor(&self) -> Stage {
+        let stages = [
+            Stage::Original,
+            Stage::Overlap,
+            Stage::Reissued,
+            Stage::Final,
+        ];
+        self.services
+            .and_then(|counts| stages.into_iter().find(|&s| counts[s as usize] > 0))
+            .unwrap_or(Stage::Final)
+    }
+
+    pub(super) fn advance_floor(&mut self, managed: Stage) {
+        self.floor = managed.min(self.service_floor());
+        if self.floor == Stage::Final {
+            self.services = None;
+        }
     }
 
     pub(crate) fn matches(&self, operation: [u8; 16], change: &RaftFocaTrustChange) -> bool {
@@ -103,7 +142,7 @@ impl Rollout {
         }
         let current = local.ok_or(FleetCatalogError::Conflict)?;
         let target = Self {
-            floor: minimum,
+            floor: minimum.min(self.service_floor()),
             ..self.clone()
         }
         .stage(candidate)?;
@@ -165,6 +204,33 @@ impl FleetCatalog {
         change: &RaftFocaTrustChange,
         timeout: Duration,
     ) -> Result<FleetCommit> {
+        self.start_rollout(cut, request, change, false, timeout)
+            .await
+    }
+
+    /// Opt into rolling issuer replacement with existing service boots.
+    /// Service owners replace each exact predecessor under the original
+    /// issuer plus overlap, replacement issuer plus overlap, then final
+    /// roots. No new service identities may enter until the final floor.
+    pub async fn begin_mixed_discovery_rollout(
+        &self,
+        cut: &FleetSnapshot,
+        request: &FleetRequestIdentity,
+        change: &RaftFocaTrustChange,
+        timeout: Duration,
+    ) -> Result<FleetCommit> {
+        self.start_rollout(cut, request, change, true, timeout)
+            .await
+    }
+
+    async fn start_rollout(
+        &self,
+        cut: &FleetSnapshot,
+        request: &FleetRequestIdentity,
+        change: &RaftFocaTrustChange,
+        mixed: bool,
+        timeout: Duration,
+    ) -> Result<FleetCommit> {
         self.check_snapshot(cut)?;
         histories::validate_request(request)?;
         let initial = Rollout {
@@ -173,6 +239,7 @@ impl FleetCatalog {
             both: change.both,
             to: change.to,
             floor: Stage::Original,
+            services: mixed.then_some([0; 4]),
         };
         initial.validate()?;
         let mutation = FleetMutation {
@@ -216,10 +283,7 @@ impl FleetCatalog {
         let Some(event) = event else {
             return Ok(cut.head.trust_rollout.clone());
         };
-        // Service-only boots have no managed rotation supervisor. Drain them
-        // before opening a campaign so they cannot silently skip a barrier.
-        if cut.head.services.is_some()
-            || cut.disruption_held()
+        if cut.disruption_held()
             || cut.automation_hold().is_some()
             || mutation.changes.len() != 1
             || self
@@ -230,22 +294,42 @@ impl FleetCatalog {
         {
             return Err(FleetCatalogError::Conflict);
         }
-        let policy: Rollout = decode(
+        let mut policy: Rollout = decode(
             KIND,
             event.value.as_deref().ok_or(FleetCatalogError::Conflict)?,
             4096,
         )?;
         policy.validate()?;
+        match policy.services {
+            None if cut.head.services.is_none() => (),
+            Some([0, 0, 0, 0]) if cut.head.service_count > 0 => {
+                self.validate_service_issuers(cut, &policy).await?;
+                policy.services = Some([cut.head.service_count, 0, 0, 0]);
+            }
+            _ => return Err(FleetCatalogError::Conflict),
+        }
         if policy.floor != Stage::Original
             || policy.operation != mutation.operation
             || cut
                 .head
                 .trust_rollout
                 .as_ref()
-                .is_some_and(|p| p.to != policy.from)
+                .is_some_and(|p| p.floor != Stage::Final || p.to != policy.from)
         {
             return Err(FleetCatalogError::Conflict);
         }
+        if self.managed_minimum(cut, &policy, true).await? != Stage::Original {
+            return Err(FleetCatalogError::Conflict);
+        }
+        Ok(Some(Box::new(policy)))
+    }
+
+    async fn managed_minimum(
+        &self,
+        cut: &FleetSnapshot,
+        policy: &Rollout,
+        opening: bool,
+    ) -> Result<Stage> {
         let mut nodes = self
             .node_records(cut)
             .await?
@@ -254,19 +338,59 @@ impl FleetCatalog {
             .collect::<Result<Vec<_>>>()?;
         nodes.sort_unstable_by_key(|h| h.node());
         let index = discovery_index::Index::load(self, cut, &nodes, None, None).await?;
-        let mut count = 0;
+        let mut minimum = None;
         for host in nodes.iter().filter(|h| h.permits_transport()) {
             if let Some((_, ad)) = index.for_host(host) {
-                if policy.stage(ad)? != Stage::Original {
+                let stage = policy.stage(ad)?;
+                if opening && stage != Stage::Original {
                     return Err(FleetCatalogError::Conflict);
                 }
-                count += 1;
+                minimum = Some(stage.min(minimum.unwrap_or(Stage::Final)));
             }
         }
-        if count == 0 {
-            return Err(FleetCatalogError::Conflict);
+        minimum.ok_or(FleetCatalogError::Conflict)
+    }
+
+    pub(super) async fn update_service_stage(
+        &self,
+        cut: &FleetSnapshot,
+        next: &mut Head,
+        old: Option<Advertisement>,
+        new: Option<Advertisement>,
+    ) -> Result<()> {
+        let Some(policy) = next
+            .trust_rollout
+            .as_mut()
+            .filter(|r| r.floor != Stage::Final)
+        else {
+            return Ok(());
+        };
+        let previous = policy.stage(old.ok_or(FleetCatalogError::Conflict)?)?;
+        let target = new.map(|ad| policy.stage(ad)).transpose()?;
+        let counts = policy
+            .services
+            .as_mut()
+            .ok_or(FleetCatalogError::Conflict)?;
+        counts[previous as usize] = counts[previous as usize]
+            .checked_sub(1)
+            .ok_or(FleetCatalogError::Corrupt("service stage count"))?;
+        if let Some(stage) = target {
+            if stage < previous
+                || stage > previous.next()
+                || cut.disruption_held()
+                || cut.automation_hold().is_some()
+            {
+                return Err(FleetCatalogError::Conflict);
+            }
+            counts[stage as usize] = counts[stage as usize]
+                .checked_add(1)
+                .ok_or(FleetCatalogError::Limit)?;
         }
-        Ok(Some(Box::new(policy)))
+        if policy.service_floor() > policy.floor {
+            let managed = self.managed_minimum(cut, policy, false).await?;
+            policy.advance_floor(managed);
+        }
+        policy.validate_services(next.service_count)
     }
 }
 
@@ -285,6 +409,7 @@ fn discovery_advancing_the_trust_floor_restarts_probe_authority() {
         both: [5; 32],
         to: [6; 32],
         floor: Stage::Original,
+        services: None,
     }));
     let mut next = before.clone();
     next.revision += 1;

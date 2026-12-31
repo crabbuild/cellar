@@ -102,6 +102,9 @@ impl Service {
         if stage == TrustStage::Final {
             return Ok(Step::Done(generation.get()));
         }
+        if policy.service_floor() < stage {
+            return Ok(Step::Wait);
+        }
         let mut count = 0;
         for (_, other) in trust.participants() {
             if policy.stage(other)? < stage {

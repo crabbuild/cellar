@@ -72,6 +72,7 @@ pub struct FleetHeartbeatRoute {
     name: ServerName<'static>,
     pin: [u8; 32],
     tls: FleetHeartbeatCredentials,
+    standby: Option<Arc<Self>>,
 }
 
 impl FleetHeartbeatRoute {
@@ -94,7 +95,28 @@ impl FleetHeartbeatRoute {
             name: ServerName::try_from(server_name)?,
             pin: writer_pin,
             tls: credentials,
+            standby: None,
         })
+    }
+
+    /// Preauthorize one replacement. Provision its writer with a strictly
+    /// higher epoch on the same policy. A failure never authorizes a new
+    /// identity from gossip, a lease extension or an unconditional PUT.
+    pub fn with_standby(mut self, standby: Self) -> anyhow::Result<Self> {
+        ensure!(
+            self.standby.is_none()
+                && standby.standby.is_none()
+                && self.address != standby.address
+                && self.pin != standby.pin
+                && self.tls.pin == standby.tls.pin,
+            "invalid heartbeat standby"
+        );
+        self.standby = Some(Arc::new(standby));
+        Ok(self)
+    }
+
+    pub(crate) fn standby(&self) -> Option<&Self> {
+        self.standby.as_deref()
     }
 
     pub(crate) async fn submit(&self, request: &[u8]) -> anyhow::Result<bool> {

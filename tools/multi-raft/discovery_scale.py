@@ -3,7 +3,7 @@
 
 """Run the local discovery, placement and managed quorum checks in sequence.
 
-For --hybrid-rustfs use the optimized workflow profile and a dedicated host.
+For all hybrid trials use the optimized workflow profile and a dedicated host.
 With --backend, provide a running local.py backend. The runner allocates a
 fresh versioned bucket and checks guest clock offset before and after the run.
 Keep host and guest clocks within 500 ms throughout. Without --backend supply
@@ -16,6 +16,8 @@ over at least ten seconds each. Require at least a 90% reduction with batching.
 """
 
 import argparse
+import json
+import math
 import os
 from pathlib import Path
 import re
@@ -31,6 +33,7 @@ AVAILABILITY = (
     "service_availability::tests::delayed_renewal_cannot_revive_the_predecessor",
 )
 PARTITION_POLICY = (
+    "service_registration::application::named_watch_tracks_publication_and_withdrawal_but_does_not_authorize",
     "discovery_partitions_are_pinned_and_independent_of_enrollment_order",
     "reservation_and_promotion_reconcile_lost_root_responses",
     "service_registration::lost_publication_and_withdrawal_replies_preserve_one_boot",
@@ -58,6 +61,10 @@ PARTITION_POLICY = (
     "service_registration::restart_preserves_a_newer_boot_and_rejects_damaged_state",
 )
 LIBRARY = (
+    "raft::discovery::service_owner_tests::targeted_service_resume_requires_new_generation_and_preserves_boot",
+    "raft::discovery::service_owner_tests::mixed_issuer_progress_waits_for_service_boot_replacement",
+    "raft::fleet_catalog::service_batches::tests::deadline_during_encoding_preserves_old_receipt_and_healthy_neighbors",
+    "raft::fleet_catalog::service_batches::tests::shard_overflow_and_cancelled_publishers_do_not_abort_renewals",
     "raft::discovery::listener::tests::renewal_backoff_polls_trust_and_rejects_revocation_before_the_next_write",
     "raft::fleet_catalog::service_batches::tests::writer_identity_and_epoch_fence_predecessors",
     "raft::fleet_catalog::service_batches::tests::shard_placement_is_bounded_and_renewals_align",
@@ -263,27 +270,110 @@ def heartbeat_environment(root):
     return env, record["context"]
 
 
-def hybrid(backend=None):
+def run_hybrid(selected, backend):
     # Keep libtest output separate from traffic counters. The Rust fixture
     # requires explicit loopback credentials and never falls back to memory.
     argv = ["cargo", "test", "--locked", "-p", "cellule", "--lib", "--",
             "--exact", "--test-threads=1", "--color=never", "--format=pretty",
-            "--ignored", "--nocapture", *HYBRID]
+            "--ignored", "--nocapture", *selected]
     env, context = heartbeat_environment(backend.resolve()) if backend else (None, None)
     result = subprocess.run(argv, cwd=ROOT, capture_output=True, text=True, env=env)
     print(result.stderr, file=sys.stderr)
     print(result.stdout)
     result.check_returncode()
-    verify(result.stdout, HYBRID)
+    verify(result.stdout, selected)
     if context:
         check_store_clock(context)
-    print("Measured heartbeat PUTs per second", verify_heartbeat_rates(result.stderr))
+    return result.stderr
+
+
+def hybrid(backend=None):
+    print("Measured heartbeat PUTs per second", verify_heartbeat_rates(run_hybrid(HYBRID, backend)))
+
+
+LOAD = tuple(
+    f"raft::discovery::quorum_tests::rustfs_load_{records}_{reads}"
+    for records in ("individual", "batch") for reads in ("direct", "shared")
+)
+
+
+def compare_load(output, prices=None):
+    """Check entire paired samples. Never infer traffic from a nominal interval."""
+    rows = {}
+    for line in output.splitlines():
+        if not line.startswith("verified assignment load "):
+            continue
+        row = json.loads(line.removeprefix("verified assignment load "))
+        if (type(row.get("batch")) is not bool or type(row.get("shared")) is not bool
+                or row.get("target") not in ("hot", "uniform")):
+            raise ValueError("Invalid workload dimensions")
+        key = row["batch"], row["shared"], row["target"]
+        if key in rows:
+            raise ValueError("Duplicate workload sample")
+        fields = ("owners", "callers", "verified", "elapsed_ms", "p99_ms", "client_reads",
+                  "availability_gets", "availability_puts", "historical_gets",
+                  "availability_read_bytes", "availability_write_bytes", "authority_gets",
+                  "authority_puts", "conflicts", "errors", "cancelled")
+        if any(type(row.get(k)) is not int or row[k] < 0 for k in fields):
+            raise ValueError("Invalid workload counters")
+        if (row["owners"] != 996 or row["callers"] != 100 or row["verified"] != 10_000
+                or not 10_000 <= row["elapsed_ms"] <= 10_250 or row["p99_ms"] >= 250
+                or row["client_reads"] == 0 or row["availability_puts"] == 0
+                or row["availability_gets"] < max(row["availability_puts"], row["historical_gets"])
+                or row["authority_puts"] or row["cancelled"] or row["errors"] or row["conflicts"]):
+            raise ValueError(f"Unqualified assignment sample {row}")
+        rows[key] = row
+    if len(rows) != 8:
+        raise ValueError("Expected hot and uniform measurements in all four modes")
+    for batch in (False, True):
+        if rows[batch, True, "hot"]["client_reads"] * 2 > rows[batch, False, "hot"]["client_reads"]:
+            raise ValueError("Hot-target client read savings below 50%")
+    for shared in (False, True):
+        for target in ("hot", "uniform"):
+            before, after = (rows[batch, shared, target] for batch in (False, True))
+            if (10 * after["availability_puts"] * before["elapsed_ms"]
+                    > before["availability_puts"] * after["elapsed_ms"]):
+                raise ValueError("Steady-state heartbeat PUT savings below 90%")
+    if prices is not None:
+        if len(prices) != 3 or any(not math.isfinite(p) or p < 0 for p in prices):
+            raise ValueError("Provide nonnegative GET/1k, PUT/1k and read GiB rates")
+        get, put, read = prices
+        for row in rows.values():
+            row["estimated_availability_cost"] = (
+                (row["availability_gets"] * get + row["availability_puts"] * put) / 1000
+                + row["availability_read_bytes"] * read / (1024**3)
+            )
+    return list(rows.values())
+
+
+RECOVERY = ("raft::discovery::quorum_tests::rustfs_hybrid_suspended_thousand",)
+
+
+def verify_recovery(output):
+    """Both groups and all service owners must survive the same trial."""
+    for pattern in (
+        r"verified automatic heartbeat takeover shards=32 epoch=2",
+        r"all 1000 Foca listeners suspended before loss",
+        r"verified two repaired RF3 groups, four cell receipts and terminal removal",
+        r"verified 999 survivors with gossip suspended after both repairs",
+        r"verified 996 current service heartbeats after repair, minimum sequence [1-9][0-9]*",
+        r"verified 996 withdrawals in [0-9]+ ms, 0 services retained",
+    ):
+        if len(re.findall(f"^{pattern}$", output, re.M)) != 1:
+            raise ValueError(f"Missing or repeated recovery evidence {pattern}")
+
+
+def sustained(prices, *, recovery=False, backend=None):
+    output = run_hybrid(RECOVERY if recovery else LOAD, backend)
+    if recovery:
+        return verify_recovery(output)
+    print(json.dumps(compare_load(output, prices), indent=2))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--backend", type=Path,
-                        help="use a private local.py backend for --hybrid-rustfs")
+                        help="use a private local.py backend for a hybrid trial")
     parser.add_argument("--reservations", action="store_true",
                         help="also verify 10,000 reservations and 10,000 service publications without listeners")
     parser.add_argument("--quorum-loopback", action="store_true",
@@ -294,13 +384,28 @@ def main():
                         help="include catalog trials and 10,001 TLS listeners on a dedicated host")
     parser.add_argument("--hybrid-rustfs", action="store_true",
                         help="only compare 1,000-owner profiles with a fresh versioned RustFS prefix")
+    parser.add_argument("--hybrid-recovery", action="store_true",
+                        help="verify standby takeover and RF3 repair with 1,000 suspended listeners")
+    parser.add_argument("--hybrid-load", action="store_true",
+                        help="four 1,000-participant RustFS trials with hot and uniform assignments")
+    parser.add_argument("--availability-prices", type=float, nargs=3,
+                        metavar=("GET_PER_1K", "PUT_PER_1K", "READ_GIB"),
+                        help="optional rate card for adapter-level availability traffic")
     args = parser.parse_args()
+    if args.availability_prices and not args.hybrid_load:
+        parser.error("--availability-prices requires --hybrid-load")
+    if args.hybrid_load or args.hybrid_recovery:
+        if args.hybrid_load and args.hybrid_recovery:
+            parser.error("run load and recovery trials separately")
+        if any((args.hybrid_rustfs, args.loopback, args.quorum_loopback, args.reservations, args.extended_loopback)):
+            parser.error("hybrid trials run separately")
+        return sustained(args.availability_prices, recovery=args.hybrid_recovery, backend=args.backend)
     if args.hybrid_rustfs:
         if args.loopback or args.quorum_loopback or args.reservations or args.extended_loopback:
             parser.error("--hybrid-rustfs runs separately")
         return hybrid(args.backend)
     if args.backend:
-        parser.error("--backend requires --hybrid-rustfs")
+        parser.error("--backend requires --hybrid-rustfs, --hybrid-recovery or --hybrid-load")
     library = ("cellule", "--lib")
     run(("cellule-logic", "--test", "raft_fleet_topology"), PLACEMENT)
     run(("cellule-logic", "--lib"), AVAILABILITY)

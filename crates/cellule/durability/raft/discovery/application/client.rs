@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::raft::fleet_catalog::{FleetCatalogError, FleetServiceStatus};
-use cellule_logic::consensus::NodeId;
+use cellule_logic::consensus::{NodeId, ProposalId};
 use rand::RngCore;
 use rustls::pki_types::ServerName;
 use std::{fmt, num::NonZeroU16};
@@ -120,6 +120,14 @@ impl FleetServiceResolver {
         &self,
         timeout: Duration,
     ) -> Result<FleetServiceConnection, FleetServiceDialError> {
+        self.connect_boot(timeout, None).await
+    }
+
+    pub(super) async fn connect_boot(
+        &self,
+        timeout: Duration,
+        boot: Option<ProposalId>,
+    ) -> Result<FleetServiceConnection, Error> {
         if timeout < Duration::from_millis(1) || timeout > LIMIT {
             return Err(Error::Invalid);
         }
@@ -129,7 +137,7 @@ impl FleetServiceResolver {
         domain
             .run(async {
                 let end = asyncrt::mono_ms().saturating_add(timeout.as_millis() as u64);
-                let result = asyncrt::timeout_at(end, self.dial(&catalog, timeout)).await;
+                let result = asyncrt::timeout_at(end, self.dial(&catalog, timeout, boot)).await;
                 if asyncrt::mono_ms() >= end {
                     return Err(Error::Deadline);
                 }
@@ -143,6 +151,7 @@ impl FleetServiceResolver {
         &self,
         catalog: &FleetCatalog,
         timeout: Duration,
+        boot: Option<ProposalId>,
     ) -> Result<FleetServiceConnection, Error> {
         let first = reads::status(
             self.reads.as_ref(),
@@ -154,6 +163,9 @@ impl FleetServiceResolver {
         .await?
         .ok_or(Error::NotFound)?;
         let target = &first.endpoint;
+        if boot.is_some_and(|expected| target.boot != expected) {
+            return Err(Error::Superseded);
+        }
         let pin = target
             .application_certificate
             .ok_or(Error::IncompatibleProtocol)?;

@@ -27,8 +27,7 @@ Authenticate the workload and [reserve its identity](discovery-scale.md#stage-id
 Choose separate application and discovery addresses. Give each service
 boot its own dual-role TLS leaf valid for the reserved server name. The
 discovery endpoint may be advertised through a different address from
-the local bind address. The optional application listener requires its
-exact bound address.
+the local bind address. The optional application listener requires its exact bound address.
 
 ```rust
 use cellule::raft::hosting::{
@@ -81,15 +80,11 @@ Cancellation skips shutdown. Reopen the journal before preparing a new request.
   bypass a failure.
 
 Use `for_registration` when the provisioner already persists and reconciles
-the request. To own withdrawal too, call `publish_discovery_service` and
-attach with `FleetDiscoveryListener::new`.
+the request. To own withdrawal too, call `publish_discovery_service` and attach with `FleetDiscoveryListener::new`.
 
-Startup rechecks an expired catalog read after certificate verification.
-Only a fresh cut with the identical service binding can open traffic.
-With listener-owned publication, each generation accepts authenticated traffic
-immediately and waits 500–750 ms before announcing itself. This
-gives peers one normal polling interval to learn the binding. Each peer
-still needs its own verified catalog read.
+Startup rechecks expired catalog reads after certificate verification and requires an identical fresh binding.
+Each listener-owned generation accepts authenticated traffic immediately but waits 500–750 ms before announcing.
+Peers use that interval to verify the new binding independently.
 
 During rejoin backoff the listener still checks trust every 500 ms. A
 revocation stops the owner even while its generation write is delayed.
@@ -104,8 +99,7 @@ accounts for staged reservations. The trust deadline stays at five seconds.
 For a single authenticated assignment, provision a separate application
 CA policy and distinct `FleetServiceCredentials` for each server boot and
 caller. Pass only the intended peer roots to each side. The server accepts
-clients signed by those roots. Keep authorization of individual operations
-inside the application.
+clients signed by those roots. Keep authorization of individual operations inside the application.
 
 ```rust
 use cellule::raft::hosting::{FleetServiceApplication, FleetServiceResolver};
@@ -121,8 +115,7 @@ owner.run_bound(discovery_socket, stop).await?;
 Bind the application socket before registration. The
 [server](../../../crates/cellule/durability/raft/discovery/application/server.rs)
 checks the reserved server name and registers the application leaf and
-gossip leaf as distinct permanent claims in the same catalog commit.
-Use a fresh leaf of each kind on replacement.
+gossip leaf as distinct permanent claims in the same catalog commit. Use a fresh leaf of each kind on replacement.
 
 - Set the readiness watch to true after the application can serve the
   configured protocol. False or sender closure refuses new assignments.
@@ -161,16 +154,22 @@ Call `with_shared_reads()` on a resolver or application to group concurrent
 checks for one credential and phase. The 1 ms collection window counts
 against the original deadline. Later checks always dispatch a new read.
 
+Reserve each [named instance](../../../crates/cellule/durability/raft/discovery/application/names.rs)
+with the digest from `FleetServiceName::new` over namespace, service, protocol and capability.
+Labels accept 1–63 lowercase letters, digits or interior hyphens. Publication updates the name index atomically.
+
+`FleetNamedService::watch().refresh(timeout)` pulls up to 1,024 boot IDs and returns changed snapshots.
+Readiness can change independently. `connect(timeout)` verifies exact boots, rotating through up to eight
+candidates under one deadline. Only absence or explicit unreadiness permits another attempt.
+
 For other application protocols, `catalog.resolve_service(node, timeout)`
-returns metadata for one revision. Authenticate the application and
-readiness separately. Treat `owner.next_refresh()` as a hint.
+returns metadata for one revision. Authenticate the application and readiness separately. Treat `owner.next_refresh()` as a hint.
 
 ## Check availability after a crash
 
 Read `catalog.service_status(node, timeout)`. It checks a
 [heartbeat](../../../crates/cellule/durability/raft/fleet_catalog/service_availability.rs)
-against the current publication and denials. Absence means no publication.
-Read errors leave availability unknown.
+against the current publication and denials. Absence means no publication. Read errors leave availability unknown.
 
 | State | Meaning |
 | --- | --- |
@@ -181,8 +180,7 @@ Read errors leave availability unknown.
 Listener-owned registration confirms the first heartbeat before serving.
 Individual renewals run every four to six seconds within a 15-second lifetime, including
 during Foca rejoin. A lost response requires read-back of the same body.
-An unconfirmed renewal cannot extend the local deadline. The listener
-stops and attempts withdrawal if its deadline passes.
+An unconfirmed renewal cannot extend the local deadline. The listener stops and attempts withdrawal if its deadline passes.
 
 - Monitor each host's offset from the store clock. The guarantee requires
   at most 500 ms of offset, consistent reads and a commit timestamp
@@ -198,6 +196,9 @@ stops and attempts withdrawal if its deadline passes.
   Fence replacements with a strictly greater writer epoch.
 - Provision dedicated [mTLS credentials](../../../crates/cellule/durability/raft/discovery/heartbeat.rs).
   Call `with_remote_heartbeat_batches(policy, route)` before opening journals.
+- Configure `route.with_standby(other)` with a second pinned writer, higher epoch and the same policy.
+  Publishers resend the identical signed pulse. The conditional successor write fences that shard.
+  Only a verified store receipt renews availability.
 - Check placement across 32 shards, each limited to 64 rows and 64 KiB.
   Renew at staggered five-second slots. Missing versions, writer failure or
   full shards can block admission. Change policy or roll back only on fresh boots.
@@ -215,36 +216,35 @@ stops and attempts withdrawal if its deadline passes.
 | Restart, changed address or new certificate | Set `replaces` to the current boot ID. Publish under a fresh request with a new leaf. The old listener stops on its next verified refresh |
 | Defunct owner or stale trust | Check the renewal reason, current binding and credentials. Let the listener rejoin. If it exits, publish a replacement before restarting |
 | Compromised credential | Revoke the affected application or gossip fingerprint. Replace or withdraw the binding by its known boot ID |
-| Change trust anchors | Withdraw all service boots before opening a managed campaign. Republish only after the final floor with the new trust set |
+| Change trust anchors | Drain services or use `begin_mixed_discovery_rollout`. Replace exact boots with fresh leaves at each barrier. Use both roots with old then new issuer, then the new root alone |
 | Retire or promote | Call `withdraw_discovery_service` for the exact current boot. Then cancel the reservation or register it as a managed host |
 
-The [listener](../../../crates/cellule/durability/raft/discovery/listener.rs)
-retires a defunct instance, discards pending traffic and retains its port.
-It waits through disruption holds and spreads retries across the fleet.
-It advances only the gossip generation of its own verified boot, at most
-three times per ten minutes per listener. It reads back the committed
-successor before exchanging new messages. An authoritative rejection
-stops the listener.
+`set_discovery_mode(TargetedOnly)` preserves trust checks, availability and direct service.
+Resuming `Active` requires a successful bind and a new committed gossip generation.
 
-Failed reads cannot
-extend the five-second discovery trust deadline. The certificate claim
-survives withdrawal, cancellation and storage admission.
+The [listener](../../../crates/cellule/durability/raft/discovery/listener.rs) retains its port after a defunct event.
+It drops pending traffic, waits for disruption holds and staggers retries. Only its verified boot can advance
+its generation, at most three times per ten minutes. It checks the committed successor before exchanging messages.
+Rejection stops the listener. Failed reads cannot extend trust. Certificate claims survive withdrawal and cancellation.
 
 ## Size and inspect
 
+- Inspect `catalog.heartbeat_shard(node, timeout)` for occupancy, size and writer epoch.
+  `catalog.object_traffic()` separates heartbeat and authority calls, cancellations, errors and payload bytes.
+  Counters exclude SDK retries and storage charges.
+- Run the [load harness](../../../tools/multi-raft/discovery_scale.py) with `--hybrid-load` on isolated versioned RustFS.
+  `--availability-prices` takes GET and PUT rates per thousand and the rate per GiB read.
+  Run `--hybrid-recovery` separately for standby takeover and two-group repair with gossip suspended.
+  Only availability uses RustFS. Both trials use local transport and a fault-injecting catalog.
+
 Each partition holds at most 512 service publications in addition to managed
-participants. Size for the largest assigned partition. Leave room for
-growth and churn. Partition count is immutable.
+participants. Size for the largest assigned partition. Leave room for growth and churn. Partition count is immutable.
 
 The [monitor](../../../crates/cellule/durability/raft/discovery/observation.rs)
 reports role, generation and observations. Local pages include service
 rows. Remote counts include published services, even when unreachable.
-Revocation counts cover managed nodes and local services. The managed
-rollout summary tracks storage participants.
+Revocation counts cover managed nodes and local services. Mixed campaigns count all service partitions in the rollout summary.
 
-The fleet still shares a conditional catalog head. All participants read
-the managed roster. Publishing, replacing or withdrawing a service boot
-advances the control revision. A generation-only renewal preserves probe
-evidence, but can still race a catalog write. Limit bursts during repair. The
-[qualification runner](../../../tools/multi-raft/README.md) separates
-catalog trials from live discovery and voter recovery.
+All participants read the managed roster. Boot changes advance the shared catalog revision.
+Generation renewals preserve probe evidence but can race catalog writes. Limit bursts during repair. The
+[qualification runner](../../../tools/multi-raft/README.md) separates catalog trials from live discovery and voter recovery.

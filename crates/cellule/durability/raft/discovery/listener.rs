@@ -14,7 +14,7 @@ use crate::{
         FleetServiceRegistration, FleetTrustSnapshot,
     },
 };
-use anyhow::ensure;
+use anyhow::{ensure, Context};
 use parking_lot::Mutex;
 use rand::Rng;
 use std::collections::VecDeque;
@@ -167,6 +167,13 @@ impl FleetDiscoveryListener {
         self.hints.lock().pop_first()
     }
 
+    /// Suspend only gossip while preserving publication, availability,
+    /// trust polling and application service. Resume verifies the current
+    /// credentials and commits a new gossip generation before traffic.
+    pub async fn set_discovery_mode(&self, mode: RaftDiscoveryMode) -> anyhow::Result<()> {
+        self.monitor.set_mode(mode).await
+    }
+
     async fn read(
         &self,
         previous: Option<&FleetTrustSnapshot>,
@@ -286,7 +293,8 @@ impl FleetDiscoveryListener {
                 ),
                 || *stop.borrow() || stop.has_changed().is_err(),
             )
-            .await?
+            .await
+            .context("service publication")?
         {
             return Ok(());
         }
@@ -324,7 +332,7 @@ impl FleetDiscoveryListener {
             return Ok(());
         }
         // A receipt may refer to a superseded boot. Always reread authority.
-        let (mut at, mut first) = self.read(None).await?;
+        let (mut at, mut first) = self.read(None).await.context("initial service authority")?;
         let name = self.check(&first, &options)?.to_owned();
         asyncrt::timeout(READ, options.preflight(name))
             .await
@@ -333,7 +341,8 @@ impl FleetDiscoveryListener {
             Some(
                 self.catalog
                     .start_heartbeat(self.local, self.boot, self.process, signer)
-                    .await?,
+                    .await
+                    .context("initial service availability")?,
             )
         } else {
             None
@@ -363,10 +372,8 @@ impl FleetDiscoveryListener {
         let (tx, rx) = watch::channel((at, first.clone()));
         self.monitor
             .attach(self.local, self.catalog.service_domain(), rx.clone());
-        if options.observe_only {
-            self.monitor.policy(RaftDiscoveryMode::ObserveOnly);
-        }
-        let owner = Service {
+        let mut control = self.monitor.control(options.observe_only);
+        let mut owner = Service {
             local: self.local,
             listener: Some(listener),
             options,
@@ -382,9 +389,67 @@ impl FleetDiscoveryListener {
                 if *stop.borrow() || stop.has_changed().is_err() {
                     return Ok(());
                 }
-                let result = self
-                    .serve(&owner, &mut current, &tx, rx.clone(), stop.clone())
-                    .await;
+                let turn = asyncrt::select! {
+                    result = self.serve(&owner, &mut current, &tx, rx.clone(), stop.clone()) => Ok(result),
+                    request = owner.transport_change(&mut control) => Err(request),
+                };
+                let result = match turn {
+                    Ok(result) => result,
+                    Err(request) if request.mode == RaftDiscoveryMode::TargetedOnly => {
+                        owner.listener = None;
+                        self.hints.lock().clear();
+                        self.monitor.policy(request.mode);
+                        self.monitor.phase("suspended");
+                        let _ = request.reply.send(Ok(()));
+                        continue;
+                    }
+                    Err(request) => {
+                        let prepared = async {
+                            let (at, cut) = tx.borrow().clone();
+                            ensure!(
+                                asyncrt::mono_ms().saturating_sub(at) < 5000
+                                    && !cut.disruption_held,
+                                "service resume requires fresh authority"
+                            );
+                            let name = self.check(&cut, &owner.options)?.to_owned();
+                            asyncrt::timeout(READ, owner.options.preflight(name))
+                                .await
+                                .map_err(|_| anyhow::anyhow!("service resume TLS timeout"))??;
+                            Ok::<_, anyhow::Error>(TcpListener::bind(owner.options.bind).await?)
+                        }
+                        .await;
+                        let socket = match prepared {
+                            Ok(socket) => socket,
+                            Err(error) => {
+                                let _ = request.reply.send(Err(error));
+                                continue;
+                            }
+                        };
+                        self.monitor.phase("renewing");
+                        let mut resume = Some((request, socket));
+                        let work = self.rejoin(&owner.options, &tx, Renewal::Resume, 0, &mut stop);
+                        let Some((at, cut)) = mode::during_renewal(
+                            &self.monitor,
+                            &mut owner.listener,
+                            &mut resume,
+                            &mut control,
+                            work,
+                        )
+                        .await?
+                        else {
+                            return Ok(());
+                        };
+                        current = cut.clone();
+                        tx.send_replace((at, cut));
+                        if let Some((request, socket)) = resume {
+                            owner.listener = Some(socket);
+                            self.monitor.policy(request.mode);
+                            self.monitor.renewed(Renewal::Resume);
+                            let _ = request.reply.send(Ok(()));
+                        }
+                        continue;
+                    }
+                };
                 let cause = match result {
                     Ok(()) => return Ok(()),
                     Err(error) => match error.downcast_ref::<Renewal>() {
@@ -406,9 +471,15 @@ impl FleetDiscoveryListener {
                 } else {
                     0
                 };
-                let Some((checked, cut)) = self
-                    .rejoin(&owner.options, &tx, cause, not_before, &mut stop)
-                    .await?
+                let work = self.rejoin(&owner.options, &tx, cause, not_before, &mut stop);
+                let Some((checked, cut)) = mode::during_renewal(
+                    &self.monitor,
+                    &mut owner.listener,
+                    &mut None,
+                    &mut control,
+                    work,
+                )
+                .await?
                 else {
                     return Ok(());
                 };
@@ -520,9 +591,12 @@ impl FleetDiscoveryListener {
             cause,
             previous.service_count as usize + previous.nodes().len(),
         );
-        let mut attempt_at = asyncrt::mono_ms()
-            .saturating_add(rng.gen_range(1000..=spread))
-            .max(not_before);
+        let initial = if spread == 0 {
+            0
+        } else {
+            rng.gen_range(1000..=spread)
+        };
+        let mut attempt_at = asyncrt::mono_ms().saturating_add(initial).max(not_before);
         let mut pending: Option<FleetTrustSnapshot> = None;
         let mut confirmed = None;
         loop {
@@ -539,7 +613,11 @@ impl FleetDiscoveryListener {
             let now = asyncrt::mono_ms();
             let due = now >= attempt_at;
             if due {
-                attempt_at = now.saturating_add(rng.gen_range(1000..=spread));
+                attempt_at = now.saturating_add(if spread == 0 {
+                    POLL_MS
+                } else {
+                    rng.gen_range(1000..=spread)
+                });
             }
             let prior = tx.borrow().1.clone();
             let (checked, cut) = match self.read(Some(&prior)).await {

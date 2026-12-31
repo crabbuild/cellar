@@ -438,6 +438,11 @@ pub enum Message {
     /// The log tier changed the folded log object the next lease write
     /// must carry (lease-fold): renew now so the change becomes durable.
     NudgeNodeLease,
+    /// Acknowledge consumption, never an ownership or freshness proof.
+    PeerLeaseHint {
+        owner: String,
+        consumed: tokio::sync::oneshot::Sender<()>,
+    },
     /// Stop new internal routing while a clean same-node reload drains. The
     /// request shell has already stopped admission; this closes wake and
     /// service paths that do not pass through the HTTP gate.
@@ -3363,6 +3368,17 @@ impl Actor {
                     out,
                 );
             }
+            Message::PeerLeaseHint { owner, consumed } => {
+                self.drive(
+                    Event::PeerLeaseHint {
+                        owner,
+                        now_ms: now_ms(),
+                        now_mono_ms: crate::asyncrt::mono_ms(),
+                    },
+                    out,
+                );
+                let _ = consumed.send(());
+            }
             Message::NudgeNodeLease => {
                 self.drive(
                     Event::NudgeNodeLease {
@@ -3794,12 +3810,27 @@ impl Actor {
                     )
                 });
             }
-            Effect::RefreshNodeLease { op, owner, addr } => {
+            Effect::RefreshNodeLease {
+                op,
+                owner,
+                addr,
+                generation,
+                lineage,
+            } => {
                 let ownership = self.ownership.clone();
                 let (http, auth) = (self.peer_http.clone(), self.peer_auth.clone());
                 out.spawn_scoped(async move {
                     let stored = ownership.read_node_lease(&owner);
-                    let result = peer_lease::refresh(&http, &auth, &owner, &addr, stored).await;
+                    let result = peer_lease::refresh(
+                        &http,
+                        &auth,
+                        &owner,
+                        &addr,
+                        &generation,
+                        lineage.as_deref(),
+                        stored,
+                    )
+                    .await;
                     CompletedEffect::plain(Event::NodeLeaseRefreshed {
                         op,
                         now_ms: now_ms(),

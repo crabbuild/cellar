@@ -4,8 +4,9 @@
 //! cluster, fleet and catalog. No transport or voting authority is exposed.
 mod application;
 pub use application::{
-    FleetServiceApplication, FleetServiceConnection, FleetServiceCredentials,
-    FleetServiceDialError, FleetServiceResolver,
+    FleetNamedService, FleetServiceApplication, FleetServiceConnection, FleetServiceCredentials,
+    FleetServiceDialError, FleetServiceInstances, FleetServiceName, FleetServiceResolver,
+    FleetServiceWatch,
 };
 mod bundle;
 pub use bundle::RaftFocaTrustChange;

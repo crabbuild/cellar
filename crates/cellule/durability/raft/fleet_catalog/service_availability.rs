@@ -5,6 +5,7 @@
 //! can use it. No heartbeat can publish, withdraw or grant storage authority.
 use super::*;
 use crate::asyncrt;
+use anyhow::Context;
 use cellule_logic::{
     consensus::{NodeId, ProcessGeneration, ProposalId},
     service_availability::{Sample, Window, LIFETIME_MS},
@@ -202,17 +203,20 @@ impl FleetCatalog {
         boot: ProposalId,
         process: ProcessGeneration,
         signer: Option<ed25519_dalek::SigningKey>,
-    ) -> Result<ServiceHeartbeat> {
+    ) -> anyhow::Result<ServiceHeartbeat> {
         let catalog = self.owned_client(self.service_domain());
         // Capture the previous token BEFORE checking our boot. A delayed
         // publisher cannot acquire the successor's token after verification.
         let prior = if signer.is_none() {
-            catalog.run(TURN, catalog.heartbeat(node)).await?
+            catalog
+                .run(TURN, catalog.heartbeat(node))
+                .await
+                .context("read predecessor heartbeat")?
         } else {
             None
         };
         if prior.as_ref().is_some_and(|r| r.body.boot == boot.bytes()) {
-            return Err(FleetCatalogError::Conflict);
+            return Err(FleetCatalogError::Conflict.into());
         }
         let now = sample();
         let mut lease = ServiceHeartbeat {
@@ -232,7 +236,10 @@ impl FleetCatalog {
             deadline: now.mono.saturating_add(5000),
             renew_at: now.mono,
         };
-        lease.publish(now).await?;
+        lease
+            .publish(now)
+            .await
+            .context("commit and verify first heartbeat")?;
         Ok(lease)
     }
 }
@@ -268,14 +275,26 @@ impl ServiceHeartbeat {
         let bytes = encode(KIND, &self.body, MAX_BYTES)?;
         // Retain the same body and predecessor token across ambiguous writes.
         // The read-back must prove this sequence, even after a successful PUT.
+        let mut reconcile = false;
         let (receipt, deadline) = asyncrt::timeout_at(self.deadline, async {
-            let mut retry = false;
             loop {
                 let start = sample();
                 if start.mono >= self.deadline {
                     return Err(FleetCatalogError::Unconfirmed);
                 }
-                match self.catalog.run(TURN, self.attempt(&bytes, retry)).await {
+                // Do not cancel a slow individual CAS at the batch RPC
+                // timeout and immediately compete with it. The original
+                // absolute startup or renewal deadline still bounds all I/O.
+                let turn = if self.signer.is_some() {
+                    TURN
+                } else {
+                    Duration::from_millis(self.deadline - start.mono)
+                };
+                match self
+                    .catalog
+                    .run(turn, self.attempt(&bytes, &mut reconcile))
+                    .await
+                {
                     Ok(r) => {
                         let end = sample();
                         let deadline = self
@@ -291,7 +310,6 @@ impl ServiceHeartbeat {
                         | FleetCatalogError::Storage(_)
                         | FleetCatalogError::Overloaded,
                     ) => {
-                        retry = true;
                         let delay = asyncrt::rng("service-heartbeat-retry").gen_range(150..=350);
                         asyncrt::sleep(Duration::from_millis(delay)).await;
                     }
@@ -314,17 +332,27 @@ impl ServiceHeartbeat {
         Ok(())
     }
 
-    async fn attempt(&self, bytes: &[u8], retry: bool) -> Result<Receipt> {
+    async fn attempt(&self, bytes: &[u8], reconcile: &mut bool) -> Result<Receipt> {
         let catalog = &self.catalog;
         if let Some(key) = &self.signer {
             return catalog
-                .submit_heartbeat(&self.body, self.token.as_deref(), key, self.deadline)
+                .submit_heartbeat(
+                    &self.body,
+                    self.token.as_deref(),
+                    key,
+                    self.deadline,
+                    reconcile,
+                )
                 .await;
         }
         // A cancelled PUT or failed read-back can hide a committed sequence.
         // Reconcile before spending another conditional write. Recheck current
         // authority even when we already have the exact receipt.
-        let recovered = if retry { self.confirm().await? } else { None };
+        let recovered = if *reconcile {
+            self.confirm().await?
+        } else {
+            None
+        };
         let Some(endpoint) = catalog.service_endpoint(self.node).await? else {
             return Err(FleetCatalogError::Conflict);
         };
@@ -337,6 +365,7 @@ impl ServiceHeartbeat {
         if let Some(receipt) = recovered {
             return Ok(receipt);
         }
+        *reconcile = true;
         let put = catalog
             .inner
             .bucket

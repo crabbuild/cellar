@@ -92,7 +92,6 @@ impl Binding {
             || !valid_address(value.address)
             || value.address == value.ad.address
             || !value.ad.valid()
-            || value.ad.verified_by != value.ad.bundle
             || value
                 .application_certificate
                 .is_some_and(|pin| pin == [0; 32] || pin == value.ad.certificate)
@@ -154,6 +153,66 @@ impl FleetCatalog {
             return Err(FleetCatalogError::Corrupt("service partition"));
         }
         Ok(Some(shard))
+    }
+
+    // Validate every publication before capturing the mixed-role barrier.
+    // No remote-count estimate or local gossip sample can replace this walk.
+    pub(super) async fn validate_service_issuers(
+        &self,
+        cut: &FleetSnapshot,
+        policy: &trust_rollout::Rollout,
+    ) -> Result<()> {
+        let mut total = 0u32;
+        let mut cursor = None;
+        loop {
+            let page = self
+                .inner
+                .scan(cut.head.services, cursor.as_ref(), 64)
+                .await?;
+            for entry in page.entries {
+                let index: u16 = entry
+                    .key
+                    .parse()
+                    .map_err(|_| FleetCatalogError::Corrupt("service partition key"))?;
+                if index >= cut.discovery_partitions().get() || index.to_string() != entry.key {
+                    return Err(FleetCatalogError::Conflict);
+                }
+                let part: Partition = decode(PARTITION, &entry.value, 4096)?;
+                let mut after = None;
+                let mut count = 0usize;
+                loop {
+                    let rows = self.inner.scan(Some(part.root), after.as_ref(), 64).await?;
+                    for item in rows.entries {
+                        let (id, row) = Binding::read(&item.value, &item.key, cut.revision())?;
+                        if cut.discovery_partition(id) != index
+                            || policy.stage(row.ad)? != TrustStage::Original
+                            || count >= PARTITION_LIMIT
+                        {
+                            return Err(FleetCatalogError::Conflict);
+                        }
+                        count += 1;
+                    }
+                    after = rows.next;
+                    if after.is_none() {
+                        break;
+                    }
+                }
+                if count == 0 || count != usize::from(part.size) {
+                    return Err(FleetCatalogError::Conflict);
+                }
+                total = total
+                    .checked_add(count as u32)
+                    .ok_or(FleetCatalogError::Limit)?;
+            }
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        if total != cut.discovery_service_count() {
+            return Err(FleetCatalogError::Conflict);
+        }
+        Ok(())
     }
 
     pub(super) async fn service_at(
@@ -268,6 +327,11 @@ impl FleetCatalog {
                     let page = self.inner.scan(root, cursor.as_ref(), 64).await?;
                     for entry in page.entries {
                         let (id, row) = Binding::read(&entry.value, &entry.key, cut.revision())?;
+                        if let Some(policy) = &cut.rollout {
+                            policy.stage(row.ad)?;
+                        } else if row.ad.bundle != row.ad.verified_by {
+                            return Err(FleetCatalogError::Conflict);
+                        }
                         if entries.len() >= usize::from(shard.size)
                             || cut.partition_of(id) != partition
                             || cut.node(id).is_some()
@@ -326,7 +390,6 @@ impl FleetCatalog {
         if spec.server_name.len() > 255
             || !valid_address(service.address)
             || service.address == options.advertise.address
-            || options.advertise.bundle != options.advertise.verified_by
         {
             return Err(FleetCatalogError::Invalid("service endpoint"));
         }
@@ -583,11 +646,6 @@ impl FleetCatalog {
                 || row.boot != mutation.id
                 || row.epoch != revision
                 || row.generation != NonZeroU64::MIN
-                || cut
-                    .head
-                    .trust_rollout
-                    .as_ref()
-                    .is_some_and(|p| p.floor != TrustStage::Final)
             {
                 return Err(FleetCatalogError::Conflict);
             }
@@ -615,6 +673,27 @@ impl FleetCatalog {
                     .update(next.discovery_pins, &pin, Some(owner.clone()), 0)
                     .await?;
             }
+            if old
+                .as_ref()
+                .is_some_and(|previous| previous.capability_digest != row.capability_digest)
+            {
+                return Err(FleetCatalogError::Conflict);
+            }
+            self.update_service_stage(cut, next, old.as_ref().map(|r| r.ad), Some(row.ad))
+                .await?;
+            if row.application_certificate.is_some()
+                || old
+                    .as_ref()
+                    .is_some_and(|prior| prior.application_certificate.is_some())
+            {
+                self.index_service(
+                    next,
+                    row.capability_digest,
+                    key,
+                    row.application_certificate.map(|_| row.boot),
+                )
+                .await?;
+            }
             if old.is_none() {
                 if usize::from(size) >= PARTITION_LIMIT {
                     return Err(FleetCatalogError::Limit);
@@ -626,8 +705,10 @@ impl FleetCatalog {
                     .ok_or(FleetCatalogError::Limit)?;
             }
         } else {
-            if old.is_none() {
-                return Err(FleetCatalogError::Conflict);
+            let prior = old.ok_or(FleetCatalogError::Conflict)?;
+            if prior.application_certificate.is_some() {
+                self.index_service(next, prior.capability_digest, key, None)
+                    .await?;
             }
             size = size
                 .checked_sub(1)
@@ -636,6 +717,8 @@ impl FleetCatalog {
                 .service_count
                 .checked_sub(1)
                 .ok_or(FleetCatalogError::Corrupt("service count"))?;
+            self.update_service_stage(cut, next, Some(prior.ad), None)
+                .await?;
         }
         let updated = self
             .inner

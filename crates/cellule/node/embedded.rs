@@ -828,6 +828,62 @@ impl Node {
         self.domain.is_closed()
     }
 
+    /// Consume hints from an existing service listener for an explicitly
+    /// provisioned mapping of discovery identities to ordinary Fleet peers.
+    /// Run once per listener alongside its owner. Stop or drop this future
+    /// before shutdown. No task or additional gossip socket is created.
+    /// A hint only schedules a due refresh for a live, already cached lease.
+    pub async fn follow_service_discovery(
+        &self,
+        listener: &crate::raft::discovery::FleetDiscoveryListener,
+        peers: &std::collections::BTreeMap<cellule_logic::consensus::NodeId, String>,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !peers.is_empty()
+                && peers.len() <= 1024
+                && peers.values().all(|s| !s.is_empty() && s.len() <= 255),
+            "invalid Fleet peer mapping"
+        );
+        let actor = self.app.tx.clone();
+        self.domain
+            .run(async move {
+                let observe = async {
+                    loop {
+                        // Bound consumption and admit at most one outstanding message.
+                        crate::asyncrt::sleep(Duration::from_millis(50)).await;
+                        let Some(peer) = listener.next_refresh().and_then(|id| peers.get(&id))
+                        else {
+                            continue;
+                        };
+                        let (consumed, receipt) = tokio::sync::oneshot::channel();
+                        if actor
+                            .send(Message::PeerLeaseHint {
+                                owner: peer.clone(),
+                                consumed,
+                            })
+                            .is_err()
+                            || receipt.await.is_err()
+                        {
+                            break Err(anyhow::anyhow!("Fleet actor closed"));
+                        }
+                    }
+                };
+                let stopping = async {
+                    while !*stop.borrow_and_update() {
+                        if stop.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                };
+                crate::asyncrt::select! {
+                    _ = stopping => Ok(()),
+                    result = observe => result,
+                }
+            })
+            .await?
+    }
+
     /// Read the local actor's bounded durability observations. Counters
     /// reset with the lease generation. Null fields are unobserved.
     pub async fn durability_sample(&self) -> anyhow::Result<serde_json::Value> {

@@ -219,6 +219,40 @@ fn rustfs_individual_thousand() -> Result<()> {
     pooled_trial(0, Services::Individual(996), false, 7)
 }
 
+#[test]
+#[ignore = "disable all service and managed listeners during RF3 repair with a versioned RustFS bucket"]
+fn rustfs_hybrid_suspended_smoke() -> Result<()> {
+    pooled_trial(0, Services::Hybrid(32), true, 3)
+}
+
+#[test]
+#[ignore = "disable all 1,000 listeners during RF3 repair with a versioned RustFS bucket"]
+fn rustfs_hybrid_suspended_thousand() -> Result<()> {
+    pooled_trial(0, Services::Hybrid(996), true, 7)
+}
+
+macro_rules! load_case {
+    ($name:ident, $batch:literal, $shared:literal) => {
+        #[test]
+        #[ignore = "996 application endpoints and 100 callers on an isolated RustFS bucket"]
+        fn $name() -> Result<()> {
+            pooled_trial(
+                0,
+                Services::Load {
+                    batch: $batch,
+                    shared: $shared,
+                },
+                false,
+                7,
+            )
+        }
+    };
+}
+load_case!(rustfs_load_individual_direct, false, false);
+load_case!(rustfs_load_individual_shared, false, true);
+load_case!(rustfs_load_batch_direct, true, false);
+load_case!(rustfs_load_batch_shared, true, true);
+
 /// Keep the same ten workers, but don't queue four hosts' lease renewals
 /// behind the other 996 machines' gossip. The actual managed owners still
 /// run with their storage hosts. Join the domain before dropping either pool.
@@ -266,11 +300,13 @@ async fn run(
     );
     let class = application.resolve_raft_class("Counter")?;
     let mut store = fixture::fault::Store::default();
-    if let Services::Hybrid(n) | Services::Individual(n) = services {
+    if let Some((n, hybrid)) = services.versioned() {
         // Keep the existing fault store for catalog metadata and RF3. Only
         // availability I/O goes through the versioned HTTP S3 endpoint.
-        let hybrid = matches!(services, Services::Hybrid(_));
-        store.availability_store = Some(rustfs::store(&format!("services-{n}-{hybrid}"), false)?);
+        store.availability_store = Some(rustfs::store(
+            &format!("services-{n}-{hybrid}-{}-{fallback}", services.profile()),
+            false,
+        )?);
         store.lose_batch_reply.store(hybrid, Ordering::Release);
     }
     let mut first = Box::pin(Fixture::with_discovery_partitions(
@@ -375,9 +411,9 @@ async fn boot(
             hints: Queue::default(),
         });
     }
-    ensure!(!fallback || matches!(services, Services::None));
+    ensure!(!fallback || matches!(services, Services::None | Services::Hybrid(_)));
     let prepared = services
-        .prepare(&first, remote.clone(), &ca, &owners)
+        .prepare(&first, remote.clone(), &ca, &owners, fallback)
         .await?;
     let domain = first.domain.clone();
     let mut cluster = Box::pin(ManagedCluster::start_with_applications(
@@ -465,6 +501,7 @@ async fn exercise(
     let f = &cluster.fixtures[index];
     let total = monitors.len() + cluster.hosts.len();
     let managed_total = total - services.len();
+    let mixed_fallback = fallback && !services.is_empty();
     let mut before = monitors.clone();
     before.extend(cluster.hosts.iter().map(RaftCells::discovery_monitor));
     converge(&rx, &before, total, 0, services)
@@ -500,16 +537,26 @@ async fn exercise(
     if fallback {
         for monitor in &monitors {
             let page = monitor.page(None, 1)?.context("observe-only owner")?;
+            ensure!(page.mode == RaftDiscoveryMode::ObserveOnly);
             ensure!(
-                page.mode == RaftDiscoveryMode::ObserveOnly
-                    && page.proposed_refreshes > 0
-                    && page.suppressed_refreshes == page.proposed_refreshes
+                page.proposed_refreshes > 0 && page.suppressed_refreshes == page.proposed_refreshes
             );
         }
         for host in &cluster.hosts {
             RaftCellsOperator::new(host)
                 .set_discovery_mode(RaftDiscoveryMode::ObserveOnly)
                 .await?;
+        }
+    }
+    // Only a managed peer can cause a managed refresh. A voter may be
+    // alone among storage hosts in a partition full of service listeners.
+    // Record every counter after the mode barrier, before the rotation.
+    let mut baseline_hints = Vec::new();
+    if mixed_fallback {
+        for monitor in &before {
+            let page = monitor.page(None, 1)?.context("before rotation")?;
+            ensure!(page.mode == RaftDiscoveryMode::ObserveOnly);
+            baseline_hints.push((page.proposed_refreshes, page.suppressed_refreshes));
         }
     }
     let handle = f
@@ -614,9 +661,33 @@ async fn exercise(
     }
     if fallback {
         let observed = voter.discovery(None, 1)?.context("rotated owner")?;
-        ensure!(
-            observed.mode == RaftDiscoveryMode::ObserveOnly && observed.suppressed_refreshes > 0
-        );
+        ensure!(observed.mode == RaftDiscoveryMode::ObserveOnly);
+        let roster = rx.borrow().1.clone();
+        let managed_neighbor = roster.participants().any(|(id, _)| {
+            id.bytes() != original.node && roster.partition_of(id) == observed.partition
+        });
+        if !mixed_fallback || managed_neighbor {
+            ensure!(observed.suppressed_refreshes > 0);
+        } else {
+            ensure!(
+                observed.proposed_refreshes == 0,
+                "service triggered a storage refresh"
+            );
+        }
+        if mixed_fallback {
+            let mut suppressed = 0;
+            for (monitor, (proposed, blocked)) in before.iter().zip(baseline_hints) {
+                let page = monitor.page(None, 1)?.context("after rotation")?;
+                ensure!(page.mode == RaftDiscoveryMode::ObserveOnly);
+                let delta = page
+                    .proposed_refreshes
+                    .checked_sub(proposed)
+                    .context("reset proposals")?;
+                ensure!(page.suppressed_refreshes.checked_sub(blocked) == Some(delta));
+                suppressed += delta;
+            }
+            ensure!(suppressed > 0, "rotation produced no suppressed refreshes");
+        }
         tokio::time::timeout(
             TIMEOUT * 3,
             futures_util::future::try_join_all(
@@ -812,6 +883,25 @@ async fn exercise(
             let page = monitor.page(None, 1)?.context("post-removal trust")?;
             ensure!(page.eligible_peers + page.remote_participants == total - 2);
             baseline.push((monitor.missing_counts(), monitor.failures()));
+        }
+        if mixed_fallback {
+            // Keep transport down through all service heartbeat checks and
+            // withdrawals. The managed-only fixture separately resumes owners.
+            for host in &cluster.hosts {
+                ensure!(
+                    RaftCellsOperator::new(host)
+                        .observe_node(TIMEOUT)
+                        .await?
+                        .node
+                        .groups
+                        == 2
+                );
+            }
+            eprintln!(
+                "verified {} survivors with gossip suspended after both repairs",
+                monitors.len()
+            );
+            return Ok(());
         }
         // Stagger generation changes and require each new publisher to
         // have observed its predecessor before submitting the next CAS.

@@ -957,3 +957,148 @@ async fn change_local_service(
         .contains("missing discovery service publication"));
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mixed_issuer_progress_waits_for_service_boot_replacement() -> Result<()> {
+    use crate::raft::fleet_catalog::TrustStage;
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let (catalog, mut cut) = setup(&domain, 3).await?;
+    let old = issuer()?;
+    let new = issuer()?;
+    let change = RaftFocaTrustChange::new(vec![old.der().clone()], vec![new.der().clone()])?;
+    let mut managed = spec(42);
+    let storage = EngineInstanceId::new([65; 16])?;
+    managed.storage_instance = Some(storage);
+    cut = catalog
+        .register_node(&cut, &request(&cut, 42), &managed, TIMEOUT)
+        .await?
+        .snapshot;
+    let host = catalog.authorize_host(&cut, managed.node, TIMEOUT).await?;
+    let signer = PeerProbeSigner::generate();
+    let addr = ([127, 0, 0, 1], 18080).into();
+    let original = options(&old, addr)?;
+    let replacement = options(&new, addr)?;
+    let boot = host
+        .bind_boot(
+            storage,
+            ProcessGeneration::new([4; 16])?,
+            ProposalId::new([5; 16])?,
+            signer.public_key_bytes(),
+            Some(original.advertise),
+            TIMEOUT,
+        )
+        .await?;
+    cut = catalog.read(TIMEOUT).await?;
+    let service_addr = ([127, 0, 0, 1], 18081).into();
+    let (mut service, mut previous) =
+        publish(&catalog, &mut cut, 9, &options(&old, service_addr)?).await?;
+    let campaign = request(&cut, 43);
+    ensure!(matches!(
+        catalog
+            .begin_discovery_rollout(&cut, &campaign, &change, TIMEOUT)
+            .await,
+        Err(FleetCatalogError::Conflict)
+    ));
+    catalog
+        .begin_mixed_discovery_rollout(&cut, &campaign, &change, TIMEOUT)
+        .await?;
+    let reader = boot.trust_reader();
+    let mut trust = boot.trust_snapshot(TIMEOUT).await?;
+    let ads = [
+        original.with_overlap(&change)?.advertise,
+        replacement.clone().with_overlap(&change)?.advertise,
+        replacement.advertise,
+    ];
+    for (i, stage) in [TrustStage::Overlap, TrustStage::Reissued, TrustStage::Final]
+        .into_iter()
+        .enumerate()
+    {
+        reader
+            .advance_discovery(&trust, ads[i], &signer, || false, TIMEOUT)
+            .await?;
+        trust = reader.refresh(Some(&trust), TIMEOUT).await?;
+        ensure!(trust.rollout.as_ref().context("no barrier")?.floor < stage);
+        if i < 2 {
+            ensure!(reader
+                .advance_discovery(&trust, ads[i + 1], &signer, || false, TIMEOUT)
+                .await
+                .is_err());
+        }
+        let mut tls = options(if i == 0 { &old } else { &new }, service_addr)?;
+        if i < 2 {
+            tls = tls.with_overlap(&change)?;
+        }
+        service.replaces = Some(previous);
+        service.process = ProcessGeneration::new([11 + i as u8; 16])?;
+        cut = catalog.read(TIMEOUT).await?;
+        let next = request(&cut, 44 + i as u128);
+        let result = catalog
+            .publish_discovery_service(&cut, &next, &service, &tls, TIMEOUT)
+            .await?;
+        ensure!(result.snapshot.discovery_service_count() == 1);
+        previous = ProposalId::new(next.id)?;
+        let refreshed = reader.refresh(Some(&trust), TIMEOUT).await?;
+        refreshed.check_successor(&trust)?;
+        trust = refreshed;
+        ensure!(trust.rollout.as_ref().context("rollout policy")?.floor == stage);
+        let endpoint = catalog
+            .resolve_service(service.reservation.spec.node, TIMEOUT)
+            .await?
+            .context("service disappeared")?;
+        ensure!(endpoint.boot == previous && endpoint.process == service.process);
+    }
+    domain.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn targeted_service_resume_requires_new_generation_and_preserves_boot() -> Result<()> {
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let (catalog, mut cut) = setup(&domain, 1).await?;
+    let socket = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = socket.local_addr()?;
+    let tls = options(&issuer()?, addr)?;
+    let service = reserve(&catalog, &mut cut, 1).await?;
+    let id = service.reservation.spec.node;
+    let req = request(&cut, 2);
+    let boot = req.id;
+    let owner = Arc::new(FleetDiscoveryListener::for_registration(
+        &catalog, req, service, tls,
+    )?);
+    let (stop, rx) = watch::channel(false);
+    let running = owner.clone();
+    let task = domain.spawn(async move { running.run_bound(socket, rx).await })?;
+    wait_running(&domain, &owner).await?;
+    owner
+        .set_discovery_mode(RaftDiscoveryMode::TargetedOnly)
+        .await?;
+    let blocker = TcpListener::bind(addr).await?;
+    ensure!(owner
+        .set_discovery_mode(RaftDiscoveryMode::Active)
+        .await
+        .is_err());
+    ensure!(owner.page(None, 1)?.context("suspended owner")?.generation == 1);
+    let live = catalog
+        .service_status(id, TIMEOUT)
+        .await?
+        .context("suspended service")?;
+    ensure!(live.endpoint.boot.bytes() == boot && live.deadline.is_some());
+    drop(blocker);
+    owner.set_discovery_mode(RaftDiscoveryMode::Active).await?;
+    let page = owner.page(None, 1)?.context("rejoined owner")?;
+    ensure!(page.generation == 2 && page.mode == RaftDiscoveryMode::Active);
+    ensure!(
+        catalog
+            .resolve_service(id, TIMEOUT)
+            .await?
+            .context("rejoined service")?
+            .boot
+            .bytes()
+            == boot
+    );
+    stop.send_replace(true);
+    task.await??;
+    ensure!(catalog.resolve_service(id, TIMEOUT).await?.is_none());
+    domain.shutdown().await;
+    Ok(())
+}

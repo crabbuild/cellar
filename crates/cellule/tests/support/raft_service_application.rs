@@ -32,7 +32,11 @@ struct Live {
 }
 
 async fn serve(f: &Fixture, drain: Duration) -> Result<Live> {
-    let (request, mut reg) = reserve(f).await?;
+    serve_capability(f, drain, [4; 32]).await
+}
+
+async fn serve_capability(f: &Fixture, drain: Duration, capability: [u8; 32]) -> Result<Live> {
+    let (request, mut reg) = reserve_with_capability(f, capability).await?;
     let id = reg.reservation.spec.node;
     let root = tempfile::tempdir()?;
     let journal = FleetServiceJournal::open(&f.catalog, id, root.path().into()).await?;
@@ -263,6 +267,7 @@ async fn lost_reply(f: Fixture) -> Result<()> {
     ));
     // First fail before applying sequence two. On the retry, lose both the
     // successful PUT response and the first confirmation read.
+    let before = f.catalog.object_traffic().individual;
     ensure!(f.store.availability.lock().unwrap().writes == 1);
     f.store.fail_before.store(true, Ordering::Release);
     f.store.fail_after.store(true, Ordering::Release);
@@ -296,6 +301,10 @@ async fn lost_reply(f: Fixture) -> Result<()> {
             }
         }))
         .await???;
+    let after = f.catalog.object_traffic().individual;
+    // Count the failed attempt before sequence two and both committed renewals.
+    ensure!(after.conditional_puts == before.conditional_puts + 3);
+    ensure!(after.conflicts == before.conflicts);
     live.ready.send_replace(true);
     let mut session = live.resolver.connect(TIMEOUT).await?;
     ensure!(session.stream.read_u8().await? == 17);
@@ -634,6 +643,50 @@ async fn invalid_application_identity_is_refused_before_publication() -> Result<
     }
     ensure!(f.catalog.read(TIMEOUT).await?.revision() == publish.expected_revision);
     ensure!(f.catalog.resolve_service(node, TIMEOUT).await?.is_none());
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn named_watch_tracks_publication_and_withdrawal_but_does_not_authorize() -> Result<()> {
+    use anyhow::Context;
+    use cellule::sdk::{FleetNamedService, FleetServiceName};
+    let f = Fixture::new().await?;
+    let name = |scope| FleetServiceName::new(scope, "inventory", NonZeroU16::MIN, [4; 32]);
+    ensure!(name("bad/scope").is_err());
+    let inventory = name("blue")?;
+    let live = serve_capability(&f, TIMEOUT, inventory.capability_digest()).await?;
+    let resolver =
+        |service| FleetNamedService::new(&f.catalog, service, live.client.clone(), NonZeroU16::MIN);
+    let correct = resolver(inventory);
+    let mut watch = correct.watch();
+    let view = watch.refresh(TIMEOUT).await?.context("initial snapshot")?;
+    let id = live.reg.reservation.spec.node;
+    ensure!(view.instances.len() == 1 && view.instances.contains_key(&id));
+    ensure!(watch.refresh(TIMEOUT).await?.is_none());
+    ensure!(matches!(
+        resolver(name("green")?).connect(TIMEOUT).await,
+        Err(DialError::NotFound)
+    ));
+    ensure!(matches!(
+        correct.connect(TIMEOUT).await,
+        Err(DialError::NotReady)
+    ));
+    ensure!(live.calls.load(Ordering::Acquire) == 0);
+    live.ready.send_replace(true);
+    let mut session = correct.connect(TIMEOUT).await?;
+    ensure!(session.endpoint.boot == view.instances[&id]);
+    ensure!(session.stream.read_u8().await? == 17);
+    drop(session);
+    live.stop.send_replace(true);
+    live.task.await??;
+    let after = watch.refresh(TIMEOUT).await?.context("withdrawal update")?;
+    ensure!(after.instances.is_empty() && after.revision > view.revision);
+    ensure!(matches!(
+        correct.connect(TIMEOUT).await,
+        Err(DialError::NotFound)
+    ));
+    ensure!(live.calls.load(Ordering::Acquire) == 1);
     f.close().await;
     Ok(())
 }

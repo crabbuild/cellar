@@ -241,7 +241,7 @@ pub(super) fn apply_floor(head: &mut Head, change: &FleetChange) -> Result<()> {
         4096,
     )?;
     match (&mut head.trust_rollout, row.next.floor) {
-        (Some(policy), Some(floor)) if floor >= policy.floor => policy.floor = floor,
+        (Some(policy), Some(floor)) if floor >= policy.floor => policy.advance_floor(floor),
         (None, None) => (),
         _ => return Err(FleetCatalogError::Conflict),
     }

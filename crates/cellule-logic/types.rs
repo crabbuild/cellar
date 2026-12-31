@@ -819,6 +819,13 @@ pub enum Event {
         now_ms: u64,
         result: Result<Option<NodeLeaseRecord>, Failure>,
     },
+    /// An advisory observation from a locally provisioned peer mapping.
+    /// Only a due, cached lease is eligible. No address comes from gossip.
+    PeerLeaseHint {
+        owner: NodeId,
+        now_ms: u64,
+        now_mono_ms: u64,
+    },
     /// The answer to `Effect::RefreshNodeLease`.
     NodeLeaseRefreshed {
         op: OpId,
@@ -1142,6 +1149,9 @@ pub enum Effect {
         op: OpId,
         owner: NodeId,
         addr: String,
+        /// Only the process already pinned by the lease may answer directly.
+        generation: String,
+        lineage: Option<String>,
     },
     /// The takeover interlock, as a core decision (lease-fold): the dead
     /// owner's folded log state was not sealed, so its acked tail may

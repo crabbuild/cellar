@@ -26,13 +26,20 @@ fn request(id: u8, expected_revision: u64) -> FleetRequestIdentity {
 }
 
 async fn reserve(f: &Fixture) -> Result<(FleetRequestIdentity, FleetServiceRegistration)> {
+    reserve_with_capability(f, [4; 32]).await
+}
+
+async fn reserve_with_capability(
+    f: &Fixture,
+    capability_digest: [u8; 32],
+) -> Result<(FleetRequestIdentity, FleetServiceRegistration)> {
     let spec = FleetNodeSpec {
         node: NodeId::new([1; 16])?,
         disk: DiskLineage::new([2; 16])?,
         physical_host: IncarnationId::new([3; 16])?,
         label: "service".into(),
         server_name: "localhost".into(),
-        capability_digest: [4; 32],
+        capability_digest,
         storage_instance: None,
     };
     let cut = f.catalog.read(TIMEOUT).await?;

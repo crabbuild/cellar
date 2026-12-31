@@ -5020,6 +5020,8 @@ impl State {
             op,
             owner: node.to_string(),
             addr: lease.record.addr.clone(),
+            generation: lease.record.generation.clone(),
+            lineage: lease.record.lineage.clone(),
         });
     }
 
@@ -7703,6 +7705,7 @@ fn event_now_ms(event: &Event) -> Option<u64> {
         | Event::SelfNodeLeaseRead { now_ms, .. }
         | Event::NodeLeaseCasCompleted { now_ms, .. }
         | Event::NudgeNodeLease { now_ms, .. }
+        | Event::PeerLeaseHint { now_ms, .. }
         | Event::OwnerRead { now_ms, .. }
         | Event::NodeLeaseRead { now_ms, .. }
         | Event::NodeLeaseRefreshed { now_ms, .. }
@@ -7719,6 +7722,7 @@ fn event_mono_ms(event: &Event) -> Option<u64> {
         | Event::SelfNodeLeaseRead { now_mono_ms, .. }
         | Event::NodeLeaseCasCompleted { now_mono_ms, .. }
         | Event::NudgeNodeLease { now_mono_ms, .. }
+        | Event::PeerLeaseHint { now_mono_ms, .. }
         | Event::RequestAt { now_mono_ms, .. }
         | Event::NativeSandboxRequestAt { now_mono_ms, .. }
         | Event::NativeSandboxServiceAt { now_mono_ms, .. }
@@ -7921,6 +7925,15 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         }
         Event::NodeLeaseRead { op, now_ms, result } => {
             state.node_lease_read(op, now_ms, result, &mut effects)
+        }
+        Event::PeerLeaseHint { owner, .. } => {
+            if state
+                .node_lease_cache
+                .get(&owner)
+                .is_some_and(|lease| lease.deadline.live(state.now_ms, state.now_mono_ms))
+            {
+                state.refresh_node_lease(&owner, &mut effects);
+            }
         }
         Event::NodeLeaseRefreshed { op, now_ms, result } => {
             state.node_lease_refreshed(op, now_ms, result)
