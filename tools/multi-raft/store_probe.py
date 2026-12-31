@@ -91,11 +91,17 @@ def probe(endpoint, bucket, access, secret, *, versioned=False):
     if not second or second == first:
         raise RuntimeError("S3 did not return a changed ETag")
     expect("refuse-stale-cas", 412, request("PUT", path, b"wrong", {"if-match": first}))
-    expect("read-after-cas", 200, request("GET", path, conditions={"if-match": second}), b"second")
+    current = expect("read-after-cas", 200, request("GET", path, conditions={"if-match": second}), b"second")
     if versioned:
         before, after = (headers.get("x-amz-version-id") for headers in (created, replaced))
         if not before or not after or "null" in (before, after) or before == after:
             raise RuntimeError("S3 probe requires distinct object versions")
+        head = expect("head-after-cas", 200, request("HEAD", path), b"")
+        if (current.get("x-amz-version-id") != after or current.get("ETag") != second
+                or current.get("Content-Length") != "6" or not current.get("Last-Modified")
+                or any(head.get(k) != current.get(k) for k in
+                       ("x-amz-version-id", "ETag", "Last-Modified", "Content-Length"))):
+            raise RuntimeError("S3 probe requires HEAD and GET to identify the same current version")
         query = "versionId=" + urllib.parse.quote(before, safe="")
         historical = expect("read-original", 200, request("GET", path, query=query), b"first")
         if historical.get("x-amz-version-id") != before or historical.get("ETag") != first:

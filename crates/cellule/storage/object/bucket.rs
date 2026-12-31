@@ -494,6 +494,16 @@ impl BlobAttributes {
     }
 }
 
+/// All fields come from the same HEAD. A CAS token alone does not identify
+/// an immutable version on a versioned S3 bucket.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RevisionHead {
+    pub(crate) size: u64,
+    pub(crate) token: String,
+    pub(crate) modified: i64,
+    pub(crate) version: Option<String>,
+}
+
 /// What every answer about an object knows, whatever asked for it.
 pub struct BlobMeta {
     pub size: u64,
@@ -1311,6 +1321,10 @@ impl Bucket {
 
     /// Size and CAS token, or `None` when the key does not exist.
     pub async fn head(&self, key: &str) -> anyhow::Result<Option<(u64, String)>> {
+        Ok(self.head_revision(key).await?.map(|h| (h.size, h.token)))
+    }
+
+    pub(crate) async fn head_revision(&self, key: &str) -> anyhow::Result<Option<RevisionHead>> {
         let mut attempt = Attempt::new(self.traffic.as_deref(), key, Operation::Head);
         let result = async {
             let key = self.key(key);
@@ -1318,9 +1332,14 @@ impl Bucket {
                 Ok(meta) => {
                     let token = self
                         .backend
-                        .token(meta.e_tag, meta.version)
+                        .token(meta.e_tag, meta.version.clone())
                         .with_context(|| format!("head {}://{}/{key}", self.scheme(), self.name))?;
-                    Ok(Some((meta.size, token)))
+                    Ok(Some(RevisionHead {
+                        size: meta.size,
+                        token,
+                        modified: meta.last_modified.timestamp_millis(),
+                        version: meta.version,
+                    }))
                 }
                 Err(Error::NotFound { .. }) => Ok(None),
                 Err(error) => Err(anyhow!(error).context(format!(

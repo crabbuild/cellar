@@ -8,6 +8,7 @@ use super::{
 };
 use crate::{
     asyncrt,
+    bucket::RevisionHead,
     raft::discovery::heartbeat::{FleetHeartbeatRoute, FRAME},
 };
 use cellule_logic::consensus::NodeId;
@@ -168,14 +169,16 @@ impl Batch {
     }
 }
 
-// Retain at most one bounded decode per shard and kind. Never cache whether
-// a version is current, its timestamp, its token or a signature decision.
+// Byte-identical GETs can reuse a decode, never a freshness decision.
+// Historical receipts are always read from the original object version.
 type Decoded = parking_lot::Mutex<Option<(bytes::Bytes, Arc<Batch>)>>;
 
 pub(super) struct HeartbeatIo {
     pub(super) individual: super::service_availability::WriteSlots,
     latest: [Decoded; SHARDS],
     history: [Decoded; SHARDS],
+    // One validated GET per shard. These entries have no freshness of their own.
+    observations: [parking_lot::Mutex<Option<Observed>>; SHARDS],
 }
 
 impl Default for HeartbeatIo {
@@ -184,6 +187,7 @@ impl Default for HeartbeatIo {
             individual: Default::default(),
             latest: std::array::from_fn(|_| Default::default()),
             history: std::array::from_fn(|_| Default::default()),
+            observations: std::array::from_fn(|_| Default::default()),
         }
     }
 }
@@ -217,6 +221,39 @@ impl HeartbeatIo {
     }
 }
 
+/// A current-version GET can supply bytes for an independently issued HEAD.
+/// No signed row, authority decision or expiry is shared across checks.
+struct Observed {
+    size: u64,
+    value: Committed,
+}
+
+impl Observed {
+    fn matches_key(&self, catalog: [u8; 32], grant: Grant) -> bool {
+        let batch = &self.value.batch;
+        batch.catalog == catalog && batch.policy == grant.policy && batch.shard == grant.shard
+    }
+
+    fn revalidate(&self, head: &RevisionHead) -> Result<Option<Committed>> {
+        let version = head.version.as_deref().filter(|v| valid_version(v)).ok_or(
+            FleetCatalogError::Refused("versioned heartbeat storage required"),
+        )?;
+        if version != self.value.version {
+            return Ok(None);
+        }
+        // Even an identical ETag can describe a different commit. A version
+        // claiming contradictory metadata cannot prove a heartbeat.
+        if head.size != self.size
+            || head.token != self.value.token
+            || u64::try_from(head.modified).ok() != Some(self.value.modified)
+        {
+            return Err(FleetCatalogError::Corrupt("inconsistent heartbeat version"));
+        }
+        Ok(Some(self.value.clone()))
+    }
+}
+
+#[derive(Clone)]
 struct Committed {
     batch: Arc<Batch>,
     token: String,
@@ -566,6 +603,7 @@ impl FleetCatalog {
             .ok_or(FleetCatalogError::Refused(
                 "versioned heartbeat storage required",
             ))?;
+        let size = bytes.len() as u64;
         let batch = self
             .inner
             .heartbeat_io
@@ -574,12 +612,59 @@ impl FleetCatalog {
             .ok()
             .filter(|m| *m > 0)
             .ok_or(FleetCatalogError::Corrupt("heartbeat commit time"))?;
-        Ok(Some(Committed {
+        let value = Committed {
             batch,
             token,
             version,
             modified,
-        }))
+        };
+        if !historical && value.token.len() <= 1024 {
+            let slot = &self.inner.heartbeat_io.observations[usize::from(grant.shard)];
+            *slot.lock() = Some(Observed {
+                size,
+                value: value.clone(),
+            });
+        }
+        Ok(Some(value))
+    }
+
+    // Status reads only. Confirmation, takeover, historical origins and
+    // writer CAS always perform their original full versioned GETs.
+    async fn observe_batch(&self, grant: Grant) -> Result<Option<Committed>> {
+        let catalog = self.catalog_id()?;
+        let slot = self
+            .inner
+            .heartbeat_io
+            .observations
+            .get(usize::from(grant.shard))
+            .ok_or(FleetCatalogError::Conflict)?;
+        let warm = slot
+            .lock()
+            .as_ref()
+            .is_some_and(|entry| entry.matches_key(catalog, grant));
+        if warm {
+            let Some(head) = self
+                .inner
+                .bucket
+                .head_revision(&self.batch_key(grant))
+                .await
+                .map_err(FleetCatalogError::Storage)?
+            else {
+                return Ok(None);
+            };
+            // A concurrent reader may have replaced the slot. Match the key
+            // again under the lock. A miss takes all proof fields from GET.
+            if let Some(entry) = slot
+                .lock()
+                .as_ref()
+                .filter(|e| e.matches_key(catalog, grant))
+            {
+                if let Some(value) = entry.revalidate(&head)? {
+                    return Ok(Some(value));
+                }
+            }
+        }
+        self.read_batch(grant, None).await
     }
 
     async fn receipt(
@@ -634,8 +719,14 @@ impl FleetCatalog {
         &self,
         endpoint: &FleetServiceEndpoint,
         grant: Grant,
+        purpose: service_availability::ReadPurpose,
     ) -> Result<Option<Receipt>> {
-        let Some(current) = self.read_batch(grant, None).await? else {
+        use service_availability::ReadPurpose;
+        let current = match purpose {
+            ReadPurpose::Observe => self.observe_batch(grant).await?,
+            ReadPurpose::Confirm => self.read_batch(grant, None).await?,
+        };
+        let Some(current) = current else {
             return Ok(None);
         };
         self.receipt(&current, &mut None, endpoint, grant).await
@@ -698,7 +789,10 @@ impl FleetCatalog {
                     switched = matches!(response, Ok(Ok(true)));
                 }
             }
-            let Some((endpoint, receipt)) = self.read_service_state(node).await? else {
+            let Some((endpoint, receipt)) = self
+                .read_service_state(node, service_availability::ReadPurpose::Confirm)
+                .await?
+            else {
                 return Err(FleetCatalogError::Conflict);
             };
             pulse.verify(&endpoint, grant)?;

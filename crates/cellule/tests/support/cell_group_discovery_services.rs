@@ -1081,6 +1081,7 @@ async fn assignment_load(
             "target": target, "batch": batch, "shared": shared, "owners": peers.len(),
             "callers": 100, "verified": samples.len(), "elapsed_ms": elapsed, "p99_ms": samples[9899],
             "client_reads": client_reads, "availability_gets": a.gets-b.gets,
+            "availability_heads": a.heads-b.heads,
             "availability_puts": a.puts-b.puts, "historical_gets": a.historical_gets-b.historical_gets,
             "availability_read_bytes": a.read_bytes-b.read_bytes, "availability_write_bytes": a.attempted_write_bytes-b.attempted_write_bytes,
             "conflicts": a.conflicts-b.conflicts, "cancelled": a.cancelled-b.cancelled,

@@ -242,3 +242,70 @@ fn decoded_shards_require_identical_bytes_policy_and_catalog() {
     assert_eq!(next.revision, 2);
     assert_eq!(first.revision, 1);
 }
+
+#[test]
+fn only_exact_version_metadata_can_reuse_a_batch_body() {
+    let batch = batch();
+    let grant = Grant {
+        policy: batch.policy,
+        shard: batch.shard,
+        publisher: [7; 32],
+    };
+    let entry = Observed {
+        size: 128,
+        value: Committed {
+            batch: Arc::new(batch.clone()),
+            token: "same-etag".to_owned(),
+            version: "first".to_owned(),
+            modified: 10_000,
+        },
+    };
+    let exact = RevisionHead {
+        token: entry.value.token.clone(),
+        size: entry.size,
+        version: Some(entry.value.version.clone()),
+        modified: 10_000,
+    };
+    assert!(entry.matches_key(batch.catalog, grant));
+    assert!(!entry.matches_key([2; 32], grant));
+    assert!(!entry.matches_key(batch.catalog, Grant { shard: 1, ..grant }));
+    assert!(!entry.matches_key(
+        batch.catalog,
+        Grant {
+            policy: batch.writer,
+            ..grant
+        }
+    ));
+    let observed = entry.revalidate(&exact).unwrap().unwrap();
+    assert!(Arc::ptr_eq(&entry.value.batch, &observed.batch));
+    // A replacement may have exactly the same tag, size and commit second.
+    let replacement = RevisionHead {
+        version: Some("next".into()),
+        ..exact.clone()
+    };
+    assert!(entry.revalidate(&replacement).unwrap().is_none());
+    for head in [
+        RevisionHead {
+            version: None,
+            ..exact.clone()
+        },
+        RevisionHead {
+            version: Some("null".into()),
+            ..exact.clone()
+        },
+        RevisionHead {
+            modified: 11_000,
+            ..exact.clone()
+        },
+        RevisionHead {
+            size: 127,
+            ..exact.clone()
+        },
+        RevisionHead {
+            token: "different".into(),
+            ..exact
+        },
+    ] {
+        assert!(entry.revalidate(&head).is_err());
+    }
+}

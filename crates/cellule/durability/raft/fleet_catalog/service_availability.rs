@@ -154,6 +154,12 @@ pub(super) struct Receipt {
     pub(super) writer: Option<std::num::NonZeroU64>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ReadPurpose {
+    Observe,
+    Confirm,
+}
+
 pub(super) fn sample() -> Sample {
     Sample {
         mono: asyncrt::mono_ms(),
@@ -204,6 +210,7 @@ impl FleetCatalog {
     pub(super) async fn read_service_state(
         &self,
         id: NodeId,
+        purpose: ReadPurpose,
     ) -> Result<Option<(FleetServiceEndpoint, Option<Receipt>)>> {
         let individual = self.inner.service_batches.is_none();
         let initial = if individual {
@@ -220,7 +227,7 @@ impl FleetCatalog {
         }
         loop {
             let receipt = match endpoint.batch {
-                Some(grant) => self.batch_receipt(&endpoint, grant).await?,
+                Some(grant) => self.batch_receipt(&endpoint, grant, purpose).await?,
                 None => self.heartbeat(id).await?,
             };
             // Always recheck the mutable pin and head. Only reuse the
@@ -254,7 +261,9 @@ impl FleetCatalog {
             .domain
             .run(self.run(timeout, async {
                 let start = sample();
-                let Some((endpoint, receipt)) = self.read_service_state(id).await? else {
+                let Some((endpoint, receipt)) =
+                    self.read_service_state(id, ReadPurpose::Observe).await?
+                else {
                     return Ok(None);
                 };
                 let mut status = FleetServiceStatus {

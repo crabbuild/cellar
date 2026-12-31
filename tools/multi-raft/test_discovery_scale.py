@@ -69,20 +69,28 @@ class DiscoveryScaleTests(unittest.TestCase):
                 clock.assert_called_once_with("vm")
 
     def test_versioned_probe_requires_the_original_bytes_and_version(self):
-        def reply(status=200, body=b"", etag=None, version=None):
-            response = MagicMock(status=status, headers={"ETag": etag, "x-amz-version-id": version})
+        def reply(status=200, body=b"", etag=None, version=None, modified="now", length="6"):
+            response = MagicMock(status=status, headers={"ETag": etag, "x-amz-version-id": version,
+                                                        "Last-Modified": modified, "Content-Length": length})
             response.read.return_value = body
             return response
 
-        for version, body, valid in (("v+/1", b"first", True), ("v2", b"first", False),
-                                     ("v+/1", b"second", False)):
+        for version, body, change in [
+            ("v+/1", b"first", {}), ("v2", b"first", {}), ("v+/1", b"second", {}),
+            ("v+/1", b"first", {"version": "v+/1"}), ("v+/1", b"first", {"etag": "a"}),
+            ("v+/1", b"first", {"modified": "later"}), ("v+/1", b"first", {"length": "5"}),
+        ]:
+            valid = not change and version == "v+/1" and body == b"first"
             replies = [reply(), reply(), reply(etag="a", version="v+/1"), reply(body=b"first"),
-                       reply(412), reply(etag="b", version="v2"), reply(412), reply(body=b"second"),
+                       reply(412), reply(etag="b", version="v2"), reply(412),
+                       reply(body=b"second", etag="b", version="v2"),
+                       reply(**{**dict(etag="b", version="v2"), **change}),
                        reply(body=body, etag="a", version=version)]
-            with self.subTest(version=version, body=body), \
+            with self.subTest(version=version, body=body, head=change), \
                     patch("urllib.request.urlopen", side_effect=replies) as request, \
                     contextlib.nullcontext() if valid else self.assertRaises(RuntimeError):
                 store_probe.probe("http://127.0.0.1:9000", "bucket", "access", "secret", versioned=True)
+                self.assertEqual(request.call_args_list[-2].args[0].method, "HEAD")
                 self.assertTrue(request.call_args.args[0].full_url.endswith("?versionId=v%2B%2F1"))
 
     def test_hybrid_requires_both_profiles_and_normalizes_by_duration(self):
@@ -118,7 +126,7 @@ class DiscoveryScaleTests(unittest.TestCase):
         def sample(batch, shared, target):
             return dict(target=target, batch=batch, shared=shared, owners=996, callers=100,
                         verified=10_000, elapsed_ms=10_000, p99_ms=200,
-                        client_reads=500 if shared else 1000, availability_gets=3000,
+                        client_reads=500 if shared else 1000, availability_gets=3000, availability_heads=1000 if batch else 0,
                         availability_puts=200 if batch else 2000, historical_gets=20,
                         availability_read_bytes=1024**3, availability_write_bytes=23,
                         authority_gets=123, authority_puts=0, errors=0, conflicts=0, cancelled=0)
@@ -131,12 +139,13 @@ class DiscoveryScaleTests(unittest.TestCase):
         result = scale.compare_load(report(rows), (1, 2, 3))
         self.assertEqual(len(result), 8)
         self.assertEqual(result[0]["estimated_availability_cost"], 10.0)
+        self.assertEqual(result[-1]["estimated_availability_cost"], 7.4)
         for invalid in (rows[:-1], rows + rows[:1]):
             with self.assertRaises(ValueError):
                 scale.compare_load(report(invalid))
         for field, value in [("verified", 9999), ("p99_ms", 250), ("cancelled", 1),
                              ("elapsed_ms", 10300), ("availability_puts", 201),
-                             ("authority_puts", 1), ("client_reads", 501), ("batch", 1)]:
+                             ("authority_puts", 1), ("availability_heads", 0), ("client_reads", 501), ("batch", 1)]:
             bad = [dict(row) for row in rows]
             bad[-2][field] = value
             with self.assertRaises(ValueError, msg=field):

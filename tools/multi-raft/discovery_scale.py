@@ -65,6 +65,7 @@ LIBRARY = (
     "raft::discovery::service_owner_tests::enrollment_follows_mixed_campaign_and_retires_only_its_boot",
     "raft::discovery::service_owner_tests::heartbeat_operator_rejects_stale_and_reused_standbys",
     "raft::fleet_catalog::service_batches::tests::decoded_shards_require_identical_bytes_policy_and_catalog",
+    "raft::fleet_catalog::service_batches::tests::only_exact_version_metadata_can_reuse_a_batch_body",
     "raft::discovery::service_owner_tests::targeted_service_resume_requires_new_generation_and_preserves_boot",
     "raft::discovery::service_owner_tests::mixed_issuer_progress_waits_for_service_boot_replacement",
     "raft::fleet_catalog::service_batches::tests::deadline_during_encoding_preserves_old_receipt_and_healthy_neighbors",
@@ -321,7 +322,7 @@ def compare_load(output, prices=None):
         if key in rows:
             raise ValueError("Duplicate workload sample")
         fields = ("owners", "callers", "verified", "elapsed_ms", "p99_ms", "client_reads",
-                  "availability_gets", "availability_puts", "historical_gets",
+                  "availability_gets", "availability_heads", "availability_puts", "historical_gets",
                   "availability_read_bytes", "availability_write_bytes", "authority_gets",
                   "authority_puts", "conflicts", "errors", "cancelled")
         if any(type(row.get(k)) is not int or row[k] < 0 for k in fields):
@@ -329,6 +330,7 @@ def compare_load(output, prices=None):
         if (row["owners"] != 996 or row["callers"] != 100 or row["verified"] != 10_000
                 or not 10_000 <= row["elapsed_ms"] <= 10_250 or row["p99_ms"] >= 250
                 or row["client_reads"] == 0 or row["availability_puts"] == 0
+                or (row["batch"] and row["availability_heads"] == 0)
                 or row["availability_gets"] < max(row["availability_puts"], row["historical_gets"])
                 or row["authority_puts"] or row["cancelled"] or row["errors"] or row["conflicts"]):
             raise ValueError(f"Unqualified assignment sample {row}")
@@ -350,7 +352,8 @@ def compare_load(output, prices=None):
         get, put, read = prices
         for row in rows.values():
             row["estimated_availability_cost"] = (
-                (row["availability_gets"] * get + row["availability_puts"] * put) / 1000
+                ((row["availability_gets"] + row["availability_heads"]) * get
+                 + row["availability_puts"] * put) / 1000
                 + row["availability_read_bytes"] * read / (1024**3)
             )
     return list(rows.values())

@@ -197,6 +197,8 @@ Require exact read-back after a lost response. A missed deadline stops the liste
 - Check `heartbeat_routing(shard)`. Use `append_heartbeat_standby` with the current policy and tail pin.
   Persist the updated chain at the provisioner and distribute it to every publisher. Reprovision after eight writers.
   `hold_heartbeat_failover(shard, true)` blocks new local promotions. Already dispatched requests may finish.
+- Status checks can reuse a decoded shard only after a fresh HEAD matches its version ID, ETag, size and commit time.
+  A new version requires a GET. Confirmation and historical proofs still read full bodies. Every check verifies the signed row and current authority.
 - Check placement across 32 shards, each limited to 64 rows and 64 KiB.
   Renew at staggered five-second slots. Missing versions, writer failure or
   full shards can block admission. Change policy or roll back only on fresh boots.
@@ -231,7 +233,7 @@ Rejection stops the listener. Failed reads cannot extend trust. Certificate clai
   `catalog.object_traffic()` separates heartbeat and authority calls, cancellations, errors and payload bytes.
   Counters exclude SDK retries and storage charges.
 - Run the [load harness](../../../tools/multi-raft/discovery_scale.py) with `--hybrid-load --load-repetitions 2` on isolated versioned RustFS.
-  `--availability-prices` takes GET and PUT rates per thousand and the rate per GiB read.
+  `--availability-prices` charges GET and HEAD at the read rate, plus PUTs and GiB read.
   Run `--hybrid-recovery` for two takeovers and two-group repair with gossip suspended.
   Only availability uses RustFS. Trials use local transport and a fault-injecting catalog.
 
