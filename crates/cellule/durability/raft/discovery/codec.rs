@@ -13,12 +13,18 @@ fn invalid(reason: &'static str) -> Error {
 }
 
 pub(super) const PEER_BYTES: usize = 16 + 16 + 16 + 8 + 8;
+const MESSAGE_OFFSET: usize = 2 * PEER_BYTES + 2;
+const TURN_UNDEAD: u8 = 10;
 
 // The fixed header starts with two identities and the source incarnation.
 // Only Gossip and Broadcast are optional. Never classify a probe or its
 // reply as optional, even when it also carries membership updates.
 pub(super) fn is_dissemination(packet: &[u8]) -> bool {
-    matches!(packet.get(2 * PEER_BYTES + 2), Some(8 | 9))
+    matches!(packet.get(MESSAGE_OFFSET), Some(8 | 9))
+}
+
+pub(super) fn is_turn_undead(packet: &[u8]) -> bool {
+    packet.get(MESSAGE_OFFSET) == Some(&TURN_UNDEAD)
 }
 
 pub(super) struct Wire<'a>(pub(super) &'a dyn Lookup);
@@ -89,7 +95,7 @@ impl Codec<Peer> for Wire<'_> {
             Feed => (7, 0, None),
             Gossip => (8, 0, None),
             Broadcast => (9, 0, None),
-            TurnUndead => (10, 0, None),
+            TurnUndead => (TURN_UNDEAD, 0, None),
         };
         let peers = if extra.is_some() { 3 } else { 2 };
         if buf.remaining_mut() < peers * PEER_BYTES + 4 {
@@ -139,7 +145,7 @@ impl Codec<Peer> for Wire<'_> {
             (7, 0) => Feed,
             (8, 0) => Gossip,
             (9, 0) => Broadcast,
-            (10, 0) => TurnUndead,
+            (TURN_UNDEAD, 0) => TurnUndead,
             _ => return Err(invalid("invalid message")),
         };
         Ok(Header {

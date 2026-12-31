@@ -749,7 +749,8 @@ impl Service {
             // Drain protocol traffic before the seed fanout. A delayed
             // announcement must not starve a probe and trigger a spurious
             // Defunct transition followed by a catalog generation write.
-            let regular = protocol_packets(&mut rt, notice).map(|packet| (packet, false, false));
+            let regular =
+                protocol_packets(&owner, &mut rt, notice).map(|packet| (packet, false, false));
             let seed_dials =
                 std::iter::from_fn(|| announcements.to_send()).map(|packet| (packet, true, false));
             let extra = std::iter::from_fn(|| samples.to_send()).map(|packet| (packet, true, true));

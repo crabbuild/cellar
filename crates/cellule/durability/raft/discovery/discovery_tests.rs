@@ -121,6 +121,7 @@ fn reject_unknown_indirect_targets_stale_members_and_truncated_packets() {
         (Message::Broadcast, true),
         (Message::TurnUndead, false),
     ] {
+        let terminal = message == Message::TurnUndead;
         let mut bytes = Vec::new();
         wire.encode_header(
             &Header {
@@ -131,6 +132,7 @@ fn reject_unknown_indirect_targets_stale_members_and_truncated_packets() {
         )
         .unwrap();
         assert_eq!(codec::is_dissemination(&bytes), optional);
+        assert_eq!(codec::is_turn_undead(&bytes), terminal);
     }
     for len in 0..packet.len() {
         assert!(wire.decode_header(&packet[..len]).is_err());
@@ -2323,7 +2325,8 @@ fn failed_probe_notifies_only_the_exact_suspect_and_preserves_the_down_timer() {
     foca::Runtime::send_to(&mut tick, suspect, &ping);
     foca::Runtime::send_to(&mut tick, peer(2), &answer);
     foca::Runtime::send_to(&mut tick, peer(3), &answer);
-    let sent: Vec<_> = exchange::protocol_packets(&mut tick, Some((dst, packet.clone()))).collect();
+    let sent: Vec<_> =
+        exchange::protocol_packets(&observer, &mut tick, Some((dst, packet.clone()))).collect();
     assert_eq!(
         sent,
         [
@@ -2364,6 +2367,9 @@ fn failed_probe_notifies_only_the_exact_suspect_and_preserves_the_down_timer() {
     assert!(exchange::suspicion_notice(&mut observer, &peers, &down)
         .unwrap()
         .is_none());
+    // Drain the next ordinary probe before testing the timer's effects.
+    assert!(rt.to_send().is_some());
+    assert!(rt.to_send().is_none());
     observer.handle_timer(down, &mut rt).unwrap();
     let known = observer
         .iter_members()
@@ -2371,6 +2377,12 @@ fn failed_probe_notifies_only_the_exact_suspect_and_preserves_the_down_timer() {
         .unwrap();
     assert_eq!(known.state(), State::Alive);
     assert_eq!(known.incarnation(), reply.src_incarnation);
+    assert!(
+        exchange::protocol_packets(&observer, &mut rt, None)
+            .next()
+            .is_none(),
+        "a refuted timer must not make a live peer retire its generation"
+    );
 }
 
 #[test]
@@ -2398,8 +2410,23 @@ fn a_missed_suspicion_notice_cannot_delay_or_reverse_down() {
     let mut capture = exchange::Capture::new(&mut outbound, &peers, &header, body);
     subject.handle_data(&packet, &mut capture).unwrap();
     let late = capture.finish().unwrap().unwrap();
+    while rt.to_send().is_some() {}
     observer.handle_timer(down, &mut rt).unwrap();
     assert_eq!(observer.num_members(), 0);
+    let (target, terminal) = exchange::protocol_packets(&observer, &mut rt, None)
+        .next()
+        .expect("a confirmed Down must still reach the subject");
+    assert_eq!(target, peer(2));
+    assert_eq!(
+        Wire(&peers)
+            .decode_header(&mut terminal.as_ref())
+            .unwrap()
+            .message,
+        Message::TurnUndead
+    );
+    subject.handle_data(&terminal, &mut outbound).unwrap();
+    assert!(std::iter::from_fn(|| outbound.to_notify())
+        .any(|event| matches!(event, OwnedNotification::Defunct)));
     observer.handle_data(&late, &mut rt).unwrap();
     assert_eq!(observer.num_members(), 0);
     assert_eq!(

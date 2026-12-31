@@ -13,10 +13,11 @@ use std::time::Duration;
 // Keep probes ahead of optional fanout. If a periodic gossip tick coincides
 // with the failed probe, give the subject the first *optional* slot. Carry
 // one displaced packet through the iterator without allocating another queue.
-pub(super) fn protocol_packets(
-    runtime: &mut AccumulatingRuntime<Peer>,
+pub(super) fn protocol_packets<'a, 'roster, R: rand_10::Rng>(
+    owner: &'a Foca<Peer, Wire<'roster>, R, Hints<'roster>>,
+    runtime: &'a mut AccumulatingRuntime<Peer>,
     mut notice: Option<(Peer, Bytes)>,
-) -> impl Iterator<Item = (Peer, Bytes)> + '_ {
+) -> impl Iterator<Item = (Peer, Bytes)> + 'a + use<'a, 'roster, R> {
     std::iter::from_fn(move || {
         let Some(mut packet) = runtime.to_send() else {
             return notice.take();
@@ -27,6 +28,25 @@ pub(super) fn protocol_packets(
             }
         }
         Some(packet)
+    })
+    .filter(move |(target, packet)| {
+        // Foca 2.0.0 can emit TurnUndead when a suspicion timer finds a
+        // member but its incarnation check fails. The timer has already
+        // run. Forward that terminal instruction only for an actual Down
+        // of this exact identity, never for a peer that refuted the probe.
+        if !super::codec::is_turn_undead(packet) {
+            return true;
+        }
+        let down = owner
+            .iter_membership_state()
+            .any(|member| member.id() == target && member.state() == State::Down);
+        if !down {
+            tracing::debug!(
+                event = "foca_stale_down_notice_suppressed",
+                "discarded terminal notice without a matching Down member"
+            );
+        }
+        down
     })
 }
 

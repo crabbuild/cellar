@@ -161,7 +161,7 @@ Check the destination name, boot's catalog leaf pin and incoming source under cu
   Receipt 1 ends the exchange. Receipt 2 adds a two-byte length and one bounded
   response. Require clean TLS shutdown. Verify both identities and match the original request.
 - With large-partition probe timing, unless shedding load, one failed probe can send its subject a single suspect record within the gossip budget.
-  Only Foca's newer incarnation for that boot can return in a payload-free gossip reply. Suspicion timers and Raft authority stay unchanged.
+  Only Foca's newer incarnation for that boot can return in a payload-free reply. Run every timer. Forward `TurnUndead` only if Foca still records that exact identity as down.
 - Supply a bounded [Codec](https://docs.rs/foca/2.0.0/foca/trait.Codec.html)
   for headers and members. Validate indirect targets and forwarded identities
   against the scoped roster. Never dial a payload-supplied address.
