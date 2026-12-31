@@ -141,7 +141,7 @@ pub fn image_key(image: &str) -> String {
 }
 
 /// CPU and memory reserved by each instance type, including Cellule's
-/// compute-2 class. Unknown names are refused at deploy.
+/// compute-2 and memory-4 classes. Unknown names are refused at deploy.
 pub fn instance_resources(instance_type: &str) -> Option<(f64, u64)> {
     let gib = 1024 * 1024 * 1024;
     Some(match instance_type {
@@ -152,6 +152,7 @@ pub fn instance_resources(instance_type: &str) -> Option<(f64, u64)> {
         "compute-2" => (2.0, 4 * gib),
         "standard-3" => (2.0, 8 * gib),
         "standard-4" => (4.0, 12 * gib),
+        "memory-4" => (4.0, 20 * gib),
         _ => return None,
     })
 }

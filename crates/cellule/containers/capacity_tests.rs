@@ -150,3 +150,11 @@ fn compute_class_reserves_four_gibibytes_for_two_cpus() {
     );
     assert_eq!(instance_memory_bytes(Some("compute-2")), 4 << 30);
 }
+
+#[test]
+fn four_cpu_classes_reserve_their_distinct_engine_limits() {
+    for (class, bytes) in [("standard-4", 12 << 30), ("memory-4", 20 << 30)] {
+        assert_eq!(super::super::instance_resources(class), Some((4.0, bytes)));
+        assert_eq!(instance_memory_bytes(Some(class)), bytes);
+    }
+}

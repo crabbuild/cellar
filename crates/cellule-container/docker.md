@@ -45,7 +45,7 @@ Add one `containers` entry for each cell class that needs one:
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `image` | Required | A Dockerfile path relative to the project, or an image reference |
-| `instance_type` | `dev` | A name from [`instance_resources`](../cellule/containers/mod.rs), from `dev` (256 MiB) to `standard-4` (4 CPUs, 12 GiB) |
+| `instance_type` | `dev` | A name from [`instance_resources`](../cellule/containers/mod.rs), from `dev` (256 MiB) to `memory-4` (4 CPUs, 20 GiB). `standard-4` retains 4 CPUs and 12 GiB |
 | `max_instances` | No limit | Exact on one node. Across the fleet it uses a recent sample, so it can briefly run over. |
 | `runtime` | Engine's default | OCI runtime, such as `runsc`. A node without it fails the start. |
 | `exposed_ports` | None | TCP ports that the image does not declare with `EXPOSE` |
