@@ -2,24 +2,84 @@
 
 //! Address history for physical peers simulated on one loopback interface.
 //! A stopped peer can remain authenticated in the directory. Its assigned
-//! ports must not become another logical node's endpoints. History retains
-//! metadata only; listeners remain owned and closed by the actual node.
+//! ports must not become another logical node's endpoints. Advertised
+//! listeners remain owned and closed by the actual node.
 
 use super::*;
 use cellule::raft::hosting::NodeRaftListeners;
 use std::{
     collections::BTreeMap,
+    io::{self, ErrorKind},
+    net::Ipv4Addr,
     sync::{atomic::AtomicUsize, Mutex},
 };
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
+
+// Hold one non-listening marker per block below the default macOS and Linux
+// ephemeral ranges. Other fixtures, including separate processes, skip a
+// claimed block even while every advertised listener is suspended. The last
+// fixture clone releases the markers. Unrelated applications can still
+// occupy a published address, in which case resume must fail.
+#[derive(Default)]
+struct DiscoveryBlocks {
+    offset: u16,
+    markers: Vec<TcpSocket>,
+}
+
+impl DiscoveryBlocks {
+    fn next(&mut self) -> io::Result<u16> {
+        const BLOCK: u16 = 64;
+        const FIRST: u16 = 11_000;
+        const END: u16 = 31_000;
+        while self.offset < END - FIRST {
+            let port = FIRST + self.offset;
+            if self.offset.is_multiple_of(BLOCK) {
+                let marker = TcpSocket::new_v4()?;
+                marker.set_reuseaddr(false)?;
+                match marker.bind((Ipv4Addr::LOCALHOST, port).into()) {
+                    Ok(()) => self.markers.push(marker),
+                    Err(error) if error.kind() == ErrorKind::AddrInUse => {
+                        self.offset += BLOCK;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+                self.offset += 1;
+                continue;
+            }
+            self.offset += 1;
+            return Ok(port);
+        }
+        Err(io::Error::new(
+            ErrorKind::AddrNotAvailable,
+            "fixture discovery ports exhausted",
+        ))
+    }
+}
 
 #[derive(Default)]
-pub(super) struct PeerPorts {
+pub(crate) struct PeerPorts {
     owners: Mutex<BTreeMap<u16, NodeId>>,
     rejected: AtomicUsize,
+    discovery: Mutex<DiscoveryBlocks>,
 }
 
 impl PeerPorts {
+    pub(crate) async fn discovery_listener(&self) -> io::Result<TcpListener> {
+        // Only pre-publication allocation can choose a different port.
+        loop {
+            let port = self
+                .discovery
+                .lock()
+                .map_err(|_| io::Error::other("fixture discovery ports poisoned"))?
+                .next()?;
+            match TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
+                Err(error) if error.kind() == ErrorKind::AddrInUse => continue,
+                result => return result,
+            }
+        }
+    }
+
     pub(super) fn rejections(&self) -> usize {
         self.rejected.load(Ordering::Relaxed)
     }

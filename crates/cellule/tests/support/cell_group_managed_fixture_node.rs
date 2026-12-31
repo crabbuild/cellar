@@ -15,35 +15,6 @@ use cellule::raft::hosting::{
 };
 use object_store::list::*;
 
-/// A suspended discovery listener must reclaim its published address. Keep
-/// the fixture's ports below the default macOS and Linux ephemeral ranges so
-/// an outbound connection cannot claim the port while the listener is down.
-/// Only pre-publication allocation may choose a different port.
-pub(crate) async fn discovery_listener() -> std::io::Result<tokio::net::TcpListener> {
-    use std::{
-        io::ErrorKind,
-        net::Ipv4Addr,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
-
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    const PORTS: usize = 12_000;
-    for _ in 0..PORTS {
-        let offset = NEXT
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_add(std::process::id() as usize);
-        let port = 19_000 + (offset % PORTS) as u16;
-        match tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
-            Err(error) if error.kind() == ErrorKind::AddrInUse => continue,
-            result => return result,
-        }
-    }
-    Err(std::io::Error::new(
-        ErrorKind::AddrNotAvailable,
-        "fixture discovery ports exhausted",
-    ))
-}
-
 pub struct NoListing;
 
 #[async_trait::async_trait]
@@ -435,6 +406,14 @@ impl Fixture {
         self.peer_ports.rejections()
     }
 
+    pub(crate) fn discovery_listener(
+        &self,
+    ) -> impl std::future::Future<Output = std::io::Result<tokio::net::TcpListener>> + Send + 'static
+    {
+        let ports = self.peer_ports.clone();
+        async move { ports.discovery_listener().await }
+    }
+
     pub async fn config_with_control_candidate(
         &self,
         node: &Node,
@@ -541,7 +520,7 @@ impl Fixture {
             let key = rcgen::KeyPair::generate()?;
             let cert = rcgen::CertificateParams::new(vec![self.spec.server_name.clone()])?
                 .signed_by(&key, ca.as_ref())?;
-            let address = discovery_listener().await?.local_addr()?;
+            let address = self.discovery_listener().await?.local_addr()?;
             let (options, handle) = cellule::raft::hosting::RaftFocaOptions::new(
                 address,
                 address,

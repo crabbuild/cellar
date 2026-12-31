@@ -100,6 +100,25 @@ impl FleetFailureRecoveryPlatform for RenewDuringAdmission {
     }
 }
 
+#[tokio::test]
+async fn suspended_discovery_ports_stay_with_their_fixture() -> Result<()> {
+    let first = fixture::peer_ports::PeerPorts::default();
+    let second = fixture::peer_ports::PeerPorts::default();
+    let mut suspended = Vec::new();
+    for _ in 0..65 {
+        suspended.push(first.discovery_listener().await?.local_addr()?);
+    }
+    let other = second.discovery_listener().await?;
+    ensure!(!suspended.contains(&other.local_addr()?));
+    // The marker cannot keep an advertised listener open or hide a failed
+    // rebind. Reclaim every original endpoint while the other fleet runs.
+    let mut resumed = Vec::new();
+    for address in suspended {
+        resumed.push(tokio::net::TcpListener::bind(address).await?);
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "1,000 live Foca owners sharing one catalog with two RF3 groups and a repair spare"]
 fn thousand_live_owners_rotate_repair_and_remove() -> Result<()> {
@@ -412,7 +431,7 @@ async fn boot(
             .await?;
         let listener = first
             .domain
-            .spawn_on(&remote, fixture::node::discovery_listener())?
+            .spawn_on(&remote, first.discovery_listener())?
             .await??;
         let addr = listener.local_addr()?;
         let key = rcgen::KeyPair::generate()?;
@@ -1015,7 +1034,10 @@ async fn exercise(
                     }
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-                monitor.set_mode(RaftDiscoveryMode::Active).await
+                monitor
+                    .set_mode(RaftDiscoveryMode::Active)
+                    .await
+                    .with_context(|| format!("resume discovery owner {index}"))
             })
             .await
             .with_context(|| {

@@ -14,7 +14,7 @@ use crate::test_deployment as graph;
 #[path = "cell_group_managed_fixture_node.rs"]
 pub(super) mod node;
 #[path = "cell_group_managed_fixture_peer_ports.rs"]
-mod peer_ports;
+pub(super) mod peer_ports;
 use node::{limits, request, start_node, Fixture, NoListing};
 #[path = "cell_group_managed_fixture_cluster.rs"]
 pub(super) mod cluster;
