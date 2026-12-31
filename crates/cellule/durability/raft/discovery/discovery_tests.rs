@@ -771,7 +771,8 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
     assert_eq!((page.proposed_refreshes, page.suppressed_refreshes), (2, 1));
     probe.feed_request(observation::Feed::Ordinary);
     probe.feed_request(observation::Feed::Supplemental);
-    probe.feed_reply();
+    probe.accepted_reply(&foca::Message::Feed);
+    assert_eq!(probe.loopback_probe_replies(), 0);
     probe.phase("active");
     let at = clock.mono_ms()?;
     probe.accepted(target, at);
@@ -830,6 +831,22 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
     let poll = reader.independent();
     domain
         .run(async {
+            // Measure one unchanged safety poll before starting either owner.
+            // Count all adapter attempts, even if a future change were to label
+            // a probe-triggered read as managed trust traffic.
+            let attempts = || {
+                let t = catalog.object_traffic();
+                [t.authority, t.individual, t.batches]
+                    .iter()
+                    .map(|c| c.gets + c.heads + c.lists + c.puts)
+                    .sum::<u64>()
+            };
+            let before = attempts();
+            let mut cut = poll.refresh(Some(&trust), timeout).await?;
+            assert_eq!(cut.revision(), revision);
+            let baseline = attempts();
+            let per_poll = baseline - before;
+            assert!(per_poll > 0, "unmetered safety poll");
             let start = crate::asyncrt::mono_ms();
             tx.send_modify(|v| v.0 = start);
             remote.send_modify(|v| v.0 = start);
@@ -840,9 +857,27 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
                     {
                         crate::asyncrt::sleep(Duration::from_millis(20)).await;
                     }
+                    // Both directions must complete a matched TLS Ping/Ack.
+                    // Feed replies and membership hints cannot satisfy this.
+                    let mut polls = 0;
+                    let start = loop {
+                        let now = crate::asyncrt::mono_ms();
+                        cut = poll.refresh(Some(&cut), timeout).await?;
+                        assert_eq!(cut.revision(), revision);
+                        polls += 1;
+                        tx.send_replace((now, cut.clone()));
+                        remote.send_replace((now, cut.clone()));
+                        let replies = [a.monitor.loopback_probe_replies(), monitor.loopback_probe_replies()];
+                        if replies.iter().all(|n| *n > 0) {
+                            let observed = attempts() - baseline;
+                            assert_eq!(observed, polls * per_poll, "unexpected store traffic during gossip");
+                            eprintln!("verified direct probe replies {replies:?}, {polls} independent polls, {observed} store attempts");
+                            break now;
+                        }
+                        crate::asyncrt::sleep(Duration::from_millis(200)).await;
+                    };
                     // Withhold only B's independent safety poll. A keeps
                     // routing. No successor may be installed on stale trust.
-                    let mut cut = trust;
                     loop {
                         let now = crate::asyncrt::mono_ms();
                         cut = poll.refresh(Some(&cut), timeout).await?;

@@ -193,6 +193,8 @@ struct State {
     missing_failures: u64,
     missing_deferred: u64,
     feed_replies: u64,
+    #[cfg(test)]
+    probe_replies: u64,
     backoff_reason: Option<&'static str>,
     renewals: u64,
     automatic_renewals: u64,
@@ -514,9 +516,21 @@ impl Monitor {
         s.missing_deferred = s.missing_deferred.saturating_add(1);
     }
 
-    pub(super) fn feed_reply(&self) {
-        let mut s = self.0.lock();
-        s.feed_replies = s.feed_replies.saturating_add(1);
+    pub(super) fn accepted_reply(&self, message: &foca::Message<Peer>) {
+        if matches!(message, foca::Message::Feed) {
+            let mut s = self.0.lock();
+            s.feed_replies = s.feed_replies.saturating_add(1);
+        }
+        #[cfg(test)]
+        if matches!(message, foca::Message::Ack(_)) {
+            let mut s = self.0.lock();
+            s.probe_replies = s.probe_replies.saturating_add(1);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn loopback_probe_replies(&self) -> u64 {
+        self.0.lock().probe_replies
     }
 
     pub(super) fn backoff(&self, reason: Option<&'static str>) {

@@ -886,8 +886,8 @@ impl Service {
                 if let Err(error) = owner.handle_data(&packet, &mut rt) {
                     self.monitor.rejected();
                     tracing::debug!(%error, "discovery reply refused");
-                } else if matches!(header.message, foca::Message::Feed) {
-                    self.monitor.feed_reply();
+                } else {
+                    self.monitor.accepted_reply(&header.message);
                 }
                 continue;
             };
