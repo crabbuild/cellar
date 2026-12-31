@@ -941,24 +941,27 @@ impl ApplicationProbe {
     }
 
     async fn check(&self, peer: Peer) -> Result<()> {
-        Self::assign(&self.resolver, self.address, peer).await
+        Self::assign(&self.resolver, self.address, peer).await?;
+        Ok(())
     }
 
+    // A successful challenge also reports when the verified connection opened.
     async fn assign(
         resolver: &FleetServiceResolver,
         address: Option<SocketAddr>,
         peer: Peer,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         asyncrt::timeout(Duration::from_secs(6), async {
             let mut session = resolver.connect(Duration::from_secs(5)).await?;
             ensure!(session.endpoint.boot == peer.boot && session.endpoint.process == peer.process);
             ensure!(Some(session.endpoint.address) == address);
+            let connected = mono_ms();
             session.stream.write_u8(9).await?;
             session.stream.flush().await?;
             let mut process = [0; 16];
             session.stream.read_exact(&mut process).await?;
             ensure!(process == peer.process.bytes());
-            Ok(())
+            Ok(connected)
         })
         .await?
     }
@@ -991,6 +994,13 @@ impl ApplicationProbe {
 }
 
 type AssignmentTarget = (FleetServiceResolver, Option<SocketAddr>, Peer);
+
+struct AssignmentLatency {
+    total: u64,
+    queue: u64,
+    connect: u64,
+    challenge: u64,
+}
 
 pub(super) struct AssignmentLoad {
     domain: Arc<ExecutionDomain>,
@@ -1030,25 +1040,29 @@ impl AssignmentLoad {
             Ok(())
         };
         barrier()?;
-        let renewals = || {
-            monitors
-                .iter()
-                .map(|monitor| monitor.loopback_renewals().0)
-                .sum::<u64>()
-        };
-        let mut previous = renewals();
-        eprintln!("verified pre-load convergence with {previous} automatic renewals");
+        let mut previous: Vec<_> = monitors
+            .iter()
+            .map(|monitor| monitor.loopback_renewals().0)
+            .collect();
+        let initial = previous.iter().sum::<u64>();
+        eprintln!("verified pre-load convergence with {initial} automatic renewals");
         for hot in [true, false] {
             let sample = self.measure(hot, mode).await?;
             barrier()?;
-            let current = renewals();
-            eprintln!(
-                "automatic renewals during load hot={hot}: {}",
-                current
-                    .checked_sub(previous)
-                    .context("reset renewal counters")?
-            );
-            previous = current;
+            let mut renewals = 0;
+            for (index, (monitor, before)) in monitors.iter().zip(&mut previous).enumerate() {
+                let (current, last) = monitor.loopback_renewals();
+                let delta = current
+                    .checked_sub(*before)
+                    .context("reset renewal counters")?;
+                if delta > 0 {
+                    // Only the latest cause is available, even after multiple renewals.
+                    eprintln!("load renewal mode={mode} hot={hot} monitor={index} automatic={delta} last={last:?}");
+                    renewals += delta;
+                    *before = current;
+                }
+            }
+            eprintln!("automatic renewals during load hot={hot}: {renewals}");
             eprintln!("verified assignment load {sample}");
         }
         Ok(())
@@ -1087,13 +1101,20 @@ impl AssignmentLoad {
                         (turn * 100 + caller) % targets.len()
                     };
                     let _permit = capacity.acquire().await?;
+                    let dispatched = mono_ms();
                     let (resolver, address, peer) = &targets[id];
-                    ApplicationProbe::assign(resolver, *address, *peer)
+                    let connected = ApplicationProbe::assign(resolver, *address, *peer)
                         .await
                         .with_context(|| {
                             format!("assignment caller={caller} turn={turn} target={id}")
                         })?;
-                    samples.push(mono_ms().saturating_sub(at));
+                    let finished = mono_ms();
+                    samples.push(AssignmentLatency {
+                        total: finished.saturating_sub(at),
+                        queue: dispatched.saturating_sub(at),
+                        connect: connected.saturating_sub(dispatched),
+                        challenge: finished.saturating_sub(connected),
+                    });
                 }
                 Ok::<_, anyhow::Error>(samples)
             };
@@ -1126,7 +1147,18 @@ impl AssignmentLoad {
                 let old = select(&before.activity);
                 (new.gets - old.gets) + (new.heads - old.heads)
             };
-        samples.sort_unstable();
+        // Independent percentiles can belong to different calls. The latency
+        // gate still uses elapsed time from each call's scheduled start.
+        let mut p99 = |field: fn(&AssignmentLatency) -> u64| {
+            let (_, sample, _) = samples.select_nth_unstable_by_key(9899, field);
+            field(sample)
+        };
+        let total = p99(|s| s.total);
+        let phase_p99_ms = serde_json::json!({
+            "queue": p99(|s| s.queue),
+            "connect": p99(|s| s.connect),
+            "challenge": p99(|s| s.challenge),
+        });
         let target = if hot { "hot" } else { "uniform" };
         ensure!(client_reads > 0);
         Ok(serde_json::json!({
@@ -1137,7 +1169,8 @@ impl AssignmentLoad {
             "heartbeat_reads": reads(|t| &t.heartbeat),
             "movement_reads": reads(|t| &t.movement),
             "mode":mode, "target": target, "batch": batch, "shared": shared, "owners": targets.len(),
-            "callers": 100, "verified": samples.len(), "elapsed_ms": elapsed, "p99_ms": samples[9899],
+            "callers": 100, "verified": samples.len(), "elapsed_ms": elapsed, "p99_ms": total,
+            "phase_p99_ms": phase_p99_ms,
             "client_reads": client_reads, "availability_gets": a.gets-b.gets,
             "availability_heads": a.heads-b.heads,
             "availability_puts": a.puts-b.puts, "historical_gets": a.historical_gets-b.historical_gets,
