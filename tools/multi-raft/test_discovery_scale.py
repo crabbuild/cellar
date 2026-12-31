@@ -387,6 +387,7 @@ class DiscoveryScaleTests(unittest.TestCase):
             "service_registration::application::replacement_during_final_read_fences_an_authenticated_dial",
             "service_registration::application::revocation_during_shared_confirmation_never_dispatches",
             "service_registration::application::shadow_verifies_each_phase_and_rollback_rejects_inflight_reads",
+            "service_registration::application::shadow_batch_rechecks_authority_and_never_admits_a_reused_process",
             "service_registration::application::shadow_replacement_disables_sharing_without_dispatch",
             "service_registration::application::failed_shadow_read_falls_back_only_in_its_own_catalog",
             "service_registration::application::denial_and_dial_timeout_do_not_admit_work",

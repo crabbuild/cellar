@@ -1328,8 +1328,9 @@ SUITES = {
         "native_raft_fleet_catalog",
         ("service_registration::application::rustfs_lost_heartbeat_reply_recovers_without_a_catalog_revision",
          "service_registration::application::rustfs_crashed_service_expires_and_a_late_commit_cannot_revive_it",
-         "service_registration::application::rustfs_replacement_rejects_the_interrupted_process_heartbeat"),
-        "independent service heartbeats with a lost response, delayed commit after expiry and replacement",
+         "service_registration::application::rustfs_replacement_rejects_the_interrupted_process_heartbeat",
+         "service_registration::application::rustfs_heartbeat_cutover_and_rollback_fence_delayed_writers"),
+        "versioned service heartbeats with reply loss, delayed commit, boot replacement and format rollback",
         "One loopback RustFS store and local TLS. Process cancellation retains the exact conditional request. "
         "Clock synchronization and commit timestamps require provider-specific qualification.",
     ),
@@ -1792,7 +1793,8 @@ def main():
             record["limitations"] = limitations
         bucket = remote["owner"] + "-cg-" + secrets.token_hex(4)
         record["s3_probe"] = probe(remote["endpoint"], bucket,
-                                   credentials["RUSTFS_ACCESS_KEY"], credentials["RUSTFS_SECRET_KEY"])
+                                   credentials["RUSTFS_ACCESS_KEY"], credentials["RUSTFS_SECRET_KEY"],
+                                   versioned=args.suite == "foca-availability")
         record["bucket"] = bucket
         env = dict(os.environ)
         # Avoid inheriting session credentials or arbitrary AWS endpoint overrides.

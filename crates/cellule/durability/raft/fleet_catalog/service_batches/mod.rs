@@ -2,6 +2,9 @@
 
 //! An opt-in writer for listener-owned availability. A cohort shares one
 //! CAS and one confirmation. The catalog remains the publication authority.
+mod rollout;
+pub use rollout::FleetHeartbeatChange;
+
 use super::{
     service_availability::{sample, Heartbeat, Receipt},
     *,
@@ -80,6 +83,22 @@ struct Pulse {
 }
 
 impl Pulse {
+    fn signed(
+        body: Heartbeat,
+        previous: Option<String>,
+        grant: Grant,
+        key: &SigningKey,
+    ) -> Result<Self> {
+        let op = Operation {
+            policy: grant.policy,
+            shard: grant.shard,
+            body,
+            predecessor: previous,
+        };
+        let signature = hex::encode(key.sign(&op.id()?).to_bytes());
+        Ok(Self { op, signature })
+    }
+
     fn verify(&self, endpoint: &FleetServiceEndpoint, grant: Grant) -> Result<()> {
         let bad = || FleetCatalogError::Conflict;
         if !self.op.body.matches(endpoint)
@@ -126,6 +145,39 @@ fn valid_version(s: &str) -> bool {
 }
 
 impl Batch {
+    // An absent origin will become a version ID on the next carried write.
+    // Reserve that space before admitting a row, including during preview.
+    fn reserved_size(&self) -> Result<usize> {
+        Ok(encode(SHARD, self, usize::MAX)?.len()
+            + self.rows.iter().filter(|r| r.origin.is_none()).count() * ORIGIN_GROWTH)
+    }
+
+    fn place(&mut self, pulse: &Pulse, size: usize) -> Result<usize> {
+        let id = pulse.op.body.node;
+        let index = self.rows.iter().position(|r| r.pulse.op.body.node == id);
+        if index.is_none() && self.rows.len() >= ROWS {
+            return Err(FleetCatalogError::Limit);
+        }
+        let next = Row {
+            pulse: pulse.clone(),
+            origin: None,
+        };
+        let old_size = match index {
+            Some(i) => row_size(&self.rows[i])?,
+            None => 0,
+        };
+        let separator = usize::from(index.is_none() && !self.rows.is_empty());
+        let proposed = size - old_size + row_size(&next)? + separator;
+        if proposed > BYTES {
+            return Err(FleetCatalogError::Limit);
+        }
+        match index {
+            Some(i) => self.rows[i] = next,
+            None => self.rows.push(next),
+        }
+        Ok(proposed)
+    }
+
     fn allows(&self, epoch: NonZeroU64, owner: [u8; 16]) -> bool {
         self.writer < epoch || (self.writer == epoch && self.owner == owner)
     }
@@ -296,39 +348,19 @@ fn prepare_batch(
         let at = now();
         let mut batch = base.clone();
         let mut admitted = Vec::new();
-        // Charge JSON separators, framing and any future carried-version IDs.
-        // Serialize each row once instead of encoding the shard per candidate.
-        let mut size = encode(SHARD, base, usize::MAX)?.len()
-            + base.rows.iter().filter(|r| r.origin.is_none()).count() * ORIGIN_GROWTH;
+        let mut size = base.reserved_size()?;
         for p in pending {
             if p.reply.is_closed() || p.deadline <= at {
                 let _ = p.reply.send(Err(FleetCatalogError::Unconfirmed));
                 continue;
             }
-            let id = p.pulse.op.body.node;
-            let index = batch.rows.iter().position(|r| r.pulse.op.body.node == id);
-            if index.is_none() && batch.rows.len() >= ROWS {
-                let _ = p.reply.send(Err(FleetCatalogError::Limit));
-                continue;
-            }
-            let next = Row {
-                pulse: p.pulse.clone(),
-                origin: None,
-            };
-            let old_size = match index {
-                Some(i) => row_size(&batch.rows[i])?,
-                None => 0,
-            };
-            let separator = usize::from(index.is_none() && !batch.rows.is_empty());
-            let proposed = size - old_size + row_size(&next)? + separator;
-            if proposed > BYTES {
-                let _ = p.reply.send(Err(FleetCatalogError::Limit));
-                continue;
-            }
-            size = proposed;
-            match index {
-                Some(i) => batch.rows[i] = next,
-                None => batch.rows.push(next),
+            match batch.place(&p.pulse, size) {
+                Ok(next) => size = next,
+                Err(FleetCatalogError::Limit) => {
+                    let _ = p.reply.send(Err(FleetCatalogError::Limit));
+                    continue;
+                }
+                Err(error) => return Err(error),
             }
             admitted.push(p);
         }
@@ -744,14 +776,7 @@ impl FleetCatalog {
         let grant = self
             .batch_grant(node, Some(key))?
             .ok_or(FleetCatalogError::Conflict)?;
-        let op = Operation {
-            policy: grant.policy,
-            shard: grant.shard,
-            body: body.clone(),
-            predecessor: previous.map(str::to_owned),
-        };
-        let signature = hex::encode(key.sign(&op.id()?).to_bytes());
-        let pulse = Pulse { op, signature };
+        let pulse = Pulse::signed(body.clone(), previous.map(str::to_owned), grant, key)?;
         let writer = self
             .inner
             .service_batches
@@ -965,22 +990,16 @@ impl FleetCatalog {
         Ok(None)
     }
 
-    async fn flush_batch(
+    fn next_batch(
         &self,
         writer: &Writer,
         grant: Grant,
-        pending: Vec<Pending>,
-    ) -> Result<()> {
-        // Acquire the shard ETag before checking publication. A writer which
-        // lost its slot cannot replace a subsequently confirmed boot.
-        let current = self.read_batch(grant, None).await?;
-        let mut batch = if let Some(committed) = &current {
+        current: Option<&Committed>,
+    ) -> Result<Batch> {
+        if let Some(committed) = current {
             let mut prior = (*committed.batch).clone();
             if !prior.allows(writer.epoch, writer.owner) {
-                for p in pending {
-                    let _ = p.reply.send(Err(FleetCatalogError::Conflict));
-                }
-                return Ok(());
+                return Err(FleetCatalogError::Conflict);
             }
             prior.owner = writer.owner;
             prior.writer = writer.epoch;
@@ -991,9 +1010,9 @@ impl FleetCatalog {
             for r in &mut prior.rows {
                 r.origin.get_or_insert_with(|| committed.version.clone());
             }
-            prior
+            Ok(prior)
         } else {
-            Batch {
+            Ok(Batch {
                 catalog: self.catalog_id()?,
                 policy: grant.policy,
                 shard: grant.shard,
@@ -1001,7 +1020,53 @@ impl FleetCatalog {
                 owner: writer.owner,
                 revision: 1,
                 rows: Vec::new(),
+            })
+        }
+    }
+
+    // Reclaim only a binding definitively gone from this authority cut.
+    async fn reclaim_rows(
+        &self,
+        cut: &FleetSnapshot,
+        batch: &mut Batch,
+        additions: usize,
+    ) -> Result<()> {
+        if batch.rows.len() + additions > ROWS {
+            let mut retained = Vec::new();
+            for row in std::mem::take(&mut batch.rows) {
+                let old = &row.pulse.op.body;
+                let id = NodeId::new(old.node).map_err(|_| FleetCatalogError::Conflict)?;
+                if self
+                    .service_at(cut, id)
+                    .await?
+                    .is_some_and(|r| r.boot == old.boot)
+                {
+                    retained.push(row);
+                }
             }
+            batch.rows = retained;
+        }
+        Ok(())
+    }
+
+    async fn flush_batch(
+        &self,
+        writer: &Writer,
+        grant: Grant,
+        pending: Vec<Pending>,
+    ) -> Result<()> {
+        // Acquire the shard ETag before checking publication. A writer which
+        // lost its slot cannot replace a subsequently confirmed boot.
+        let current = self.read_batch(grant, None).await?;
+        let mut batch = match self.next_batch(writer, grant, current.as_ref()) {
+            Ok(batch) => batch,
+            Err(FleetCatalogError::Conflict) => {
+                for p in pending {
+                    let _ = p.reply.send(Err(FleetCatalogError::Conflict));
+                }
+                return Ok(());
+            }
+            Err(error) => return Err(error),
         };
         let cut = self.inner.current().await?;
         let mut checked = Vec::new();
@@ -1024,8 +1089,7 @@ impl FleetCatalog {
                 }
             }
         }
-        // Reserve room for renewals before admitting new identities. Reclaim
-        // only a binding definitively gone from this checked authority cut.
+        // Reserve room for renewals before admitting new identities.
         let additions = checked
             .iter()
             .filter(|p| {
@@ -1035,21 +1099,7 @@ impl FleetCatalog {
                     .any(|r| r.pulse.op.body.node == p.pulse.op.body.node)
             })
             .count();
-        if batch.rows.len() + additions > ROWS {
-            let mut retained = Vec::new();
-            for row in batch.rows {
-                let old = &row.pulse.op.body;
-                let id = NodeId::new(old.node).map_err(|_| FleetCatalogError::Conflict)?;
-                if self
-                    .service_at(&cut, id)
-                    .await?
-                    .is_some_and(|r| r.boot == old.boot)
-                {
-                    retained.push(row);
-                }
-            }
-            batch.rows = retained;
-        }
+        self.reclaim_rows(&cut, &mut batch, additions).await?;
         // A slow check can consume another publisher's remaining budget.
         // Rebuild from the unmodified carried rows so an expired replacement
         // cannot delete, refresh or supersede the previous signed receipt.
@@ -1093,5 +1143,4 @@ impl FleetCatalog {
 }
 
 #[cfg(test)]
-#[path = "service_batches_tests.rs"]
 mod tests;

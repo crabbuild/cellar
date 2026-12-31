@@ -212,7 +212,7 @@ impl FleetCatalog {
         ))
     }
 
-    async fn heartbeat(&self, id: NodeId) -> Result<Option<Receipt>> {
+    pub(super) async fn heartbeat(&self, id: NodeId) -> Result<Option<Receipt>> {
         let Some((bytes, token, modified)) = self
             .inner
             .bucket

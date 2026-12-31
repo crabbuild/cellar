@@ -24,7 +24,7 @@ provisioner → reservation → bind and publish → local Foca listener
 ## Publish and run
 
 Authenticate the workload and authorize a [stable reservation](discovery-scale.md#stage-identities-before-managed-admission).
-Prefer batched heartbeats on versioned storage and shared application checks.
+Stage heartbeat batching and application read sharing independently.
 Use [foreground enrollment](../../../crates/cellule/durability/raft/discovery/enrollment.rs) to reserve
 or verify that identity, issue a fresh boot and follow one mixed issuer campaign.
 
@@ -180,30 +180,26 @@ Individual renewals normally run every 4–6 seconds. After slot contention, pac
 for a minute. Preserve the five-second confirmation budget and 15-second lifetime during rejoin and overload.
 Require exact read-back after a lost response. A missed deadline stops the listener and triggers withdrawal.
 
-- Monitor each host's offset from the store clock. The guarantee requires
-  at most 500 ms of offset, consistent reads and a commit timestamp
-  truncated by at most one second. The [clock checks](../../../crates/cellule-logic/service_availability.rs)
-  charge read time and reject potentially late commits.
-- Individual publishers share 16 slots. Queueing consumes the previous deadline. Issue after admission and preserve timestamps on retries.
-  Compare queue, authority, PUT and read-back peaks in `individual_heartbeat_pressure()`. Check `object_traffic()` for cancellations.
-- Enable S3 versioning and retain versions through all validity and retry
-  windows. Configure the [writer](../../../crates/cellule/durability/raft/fleet_catalog/service_batches.rs)
-  with `with_service_heartbeat_batches(policy, epoch)`. Run `serve_heartbeat_batches`.
-  Fence replacements with a strictly greater writer epoch.
-- Provision dedicated [mTLS credentials](../../../crates/cellule/durability/raft/discovery/heartbeat.rs).
-  Call `with_remote_heartbeat_batches(policy, route)` before opening journals.
-- Pin each route with `at_epoch` and chain `with_standby` in increasing order under one policy.
-  Each conditional successor write fences one shard. Only a verified receipt renews availability.
-- Check `heartbeat_routing(shard)`. Use `append_heartbeat_standby` with the current policy and tail pin.
-  Persist the updated chain at the provisioner and distribute it to every publisher. Reprovision after eight writers.
-  `hold_heartbeat_failover(shard, true)` blocks new local promotions. Already dispatched requests may finish.
-- Status checks can reuse a decoded shard only after a fresh HEAD matches its version ID, ETag, size and commit time.
-  A new version requires a GET. Confirmation and historical proofs still read full bodies. Every check verifies the signed row and current authority.
-- Check placement across 32 shards, each limited to 64 rows and 64 KiB.
-  Renew at staggered five-second slots. Missing versions, writer failure or
-  full shards can block admission. Change policy or roll back only on fresh boots.
-- Expiry preserves the publication and partition slot until recovery or
-  explicit withdrawal. Identity claims survive both. Expiry cannot remove a voter.
+- Monitor store clock offset (≤500 ms) and commit timestamp truncation (≤1 s). Require consistent reads.
+  [Clock checks](../../../crates/cellule-logic/service_availability.rs) charge read latency and reject potentially late commits.
+- Individual publishers share 16 slots. Queueing consumes the previous deadline. Issue after admission and retain timestamps on retry.
+  Inspect queue, authority, PUT and read-back peaks in `individual_heartbeat_pressure()` and cancellations in `object_traffic()`.
+- Enable S3 versioning and retain history through validity and retries. Configure the [writer](../../../crates/cellule/durability/raft/fleet_catalog/service_batches/mod.rs)
+  with `with_service_heartbeat_batches(policy, epoch)` and run `serve_heartbeat_batches`. Fence replacements with a higher epoch.
+- Provision separate [mTLS credentials](../../../crates/cellule/durability/raft/discovery/heartbeat.rs). Call `with_remote_heartbeat_batches(policy, route)` before opening journals.
+  Pin routes with `at_epoch` and chain `with_standby` by increasing epoch. Only verified receipts renew availability.
+- Inspect `heartbeat_routing(shard)`. Call `append_heartbeat_standby` with the current policy and tail pin.
+  Persist and distribute the chain to every publisher. Reprovision after eight writers.
+  `hold_heartbeat_failover(shard, true)` blocks new local promotions. Dispatched requests may finish.
+- Status can reuse a decoded shard after a fresh HEAD matches version, ETag, size and commit time.
+  Confirmation, historical proofs and new versions require GET. Verify signed rows and current authority on every read.
+- Stagger renewals across 32 shards of up to 64 rows and 64 KiB each. Missing versions or a full shard can block admission.
+  Expiry preserves the publication until recovery or withdrawal. Identity claims survive both. Expiry cannot remove a voter.
+- For a [format change](../../../crates/cellule/durability/raft/fleet_catalog/service_batches/rollout.rs), check `endpoint.heartbeat_batch()` and set `registration.replaces` to the current boot.
+  Use a fresh request, process and leaves. Call `preview_heartbeat_change` on the intended writer to size the first two signed rows.
+  Preview cannot reserve space or prove version support on an empty shard.
+- For rollback, preview and register on `with_individual_heartbeats()`. The old writer can be offline.
+  Both directions require confirmed publication and a new heartbeat. Reconcile interrupted journals before retrying.
 
 ## Replace or withdraw a boot
 

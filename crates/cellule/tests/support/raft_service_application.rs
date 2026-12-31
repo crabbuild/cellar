@@ -4,11 +4,14 @@
 //! channel. Only the caller's catalog read is delayed in the race tests.
 use super::*;
 use cellule::raft::hosting::{
-    FleetServiceApplication, FleetServiceAvailability as Availability, FleetServiceConnection,
-    FleetServiceCredentials, FleetServiceDialError as DialError, FleetServiceReadMode as ReadMode,
-    FleetServiceResolver,
+    FleetHeartbeatChange, FleetServiceApplication, FleetServiceAvailability as Availability,
+    FleetServiceConnection, FleetServiceCredentials, FleetServiceDialError as DialError,
+    FleetServiceReadMode as ReadMode, FleetServiceResolver, RaftDiscoveryMode,
 };
-use std::{num::NonZeroU16, sync::atomic::AtomicUsize};
+use std::{
+    num::{NonZeroU16, NonZeroU64},
+    sync::atomic::AtomicUsize,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn credentials(ca: &CertifiedIssuer<'_, KeyPair>) -> Result<FleetServiceCredentials> {
@@ -23,6 +26,7 @@ fn credentials(ca: &CertifiedIssuer<'_, KeyPair>) -> Result<FleetServiceCredenti
 
 struct Live {
     _root: tempfile::TempDir,
+    listener: Arc<FleetDiscoveryListener>,
     reg: FleetServiceRegistration,
     client: FleetServiceCredentials,
     resolver: FleetServiceResolver,
@@ -46,10 +50,21 @@ async fn serve_checks(
     capability: [u8; 32],
     shared: bool,
 ) -> Result<Live> {
-    let (request, mut reg) = reserve_with_capability(f, capability).await?;
+    let (request, reg) = reserve_with_capability(f, capability).await?;
+    serve_registration(f, &f.catalog, request, reg, drain, shared).await
+}
+
+async fn serve_registration(
+    f: &Fixture,
+    publisher: &FleetCatalog,
+    request: FleetRequestIdentity,
+    mut reg: FleetServiceRegistration,
+    drain: Duration,
+    shared: bool,
+) -> Result<Live> {
     let id = reg.reservation.spec.node;
     let root = tempfile::tempdir()?;
-    let journal = FleetServiceJournal::open(&f.catalog, id, root.path().into()).await?;
+    let journal = FleetServiceJournal::open(publisher, id, root.path().into()).await?;
     let socket = TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = TcpListener::bind("127.0.0.1:0").await?;
     reg.address = endpoint.local_addr()?;
@@ -126,6 +141,7 @@ async fn serve_checks(
     };
     Ok(Live {
         _root: root,
+        listener,
         reg,
         client,
         resolver,
@@ -371,6 +387,223 @@ async fn crash_during_heartbeat(f: &Fixture, live: &mut Live) -> Result<u64> {
 async fn deliver(f: &Fixture) -> object_store::Result<object_store::PutResult> {
     let (path, payload, options) = f.store.pending_heartbeat.lock().unwrap().take().unwrap();
     f.store.put_opts(&path, payload, options).await
+}
+
+async fn batch_writer(f: &Fixture) -> Result<FleetCatalog> {
+    Ok(f.domain
+        .run(async {
+            f.catalog
+                .with_service_heartbeat_batches(NonZeroU64::MIN, NonZeroU64::MIN)
+        })
+        .await??)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shadow_batch_rechecks_authority_and_never_admits_a_reused_process() -> Result<()> {
+    let f = Fixture::new().await?;
+    let live = serve(&f, TIMEOUT).await?;
+    let node = live.reg.reservation.spec.node;
+    let current = f.catalog.resolve_service(node, TIMEOUT).await?.unwrap();
+    let writer = batch_writer(&f).await?;
+    let next = request(3, current.revision);
+    let mut service = live.reg.clone();
+    service.replaces = Some(current.boot);
+    ensure!(matches!(
+        writer
+            .preview_heartbeat_change(&next, &service, TIMEOUT)
+            .await,
+        Err(FleetCatalogError::Conflict)
+    ));
+    // Bypassing the preview cannot bypass the publication fence.
+    let socket = TcpListener::bind("127.0.0.1:0").await?;
+    let candidate = FleetDiscoveryListener::for_registration(
+        &writer,
+        next.clone(),
+        service.clone(),
+        options(&socket, "localhost")?,
+    )?;
+    let (_keep, stop) = watch::channel(false);
+    let error = f
+        .domain
+        .run(candidate.run_bound(socket, stop))
+        .await?
+        .unwrap_err();
+    ensure!(matches!(
+        error.downcast_ref::<FleetCatalogError>(),
+        Some(FleetCatalogError::Conflict)
+    ));
+    ensure!(f.catalog.resolve_service(node, TIMEOUT).await? == Some(current.clone()));
+
+    service.process = ProcessGeneration::new([6; 16])?;
+    ensure!(matches!(
+        writer
+            .preview_heartbeat_change(&request(1, current.revision), &service, TIMEOUT)
+            .await,
+        Err(FleetCatalogError::Conflict)
+    ));
+    let gate = Arc::new(fault::RegistryGate::default());
+    gate.armed.store(true, Ordering::Release);
+    let blocked = gate.clone();
+    let store = f.store.clone();
+    let suffix = format!(
+        "/availability-batches/{}/1/{}",
+        hex::encode([2; 16]),
+        FleetCatalog::heartbeat_shard_for(node)
+    );
+    let preview = f.domain.spawn(async move {
+        fault::gate_store_read(
+            &store,
+            suffix,
+            blocked,
+            writer.preview_heartbeat_change(&next, &service, TIMEOUT),
+        )
+        .await
+    })?;
+    enter(&f, &gate).await?;
+    live.stop.send_replace(true);
+    live.task.await??;
+    gate.resume.notify_one();
+    ensure!(matches!(preview.await?, Err(FleetCatalogError::Conflict)));
+    ensure!(f.catalog.object_traffic().batches.puts == 0);
+    ensure!(f.catalog.service_status(node, TIMEOUT).await?.is_none());
+    f.close().await;
+    Ok(())
+}
+
+async fn verify_assignment(live: &Live, boot: ProposalId) -> Result<()> {
+    live.ready.send_replace(true);
+    let mut connection = live.resolver.connect(TIMEOUT).await?;
+    ensure!(connection.endpoint.boot == boot && connection.endpoint.process == live.reg.process);
+    ensure!(connection.stream.read_u8().await? == 17);
+    connection.stream.write_u8(89).await?;
+    connection.stream.flush().await?;
+    ensure!(connection.stream.read_u8().await? == 89);
+    ensure!(live.calls.load(Ordering::Acquire) == 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires explicit owned versioned RustFS endpoint, bucket and isolated prefix"]
+async fn rustfs_heartbeat_cutover_and_rollback_fence_delayed_writers() -> Result<()> {
+    let store = fault::Store::around(rustfs::outage_store("service-heartbeat-cutover", false)?);
+    let f = Fixture::with_store(store).await?;
+    let mut first = serve(&f, TIMEOUT).await?;
+    let node = first.reg.reservation.spec.node;
+    let old = f.catalog.resolve_service(node, TIMEOUT).await?.unwrap();
+    verify_assignment(&first, old.boot).await?;
+    let writer = batch_writer(&f).await?;
+    let mut service = first.reg.clone();
+    service.replaces = Some(old.boot);
+    service.process = ProcessGeneration::new([6; 16])?;
+    let change = request(3, old.revision);
+    let before = f.catalog.object_traffic();
+    let preview = writer
+        .preview_heartbeat_change(&change, &service, TIMEOUT)
+        .await?;
+    let FleetHeartbeatChange::Batched {
+        policy,
+        shard,
+        writer_epoch,
+        rows,
+        initial_reserved_bytes,
+        renewal_reserved_bytes,
+        renewal_delay_ms,
+    } = preview
+    else {
+        anyhow::bail!("missing batch preview")
+    };
+    ensure!(rows == 1 && writer_epoch == NonZeroU64::MIN && policy == NonZeroU64::MIN);
+    ensure!(shard == FleetCatalog::heartbeat_shard_for(node));
+    ensure!(initial_reserved_bytes < renewal_reserved_bytes && renewal_reserved_bytes <= 65536);
+    ensure!((2500..7500).contains(&renewal_delay_ms));
+    let after = f.catalog.object_traffic();
+    ensure!(after.batches.puts == 0 && after.batches.gets > before.batches.gets);
+    ensure!(
+        after.individual.puts == before.individual.puts
+            && after.authority.puts == before.authority.puts
+    );
+
+    // A separately provisioned successor has its own exclusive journal.
+    // Deliver the predecessor's conditional write only after cutover.
+    crash_during_heartbeat(&f, &mut first).await?;
+    let mut second = serve_registration(&f, &writer, change, service, TIMEOUT, true).await?;
+    let active = f.catalog.resolve_service(node, TIMEOUT).await?.unwrap();
+    ensure!(
+        active.boot == ProposalId::new([3; 16])?
+            && active.heartbeat_batch() == Some((policy, shard))
+    );
+    second
+        .listener
+        .set_discovery_mode(RaftDiscoveryMode::TargetedOnly)
+        .await?;
+    deliver(&f).await?;
+    drop(FleetServiceJournal::open(&f.catalog, node, first._root.path().into()).await?);
+    verify_assignment(&second, active.boot).await?;
+    ensure!(first.resolver.connect(TIMEOUT).await.is_err());
+    let observed = f.catalog.heartbeat_shard(node, TIMEOUT).await?.unwrap();
+    ensure!(observed.rows == rows && observed.writer_epoch == writer_epoch);
+    ensure!(observed.encoded_bytes <= initial_reserved_bytes);
+
+    crash_during_heartbeat(&f, &mut second).await?;
+    let individual = writer.with_individual_heartbeats()?;
+    let mut rollback = second.reg.clone();
+    rollback.replaces = Some(active.boot);
+    rollback.process = ProcessGeneration::new([7; 16])?;
+    let restore = request(4, active.revision);
+    let before = f.catalog.object_traffic().batches;
+    ensure!(
+        individual
+            .preview_heartbeat_change(&restore, &rollback, TIMEOUT)
+            .await?
+            == FleetHeartbeatChange::Individual {
+                previous_policy: policy,
+                shard
+            }
+    );
+    let third = serve_registration(&f, &individual, restore, rollback, TIMEOUT, false).await?;
+    let after = f.catalog.object_traffic().batches;
+    ensure!((before.gets, before.heads, before.puts) == (after.gets, after.heads, after.puts));
+    third
+        .listener
+        .set_discovery_mode(RaftDiscoveryMode::TargetedOnly)
+        .await?;
+    deliver(&f).await?;
+    drop(FleetServiceJournal::open(&writer, node, second._root.path().into()).await?);
+    let current = writer.service_status(node, TIMEOUT).await?.unwrap();
+    ensure!(
+        current.endpoint.boot == ProposalId::new([4; 16])?
+            && current.endpoint.heartbeat_batch().is_none()
+    );
+    ensure!(matches!(
+        current.availability,
+        Availability::Live { sequence: 1, .. }
+    ));
+    verify_assignment(&third, current.endpoint.boot).await?;
+    ensure!(second.resolver.connect(TIMEOUT).await.is_err());
+
+    // A stale writer cannot use a dry run to reclaim another writer's epoch.
+    let mut replacement = third.reg.clone();
+    replacement.replaces = Some(current.endpoint.boot);
+    replacement.process = ProcessGeneration::new([8; 16])?;
+    let next = request(5, current.endpoint.revision);
+    ensure!(matches!(
+        batch_writer(&f)
+            .await?
+            .preview_heartbeat_change(&next, &replacement, TIMEOUT)
+            .await,
+        Err(FleetCatalogError::Conflict)
+    ));
+    ensure!(matches!(
+        writer
+            .preview_heartbeat_change(&next, &replacement, TIMEOUT)
+            .await?,
+        FleetHeartbeatChange::Batched { rows: 1, .. }
+    ));
+    third.stop.send_replace(true);
+    third.task.await??;
+    ensure!(writer.service_status(node, TIMEOUT).await?.is_none());
+    f.close().await;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

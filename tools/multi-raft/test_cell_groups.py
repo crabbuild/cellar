@@ -142,7 +142,7 @@ class SqlCampaignTests(unittest.TestCase):
             with (patch.object(sys, "argv", argv),
                   patch.object(cell_groups, "backend", return_value=(remote, credentials)),
                   patch.object(cell_groups, "sources", return_value=[]),
-                  patch.object(cell_groups, "probe", return_value={"fixture": True}),
+                  patch.object(cell_groups, "probe", return_value={"fixture": True}) as probe,
                   patch.object(cell_groups, "docker_configuration", return_value={
                       "context": "colima-cellule-multi-raft-fixture",
                       "socket": "/owned/docker.sock", "image": "sha256:" + "b" * 64}),
@@ -155,6 +155,10 @@ class SqlCampaignTests(unittest.TestCase):
                 else:
                     cell_groups.main()
             record = json.loads((output / "record.json").read_text())
+            if suite == "foca-availability":
+                self.assertTrue(probe.call_args.kwargs["versioned"])
+                self.assertIn("service_registration::application::rustfs_heartbeat_cutover_and_rollback_fence_delayed_writers",
+                              cases)
             self.assertEqual(record["target_directory"], str(binaries))
             self.assertEqual(record["cargo_environment"].get("CARGO_TARGET_DIR"),
                              str(binaries) if stock_target else os.environ.get("CARGO_TARGET_DIR"))

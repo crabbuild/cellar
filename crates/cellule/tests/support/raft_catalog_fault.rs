@@ -653,7 +653,8 @@ impl ObjectStore for Store {
                 return Ok(put);
             }
         }
-        if path.as_ref().contains("/fleet/availability/")
+        if (path.as_ref().contains("/fleet/availability/")
+            || path.as_ref().contains("/fleet/availability-batches/"))
             && self.capture_heartbeat.swap(false, Ordering::AcqRel)
         {
             *self.pending_heartbeat.lock().unwrap() = Some((path.clone(), payload, options));

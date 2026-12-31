@@ -20,7 +20,7 @@ mod service_reads;
 pub use service_availability::{
     FleetHeartbeatPressure, FleetServiceAvailability, FleetServiceStatus,
 };
-pub use service_batches::{FleetHeartbeatRouting, FleetHeartbeatShard};
+pub use service_batches::{FleetHeartbeatChange, FleetHeartbeatRouting, FleetHeartbeatShard};
 pub(crate) use service_reads::Comparison;
 pub use service_reads::{FleetServiceReadMode, FleetServiceReadStatus};
 mod service_journal;

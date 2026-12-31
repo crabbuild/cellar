@@ -673,10 +673,12 @@ impl FleetCatalog {
                     .update(next.discovery_pins, &pin, Some(owner.clone()), 0)
                     .await?;
             }
-            if old
-                .as_ref()
-                .is_some_and(|previous| previous.capability_digest != row.capability_digest)
-            {
+            // A publisher grant or format change needs a new process as
+            // well as the fresh boot and single-use certificates above.
+            if old.as_ref().is_some_and(|previous| {
+                previous.capability_digest != row.capability_digest
+                    || (previous.batch != row.batch && previous.process == row.process)
+            }) {
                 return Err(FleetCatalogError::Conflict);
             }
             self.update_service_stage(cut, next, old.as_ref().map(|r| r.ad), Some(row.ad))

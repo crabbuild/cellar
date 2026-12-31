@@ -99,7 +99,7 @@ python3 tools/multi-raft/cell_groups.py --suite archive \
 | `javascript-*`, `python-*` | The same through the language adapters |
 | `native-docker*`, `controller-provider`, `provider-journals` | Containers that belong to cells in a group |
 | `managed-foca-recovery` | Rotate a live voter certificate, inspect peers, resume two original voters under a hold and verify repair against RustFS |
-| `foca-availability` | Reconcile lost service heartbeats and deliver delayed writes after expiry and replacement on RustFS |
+| `foca-availability` | Reconcile lost heartbeats and deliver delayed writes after expiry, cutover and rollback on versioned RustFS |
 | `managed-foca-disaster` | Restore stable histories under an existing evacuation and verify fence receipts from a cold process against RustFS |
 | `managed-*` | Placement, split, merge, repair and retirement in a managed fleet |
 | `cg13-recovery`, `managed-disaster-*`, `filesystem-disaster`, `cg15-reclaim` | Recovery after every voter is lost, and reclamation of old objects |
