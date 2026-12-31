@@ -30,6 +30,8 @@ on:
           - linux-managed-load
           - linux-soak
           - linux-endurance
+          - linux-native
+          - linux-native-day
           - linux-release
           - linux-release-soak
           - linux-comparison
@@ -571,6 +573,63 @@ jobs:
           if-no-files-found: error
       - name: Require CPU improvement with bounded lifecycle and RSS regression
         run: jq -e '.optimized_over_baseline.qualified' "$RUNNER_TEMP/paired.json"
+  native_linux_qualification:
+    if: inputs.mode == 'linux-native' || inputs.mode == 'linux-native-day'
+    name: Native Linux applications, checkpoints and endurance (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+            cpu: ARM64
+            dedicated: '["self-hosted","linux","ARM64","cellule-unkernel-soak"]'
+          - arch: x86_64
+            runner: ubuntu-22.04
+            cpu: X64
+            dedicated: '["self-hosted","linux","X64","cellule-unkernel-soak"]'
+    runs-on: ${{ inputs.mode == 'linux-native-day' && fromJSON(matrix.dedicated) || matrix.runner }}
+    timeout-minutes: ${{ inputs.mode == 'linux-native-day' && 1650 || 180 }}
+    env:
+      SECONDS_TO_RUN: ${{ inputs.mode == 'linux-native-day' && '86400' || '900' }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Confirm native runner and build the release hosts
+        id: build
+        run: |
+          test "$RUNNER_ARCH" = "${{ matrix.cpu }}"
+          test "$(uname -sm)" = "Linux ${{ matrix.arch }}"
+          python3 -m unittest tools.qualification.unkernel.test_native tools.qualification.unkernel.test_soak
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          python3 tools/qualification/unkernel/fetch.py
+          cargo build --release --locked -j2 -p cellule-container --features unkernel-wasmtime \
+            --example native-unkernel --example unkernel-bench
+          reports=$(mktemp -d "$RUNNER_TEMP/native.XXXXXXXX")
+          echo "REPORTS=$reports" >> "$GITHUB_ENV"
+      - name: Verify a fresh guest for every application launch
+        run: |
+          python3 -m tools.qualification.unkernel.native applications target/release/examples/native-unkernel \
+            "$REPORTS/apps" --expect-arch "${{ matrix.arch }}"
+      - name: Reopen checkpoints across process restarts at 2, 8 and 16 vCPUs
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          python3 -m tools.qualification.unkernel.native checkpoints target/release/examples/native-unkernel \
+            "$REPORTS/smp" --expect-arch "${{ matrix.arch }}"
+      - name: Measure one continuous resident process
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          python3 tools/qualification/unkernel/soak.py target/release/examples/unkernel-bench \
+            "$REPORTS/soak" --expect-arch "${{ matrix.arch }}" --seconds "$SECONDS_TO_RUN" --max-growth-mib 64
+      - uses: actions/upload-artifact@v6
+        if: always() && steps.build.outcome == 'success'
+        with:
+          name: ${{ inputs.mode }}-${{ matrix.arch }}-${{ github.sha }}
+          path: |
+            ${{ env.REPORTS }}/*/*.json
+            ${{ env.REPORTS }}/soak/progress.log
+          if-no-files-found: error
   unkernel_endurance:
     if: inputs.mode == 'linux-endurance'
     name: Continuous 24-hour Linux guest lifecycle

@@ -1,0 +1,107 @@
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
+"""Negative controls for native qualification. No external fixtures required."""
+
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from tools.qualification.unkernel import applications, native, soak
+
+
+def batch(cpus=2, start=0, count=2):
+    return dict(cpus=cpus, start=start, after_rollback=start + count, samples=[
+        dict(generation=start + i + 1, elapsed_us=20, capture_us=12, publish_us=3, sealed_bytes=64)
+        for i in range(count)
+    ])
+
+
+class Native(unittest.TestCase):
+    @patch("platform.system", return_value="Linux")
+    @patch("platform.machine", return_value="aarch64")
+    def test_linux_host_and_executable_must_agree(self, machine, system):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "example"
+            header = bytearray(64)
+            header[:7] = b"\x7fELF\x02\x01\x01"
+            for arch, code in (("aarch64", 183), ("x86_64", 62)):
+                machine.return_value = arch
+                header[18:20] = code.to_bytes(2, "little")
+                binary.write_bytes(header)
+                soak.require_native(binary, arch)
+                other = "aarch64" if arch == "x86_64" else "x86_64"
+                with self.assertRaisesRegex(ValueError, "host"):
+                    soak.require_native(binary, other)
+                machine.return_value = other
+                with self.assertRaisesRegex(ValueError, "ELF64"):
+                    soak.require_native(binary, other)
+            system.return_value = "Darwin"
+            with self.assertRaisesRegex(ValueError, "host"):
+                soak.require_native(binary, "aarch64")
+            system.return_value = "Linux"
+            binary.write_bytes(header[:20])
+            with self.assertRaisesRegex(ValueError, "ELF64"):
+                soak.require_native(binary, "aarch64")
+
+    def test_validate_every_publication_and_rollback(self):
+        native.check_batch(batch(), 2, 0, 2)
+        for change in (dict(cpus=8), dict(start=False), dict(after_rollback=3), dict(samples=[])):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                native.check_batch({**batch(), **change}, 2, 0, 2)
+        for change in (dict(generation=1), dict(elapsed_us=14), dict(capture_us=-1),
+                       dict(sealed_bytes=False), dict(sealed_bytes=0)):
+            report = batch()
+            report["samples"][1].update(change)
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "generation 2"):
+                native.check_batch(report, 2, 0, 2)
+
+    def test_restart_continues_with_same_store_and_key(self):
+        calls = []
+
+        def launch(argv, **kwargs):
+            binary, workspace, cycle, store, key, cpus, start, count = argv
+            calls.append((store, key.read_bytes(), int(cpus), int(start), int(count)))
+            return json.dumps(batch(int(cpus), int(start), int(count)))
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, "check_output", launch):
+            output = Path(tmp)
+            native.checkpoints("example", output, 5)
+            self.assertEqual(json.loads((output / "summary.json").read_text())["verified_checkpoints"], 15)
+            self.assertEqual(len(set(call[0] for call in calls)), 3)
+            self.assertEqual(len(set(call[1] for call in calls)), 1)
+            self.assertEqual([call[2:] for call in calls],
+                             [(cpu, start, count) for cpu in (2, 8, 16) for start, count in ((0, 2), (2, 2), (4, 1))])
+            self.assertEqual(len(list(output.iterdir())), 10)
+
+    def test_failed_save_is_not_retried_or_counted(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, "check_output") as launch:
+            launch.side_effect = subprocess.TimeoutExpired("example", 1)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                native.checkpoints("example", Path(tmp), 20)
+            self.assertEqual(launch.call_count, 1)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_exact_oci_result_including_expected_failure(self):
+        case = next(c for c in applications.CASES if c.name == "failure-status")
+        row = dict(id=1, exit_code=23, stdout="partial\n", stderr="rejected\n")
+        applications.check(case, [row])
+        for records in ([], [row, row], [{**row, "id": True}], [{**row, "exit_code": 0}],
+                        [{**row, "stderr": ""}], [{**row, "stdout": "partial"}]):
+            with self.subTest(records=records), self.assertRaises(ValueError):
+                applications.check(case, records)
+
+    def test_guest_failure_midway_keeps_partial_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, "check_output") as launch:
+            first = applications.CASES[0]
+            launch.side_effect = [
+                json.dumps([dict(id=1, exit_code=0, stdout=first.stdout, stderr="")]),
+                subprocess.TimeoutExpired("example", 1),
+            ]
+            output = Path(tmp)
+            with self.assertRaisesRegex(RuntimeError, "application failed"):
+                applications.exercise("example", "kernel", "disk", "sha", output)
+            result = json.loads((output / "applications.json").read_text())
+            self.assertFalse(result["complete"])
+            self.assertEqual(len(result["measurements"]), 1)

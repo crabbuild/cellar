@@ -365,20 +365,20 @@ for cells in 1 2 4 8; do
 done
 ```
 
-Set `CELLULE_UNKERNEL_SOAK_SECONDS` with `CELLULE_UNKERNEL_GOVERNOR=1`
-and `CELLULE_UNKERNEL_TEMPLATES=1` to repeat complete cycles on the same host.
-The probe checks for unreturned capacity each cycle. The report includes
-the final cycle, first, last and maximum RSS after teardown, and a sample
-at the first completed cycle of each minute.
+Repeat cycles with `CELLULE_UNKERNEL_SOAK_SECONDS`, `CELLULE_UNKERNEL_GOVERNOR=1` and `CELLULE_UNKERNEL_TEMPLATES=1`.
+The probe checks for unreturned capacity each cycle and reports the final cycle,
+first, last, maximum and per-minute settled RSS. After timing, Linux glibc trims
+once and records `rss_after_trim` while resident. Other platforms report null.
 
-After timing ends, the Linux glibc benchmark asks the allocator to release
-unused pages once and records
-`rss_after_trim` with the host still running. Other platforms report null.
+[Native qualification](../../tools/qualification/unkernel/native.py) uses Docker to package an ARM64 guest on each native host.
+Application timings include a new process and guest per launch, with a shared compiler cache.
 
 | SDK workflow mode | Minimum duration | Coverage |
 | --- | --- | --- |
 | `linux-managed-load` | 3 minutes | Two cells sharing a sandbox name, stale epochs, failed-command rollback and resource reclamation |
 | `linux-soak` | 15 minutes | Worker retirement, cache reuse and repeated guest lifecycles |
+| `linux-native` | 15 minutes | ARM64 and x86-64 hosts, [applications](../../tools/qualification/unkernel/applications.py), 20 commits and rollback across restarts at each of 2, 8 and 16 vCPUs, 64 MiB RSS growth budget |
+| `linux-native-day` | 24 hours | Same checks on dedicated Linux runners labeled `cellule-unkernel-soak` and `ARM64` or `X64` |
 | `linux-coverage` | Workload dependent | Scale tests, managed worker recovery, dashboard leases and ARM64 image compatibility |
 | `linux-scale` | Workload dependent | Worker revocation, SMP forks, disk restore, large streams and gateway stress |
 | `linux-release-soak` | 2 hours | The release soak and memory samples alone |

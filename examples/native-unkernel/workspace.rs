@@ -15,6 +15,7 @@ use std::{ffi::OsString, io::Read, path::PathBuf, sync::Arc, time::Duration};
 
 struct Project {
     compute: Unkernel,
+    cpus: u32,
 }
 
 fn text(out: ExecOutput) -> Result<String> {
@@ -26,6 +27,73 @@ fn text(out: ExecOutput) -> Result<String> {
     Ok(String::from_utf8(out.stdout)?)
 }
 
+// Each call reopens a hibernated workspace. Compare the prior file contents
+// with the caller's sequence, independently of the stored generation number.
+impl Project {
+    async fn advance(&self, context: &Context, start: u32) -> Result<serde_json::Value> {
+        let began = cellule::asyncrt::instant();
+        let mut workspace = if start == 0 {
+            self.compute.create_workspace(context, "cycles").await?
+        } else {
+            self.compute.workspace(context, "cycles").await?
+        };
+        ensure!(
+            workspace.generation() == i64::from(start),
+            "stale workspace"
+        );
+        let next = start.checked_add(1).context("generation overflow")?;
+        let command = if start == 0 {
+            "test ! -e /tmp/current && cat /sys/devices/system/cpu/online && mv /tmp/next /tmp/current"
+        } else {
+            "cat /sys/devices/system/cpu/online /tmp/current && mv /tmp/next /tmp/current"
+        };
+        let job =
+            Job::new(["sh", "-ec", command]).file("/tmp/next", format!("{next}\n").into_bytes());
+        let result = workspace.run(context, job).await?;
+        let expected = if start == 0 {
+            String::new()
+        } else {
+            format!("{start}\n")
+        };
+        ensure!(
+            result.exit_code == 0
+                && result.stderr.is_empty()
+                && result.stdout == format!("0-{}\n{expected}", self.cpus - 1).as_bytes(),
+            "unexpected CPU topology or previous checkpoint contents"
+        );
+        ensure!(workspace.generation() == i64::from(next) && !workspace.resident());
+        let publication = workspace
+            .last_publication()
+            .context("missing checkpoint publication")?;
+        ensure!(publication.sealed_bytes > 0);
+        Ok(json!({
+            "generation": next,
+            "elapsed_us": began.elapsed().as_micros(),
+            "sealed_bytes": publication.sealed_bytes,
+            "capture_us": publication.pages.capture.as_micros(),
+            "publish_us": publication.publish.as_micros(),
+        }))
+    }
+
+    async fn rollback(&self, context: &Context, generation: u32) -> Result<serde_json::Value> {
+        let mut workspace = self.compute.workspace(context, "cycles").await?;
+        ensure!(workspace.generation() == i64::from(generation));
+        let fail = Job::new(["sh", "-ec", "echo discarded >/tmp/current; exit 23"]);
+        let result = workspace.run(context, fail).await?;
+        ensure!(result.exit_code == 23 && result.stderr.is_empty() && result.stdout.is_empty());
+        ensure!(workspace.last_publication().is_none() && !workspace.resident());
+        drop(workspace);
+        let mut reopened = self.compute.sandbox(context, "cycles").await?;
+        let marker = reopened.read_file("/tmp/current", 64).await?;
+        ensure!(
+            reopened.generation() == i64::from(generation)
+                && marker == format!("{generation}\n").as_bytes(),
+            "failed command changed the committed checkpoint"
+        );
+        Ok(json!(generation))
+    }
+}
+
 impl Cell for Project {
     fn invoke(self: Arc<Self>, context: Context, event: Invocation) -> HandlerFuture<Output> {
         Box::pin(async move {
@@ -35,6 +103,14 @@ impl Cell for Project {
             let compute = &self.compute;
             let read = Job::new(["cat", "/tmp/report"]);
             let report = match request.url.rsplit('/').nth(1) {
+                Some(path) if path.starts_with("advance-") => {
+                    self.advance(&context, path["advance-".len()..].parse()?)
+                        .await?
+                }
+                Some(path) if path.starts_with("rollback-") => {
+                    self.rollback(&context, path["rollback-".len()..].parse()?)
+                        .await?
+                }
                 Some("init") => {
                     let mut project = compute.create_workspace(&context, "project").await?;
                     let setup = Job::new(["cat", "/sys/devices/system/cpu/online"])
@@ -78,10 +154,11 @@ impl Cell for Project {
 
 #[allow(clippy::disallowed_methods)] // Read application settings and files before starting Cellule.
 pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
-    const USAGE: &str = "usage: native-unkernel workspace (init|verify) DATA_DIR KEY_FILE [CPUS]";
-    let init = match args.next().as_deref().and_then(|v| v.to_str()) {
-        Some("init") => true,
-        Some("verify") => false,
+    const USAGE: &str = "usage: native-unkernel workspace (init|verify) DATA_DIR KEY_FILE [CPUS]\n       native-unkernel workspace cycle DATA_DIR KEY_FILE CPUS START COUNT";
+    let action = match args.next().as_deref().and_then(|v| v.to_str()) {
+        Some("init") => "init",
+        Some("verify") => "verify",
+        Some("cycle") => "cycle",
         _ => anyhow::bail!(USAGE),
     };
     let directory = PathBuf::from(args.next().context(USAGE)?);
@@ -103,6 +180,25 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         })
         .transpose()?
         .unwrap_or(1);
+    let cycles = if action == "cycle" {
+        let mut number = || -> Result<u32> {
+            Ok(args
+                .next()
+                .context(USAGE)?
+                .to_str()
+                .context(USAGE)?
+                .parse()?)
+        };
+        let start = number()?;
+        let count = number()?;
+        ensure!(
+            (2..=16).contains(&cpus) && (1..=10000).contains(&count),
+            USAGE
+        );
+        Some(start..start.checked_add(count).context(USAGE)?)
+    } else {
+        None
+    };
     ensure!(args.next().is_none(), USAGE);
     let kernel = std::fs::read(if cpus > 1 {
         "tools/qualification/unkernel/smp.wasm"
@@ -127,13 +223,29 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         let host = Host::start(directory, 1, 20, move || {
             Arc::new(Project {
                 compute: compute.clone(),
+                cpus,
             })
         })
         .await?;
         // Host routes the final path segment to the cell. Each operation
         // gets a separate invocation with its own handler deadline.
         let outcome = async {
-            if init {
+            if let Some(range) = cycles {
+                let start = range.start;
+                let end = range.end;
+                let mut samples = Vec::new();
+                for previous in range {
+                    let sample = host
+                        .call(&format!("advance-{previous}/project"), "POST", Default::default())
+                        .await
+                        .with_context(|| format!("advancing generation {previous} on {cpus} vCPUs"))?;
+                    samples.push(sample);
+                }
+                let retained = host
+                    .call(&format!("rollback-{end}/project"), "POST", Default::default())
+                    .await?;
+                Ok(json!({"cpus":cpus, "start":start, "samples":samples, "after_rollback":retained}))
+            } else if action == "init" {
                 let mut setup = host
                     .call("init/project", "POST", Default::default())
                     .await?;
