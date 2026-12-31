@@ -432,6 +432,12 @@ pub(crate) struct ServiceHeartbeat {
     renew_at: u64,
 }
 
+#[derive(Default)]
+struct PublishAttempts {
+    individual_sent: bool,
+    writer: Option<service_batches::WriterRetry>,
+}
+
 impl ServiceHeartbeat {
     pub(crate) async fn maintain(mut self) -> anyhow::Result<()> {
         let io = self.catalog.inner.heartbeat_io.clone();
@@ -465,7 +471,7 @@ impl ServiceHeartbeat {
         let bytes = encode(KIND, &self.body, MAX_BYTES)?;
         // Retain the same body and predecessor token across ambiguous writes.
         // The read-back must prove this sequence, even after a successful PUT.
-        let mut reconcile = None;
+        let mut attempts = PublishAttempts::default();
         let (receipt, deadline) = asyncrt::timeout_at(self.deadline, async {
             loop {
                 let start = sample();
@@ -482,7 +488,7 @@ impl ServiceHeartbeat {
                 };
                 match self
                     .catalog
-                    .run(turn, self.attempt(&bytes, &mut reconcile, reserved.take()))
+                    .run(turn, self.attempt(&bytes, &mut attempts, reserved.take()))
                     .await
                 {
                     Ok(r) => {
@@ -529,7 +535,7 @@ impl ServiceHeartbeat {
     async fn attempt(
         &self,
         bytes: &[u8],
-        reconcile: &mut Option<usize>,
+        attempts: &mut PublishAttempts,
         reserved: Option<SemaphorePermit<'_>>,
     ) -> Result<Receipt> {
         let catalog = &self.catalog;
@@ -540,7 +546,7 @@ impl ServiceHeartbeat {
                     self.token.as_deref(),
                     key,
                     self.deadline,
-                    reconcile,
+                    &mut attempts.writer,
                     self.share_confirmations,
                 )
                 .await;
@@ -560,7 +566,7 @@ impl ServiceHeartbeat {
         // A cancelled PUT or failed read-back can hide a committed sequence.
         // Reconcile before spending another conditional write. Recheck current
         // authority even when we already have the exact receipt.
-        let recovered = if reconcile.is_some() {
+        let recovered = if attempts.individual_sent {
             WriteSlots::timed(&queue.peak_confirm, self.confirm()).await?
         } else {
             None
@@ -579,7 +585,7 @@ impl ServiceHeartbeat {
         if let Some(receipt) = recovered {
             return Ok(receipt);
         }
-        *reconcile = Some(0);
+        attempts.individual_sent = true;
         let put = WriteSlots::timed(
             &queue.peak_put,
             catalog.inner.bucket.put_cas(

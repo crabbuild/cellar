@@ -191,7 +191,7 @@ Require exact read-back after a lost response. A missed deadline stops the liste
 - Enable S3 versioning and retain history through validity and retries. Configure the [writer](../../../crates/cellule/durability/raft/fleet_catalog/service_batches/mod.rs)
   with `with_service_heartbeat_batches(policy, epoch)` and run `serve_heartbeat_batches`. Fence replacements with a higher epoch.
 - Provision separate [mTLS credentials](../../../crates/cellule/durability/raft/discovery/heartbeat.rs). Call `with_remote_heartbeat_batches(policy, route)` before opening journals.
-  Pin routes with `at_epoch` and chain `with_standby` by increasing epoch. Only verified receipts renew availability.
+  Pin `at_epoch` routes with `with_standby` in increasing order. Retries can skip unavailable writers. Only verified receipts renew availability.
 - Inspect `heartbeat_routing(shard)`. Call `append_heartbeat_standby` with the current policy and tail pin.
   Persist and distribute the chain to every publisher. Reprovision after eight writers.
   `hold_heartbeat_failover(shard, true)` blocks new local promotions. Dispatched requests may finish.

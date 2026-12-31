@@ -445,6 +445,119 @@ async fn confirm_handoff(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires explicit owned versioned RustFS endpoint, bucket and isolated prefix"]
+async fn rustfs_heartbeat_renews_through_two_unavailable_writers() -> Result<()> {
+    let store = fault::Store::around(rustfs::outage_store("service-heartbeat-chain", false)?);
+    let f = Fixture::with_store(store).await?;
+    let (request, registration) = reserve(&f).await?;
+    let node = registration.reservation.spec.node;
+    let shard = FleetCatalog::heartbeat_shard_for(node);
+    let mut roots = CertificateParams::new(Vec::<String>::new())?;
+    roots.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca = CertifiedIssuer::self_signed(roots, KeyPair::generate()?)?;
+    let client = writer_credentials(&ca)?;
+    let primary = TcpListener::bind("127.0.0.1:0").await?;
+    let first = writer_credentials(&ca)?;
+    // Reserve an address without listening, even while other tests run.
+    let unavailable = tokio::net::TcpSocket::new_v4()?;
+    unavailable.bind(([127, 0, 0, 1], 0).into())?;
+    let last = TcpListener::bind("127.0.0.1:0").await?;
+    let third = writer_credentials(&ca)?;
+    let route = |addr, tls: &FleetHeartbeatCredentials, epoch| {
+        FleetHeartbeatRoute::new(addr, "localhost".into(), tls.fingerprint(), client.clone())?
+            .at_epoch(epoch)
+    };
+    let epoch = NonZeroU64::new(3).unwrap();
+    let chain = route(primary.local_addr()?, &first, NonZeroU64::MIN)?
+        .with_standby(route(
+            unavailable.local_addr()?,
+            &writer_credentials(&ca)?,
+            NonZeroU64::new(2).unwrap(),
+        )?)?
+        .with_standby(route(last.local_addr()?, &third, epoch)?)?;
+    let writer = batch_writer(&f).await?;
+    let (publisher, successor) = f
+        .domain
+        .run(async {
+            Ok::<_, anyhow::Error>((
+                f.catalog
+                    .with_remote_heartbeat_batches(NonZeroU64::MIN, chain)?,
+                f.catalog
+                    .with_service_heartbeat_batches(NonZeroU64::MIN, epoch)?,
+            ))
+        })
+        .await??;
+    let (stop, stopped) = watch::channel(false);
+    let server = f.domain.spawn(async move {
+        writer
+            .serve_heartbeat_batches(primary, first, stopped)
+            .await
+    })?;
+    let (finish, finished) = watch::channel(false);
+    let gate = Arc::new(fault::RegistryGate::default());
+    gate.armed.store(true, Ordering::Release);
+    let blocked = gate.clone();
+    let store = f.store.clone();
+    let fallback = f.domain.spawn(async move {
+        fault::gate_store_read(
+            &store,
+            shard_suffix(node),
+            blocked,
+            successor.serve_heartbeat_batches(last, third, finished),
+        )
+        .await
+    })?;
+    let live = serve_registration(&f, &publisher, request, registration, TIMEOUT, true).await?;
+    let boot = f
+        .catalog
+        .resolve_service(node, TIMEOUT)
+        .await?
+        .context("first boot")?
+        .boot;
+    verify_assignment(&live, boot).await?;
+    stop.send_replace(true);
+    server.await??;
+    // The third writer has received the signed renewal but cannot have
+    // written it. Failed RPCs alone must not advance the shared route.
+    // A shard's first scheduled renewal alone can take up to 7.5 seconds.
+    f.domain
+        .run(asyncrt::timeout(
+            Duration::from_secs(12),
+            gate.entered.notified(),
+        ))
+        .await??;
+    ensure!(publisher.heartbeat_routing(shard)?.writer_epoch == Some(NonZeroU64::MIN));
+    gate.resume.notify_one();
+    wait(&f, || {
+        Ok(publisher.heartbeat_routing(shard)?.writer_epoch == Some(epoch))
+    })
+    .await?;
+    let status = f
+        .catalog
+        .service_status(node, TIMEOUT)
+        .await?
+        .context("renewed boot")?;
+    ensure!(status.endpoint.boot == boot);
+    ensure!(matches!(status.availability, Availability::Live { sequence, .. } if sequence > 1));
+    ensure!(
+        f.catalog
+            .heartbeat_shard(node, TIMEOUT)
+            .await?
+            .context("renewed shard")?
+            .writer_epoch
+            == epoch
+    );
+    verify_assignment(&live, boot).await?;
+    live.stop.send_replace(true);
+    live.task.await??;
+    finish.send_replace(true);
+    fallback.await??;
+    ensure!(f.catalog.service_status(node, TIMEOUT).await?.is_none());
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires explicit owned versioned RustFS endpoint, bucket and isolated prefix"]
 async fn rustfs_foreground_heartbeat_handoff_checks_remote_epoch_and_offline_rollback() -> Result<()>
 {
     let store = fault::Store::around(rustfs::outage_store("service-heartbeat-handoff", false)?);

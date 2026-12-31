@@ -207,6 +207,71 @@ fn pending(n: u8, deadline: u64) -> (Pending, oneshot::Receiver<Result<Receipt>>
 }
 
 #[test]
+fn standby_attempts_respect_holds_and_concurrent_promotions() {
+    let lane = Lane::default();
+    assert_eq!(lane.standby(None, 0, 3), None);
+    let retry = Some(WriterRetry { active: 0, next: 2 });
+    assert_eq!(lane.standby(retry, 0, 2), Some(1));
+    assert_eq!(lane.standby(retry, 0, 3), Some(2));
+    assert_eq!(lane.active.load(Ordering::Acquire), 0);
+    lane.held.store(true, Ordering::Release);
+    assert_eq!(lane.standby(retry, 0, 3), None);
+    lane.held.store(false, Ordering::Release);
+    lane.active.store(1, Ordering::Release);
+    assert_eq!(lane.standby(retry, 0, 3), None);
+    assert_eq!(lane.standby(retry, 1, 3), None);
+    let newer = Some(WriterRetry { active: 1, next: 2 });
+    assert_eq!(lane.standby(newer, 1, 2), None);
+    assert_eq!(lane.standby(newer, 1, 3), Some(2));
+}
+
+#[test]
+fn writer_timeout_is_retryable_only_for_valid_heartbeat_windows() {
+    let (mut request, _rx) = pending(1, 10);
+    request.check_admission(9).unwrap();
+    assert!(matches!(
+        request.check_admission(10),
+        Err(FleetCatalogError::Unconfirmed)
+    ));
+    request.pulse.op.body.issued = 0;
+    for now in [9, 10] {
+        assert!(matches!(
+            request.check_admission(now),
+            Err(FleetCatalogError::Conflict)
+        ));
+    }
+}
+
+#[test]
+fn duplicate_submissions_reconcile_without_admitting_two_rows() {
+    let (original, mut live) = pending(1, 10);
+    let (retry, mut ambiguous) = pending(1, 20);
+    let (mut distinct, mut refused) = pending(1, 20);
+    distinct.pulse.op.body.issued += 1;
+    let (neighbor, _other) = pending(2, 10);
+    let mut checked = Vec::new();
+    for p in [original, retry, distinct, neighbor] {
+        p.stage(&mut checked);
+    }
+    assert!(matches!(
+        ambiguous.try_recv(),
+        Ok(Err(FleetCatalogError::Unconfirmed))
+    ));
+    assert!(matches!(
+        refused.try_recv(),
+        Ok(Err(FleetCatalogError::Conflict))
+    ));
+    let (result, _, admitted) = prepare_batch(&batch(), checked, || 9).unwrap().unwrap();
+    assert_eq!(result.rows.len(), 2);
+    assert_eq!(admitted.len(), 2);
+    assert_eq!(admitted[0].deadline, 10);
+    assert!(matches!(
+        live.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+}
+
+#[test]
 fn completed_or_abandoned_turn_cannot_flush_the_next_cohort() {
     let lane = Lane::default();
     let _guard = lane.flush.try_lock().unwrap();

@@ -341,6 +341,37 @@ struct Pending {
     reply: oneshot::Sender<Result<Receipt>>,
 }
 
+impl Pending {
+    fn check_admission(&self, now: u64) -> Result<()> {
+        if !self.pulse.op.body.window().valid() {
+            return Err(FleetCatalogError::Conflict);
+        }
+        // Queueing and authority reads consume this writer turn, not the
+        // publisher's independent right to reconcile the original operation.
+        if now >= self.deadline {
+            return Err(FleetCatalogError::Unconfirmed);
+        }
+        Ok(())
+    }
+
+    fn stage(self, checked: &mut Vec<Self>) {
+        // Both submissions passed signature and predecessor verification.
+        // Compare the canonical operation, excluding per-RPC deadlines.
+        // Only the original can write. A retry must read back its own proof.
+        let node = self.pulse.op.body.node;
+        if let Some(first) = checked.iter().find(|p| p.pulse.op.body.node == node) {
+            let error = if first.pulse.op == self.pulse.op && first.grant == self.grant {
+                FleetCatalogError::Unconfirmed
+            } else {
+                FleetCatalogError::Conflict
+            };
+            let _ = self.reply.send(Err(error));
+        } else {
+            checked.push(self);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Lane {
     active: AtomicUsize,
@@ -349,12 +380,38 @@ struct Lane {
     flush: Mutex<()>,
 }
 
+// Private to one signed publication. An attempted route is never evidence
+// that this shard has changed writers.
+#[derive(Clone, Copy)]
+pub(super) struct WriterRetry {
+    active: usize,
+    next: usize,
+}
+
 enum FlushTurn {
     Finished(Result<Receipt>),
     Dispatch(Vec<Pending>),
 }
 
 impl Lane {
+    fn standby(&self, retry: Option<WriterRetry>, active: usize, count: usize) -> Option<usize> {
+        let retry = retry?;
+        if retry.active != active
+            || self.active.load(Ordering::Acquire) != active
+            || self.held.load(Ordering::Acquire)
+            || active + 1 >= count
+        {
+            return None;
+        }
+        // After exhausting the chain, recheck the primary before starting
+        // again. A newly appended route can be tried without wrapping.
+        Some(if retry.next < count {
+            retry.next
+        } else {
+            active + 1
+        })
+    }
+
     // Called under the flush lock. A previous dispatcher may have resolved
     // our receipt between polling the receiver and acquiring the lock. Its
     // waiters must not drain a later cohort before its collection window.
@@ -851,7 +908,7 @@ impl FleetCatalog {
         previous: Option<&str>,
         key: &SigningKey,
         deadline: u64,
-        primary_unconfirmed: &mut Option<usize>,
+        retry: &mut Option<WriterRetry>,
         share_confirmations: bool,
     ) -> Result<Receipt> {
         let node = NodeId::new(body.node).map_err(|_| FleetCatalogError::Conflict)?;
@@ -869,31 +926,41 @@ impl FleetCatalog {
             let active_index = lane.active.load(Ordering::Acquire);
             // Append-only configuration. Never hold an operator lock over I/O.
             let routes = route.read().clone();
-            let mut candidates = routes.candidates().skip(active_index);
-            let active = candidates.next().ok_or(FleetCatalogError::Conflict)?;
-            let fallback = candidates.next();
-            let retry = *primary_unconfirmed == Some(active_index) && fallback.is_some();
+            let count = routes.candidates().count();
+            let candidate = |index| {
+                routes
+                    .candidates()
+                    .nth(index)
+                    .ok_or(FleetCatalogError::Conflict)
+            };
+            let active = candidate(active_index)?;
+            let standby = lane.standby(*retry, active_index, count);
             let request =
                 |r: &FleetHeartbeatRoute| encode(SUBMISSION, &(grant, &pulse, r.writer().1), FRAME);
-            let budget = if retry { 650 } else { 2100 };
+            // Require a second failed primary RPC after a missing receipt.
+            // Once the first standby also fails, spend subsequent turns on
+            // later pins, one at a time, within the same absolute deadline.
+            let (mut attempted, budget) = match standby {
+                Some(i) if i > active_index + 1 => (i, 1100),
+                Some(_) => (active_index, 650),
+                None => (active_index, 2100),
+            };
+            let first = candidate(attempted)?;
             let mut response = asyncrt::timeout(
                 Duration::from_millis(budget),
-                active.submit(&request(active)?),
+                first.submit(&request(first)?),
             )
             .await;
-            let mut switched = false;
-            // A second failed RPC to the same primary is required after a
-            // missing receipt. A concurrent promotion resets this evidence.
-            if let Some(next) = fallback.filter(|_| retry) {
+            if let Some(i) = standby.filter(|_| attempted == active_index) {
                 if !matches!(response, Ok(Ok(true)))
-                    && lane.active.load(Ordering::Acquire) == active_index
-                    && !lane.held.load(Ordering::Acquire)
+                    && lane.standby(*retry, active_index, count) == Some(i)
                     && asyncrt::mono_ms() < deadline
                 {
+                    let next = candidate(i)?;
+                    attempted = i;
                     response =
                         asyncrt::timeout(Duration::from_millis(1100), next.submit(&request(next)?))
                             .await;
-                    switched = matches!(response, Ok(Ok(true)));
                 }
             }
             use service_availability::ReadPurpose;
@@ -926,22 +993,32 @@ impl FleetCatalog {
                     {
                         if i > active_index {
                             lane.active.fetch_max(i, Ordering::AcqRel);
-                            *primary_unconfirmed = None;
+                            *retry = None;
                             return Err(FleetCatalogError::Unconfirmed);
                         }
                     }
                 }
             }
             let Some(proof) = receipt.filter(|r| r.body == *body) else {
-                if fallback.is_some() && !retry && !lane.held.load(Ordering::Acquire) {
-                    *primary_unconfirmed = Some(active_index);
+                if lane.active.load(Ordering::Acquire) != active_index {
+                    *retry = None;
                     return Err(FleetCatalogError::Unconfirmed);
                 }
-                return Err(if matches!(response, Ok(Ok(false))) {
-                    FleetCatalogError::Conflict
+                if active_index + 1 < count && !lane.held.load(Ordering::Acquire) {
+                    *retry = Some(WriterRetry {
+                        active: active_index,
+                        next: attempted + 1,
+                    });
+                    if attempted + 1 < count {
+                        return Err(FleetCatalogError::Unconfirmed);
+                    }
                 } else {
-                    FleetCatalogError::Unconfirmed
-                });
+                    *retry = None;
+                }
+                if !matches!(response, Ok(Ok(false))) {
+                    return Err(FleetCatalogError::Unconfirmed);
+                }
+                return Err(FleetCatalogError::Conflict);
             };
             if proof.token != hex::encode(pulse.op.id()?) {
                 return Err(FleetCatalogError::Conflict);
@@ -957,8 +1034,8 @@ impl FleetCatalog {
                     return Err(FleetCatalogError::Conflict);
                 }
                 lane.active.fetch_max(index, Ordering::AcqRel);
-            } else if switched {
-                lane.active.fetch_max(active_index + 1, Ordering::AcqRel);
+            } else if attempted != active_index && matches!(response, Ok(Ok(true))) {
+                lane.active.fetch_max(attempted, Ordering::AcqRel);
             }
             return Ok(proof);
         }
@@ -1067,9 +1144,7 @@ impl FleetCatalog {
             None => None,
         };
         let now = sample();
-        if !op.body.window().valid() || now.mono >= pending.deadline {
-            return Err(FleetCatalogError::Conflict);
-        }
+        pending.check_admission(now.mono)?;
         if let Some(r) = previous {
             if r.token == hex::encode(op.id()?) {
                 return Ok(Some(r));
@@ -1167,17 +1242,13 @@ impl FleetCatalog {
         };
         let cut = self.inner.current().await?;
         let mut checked = Vec::new();
-        let mut seen = BTreeSet::new();
         let mut origin = None;
         for p in pending {
             match self
                 .check_pulse(&cut, current.as_ref(), &mut origin, &p)
                 .await
             {
-                Ok(None) if seen.insert(p.pulse.op.body.node) => checked.push(p),
-                Ok(None) => {
-                    let _ = p.reply.send(Err(FleetCatalogError::Conflict));
-                }
+                Ok(None) => p.stage(&mut checked),
                 Ok(Some(r)) => {
                     let _ = p.reply.send(Ok(r));
                 }

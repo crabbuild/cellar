@@ -157,6 +157,8 @@ class SqlCampaignTests(unittest.TestCase):
             record = json.loads((output / "record.json").read_text())
             if suite == "foca-availability":
                 self.assertTrue(probe.call_args.kwargs["versioned"])
+                self.assertIn("service_registration::application::rustfs_heartbeat_renews_through_two_unavailable_writers",
+                              cases)
                 self.assertIn("service_registration::application::rustfs_heartbeat_cutover_and_rollback_fence_delayed_writers",
                               cases)
                 self.assertIn("service_registration::application::rustfs_foreground_heartbeat_handoff_checks_remote_epoch_and_offline_rollback",
