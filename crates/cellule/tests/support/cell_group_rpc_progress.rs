@@ -397,12 +397,6 @@ async fn run_mode_with_workers(
                 Ok::<_, anyhow::Error>(())
             })
             .await??;
-            let source_history = CellHistory {
-                cluster: group.cluster,
-                namespace: group.namespace,
-                cell: CellId::new("Counter:progress-0")?,
-                incarnation: IncarnationId::new([185; 16])?,
-            };
             let mut hash = Sha256::new();
             for id in [
                 group.cluster.bytes(),
@@ -413,15 +407,23 @@ async fn run_mode_with_workers(
                 hash.update(id);
             }
             let group_hash: [u8; 32] = hash.finalize().into();
-            let source_hash =
-                cellule::raft::verification::cell_groups::cell_image_history_digest(
-                    &source_history,
-                );
-            ensure!(
-                workers == 1 || u64::from_le_bytes(group_hash[..8].try_into()?) % workers as u64
-                    != u64::from_le_bytes(source_hash[..8].try_into()?) % workers as u64,
-                "physical gate must not occupy source worker"
-            );
+            let group_worker = u64::from_le_bytes(group_hash[..8].try_into()?) % workers as u64;
+            // The physical gate blocks the group's worker, so the source cell
+            // must use another one. Its name decides that, so search for one.
+            let source_history = (0..64)
+                .map(|n| CellHistory {
+                    cluster: group.cluster,
+                    namespace: group.namespace,
+                    cell: CellId::new(format!("Counter:progress-{n}")).unwrap(),
+                    incarnation: IncarnationId::new([185; 16]).unwrap(),
+                })
+                .find(|history| {
+                    let hash = cellule::raft::verification::cell_groups::cell_image_history_digest(history);
+                    workers == 1
+                        || u64::from_le_bytes(hash[..8].try_into().unwrap()) % workers as u64
+                            != group_worker
+                })
+                .context("source worker")?;
             let source = cluster.hosts[0].cell(source_history.clone())?;
             // Its command must also avoid the physically blocked source worker.
             let other_history = (0..64)
