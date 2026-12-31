@@ -5,7 +5,7 @@
 use super::observation::{Feed, Renewal};
 use super::{
     codec::Wire,
-    exchange::{suspicion_notice, Capture, Expected},
+    exchange::{protocol_packets, suspicion_notice, Capture, Expected},
     hints::{Hint, Hints},
     seeds::{MissingRetry, ResumeSeeds, Round},
     *,
@@ -723,7 +723,7 @@ impl Service {
             let mut notice = None;
             while let Some((delay, event)) = rt.to_schedule() {
                 anyhow::ensure!(timers.len() < MAX_TIMERS, Renewal::TimerCapacity);
-                if large && !shedding && notice.is_none() {
+                if (large || started_large) && !shedding && notice.is_none() {
                     notice = suspicion_notice(&mut owner, &roster, &event)?;
                 }
                 timers.push(Reverse((
@@ -749,16 +749,11 @@ impl Service {
             // Drain protocol traffic before the seed fanout. A delayed
             // announcement must not starve a probe and trigger a spurious
             // Defunct transition followed by a catalog generation write.
-            let regular = std::iter::from_fn(|| rt.to_send()).map(|packet| (packet, false, false));
-            // Keep the original suspicion timer and prioritize normal probes.
-            // A notice uses the same optional slots and byte reserve as gossip.
-            let notice = notice.into_iter().map(|packet| (packet, false, false));
+            let regular = protocol_packets(&mut rt, notice).map(|packet| (packet, false, false));
             let seed_dials =
                 std::iter::from_fn(|| announcements.to_send()).map(|packet| (packet, true, false));
             let extra = std::iter::from_fn(|| samples.to_send()).map(|packet| (packet, true, true));
-            for ((target, packet), announcement, sample) in
-                regular.chain(notice).chain(seed_dials).chain(extra)
-            {
+            for ((target, packet), announcement, sample) in regular.chain(seed_dials).chain(extra) {
                 let bytes = packet.len() as u64 + 66;
                 let optional = sample || super::codec::is_dissemination(&packet);
                 let (capacity, reserve) =
@@ -908,6 +903,12 @@ impl Service {
                 continue;
             }
             let Source::Request(receipt, deadline) = source else {
+                #[cfg(test)]
+                if matches!(header.message, foca::Message::Ack(_))
+                    && self.monitor.drop_loopback_ack()
+                {
+                    continue;
+                }
                 // Receiving a reply over our own dial cannot prove that
                 // another node reached our listener for trust rollout.
                 if let Err(error) = owner.handle_data(&packet, &mut rt) {

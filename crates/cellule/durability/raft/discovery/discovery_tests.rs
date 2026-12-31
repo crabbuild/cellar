@@ -613,6 +613,14 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
         domain.shutdown().await;
         return result;
     }
+    // Size the failure detector for a staged launch. Reservations must
+    // neither add a dial target nor provide an indirect probe relay.
+    let mut pending = catalog.read(timeout).await?;
+    for n in 40_000..40_065 {
+        service_owner_tests::reserve(&catalog, &mut pending, n).await?;
+    }
+    let trust = auth.trust_snapshot(timeout).await?;
+    assert!(service::large_at_start(false, &trust));
     let signer = keys.pop().unwrap();
     let b = owners.pop().unwrap();
     let a = owners.pop().unwrap();
@@ -748,6 +756,7 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
     let (tx, rx) = watch::channel((0, trust.clone()));
     let (remote, updates) = watch::channel((0, trust.clone()));
     let monitor = b.monitor.clone();
+    a.monitor.lose_next_loopback_ack();
     let clock = domain.services().domain_token().unwrap();
     monitor.attach(b.local, clock.clone(), updates.clone());
     // A controller cannot lend its clock to an observer to make an invalid
@@ -879,10 +888,13 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
                         tx.send_replace((now, cut.clone()));
                         remote.send_replace((now, cut.clone()));
                         let replies = [a.monitor.loopback_probe_replies(), monitor.loopback_probe_replies()];
-                        if replies.iter().all(|n| *n > 0) {
+                        // Losing A's first authenticated Ack must activate the
+                        // direct receipt even before 65 peers have published.
+                        let refutations = a.monitor.loopback_suspicion_replies().unwrap_or(0);
+                        if replies.iter().all(|n| *n > 0) && refutations > 0 {
                             let observed = attempts() - baseline;
                             assert_eq!(observed, polls * per_poll, "unexpected store traffic during gossip");
-                            eprintln!("verified direct probe replies {replies:?}, {polls} independent polls, {observed} store attempts");
+                            eprintln!("verified direct probe replies {replies:?}, {refutations} suspicion replies, {polls} independent polls, {observed} store attempts");
                             break now;
                         }
                         crate::asyncrt::sleep(Duration::from_millis(200)).await;
@@ -2256,7 +2268,7 @@ fn failed_probe_notifies_only_the_exact_suspect_and_preserves_the_down_timer() {
     let (_, start) = rt.to_schedule().unwrap();
     assert!(matches!(start, Timer::ProbeRandomMember(_)));
     observer.handle_timer(start, &mut rt).unwrap();
-    let (suspect, _) = rt.to_send().unwrap();
+    let (suspect, ping) = rt.to_send().unwrap();
     let (_, indirect) = rt.to_schedule().unwrap();
     assert!(matches!(indirect, Timer::SendIndirectProbe { .. }));
     assert!(exchange::suspicion_notice(&mut observer, &peers, &indirect)
@@ -2305,6 +2317,22 @@ fn failed_probe_notifies_only_the_exact_suspect_and_preserves_the_down_timer() {
     let mut capture = exchange::Capture::new(&mut responses, &peers, &header, body);
     subject.handle_data(&packet, &mut capture).unwrap();
     let answer = capture.finish().unwrap().unwrap();
+    // A coincident periodic tick cannot consume the last optional slot
+    // ahead of the notice. Keep the direct ping and both gossip packets.
+    let mut tick = AccumulatingRuntime::new();
+    foca::Runtime::send_to(&mut tick, suspect, &ping);
+    foca::Runtime::send_to(&mut tick, peer(2), &answer);
+    foca::Runtime::send_to(&mut tick, peer(3), &answer);
+    let sent: Vec<_> = exchange::protocol_packets(&mut tick, Some((dst, packet.clone()))).collect();
+    assert_eq!(
+        sent,
+        [
+            (suspect, ping),
+            (dst, packet.clone()),
+            (peer(2), answer.clone()),
+            (peer(3), answer.clone()),
+        ]
+    );
     let mut payload = answer.as_ref();
     let reply = Wire(&peers).decode_header(&mut payload).unwrap();
     assert_eq!(payload, &[0, 0]);

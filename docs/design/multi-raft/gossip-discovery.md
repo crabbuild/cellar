@@ -160,7 +160,7 @@ Check the destination name, boot's catalog leaf pin and incoming source under cu
 - Send cluster, fleet and catalog IDs, a two-byte length and a bounded packet.
   Receipt 1 ends the exchange. Receipt 2 adds a two-byte length and one bounded
   response. Require clean TLS shutdown. Verify both identities and match the original request.
-- Above 64 peers, unless shedding load, one failed probe can send its subject a single suspect record within the gossip budget.
+- With large-partition probe timing, unless shedding load, one failed probe can send its subject a single suspect record within the gossip budget.
   Only Foca's newer incarnation for that boot can return in a payload-free gossip reply. Suspicion timers and Raft authority stay unchanged.
 - Supply a bounded [Codec](https://docs.rs/foca/2.0.0/foca/trait.Codec.html)
   for headers and members. Validate indirect targets and forwarded identities

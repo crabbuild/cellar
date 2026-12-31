@@ -10,6 +10,26 @@ use foca::{
 };
 use std::time::Duration;
 
+// Keep probes ahead of optional fanout. If a periodic gossip tick coincides
+// with the failed probe, give the subject the first *optional* slot. Carry
+// one displaced packet through the iterator without allocating another queue.
+pub(super) fn protocol_packets(
+    runtime: &mut AccumulatingRuntime<Peer>,
+    mut notice: Option<(Peer, Bytes)>,
+) -> impl Iterator<Item = (Peer, Bytes)> + '_ {
+    std::iter::from_fn(move || {
+        let Some(mut packet) = runtime.to_send() else {
+            return notice.take();
+        };
+        if let Some(first) = &mut notice {
+            if super::codec::is_dissemination(&packet.1) {
+                std::mem::swap(first, &mut packet);
+            }
+        }
+        Some(packet)
+    })
+}
+
 // Foca can distribute a suspicion without the subject ever receiving it.
 // Copy just the local failed probe's current suspect record to that peer.
 // A relay, an old timer or an already refuted suspicion cannot select a dial.
