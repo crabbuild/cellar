@@ -195,6 +195,10 @@ struct State {
     feed_replies: u64,
     #[cfg(test)]
     probe_replies: u64,
+    #[cfg(test)]
+    drop_ack: bool,
+    #[cfg(test)]
+    suspicion_replies: u64,
     backoff_reason: Option<&'static str>,
     renewals: u64,
     automatic_renewals: u64,
@@ -535,6 +539,27 @@ impl Monitor {
             let mut s = self.0.lock();
             s.probe_replies = s.probe_replies.saturating_add(1);
         }
+        #[cfg(test)]
+        if matches!(message, foca::Message::Gossip) {
+            let mut s = self.0.lock();
+            s.suspicion_replies = s.suspicion_replies.saturating_add(1);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn lose_next_loopback_ack(&self) {
+        self.0.lock().drop_ack = true;
+    }
+
+    #[cfg(test)]
+    pub(super) fn drop_loopback_ack(&self) -> bool {
+        std::mem::take(&mut self.0.lock().drop_ack)
+    }
+
+    #[cfg(test)]
+    pub(super) fn loopback_suspicion_replies(&self) -> Option<u64> {
+        let s = self.0.lock();
+        (!s.drop_ack).then_some(s.suspicion_replies)
     }
 
     #[cfg(test)]

@@ -121,6 +121,7 @@ fn reject_unknown_indirect_targets_stale_members_and_truncated_packets() {
         (Message::Broadcast, true),
         (Message::TurnUndead, false),
     ] {
+        let terminal = message == Message::TurnUndead;
         let mut bytes = Vec::new();
         wire.encode_header(
             &Header {
@@ -131,6 +132,7 @@ fn reject_unknown_indirect_targets_stale_members_and_truncated_packets() {
         )
         .unwrap();
         assert_eq!(codec::is_dissemination(&bytes), optional);
+        assert_eq!(codec::is_turn_undead(&bytes), terminal);
     }
     for len in 0..packet.len() {
         assert!(wire.decode_header(&packet[..len]).is_err());
@@ -613,6 +615,14 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
         domain.shutdown().await;
         return result;
     }
+    // Size the failure detector for a staged launch. Reservations must
+    // neither add a dial target nor provide an indirect probe relay.
+    let mut pending = catalog.read(timeout).await?;
+    for n in 40_000..40_065 {
+        service_owner_tests::reserve(&catalog, &mut pending, n).await?;
+    }
+    let trust = auth.trust_snapshot(timeout).await?;
+    assert!(service::large_at_start(false, &trust));
     let signer = keys.pop().unwrap();
     let b = owners.pop().unwrap();
     let a = owners.pop().unwrap();
@@ -748,6 +758,7 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
     let (tx, rx) = watch::channel((0, trust.clone()));
     let (remote, updates) = watch::channel((0, trust.clone()));
     let monitor = b.monitor.clone();
+    a.monitor.lose_next_loopback_ack();
     let clock = domain.services().domain_token().unwrap();
     monitor.attach(b.local, clock.clone(), updates.clone());
     // A controller cannot lend its clock to an observer to make an invalid
@@ -879,10 +890,13 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
                         tx.send_replace((now, cut.clone()));
                         remote.send_replace((now, cut.clone()));
                         let replies = [a.monitor.loopback_probe_replies(), monitor.loopback_probe_replies()];
-                        if replies.iter().all(|n| *n > 0) {
+                        // Losing A's first authenticated Ack must activate the
+                        // direct receipt even before 65 peers have published.
+                        let refutations = a.monitor.loopback_suspicion_replies().unwrap_or(0);
+                        if replies.iter().all(|n| *n > 0) && refutations > 0 {
                             let observed = attempts() - baseline;
                             assert_eq!(observed, polls * per_poll, "unexpected store traffic during gossip");
-                            eprintln!("verified direct probe replies {replies:?}, {polls} independent polls, {observed} store attempts");
+                            eprintln!("verified direct probe replies {replies:?}, {refutations} suspicion replies, {polls} independent polls, {observed} store attempts");
                             break now;
                         }
                         crate::asyncrt::sleep(Duration::from_millis(200)).await;
@@ -2242,6 +2256,186 @@ fn automatic_writers_keep_distinct_slots_across_a_shared_outage() {
 }
 
 #[test]
+fn failed_probe_notifies_only_the_exact_suspect_and_preserves_the_down_timer() {
+    use foca::Timer;
+
+    let peers = roster(5);
+    let pending = Pending::default();
+    let mut observer = instance(peer(1), &peers, &pending);
+    let mut rt = AccumulatingRuntime::new();
+    observer
+        .apply_many((2..=5).map(|n| Member::alive(peer(n))), false, &mut rt)
+        .unwrap();
+    // Drop the direct ping and all three indirect attempts.
+    let (_, start) = rt.to_schedule().unwrap();
+    assert!(matches!(start, Timer::ProbeRandomMember(_)));
+    observer.handle_timer(start, &mut rt).unwrap();
+    let (suspect, ping) = rt.to_send().unwrap();
+    let (_, indirect) = rt.to_schedule().unwrap();
+    assert!(matches!(indirect, Timer::SendIndirectProbe { .. }));
+    assert!(exchange::suspicion_notice(&mut observer, &peers, &indirect)
+        .unwrap()
+        .is_none());
+    observer.handle_timer(indirect, &mut rt).unwrap();
+    assert_eq!(std::iter::from_fn(|| rt.to_send()).count(), 3);
+    let (_, next) = rt.to_schedule().unwrap();
+    observer.handle_timer(next, &mut rt).unwrap();
+    let (delay, down) = rt.to_schedule().unwrap();
+    assert_eq!(delay, Duration::from_secs(5));
+    assert!(matches!(&down, Timer::ChangeSuspectToDown { member_id, .. } if *member_id == suspect));
+    let mut changed = peers.clone();
+    changed.get_mut(&suspect.node).unwrap().generation = NonZeroU64::new(2).unwrap();
+    assert!(exchange::suspicion_notice(&mut observer, &changed, &down)
+        .unwrap()
+        .is_none());
+    let (dst, packet) = exchange::suspicion_notice(&mut observer, &peers, &down)
+        .unwrap()
+        .unwrap();
+    assert_eq!(dst, suspect);
+    assert!(codec::is_dissemination(&packet));
+    let mut body = packet.as_ref();
+    let header = Wire(&peers).decode_header(&mut body).unwrap();
+    assert_eq!(header.message, Message::Gossip);
+    assert_eq!(header.dst, suspect);
+    let expected = exchange::Expected::for_request(&peers, &header, body).unwrap();
+    for (id, state) in [
+        (peer(1), State::Suspect),
+        (suspect, State::Alive),
+        (suspect, State::Down),
+    ] {
+        let mut other = vec![0, 1];
+        Wire(&peers)
+            .encode_member(&Member::new(id, 0, state), &mut other)
+            .unwrap();
+        assert!(exchange::Expected::for_request(&peers, &header, &other).is_none());
+    }
+    let mut trailing = body.to_vec();
+    trailing.push(1);
+    for other in [&[0, 0][..], &body[..body.len() - 1], &trailing] {
+        assert!(exchange::Expected::for_request(&peers, &header, other).is_none());
+    }
+    let mut subject = instance(suspect, &peers, &pending);
+    let mut responses = AccumulatingRuntime::new();
+    let mut capture = exchange::Capture::new(&mut responses, &peers, &header, body);
+    subject.handle_data(&packet, &mut capture).unwrap();
+    let answer = capture.finish().unwrap().unwrap();
+    // A coincident periodic tick cannot consume the last optional slot
+    // ahead of the notice. Keep the direct ping and both gossip packets.
+    let mut tick = AccumulatingRuntime::new();
+    foca::Runtime::send_to(&mut tick, suspect, &ping);
+    foca::Runtime::send_to(&mut tick, peer(2), &answer);
+    foca::Runtime::send_to(&mut tick, peer(3), &answer);
+    let sent: Vec<_> =
+        exchange::protocol_packets(&observer, &mut tick, Some((dst, packet.clone()))).collect();
+    assert_eq!(
+        sent,
+        [
+            (suspect, ping),
+            (dst, packet.clone()),
+            (peer(2), answer.clone()),
+            (peer(3), answer.clone()),
+        ]
+    );
+    let mut payload = answer.as_ref();
+    let reply = Wire(&peers).decode_header(&mut payload).unwrap();
+    assert_eq!(payload, &[0, 0]);
+    assert!(expected.matches(peer(1), &reply, payload));
+    assert!(
+        responses.to_send().is_some(),
+        "normal refutation gossip must still run"
+    );
+    assert!(!expected.matches(
+        peer(1),
+        &Header {
+            src_incarnation: 0,
+            ..reply.clone()
+        },
+        payload
+    ));
+    assert!(!expected.matches(
+        peer(1),
+        &Header {
+            src: changed[&suspect.node],
+            ..reply.clone()
+        },
+        payload
+    ));
+    assert!(!expected.matches(peer(1), &reply, &[0, 0, 1]));
+    assert!(!expected.matches(peer(1), &reply, body));
+    assert!(Wire(&changed).decode_header(&mut answer.as_ref()).is_err());
+    observer.handle_data(&answer, &mut rt).unwrap();
+    assert!(exchange::suspicion_notice(&mut observer, &peers, &down)
+        .unwrap()
+        .is_none());
+    // Drain the next ordinary probe before testing the timer's effects.
+    assert!(rt.to_send().is_some());
+    assert!(rt.to_send().is_none());
+    observer.handle_timer(down, &mut rt).unwrap();
+    let known = observer
+        .iter_members()
+        .find(|member| *member.id() == suspect)
+        .unwrap();
+    assert_eq!(known.state(), State::Alive);
+    assert_eq!(known.incarnation(), reply.src_incarnation);
+    assert!(
+        exchange::protocol_packets(&observer, &mut rt, None)
+            .next()
+            .is_none(),
+        "a refuted timer must not make a live peer retire its generation"
+    );
+}
+
+#[test]
+fn a_missed_suspicion_notice_cannot_delay_or_reverse_down() {
+    let peers = roster(2);
+    let pending = Pending::default();
+    let mut observer = instance(peer(1), &peers, &pending);
+    let mut rt = AccumulatingRuntime::new();
+    observer
+        .apply_many([Member::alive(peer(2))].into_iter(), false, &mut rt)
+        .unwrap();
+    for _ in 0..3 {
+        let (_, timer) = rt.to_schedule().unwrap();
+        observer.handle_timer(timer, &mut rt).unwrap();
+    }
+    let (delay, down) = rt.to_schedule().unwrap();
+    assert_eq!(delay, Duration::from_secs(5));
+    let (_, packet) = exchange::suspicion_notice(&mut observer, &peers, &down)
+        .unwrap()
+        .unwrap();
+    let mut body = packet.as_ref();
+    let header = Wire(&peers).decode_header(&mut body).unwrap();
+    let mut subject = instance(peer(2), &peers, &pending);
+    let mut outbound = AccumulatingRuntime::new();
+    let mut capture = exchange::Capture::new(&mut outbound, &peers, &header, body);
+    subject.handle_data(&packet, &mut capture).unwrap();
+    let late = capture.finish().unwrap().unwrap();
+    while rt.to_send().is_some() {}
+    observer.handle_timer(down, &mut rt).unwrap();
+    assert_eq!(observer.num_members(), 0);
+    let (target, terminal) = exchange::protocol_packets(&observer, &mut rt, None)
+        .next()
+        .expect("a confirmed Down must still reach the subject");
+    assert_eq!(target, peer(2));
+    assert_eq!(
+        Wire(&peers)
+            .decode_header(&mut terminal.as_ref())
+            .unwrap()
+            .message,
+        Message::TurnUndead
+    );
+    subject.handle_data(&terminal, &mut outbound).unwrap();
+    assert!(std::iter::from_fn(|| outbound.to_notify())
+        .any(|event| matches!(event, OwnedNotification::Defunct)));
+    observer.handle_data(&late, &mut rt).unwrap();
+    assert_eq!(observer.num_members(), 0);
+    assert_eq!(
+        observer.iter_membership_state().next().unwrap().state(),
+        State::Down
+    );
+}
+
+#[test]
 fn same_connection_replies_preserve_foca_routing_and_timers() {
     let peers = roster(3);
     let pending = Pending::default();
@@ -2269,13 +2463,13 @@ fn same_connection_replies_preserve_foca_routing_and_timers() {
         };
         let mut packet = Vec::new();
         Wire(&peers).encode_header(&header, &mut packet).unwrap();
-        let mut capture = exchange::Capture::new(&mut rt, &peers, &header);
+        let mut capture = exchange::Capture::new(&mut rt, &peers, &header, &[]);
         owner.handle_data(&packet, &mut capture).unwrap();
-        let bytes = capture.reply.unwrap();
+        let bytes = capture.finish().unwrap().unwrap();
         let received = Wire(&peers).decode_header(&mut bytes.as_ref()).unwrap();
         assert_eq!(received.message, reply);
-        let expected = exchange::Expected::for_request(&header).unwrap();
-        let matches = |reply: &Header<Peer>| expected.matches(header.src, reply);
+        let expected = exchange::Expected::for_request(&peers, &header, &[]).unwrap();
+        let matches = |reply: &Header<Peer>| expected.matches(header.src, reply, &[]);
         assert!(matches(&received));
         assert!(!matches(&Header {
             src: peer(3),
@@ -2310,9 +2504,9 @@ fn same_connection_replies_preserve_foca_routing_and_timers() {
     };
     let mut packet = Vec::new();
     Wire(&peers).encode_header(&request, &mut packet).unwrap();
-    let mut capture = exchange::Capture::new(&mut rt, &peers, &request);
+    let mut capture = exchange::Capture::new(&mut rt, &peers, &request, &[]);
     owner.handle_data(&packet, &mut capture).unwrap();
-    assert!(capture.reply.is_none());
+    assert!(capture.finish().unwrap().is_none());
     let (target, data) = rt.to_send().unwrap();
     assert_eq!(target, peer(3));
     assert_eq!(

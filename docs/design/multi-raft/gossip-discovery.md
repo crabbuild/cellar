@@ -154,14 +154,14 @@ its events only after retirement. A replacement cannot receive stale timers.
 
 ## Wire and broadcast contract
 
-Use a separate private mutual TLS 1.3 listener with ALPN `cellule-foca-1`.
-Check the destination name and the boot's catalog leaf pin. Match each
-incoming leaf to its packet source under current trust. Keep gossip off
-Raft control, query and snapshot queues.
+Use private mutual TLS 1.3 with ALPN `cellule-foca-1`, separate from Raft queues.
+Check the destination name, boot's catalog leaf pin and incoming source under current trust.
 
 - Send cluster, fleet and catalog IDs, a two-byte length and a bounded packet.
   Receipt 1 ends the exchange. Receipt 2 adds a two-byte length and one bounded
-  response. Require clean TLS shutdown. Recheck both identities and the probe or announcement before accepting the response.
+  response. Require clean TLS shutdown. Verify both identities and match the original request.
+- With large-partition probe timing, unless shedding load, one failed probe can send its subject a single suspect record within the gossip budget.
+  Only Foca's newer incarnation for that boot can return in a payload-free reply. Run every timer. Forward `TurnUndead` only if Foca still records that exact identity as down.
 - Supply a bounded [Codec](https://docs.rs/foca/2.0.0/foca/trait.Codec.html)
   for headers and members. Validate indirect targets and forwarded identities
   against the scoped roster. Never dial a payload-supplied address.
