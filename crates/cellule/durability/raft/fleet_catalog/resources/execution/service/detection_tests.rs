@@ -83,6 +83,29 @@ fn fleet_failure_detection_status_ages_without_worker_progress() {
 }
 
 #[test]
+fn reviewed_progress_ages_without_advancing_and_expires_on_observer_loss() {
+    let mut d = Detection::new(FleetFailureDetectionOptions::default());
+    d.observe_clean(Some(11), None, 100, true);
+    d.observe_clean(Some(11), None, 3100, true);
+    d.completed_at = Some(3100);
+    let status = d.view(3300);
+    assert_eq!(status.round_age_ms, Some(200));
+    assert_eq!(status.clean_window, Some((11, 3000)));
+    let mut sampled = status.clone();
+    sampled.age(Some(8100));
+    assert_eq!(sampled.round_age_ms, Some(5000));
+    assert_eq!(sampled.clean_window, Some((11, 3000)));
+    for clock in [Some(8101), Some(3000), None] {
+        let mut stale = status.clone();
+        stale.age(clock);
+        assert!(stale.clean_window.is_none());
+    }
+    d.invalidate();
+    assert_eq!(d.view(3301).round_age_ms, None);
+    assert!(d.view(3301).clean_window.is_none());
+}
+
+#[test]
 fn fleet_failure_detection_bounds_preserve_grace_and_probe_ceiling() {
     let mut options = FleetFailureDetectionOptions::default();
     assert!(options.validate().is_ok());

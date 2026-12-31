@@ -192,6 +192,9 @@ impl MovementServiceWork {
         } else if let Some(recovery) = &mut self.recovery {
             recovery.admit_origin(host)?;
         }
+        if self.detection.is_some() || self.recovery.is_some() {
+            registration.publish_detection(self.catalog.catalog_id()?, self.status.subscribe())?;
+        }
         self.node_stop = Some(registration.stop_receiver());
         self._registration = Some(registration);
         if let Some(detection) = &mut self.detection {
@@ -235,9 +238,12 @@ impl MovementServiceWork {
             // One complete control turn belongs to this admitted worker. Keep
             // its mode-specific future state off the enclosing run/select
             // frames; the same timeout and stop owner retain it through await.
-            let result = crate::asyncrt::timeout(timeout, Box::pin(self.round()))
-                .await
-                .unwrap_or(Err(FleetCatalogError::Unconfirmed));
+            let result = crate::asyncrt::timeout(
+                timeout,
+                crate::bucket::CatalogPurpose::Movement.during(Box::pin(self.round())),
+            )
+            .await
+            .unwrap_or(Err(FleetCatalogError::Unconfirmed));
             let delay = match result {
                 Ok(()) => {
                     self.status.send_modify(|status| {

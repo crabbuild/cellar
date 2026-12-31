@@ -622,6 +622,11 @@ async fn recover_with_discovery(
                 })
             })
             .await?;
+            let view = Box::pin(managed_fixture::operator::controller(
+                f, &cluster.directory, observer,
+            )).await?;
+            let witness = view.witness.context("cross-zone witness absent from management status")?;
+            ensure!(witness.target == hex::encode(boot.node) && witness.failures >= 3);
             ensure!(
                 platform.contexts.lock().unwrap().is_empty(),
                 "early isolation during cross-zone grace"
@@ -768,6 +773,14 @@ async fn recover_with_discovery(
             .failure_recovery
             .context("terminal failure recovery status")?;
         ensure!(status.context == context);
+        let view = Box::pin(managed_fixture::operator::controller(
+            f, &cluster.directory, observer,
+        )).await?;
+        let repair = view.repair.context("terminal repair absent from management status")?;
+        ensure!(repair.operation_id == hex::encode(context.operation().bytes())
+            && repair.node == hex::encode(boot.node)
+            && repair.phase == FleetFailureRecoveryPhase::Removed
+            && repair.removed_revision == status.removed_revision);
         service.take().unwrap().shutdown().await;
         ensure!(service_usage(observer, limits)? == baseline);
         let cut = f.catalog.read(TIMEOUT).await?;
@@ -967,7 +980,21 @@ async fn overlap_scenario(store: Arc<fault::Store>, scenario: Overlap) -> Result
             RaftCellsOperator::new(&cluster.hosts[2]).close().await?;
         }
         let id = managed_fixture::operator::await_hold(f, &cluster.directory, None).await?;
+        Box::pin(managed_fixture::operator::probe_status(
+            f,
+            &cluster.directory,
+            &cluster.hosts[0],
+            true,
+        ))
+        .await?;
         service.take().unwrap().shutdown().await;
+        Box::pin(managed_fixture::operator::probe_status(
+            f,
+            &cluster.directory,
+            &cluster.hosts[0],
+            false,
+        ))
+        .await?;
         if restore || dispatched {
             // Resume only the original engines. No replacement or new votes
             // are authorized by the hold or the operator acknowledgement.
@@ -1083,6 +1110,7 @@ async fn overlap_scenario(store: Arc<fault::Store>, scenario: Overlap) -> Result
                 &cluster.directory,
                 &id,
                 service.as_ref().unwrap(),
+                &cluster.hosts[3],
             ))
             .await?;
             ensure!(

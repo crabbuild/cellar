@@ -6,6 +6,7 @@
 For all hybrid trials use the optimized workflow profile and a dedicated host.
 With --backend, provide a running local.py backend. The runner allocates a
 fresh versioned bucket and checks guest clock offset before and after the run.
+Sample clock steps throughout the trial on each controlled kernel.
 Keep host and guest clocks within 500 ms throughout. Without --backend supply
 the explicit loopback RustFS fixture environment and a fresh versioned prefix.
 
@@ -16,6 +17,7 @@ over at least ten seconds each. Require at least a 90% reduction with batching.
 """
 
 import argparse
+from contextlib import ExitStack
 import json
 import math
 import os
@@ -25,6 +27,8 @@ import secrets
 import subprocess
 import sys
 import time
+
+import trial_clock
 
 ROOT = Path(__file__).resolve().parents[2]
 PLACEMENT = ("balance_thousand_nodes_and_verify_each_single_loss",)
@@ -51,6 +55,7 @@ PARTITION_POLICY = (
     "service_registration::application::invalid_application_identity_is_refused_before_publication",
     "service_registration::application::slow_verification_spares_capacity_and_rechecks_readiness",
     "service_registration::application::replacement_during_final_read_fences_an_authenticated_dial",
+    "service_registration::application::revocation_during_shared_confirmation_never_dispatches",
     "service_registration::application::denial_and_dial_timeout_do_not_admit_work",
     "service_registration::application::lost_heartbeat_reply_recovers_without_a_catalog_revision",
     "service_registration::application::crashed_service_expires_and_a_late_commit_cannot_revive_it",
@@ -248,7 +253,7 @@ def check_store_clock(context):
             ["colima", "ssh", "-p", profile, "--", "date", "+%s%N"], timeout=10))
         end = time.time_ns()
         if start <= end and end - 500_000_000 <= guest <= start + 500_000_000:
-            return
+            return max(end - guest, guest - start)
     raise ValueError("Cannot establish RustFS guest clock offset within 500 ms. "
                      "Check host and VM clock synchronization and SSH latency.")
 
@@ -287,13 +292,21 @@ def run_hybrid(selected, backend):
             raise ValueError("Load trial requires an isolated RustFS prefix")
         env = dict(os.environ)
         env[key] = env[key] + "/load-" + secrets.token_hex(8)
-    result = subprocess.run(argv, cwd=ROOT, capture_output=True, text=True, env=env)
+    with ExitStack() as stack:
+        clocks = [stack.enter_context(trial_clock.observe())]
+        bound = 0
+        if context:
+            clocks.append(stack.enter_context(trial_clock.observe(context.removeprefix("colima-"))))
+            bound = check_store_clock(context)
+        result = subprocess.run(argv, cwd=ROOT, capture_output=True, text=True, env=env)
     print(result.stderr, file=sys.stderr)
     print(result.stdout)
+    print("trial clocks", json.dumps(dict(offset_bound_ns=bound, clocks=clocks)), file=sys.stderr)
     result.check_returncode()
     verify(result.stdout, selected)
     if context:
         check_store_clock(context)
+    trial_clock.verify(*clocks, offset_ns=bound)
     return result.stderr
 
 
@@ -302,7 +315,8 @@ def hybrid(backend=None):
 
 
 LOAD = tuple(
-    f"raft::discovery::quorum_tests::rustfs_load_{records}_{reads}"
+    f"raft::discovery::quorum_tests::rustfs_load_{records}_{reads}{suffix}"
+    for suffix in ("", "_targeted")
     for records in ("individual", "batch") for reads in ("direct", "shared")
 )
 
@@ -314,43 +328,64 @@ def compare_load(output, prices=None):
         if not line.startswith("verified assignment load "):
             continue
         row = json.loads(line.removeprefix("verified assignment load "))
-        if (type(row.get("batch")) is not bool or type(row.get("shared")) is not bool
+        if (not isinstance(row, dict) or row.get("mode") not in ("active", "targeted")
+                or type(row.get("batch")) is not bool or type(row.get("shared")) is not bool
                 or row.get("target") not in ("hot", "uniform")):
             raise ValueError("Invalid workload dimensions")
-        key = row["batch"], row["shared"], row["target"]
+        key = row["mode"], row["batch"], row["shared"], row["target"]
         if key in rows:
             raise ValueError("Duplicate workload sample")
         fields = ("owners", "callers", "verified", "elapsed_ms", "p99_ms", "client_reads",
-                  "availability_gets", "availability_puts", "historical_gets",
+                  "resolve_reads", "confirm_reads", "admit_reads", "managed_trust_reads",
+                  "heartbeat_reads", "movement_reads",
+                  "availability_gets", "availability_puts", "historical_gets", "availability_heads",
+                  "availability_lists", "conditional_puts", "other_format_puts",
                   "availability_read_bytes", "availability_write_bytes", "authority_gets",
                   "authority_puts", "conflicts", "errors", "cancelled")
         if any(type(row.get(k)) is not int or row[k] < 0 for k in fields):
             raise ValueError("Invalid workload counters")
+        # Count all three authorization barriers. The task-local client
+        # counter is an independent check and excludes the server.
+        client = row["resolve_reads"] + row["confirm_reads"]
+        row["application_reads"] = client + row["admit_reads"]
         if (row["owners"] != 996 or row["callers"] != 100 or row["verified"] != 10_000
+                or min(row["resolve_reads"], row["confirm_reads"], row["admit_reads"],
+                       row["managed_trust_reads"], row["heartbeat_reads"]) == 0
+                or row["client_reads"] > client
                 or not 10_000 <= row["elapsed_ms"] <= 10_250 or row["p99_ms"] >= 250
                 or row["client_reads"] == 0 or row["availability_puts"] == 0
                 or row["availability_gets"] < max(row["availability_puts"], row["historical_gets"])
-                or row["authority_puts"] or row["cancelled"] or row["errors"] or row["conflicts"]):
+                or row["conditional_puts"] != row["availability_puts"] or row["other_format_puts"]
+                or row["availability_lists"] or row["authority_puts"] or row["cancelled"] or row["errors"] or row["conflicts"]):
             raise ValueError(f"Unqualified assignment sample {row}")
         rows[key] = row
-    if len(rows) != 8:
-        raise ValueError("Expected hot and uniform measurements in all four modes")
-    for batch in (False, True):
-        if rows[batch, True, "hot"]["client_reads"] * 2 > rows[batch, False, "hot"]["client_reads"]:
-            raise ValueError("Hot-target client read savings below 50%")
-    for shared in (False, True):
-        for target in ("hot", "uniform"):
-            before, after = (rows[batch, shared, target] for batch in (False, True))
-            if (10 * after["availability_puts"] * before["elapsed_ms"]
-                    > before["availability_puts"] * after["elapsed_ms"]):
-                raise ValueError("Steady-state heartbeat PUT savings below 90%")
+    if len(rows) != 16:
+        raise ValueError("Expected all four hot and uniform profiles with active and targeted discovery")
+    for mode in ("active", "targeted"):
+        baseline = rows[mode, False, False, "hot"]
+        for batch in (False, True):
+            direct = rows[mode, batch, False, "hot"]
+            shared = rows[mode, batch, True, "hot"]
+            for field in ("client_reads", "application_reads"):
+                if shared[field] * 2 > min(direct[field], baseline[field]):
+                    raise ValueError(f"{mode} hot-target {field} savings below 50%")
+        for shared in (False, True):
+            for target in ("hot", "uniform"):
+                after = rows[mode, True, shared, target]
+                # Compare against both the one-factor control and the original
+                # individual/direct baseline. Never pool different Foca modes.
+                for control in {False, shared}:
+                    before = rows[mode, False, control, target]
+                    if (10 * after["availability_puts"] * before["elapsed_ms"]
+                            > before["availability_puts"] * after["elapsed_ms"]):
+                        raise ValueError(f"{mode} steady-state heartbeat PUT savings below 90%")
     if prices is not None:
         if len(prices) != 3 or any(not math.isfinite(p) or p < 0 for p in prices):
             raise ValueError("Provide nonnegative GET/1k, PUT/1k and read GiB rates")
         get, put, read = prices
         for row in rows.values():
             row["estimated_availability_cost"] = (
-                (row["availability_gets"] * get + row["availability_puts"] * put) / 1000
+                ((row["availability_gets"] + row["availability_heads"]) * get + row["availability_puts"] * put) / 1000
                 + row["availability_read_bytes"] * read / (1024**3)
             )
     return list(rows.values())
@@ -381,14 +416,14 @@ def sustained(prices, *, recovery=False, backend=None, repetitions=1):
         raise ValueError("Expected 1 to 10 independent load repetitions")
     reports = []
     for index in range(repetitions):
-        print(f"Running four workload profiles, repetition {index + 1}/{repetitions}", file=sys.stderr)
+        print(f"Running eight workload profiles, repetition {index + 1}/{repetitions}", file=sys.stderr)
         output = run_hybrid(LOAD, backend)
         # Reject each complete matrix independently. Never average away a miss.
         samples = compare_load(output, prices)
         for epoch in (2, 3):
             message = f"verified automatic heartbeat takeover shards=32 epoch={epoch}"
-            if output.splitlines().count(message) != 2:
-                raise ValueError(f"Both batched profiles must confirm epoch {epoch}")
+            if output.splitlines().count(message) != 4:
+                raise ValueError(f"All four batched profiles must confirm epoch {epoch}")
         reports.append(samples)
     print(json.dumps(reports[0] if repetitions == 1 else reports, indent=2))
 
@@ -410,9 +445,9 @@ def main():
     parser.add_argument("--hybrid-recovery", action="store_true",
                         help="verify standby takeover and RF3 repair with 1,000 suspended listeners")
     parser.add_argument("--hybrid-load", action="store_true",
-                        help="four 1,000-participant RustFS trials with hot and uniform assignments")
+                        help="eight 1,000-participant RustFS trials with active and targeted discovery")
     parser.add_argument("--load-repetitions", type=int, choices=range(1, 11),
-                        help="gate each full four-profile load trial on a fresh prefix")
+                        help="gate each full eight-profile load trial on a fresh prefix")
     parser.add_argument("--availability-prices", type=float, nargs=3,
                         metavar=("GET_PER_1K", "PUT_PER_1K", "READ_GIB"),
                         help="optional rate card for adapter-level availability traffic")

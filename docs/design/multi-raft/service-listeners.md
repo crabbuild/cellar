@@ -228,15 +228,15 @@ Rejection stops the listener. Failed reads cannot extend trust. Certificate clai
 ## Size and inspect
 
 - Inspect `catalog.heartbeat_shard(node, timeout)` for occupancy, size and writer epoch.
-  `catalog.object_traffic()` separates heartbeat and authority calls, cancellations, errors and payload bytes.
-  Counters exclude SDK retries and storage charges.
-- Run the [load harness](../../../tools/multi-raft/discovery_scale.py) with `--hybrid-load --load-repetitions 2` on isolated versioned RustFS.
-  `--availability-prices` takes GET and PUT rates per thousand and the rate per GiB read.
-  Run `--hybrid-recovery` for two takeovers and two-group repair with gossip suspended.
-  Only availability uses RustFS. Trials use local transport and a fault-injecting catalog.
+  `catalog.object_traffic().activity` attributes adapter calls by verification phase, managed trust, registration, heartbeat and movement.
+  These overlap object totals. SDK retries and storage charges require provider logs.
+- Run [`--hybrid-load --load-repetitions 2`](../../../tools/multi-raft/discovery_scale.py) on isolated versioned RustFS. Compare individual and batched heartbeats with direct and shared reads.
+  Require hot and uniform samples with active Foca and again with all 1,000 listeners suspended.
+- `--availability-prices` takes GET/HEAD and PUT rates per thousand and the rate per GiB read.
+  Run `--hybrid-recovery` separately for two writer takeovers and two-group repair with gossip suspended.
+  Only availability uses RustFS. Both trials use local transport and a fault-injecting catalog.
 
-Each partition holds at most 512 service publications in addition to managed
-participants. Size for the largest assigned partition. Leave room for growth and churn. Partition count is immutable.
+Each partition allows 512 service publications alongside managed hosts. Size for peak skew and churn. Partition count is immutable.
 
 The [monitor](../../../crates/cellule/durability/raft/discovery/observation.rs)
 reports role, generation and observations. Local pages include service

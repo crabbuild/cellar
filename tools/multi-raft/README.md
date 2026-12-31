@@ -246,7 +246,7 @@ python3 tools/multi-raft/daemon.py --image "$image" \
 | --- | --- |
 | None | A killed leader, parking and waking, blocked archive writes, maintenance of a voter, a lost quorum |
 | `--standby` | The same, with a fourth node that waits as a standby |
-| `--repair` | A failed voter that the fleet replaces from the store |
+| `--repair` | Replace a failed voter from storage. Verify the observer's RustFS lease before loss and around live membership inspection. Check renewal and inspection logs if only the removal receipt appears |
 | `--repair --foca` | Verify Foca rejoin, suspend all four listeners through fenced repair and SQL replay, then verify the new three-voter roster |
 | `--primitives` | SQL and KV bindings in two groups, at both durability minimums |
 

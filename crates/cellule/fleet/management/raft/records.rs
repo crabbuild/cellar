@@ -158,6 +158,9 @@ impl RaftFleetOperation {
 pub struct RaftFleetStatus {
     pub catalog_id: String,
     pub observed_revision: u64,
+    /// Last local probe evidence, when this endpoint hosts a matching worker.
+    /// This is independent of the authoritative catalog operation and hold.
+    pub controller: Option<RaftFleetController>,
     /// Rooted pause for new automatic isolation and elective placement.
     pub automation_hold: Option<RaftFleetAutomationHold>,
     pub active: Option<RaftFleetOperation>,

@@ -152,3 +152,12 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: Check outstanding disruptions and direct peer coverage after review.
+      - alert: CelluleControllerProbesStale
+        expr: |
+          up{job="cellule-raft-status",controller="expected"} == 1
+          unless (cellule_raft_controller_round_age_ms <= 5000
+                  and cellule_raft_controller_matches_control == 1)
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: Check the local recovery worker, catalog revision and direct probes before acting on suspected failures.

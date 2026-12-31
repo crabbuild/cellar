@@ -368,7 +368,7 @@ impl Prepared {
         exercise: F,
     ) -> Result<()>
     where
-        F: FnOnce(Vec<Monitor>, Vec<Peer>) -> Fut,
+        F: FnOnce(Vec<Monitor>, Vec<Peer>, Option<AssignmentLoad>) -> Fut,
         Fut: Future<Output = Result<()>>,
     {
         if !self.batch {
@@ -481,7 +481,7 @@ impl Prepared {
         )>,
     ) -> Result<()>
     where
-        F: FnOnce(Vec<Monitor>, Vec<Peer>) -> Fut,
+        F: FnOnce(Vec<Monitor>, Vec<Peer>, Option<AssignmentLoad>) -> Fut,
         Fut: Future<Output = Result<()>>,
     {
         let Self {
@@ -498,7 +498,7 @@ impl Prepared {
         if pending.is_empty() {
             ensure!(published.is_empty());
             wait_for_owners(&monitors).await?;
-            return exercise(monitors, Vec::new()).await;
+            return exercise(monitors, Vec::new(), None).await;
         }
         let reservations: Vec<_> = pending
             .iter()
@@ -589,55 +589,45 @@ impl Prepared {
                 mono_ms() - start
             );
             let registered = expected[..reservations.len()].to_vec();
-            if let Some(store) = metered.as_ref() {
-                if let Some(shared) = load {
-                    // A fresh local view may still predate the last registration.
-                    // Prove the whole fleet has converged before either steady-state
-                    // sample. Keep all background traffic in both measurements.
-                    ensure!(load_hosts.len() == 4 && monitors.len() == 996);
-                    load_hosts.extend(monitors.iter().cloned());
-                    let rx = monitors[0].loopback_updates().context("service watch")?;
-                    Box::pin(super::converge(
-                        &rx,
-                        &load_hosts,
-                        1000,
-                        cut.revision(),
-                        &registered,
-                    ))
-                    .await
-                    .context("pre-load fleet convergence")?;
-                    let renewals = || {
-                        load_hosts
+            let workload = if let Some(shared) = load {
+                ensure!(metered.is_some() && applications.len() == registered.len());
+                // A fresh local view may still predate the last registration.
+                // Prove the whole fleet has converged before either steady-state
+                // sample. Keep all background traffic in both measurements.
+                ensure!(load_hosts.len() == 4 && monitors.len() == 996);
+                load_hosts.extend(monitors.iter().cloned());
+                let rx = monitors[0].loopback_updates().context("service watch")?;
+                Box::pin(super::converge(
+                    &rx,
+                    &load_hosts,
+                    1000,
+                    cut.revision(),
+                    &registered,
+                ))
+                .await
+                .context("pre-load fleet convergence")?;
+                Some(AssignmentLoad {
+                    domain: domain.clone(),
+                    remote: remote.clone(),
+                    catalog: catalog.clone(),
+                    batch,
+                    shared,
+                    targets: Arc::new(
+                        applications
                             .iter()
-                            .map(|monitor| monitor.loopback_renewals().0)
-                            .sum::<u64>()
-                    };
-                    let mut previous = renewals();
-                    eprintln!("verified pre-load convergence with {previous} automatic renewals");
-                    for hot in [true, false] {
-                        Box::pin(assignment_load(
-                            (&domain, &remote),
-                            &catalog,
-                            &applications,
-                            &registered,
-                            hot,
-                            batch,
-                            shared,
-                        ))
-                        .await?;
-                        let current = renewals();
-                        eprintln!(
-                            "automatic renewals during load hot={hot}: {}",
-                            current - previous
-                        );
-                        previous = current;
-                    }
-                } else {
+                            .zip(&registered)
+                            .map(|(app, &peer)| (app.resolver.clone(), app.address, peer))
+                            .collect(),
+                    ),
+                })
+            } else {
+                if let Some(store) = metered.as_ref() {
                     applications[0]
                         .measure(expected[0], store, batch, registered.len())
                         .await?;
                 }
-            }
+                None
+            };
             if let Some((stop, exit, replenishment)) = primary {
                 let mut representatives = std::collections::BTreeMap::new();
                 for peer in &registered {
@@ -707,7 +697,7 @@ impl Prepared {
                 }
             }
             applications[0]
-                .during(expected[0], exercise(monitors, expected))
+                .during(expected[0], exercise(monitors, expected, workload))
                 .await?;
             let mut minimum = u64::MAX;
             for peer in &registered {
@@ -1000,85 +990,153 @@ impl ApplicationProbe {
     }
 }
 
-// 100 logical callers, one caller credential per target. A fixed schedule
-// makes dropped work and late arrivals visible, even if the provider stalls.
-async fn assignment_load(
-    (domain, remote): (&ExecutionDomain, &Handle),
-    catalog: &FleetCatalog,
-    applications: &[ApplicationProbe],
-    peers: &[Peer],
-    hot: bool,
+type AssignmentTarget = (FleetServiceResolver, Option<SocketAddr>, Peer);
+
+pub(super) struct AssignmentLoad {
+    domain: Arc<ExecutionDomain>,
+    remote: Handle,
+    catalog: FleetCatalog,
     batch: bool,
     shared: bool,
-) -> Result<()> {
-    ensure!(peers.len() == 996 && applications.len() == peers.len());
-    let targets = Arc::new(
-        applications
-            .iter()
-            .zip(peers)
-            .map(|(app, &peer)| (app.resolver.clone(), app.address, peer))
-            .collect::<Vec<_>>(),
-    );
-    // Bound in-flight work below the 32-dial limit per endpoint. Queueing
-    // counts against the scheduled request's latency and the overall rate.
-    // Each logical caller gets a task on the service pool and a read meter.
-    let capacity = Arc::new(tokio::sync::Semaphore::new(if hot { 28 } else { 100 }));
-    let mut tasks = Vec::with_capacity(100);
-    let start = mono_ms();
-    let before = catalog.object_traffic();
-    for caller in 0..100usize {
-        let targets = targets.clone();
-        let capacity = capacity.clone();
-        let work = async move {
-            let mut samples = Vec::with_capacity(100);
-            for turn in 0..100usize {
-                let at = start + (turn * 100 + caller / 20 * 20) as u64;
-                asyncrt::sleep_until(at).await;
-                let id = if hot {
-                    0
+    targets: Arc<Vec<AssignmentTarget>>,
+}
+
+impl AssignmentLoad {
+    pub(super) async fn run(
+        self,
+        monitors: &[Monitor],
+        revision: u64,
+        fallback: bool,
+    ) -> Result<()> {
+        ensure!(self.targets.len() == 996 && monitors.len() == 1000);
+        let mode = if fallback { "targeted" } else { "active" };
+        let barrier = || -> Result<()> {
+            for monitor in monitors {
+                if fallback {
+                    super::suspended(monitor, revision)?;
                 } else {
-                    (turn * 100 + caller) % targets.len()
-                };
-                let _permit = capacity.acquire().await?;
-                let (resolver, address, peer) = &targets[id];
-                ApplicationProbe::assign(resolver, *address, *peer)
-                    .await
-                    .with_context(|| {
-                        format!("assignment caller={caller} turn={turn} target={id}")
-                    })?;
-                samples.push(mono_ms().saturating_sub(at));
+                    let page = monitor
+                        .page(None, 1)?
+                        .context("missing live assignment owner")?;
+                    ensure!(
+                        page.mode == super::RaftDiscoveryMode::Active
+                            && page.phase == "active"
+                            && page.observed_revision >= revision
+                            && page.trust_age_ms < 5000,
+                        "assignment owner without fresh active Foca"
+                    );
+                }
             }
-            Ok::<_, anyhow::Error>(samples)
+            Ok(())
         };
-        match domain.spawn_on(remote, super::fixture::fault::count_reads(work)) {
-            Ok(task) => tasks.push(task),
-            Err(error) => {
-                drop(futures_util::future::join_all(tasks).await);
-                return Err(error.into());
+        barrier()?;
+        let renewals = || {
+            monitors
+                .iter()
+                .map(|monitor| monitor.loopback_renewals().0)
+                .sum::<u64>()
+        };
+        let mut previous = renewals();
+        eprintln!("verified pre-load convergence with {previous} automatic renewals");
+        for hot in [true, false] {
+            let sample = self.measure(hot, mode).await?;
+            barrier()?;
+            let current = renewals();
+            eprintln!(
+                "automatic renewals during load hot={hot}: {}",
+                current
+                    .checked_sub(previous)
+                    .context("reset renewal counters")?
+            );
+            previous = current;
+            eprintln!("verified assignment load {sample}");
+        }
+        Ok(())
+    }
+
+    // Count queueing in latency. The fixed schedule makes dropped work
+    // and late arrivals visible even when the provider stalls.
+    async fn measure(&self, hot: bool, mode: &str) -> Result<serde_json::Value> {
+        let Self {
+            domain,
+            remote,
+            catalog,
+            targets,
+            batch,
+            shared,
+        } = self;
+        let batch = *batch;
+        // Bound in-flight work below the 32-dial limit per endpoint. Queueing
+        // counts against the scheduled request's latency and the overall rate.
+        // Each logical caller gets a task on the service pool and a read meter.
+        let capacity = Arc::new(tokio::sync::Semaphore::new(if hot { 28 } else { 100 }));
+        let mut tasks = Vec::with_capacity(100);
+        let start = mono_ms();
+        let before = catalog.object_traffic();
+        for caller in 0..100usize {
+            let targets = targets.clone();
+            let capacity = capacity.clone();
+            let work = async move {
+                let mut samples = Vec::with_capacity(100);
+                for turn in 0..100usize {
+                    let at = start + (turn * 100 + caller / 20 * 20) as u64;
+                    asyncrt::sleep_until(at).await;
+                    let id = if hot {
+                        0
+                    } else {
+                        (turn * 100 + caller) % targets.len()
+                    };
+                    let _permit = capacity.acquire().await?;
+                    let (resolver, address, peer) = &targets[id];
+                    ApplicationProbe::assign(resolver, *address, *peer)
+                        .await
+                        .with_context(|| {
+                            format!("assignment caller={caller} turn={turn} target={id}")
+                        })?;
+                    samples.push(mono_ms().saturating_sub(at));
+                }
+                Ok::<_, anyhow::Error>(samples)
+            };
+            match domain.spawn_on(remote, super::fixture::fault::count_reads(work)) {
+                Ok(task) => tasks.push(task),
+                Err(error) => {
+                    drop(futures_util::future::join_all(tasks).await);
+                    return Err(error.into());
+                }
             }
         }
-    }
-    let mut samples = Vec::with_capacity(10_000);
-    let mut client_reads = 0usize;
-    for joined in futures_util::future::join_all(tasks).await {
-        let (calls, reads) = joined?;
-        samples.extend(calls?);
-        client_reads += reads.values().sum::<usize>();
-    }
-    ensure!(samples.len() == 10_000);
-    asyncrt::sleep_until(start + 10_000).await;
-    let elapsed = mono_ms() - start;
-    let after = catalog.object_traffic();
-    let traffic = |t: crate::bucket::CatalogTraffic| if batch { t.batches } else { t.individual };
-    let a = traffic(after);
-    let b = traffic(before);
-    samples.sort_unstable();
-    let target = if hot { "hot" } else { "uniform" };
-    ensure!(client_reads > 0);
-    eprintln!(
-        "verified assignment load {}",
-        serde_json::json!({
-            "target": target, "batch": batch, "shared": shared, "owners": peers.len(),
+        let mut samples = Vec::with_capacity(10_000);
+        let mut client_reads = 0usize;
+        for joined in futures_util::future::join_all(tasks).await {
+            let (calls, reads) = joined?;
+            samples.extend(calls?);
+            client_reads += reads.values().sum::<usize>();
+        }
+        ensure!(samples.len() == 10_000);
+        asyncrt::sleep_until(start + 10_000).await;
+        let elapsed = mono_ms() - start;
+        let after = catalog.object_traffic();
+        let traffic =
+            |t: &crate::bucket::CatalogTraffic| if batch { t.batches } else { t.individual };
+        let a = traffic(&after);
+        let b = traffic(&before);
+        let reads =
+            |select: fn(&crate::bucket::CatalogActivity) -> &crate::bucket::ObjectTraffic| {
+                let new = select(&after.activity);
+                let old = select(&before.activity);
+                (new.gets - old.gets) + (new.heads - old.heads)
+            };
+        samples.sort_unstable();
+        let target = if hot { "hot" } else { "uniform" };
+        ensure!(client_reads > 0);
+        Ok(serde_json::json!({
+            "resolve_reads": reads(|t| &t.client_resolve),
+            "confirm_reads": reads(|t| &t.client_confirm),
+            "admit_reads": reads(|t| &t.server_admit),
+            "managed_trust_reads": reads(|t| &t.managed_trust),
+            "heartbeat_reads": reads(|t| &t.heartbeat),
+            "movement_reads": reads(|t| &t.movement),
+            "mode":mode, "target": target, "batch": batch, "shared": shared, "owners": targets.len(),
             "callers": 100, "verified": samples.len(), "elapsed_ms": elapsed, "p99_ms": samples[9899],
             "client_reads": client_reads, "availability_gets": a.gets-b.gets,
             "availability_puts": a.puts-b.puts, "historical_gets": a.historical_gets-b.historical_gets,
@@ -1086,7 +1144,11 @@ async fn assignment_load(
             "conflicts": a.conflicts-b.conflicts, "cancelled": a.cancelled-b.cancelled,
             "errors": a.failures-b.failures, "authority_gets": after.authority.gets-before.authority.gets,
             "authority_puts": after.authority.puts-before.authority.puts,
-        })
-    );
-    Ok(())
+            "availability_heads": a.heads-b.heads,
+            "availability_lists": a.lists-b.lists,
+            "conditional_puts": a.conditional_puts-b.conditional_puts,
+            "other_format_puts": (after.individual.puts - before.individual.puts)
+                + (after.batches.puts - before.batches.puts) - (a.puts-b.puts),
+        }))
+    }
 }

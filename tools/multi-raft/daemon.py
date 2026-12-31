@@ -18,6 +18,7 @@ import time
 from backend_control import atomic_json
 from cell_groups import backend
 from store_probe import probe
+import trial_clock
 from daemon_primitives import verify as verify_primitives
 from daemon_discovery import verify as verify_discovery
 
@@ -48,11 +49,14 @@ class Lab:
         return subprocess.check_output(
             ["docker", "--context", self.context, *args], text=True, stderr=stderr).strip()
 
+    def guest_env(self):
+        return dict(os.environ, COLIMA_HOME=str(self.home), LIMA_HOME=str(self.home / "_lima"))
+
     def guest(self, script):
         return subprocess.run(["colima", "ssh", "--profile", self.profile, "--", "sh", "-s"],
                               input=script, text=True, stdout=subprocess.PIPE, cwd=Path.home(),
                               stderr=subprocess.STDOUT, timeout=14 * 60, check=False,
-                              env=dict(os.environ, COLIMA_HOME=str(self.home), LIMA_HOME=str(self.home / "_lima")))
+                              env=self.guest_env())
 
 
 def verify_image(image, lab):
@@ -209,7 +213,34 @@ def verify_standby(events):
             and joined["startup_cancelled"], "standby boot, binding or joined startup proof differs")
 
 
+def verify_observer(events):
+    lease = "repair_observer_lease"
+    phases = ("repair_worker_ready", lease, "repair_failure_joined", "repair_removal_receipt",
+              lease, lease, "repair_removed")
+    records = [event for event in events if event["phase"] in phases]
+    require(tuple(event["phase"] for event in records) == phases, "missing ordered observer evidence")
+    _, start, failed, receipt, before, after, removed = records
+    require(receipt["member"] == failed["member"] == removed["member"]
+            and receipt["revision"] == removed["revision"]
+            and receipt["isolation_digest"] == removed["isolation_digest"]
+            and receipt["isolation_digest"] != "0" * 64, "independent inspection differs from removal receipt")
+    require([event["stage"] for event in (start, before, after)] ==
+            ["before_loss", "before_inspection", "after_inspection"], "misordered observer lease reads")
+    identity = start["identity_sha256"]
+    require(re.fullmatch(r"[0-9a-f]{64}", identity) and identity != "0" * 64
+            and all(row["identity_sha256"] == identity for row in (before, after)),
+            "observer identity changed during repair")
+    for row in (start, before, after):
+        require(all(type(row[key]) is int and row[key] >= 0 for key in ("observed_ms", "expires_ms", "read_ms"))
+                and 0 < row["expires_ms"] - row["observed_ms"] <= 1000,
+                "missing or expired one-second observer lease")
+    require(start["observed_ms"] <= before["observed_ms"] <= after["observed_ms"]
+            and start["expires_ms"] < before["expires_ms"] <= after["expires_ms"],
+            "original observer did not renew through inspection")
+
+
 def verify_repair(events):
+    verify_observer(events)
     phases = ("repair_standby_ready", "repair_worker_ready", "repair_failure_joined", "repair_removed",
               "repair_replacement_sql", "repair_replacement_sql", "repair_drain_complete")
     records = [event for event in events if event["phase"] in phases]
@@ -297,7 +328,11 @@ def execute(mode, output, remote, credentials, build, engine, lab, standby=False
                       f"printf '%s  %s\\n' {digest} {shlex.quote(path)} | sha256sum --check -"]
         lines += [f"export {key}={shlex.quote(value)}" for key, value in env.items()]
         lines += [f"exec timeout --signal=TERM --kill-after=10s 12m {quoted}/cellule-raft-daemon"]
-        completed = guest("\n".join(lines) + "\n")
+        # Voters, observer and RustFS share the guest clock. Verify continuity
+        # independently of the Rust runtime, including during process loss.
+        with trial_clock.observe(lab.profile, env=lab.guest_env()) as clock:
+            result["guest_clock"] = clock
+            completed = guest("\n".join(lines) + "\n")
         log = completed.stdout.replace(access, "[REDACTED]").replace(secret, "[REDACTED]")
         (output / f"{case}.log").write_text(log)
         rows = inventory(run, image, lab)
@@ -307,6 +342,7 @@ def execute(mode, output, remote, credentials, build, engine, lab, standby=False
         if ledger.returncode == 0:
             ledger_text = ledger.stdout.replace(access, "[REDACTED]").replace(secret, "[REDACTED]")
             (output / f"{case}.jsonl").write_text(ledger_text)
+        trial_clock.verify(clock)
         success = ("public primitive daemon qualification passed" if primitive_minimum
                    else "production Raft CLI qualification passed")
         require(completed.returncode == 0 and success in log,

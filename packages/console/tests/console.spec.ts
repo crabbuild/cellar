@@ -2816,6 +2816,80 @@ test("Foca observations page by observer and surface expired trust", async ({
   await expect(page.getByText("Trust rollout · In progress")).toBeVisible()
 })
 
+test("Raft recovery reports expire in flight and preserve the last repair receipt", async ({
+  page,
+}) => {
+  let slow = true
+  const cut = { catalog_id: "fc".repeat(32), observed_revision: 63 }
+  await page.route("**/api/v1/fleets/main/raft/**", async (route) => {
+    const path = new URL(route.request().url()).pathname
+    if (path.endsWith("/inventory"))
+      return route.fulfill({
+        json: {
+          ...cut,
+          nodes: [],
+          groups: [],
+          namespaces: [],
+          live_samples: false,
+          truncated: false,
+          replica_separation: "physical_hosts",
+        },
+      })
+    if (!path.endsWith("/status")) return route.fulfill({ status: 404 })
+    const delayed = slow
+    // The probe was usable on the server, but the request spends its remaining time.
+    if (delayed) await new Promise((resolve) => setTimeout(resolve, 125))
+    return route.fulfill({
+      json: {
+        ...cut,
+        active: null,
+        placement: null,
+        automation_hold: null,
+        controller: {
+          observer: "04".repeat(16),
+          probe_revision: 63,
+          matches_control: true,
+          round_age_ms: delayed ? 4975 : 20,
+          consecutive_round_failures: 0,
+          active_peers: 3,
+          healthy: 2,
+          unknown: 0,
+          suspect: 0,
+          unavailable: 1,
+          clean_elapsed_ms: null,
+          witness: {
+            witness: "07".repeat(16),
+            target: "08".repeat(16),
+            failures: 4,
+            age_ms: 100,
+          },
+          repair: {
+            operation_id: "bb".repeat(16),
+            node: "05".repeat(16),
+            phase: "removed",
+            verified_histories: 2,
+            total_histories: 2,
+            removed_revision: 62,
+          },
+        },
+      },
+    })
+  })
+  await page.evaluate(() => {
+    history.pushState({}, "", "/fleets/main/raft/operations")
+    window.dispatchEvent(new PopStateEvent("popstate"))
+  })
+  const probes = page.getByRole("region", { name: "Direct probes" })
+  await expect(probes).toContainText("Probe evidence is stale")
+  await expect(probes).not.toContainText("direct failures")
+  await expect(probes).toContainText("Removal recorded at revision 62")
+  slow = false
+  await page.getByRole("button", { name: "Refresh", exact: true }).click()
+  await expect(probes).toContainText("4 direct failures")
+  await expect(probes).toContainText("1 unavailable")
+  await expect(probes).toContainText("2 of 2 histories verified")
+})
+
 test("Raft automation hold requires review and keeps rebalance disabled", async ({
   page,
 }) => {
@@ -2855,6 +2929,21 @@ test("Raft automation hold requires review and keeps rebalance disabled", async 
               epoch: 2,
             })),
           },
+          controller: {
+            observer: "cc".repeat(16),
+            probe_revision: reviewed ? 18 : 17,
+            matches_control: true,
+            round_age_ms: reviewed ? 100 : 5001,
+            consecutive_round_failures: 0,
+            active_peers: 999,
+            healthy: 3,
+            unknown: 996,
+            suspect: 0,
+            unavailable: 0,
+            clean_elapsed_ms: reviewed ? 65000 : null,
+            witness: null,
+            repair: null,
+          },
         },
       })
     if (path.endsWith("/inventory"))
@@ -2877,6 +2966,9 @@ test("Raft automation hold requires review and keeps rebalance disabled", async 
   })
   await page.getByRole("link", { name: /Inspect the affected boots/ }).click()
   await expect(page.getByText(hold_id)).toBeVisible()
+  const probes = page.getByRole("region", { name: "Direct probes" })
+  await expect(probes).toContainText("Probe evidence is stale")
+  await expect(probes).not.toContainText("3 healthy")
   const begin = page.getByRole("button", { name: "Begin topology operation" })
   await expect(begin).toBeDisabled()
   await page.getByRole("button", { name: "Review hold" }).click()
@@ -2889,5 +2981,8 @@ test("Raft automation hold requires review and keeps rebalance disabled", async 
   await page.keyboard.press("Escape")
   await expect(dialog).toBeHidden()
   await expect(page.getByText(/Reviewed at revision 18/)).toBeVisible()
+  await expect(probes).toContainText("999 active peers")
+  await expect(probes).toContainText("996 unknown")
+  await expect(probes).toContainText("Verified 65 seconds")
   await expect(begin).toBeDisabled()
 })
