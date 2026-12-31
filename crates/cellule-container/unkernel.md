@@ -225,8 +225,8 @@ The native backend can preserve guest RAM, running Linux processes and the
 disposable root overlay between jobs. Linux parks its tasks at a consistent
 point. Cellule retires the original guest before returning the checkpoint.
 
-On a busy multi-CPU guest, Cellule waits up to 500 ms for the reported blocker
-then retries parking once within the original deadline. It never replays the command.
+A busy multi-CPU guest gets one park retry after up to 500 ms. If a task still blocks parking,
+Cellule waits one second for a final attempt within the original deadline. It never replays the command.
 
 ```rust,no_run
 use cellule::sdk::{containers::ExecOutput, Context};

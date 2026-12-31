@@ -178,7 +178,7 @@ impl Client {
     }
 
     pub(super) async fn checkpoint(&self, cpus: u32) -> Result<super::Checkpoint> {
-        let mut retry = cpus > 1;
+        let mut retries = 0;
         loop {
             let (tx, rx) = oneshot::channel();
             self.tx
@@ -186,12 +186,19 @@ impl Client {
                 .map_err(|_| anyhow::anyhow!("kernel stopped"))?;
             match rx.await.context("kernel stopped during checkpoint")?? {
                 Park::Saved(saved) => return Ok(saved),
-                Park::Busy(blocker) if retry => {
-                    // A secondary CPU can miss Linux's park deadline under
-                    // load. Give the resumed tasks a turn, then raise IRQ 8
-                    // once more inside the same cancellable operation.
-                    retry = false;
+                Park::Busy(blocker) if cpus > 1 && retries == 0 => {
+                    // The guest abandoned the park before capture. Let the
+                    // resumed tasks run, then request a new rendezvous.
+                    retries += 1;
                     asyncrt::sleep(blocker.settle()).await;
+                }
+                Park::Busy(Blocker::Task) if retries == 1 => {
+                    // An SMP workqueue can still be blocked after one drain
+                    // interval under contention. Give it two intervals with
+                    // all CPUs awake. Retry only IRQ 8 in the original future,
+                    // never the command, memory capture or publication.
+                    retries += 1;
+                    asyncrt::sleep(Blocker::Task.settle() * 2).await;
                 }
                 Park::Busy(blocker) => anyhow::bail!(
                     "kernel refused checkpoint (-16) on {cpus} vCPUs (blocker {blocker:?})"

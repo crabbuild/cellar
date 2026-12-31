@@ -72,7 +72,11 @@ async fn exercise() -> Result<()> {
     put(&ram, 128, b"cpu3\0")?;
     for (cpus, blocker, replies, expected) in [
         (8, 128, &[-16, 0][..], None),
-        (16, 64, &[-16, -16][..], Some("blocker Task")),
+        (8, 128, &[-16, -16][..], Some("blocker Cpu")),
+        (8, 64, &[-16, -16, 0][..], None),
+        (16, 64, &[-16, -16, -16][..], Some("blocker Task")),
+        (1, 64, &[-16][..], Some("blocker Task")),
+        (16, 64, &[-22][..], Some("kernel refused checkpoint (-22)")),
         (8, 0, &[-16, 0][..], None),
         (
             16,
@@ -104,7 +108,8 @@ async fn exercise() -> Result<()> {
             )?;
         }
         if replies.len() > 1 {
-            assert!(start.elapsed() >= park_blocker(&ram, blocker).settle());
+            let intervals = if replies.len() == 3 { 3 } else { 1 };
+            assert!(start.elapsed() >= park_blocker(&ram, blocker).settle() * intervals);
         }
         let outcome = futures_util::poll!(&mut request);
         let std::task::Poll::Ready(result) = outcome else {
@@ -155,7 +160,7 @@ async fn exercise() -> Result<()> {
 }
 
 #[tokio::test]
-async fn only_smp_park_busy_can_request_one_more_checkpoint() -> Result<()> {
+async fn smp_park_retries_are_bounded_by_blocker() -> Result<()> {
     let domain = asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
     let result = domain
         .run(async { asyncrt::timeout(Duration::from_secs(5), exercise()).await })

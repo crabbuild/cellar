@@ -1130,7 +1130,7 @@ jobs:
           cargo build --locked -p cellule-container --features unkernel-wasmtime --example unkernel-governor
           cargo test --locked -p cellule-container --features unkernel-wasmtime --lib -- \
             governor wasm::host::park_tests | tee "$RUNNER_TEMP/governor-tests.log"
-          grep -F 'only_smp_park_busy_can_request_one_more_checkpoint ... ok' "$RUNNER_TEMP/governor-tests.log"
+          grep -F 'smp_park_retries_are_bounded_by_blocker ... ok' "$RUNNER_TEMP/governor-tests.log"
       - name: Qualify SMP fork, isolation and clean-page reuse at 2, 4, 8 and 16 vCPUs
         env:
           CELLULE_UNKERNEL_SMP_MATRIX: "1"
