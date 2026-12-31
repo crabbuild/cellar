@@ -247,11 +247,11 @@ python3 tools/multi-raft/daemon.py --image "$image" \
 | None | A killed leader, parking and waking, blocked archive writes, maintenance of a voter, a lost quorum |
 | `--standby` | The same, with a fourth node that waits as a standby |
 | `--repair` | A failed voter that the fleet replaces from the store |
+| `--repair --foca` | Verify Foca rejoin, suspend all four listeners through fenced repair and SQL replay, then verify the new three-voter roster |
 | `--primitives` | SQL and KV bindings in two groups, at both durability minimums |
 
 Three voters need five CPUs and 11.5 GiB, and four need six CPUs and 14.5 GiB.
-`record.json` holds the outcome, and one journal for each image mode holds every
-operation.
+`record.json` holds the outcome. Each image mode has an operation journal.
 
 ## Test the public primitives
 

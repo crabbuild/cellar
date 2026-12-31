@@ -38,7 +38,7 @@ struct Removed {
     revision: u64,
 }
 
-fn publish<T: serde::Serialize>(root: &Path, file: &str, value: &T) -> Result<()> {
+pub(super) fn publish<T: serde::Serialize>(root: &Path, file: &str, value: &T) -> Result<()> {
     let staged = format!("{file}.pending");
     persist(root, &staged, &serde_json::to_vec(value)?)?;
     std::fs::rename(root.join(staged), root.join(file))?;
@@ -54,7 +54,7 @@ fn read<T: serde::de::DeserializeOwned>(root: &Path, file: &str) -> Result<Optio
     }
 }
 
-async fn await_worker<T: serde::de::DeserializeOwned>(
+pub(super) async fn await_worker<T: serde::de::DeserializeOwned>(
     root: &Path,
     file: &str,
     timeout: Duration,
@@ -314,6 +314,7 @@ async fn repair(
         directory,
     )
     .await?;
+    discovery::suspend(root, ledger).await?;
     let (leader, _, _) = recovery::observe_leader(client, addresses, None, 1, original).await?;
     let retry = (std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -440,6 +441,14 @@ async fn repair(
         "isolation_digest":hex::encode(removed.isolation_digest())}))?;
     let ingress = spare.managed_addresses().await?;
     let replacement_routes = [ingress, addresses[1].clone(), addresses[2].clone()];
+    discovery::observe(
+        client,
+        &replacement_routes,
+        "foca_repaired",
+        removed.applied_revision(),
+        ledger,
+    )
+    .await?;
     let term =
         maintenance::handoff_to(client, &replacement_routes, &REPAIRED, 0, &archived).await?;
     for adapter in Ingress::ALL {
@@ -480,6 +489,14 @@ async fn repair(
             "ingress":adapter.label(),"replayed":replay,"written":written}),
         )?;
     }
+    discovery::resume(
+        root,
+        client,
+        &replacement_routes,
+        removed.applied_revision(),
+        ledger,
+    )
+    .await?;
     let [ingress, _, _] = replacement_routes;
     Ok(ingress)
 }

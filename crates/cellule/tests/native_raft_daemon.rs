@@ -807,6 +807,7 @@ async fn qualify() -> Result<()> {
     if std::env::var_os(managed::RUSTFS_ENDPOINT).is_none() {
         managed::open_deployment_store(root.path())?;
     }
+    managed::discovery::initialize()?;
     managed::initialize(root.path()).await?;
     let mut cluster = Vec::new();
     for i in 0u8..3 {
@@ -855,6 +856,7 @@ async fn qualify() -> Result<()> {
         managed::verify_deployment_leases(root.path(), cluster.len()).await?;
         ledger.record(serde_json::json!({"phase":"rustfs_node_leases","voters":cluster.len()}))?;
     }
+    managed::discovery::observe(&client, &addresses, "foca_initial", 0, &mut ledger).await?;
     let mut acknowledged = Vec::new();
     for (name, ingress) in [("one", Ingress::Native), ("two", Ingress::Axum)] {
         let command = format!("{}:1", hex::encode([90; 16]));
@@ -988,6 +990,7 @@ async fn qualify() -> Result<()> {
         &mut ledger,
     )
     .await?;
+    managed::discovery::observe(&client, &addresses, "foca_rejoined", 0, &mut ledger).await?;
     let maintained = managed::maintenance::qualify(
         root.path(),
         &client,

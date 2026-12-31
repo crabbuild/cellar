@@ -132,6 +132,7 @@ impl Voter {
         } else {
             std::fs::create_dir(&disk)?;
         }
+        managed::discovery::issue(&disk)?;
         let catalog = std::fs::read_to_string(root.join(managed::DOCKER_CATALOG))?;
         ensure!(lower_hex(&catalog, 32), "invalid rooted Fleet catalog ID");
         let fleet_node = hex::encode(managed::node(u8::try_from(index)?)?.bytes());
@@ -204,6 +205,9 @@ impl Voter {
             "--env",
             "CELLULE_RAFT_DOCKER_VOTER=1",
         ]);
+        if managed::discovery::enabled() {
+            command.args(["--env", &format!("{}=1", managed::discovery::ENABLED)]);
+        }
         if repair_enabled {
             command.args(["--env", "RUST_LOG=warn,cellule_raft_repair=debug"]);
         }

@@ -19,6 +19,7 @@ from backend_control import atomic_json
 from cell_groups import backend
 from store_probe import probe
 from daemon_primitives import verify as verify_primitives
+from daemon_discovery import verify as verify_discovery
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools/perf"))
@@ -247,7 +248,8 @@ def verify_repair(events):
 
 
 def execute(mode, output, remote, credentials, build, engine, lab, standby=False, repair=False, node_memory_gib=3,
-            primitive_minimum=None, node_cpus=1):
+            primitive_minimum=None, node_cpus=1, foca=False):
+    require(not foca or repair, "Foca qualification requires --repair")
     docker, guest = lab.docker, lab.guest
     run = secrets.token_hex(8)
     directory = f"{lab.scratch}/cellule-daemon-{run}"
@@ -274,6 +276,8 @@ def execute(mode, output, remote, credentials, build, engine, lab, standby=False
         env["CELLULE_RAFT_DAEMON_STANDBY_GATE"] = "1"
     if repair:
         env["CELLULE_RAFT_DAEMON_REPAIR_GATE"] = "1"
+    if foca:
+        env["CELLULE_RAFT_DAEMON_FOCA_GATE"] = "1"
     if primitive_minimum:
         require(not standby and not repair and primitive_minimum in ("quorum", "s3"),
                 "invalid primitive campaign")
@@ -351,6 +355,8 @@ def execute(mode, output, remote, credentials, build, engine, lab, standby=False
             verify_standby(events)
         if repair:
             verify_repair(events)
+        if foca:
+            verify_discovery(events)
         modes = ("native", "axum")
         cells = (("one", "native"), ("two", "axum"))
         require(events[0]["store"] == "rustfs_catalog_archives_and_node_leases"
@@ -420,9 +426,13 @@ def main():
     extension = parser.add_mutually_exclusive_group()
     extension.add_argument("--standby", action="store_true", help="qualify and bind a fourth repair standby")
     extension.add_argument("--repair", action="store_true", help="qualify Docker-fenced replacement from RustFS")
+    parser.add_argument("--foca", action="store_true",
+                        help="with --repair, verify gossip rejoin, targeted-only replacement and Foca resume")
     extension.add_argument("--primitives", action="store_true",
                            help="qualify normal SQL/KV bindings in two managed RF3 groups")
     args = parser.parse_args()
+    if args.foca and not args.repair:
+        parser.error("--foca requires --repair")
     remote, credentials = backend(args.backend.resolve())
     lab = Lab(remote["profile"], remote["context"], args.colima_home.resolve())
     docker = lab.docker
@@ -442,7 +452,7 @@ def main():
               "scope": "three Linux voters with separate cgroups and disks in one VM",
               "node_limits": {"cpus": args.node_cpus, "memory_bytes": args.node_memory_gib * 1024**3},
               "repair_standby": args.standby, "failed_voter_repair": args.repair,
-              "primitive_bindings": args.primitives,
+              "primitive_bindings": args.primitives, "foca_repair": args.foca,
               "colima": {"profile": lab.profile, "context": lab.context, "home": str(lab.home), "engine_id": engine}}
     atomic_json(output / "record.json", report)
     try:
@@ -450,7 +460,7 @@ def main():
             for minimum in (("quorum", "s3") if args.primitives else (None,)):
                 execute(mode, output, remote, credentials, build, engine, lab, standby=args.standby, repair=args.repair,
                         node_memory_gib=args.node_memory_gib, primitive_minimum=minimum,
-                        node_cpus=args.node_cpus)
+                        node_cpus=args.node_cpus, foca=args.foca)
         report["status"] = "PASSED"
     except Exception:
         report["status"] = "FAILED"
