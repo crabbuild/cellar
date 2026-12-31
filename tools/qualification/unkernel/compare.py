@@ -418,8 +418,13 @@ def summarize(runs, metrics=METRICS):
             publications[name] = dict(
                 incremental=sum(w["incremental"] for w in writes),
                 full=sum(not w["incremental"] for w in writes),
-                median={k: statistics.median(w[k] for w in writes) for k in PHASES + SIZES})
+                median={k: statistics.median(w[k] for w in writes) for k in PHASES + SIZES},
+                publish_us=percentiles(w["publish_us"] for w in writes))
         latencies["publications"] = publications
+        # A periodic database stall can fall on either transaction.
+        latencies["combined_publish_us"] = percentiles(
+            pair[name]["publish_us"] for run in runs for pair in run["publications"]
+            for name in ("fork", "reopen"))
     return dict(latencies, observations=len(rows),
                 mean_wall_seconds=statistics.mean(run["seconds"] for run in runs),
                 mean_peak_mib=statistics.mean(run["peak_rss_bytes"] for run in runs) / 2**20,

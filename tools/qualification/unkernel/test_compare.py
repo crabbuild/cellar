@@ -480,6 +480,17 @@ class Paired(unittest.TestCase):
         self.assertEqual(report["fork"]["incremental"], 2)
         self.assertEqual(report["reopen"]["full"], 2)
         self.assertEqual(report["reopen"]["median"]["sealed_bytes"], 2 << 20)
+        # Keep stalls visible even when the median and p95 are unchanged.
+        slow = publications()
+        slow[0]["reopen"]["publish_us"] = 99
+        tail = dict(valid, samples=[[100] * len(METRICS)] * 60,
+                    publications=publications() * 59 + slow)
+        pooled = summarize([validate(tail, 60, "compact", True)])
+        # One outlier reaches p99 in 60 reopens, but not in 120 writes.
+        self.assertEqual(pooled["combined_publish_us"]["p99"], 0)
+        summary = pooled["publications"]
+        self.assertEqual(summary["reopen"]["publish_us"], {"p50": 0, "p95": 0, "p99": 99})
+        self.assertEqual(summary["fork"]["publish_us"]["p99"], 0)
         for bad in (None, [], [None], [{}], publications() * 2):
             with self.assertRaisesRegex(ValueError, "publication"):
                 validate(dict(data, publications=bad), 1, "compact", True)

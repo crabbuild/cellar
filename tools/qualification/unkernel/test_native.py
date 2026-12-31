@@ -205,24 +205,24 @@ class Native(unittest.TestCase):
     def test_performance_checks_both_cache_states_and_requires_startup(self):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(native.compare, "measure") as measure, \
-                patch.object(native.compare, "summarize", return_value={"observations": 40}):
+                patch.object(native.compare, "summarize", return_value={"observations": 120}):
             root = Path(directory)
             measure.return_value = {}
             with self.assertRaisesRegex(ValueError, "startup"):
                 native.performance("host", "kernel", root)
             self.assertFalse((root / "performance.json").exists())
             measure.reset_mock()
-            measure.return_value = {"prepared_startup_us": [3] * 20}
+            measure.return_value = {"prepared_startup_us": [3] * 60}
             native.performance("host", "kernel", root)
             cold, warm = measure.call_args_list
             self.assertFalse(cold.kwargs["hit"])
             self.assertTrue(warm.kwargs["hit"])
             self.assertEqual(cold.kwargs["cache"], warm.kwargs["cache"])
             self.assertNotEqual(cold.args[2], warm.args[2])
-            self.assertEqual(cold.args[3:], (20, 1, "parallel-cached-jit"))
+            self.assertEqual(cold.args[3:], (60, 1, "parallel-cached-jit"))
             report = json.loads((root / "performance.json").read_text())
             self.assertEqual(len(report["runs"]), 2)
-            self.assertEqual(report["summary"]["observations"], 40)
+            self.assertEqual(report["summary"]["observations"], 120)
 
     def test_guest_ninep_rejects_missing_case_bad_order_and_invalid_timing(self):
         rows = [dict(round=r, reverse=rev, files=n, case=op, elapsed_us=10+r)

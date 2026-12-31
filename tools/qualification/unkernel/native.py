@@ -255,9 +255,11 @@ def performance(binary, kernel, output):
         root = Path(directory).resolve()
         cache = root / "cache"
         runs = []
+        # Match the paired suite and pool 120 publications of each kind.
+        # With only 40, nearest-rank p99 is always the single worst sample.
         for hit in (False, True):
             run = compare.measure(binary, kernel, root / ("warm" if hit else "cold"),
-                                  20, 1, "parallel-cached-jit", cache=cache, hit=hit)
+                                  60, 1, "parallel-cached-jit", cache=cache, hit=hit)
             if "prepared_startup_us" not in run:
                 raise ValueError("missing prepared startup timing")
             runs.append(run)

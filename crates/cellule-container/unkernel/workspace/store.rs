@@ -318,8 +318,12 @@ impl Head {
                 &args,
             )?;
             ensure!(rows.len() == 1, WorkspaceFenced);
+            // Release the old delta's overflow pages before allocating its
+            // replacement. The CAS above and the insert below share one
+            // rollback boundary. The new base must survive even if no other
+            // head or template pins it between these two statements.
+            Self::collect_except(db, &self.artifact, Some(&commit.base.id))?;
             Self::write_capture(db, commit)?;
-            Self::collect(db, &self.artifact)?;
             if let Some(limit) = self.retention {
                 limit.check_bytes(db)?;
             }
@@ -342,26 +346,34 @@ impl Head {
     }
 
     pub fn collect(db: &Storage, artifact: &str) -> Result<()> {
-        if !artifact.is_empty() {
-            let (_, removed, _) = db.sql(
-                "DELETE FROM unkernel_workspace_deltas WHERE artifact=?1
+        Self::collect_except(db, artifact, None)
+    }
+
+    fn collect_except(db: &Storage, artifact: &str, keep_base: Option<&str>) -> Result<()> {
+        if artifact.is_empty() || Some(artifact) == keep_base {
+            return Ok(());
+        }
+        let (_, removed, _) = db.sql(
+            "DELETE FROM unkernel_workspace_deltas WHERE artifact=?1
                 AND NOT EXISTS (SELECT 1 FROM unkernel_workspaces WHERE artifact=?1)
                 AND NOT EXISTS (SELECT 1 FROM unkernel_workspace_templates WHERE artifact=?1)
                 RETURNING base",
-                &[artifact.into()],
-            )?;
-            let base = match removed.first() {
-                Some(row) => row[0].as_str().context("invalid workspace base")?,
-                None => artifact,
-            };
-            db.sql(
-                "DELETE FROM unkernel_workspace_parts WHERE artifact=?1
+            &[artifact.into()],
+        )?;
+        let base = match removed.first() {
+            Some(row) => row[0].as_str().context("invalid workspace base")?,
+            None => artifact,
+        };
+        if Some(base) == keep_base {
+            return Ok(());
+        }
+        db.sql(
+            "DELETE FROM unkernel_workspace_parts WHERE artifact=?1
                 AND NOT EXISTS (SELECT 1 FROM unkernel_workspace_deltas WHERE base=?1)
                 AND NOT EXISTS (SELECT 1 FROM unkernel_workspaces WHERE artifact=?1)
                 AND NOT EXISTS (SELECT 1 FROM unkernel_workspace_templates WHERE artifact=?1)",
-                &[base.into()],
-            )?;
-        }
+            &[base.into()],
+        )?;
         Ok(())
     }
 }
