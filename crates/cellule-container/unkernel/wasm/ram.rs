@@ -95,7 +95,14 @@ impl<'a> Ram<'a> {
         let (first, rest) = out.split_at_mut(head.len());
         let (middle, last) = rest.split_at_mut(std::mem::size_of_val(words));
         load_bytes(head, first);
-        for (src, dst) in words.iter().zip(middle.as_chunks_mut::<8>().0) {
+        // Batch aligned words on exclusive scans. Keep every guest
+        // access atomic, including the partial final group.
+        let (groups, rest) = words.as_chunks::<4>();
+        let (bufs, end) = middle.as_chunks_mut::<8>().0.as_chunks_mut::<4>();
+        for (src, dst) in groups.iter().zip(bufs) {
+            *dst = src.each_ref().map(|word| word.load(Relaxed).to_ne_bytes());
+        }
+        for (src, dst) in rest.iter().zip(end) {
             *dst = src.load(Relaxed).to_ne_bytes();
         }
         load_bytes(tail, last);
@@ -109,7 +116,14 @@ impl<'a> Ram<'a> {
         let (first, rest) = data.split_at(head.len());
         let (middle, last) = rest.split_at(std::mem::size_of_val(words));
         store_bytes(head, first);
-        for (dst, src) in words.iter().zip(middle.as_chunks::<8>().0) {
+        let (groups, rest) = words.as_chunks::<4>();
+        let (bufs, end) = middle.as_chunks::<8>().0.as_chunks::<4>();
+        for (dst, src) in groups.iter().zip(bufs) {
+            for i in 0..4 {
+                dst[i].store(u64::from_ne_bytes(src[i]), Relaxed);
+            }
+        }
+        for (dst, src) in rest.iter().zip(end) {
             dst.store(u64::from_ne_bytes(*src), Relaxed);
         }
         store_bytes(tail, last);

@@ -155,6 +155,28 @@ class Native(unittest.TestCase):
             with self.subTest(elapsed=elapsed, wall=wall), self.assertRaises(ValueError):
                 native.overlap_us(report, elapsed, wall)
 
+    def test_performance_checks_both_cache_states_and_requires_startup(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(native.compare, "measure") as measure, \
+                patch.object(native.compare, "summarize", return_value={"observations": 40}):
+            root = Path(directory)
+            measure.return_value = {}
+            with self.assertRaisesRegex(ValueError, "startup"):
+                native.performance("host", "kernel", root)
+            self.assertFalse((root / "performance.json").exists())
+            measure.reset_mock()
+            measure.return_value = {"prepared_startup_us": [3] * 20}
+            native.performance("host", "kernel", root)
+            cold, warm = measure.call_args_list
+            self.assertFalse(cold.kwargs["hit"])
+            self.assertTrue(warm.kwargs["hit"])
+            self.assertEqual(cold.kwargs["cache"], warm.kwargs["cache"])
+            self.assertNotEqual(cold.args[2], warm.args[2])
+            self.assertEqual(cold.args[3:], (20, 1, "parallel-cached-jit"))
+            report = json.loads((root / "performance.json").read_text())
+            self.assertEqual(len(report["runs"]), 2)
+            self.assertEqual(report["summary"]["observations"], 40)
+
     def test_cold_stage_orders_samples_and_percentiles(self):
         counts = (1, 3, 4, 16, 32)
         samples = [dict(round=r, reverse=rev, files=n, elapsed_us=1+r)

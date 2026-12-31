@@ -609,7 +609,23 @@ jobs:
             --example native-unkernel --example unkernel-bench
           reports=$(mktemp -d "$RUNNER_TEMP/native.XXXXXXXX")
           echo "REPORTS=$reports" >> "$GITHUB_ENV"
+      - name: Measure CPU, prepared startup and durable restore
+        if: inputs.mode == 'linux-native'
+        run: |
+          cargo build --release --locked -j2 -p cellule-container --features unkernel-wasmtime --example unkernel-compare
+          python3 -m tools.qualification.unkernel.native performance target/release/examples/unkernel-compare \
+            "$REPORTS/performance" --expect-arch "${{ matrix.arch }}"
+      - name: Measure private 9P requests in both tree size orders
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && inputs.mode == 'linux-native' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$REPORTS/9p"
+          cargo test --release --locked -j2 -p cellule-container --features unkernel-wasmtime --lib -- \
+            --exact unkernel::wasm::input::tests::private_tree_wire_performance --nocapture --test-threads=1 \
+            | sed -n 's/^.*NINEP //p' > "$REPORTS/9p/wire.json"
+          jq -e '.iterations == 128 and (.samples | length == 240) and all(.samples[]; .ns > 0)' "$REPORTS/9p/wire.json"
       - name: Verify a fresh guest for every application launch
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           python3 -m tools.qualification.unkernel.native applications target/release/examples/native-unkernel \
             "$REPORTS/apps" --expect-arch "${{ matrix.arch }}"

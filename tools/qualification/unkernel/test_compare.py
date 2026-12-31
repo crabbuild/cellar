@@ -411,6 +411,12 @@ class Paired(unittest.TestCase):
         data = dict(profile="compute", transfer_bytes=65553, cache_hit=False, rewrite_hit=False,
                     compile_us=12, samples=[[1] * len(METRICS)], publications=publications())
         self.assertEqual(validate(data, 1, "compute", False), data)
+        timed = dict(data, prepared_startup_us=[1], seconds=1, cpu_seconds=1, peak_rss_bytes=1)
+        validate(timed, 1, "compute", False)
+        self.assertEqual(summarize([timed])["prepared_startup_us"], {"p50": 1, "p95": 1, "p99": 1})
+        for bad in (None, [], [1, 1], [True], [0], [2]):
+            with self.assertRaisesRegex(ValueError, "prepared startup"):
+                validate(dict(data, prepared_startup_us=bad), 1, "compute", False)
         for changes in (dict(profile="serial"), dict(cache_hit=True), dict(rewrite_hit=True),
                         dict(compile_us=0), dict(samples=[]), dict(samples=[[1] * 8]),
                         dict(samples=[[1] * (len(METRICS) - 2)]),

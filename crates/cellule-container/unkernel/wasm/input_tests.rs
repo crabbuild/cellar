@@ -953,3 +953,99 @@ fn directory_link_counts_follow_replacement_detach_and_inferred_parents() -> Res
     );
     Ok(())
 }
+
+// Time the real wire decoder and response builder with a fixed amount of
+// work per sample. Keep tree construction, validation and JSON outside the
+// timer. Both size orders exercise the same warmed server and reply buffer.
+#[test]
+fn private_tree_wire_performance() -> Result<()> {
+    use crate::unkernel::ShareLimits;
+    use cellule::asyncrt::instant;
+    use serde_json::json;
+
+    let mut servers = Vec::new();
+    for entries in [16usize, 512, 4096] {
+        let mut tree: Vec<_> = (0..entries - 1)
+            .map(|i| (format!("d{i:04}/"), vec![]))
+            .collect();
+        tree.push(("d0000/file".into(), vec![0x35; 4096]));
+        let input = Input::private_with_limits(tree, ShareLimits::new(entries, 1)?)?;
+        let mut server = Server::new(input);
+        server.bind(1, ROOT).unwrap();
+        assert_eq!(attributes(&mut server, 1)?.1, entries as u64 + 1);
+        let stat = exchange(&mut server, 8, &1u32.to_le_bytes())?;
+        assert_eq!(u64::from_le_bytes(stat[23..31].try_into()?), 255);
+        assert_eq!(u64::from_le_bytes(stat[47..55].try_into()?), 0);
+        servers.push((entries, server));
+    }
+
+    let mut attr = 1u32.to_le_bytes().to_vec();
+    attr.extend(0x7ffu64.to_le_bytes());
+    let walk = frame(110, b"\x01\0\0\0\x02\0\0\0\x02\0\x05\0d0000\x04\0file");
+    let range = |fid: u32, count: u32| {
+        let mut bytes = fid.to_le_bytes().to_vec();
+        bytes.extend(0u64.to_le_bytes());
+        bytes.extend(count.to_le_bytes());
+        bytes
+    };
+    let mut page = range(2, 4096);
+    page.extend([0xa7; 4096]);
+    let clunk = frame(120, &2u32.to_le_bytes());
+    let metadata = [frame(24, &attr), frame(8, &1u32.to_le_bytes())].concat();
+    let lookup = [walk.clone(), clunk.clone()].concat();
+    let listing = frame(40, &range(1, 29 * 8));
+    let transfer = [walk, frame(118, &page), frame(116, &range(2, 4096)), clunk].concat();
+    let cases = [
+        ("getattr_statfs", metadata, &[25, 9][..]),
+        ("walk_clunk", lookup, &[111, 121][..]),
+        ("readdir_8", listing, &[41][..]),
+        ("walk_write_read_clunk", transfer, &[111, 119, 117, 121][..]),
+    ];
+    let mut samples = Vec::new();
+    let iterations = if cfg!(debug_assertions) { 2 } else { 128 };
+    for round in 0..20 {
+        let reverse = round % 2 == 1;
+        for i in 0..servers.len() {
+            let index = if reverse { servers.len() - 1 - i } else { i };
+            let (entries, server) = &mut servers[index];
+            for (case, request, kinds) in &cases {
+                let mut reply = Vec::new();
+                server.feed(request, &mut reply)?;
+                let mut frames = reply.as_slice();
+                for &kind in *kinds {
+                    assert_eq!(frames[4], kind);
+                    let size = u32::from_le_bytes(frames[..4].try_into()?) as usize;
+                    let (response, tail) = frames.split_at(size);
+                    match kind {
+                        41 => assert_eq!(response.len(), 11 + 29 * 8),
+                        111 => assert_eq!(&response[7..9], &2u16.to_le_bytes()),
+                        119 => assert_eq!(&response[7..], &4096u32.to_le_bytes()),
+                        117 => assert_eq!(&response[11..], &[0xa7; 4096]),
+                        _ => {}
+                    }
+                    frames = tail;
+                }
+                assert!(frames.is_empty());
+                let expected = reply.clone();
+                let start = instant();
+                for _ in 0..iterations {
+                    reply.clear();
+                    server.feed(request, &mut reply)?;
+                    std::hint::black_box(&reply);
+                }
+                let elapsed = start.elapsed().as_nanos();
+                assert_eq!(reply, expected);
+                assert_eq!(server.fids.len(), 1);
+                samples.push(
+                    json!({"entries":entries, "case":case, "round":round, "reverse":reverse,
+                    "ns":elapsed}),
+                );
+            }
+        }
+    }
+    assert_eq!(samples.len(), 240);
+    let report = json!({"iterations":iterations, "samples":samples});
+    cellule::cli_output::Output::new(cellule::cli_output::Format::Text)
+        .line(format_args!("NINEP {report}"))?;
+    Ok(())
+}

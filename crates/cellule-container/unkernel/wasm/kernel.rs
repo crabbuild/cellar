@@ -58,6 +58,7 @@ pub struct Image {
     iterations: Option<Arc<std::sync::atomic::AtomicU64>>,
     engine: Engine,
     kernel: Module,
+    exports: TaskExports,
     ranks: Option<super::compact::Ranks>,
     initrd: Arc<[u8]>,
     template: Arc<super::disk::Template>,
@@ -658,6 +659,7 @@ impl Image {
             #[cfg(feature = "unkernel-kvm")]
             iterations: (profile == Profile::KvmLoops).then(Arc::default),
             engine,
+            exports: TaskExports::resolve(&kernel, shared_init)?,
             kernel,
             initrd: initrd.context("missing unkernel initramfs")?,
             root: None,
@@ -960,11 +962,6 @@ impl Image {
             .map(super::kvm::Machine::open)
             .transpose()?
             .map(|v| Arc::new(Mutex::new(v)));
-        let registers = if self.cpus > 1 || self.hardware {
-            &REGISTERS[..]
-        } else {
-            &REGISTERS[..2]
-        };
         if self.cpus > 1 || self.hardware {
             let cpus = self.cpus;
             linker.func_wrap("unkernel", "wasm_cpu_count", move || cpus as i32)?;
@@ -1182,7 +1179,7 @@ impl Image {
                 smp: self.cpus > 1,
             }),
             secondary,
-            registers,
+            &self.exports,
         );
         while !stop.is_cancelled() {
             if let Poll::Ready(result) = current.as_mut().poll(&mut cx) {
@@ -1209,7 +1206,7 @@ impl Image {
                     Some((switch.prev, switch.next)),
                     None,
                     None,
-                    registers,
+                    &self.exports,
                 )
             } else {
                 tasks.remove(&switch.next).context("unknown Linux task")?
@@ -1226,7 +1223,33 @@ struct Switch {
     dead: bool,
 }
 
-const REGISTERS: [&str; 4] = ["reg0", "reg1", "reg2", "reg3"];
+// Resolve names once per compiled kernel. Only module indices are shared.
+// Each guest and task still obtains fresh handles from its own Store.
+struct TaskExports {
+    registers: Vec<wasmtime::ModuleExport>,
+    fork: wasmtime::ModuleExport,
+    irq: wasmtime::ModuleExport,
+}
+
+impl TaskExports {
+    fn resolve(kernel: &Module, shared: bool) -> Result<Self> {
+        let lookup = |name: &str| {
+            kernel
+                .get_export_index(name)
+                .with_context(|| format!("missing kernel export {name}"))
+        };
+        let count = if shared { 4 } else { 2 };
+        Ok(Self {
+            registers: ["reg0", "reg1", "reg2", "reg3"]
+                .into_iter()
+                .take(count)
+                .map(lookup)
+                .collect::<Result<_>>()?,
+            fork: lookup("ret_from_fork")?,
+            irq: lookup("wasm_host_irqs")?,
+        })
+    }
+}
 
 struct State {
     host: Host,
@@ -1305,7 +1328,7 @@ fn task<'a>(
     fork: Option<(i64, i64)>,
     restore: Option<Restore>,
     secondary: Option<(i64, bool)>,
-    registers: &'static [&'static str],
+    exports: &'a TaskExports,
 ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
     Box::pin(async move {
         // Count live continuations across all CPUs, including parked tasks.
@@ -1332,8 +1355,13 @@ fn task<'a>(
         let linux = pre.instantiate_async(&mut store).await?;
         // Resolve exports once per new task, before any guest entry point.
         let mut globals = [None; 4];
-        for (slot, name) in globals.iter_mut().zip(registers) {
-            *slot = Some(linux.get_global(&store, name).context("missing register")?);
+        for (slot, index) in globals.iter_mut().zip(&exports.registers) {
+            *slot = Some(
+                linux
+                    .get_module_export(&mut store, index)
+                    .and_then(wasmtime::Extern::into_global)
+                    .context("missing register")?,
+            );
         }
         store.data_mut().registers = globals;
         if let Some(params) = fork {
@@ -1342,7 +1370,10 @@ fn task<'a>(
                 global.set(&mut store, value)?;
             }
             linux
-                .get_typed_func::<(i64, i64), ()>(&mut store, "ret_from_fork")?
+                .get_module_export(&mut store, &exports.fork)
+                .and_then(wasmtime::Extern::into_func)
+                .context("missing fork entry")?
+                .typed::<(i64, i64), ()>(&store)?
                 .call_async(&mut store, params)
                 .await?;
         } else if let Some((idle, resume)) = secondary {
@@ -1357,14 +1388,15 @@ fn task<'a>(
                 .await?;
         } else {
             let irq = linux
-                .get_global(&mut store, "wasm_host_irqs")
+                .get_module_export(&mut store, &exports.irq)
+                .and_then(wasmtime::Extern::into_global)
                 .context("missing IRQ address")?
                 .get(&mut store);
             state.lock().unwrap().host.irq = irq.unwrap_i64() as usize;
             // The single-CPU module uses preloaded active segments and
             // already zeroed RAM. Hardware keeps its original initialization
             // order because the hypervisor owns its stage-two mapping.
-            let shared = registers.len() == 4;
+            let shared = exports.registers.len() == 4;
             let saved_smp = restore.as_ref().is_some_and(|r| r.smp);
             let initialize = shared
                 .then(|| linux.get_typed_func::<(), ()>(&mut store, "initialize"))

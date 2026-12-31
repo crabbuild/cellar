@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import time
 
-from . import applications
+from . import applications, compare
 from .compare import BASE_KERNEL
 from .fetch import SMP_SHA256
 from .soak import ELF_MACHINES, digest, require_native
@@ -218,9 +218,26 @@ def staging(binary, kernel, output):
         (output / "staging.json").write_text(json.dumps(report, indent=2))
 
 
+def performance(binary, kernel, output):
+    """Keep both raw processes and the summary, with independent guest data."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        cache = root / "cache"
+        runs = []
+        for hit in (False, True):
+            run = compare.measure(binary, kernel, root / ("warm" if hit else "cold"),
+                                  20, 1, "parallel-cached-jit", cache=cache, hit=hit)
+            if "prepared_startup_us" not in run:
+                raise ValueError("missing prepared startup timing")
+            runs.append(run)
+        report = dict(runs=runs, summary=compare.summarize(runs))
+        (output / "performance.json").write_text(json.dumps(report, indent=2))
+        print(json.dumps(report["summary"]), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=("applications", "checkpoints", "staging", "mixed"))
+    parser.add_argument("suite", choices=("applications", "checkpoints", "staging", "mixed", "performance"))
     parser.add_argument("binary", type=Path)
     parser.add_argument("output", type=Path, help="new directory for JSON reports only")
     parser.add_argument("--unrestricted", action="store_true",
@@ -259,6 +276,8 @@ def main():
     }, indent=2))
     if args.suite == "applications":
         applications.run(binary, kernel, args.output)
+    elif args.suite == "performance":
+        performance(binary, kernel, args.output)
     elif args.suite == "staging":
         staging(binary, kernel, args.output)
     elif args.suite == "mixed":

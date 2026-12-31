@@ -222,6 +222,12 @@ def validate(data, rounds, profile, hit, transfer_bytes=DEFAULT_TRANSFER_BYTES):
                 or min(row[-2:]) <= 0
                 for row in rows)):
         raise ValueError("invalid benchmark samples")
+    if "prepared_startup_us" in data:
+        startup = data["prepared_startup_us"]
+        if (not isinstance(startup, list) or len(startup) != rounds
+                or any(type(us) is not int or not 0 < us <= row[1]
+                       for us, row in zip(startup, rows, strict=True))):
+            raise ValueError("invalid prepared startup samples")
     if profile is not None:
         validate_publications(data.get("publications"), rows)
     else:
@@ -369,6 +375,9 @@ def summarize(runs, metrics=METRICS):
         if elapsed_us:
             latencies["shell_calls_per_second"] = len(rows) * 1_000_000 / elapsed_us
         latencies["sustained_shell"] = sustained_shell(runs, shell)
+    if all("prepared_startup_us" in run for run in runs):
+        latencies["prepared_startup_us"] = percentiles(
+            us for run in runs for us in run["prepared_startup_us"])
     if all("save_admission_waits" in run for run in runs):
         latencies["save_admission_waits"] = sum(run["save_admission_waits"] for run in runs)
     if all("jit_activity" in run for run in runs):

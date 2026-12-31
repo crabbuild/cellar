@@ -130,18 +130,12 @@ impl Tracker {
         flags: &SharedMemory,
         free: &[u8],
         bits: usize,
-        overlay: &[Run],
     ) -> Result<()> {
         // A free page can contain stale nonzero RAM. If Linux reallocates
         // it without writing, it must still be sampled on the next capture.
         let mut initial = vec![0; image.data.len().div_ceil(PAGE)];
         for (page, flag) in initial.iter_mut().take(bits).enumerate() {
             *flag = (free[page / 8] >> (page % 8)) & 1;
-        }
-        // Prepare one dirty map for the whole overlay, including explicit
-        // zero pages. A subsequent capture must never reuse the old data.
-        for (at, bytes) in overlay {
-            initial[at / PAGE..(at + bytes.len()).div_ceil(PAGE)].fill(1);
         }
         host::put(flags, 0, &initial)?;
         self.image = Arc::downgrade(image);
@@ -255,7 +249,7 @@ impl Tracker {
         if self.can_remap(flags) {
             if let Some(saved) = Memory::capture_backed(ram, &free, bits, &account)? {
                 if let (Some(image), Some(flags)) = (&saved.image, flags) {
-                    self.arm(image, flags, &free, bits, &[])?;
+                    self.arm(image, flags, &free, bits)?;
                 } else if let Some(image) = &saved.image {
                     self.remember(image, &account);
                 }
@@ -751,9 +745,18 @@ impl Memory {
                 image.install(memory)?;
             }
             if let Some(flags) = flags {
-                let mut temporary = Pages::new(self.account.clone());
-                temporary.grow(self.size.div_ceil(PAGE))?;
-                tracker.arm(image, flags, &[], 0, &self.overlay)?;
+                // No Linux free map on restore. Reset just the flag bytes
+                // belonging to guest pages, leaving any paired sentinel
+                // untouched. A static zero chunk avoids a VM-sized scratch
+                // reservation. Mark explicit erasures like ordinary patches.
+                let count = self.size.div_ceil(PAGE);
+                for at in (0..count).step_by(ZERO.len()) {
+                    host::put(flags, at, &ZERO[..(count - at).min(ZERO.len())])?;
+                }
+                for (at, bytes) in &self.overlay {
+                    super::dirty::mark(Some(flags), *at, bytes.len())?;
+                }
+                tracker.image = Arc::downgrade(image);
             } else {
                 tracker.remember(image, &self.account);
             }

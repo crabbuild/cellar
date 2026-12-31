@@ -366,19 +366,24 @@ impl Cell for Comparison {
             check(parent.run(&ctx, shell("echo parent >/tmp/id")).await?, b"")?;
             let mut samples = Vec::new();
             let mut publications = Vec::new();
+            let mut startup = Vec::with_capacity(self.rounds);
             for ((warm_us, shell_us, [file, hash, compression]), (upload, download)) in
                 warm.into_iter().zip(transfers)
             {
                 let round = samples.len() + 1;
                 progress(round, "restore prepared guest");
                 let start = cellule::asyncrt::instant();
-                check(
-                    self.runtime
-                        .run_prepared(&ctx, &template, Job::new(["uname", "-s"]))
-                        .await?,
-                    b"Linux\n",
-                )?;
+                let (output, ready) = self
+                    .runtime
+                    .run_prepared_timed(&ctx, &template, Job::new(["uname", "-s"]))
+                    .await?;
+                check(output, b"Linux\n")?;
                 let prepared = start.elapsed().as_micros();
+                ensure!(
+                    ready.as_micros() <= prepared,
+                    "startup exceeded prepared call"
+                );
+                startup.push(ready.as_micros());
                 progress(round, "fork child and commit");
                 let start = cellule::asyncrt::instant();
                 let mut child = parent.fork(&ctx, "child").await?;
@@ -432,6 +437,7 @@ impl Cell for Comparison {
             progress(0, "serialize results");
             report["samples"] = json!(samples);
             report["publications"] = json!(publications);
+            report["prepared_startup_us"] = json!(startup);
             if !activity.is_empty() {
                 report["jit_activity"] = json!(activity);
             }
