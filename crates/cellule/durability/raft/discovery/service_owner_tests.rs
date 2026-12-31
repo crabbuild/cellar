@@ -1147,11 +1147,12 @@ async fn enrollment_follows_mixed_campaign_and_retires_only_its_boot() -> Result
     };
     let serving = catalog.clone();
     let (stop, rx) = watch::channel(false);
+    let (report, latest) = watch::channel(None);
     let task = domain.spawn(async move {
         let mut issued = Vec::new();
         let mut wrong_root = true;
         enrollment
-            .run(
+            .run_supervised(
                 &serving,
                 path,
                 |req| {
@@ -1172,6 +1173,8 @@ async fn enrollment_follows_mixed_campaign_and_retires_only_its_boot() -> Result
                         })
                     }
                 },
+                watch::channel(None).1,
+                report,
                 rx,
             )
             .await?;
@@ -1212,6 +1215,22 @@ async fn enrollment_follows_mixed_campaign_and_retires_only_its_boot() -> Result
                     );
                     asyncrt::sleep(Duration::from_millis(30)).await;
                 };
+                let handle = latest.borrow().clone().context("missing enrolled boot")?;
+                ensure!(handle.boot == next.boot && handle.process == next.process);
+                asyncrt::timeout(TIMEOUT, async {
+                    while handle.page(None, 1)?.is_none() {
+                        asyncrt::sleep(Duration::from_millis(20)).await;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await??;
+                if i == 0 {
+                    handle
+                        .set_discovery_mode(RaftDiscoveryMode::ObserveOnly)
+                        .await?;
+                }
+                let page = handle.page(None, 1)?.context("published listener")?;
+                ensure!(page.fresh && page.mode == RaftDiscoveryMode::ObserveOnly);
                 ensure!(leaves.insert(next.discovery_certificate));
                 prior = Some(next.boot);
                 let snapshot = catalog.read(TIMEOUT).await?;
@@ -1247,6 +1266,7 @@ async fn enrollment_follows_mixed_campaign_and_retires_only_its_boot() -> Result
     stop.send_replace(true);
     let issued = task.await??;
     checks?;
+    ensure!(latest.borrow().is_none());
     ensure!(issued.len() == 5 && issued[0].2.is_none());
     ensure!(issued[1].2 == Some(issued[0].1) && issued[2].2 == Some(issued[0].1));
     ensure!(issued[3].2 == Some(issued[2].1) && issued[4].2 == Some(issued[3].1));

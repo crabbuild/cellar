@@ -46,9 +46,9 @@ Provide client trust for the application separately. No signing keys enter the c
 Keep both journal directories together. Each handoff needs a free endpoint while the old boot runs.
 A failed preflight leaves the old boot running. Committed replacement can interrupt old calls.
 
-Start `run_with_heartbeat_changes` with a watch set to `None`. Pin remote writer epochs.
-Send `FleetHeartbeatHandoff` with the current endpoint and a target handle from the same catalog.
-Confirm the new live boot and format via `service_status`.
+For `run_with_heartbeat_changes` or `run_supervised`, start the command watch at `None`.
+Send `FleetHeartbeatHandoff` with the current endpoint and a publisher from the same catalog.
+Pin remote writer epochs. Confirm the live boot and format via `service_status`.
 
 For manual publication use `FleetDiscoveryListener::for_durable_registration`.
 
@@ -219,8 +219,9 @@ Require exact read-back after a lost response. A missed deadline stops the liste
 | Change trust anchors | Drain services or use `begin_mixed_discovery_rollout`. Replace exact boots with fresh leaves at each barrier. Use both roots with old then new issuer, then the new root alone |
 | Retire or promote | Call `withdraw_discovery_service` for the exact current boot. Then cancel the reservation or register it as a managed host |
 
-`set_discovery_mode(TargetedOnly)` preserves trust checks, availability and direct service.
-Resuming `Active` requires a successful bind and a new committed gossip generation.
+`run_supervised` reports `FleetServiceBoot` on a dedicated watch, initially `None`. Clone before awaiting.
+Check its fresh page. In-process replacements inherit the mode. Retired handles cannot control successors.
+`TargetedOnly` keeps trust checks and direct service. Resume requires a bind and a new committed generation.
 
 The [listener](../../../crates/cellule/durability/raft/discovery/listener.rs) retains its port after a defunct event.
 It drops pending traffic, waits for disruption holds and staggers retries. Only its verified boot can advance
@@ -235,8 +236,7 @@ Rejection stops the listener. Failed reads cannot extend trust. Certificate clai
 - Run [`--hybrid-load --load-repetitions 2`](../../../tools/multi-raft/discovery_scale.py) on isolated versioned RustFS. Compare individual and batched heartbeats with direct and shared reads.
   Require hot and uniform samples with active Foca and again with all 1,000 listeners suspended.
 - `--availability-prices` takes GET/HEAD and PUT rates per thousand and the rate per GiB read.
-  Run `--hybrid-recovery` separately for two writer takeovers and two-group repair with gossip suspended.
-  Only availability uses RustFS. Both trials use local transport and a fault-injecting catalog.
+  Run `--hybrid-recovery` for suspended repair or `--hybrid-churn` for ten replacements under writes. Only availability uses RustFS.
 
 Each partition allows 512 service publications alongside managed hosts. Size for peak skew and churn. Partition count is immutable.
 

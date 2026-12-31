@@ -13,7 +13,8 @@ pub use bundle::RaftFocaTrustChange;
 mod codec;
 mod enrollment;
 pub use enrollment::{
-    FleetHeartbeatHandoff, FleetServiceEnrollment, FleetServiceIssue, FleetServiceMaterial,
+    FleetHeartbeatHandoff, FleetServiceBoot, FleetServiceEnrollment, FleetServiceIssue,
+    FleetServiceMaterial,
 };
 mod exchange;
 pub(crate) mod heartbeat;

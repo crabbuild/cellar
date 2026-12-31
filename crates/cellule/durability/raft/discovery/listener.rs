@@ -152,6 +152,10 @@ impl FleetDiscoveryListener {
         self.monitor.clone()
     }
 
+    pub(super) fn process(&self) -> ProcessGeneration {
+        self.process
+    }
+
     /// Local observations only. The verification clock belongs to this owner.
     pub fn page(
         &self,
@@ -372,10 +376,18 @@ impl FleetDiscoveryListener {
         let (tx, rx) = watch::channel((at, first.clone()));
         self.monitor
             .attach(self.local, self.catalog.service_domain(), rx.clone());
-        let mut control = self.monitor.control(options.observe_only);
+        let suspended = self.monitor.mode() == RaftDiscoveryMode::TargetedOnly;
+        let mut control = self.monitor.control(options.observe_only && !suspended);
+        let listener = if suspended {
+            drop(listener);
+            self.monitor.phase("suspended");
+            None
+        } else {
+            Some(listener)
+        };
         let mut owner = Service {
             local: self.local,
-            listener: Some(listener),
+            listener,
             options,
             monitor: self.monitor.clone(),
             hints: self.hints.clone(),

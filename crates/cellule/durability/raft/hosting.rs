@@ -65,11 +65,11 @@ pub use crate::raft::completion::{
 pub use crate::raft::disaster::S3DisasterRecovery;
 pub use crate::raft::discovery::{
     FleetDiscoveryListener, FleetHeartbeatCredentials, FleetHeartbeatHandoff, FleetHeartbeatRoute,
-    FleetNamedService, FleetServiceApplication, FleetServiceConnection, FleetServiceCredentials,
-    FleetServiceDialError, FleetServiceEnrollment, FleetServiceInstances, FleetServiceIssue,
-    FleetServiceMaterial, FleetServiceName, FleetServiceResolver, FleetServiceWatch,
-    RaftDiscoveryConnectionFailures, RaftDiscoveryMember, RaftDiscoveryMode, RaftDiscoveryPage,
-    RaftDiscoveryRollout,
+    FleetNamedService, FleetServiceApplication, FleetServiceBoot, FleetServiceConnection,
+    FleetServiceCredentials, FleetServiceDialError, FleetServiceEnrollment, FleetServiceInstances,
+    FleetServiceIssue, FleetServiceMaterial, FleetServiceName, FleetServiceResolver,
+    FleetServiceWatch, RaftDiscoveryConnectionFailures, RaftDiscoveryMember, RaftDiscoveryMode,
+    RaftDiscoveryPage, RaftDiscoveryRollout,
 };
 pub use crate::raft::fleet_catalog::{
     fleet_capacity_profile_digest, FleetAbortedMovementCompletion, FleetAutomaticRecoveryOptions,

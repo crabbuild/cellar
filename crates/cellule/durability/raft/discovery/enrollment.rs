@@ -35,6 +35,42 @@ pub struct FleetHeartbeatHandoff {
     pub publishers: FleetCatalog,
 }
 
+/// Local operations for one published service boot. The handle never
+/// follows a replacement or authorizes an application connection.
+#[derive(Clone)]
+pub struct FleetServiceBoot {
+    pub node: NodeId,
+    pub boot: ProposalId,
+    pub process: ProcessGeneration,
+    pub(super) monitor: Monitor,
+}
+
+impl FleetServiceBoot {
+    /// Freshness and discovery state from this listener's independent poll.
+    /// None until the initial heartbeat and authority checks complete.
+    pub fn page(&self, cursor: Option<&str>, limit: usize) -> Result<Option<RaftDiscoveryPage>> {
+        self.monitor.page(cursor, limit)
+    }
+
+    /// Change the local discovery transport or hint policy. On a concurrent
+    /// handoff, recheck the new handle. A retired boot cannot resume its successor.
+    pub async fn set_discovery_mode(&self, mode: RaftDiscoveryMode) -> Result<()> {
+        self.monitor.set_mode(mode).await
+    }
+}
+
+struct Published<'a> {
+    output: &'a watch::Sender<Option<FleetServiceBoot>>,
+    monitor: Monitor,
+}
+
+impl Drop for Published<'_> {
+    fn drop(&mut self) {
+        self.monitor.phase("stopped");
+        self.output.send_replace(None);
+    }
+}
+
 /// A fresh identity for the issuer. Use the original issuer for Original and
 /// Overlap, and the new issuer for Reissued and Final. Supply single-set
 /// discovery options. The controller installs the joint trust set itself.
@@ -336,8 +372,37 @@ impl FleetServiceEnrollment {
         &self,
         catalog: &FleetCatalog,
         directory: PathBuf,
+        issue: I,
+        changes: watch::Receiver<Option<FleetHeartbeatHandoff>>,
+        stop: watch::Receiver<bool>,
+    ) -> Result<()>
+    where
+        I: FnMut(FleetServiceIssue) -> Fut + Send,
+        Fut: Future<Output = Result<FleetServiceMaterial>> + Send,
+    {
+        self.run_supervised(
+            catalog,
+            directory,
+            issue,
+            changes,
+            watch::channel(None).0,
+            stop,
+        )
+        .await
+    }
+
+    /// As `run_with_heartbeat_changes`, reporting the current boot on a
+    /// dedicated watch initially set to None. Clone the value before awaiting
+    /// an operation. Publication precedes readiness. Require live service_status
+    /// and a fresh page before promoting traffic. Suspension and observe-only
+    /// policy survive in-process replacements. Reapply policy after restart.
+    pub async fn run_supervised<I, Fut>(
+        &self,
+        catalog: &FleetCatalog,
+        directory: PathBuf,
         mut issue: I,
         mut changes: watch::Receiver<Option<FleetHeartbeatHandoff>>,
+        current_boot: watch::Sender<Option<FleetServiceBoot>>,
         stop: watch::Receiver<bool>,
     ) -> Result<()>
     where
@@ -346,6 +411,10 @@ impl FleetServiceEnrollment {
     {
         let domain = catalog.service_domain();
         let catalog = catalog.owned_client(domain.clone());
+        ensure!(
+            current_boot.borrow().is_none(),
+            "occupied service boot watch"
+        );
         domain
             .run(async {
                 if stopping(&stop) {
@@ -370,6 +439,16 @@ impl FleetServiceEnrollment {
                     let current = active.request.clone();
                     let boot = ProposalId::new(current.id)?;
                     let monitor = active.listener.monitor();
+                    let published = Published {
+                        output: &current_boot,
+                        monitor: monitor.clone(),
+                    };
+                    current_boot.send_replace(Some(FleetServiceBoot {
+                        node,
+                        boot,
+                        process: active.listener.process(),
+                        monitor: monitor.clone(),
+                    }));
                     let has_application = active.material.application.is_some();
                     let stage = active.stage;
                     let mut serving = Box::pin(active.serve(stop.clone()));
@@ -469,11 +548,16 @@ impl FleetServiceEnrollment {
                         }
                     };
                     drop(serving);
+                    // No request can now be acknowledged by the old listener.
+                    // Carry its final local policy across the journal handoff.
+                    let mode = monitor.mode();
+                    drop(published);
                     catalog.withdraw_listener(&current, node, boot).await?;
                     journals[slot].store(None).await?;
                     let Some(next) = result? else {
                         return Ok(());
                     };
+                    next.listener.monitor().policy(mode);
                     active = next;
                     slot = 1 - slot;
                 }

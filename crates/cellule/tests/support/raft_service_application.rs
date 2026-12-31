@@ -510,12 +510,13 @@ async fn rustfs_foreground_heartbeat_handoff_checks_remote_epoch_and_offline_rol
     })?;
     let (stop, stopped) = watch::channel(false);
     let (changes, commands) = watch::channel(None);
+    let (report, current) = watch::channel(None);
     // Each issued application's readiness handle closes when the candidate
     // is discarded. This lets us observe a failed preflight without a sleep.
     let (issued, mut candidates) = tokio::sync::mpsc::channel(4);
     let owner = f.domain.spawn(async move {
         enrollment
-            .run_with_heartbeat_changes(
+            .run_supervised(
                 &catalog,
                 path,
                 |identity| {
@@ -549,6 +550,7 @@ async fn rustfs_foreground_heartbeat_handoff_checks_remote_epoch_and_offline_rol
                     }
                 },
                 commands,
+                report,
                 stopped,
             )
             .await
@@ -557,6 +559,15 @@ async fn rustfs_foreground_heartbeat_handoff_checks_remote_epoch_and_offline_rol
         .domain
         .run(async {
             let first = confirm_handoff(&f, node, None, &resolver).await?;
+            let retired = current.borrow().clone().context("initial boot")?;
+            ensure!(
+                retired.boot == first.boot
+                    && retired.process == first.process
+                    && retired.node == node
+            );
+            retired
+                .set_discovery_mode(RaftDiscoveryMode::TargetedOnly)
+                .await?;
             let original = candidates.try_recv()?;
             let mut next = service;
             next.replaces = Some(first.boot);
@@ -610,6 +621,18 @@ async fn rustfs_foreground_heartbeat_handoff_checks_remote_epoch_and_offline_rol
                 publishers: publisher,
             }));
             let active = confirm_handoff(&f, node, Some(first.boot), &resolver).await?;
+            let current_batch = current.borrow().clone().context("batched boot")?;
+            ensure!(current_batch.boot == active.boot);
+            ensure!(retired
+                .set_discovery_mode(RaftDiscoveryMode::Active)
+                .await
+                .is_err());
+            let page = current_batch.page(None, 1)?.context("batch listener")?;
+            ensure!(
+                page.fresh
+                    && page.phase == "suspended"
+                    && page.mode == RaftDiscoveryMode::TargetedOnly
+            );
             ensure!(
                 active.heartbeat_batch()
                     == Some((NonZeroU64::MIN, FleetCatalog::heartbeat_shard_for(node)))
@@ -634,6 +657,19 @@ async fn rustfs_foreground_heartbeat_handoff_checks_remote_epoch_and_offline_rol
             ensure!(direct.heartbeat_batch().is_none() && direct.boot != first.boot);
             ensure!(direct.process != active.process && batched.is_closed());
             ensure!(f.catalog.object_traffic().batches.puts == puts);
+            let rollback = current.borrow().clone().context("rolled back boot")?;
+            ensure!(rollback.boot == direct.boot);
+            ensure!(current_batch
+                .set_discovery_mode(RaftDiscoveryMode::Active)
+                .await
+                .is_err());
+            ensure!(rollback.page(None, 1)?.context("direct listener")?.phase == "suspended");
+            rollback
+                .set_discovery_mode(RaftDiscoveryMode::Active)
+                .await?;
+            let resumed = rollback.page(None, 1)?.context("resumed listener")?;
+            ensure!(resumed.mode == RaftDiscoveryMode::Active && resumed.generation == 2);
+            ensure!(confirm_handoff(&f, node, None, &resolver).await?.boot == direct.boot);
             Ok::<_, anyhow::Error>(())
         })
         .await;
@@ -643,6 +679,7 @@ async fn rustfs_foreground_heartbeat_handoff_checks_remote_epoch_and_offline_rol
     server.await??;
     served?;
     checks??;
+    ensure!(current.borrow().is_none());
     let cut = f.catalog.read(TIMEOUT).await?;
     ensure!(cut.discovery_service_count() == 0 && cut.node_reservation_count() == 1);
     f.close().await;

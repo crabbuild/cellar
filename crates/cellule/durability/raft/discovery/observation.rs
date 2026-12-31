@@ -327,6 +327,10 @@ impl Monitor {
             .map_err(|_| anyhow::anyhow!("Foca owner stopped, check mode"))?
     }
 
+    pub(super) fn mode(&self) -> RaftDiscoveryMode {
+        self.0.lock().mode
+    }
+
     pub(super) fn policy(&self, mode: RaftDiscoveryMode) {
         let mut s = self.0.lock();
         s.mode = mode;
