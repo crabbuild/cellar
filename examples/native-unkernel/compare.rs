@@ -602,7 +602,7 @@ fn main() -> Result<()> {
                 stats.installed > 0 && stats.rejected == 0,
                 "guest JIT: {stats:?}"
             );
-            report["jit"] = json!({"installed":stats.installed, "exhausted":stats.exhausted,
+            report["jit"] = json!({"installed":stats.installed, "exhausted":stats.exhausted,"evicted":stats.evicted,
                 "reused":stats.reused,"rebound":stats.rebound,"binding_limit":stats.binding_limit,
                 "chained":stats.chained, "dispatch_tables":stats.dispatch_tables,
                 "rejected":stats.rejected, "source_bytes":stats.source_bytes,

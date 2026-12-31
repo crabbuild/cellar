@@ -53,6 +53,13 @@ def validate(report, rounds, expected_hit):
     if (report["engine"] != "hvf" or not isinstance(exits, list) or len(exits) != rounds or
             not all(type(n) is int and n > 0 for n in exits)):
         raise ValueError("missing hardware exits")
+    ninep = report.get("ninep")
+    if (not isinstance(ninep, list) or len(ninep) != 3
+            or any(not isinstance(row, dict) or row.get("case") != case
+                   or any(type(row.get(field)) is not int or row[field] <= 0
+                          for field in ("elapsed_us", "syscall_exits"))
+                   for case, row in zip(("metadata", "read", "write"), ninep))):
+        raise ValueError("incomplete hardware 9P exercise")
     live = report["live_reserved_bytes"]
     checkpoint = report["peak_checkpoint_bytes"]
     peak = report["peak_reserved_bytes"]
@@ -90,7 +97,7 @@ def campaign(cellule, peer, rounds):
         summarize(batch, rounds)
         samples.extend(batch)
     last = validate(cellule(rounds), rounds, True)
-    for key in ("boot_run_retire_us", "syscall_exits"):
+    for key in ("boot_run_retire_us", "syscall_exits", "ninep"):
         report[key] = first[key] + last[key]
     for key in ("peak_checkpoint_bytes", "peak_reserved_bytes"):
         report[key] = max(first[key], last[key])

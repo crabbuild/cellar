@@ -340,6 +340,8 @@ class Paired(unittest.TestCase):
                              ns_per_source_byte=22000 / 6144, mean_compile_seconds=11000 / 1e9))
             self.assertEqual(summary["jit_memory"], dict(peak_vm_bytes=16384, native_bytes=32768,
                              installed=3, rebound=6, exhausted=4))
+            evict = dict(sample, jit=dict(reused, evicted=1))
+            self.assertEqual(summarize([evict, evict])["jit_memory"]["evicted"], 2)
             by_op = summary["jit_activity"]
             self.assertEqual(by_op["shell"], dict(installed=2, rebound=6, compile_ns=20000, rounds_compiling=2))
             self.assertEqual(by_op["uname"], dict(installed=0, rebound=0, compile_ns=0, rounds_compiling=0))
@@ -354,6 +356,7 @@ class Paired(unittest.TestCase):
                         dict(stats, dispatch_tables=1-links), dict(stats, dispatch_tables=2),
                         {k: v for k, v in stats.items() if k != "chained"},
                         {k: v for k, v in stats.items() if k != "dispatch_tables"},
+                        dict(stats, evicted=True), dict(stats, evicted=-1), dict(stats, evicted=2),
                         dict(stats, exhausted=-1), dict(stats, source_bytes=True),
                         dict(stats, compile_ns=0), dict(stats, backoffs=2),
                         dict(stats, native_bytes=1), dict(stats, peak_vm_bytes=0),

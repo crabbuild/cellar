@@ -177,6 +177,39 @@ class Native(unittest.TestCase):
             self.assertEqual(len(report["runs"]), 2)
             self.assertEqual(report["summary"]["observations"], 40)
 
+    def test_guest_ninep_rejects_missing_case_bad_order_and_invalid_timing(self):
+        rows = [dict(round=r, reverse=rev, files=n, case=op, elapsed_us=10+r)
+                for r in range(20) for rev in (False, True)
+                for n in ((96, 16, 1) if rev else (1, 16, 96)) for op in ("metadata", "read", "write")]
+        report = dict(bytes=65536, samples=rows)
+        summary = native.ninep_summary(report, 20)
+        self.assertEqual(len(summary), 18)
+        self.assertEqual(summary[-1]["us"]["p95"], 28)
+        for bad in (rows[:-1], rows[::-1], [dict(rows[0], elapsed_us=False), *rows[1:]],
+                    [dict(rows[0], case="read"), *rows[1:]]):
+            with self.assertRaisesRegex(ValueError, "invalid 9P"):
+                native.ninep_summary(dict(report, samples=bad), 20)
+
+    @patch.object(native.os, "sched_getaffinity", create=True, return_value={0, 1})
+    def test_native_pairs_have_distinct_process_directories_and_both_orders(self, affinity):
+        summary = {"sustained_shell": {"calls_per_second": 20},
+                   **{k: {"p95": 30} for k in ("prepared_startup_us", "reopen_read_save_us", "fork_write_save_us")}}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(native, "digest", side_effect=str), \
+                patch.object(native.compare, "summarize", return_value=summary), \
+                patch.object(native.compare, "measure", return_value={"prepared_startup_us": [3] * 60}) as measure:
+            out = Path(tmp)
+            with self.assertRaisesRegex(ValueError, "identical"):
+                native.paired_performance("a", "a", "kernel", out)
+            native.paired_performance("b", "a", "kernel", out)
+            self.assertEqual([c.args[0] for c in measure.call_args_list], list("abbabaab"))
+            self.assertEqual(len(set(c.args[2] for c in measure.call_args_list)), 8)
+            report = json.loads((out / "paired.json").read_text())
+            self.assertEqual(report["candidate_over_baseline"]["sustained_calls"], 1)
+            self.assertEqual(report["pair_ratios"], [report["candidate_over_baseline"]] * 4)
+            affinity.side_effect = [{0}, {1}]
+            with self.assertRaisesRegex(ValueError, "assignment"):
+                native.paired_performance("b", "a", "kernel", out)
+
     def test_cold_stage_orders_samples_and_percentiles(self):
         counts = (1, 3, 4, 16, 32)
         samples = [dict(round=r, reverse=rev, files=n, elapsed_us=1+r)

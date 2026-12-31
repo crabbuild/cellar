@@ -780,6 +780,93 @@ impl Memory {
         Ok(())
     }
 
+    // Workspace deltas already identify changed pages. Many of these
+    // differ by a handful of words. Encode a 64-bit mask and only the
+    // changed 64-byte lines. A set bit can contain zeroes (an erasure).
+    // Full checkpoints and portable tickets never depend on a base.
+    fn original_page(&self, at: usize, len: usize) -> &[u8] {
+        let i = self
+            .runs
+            .partition_point(|(start, data)| *start + data.len() <= at);
+        match self.runs.get(i) {
+            Some((start, data)) if *start <= at => &data[at - start..at - start + len],
+            _ => &ZERO[..len],
+        }
+    }
+
+    pub(in crate::unkernel) fn encode_patch(
+        &self,
+        writer: &mut impl Write,
+        base: &Self,
+    ) -> Result<()> {
+        ensure!(self.size == base.size, "checkpoint memory size mismatch");
+        writer.write_all(&u32::try_from(self.runs.len())?.to_le_bytes())?;
+        for (at, bytes) in &self.runs {
+            writer.write_all(&u32::try_from(*at)?.to_le_bytes())?;
+            writer.write_all(&u32::try_from(bytes.len())?.to_le_bytes())?;
+            for (n, page) in bytes.chunks(PAGE).enumerate() {
+                let old = base.original_page(at + n * PAGE, page.len());
+                let mut mask = 0u64;
+                for (i, (a, b)) in page.chunks(64).zip(old.chunks(64)).enumerate() {
+                    if a != b {
+                        mask |= 1 << i;
+                    }
+                }
+                writer.write_all(&mask.to_le_bytes())?;
+                while mask != 0 {
+                    let start = mask.trailing_zeros() as usize;
+                    let count = (mask >> start).trailing_ones() as usize;
+                    let end = (start + count) * 64;
+                    writer.write_all(&page[start * 64..end.min(page.len())])?;
+                    mask &= u64::MAX.checked_shl((start + count) as u32).unwrap_or(0);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::unkernel) fn decode_patch(
+        &self,
+        reader: &mut impl Read,
+        account: Option<Account>,
+    ) -> Result<Self> {
+        let mut runs = Vec::new();
+        Self::read_sparse(reader, self.size, |reader, offset, len| {
+            let mut bytes = Payload::allocate(&account, len)?;
+            bytes.data.resize(len, 0);
+            for (n, page) in bytes.data.chunks_mut(PAGE).enumerate() {
+                let mut raw = [0; 8];
+                reader.read_exact(&mut raw)?;
+                let mut mask = u64::from_le_bytes(raw);
+                let old = self.original_page(offset + n * PAGE, page.len());
+                // Read contiguous payloads together so dense pages take
+                // one call, including a short page at the end of RAM.
+                let mut start = 0;
+                while start < page.len() {
+                    let changed = mask & 1 != 0;
+                    let count = if changed {
+                        mask.trailing_ones()
+                    } else {
+                        mask.trailing_zeros()
+                    };
+                    let lines = count.min((page.len() - start).div_ceil(64) as u32);
+                    let end = (start + lines as usize * 64).min(page.len());
+                    if changed {
+                        reader.read_exact(&mut page[start..end])?;
+                    } else {
+                        page[start..end].copy_from_slice(&old[start..end]);
+                    }
+                    mask = mask.checked_shr(lines).unwrap_or(0);
+                    start = end;
+                }
+                ensure!(mask == 0, "invalid checkpoint line mask");
+            }
+            runs.push((offset, bytes.finish()));
+            Ok(())
+        })?;
+        Ok(Self::new(self.size, runs, account))
+    }
+
     // Every decoder uses the same range validation before reserving memory
     // or reading a payload. Zero-filled holes never allocate guest pages.
     fn read_sparse<R: Read>(
@@ -920,6 +1007,36 @@ mod tracking_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changed_lines_roundtrip_holes_clears_and_short_final_pages() -> Result<()> {
+        let size = 4 * PAGE + 65;
+        let mut data = vec![0x5a; size];
+        data[2 * PAGE..3 * PAGE].fill(0);
+        let base = Memory::decode(&mut data.as_slice(), size, None)?;
+        data[0] ^= 1;
+        data[PAGE - 1] ^= 1;
+        data[PAGE..2 * PAGE].fill(0);
+        data[2 * PAGE + 120] = 0x11;
+        data[size - 1] = 0x88;
+        let latest = Memory::decode(&mut data.as_slice(), size, None)?;
+        let patch = base.difference(&latest)?;
+        let mut stream = Vec::new();
+        patch.encode_patch(&mut stream, &base)?;
+        let decoded = base.decode_patch(&mut stream.as_slice(), None)?;
+        assert_eq!(decoded, patch);
+        assert!(stream.len() < 2 * PAGE);
+        let mut restored = Vec::new();
+        base.apply(&decoded)?.encode(&mut restored)?;
+        assert_eq!(restored, data);
+        assert!(base
+            .decode_patch(&mut &stream[..stream.len() - 1], None)
+            .is_err());
+        let invalid = stream.len() - 2;
+        stream[invalid] |= 0x80;
+        assert!(base.decode_patch(&mut stream.as_slice(), None).is_err());
+        Ok(())
+    }
 
     #[test]
     fn changes_include_erased_pages_and_partial_tail() -> Result<()> {

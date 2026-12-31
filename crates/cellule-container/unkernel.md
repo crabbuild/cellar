@@ -31,8 +31,8 @@ Compile once and share the image. Native execution needs neither Node.js nor Doc
 | `Image::compile_cached_jit(&bytes, directory, 256)` | Reuse the compute kernel cache. Identical blocks in one VM share live native code. Recovery starts cold. |
 
 - Each VM allows 1–512 attempts and 2 MiB of cumulative Wasm. The 16 MiB live limit counts each full image once until its slot and last store release it. ARM64 Linux can save RAM with sealed sparse files (one descriptor per image). Budget separately for compiler scratch, stores and kernel.
-- Reinstalls consume attempts and bytes with fresh instances. Rebinding starts after 1,280 stub calls. High costs raise thresholds. Exhaustion triggers interpretation until budget permits compilation. Optimization cutoffs are 4 KiB standalone, 3 KiB growing, 12 KiB full. `with_fast_jit_compilation()?` skips optimization. `with_jit_chaining()?` enables private tables.
-- Stores hold up to 1,024 extra bindings per VM until teardown. In `guest_jit_stats()`, `native_bytes` counts cumulative charges and `peak_vm_bytes` tracks peak live bytes in one VM. `chained` counts tail-call translations, `reused` counts avoided compilations, `rebound` counts task bindings and `binding_limit` counts capacity fallbacks.
+- Reinstalls consume attempts and bytes with fresh instances. Rebinding starts after 1,280 stub calls. High costs raise thresholds. Exhaustion triggers interpretation until budget permits compilation. Optimization cutoffs are 6 KiB standalone, 3 KiB growing, 16 KiB full. `with_fast_jit_compilation()?` skips optimization. `with_jit_chaining()?` enables private tables.
+- Each VM allows 1,024 additional Store bindings until teardown. In `guest_jit_stats()`, `native_bytes` counts cumulative charges, `peak_vm_bytes` peak live bytes, `evicted` inactive images retired under pressure, `chained` tail-call translations, `reused` avoided compilations, `rebound` task bindings and `binding_limit` capacity fallbacks.
 
 This example uses `anyhow` and reads `unkernel.wasm` from the working directory. Share the provider and pass the cell context to each job.
 

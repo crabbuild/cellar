@@ -32,6 +32,7 @@ on:
           - linux-endurance
           - linux-native
           - linux-native-10k
+          - linux-native-extended
           - linux-native-day
           - linux-release
           - linux-release-soak
@@ -575,7 +576,7 @@ jobs:
       - name: Require CPU improvement with bounded lifecycle and RSS regression
         run: jq -e '.optimized_over_baseline.qualified' "$RUNNER_TEMP/paired.json"
   native_linux_qualification:
-    if: inputs.mode == 'linux-native' || inputs.mode == 'linux-native-10k' || inputs.mode == 'linux-native-day'
+    if: inputs.mode == 'linux-native' || inputs.mode == 'linux-native-10k' || inputs.mode == 'linux-native-extended' || inputs.mode == 'linux-native-day'
     name: Native Linux applications, checkpoints and endurance (${{ matrix.arch }})
     strategy:
       fail-fast: false
@@ -590,9 +591,9 @@ jobs:
             cpu: X64
             dedicated: '["self-hosted","linux","X64","cellule-unkernel-soak"]'
     runs-on: ${{ inputs.mode == 'linux-native-day' && fromJSON(matrix.dedicated) || matrix.runner }}
-    timeout-minutes: ${{ inputs.mode == 'linux-native-day' && 1650 || inputs.mode == 'linux-native-10k' && 350 || 180 }}
+    timeout-minutes: ${{ inputs.mode == 'linux-native-day' && 1650 || (inputs.mode == 'linux-native-10k' || inputs.mode == 'linux-native-extended') && 350 || 180 }}
     env:
-      SECONDS_TO_RUN: ${{ inputs.mode == 'linux-native-day' && '86400' || '900' }}
+      SECONDS_TO_RUN: ${{ inputs.mode == 'linux-native-day' && '86400' || inputs.mode == 'linux-native-extended' && '3600' || '900' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -610,13 +611,28 @@ jobs:
           reports=$(mktemp -d "$RUNNER_TEMP/native.XXXXXXXX")
           echo "REPORTS=$reports" >> "$GITHUB_ENV"
       - name: Measure CPU, prepared startup and durable restore
-        if: inputs.mode == 'linux-native'
+        if: inputs.mode == 'linux-native' || inputs.mode == 'linux-native-extended'
         run: |
           cargo build --release --locked -j2 -p cellule-container --features unkernel-wasmtime --example unkernel-compare
           python3 -m tools.qualification.unkernel.native performance target/release/examples/unkernel-compare \
             "$REPORTS/performance" --expect-arch "${{ matrix.arch }}"
+      - name: Check out the Phase 3 comparison baseline
+        if: inputs.mode == 'linux-native-extended'
+        uses: actions/checkout@v6
+        with:
+          ref: 2d917fc644fdfeb5693ee104f470210402f5b947
+          path: qualification-baseline
+          persist-credentials: false
+      - name: Compare CPU, JIT and durable restore in both orders on this runner
+        if: inputs.mode == 'linux-native-extended'
+        run: |
+          (cd qualification-baseline && cargo build --release --locked -j2 -p cellule-container \
+            --features unkernel-wasmtime --example unkernel-compare)
+          python3 -m tools.qualification.unkernel.native paired target/release/examples/unkernel-compare \
+            "$REPORTS/paired" --baseline qualification-baseline/target/release/examples/unkernel-compare \
+            --expect-arch "${{ matrix.arch }}"
       - name: Measure private 9P requests in both tree size orders
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && inputs.mode == 'linux-native' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && (inputs.mode == 'linux-native' || inputs.mode == 'linux-native-extended') }}
         run: |
           set -euo pipefail
           mkdir -p "$REPORTS/9p"
@@ -634,6 +650,18 @@ jobs:
         run: |
           python3 -m tools.qualification.unkernel.native mixed target/release/examples/native-unkernel \
             "$REPORTS/mixed" --expect-arch "${{ matrix.arch }}"
+      - name: Check unrestricted npm and checkpoint overlap without priority or affinity changes
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && inputs.mode == 'linux-native-extended' }}
+        run: |
+          for case in 1 2 3; do
+            python3 -m tools.qualification.unkernel.native mixed target/release/examples/native-unkernel \
+              "$REPORTS/unrestricted-$case" --expect-arch "${{ matrix.arch }}" --unrestricted
+          done
+      - name: Benchmark guest 9P metadata, binary reads and writeback
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && inputs.mode == 'linux-native-extended' }}
+        run: |
+          python3 -m tools.qualification.unkernel.native ninep target/release/examples/native-unkernel \
+            "$REPORTS/ninep" --expect-arch "${{ matrix.arch }}"
       - name: Benchmark fresh guest file staging in both orders
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
@@ -660,7 +688,7 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           count=(--rounds 20)
-          if [[ "${{ inputs.mode }}" == linux-native-10k ]]; then count=(--commits 10000); fi
+          if [[ "${{ inputs.mode }}" == linux-native-10k || "${{ inputs.mode }}" == linux-native-extended ]]; then count=(--commits 10000); fi
           python3 -m tools.qualification.unkernel.native checkpoints target/release/examples/native-unkernel "${count[@]}" \
             "$REPORTS/smp" --expect-arch "${{ matrix.arch }}"
       - name: Measure one continuous resident process
@@ -668,6 +696,23 @@ jobs:
         run: |
           python3 tools/qualification/unkernel/soak.py target/release/examples/unkernel-bench \
             "$REPORTS/soak" --expect-arch "${{ matrix.arch }}" --seconds "$SECONDS_TO_RUN" --max-growth-mib 64
+      - name: Check native KVM exits on eligible ARM64 runners
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && inputs.mode == 'linux-native-extended' && matrix.arch == 'aarch64' }}
+        run: |
+          mkdir -p "$REPORTS/hardware"
+          if [[ ! -c /dev/kvm ]]; then
+            echo '{"eligible":false,"reason":"no /dev/kvm"}' > "$REPORTS/hardware/probe.json"
+            exit 0
+          fi
+          python3 tools/qualification/unkernel/hardware.py kvm
+          echo '{"eligible":true}' > "$REPORTS/hardware/probe.json"
+          cargo build --locked --release -j2 -p cellule-container --features unkernel-kvm --example unkernel-kvm
+          gcc -nostdlib -static -o "$RUNNER_TEMP/sum" tools/qualification/unkernel/sum.S
+          timeout 330 target/release/examples/unkernel-kvm tools/qualification/unkernel/smp.wasm \
+            "$RUNNER_TEMP/sum" > "$REPORTS/hardware/kvm.json"
+          jq -e '.engine == "kvm-loops" and .cache_hit == true and
+            (.cancelled_iterations | type == "number" and . >= 65536) and
+            (.iterations | type == "number" and . >= 65536) and .sum == 2147516416' "$REPORTS/hardware/kvm.json"
       - uses: actions/upload-artifact@v6
         if: always() && steps.build.outcome == 'success'
         with:

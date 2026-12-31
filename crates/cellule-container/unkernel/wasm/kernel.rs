@@ -534,6 +534,13 @@ impl Image {
         } else {
             None
         };
+        if compute {
+            // The kernel imports shared RAM and transient blocks have no
+            // data segments. A static initialization image only adds page
+            // alignment padding to each block, particularly on Linux ARM64.
+            // The kernel and its block compilers must agree on this option.
+            config.memory_init_cow(false);
+        }
         config.cache(cache.clone());
         let engine = Engine::new(&config)?;
         // A hardware guest must never consume the portable profile's rewrite.

@@ -400,3 +400,47 @@ async fn duplicate_installs(linked: bool) -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn pressure_reclaims_only_unique_unbound_images_in_binding_order() -> Result<()> {
+    let vm = Machine::new(Arc::new(Settings::new(8)?));
+    let engine = Engine::new(Config::new().wasm_tail_call(true))?;
+    let module = kernel(&engine)?;
+    let unit = VM_NATIVE_BYTES as usize / 4;
+    let slot = |age, image| {
+        Arc::new(Translation {
+            last_binding: AtomicU64::new(age),
+            image,
+        })
+    };
+    for (index, age) in [1, 2, 5, 4].into_iter().enumerate() {
+        let image = Arc::new(Compiled {
+            chained: false,
+            code: Code::WithTable(module.clone()),
+            entry: module.get_export_index("call").unwrap(),
+            _charge: vm.charge(unit).unwrap(),
+        });
+        vm.replace(FIRST + index as u32, Some(slot(age, image)));
+    }
+    let lookup = |index: usize| vm.dispatch.lock().unwrap().live[index].clone();
+    let bound = lookup(0).unwrap();
+    vm.replace(FIRST + 4, Some(slot(3, lookup(1).unwrap().image.clone())));
+    assert!(vm.charge(3 * unit).is_none());
+    assert_eq!(vm.settings.stats().evicted, 0);
+    let charge = vm.charge(unit).unwrap();
+    assert!(lookup(3).is_none());
+    for i in [0, 1, 2, 4] {
+        assert!(lookup(i).is_some());
+    }
+    assert_eq!(vm.settings.stats().evicted, 1);
+    assert_eq!(vm.native.load(Relaxed), VM_NATIVE_BYTES);
+    drop(bound);
+    drop(charge);
+    let _next = vm.charge(unit * 3).unwrap();
+    assert!(lookup(0).is_none() && lookup(2).is_none());
+    assert!(lookup(1).is_some() && lookup(4).is_some());
+    assert_eq!(vm.settings.stats().evicted, 3);
+    assert_eq!(vm.settings.stats().exhausted, 1);
+    assert_eq!(vm.changes.load(Relaxed), 0);
+    Ok(())
+}

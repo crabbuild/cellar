@@ -153,7 +153,7 @@ pub(super) async fn load(
     let Some((_, data)) = delta else {
         return Ok((base.state.clone(), base));
     };
-    let overlay = Codec::workspace(config, context, artifact)?.delta(&base.id);
+    let overlay = Codec::workspace(config, context, artifact)?.delta(&base.id, base.state.clone());
     asyncrt::try_blocking(move || {
         let mut change = overlay.open(data)?;
         change.memory = base.state.memory.apply(&change.memory)?;
@@ -189,7 +189,7 @@ pub(super) async fn seal(
                 };
                 let bytes = codec
                     .clone()
-                    .delta(&base.id)
+                    .delta(&base.id, base.state.clone())
                     .seal(&change, nonces[..12].try_into()?)?;
                 if bytes.len() <= store::CHUNK && bytes.len() < base.bytes {
                     return Ok(Commit {

@@ -2,7 +2,7 @@
 
 //! Optional guest instruction translation in the pinned single-CPU kernel.
 //! kwemu supplies a small Wasm function. The VM keeps the compiled module
-//! until slot release. Each Linux task binds it in its own Store on demand.
+//! until slot release or eviction. Each task binds it in its own Store on demand.
 //! See upstream src/emu/jitcore.zig at 8c60aa6.
 use super::{
     host,
@@ -67,6 +67,8 @@ pub struct GuestJitStats {
     pub chained: u64,
     /// Per-task private dispatch tables allocated since image creation.
     pub dispatch_tables: u64,
+    /// Inactive translations retired to admit new code under native image pressure.
+    pub evicted: u64,
     /// Compile requests refused after spending the VM budget.
     pub exhausted: u64,
     /// Invalid or unsupported requests sent back to the interpreter.
@@ -95,6 +97,7 @@ pub(super) struct Settings {
     binding_limit: AtomicU64,
     chained: AtomicU64,
     dispatch_tables: AtomicU64,
+    evicted: AtomicU64,
     exhausted: AtomicU64,
     rejected: AtomicU64,
     source_bytes: AtomicU64,
@@ -182,6 +185,7 @@ impl Settings {
             binding_limit: self.binding_limit.load(Relaxed),
             chained: self.chained.load(Relaxed),
             dispatch_tables: self.dispatch_tables.load(Relaxed),
+            evicted: self.evicted.load(Relaxed),
             exhausted: self.exhausted.load(Relaxed),
             rejected: self.rejected.load(Relaxed),
             source_bytes: self.source_bytes.load(Relaxed),
@@ -235,6 +239,7 @@ struct Dispatch {
 // Reinstalling the same code creates a new slot identity. Parked tasks
 // must still discard their old instances, including private depth globals.
 struct Translation {
+    last_binding: AtomicU64,
     image: Arc<Compiled>,
 }
 
@@ -311,7 +316,8 @@ impl Machine {
             && self.bytes.load(Relaxed) >= len as u32
             && self
                 .probe_bytes
-                .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(len as u32))
+                // Include a minimum cost for scanning slots on a cache miss.
+                .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(len.max(1024) as u32))
                 .is_ok()
     }
 
@@ -333,7 +339,51 @@ impl Machine {
         true
     }
 
+    // Only this VM's single guest scheduler can bind or install. A Store
+    // retains its translation until teardown, including after invalidation.
+    // Only evict a unique, unbound image. Its kernel table entries are
+    // already interpreter stubs, so no parked Store needs an invalidation.
+    // Never evict a partial set if it would still leave too little space.
+    fn make_room(&self, size: usize) {
+        let available = (VM_NATIVE_BYTES - self.native.load(Relaxed)) as usize;
+        if size <= available || size > VM_NATIVE_BYTES as usize {
+            return;
+        }
+        let mut dispatch = self.dispatch.lock().unwrap();
+        let mut candidates = Vec::new();
+        for (index, slot) in dispatch.live.iter().enumerate() {
+            if let Some(code) = slot
+                .as_ref()
+                .filter(|code| Arc::strong_count(code) == 1 && Arc::strong_count(&code.image) == 1)
+            {
+                candidates.push((
+                    code.last_binding.load(Relaxed),
+                    index,
+                    code.image._charge.bytes,
+                ));
+            }
+        }
+        candidates.sort_unstable();
+        let mut needed = size - available;
+        let Some(last) = candidates.iter().position(|&(_, _, bytes)| {
+            needed = needed.saturating_sub(bytes as usize);
+            needed == 0
+        }) else {
+            return;
+        };
+        let retired: Vec<_> = candidates[..=last]
+            .iter()
+            .filter_map(|&(_, index, _)| dispatch.live[index].take())
+            .collect();
+        drop(dispatch);
+        self.settings
+            .evicted
+            .fetch_add(retired.len() as u64, Relaxed);
+        drop(retired);
+    }
+
     fn charge(&self, size: usize) -> Option<NativeCharge> {
+        self.make_room(size);
         let charged = self.native.fetch_update(Relaxed, Relaxed, |total| {
             total
                 .checked_add(u32::try_from(size).ok()?)
@@ -533,8 +583,15 @@ async fn install(
         .get(&key)
         .and_then(Weak::upgrade);
     let reused = cached.is_some();
-    if probing && !vm.admit(len, reused) {
-        return Ok(false);
+    if probing {
+        if !reused {
+            // A Store may have released its last binding while the slot
+            // still kept the image alive. Retry only on a bounded probe.
+            vm.make_room(vm.retry_bytes.load(Relaxed));
+        }
+        if !vm.admit(len, reused) {
+            return Ok(false);
+        }
     }
     let image = match cached {
         Some(image) => image,
@@ -545,7 +602,10 @@ async fn install(
             Arc::new(image)
         }
     };
-    let translation = Arc::new(Translation { image });
+    let translation = Arc::new(Translation {
+        last_binding: AtomicU64::new(0),
+        image,
+    });
     bind(c, ram, vm, index, &translation).await?;
     if reused {
         vm.settings.reused.fetch_add(1, Relaxed);
@@ -632,6 +692,13 @@ async fn bind(
     previous.typed::<BlockArgs, i64>(&*c)?;
     // Instantiation can leave state in the Store even if it fails. Like
     // the binding permits, keep this reference until the whole task exits.
+    translation.last_binding.store(
+        vm.settings
+            .installed
+            .load(Relaxed)
+            .saturating_add(vm.settings.rebound.load(Relaxed)),
+        Relaxed,
+    );
     let bound = c.data().slots.retained.len();
     c.data_mut().slots.retained.push(translation.clone());
     let instance = match &translation.image.code {

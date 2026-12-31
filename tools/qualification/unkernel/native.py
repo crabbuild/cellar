@@ -235,11 +235,73 @@ def performance(binary, kernel, output):
         print(json.dumps(report["summary"]), flush=True)
 
 
+def ninep_summary(report, rounds):
+    """Check the complete order, including both ends of the size sweep."""
+    expected = [(r, rev, n, op) for r in range(rounds) for rev in (False, True)
+                for n in ((96, 16, 1) if rev else (1, 16, 96)) for op in ("metadata", "read", "write")]
+    rows = report["samples"]
+    if (report["bytes"] != 65536 or len(rows) != len(expected)
+            or any(type(row["round"]) is not int or type(row["reverse"]) is not bool
+                   or type(row["files"]) is not int or type(row["elapsed_us"]) is not int
+                   or row["elapsed_us"] <= 0
+                   or (row["round"], row["reverse"], row["files"], row["case"]) != key
+                   for row, key in zip(rows, expected))):
+        raise ValueError("invalid 9P measurements")
+    return [dict(case=op, files=n, reverse=rev, us=compare.percentiles(
+        row["elapsed_us"] for row in rows if (row["case"], row["files"], row["reverse"]) == (op, n, rev)))
+        for rev in (False, True) for n in (1, 16, 96) for op in ("metadata", "read", "write")]
+
+
+def ninep(binary, kernel, output):
+    with tempfile.TemporaryDirectory() as tmp:
+        env = dict(os.environ, CELLULE_UNKERNEL_CACHE=tmp)
+        data = subprocess.check_output([binary, "stage", kernel, "20", "--ninep"],
+                                       env=env, cwd=ROOT, timeout=1200)
+    report = json.loads(data)
+    report["summary"] = ninep_summary(report, 20)
+    (output / "guest.json").write_text(json.dumps(report, indent=2))
+
+
+def paired_performance(binary, baseline, kernel, output):
+    """Four balanced pairs on one native runner. No shared compiler or guest state."""
+    binaries = {"baseline": baseline, "candidate": binary}
+    hashes = {name: digest(path) for name, path in binaries.items()}
+    if hashes["baseline"] == hashes["candidate"]:
+        raise ValueError("identical comparison binaries")
+    affinity = sorted(os.sched_getaffinity(0))
+    runs = {key: [] for key in binaries}
+    order = ["baseline", "candidate", "candidate", "baseline",
+             "candidate", "baseline", "baseline", "candidate"]
+    with tempfile.TemporaryDirectory() as tmp:
+        for i, name in enumerate(order):
+            run = compare.measure(binaries[name], kernel, Path(tmp) / str(i), 60, 1, "parallel-cached-jit")
+            if "prepared_startup_us" not in run or sorted(os.sched_getaffinity(0)) != affinity:
+                raise ValueError("missing startup samples or runner CPU assignment changed")
+            runs[name].append(run)
+    summaries = {name: compare.summarize(group) for name, group in runs.items()}
+
+    def compare_pair(old, new):
+        ratios = {"sustained_calls": new["sustained_shell"]["calls_per_second"] /
+                  old["sustained_shell"]["calls_per_second"]}
+        for key in ("prepared_startup_us", "reopen_read_save_us", "fork_write_save_us"):
+            ratios[key] = new[key]["p95"] / old[key]["p95"]
+        return ratios
+
+    ratios = compare_pair(summaries["baseline"], summaries["candidate"])
+    pairs = [compare_pair(compare.summarize([old]), compare.summarize([new]))
+             for old, new in zip(runs["baseline"], runs["candidate"])]
+    report = dict(binaries=hashes, affinity=affinity, order=order, runs=runs, summary=summaries,
+                  candidate_over_baseline=ratios, pair_ratios=pairs)
+    (output / "paired.json").write_text(json.dumps(report, indent=2))
+    print(json.dumps(ratios), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=("applications", "checkpoints", "staging", "mixed", "performance"))
+    parser.add_argument("suite", choices=("applications", "checkpoints", "staging", "mixed", "performance", "ninep", "paired"))
     parser.add_argument("binary", type=Path)
     parser.add_argument("output", type=Path, help="new directory for JSON reports only")
+    parser.add_argument("--baseline", type=Path, help="native comparison binary for paired runs")
     parser.add_argument("--unrestricted", action="store_true",
                         help="run mixed without changing CPU affinity or priority")
     parser.add_argument("--expect-arch", choices=ELF_MACHINES, required=True)
@@ -247,6 +309,8 @@ def main():
     counts.add_argument("--commits", type=int, help="total commits split across 2, 8 and 16 vCPUs")
     counts.add_argument("--rounds", type=int, help="checkpoint commits per guest CPU count (20 by default)")
     args = parser.parse_args()
+    if (args.suite == "paired") != (args.baseline is not None):
+        parser.error("paired requires --baseline and other suites forbid it")
     if args.unrestricted and args.suite != "mixed":
         parser.error("--unrestricted requires mixed")
     if args.rounds is not None or args.commits is not None:
@@ -276,6 +340,12 @@ def main():
     }, indent=2))
     if args.suite == "applications":
         applications.run(binary, kernel, args.output)
+    elif args.suite == "paired":
+        baseline = args.baseline.resolve()
+        require_native(baseline, args.expect_arch)
+        paired_performance(binary, baseline, kernel, args.output)
+    elif args.suite == "ninep":
+        ninep(binary, kernel, args.output)
     elif args.suite == "performance":
         performance(binary, kernel, args.output)
     elif args.suite == "staging":

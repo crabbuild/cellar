@@ -206,6 +206,8 @@ def validate(data, rounds, profile, hit, transfer_bytes=DEFAULT_TRANSFER_BYTES):
                                  "exhausted", "rejected", "source_bytes", "native_bytes",
                                  "peak_vm_bytes", "compile_ns", "backoffs"))
                 or any((stats[k] > 0) != chaining for k in ("chained", "dispatch_tables"))
+                or type(stats.get("evicted", 0)) is not int
+                or not 0 <= stats.get("evicted", 0) <= stats["installed"]
                 or stats["reused"] >= stats["installed"] or stats["chained"] > stats["installed"]
                 or stats["dispatch_tables"] > stats["installed"] + stats["rebound"]
                 or stats["binding_limit"] or (rounds >= 20 and not stats["rebound"])
@@ -401,6 +403,8 @@ def summarize(runs, metrics=METRICS):
             **{key: sum(run["jit"][key] for run in runs)
                for key in ("native_bytes", "installed", "rebound", "exhausted")},
         )
+        if all("evicted" in run["jit"] for run in runs):
+            latencies["jit_memory"]["evicted"] = sum(run["jit"]["evicted"] for run in runs)
         activity = {}
         for op in JIT_OPERATIONS:
             samples = [sample for run in runs for sample in run["jit_activity"][op]]
