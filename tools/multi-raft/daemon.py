@@ -18,6 +18,7 @@ import time
 from backend_control import atomic_json
 from cell_groups import backend
 from store_probe import probe
+import trial_clock
 from daemon_primitives import verify as verify_primitives
 from daemon_discovery import verify as verify_discovery
 
@@ -48,11 +49,14 @@ class Lab:
         return subprocess.check_output(
             ["docker", "--context", self.context, *args], text=True, stderr=stderr).strip()
 
+    def guest_env(self):
+        return dict(os.environ, COLIMA_HOME=str(self.home), LIMA_HOME=str(self.home / "_lima"))
+
     def guest(self, script):
         return subprocess.run(["colima", "ssh", "--profile", self.profile, "--", "sh", "-s"],
                               input=script, text=True, stdout=subprocess.PIPE, cwd=Path.home(),
                               stderr=subprocess.STDOUT, timeout=14 * 60, check=False,
-                              env=dict(os.environ, COLIMA_HOME=str(self.home), LIMA_HOME=str(self.home / "_lima")))
+                              env=self.guest_env())
 
 
 def verify_image(image, lab):
@@ -324,7 +328,11 @@ def execute(mode, output, remote, credentials, build, engine, lab, standby=False
                       f"printf '%s  %s\\n' {digest} {shlex.quote(path)} | sha256sum --check -"]
         lines += [f"export {key}={shlex.quote(value)}" for key, value in env.items()]
         lines += [f"exec timeout --signal=TERM --kill-after=10s 12m {quoted}/cellule-raft-daemon"]
-        completed = guest("\n".join(lines) + "\n")
+        # Voters, observer and RustFS share the guest clock. Verify continuity
+        # independently of the Rust runtime, including during process loss.
+        with trial_clock.observe(lab.profile, env=lab.guest_env()) as clock:
+            result["guest_clock"] = clock
+            completed = guest("\n".join(lines) + "\n")
         log = completed.stdout.replace(access, "[REDACTED]").replace(secret, "[REDACTED]")
         (output / f"{case}.log").write_text(log)
         rows = inventory(run, image, lab)
@@ -334,6 +342,7 @@ def execute(mode, output, remote, credentials, build, engine, lab, standby=False
         if ledger.returncode == 0:
             ledger_text = ledger.stdout.replace(access, "[REDACTED]").replace(secret, "[REDACTED]")
             (output / f"{case}.jsonl").write_text(ledger_text)
+        trial_clock.verify(clock)
         success = ("public primitive daemon qualification passed" if primitive_minimum
                    else "production Raft CLI qualification passed")
         require(completed.returncode == 0 and success in log,
