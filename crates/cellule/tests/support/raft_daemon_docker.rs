@@ -209,7 +209,10 @@ impl Voter {
             command.args(["--env", &format!("{}=1", managed::discovery::ENABLED)]);
         }
         if repair_enabled {
-            command.args(["--env", "RUST_LOG=warn,cellule_raft_repair=debug"]);
+            command.args([
+                "--env",
+                "RUST_LOG=warn,cellule_raft_repair=debug,cellule::raft::fleet_catalog::resources::execution=debug",
+            ]);
         }
         if repair_worker {
             let engine_group = output(

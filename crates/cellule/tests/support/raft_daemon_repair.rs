@@ -269,11 +269,14 @@ pub(crate) async fn qualify(
             ))
             .await;
             let joined = node.shutdown(ShutdownMode::Preserve).await;
+            // A long worker failure can outlive the observer lease. Preserve
+            // both causes instead of losing the movement status on shutdown.
+            let ingress = result.with_context(|| format!("repair observer join: {joined:?}"))?;
             ensure!(
                 matches!(joined, Ok(NodeOutcome::Stopped(_))),
                 "repair observer join: {joined:?}"
             );
-            Ok::<_, anyhow::Error>((spare, result?))
+            Ok::<_, anyhow::Error>((spare, ingress))
         })
         .await;
     domain.shutdown().await;

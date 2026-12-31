@@ -743,7 +743,7 @@ impl RaftTransport {
             (fleet.map(|fleet| fleet.binding), members)
         };
         let peers = {
-            let registry = state.registry.lock().map_err(|_| TransportError::Closed)?;
+            let mut registry = state.registry.lock().map_err(|_| TransportError::Closed)?;
             state.admit(&registry)?;
             if !registry
                 .physical_owners
@@ -758,7 +758,7 @@ impl RaftTransport {
                         && trust.catalog() == binding.catalog()
                         && trust.cluster() == history.cluster =>
                 {
-                    Some(trust)
+                    Some(Arc::clone(trust))
                 }
                 (Some(_), None) => return Ok(()),
                 (None, None) => None,
@@ -768,6 +768,12 @@ impl RaftTransport {
             for (member, joined) in members {
                 let prior = old.peers.iter().find(|peer| peer.replica.member == member);
                 let peer = if let Some(joined) = joined {
+                    // The repair worker may have inspected the learner on a
+                    // different host. Each voter needs its own verified view
+                    // before it can route traffic or serve a seed to that peer.
+                    if trust.is_some() {
+                        registry.request_view(joined.node);
+                    }
                     let Some(view) = registry.node_views.get(&joined.node) else {
                         continue;
                     };
@@ -792,6 +798,7 @@ impl RaftTransport {
                 // its durable membership and seed-owner/resource debt intact.
                 if peer.replica.node != group.identity().node
                     && trust
+                        .as_ref()
                         .and_then(|trust| trust.node(peer.replica.node))
                         .is_some_and(|node| node.is_isolated())
                 {
