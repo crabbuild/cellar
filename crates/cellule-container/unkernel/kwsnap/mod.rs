@@ -34,16 +34,16 @@ impl Config {
         Ok(self)
     }
 
-    fn exchange(&self, context: &Context) -> Result<(&str, Option<[u8; 32]>)> {
+    fn exchange(&self, context: &Context) -> Result<(&super::Image, Option<[u8; 32]>)> {
         let id = context.identity().context(Validation)?;
         let (scope, trusted) = self.kwsnap.as_ref().context("KWSNAP1 disabled")?;
         ensure!(self.class == id.class && *scope == id.scope, Validation);
         let image = self.runtime.image().context(Validation)?;
         ensure!(
-            !image.hardware() && image.virtual_cpus() == 1 && image.root_id() == "base",
-            "KWSNAP1 requires a single-CPU base image"
+            !image.hardware() && !image.shared_files && image.root_id() == "base",
+            "KWSNAP1 requires a Wasmtime base image"
         );
-        Ok((image.fingerprint()?, *trusted))
+        Ok((image, *trusted))
     }
 }
 
@@ -57,11 +57,18 @@ impl Unkernel {
         job: Job,
     ) -> Result<(ExecOutput, Vec<u8>)> {
         let authority = context.container_provider_authority()?;
-        let fingerprint = self.host.config.exchange(context)?.0.to_owned();
+        let image = self.host.config.exchange(context)?.0;
+        let cpus = image.virtual_cpus();
+        let fingerprint = image.fingerprint()?.to_owned();
         let (output, snapshot) = self.checkpoint(context, job).await?;
         let bytes = asyncrt::try_blocking(move || {
             let state = &snapshot.saved;
+            ensure!(
+                prepared::banner(&state.memory, cpus)? == fingerprint,
+                "KWSNAP1 Linux banner mismatch"
+            );
             wire::State {
+                cpus,
                 size: state.memory.len(),
                 monotonic: state.monotonic,
                 cid: state.cid,
@@ -84,8 +91,9 @@ impl Unkernel {
     ) -> Result<ExecOutput> {
         let authority = context.container_provider_authority()?;
         let config = &self.host.config;
-        let (fingerprint, trusted) = config.exchange(context)?;
-        let fingerprint = fingerprint.to_owned();
+        let (image, trusted) = config.exchange(context)?;
+        let cpus = image.virtual_cpus();
+        let fingerprint = image.fingerprint()?.to_owned();
         let digest = trusted.context("KWSNAP1 import disabled")?;
         let size = (config.memory_mib as usize) << 20;
         ensure!(bytes.len() <= wire::limit(size), Validation);
@@ -96,8 +104,12 @@ impl Unkernel {
                 <[u8; 32]>::from(Sha256::digest(&bytes)) == digest,
                 "KWSNAP1 digest mismatch"
             );
-            let (state, pages) = wire::State::decode(&bytes, &fingerprint, size)?;
+            let (state, pages) = wire::State::decode(&bytes, &fingerprint, cpus, size)?;
             let memory = Memory::exchange(size, &pages, account)?;
+            ensure!(
+                prepared::banner(&memory, cpus)? == fingerprint,
+                "KWSNAP1 Linux banner mismatch"
+            );
             Ok(Checkpoint {
                 memory,
                 template_charge: None,

@@ -85,14 +85,28 @@ impl SessionFiles {
             None => Channel::open(vm).await?,
         };
         let pipe = &mut channel.pipe;
-        let mut header = Vec::with_capacity(12 + path.len());
+        // Send a small file and its request in one kwtty batch. Keep large
+        // transfers streaming without making a second payload-sized copy.
+        let inline = input
+            .is_some_and(|data| data.len() + 12 + path.len() <= super::super::command::STDIN_BATCH);
+        let mut header = Vec::with_capacity(
+            12 + path.len()
+                + if inline {
+                    input.map_or(0, <[u8]>::len)
+                } else {
+                    0
+                },
+        );
         let op: u32 = if input.is_some() { 2 } else { 1 };
         header.extend_from_slice(&op.to_le_bytes());
         header.extend_from_slice(&u32::try_from(input.map_or(max, <[u8]>::len))?.to_le_bytes());
         header.extend_from_slice(&u32::try_from(path.len())?.to_le_bytes());
         header.extend_from_slice(path.as_bytes());
+        if let Some(data) = input.filter(|_| inline) {
+            header.extend_from_slice(data);
+        }
         pipe.send(&header).await?;
-        if let Some(data) = input {
+        if let Some(data) = input.filter(|_| !inline) {
             pipe.send(data).await?;
         }
         let mut out = Vec::new();

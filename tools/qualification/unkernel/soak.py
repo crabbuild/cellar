@@ -15,6 +15,18 @@ import tempfile
 
 MINUTE = 60_000_000
 MIB = 1 << 20
+ELF_MACHINES = {"aarch64": 183, "x86_64": 62}
+
+
+def require_native(binary, arch):
+    """Check the Linux host executable, independently of the ARM64 guest."""
+    if platform.system() != "Linux" or platform.machine() != arch or arch not in ELF_MACHINES:
+        raise ValueError(f"expected a Linux {arch} host")
+    with binary.open("rb") as stream:
+        header = stream.read(64)
+    if (len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01"
+            or int.from_bytes(header[18:20], "little") != ELF_MACHINES[arch]):
+        raise ValueError(f"expected a Linux {arch} ELF64 executable")
 
 
 def verify(report, seconds, growth_mib):
@@ -38,8 +50,8 @@ def verify(report, seconds, growth_mib):
             or history.get("payload_bytes") != 65536 + 17
             or report["results"]["prepared"].get("verified_roundtrips") != 2 * report["cells"]):
         raise ValueError("incomplete binary round trips")
-    if any(usage[k] != 0 for k in ("guests", "vcpus", "memory_bytes", "checkpoint_bytes",
-                                    "cpu_interruptions", "refusals")):
+    resources = ("guests", "vcpus", "memory_bytes", "checkpoint_bytes", "cpu_interruptions", "refusals")
+    if any(type(usage[k]) is not int or usage[k] != 0 for k in resources):
         raise ValueError("unreleased or refused guest resources")
     if elapsed < seconds * 1_000_000 or history["cycles"] < 2:
         raise ValueError("incomplete resident run")
@@ -81,6 +93,7 @@ def verify(report, seconds, growth_mib):
                 worst, worst_start = value, start
     return {
         "cycles": history["cycles"], "elapsed_us": elapsed, "samples": len(points),
+        "verified_roundtrips": history["verified_roundtrips"],
         "window_us": span, "early_median_bytes": early, "late_median_bytes": late,
         "growth_mib": (late - early) / MIB, "max_growth_mib": growth_mib,
         "max_settled_rss_bytes": history["max_settled_rss"],
@@ -97,16 +110,23 @@ def run(binary, kernel, output, seconds, growth_mib):
                    CELLULE_UNKERNEL_CACHE=cache, CELLULE_UNKERNEL_SOAK_SECONDS="0")
         env.pop("CELLULE_UNKERNEL_IMAGE", None)
         with (output / "warmup.json").open("xb") as warmup:
-            subprocess.run([binary, "1", "1", "1", kernel], env=env, stdout=warmup, check=True)
+            subprocess.run([binary, "1", "1", "1", kernel], env=env, stdout=warmup,
+                           check=True, timeout=300)
         env["CELLULE_UNKERNEL_SOAK_SECONDS"] = str(seconds)
+        manifest = {"os": platform.system(), "arch": platform.machine(),
+                    "binary_sha256": digest(binary), "kernel_sha256": digest(kernel),
+                    "seconds": seconds, "max_growth_mib": growth_mib}
         with (output / "soak.json").open("xb") as data, (output / "progress.log").open("xb") as log:
             with subprocess.Popen([binary, "4", "3", "10", kernel], env=env,
                                   stdout=data, stderr=log) as process:
-                manifest = {"pid": process.pid, "os": platform.system(), "arch": platform.machine(),
-                            "binary_sha256": digest(binary), "kernel_sha256": digest(kernel),
-                            "seconds": seconds, "max_growth_mib": growth_mib}
-                (output / "host.json").write_text(json.dumps(manifest, indent=2))
-                if process.wait() != 0:
+                try:
+                    manifest["pid"] = process.pid
+                    (output / "host.json").write_text(json.dumps(manifest, indent=2))
+                    status = process.wait(timeout=seconds + 300)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                if status != 0:
                     raise RuntimeError(f"resident host failed, see {log.name}")
     summary = verify(json.loads((output / "soak.json").read_text()), seconds, growth_mib)
     (output / "summary.json").write_text(json.dumps(summary, indent=2))
@@ -130,7 +150,10 @@ if __name__ == "__main__":
     parser.add_argument("--kernel", type=Path, default=Path(__file__).with_name("unkernel.wasm"))
     parser.add_argument("--seconds", type=int, default=86400)
     parser.add_argument("--max-growth-mib", type=int, required=True)
+    parser.add_argument("--expect-arch", choices=ELF_MACHINES)
     args = parser.parse_args()
     if not 900 <= args.seconds <= 7 * 86400 or args.max_growth_mib < 0:
         parser.error("expected 15 minutes to 7 days and a nonnegative RSS budget")
+    if args.expect_arch:
+        require_native(args.binary, args.expect_arch)
     run(args.binary.resolve(), args.kernel.resolve(), args.output.resolve(), args.seconds, args.max_growth_mib)

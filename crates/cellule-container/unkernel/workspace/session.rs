@@ -297,6 +297,7 @@ impl ManagedSession {
             process,
             _slot: slot,
             waited: false,
+            terminal_tail: tokio::sync::Mutex::default(),
         })
     }
 
@@ -481,6 +482,7 @@ pub struct GuestProcess {
     process: wasm::Process,
     _slot: OwnedSemaphorePermit,
     waited: bool,
+    terminal_tail: tokio::sync::Mutex<bytes::Bytes>,
 }
 
 impl GuestProcess {
@@ -525,10 +527,51 @@ impl GuestProcess {
 
     /// Empty indicates EOF.
     pub async fn stdout(&self, ctx: &Context) -> Result<Vec<u8>> {
+        if self.is_terminal() {
+            return self.read_terminal(ctx, CHUNK).await;
+        }
         self.owner
             .upgrade()
             .context(WorkspaceFenced)?
             .checked(ctx, self.process.read(false, CHUNK))
+            .await
+    }
+
+    /// Read up to 64 KiB of merged PTY output. Return as soon as one
+    /// frame is available. Smaller reads preserve the remainder for either
+    /// this method or `stdout`. An empty result indicates EOF.
+    pub async fn read_terminal(&self, ctx: &Context, max_bytes: usize) -> Result<Vec<u8>> {
+        ensure!(
+            self.is_terminal() && (1..=CHUNK).contains(&max_bytes),
+            Validation
+        );
+        Ok(self.terminal_bytes(ctx, max_bytes).await?.into())
+    }
+
+    /// Read a merged PTY frame into a reusable, nonempty buffer of at most
+    /// 64 KiB. A short buffer preserves the remaining bytes. Zero means EOF.
+    pub async fn read_terminal_into(&self, ctx: &Context, buf: &mut [u8]) -> Result<usize> {
+        ensure!(
+            self.is_terminal() && (1..=CHUNK).contains(&buf.len()),
+            Validation
+        );
+        let bytes = self.terminal_bytes(ctx, buf.len()).await?;
+        buf[..bytes.len()].copy_from_slice(&bytes);
+        Ok(bytes.len())
+    }
+
+    async fn terminal_bytes(&self, ctx: &Context, max_bytes: usize) -> Result<bytes::Bytes> {
+        self.owner
+            .upgrade()
+            .context(WorkspaceFenced)?
+            .checked(ctx, async {
+                let mut tail = self.terminal_tail.lock().await;
+                if tail.is_empty() {
+                    *tail = self.process.read(false, CHUNK).await?.into();
+                }
+                let take = tail.len().min(max_bytes);
+                Ok(tail.split_to(take))
+            })
             .await
     }
 
@@ -599,15 +642,36 @@ impl GuestTcp {
             .await
     }
 
-    pub async fn read_chunk(&mut self, ctx: &Context) -> Result<Vec<u8>> {
+    /// Read a fixed-size binary record under one session deadline, leaving
+    /// following records on the stream. Premature EOF fails the session.
+    pub async fn read_exact(&mut self, ctx: &Context, length: usize) -> Result<Vec<u8>> {
+        ensure!((1..=CHUNK).contains(&length), Validation);
         self.owner
             .upgrade()
             .context(WorkspaceFenced)?
             .checked(ctx, async {
-                let mut bytes = vec![0; CHUNK];
-                let n = AsyncReadExt::read(&mut self.stream, &mut bytes).await?;
-                bytes.truncate(n);
+                let mut bytes = vec![0; length];
+                self.stream.read_exact(&mut bytes).await?;
                 Ok(bytes)
+            })
+            .await
+    }
+
+    pub async fn read_chunk(&mut self, ctx: &Context) -> Result<Vec<u8>> {
+        let mut bytes = vec![0; CHUNK];
+        let n = self.read_into(ctx, &mut bytes).await?;
+        bytes.truncate(n);
+        Ok(bytes)
+    }
+
+    /// Read into a reusable buffer of 1–65536 bytes. Zero means peer EOF.
+    pub async fn read_into(&mut self, ctx: &Context, buf: &mut [u8]) -> Result<usize> {
+        ensure!((1..=CHUNK).contains(&buf.len()), Validation);
+        self.owner
+            .upgrade()
+            .context(WorkspaceFenced)?
+            .checked(ctx, async {
+                Ok(AsyncReadExt::read(&mut self.stream, buf).await?)
             })
             .await
     }

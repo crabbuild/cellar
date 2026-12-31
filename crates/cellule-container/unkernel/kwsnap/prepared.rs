@@ -12,14 +12,15 @@ use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use std::io::Read;
 
-// Address of the exported linux_banner in the pinned uniprocessor kernel.
+// Exported linux_banner addresses in the two digest-pinned base kernels.
 const BANNER_ADDRESS: usize = 0xe50d0;
 
-fn banner(memory: &Memory) -> Result<&str> {
+pub(super) fn banner(memory: &Memory, cpus: u32) -> Result<&str> {
+    let address = if cpus == 1 { BANNER_ADDRESS } else { 0xfeec0 };
     let data = memory
         .chunks()
         .find_map(|(start, data)| {
-            data.get(BANNER_ADDRESS.checked_sub(start)?..)
+            data.get(address.checked_sub(start)?..)
                 .filter(|s| !s.is_empty())
         })
         .context("missing Linux banner")?;
@@ -42,15 +43,16 @@ impl AsRef<[u8]> for Export {
     }
 }
 
-pub(super) fn encode(state: &Checkpoint, account: Option<Account>) -> Result<Bytes> {
+pub(super) fn encode(state: &Checkpoint, cpus: u32, account: Option<Account>) -> Result<Bytes> {
     let mut charge = Pages::new(account);
     let bytes = State {
+        cpus,
         size: state.memory.len(),
         monotonic: state.monotonic,
         cid: state.cid,
         max: state.max,
     }
-    .encode_reserved(banner(&state.memory)?, state.memory.chunks(), |n| {
+    .encode_reserved(banner(&state.memory, cpus)?, state.memory.chunks(), |n| {
         charge.grow(n)
     })?;
     Ok(Bytes::from_owner(Export {
@@ -107,6 +109,7 @@ pub(super) fn decode(
     size: usize,
     account: Option<Account>,
     fingerprint: &str,
+    cpus: u32,
 ) -> Result<Checkpoint> {
     let limit = super::wire::limit(size);
     let compressed = bytes.starts_with(ZSTD);
@@ -127,10 +130,10 @@ pub(super) fn decode(
     } else {
         bytes
     };
-    let (state, pages) = State::decode(bytes, fingerprint, size)?;
+    let (state, pages) = State::decode(bytes, fingerprint, cpus, size)?;
     let memory = Memory::exchange(size, &pages, account)?;
     ensure!(
-        banner(&memory)? == fingerprint,
+        banner(&memory, cpus)? == fingerprint,
         "KWSNAP1 Linux banner mismatch"
     );
     Ok(Checkpoint {

@@ -65,6 +65,7 @@ pub struct Image {
     // to Arc<[u8]> would briefly require a second copy of the entire disk.
     root: Option<(String, bytes::Bytes)>,
     initial: Vec<(usize, Vec<u8>)>,
+    smp_banner: Option<String>,
     cache_hit: bool,
     rewrite_hit: bool,
     digest: &'static str,
@@ -317,6 +318,12 @@ impl Image {
 
     pub(in crate::unkernel) fn fingerprint(&self) -> Result<&str> {
         // The upstream KWSNAP1 ABI identifies the kernel by its trimmed linux_banner.
+        if self.cpus > 1 {
+            return self
+                .smp_banner
+                .as_deref()
+                .context("missing SMP Linux banner");
+        }
         let banner = self
             .initial
             .iter()
@@ -593,6 +600,7 @@ impl Image {
         let mut initrd = None;
         let mut template = None;
         let mut initial = Vec::new();
+        let mut smp_banner = None;
         for item in wasmparser::Parser::new(0).parse_all(bytes) {
             match item? {
                 Payload::CustomSection(s) => {
@@ -605,6 +613,20 @@ impl Image {
                 }
                 // Always derive the initial RAM and devices from the verified
                 // upstream bundle. Only the transformed module is cacheable.
+                // SMP initializes shared RAM from passive segments. Retain only
+                // the banner from the verified module, never the whole image.
+                Payload::DataSection(section) if cpus > 1 && !hardware => {
+                    for segment in section {
+                        if let Some(field) = segment?
+                            .data
+                            .split(|b| *b == 0)
+                            .find(|field| field.starts_with(b"Linux version ") && field.len() < 512)
+                        {
+                            smp_banner = Some(std::str::from_utf8(field)?.trim().to_owned());
+                            break;
+                        }
+                    }
+                }
                 Payload::DataSection(section) if !shared_init => {
                     for d in section {
                         let d = d?;
@@ -641,6 +663,7 @@ impl Image {
             root: None,
             template: template.context("missing kwdata template")?,
             initial,
+            smp_banner,
             rewrite_hit,
             digest: expected,
             hardware_checkpoints: false,

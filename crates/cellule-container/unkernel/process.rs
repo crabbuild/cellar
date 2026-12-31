@@ -86,36 +86,60 @@ impl Run {
     // Only private jobs and workspaces can use this path. Job::prepare has
     // validated all destinations and the aggregate input size before boot.
     // Bind the event and serialize writes just as Session::execute does.
-    pub(super) async fn stage_file(
+    pub(super) async fn stage_files(
         &self,
         session: &crate::Session,
         context: &cellule::sdk::Context,
-        path: &str,
-        bytes: &[u8],
+        files: &[(String, Vec<u8>)],
+        #[cfg(feature = "unkernel-wasmtime")] fresh: bool,
+        check: impl Fn() -> Result<()>,
     ) -> Result<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
         match &self.driver {
             #[cfg(feature = "unkernel")]
             Driver::Node(_) => {
                 use base64::{engine::general_purpose::STANDARD, Engine as _};
-                let mut input = serde_json::json!({"path":path, "mode":0o600});
-                input["data"] = Value::String(STANDARD.encode(bytes));
-                session
-                    .execute(context, Operation::WriteFile, input, &super::job::LIMITS)
-                    .await?;
+                for (path, bytes) in files {
+                    check()?;
+                    let mut input = serde_json::json!({"path":path, "mode":0o600});
+                    input["data"] = Value::String(STANDARD.encode(bytes));
+                    session
+                        .execute(context, Operation::WriteFile, input, &super::job::LIMITS)
+                        .await?;
+                }
             }
             #[cfg(feature = "unkernel-wasmtime")]
             Driver::Wasmtime(vm) => {
+                check()?;
                 let candidate = context.container_provider_authority()?;
                 let authority = session.authority.get_or_init(|| candidate);
                 authority.check(context)?;
                 let _control = session.control.lock().await;
-                authority.before_effect(context).await?;
-                anyhow::ensure!(self.running(), crate::Validation);
-                vm.check_cpu()?;
+                // A restored guest may have changed /tmp or /proc. Only
+                // install a temporary executable on a fresh Linux root.
+                let helper = (fresh && files.len() >= 4).then(super::wasm::SessionFiles::default);
                 let guard = self.stop.clone().drop_guard();
-                vm.write_file(path, bytes).await?;
-                vm.check_cpu()?;
-                authority.check(context)?;
+                for (path, bytes) in files {
+                    authority.before_effect(context).await?;
+                    check()?;
+                    anyhow::ensure!(self.running(), crate::Validation);
+                    vm.check_cpu()?;
+                    match &helper {
+                        Some(agent) => agent.write(vm, path, bytes).await?,
+                        None => vm.write_file(path, bytes).await?,
+                    }
+                    vm.check_cpu()?;
+                    authority.check(context)?;
+                }
+                // Never let the file process or its pipe enter a checkpoint.
+                if let Some(agent) = helper {
+                    agent.close().await?;
+                    vm.check_cpu()?;
+                    authority.check(context)?;
+                    check()?;
+                }
                 guard.disarm();
             }
         }

@@ -103,7 +103,8 @@ Its first use needs writable, executable `/tmp` and `/proc`. It exits before for
 | `session.create_shared_file(ctx, name, size)` | Creates a new Linux `/dev/shm` file in mode 0600. Use one filename and at most 16 MiB. |
 | `session.write_shared_file_at(ctx, name, offset, bytes)` | Replaces an existing range of at most 1 MiB without resizing the file. |
 | `session.read_shared_file_at(ctx, name, offset, len)` | Reads exactly `len` bytes, up to 1 MiB, through the Linux kwshm driver. |
-| `Terminal::new(WindowSize::new(100, 30)?)` | Requests a Linux PTY with merged binary output. Use `resize_window` after opening. |
+| `Terminal::new(WindowSize::new(100, 30)?)` | Requests a Linux PTY with merged binary output. Resize with `resize_window`. Both `read_terminal` and `read_terminal_into` preserve any unread tail. |
+| `GuestTcp::read_exact(ctx, length)` | Reads a 1–65,536 byte record within one deadline. Premature EOF fails the session. Use `read_into` for partial reads into a reusable buffer. |
 | `session.console(ctx)` | Use `read` to poll or `next_output` to wait for the latest 64 KiB and loss count. `write_input` queues up to 4 KiB for the system console. `resize` sets rows and columns. |
 
 Enable [shared files](unkernel/wasm/shm.rs) with `Image::with_shared_files()` on every
@@ -156,9 +157,9 @@ async fn read(compute: &Unkernel, ctx: &Context, program: &WasiProgram) -> anyho
 ```
 
 The [file imports](unkernel/wasm/wasi/files/mod.rs) allow directory listing,
-metadata, read, seek, tell and close. Subdirectories inherit bounded rights.
+metadata, read, positional read (`fd_pread`), seek, tell and close. Subdirectories inherit bounded rights.
 For a fresh writable `/tmp`, use [compile_with_scratch and run_wasi_with_scratch](../../examples/native-unkernel/wasi.md).
-Each run can grant up to 8 MiB and 128 scratch entries. Inputs stay immutable.
+Grant up to 8 MiB and 128 scratch entries. Scratch `fd_pwrite` preserves the cursor and refuses append mode. Inputs stay immutable.
 Neither profile grants arbitrary Linux paths, host files or sockets.
 
 For compute commands, `WasiProgram::compile_threaded` links `wasi.thread-spawn`
@@ -355,8 +356,8 @@ For offline exchange, opt in for one trusted scope. Pick either
 | `export_kwsnap1` | Returns replayable plaintext guest RAM. Keep it private. |
 | `import_kwsnap1` | Binds a template to the current cell. Pin its SHA-256 digest independently through a trusted publisher. Never accept the digest and file together from a tenant. |
 
-Use KWSNAP1 from the pinned one-CPU Wasmtime kernel with the base
-initramfs, matching RAM and Linux banner, default console and idle vsock. Disks, mounts,
+Use the pinned Wasmtime base initramfs with matching CPU count (1–16), RAM,
+Linux banner, default console and idle vsock. Append `smp.wasm CPUS` to both SMP commands. Disks, mounts,
 networking, open TTYs, queued input and other devices are refused.
 
 One-use checkpoints require raw bytes. Reusable templates also accept a single
