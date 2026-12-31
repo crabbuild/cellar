@@ -371,7 +371,7 @@ first, last, maximum and per-minute settled RSS. After timing, Linux glibc trims
 once and records `rss_after_trim` while resident. Other platforms report null.
 
 [Native qualification](../../tools/qualification/unkernel/native.py) uses Docker to package an ARM64 guest on each native host.
-Application timings include a new process and guest per launch, with a shared compiler cache.
+Each launch uses a fresh guest and process with a shared compiler cache. Use `linux-native-10k` for 10,000 commits per host split across the three CPU counts.
 
 | SDK workflow mode | Minimum duration | Coverage |
 | --- | --- | --- |

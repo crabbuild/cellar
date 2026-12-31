@@ -38,13 +38,27 @@ def check_batch(report, cpus, start, count):
             raise ValueError(f"invalid checkpoint generation {generation}")
 
 
-def checkpoints(binary, output, rounds):
+def allocation(rounds, commits):
+    if commits is None:
+        if not 2 <= rounds <= 10000:
+            raise ValueError("expected 2 to 10000 rounds per topology")
+        return {cpu: rounds for cpu in CPU_COUNTS}
+    if rounds is not None or not 2 * len(CPU_COUNTS) <= commits <= 10000 * len(CPU_COUNTS):
+        raise ValueError("expected 6 to 30000 total commits without --rounds")
+    each, remainder = divmod(commits, len(CPU_COUNTS))
+    return {cpu: each + int(index < remainder) for index, cpu in enumerate(CPU_COUNTS)}
+
+
+def checkpoints(binary, output, rounds, commits=None):
     """Use independent processes over the same private state, never retry a failed save."""
+    plan = allocation(rounds, commits)
+    verified = 0
+    batches = 0
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         key = root / "key"
         key.write_bytes(os.urandom(32))
-        for cpus in CPU_COUNTS:
+        for cpus, rounds in plan.items():
             cache = root / f"cache-{cpus}"
             cache.mkdir(mode=0o700)
             env = dict(os.environ, CELLULE_UNKERNEL_CACHE=str(cache))
@@ -59,9 +73,12 @@ def checkpoints(binary, output, rounds):
                 report = json.loads(raw)
                 check_batch(report, cpus, start, count)
                 (output / f"checkpoints-{cpus}-{start}.json").write_text(json.dumps(report, indent=2))
-                print(f"{cpus} vCPUs: verified through generation {start + count}", flush=True)
+                verified += count
+                batches += 1
+                print(f"{cpus} vCPUs: generation {start + count}, {verified}/{sum(plan.values())} total", flush=True)
     (output / "summary.json").write_text(json.dumps({
-        "cpus": CPU_COUNTS, "per_topology": rounds, "verified_checkpoints": rounds * len(CPU_COUNTS),
+        "cpus": CPU_COUNTS, "commits_by_cpu": plan, "verified_checkpoints": verified,
+        "verified_rollbacks": batches, "host_restarts": batches - len(plan),
     }, indent=2))
 
 
@@ -71,10 +88,19 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("output", type=Path, help="new directory for JSON reports only")
     parser.add_argument("--expect-arch", choices=ELF_MACHINES, required=True)
-    parser.add_argument("--rounds", type=int, help="checkpoint commits per guest CPU count (20 by default)")
+    counts = parser.add_mutually_exclusive_group()
+    counts.add_argument("--commits", type=int, help="total commits split across 2, 8 and 16 vCPUs")
+    counts.add_argument("--rounds", type=int, help="checkpoint commits per guest CPU count (20 by default)")
     args = parser.parse_args()
-    if args.rounds is not None and (args.suite != "checkpoints" or not 2 <= args.rounds <= 10000):
-        parser.error("expected 2 to 10000 rounds for the checkpoints suite only")
+    if args.rounds is not None or args.commits is not None:
+        if args.suite != "checkpoints":
+            parser.error("commit counts apply only to checkpoints")
+        try:
+            allocation(args.rounds, args.commits)
+        except ValueError as error:
+            parser.error(str(error))
+    else:
+        args.rounds = 20
     binary = args.binary.resolve()
     require_native(binary, args.expect_arch)
     if args.suite == "applications":
@@ -91,7 +117,7 @@ def main():
     if args.suite == "applications":
         applications.run(binary, kernel, args.output)
     else:
-        checkpoints(binary, args.output, args.rounds or 20)
+        checkpoints(binary, args.output, args.rounds, args.commits)
 
 
 if __name__ == "__main__":

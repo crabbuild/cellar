@@ -103,7 +103,8 @@ Its first use needs writable, executable `/tmp` and `/proc`. It exits before for
 | `session.create_shared_file(ctx, name, size)` | Creates a new Linux `/dev/shm` file in mode 0600. Use one filename and at most 16 MiB. |
 | `session.write_shared_file_at(ctx, name, offset, bytes)` | Replaces an existing range of at most 1 MiB without resizing the file. |
 | `session.read_shared_file_at(ctx, name, offset, len)` | Reads exactly `len` bytes, up to 1 MiB, through the Linux kwshm driver. |
-| `Terminal::new(WindowSize::new(100, 30)?)` | Requests a Linux PTY with merged binary output. Use `resize_window` after opening. |
+| `Terminal::new(WindowSize::new(100, 30)?)` | Requests a Linux PTY with merged binary output. Use `resize_window` and `read_terminal(ctx, max_bytes)` for bounded reads that retain the remaining bytes. |
+| `GuestTcp::read_exact(ctx, length)` | Reads a 1–65,536 byte record within one deadline. Premature EOF fails the session. |
 | `session.console(ctx)` | Use `read` to poll or `next_output` to wait for the latest 64 KiB and loss count. `write_input` queues up to 4 KiB for the system console. `resize` sets rows and columns. |
 
 Enable [shared files](unkernel/wasm/shm.rs) with `Image::with_shared_files()` on every
@@ -156,7 +157,7 @@ async fn read(compute: &Unkernel, ctx: &Context, program: &WasiProgram) -> anyho
 ```
 
 The [file imports](unkernel/wasm/wasi/files/mod.rs) allow directory listing,
-metadata, read, seek, tell and close. Subdirectories inherit bounded rights.
+metadata, read, positional read (`fd_pread`), seek, tell and close. Subdirectories inherit bounded rights.
 For a fresh writable `/tmp`, use [compile_with_scratch and run_wasi_with_scratch](../../examples/native-unkernel/wasi.md).
 Each run can grant up to 8 MiB and 128 scratch entries. Inputs stay immutable.
 Neither profile grants arbitrary Linux paths, host files or sockets.

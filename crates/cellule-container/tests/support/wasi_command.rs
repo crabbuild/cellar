@@ -197,6 +197,7 @@ pub fn input() -> Vec<u8> {
         ("fd_filestat_get", 4),
         ("fd_readdir", 7),
         ("path_filestat_get", 8),
+        ("fd_pread", 7),
     ] {
         imports.import("wasi_snapshot_preview1", name, EntityType::Function(ty));
     }
@@ -211,7 +212,7 @@ pub fn input() -> Vec<u8> {
     }));
     let mut exports = ExportSection::new();
     exports.export("memory", ExportKind::Memory, 0);
-    exports.export("_start", ExportKind::Func, 12);
+    exports.export("_start", ExportKind::Func, 13);
     module.section(&exports);
     let mut f = Function::new([(2, I32)]);
     let load = I32Load(MemArg {
@@ -405,6 +406,28 @@ pub fn input() -> Vec<u8> {
         &[LocalGet(0), I64Const(1), I32Const(0), I32Const(16), Call(3)],
         0,
     );
+    // Invalid pointers, bad offsets and EOF must not move the cursor.
+    for (offset, result, errno) in [(0, -1, 21), (-1, 8, 28), (4, 8, 0), (2, 8, 0)] {
+        expect(
+            &[
+                LocalGet(0),
+                I32Const(0),
+                I32Const(1),
+                I64Const(offset),
+                I32Const(result),
+                Call(12),
+            ],
+            errno,
+        );
+        if errno == 0 {
+            expect(
+                &[I32Const(8), load.clone()],
+                if offset == 4 { 0 } else { 2 },
+            );
+        }
+    }
+    expect(&[LocalGet(0), I32Const(16), Call(7)], 0);
+    expect(&[I32Const(16), load.clone()], 1);
     expect(
         &[LocalGet(0), I32Const(0), I32Const(1), I32Const(4), Call(1)],
         0,

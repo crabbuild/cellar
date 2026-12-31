@@ -31,6 +31,7 @@ on:
           - linux-soak
           - linux-endurance
           - linux-native
+          - linux-native-10k
           - linux-native-day
           - linux-release
           - linux-release-soak
@@ -574,7 +575,7 @@ jobs:
       - name: Require CPU improvement with bounded lifecycle and RSS regression
         run: jq -e '.optimized_over_baseline.qualified' "$RUNNER_TEMP/paired.json"
   native_linux_qualification:
-    if: inputs.mode == 'linux-native' || inputs.mode == 'linux-native-day'
+    if: inputs.mode == 'linux-native' || inputs.mode == 'linux-native-10k' || inputs.mode == 'linux-native-day'
     name: Native Linux applications, checkpoints and endurance (${{ matrix.arch }})
     strategy:
       fail-fast: false
@@ -589,7 +590,7 @@ jobs:
             cpu: X64
             dedicated: '["self-hosted","linux","X64","cellule-unkernel-soak"]'
     runs-on: ${{ inputs.mode == 'linux-native-day' && fromJSON(matrix.dedicated) || matrix.runner }}
-    timeout-minutes: ${{ inputs.mode == 'linux-native-day' && 1650 || 180 }}
+    timeout-minutes: ${{ inputs.mode == 'linux-native-day' && 1650 || inputs.mode == 'linux-native-10k' && 350 || 180 }}
     env:
       SECONDS_TO_RUN: ${{ inputs.mode == 'linux-native-day' && '86400' || '900' }}
     steps:
@@ -612,10 +613,22 @@ jobs:
         run: |
           python3 -m tools.qualification.unkernel.native applications target/release/examples/native-unkernel \
             "$REPORTS/apps" --expect-arch "${{ matrix.arch }}"
+      - name: Exercise cold file staging, WASI positional reads, PTYs and TCP records
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -j2 -p cellule-container --features unkernel-wasmtime --test unkernel -- \
+            --ignored --exact --test-threads=1 embedded_wasmtime_without_node \
+            wasi_reads_only_explicit_inputs_through_linux workspaces::sandbox::sandbox_sdk_end_to_end \
+            | tee "$RUNNER_TEMP/guest-apis.log"
+          grep -F 'test result: ok. 3 passed;' "$RUNNER_TEMP/guest-apis.log"
       - name: Reopen checkpoints across process restarts at 2, 8 and 16 vCPUs
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          python3 -m tools.qualification.unkernel.native checkpoints target/release/examples/native-unkernel \
+          count=(--rounds 20)
+          if [[ "${{ inputs.mode }}" == linux-native-10k ]]; then count=(--commits 10000); fi
+          python3 -m tools.qualification.unkernel.native checkpoints target/release/examples/native-unkernel "${count[@]}" \
             "$REPORTS/smp" --expect-arch "${{ matrix.arch }}"
       - name: Measure one continuous resident process
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}

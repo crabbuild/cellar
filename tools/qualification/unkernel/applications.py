@@ -1,5 +1,5 @@
 # Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
-"""Deterministic workloads for the pinned ARM64 Python distribution."""
+"""Deterministic workloads for pinned ARM64 application images."""
 
 from dataclasses import dataclass
 import hashlib
@@ -100,8 +100,82 @@ CASES = (
          "partial\n", "rejected\n", 23),
 )
 
+# These upstream entrypoints are part of the test. The Git image invokes
+# git directly, so a fixed local alias runs its repository operations.
+GIT = "alpine/git@sha256:6b1d697616ee661cada7b2eb3e46202087ccb6aa14cdee2b316b3cf0f2930d06"
+NODE = "node@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e"
+REPOSITORY = r"""
+git init -q -b main
+git config user.email test@example.invalid
+git config user.name Cellule
+printf 'first\n' > 'tracked file'
+git add 'tracked file'
+git commit -qm first
+git switch -qc feature
+printf 'second\n' >> 'tracked file'
+git commit -qam change
+git switch -q main
+git merge --ff-only --quiet feature
+git fsck --no-progress
+git rev-list --count HEAD
+git show 'HEAD:tracked file'
+git status --porcelain
+"""
+
+# All dependencies and source files are created locally in the disposable root.
+NODE_IO = r"""
+const fs = require('node:fs/promises');
+const z = require('node:zlib');
+(async () => {
+  const data = Buffer.from('sample'.repeat(12000));
+  await fs.writeFile('tmp.gz', z.gzipSync(data));
+  await fs.rename('tmp.gz', 'out.gz');
+  const result = z.gunzipSync(await fs.readFile('out.gz'));
+  if (!data.equals(result)) throw Error('mismatch');
+  console.log(process.platform, process.arch, result.length);
+})();
+"""
+
+BUILD = r"""
+mkdir lib
+echo '{"name":"local-add","version":"1.0.0","main":"index.js"}' > lib/package.json
+echo 'module.exports = (a,b) => a+b' > lib/index.js
+echo '{"name":"app","version":"1.0.0","private":true,"dependencies":{"local-add":"file:./lib"},"scripts":{"build":"node build.js"}}' > package.json
+echo 'require("fs").writeFileSync("dist.js", "console.log(" + require("local-add")(19,23) + ")")' > build.js
+export npm_config_cache=/tmp/compat/cache npm_config_offline=true npm_config_update_notifier=false
+npm install --silent --no-audit --no-fund --ignore-scripts
+test -s package-lock.json
+node --run build
+node dist.js
+"""
+
+
+@dataclass(frozen=True)
+class Suite:
+    name: str
+    image: str
+    mib: int
+    cases: tuple
+
+
+SUITES = (
+    Suite("python", PYTHON, 256, CASES),
+    Suite("git", GIT, 160, (Case("git-history", (REPOSITORY,), "2\nfirst\nsecond\n"),)),
+    Suite("node", NODE, 320, (
+        Case("node-io", ("node", "-e", NODE_IO), "linux arm64 72000\n"),
+        Case("npm-build", ("/bin/sh", "-ec", BUILD), "42\n"),
+    )),
+)
+
+
 # Leave this directory in place. Every subsequent guest must start clean.
-LAUNCH = 'test "$(uname -m)" = aarch64; mkdir /tmp/compat; cd /tmp/compat; exec "$@"'
+SETUP = 'test "$(uname -m)" = aarch64; mkdir /tmp/compat; cd /tmp/compat; '
+
+
+def launch(suite, case):
+    if suite.image == GIT:
+        return ["-c", "alias.compat=!set -e; " + SETUP + case.command[0], "compat"]
+    return ["/bin/sh", "-ec", SETUP + 'exec "$@"', "compat", *case.command]
 
 
 def check(case, records):
@@ -111,7 +185,7 @@ def check(case, records):
         raise ValueError(f"unexpected guest result for {case.name}")
 
 
-def exercise(binary, kernel, disk, digest, output):
+def exercise(binary, kernel, disk, digest, output, suite=SUITES[0]):
     """Use a new host process, cell directory and guest overlay for every case."""
     measurements = []
     with tempfile.TemporaryDirectory() as tmp:
@@ -119,11 +193,11 @@ def exercise(binary, kernel, disk, digest, output):
         cache = root / "cache"
         cache.mkdir(mode=0o700)
         env = dict(os.environ, PATH=str(root), CELLULE_UNKERNEL_CACHE=str(cache))
-        for order, cases in (("forward", CASES), ("reverse", reversed(CASES))):
+        for order, cases in (("forward", suite.cases), ("reverse", reversed(suite.cases))):
             for case in cases:
                 name = f"{order}-{case.name}"
                 command = [binary, "oci", "run", name, kernel, disk, digest,
-                           "/bin/sh", "-ec", LAUNCH, "compat", *case.command]
+                           *launch(suite, case)]
                 started = time.monotonic_ns()
                 try:
                     raw = subprocess.check_output(command, cwd=root, env=env, timeout=240)
@@ -133,17 +207,22 @@ def exercise(binary, kernel, disk, digest, output):
                     raise RuntimeError(f"application failed: {name}") from error
                 measurements.append(dict(case=case.name, order=order, process_us=elapsed))
                 print(f"{name} passed in {elapsed} us", flush=True)
-                (output / "applications.json").write_text(json.dumps({
-                    "image": PYTHON, "builder": BUILDER, "rootfs_sha256": digest,
+                (output / f"{suite.name}.json").write_text(json.dumps({
+                    "image": suite.image, "builder": BUILDER, "rootfs_sha256": digest,
                     "guest_arch": "aarch64", "measurements": measurements,
-                    "complete": len(measurements) == 2 * len(CASES),
+                    "complete": len(measurements) == 2 * len(suite.cases),
                 }, indent=2))
 
 
 def run(binary, kernel, output):
-    subprocess.run(["docker", "pull", "--platform=linux/arm64", PYTHON], check=True, timeout=300)
     subprocess.run(["docker", "pull", BUILDER], check=True, timeout=300)
-    with tempfile.TemporaryDirectory() as tmp:
-        disk = Path(tmp).resolve() / "root.ext4"
-        digest = pack(PYTHON, BUILDER, disk, 256)
-        exercise(binary, kernel, disk, digest, output)
+    for suite in SUITES:
+        subprocess.run(["docker", "pull", "--platform=linux/arm64", suite.image], check=True, timeout=300)
+        with tempfile.TemporaryDirectory() as tmp:
+            disk = Path(tmp).resolve() / "root.ext4"
+            digest = pack(suite.image, BUILDER, disk, suite.mib)
+            exercise(binary, kernel, disk, digest, output, suite)
+    (output / "summary.json").write_text(json.dumps({
+        "suites": [suite.name for suite in SUITES],
+        "verified_launches": sum(2 * len(suite.cases) for suite in SUITES),
+    }, indent=2))

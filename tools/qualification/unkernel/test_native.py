@@ -75,6 +75,47 @@ class Native(unittest.TestCase):
                              [(cpu, start, count) for cpu in (2, 8, 16) for start, count in ((0, 2), (2, 2), (4, 1))])
             self.assertEqual(len(list(output.iterdir())), 10)
 
+    def test_ten_thousand_includes_partial_last_batches(self):
+        calls = []
+
+        def launch(argv, **kwargs):
+            cpu, start, count = map(int, argv[-3:])
+            calls.append((cpu, start, count))
+            return json.dumps(batch(cpu, start, count))
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, "check_output", launch), patch("builtins.print"):
+            output = Path(tmp)
+            native.checkpoints("example", output, None, 10000)
+            summary = json.loads((output / "summary.json").read_text())
+            self.assertEqual(summary["commits_by_cpu"], {"2": 3334, "8": 3333, "16": 3333})
+            self.assertEqual(summary["verified_checkpoints"], 10000)
+            self.assertEqual(summary["verified_rollbacks"], 102)
+            self.assertEqual(summary["host_restarts"], 99)
+            for cpu in (2, 8, 16):
+                generations = [i for c, start, count in calls if c == cpu for i in range(start, start + count)]
+                self.assertEqual(generations, list(range(3334 if cpu == 2 else 3333)))
+            self.assertTrue(all(1 <= count <= 100 for _, _, count in calls))
+
+    def test_reject_mixed_or_unbounded_commit_counts(self):
+        for args in ((1, None), (10001, None), (20, 60), (None, 5), (None, 30001)):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                native.allocation(*args)
+
+    def test_application_images_and_entrypoints(self):
+        names = set()
+        for suite in applications.SUITES:
+            self.assertRegex(suite.image, r"@sha256:[0-9a-f]{64}$")
+            for case in suite.cases:
+                self.assertNotIn(case.name, names)
+                names.add(case.name)
+                argv = applications.launch(suite, case)
+                self.assertIn(applications.SETUP, " ".join(argv))
+                if suite.name == "git":
+                    self.assertEqual((argv[0], argv[-1]), ("-c", "compat"))
+                else:
+                    self.assertEqual(argv[:2], ["/bin/sh", "-ec"])
+        self.assertTrue({"git-history", "node-io", "npm-build"}.issubset(names))
+
     def test_failed_save_is_not_retried_or_counted(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, "check_output") as launch:
             launch.side_effect = subprocess.TimeoutExpired("example", 1)
@@ -102,6 +143,6 @@ class Native(unittest.TestCase):
             output = Path(tmp)
             with self.assertRaisesRegex(RuntimeError, "application failed"):
                 applications.exercise("example", "kernel", "disk", "sha", output)
-            result = json.loads((output / "applications.json").read_text())
+            result = json.loads((output / "python.json").read_text())
             self.assertFalse(result["complete"])
             self.assertEqual(len(result["measurements"]), 1)

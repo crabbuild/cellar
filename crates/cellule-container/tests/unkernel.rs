@@ -823,6 +823,27 @@ impl Cell for Root {
                     let result = self.0.run(&context, job).await?;
                     ensure!(result.stdout == [0, 255] && result.stderr == [128, 42]);
                     ensure!(result.exit_code == 9);
+                    let mut staged = Job::new([
+                        "sh",
+                        "-ec",
+                        r#"
+                        test ! -s '/tmp/an empty file'
+                        test "$(stat -c %a /tmp/block)" = 600
+                        test "$(wc -c </tmp/block)" -eq 65537
+                        cat '/tmp/left side' /tmp/right
+                    "#,
+                    ]);
+                    staged = staged
+                        .file("/tmp/an empty file", [])
+                        .file("/tmp/block", vec![7; 65537])
+                        .file("/tmp/left side", [255, 0])
+                        .file("/tmp/right", [42]);
+                    let result = self.0.run(&context, staged).await?;
+                    ensure!(
+                        result.stdout == [255, 0, 42]
+                            && result.stderr.is_empty()
+                            && result.exit_code == 0
+                    );
                 }
                 "job-errors" => {
                     let bad = Job::new(["cat"]).file("../bad", []);

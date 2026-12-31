@@ -121,6 +121,19 @@ async fn wasi_input_requests_use_only_approved_linux_descriptors() -> Result<()>
             [9, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
         );
         send(&mut guest, 2, &[0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]).await?;
+        // Positional read at byte two, then restore byte one for fd_read.
+        for offset in [2u64, 1] {
+            let seek = read(&mut guest, 20).await?;
+            assert_eq!(&seek[..8], &[9, 0, 0, 0, 0, 0, 0, 0]);
+            assert_eq!(&seek[8..], offset.to_le_bytes());
+            let mut response = vec![0; 4];
+            response.extend(offset.to_le_bytes());
+            send(&mut guest, 2, &response).await?;
+            if offset == 2 {
+                assert_eq!(read(&mut guest, 16).await?, [9, 0, 0, 0, 2, 0, 0, 0]);
+                send(&mut guest, 2, &[0, 0, 0, 0, 255, 10]).await?;
+            }
+        }
         assert_eq!(read(&mut guest, 16).await?, [9, 0, 0, 0, 64, 0, 0, 0]);
         send(&mut guest, 2, &[0, 0, 0, 0, 0, 255, 10]).await?;
         assert_eq!(read(&mut guest, 18).await?, [1, 0, 0, 0, 0, 255, 10]);
