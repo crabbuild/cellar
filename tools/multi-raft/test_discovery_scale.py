@@ -216,6 +216,7 @@ class DiscoveryScaleTests(unittest.TestCase):
 
     def test_suspended_recovery_requires_all_owners_and_both_groups(self):
         rows = [
+            "verified 996 service-only publications outside the managed roster",
             "verified automatic heartbeat takeover shards=32 epoch=2",
             "verified automatic heartbeat takeover shards=32 epoch=3",
             "all 1000 Foca listeners suspended before loss",
@@ -226,6 +227,8 @@ class DiscoveryScaleTests(unittest.TestCase):
         ]
         output = "\n".join(rows)
         scale.verify_recovery(output)
+        with self.assertRaisesRegex(ValueError, "renewal"):
+            scale.verify_recovery(output.replace("sequence 3", "sequence 1"))
         for row in rows:
             with self.assertRaises(ValueError):
                 scale.verify_recovery(output.replace(row, ""))
@@ -236,6 +239,7 @@ class DiscoveryScaleTests(unittest.TestCase):
         def sample(mode, batch, shared, target):
             return dict(mode=mode, target=target, batch=batch, shared=shared, owners=996, callers=100,
                         verified=10_000, elapsed_ms=10_000, p99_ms=200,
+                        phase_p99_ms=dict(queue=50, connect=150, challenge=120),
                         resolve_reads=250 if shared else 500, confirm_reads=250 if shared else 500,
                         admit_reads=250 if shared else 500, managed_trust_reads=300, heartbeat_reads=42,
                         movement_reads=0,
@@ -260,6 +264,10 @@ class DiscoveryScaleTests(unittest.TestCase):
         for invalid in (rows[:8], rows[8:], rows[:-1], rows + rows[:1]):
             with self.assertRaises(ValueError):
                 scale.compare_load(report(invalid))
+        for phases in (None, [], dict(queue=0, challenge=1),
+                       *(dict(queue=0, connect=value, challenge=1) for value in (-1, True, 201))):
+            with self.subTest(phases=phases), self.assertRaisesRegex(ValueError, "phase latency"):
+                scale.compare_load(report([dict(rows[0], phase_p99_ms=phases), *rows[1:]]))
         for field, value in [("verified", 9999), ("p99_ms", 250), ("cancelled", 1),
                              ("elapsed_ms", 10300), ("availability_puts", 201),
                              ("authority_puts", 1), ("availability_heads", 0), ("client_reads", 501), ("batch", 1),
@@ -290,15 +298,50 @@ class DiscoveryScaleTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "active steady-state"):
             scale.compare_load(report(bad))
 
+    @staticmethod
+    def load_proofs():
+        for batch in (True, False):
+            for mode in ("targeted", "active"):
+                for shared in (True, False):
+                    yield "verified 996 service-only publications outside the managed roster"
+                    if batch:
+                        for epoch in (2, 3):
+                            yield f"verified automatic heartbeat takeover shards=32 epoch={epoch}"
+                    if mode == "targeted":
+                        yield "all 1000 Foca listeners suspended before loss"
+                    for target in ("hot", "uniform"):
+                        row = dict(batch=batch, shared=shared, mode=mode, target=target)
+                        yield "verified assignment load " + json.dumps(row)
+                    yield "verified two repaired RF3 groups, four cell receipts and terminal removal"
+                    if mode == "targeted":
+                        yield "verified 999 survivors with gossip suspended after both repairs"
+                    yield "verified 996 current service heartbeats after repair, minimum sequence 3"
+                    yield "verified 996 withdrawals in 8000 ms, 0 services retained"
+
+    def test_each_load_case_needs_its_own_recovery_proofs(self):
+        lines = list(self.load_proofs())
+        scale.verify_recovery("\n".join(lines), load=True)
+        # Preserve global totals while moving a proof to the adjacent case.
+        boundary = lines.index("verified 996 withdrawals in 8000 ms, 0 services retained") + 1
+        for index, line in enumerate(lines[:boundary]):
+            moved = lines.copy()
+            moved.insert(boundary + 3, moved.pop(index))
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                scale.verify_recovery("\n".join(moved), load=True)
+        reversed_takeovers = lines.copy()
+        reversed_takeovers[1:3] = reversed(reversed_takeovers[1:3])
+        for bad in (lines[:-1], [*lines, lines[0]], lines[1:] + [lines[0]], reversed_takeovers):
+            with self.assertRaises(ValueError):
+                scale.verify_recovery("\n".join(bad), load=True)
+
     def test_repeat_load_keeps_the_failure_in_the_second_matrix(self):
-        log = "\n".join(f"verified automatic heartbeat takeover shards=32 epoch={e}"
-                        for e in (2, 3) * 4)
+        log = "\n".join(self.load_proofs())
         with patch("discovery_scale.run_hybrid", return_value=log) as run, \
                 patch("discovery_scale.compare_load", side_effect=[[], ValueError("miss")]), \
                 contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, "miss"):
             scale.sustained(None, repetitions=2)
         self.assertEqual(run.call_count, 2)
-        with patch("discovery_scale.run_hybrid", return_value=log.splitlines()[0]), \
+        with patch("discovery_scale.run_hybrid", return_value=log.replace("epoch=2", "epoch=3", 1)), \
                 patch("discovery_scale.compare_load", return_value=[]), \
                 contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, "epoch"):
             scale.sustained(None)

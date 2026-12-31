@@ -356,6 +356,13 @@ def compare_load(output, prices=None):
                   "authority_puts", "conflicts", "errors", "cancelled")
         if any(type(row.get(k)) is not int or row[k] < 0 for k in fields):
             raise ValueError("Invalid workload counters")
+        # The p99 for each phase can refer to a different call. Each phase is
+        # bounded by total latency for every call, but the p99s need not add up.
+        phases = row.get("phase_p99_ms")
+        if not isinstance(phases, dict) or any(
+                type(phases.get(k)) is not int or not 0 <= phases[k] <= row["p99_ms"]
+                for k in ("queue", "connect", "challenge")):
+            raise ValueError(f"Invalid assignment phase latency for {key}")
         # Count all three authorization barriers. The task-local client
         # counter is an independent check and excludes the server.
         client = row["resolve_reads"] + row["confirm_reads"]
@@ -473,19 +480,55 @@ def reconcile_heartbeats(output, inventory):
         raise ValueError("Incomplete heartbeat traffic samples")
 
 
-def verify_recovery(output):
-    """Both groups and all service owners must survive the same trial."""
-    for pattern in (
-        r"verified automatic heartbeat takeover shards=32 epoch=2",
-        r"verified automatic heartbeat takeover shards=32 epoch=3",
-        r"all 1000 Foca listeners suspended before loss",
-        r"verified two repaired RF3 groups, four cell receipts and terminal removal",
-        r"verified 999 survivors with gossip suspended after both repairs",
-        r"verified 996 current service heartbeats after repair, minimum sequence [1-9][0-9]*",
-        r"verified 996 withdrawals in [0-9]+ ms, 0 services retained",
-    ):
-        if len(re.findall(f"^{pattern}$", output, re.M)) != 1:
-            raise ValueError(f"Missing or repeated recovery evidence {pattern}")
+def verify_recovery(output, *, load=False):
+    """Require the recovery proofs in order for each serial Rust fixture.
+
+    Libtest may reorder cases. Identify a case by its own hot and uniform
+    windows and end it at withdrawal. Never pool takeovers across profiles.
+    """
+    roster = "verified 996 service-only publications outside the managed roster"
+    takeover = "verified automatic heartbeat takeover shards=32 epoch="
+    suspended = "all 1000 Foca listeners suspended before loss"
+    repaired = "verified two repaired RF3 groups, four cell receipts and terminal removal"
+    survivors = "verified 999 survivors with gossip suspended after both repairs"
+    samples = "verified assignment load "
+    renewal = r"verified 996 current service heartbeats after repair, minimum sequence ([0-9]+)"
+    proofs = []
+    profiles = set()
+    complete = set()
+    for line in output.splitlines():
+        if line.startswith(takeover) or line in (roster, suspended, repaired, survivors):
+            proofs.append(line)
+        elif line.startswith(samples):
+            row = json.loads(line.removeprefix(samples))
+            profiles.add((row["batch"], row["shared"], row["mode"]))
+            proofs.append(row["target"])
+        elif match := re.fullmatch(renewal, line):
+            if int(match[1]) <= 1:
+                raise ValueError("No confirmed service renewal during repair")
+            proofs.append("renewed")
+        elif re.fullmatch(r"verified 996 withdrawals in [0-9]+ ms, 0 services retained", line):
+            if len(profiles) != (1 if load else 0):
+                raise ValueError("Mixed or missing workload profiles before withdrawal")
+            profile = profiles.pop() if load else (True, False, "targeted")
+            batch, _, mode = profile
+            expected = [roster]
+            if batch:
+                expected.extend((takeover + "2", takeover + "3"))
+            if mode == "targeted":
+                expected.append(suspended)
+            if load:
+                expected.extend(("hot", "uniform"))
+            expected.append(repaired)
+            if mode == "targeted":
+                expected.append(survivors)
+            expected.append("renewed")
+            if profile in complete or proofs != expected:
+                raise ValueError(f"Invalid recovery evidence for {profile}: expected {expected}, got {proofs}")
+            complete.add(profile)
+            proofs.clear()
+    if proofs or len(complete) != (len(LOAD) if load else 1):
+        raise ValueError("Incomplete recovery or withdrawal evidence")
 
 
 def sustained(prices, *, recovery=False, backend=None, repetitions=1):
@@ -499,10 +542,7 @@ def sustained(prices, *, recovery=False, backend=None, repetitions=1):
         output = run_hybrid(LOAD, backend)
         # Reject each complete matrix independently. Never average away a miss.
         samples = compare_load(output, prices)
-        for epoch in (2, 3):
-            message = f"verified automatic heartbeat takeover shards=32 epoch={epoch}"
-            if output.splitlines().count(message) != 4:
-                raise ValueError(f"All four batched profiles must confirm epoch {epoch}")
+        verify_recovery(output, load=True)
         reports.append(samples)
     print(json.dumps(reports[0] if repetitions == 1 else reports, indent=2))
 
