@@ -14,7 +14,7 @@ use cellule_logic::consensus::NodeId;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::RngCore;
 use serde::Deserialize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::{collections::BTreeSet, num::NonZeroU64};
 use tokio::sync::oneshot;
 
@@ -168,8 +168,57 @@ impl Batch {
     }
 }
 
+// Retain at most one bounded decode per shard and kind. Never cache whether
+// a version is current, its timestamp, its token or a signature decision.
+type Decoded = parking_lot::Mutex<Option<(bytes::Bytes, Arc<Batch>)>>;
+
+pub(super) struct HeartbeatIo {
+    pub(super) individual: super::service_availability::WriteSlots,
+    latest: [Decoded; SHARDS],
+    history: [Decoded; SHARDS],
+}
+
+impl Default for HeartbeatIo {
+    fn default() -> Self {
+        Self {
+            individual: Default::default(),
+            latest: std::array::from_fn(|_| Default::default()),
+            history: std::array::from_fn(|_| Default::default()),
+        }
+    }
+}
+
+impl HeartbeatIo {
+    fn decode(
+        &self,
+        bytes: bytes::Bytes,
+        catalog: [u8; 32],
+        grant: Grant,
+        historical: bool,
+    ) -> Result<Arc<Batch>> {
+        let shards = if historical {
+            &self.history
+        } else {
+            &self.latest
+        };
+        let slot = shards
+            .get(usize::from(grant.shard))
+            .ok_or(FleetCatalogError::Conflict)?;
+        if let Some((prior, batch)) = slot.lock().as_ref() {
+            if prior == &bytes && batch.catalog == catalog && batch.policy == grant.policy {
+                return Ok(batch.clone());
+            }
+        }
+        let batch: Batch = decode(SHARD, &bytes, BYTES)?;
+        batch.validate(catalog, grant.policy, grant.shard)?;
+        let batch = Arc::new(batch);
+        *slot.lock() = Some((bytes, batch.clone()));
+        Ok(batch)
+    }
+}
+
 struct Committed {
-    batch: Batch,
+    batch: Arc<Batch>,
     token: String,
     version: String,
     modified: u64,
@@ -184,13 +233,14 @@ struct Pending {
 
 #[derive(Default)]
 struct Lane {
-    standby: AtomicBool,
+    active: AtomicUsize,
+    held: AtomicBool,
     pending: parking_lot::Mutex<Vec<Pending>>,
     flush: Mutex<()>,
 }
 
 pub(super) struct Writer {
-    route: Option<FleetHeartbeatRoute>,
+    route: Option<parking_lot::RwLock<FleetHeartbeatRoute>>,
     policy: NonZeroU64,
     epoch: NonZeroU64,
     owner: [u8; 16],
@@ -289,7 +339,101 @@ pub struct FleetHeartbeatShard {
     pub modified_ms: u64,
 }
 
+/// Local publisher routing state. The catalog shard remains the fence.
+/// A hold prevents new failover attempts, not already submitted writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FleetHeartbeatRouting {
+    pub policy: NonZeroU64,
+    pub shard: u8,
+    pub writer_pin: [u8; 32],
+    pub writer_epoch: Option<NonZeroU64>,
+    pub remaining_standbys: usize,
+    pub tail_pin: [u8; 32],
+    pub held: bool,
+}
+
 impl FleetCatalog {
+    fn remote_writer(&self) -> Result<&Writer> {
+        self.inner
+            .service_batches
+            .as_deref()
+            .filter(|w| w.route.is_some())
+            .ok_or(FleetCatalogError::Invalid(
+                "remote heartbeat publisher required",
+            ))
+    }
+
+    /// Snapshot this publisher's route without touching the object store.
+    pub fn heartbeat_routing(&self, shard: u8) -> Result<FleetHeartbeatRouting> {
+        let writer = self.remote_writer()?;
+        let lane = writer
+            .lanes
+            .get(usize::from(shard))
+            .ok_or(FleetCatalogError::Invalid("heartbeat shard"))?;
+        let routes = writer
+            .route
+            .as_ref()
+            .ok_or(FleetCatalogError::Conflict)?
+            .read();
+        let mut candidates = routes
+            .candidates()
+            .skip(lane.active.load(Ordering::Acquire));
+        let (writer_pin, writer_epoch) = candidates
+            .next()
+            .ok_or(FleetCatalogError::Conflict)?
+            .writer();
+        let mut tail_pin = writer_pin;
+        let mut remaining_standbys = 0;
+        for candidate in candidates {
+            remaining_standbys += 1;
+            tail_pin = candidate.writer().0;
+        }
+        Ok(FleetHeartbeatRouting {
+            policy: writer.policy,
+            shard,
+            writer_pin,
+            writer_epoch,
+            remaining_standbys,
+            tail_pin,
+            held: lane.held.load(Ordering::Acquire),
+        })
+    }
+
+    /// Change automatic failover for one local shard. Never alters store
+    /// ownership, active writer selection, renewal or expiry.
+    pub fn hold_heartbeat_failover(&self, shard: u8, held: bool) -> Result<()> {
+        let writer = self.remote_writer()?;
+        let lane = writer
+            .lanes
+            .get(usize::from(shard))
+            .ok_or(FleetCatalogError::Invalid("heartbeat shard"))?;
+        lane.held.store(held, Ordering::Release);
+        Ok(())
+    }
+
+    /// Replenish the pinned chain on a running publisher and its owned clients.
+    /// Compare the policy and previous tail to reject stale operator commands.
+    pub fn append_heartbeat_standby(
+        &self,
+        policy: NonZeroU64,
+        tail: [u8; 32],
+        next: FleetHeartbeatRoute,
+    ) -> Result<()> {
+        let writer = self.remote_writer()?;
+        let mut routes = writer
+            .route
+            .as_ref()
+            .ok_or(FleetCatalogError::Conflict)?
+            .write();
+        if policy != writer.policy || routes.candidates().last().map(|r| r.writer().0) != Some(tail)
+        {
+            return Err(FleetCatalogError::Conflict);
+        }
+        routes
+            .append(next)
+            .map_err(|_| FleetCatalogError::Invalid("heartbeat standby"))
+    }
+
     /// Inspect the current shard of a published service, without scanning
     /// other partitions. None indicates no batched publication or shard.
     pub async fn heartbeat_shard(
@@ -312,7 +456,7 @@ impl FleetCatalog {
                 revision: batch.revision,
                 rows: batch.rows.len(),
                 carried: batch.rows.iter().filter(|r| r.origin.is_some()).count(),
-                encoded_bytes: encode(SHARD, &batch, BYTES)?.len(),
+                encoded_bytes: encode(SHARD, batch.as_ref(), BYTES)?.len(),
                 modified_ms: current.modified,
             }))
         })
@@ -363,7 +507,7 @@ impl FleetCatalog {
         Arc::get_mut(&mut client.inner)
             .ok_or(FleetCatalogError::Conflict)?
             .service_batches = Some(Arc::new(Writer {
-            route,
+            route: route.map(parking_lot::RwLock::new),
             policy,
             epoch,
             owner,
@@ -407,6 +551,7 @@ impl FleetCatalog {
     }
 
     async fn read_batch(&self, grant: Grant, version: Option<&str>) -> Result<Option<Committed>> {
+        let historical = version.is_some();
         let Some((bytes, token, modified, version)) = self
             .inner
             .bucket
@@ -421,8 +566,10 @@ impl FleetCatalog {
             .ok_or(FleetCatalogError::Refused(
                 "versioned heartbeat storage required",
             ))?;
-        let batch: Batch = decode(SHARD, &bytes, BYTES)?;
-        batch.validate(self.catalog_id()?, grant.policy, grant.shard)?;
+        let batch = self
+            .inner
+            .heartbeat_io
+            .decode(bytes, self.catalog_id()?, grant, historical)?;
         let modified = u64::try_from(modified)
             .ok()
             .filter(|m| *m > 0)
@@ -479,6 +626,7 @@ impl FleetCatalog {
             body: row.pulse.op.body.clone(),
             token: hex::encode(row.pulse.op.id()?),
             modified,
+            writer: Some(current.batch.writer),
         }))
     }
 
@@ -499,7 +647,7 @@ impl FleetCatalog {
         previous: Option<&str>,
         key: &SigningKey,
         deadline: u64,
-        primary_unconfirmed: &mut bool,
+        primary_unconfirmed: &mut Option<usize>,
     ) -> Result<Receipt> {
         let node = NodeId::new(body.node).map_err(|_| FleetCatalogError::Conflict)?;
         let grant = self
@@ -519,28 +667,34 @@ impl FleetCatalog {
             .as_ref()
             .ok_or(FleetCatalogError::Conflict)?;
         if let Some(route) = &writer.route {
-            let bytes = encode(SUBMISSION, &(grant, &pulse), FRAME)?;
-            // No reply authorizes renewal, even over authenticated TLS.
-            // Read the receipt on an ambiguous transport result as well.
             let lane = &writer.lanes[usize::from(grant.shard)];
-            let standby = route.standby();
-            let failed_over = lane.standby.load(Ordering::Acquire);
-            let active = standby.filter(|_| failed_over).unwrap_or(route);
-            let fallback = standby.filter(|_| !failed_over);
-            // A single slow response, including a lost acknowledgment, is
-            // not reason to fence a healthy writer. Give it the full RPC
-            // window first. Require a missing store receipt, a jittered
-            // retry of the identical pulse and a second failed RPC before
-            // dispatching to the provisioned higher epoch.
-            let retry = *primary_unconfirmed && fallback.is_some();
-            let first_budget = if retry { 650 } else { 2100 };
-            let mut response =
-                asyncrt::timeout(Duration::from_millis(first_budget), active.submit(&bytes)).await;
+            let active_index = lane.active.load(Ordering::Acquire);
+            // Append-only configuration. Never hold an operator lock over I/O.
+            let routes = route.read().clone();
+            let mut candidates = routes.candidates().skip(active_index);
+            let active = candidates.next().ok_or(FleetCatalogError::Conflict)?;
+            let fallback = candidates.next();
+            let retry = *primary_unconfirmed == Some(active_index) && fallback.is_some();
+            let request =
+                |r: &FleetHeartbeatRoute| encode(SUBMISSION, &(grant, &pulse, r.writer().1), FRAME);
+            let budget = if retry { 650 } else { 2100 };
+            let mut response = asyncrt::timeout(
+                Duration::from_millis(budget),
+                active.submit(&request(active)?),
+            )
+            .await;
             let mut switched = false;
+            // A second failed RPC to the same primary is required after a
+            // missing receipt. A concurrent promotion resets this evidence.
             if let Some(next) = fallback.filter(|_| retry) {
-                if !matches!(response, Ok(Ok(true))) && asyncrt::mono_ms() < deadline {
+                if !matches!(response, Ok(Ok(true)))
+                    && lane.active.load(Ordering::Acquire) == active_index
+                    && !lane.held.load(Ordering::Acquire)
+                    && asyncrt::mono_ms() < deadline
+                {
                     response =
-                        asyncrt::timeout(Duration::from_millis(1100), next.submit(&bytes)).await;
+                        asyncrt::timeout(Duration::from_millis(1100), next.submit(&request(next)?))
+                            .await;
                     switched = matches!(response, Ok(Ok(true)));
                 }
             }
@@ -548,9 +702,25 @@ impl FleetCatalog {
                 return Err(FleetCatalogError::Conflict);
             };
             pulse.verify(&endpoint, grant)?;
+            // A restarted client may be several writers behind. A verified
+            // previous pulse can select a known newer route for retry only.
+            if let Some(observed) = receipt.as_ref().filter(|r| r.body != *body) {
+                if active.writer().1.is_some() {
+                    if let Some(i) = routes
+                        .candidates()
+                        .position(|r| r.writer().1 == observed.writer)
+                    {
+                        if i > active_index {
+                            lane.active.fetch_max(i, Ordering::AcqRel);
+                            *primary_unconfirmed = None;
+                            return Err(FleetCatalogError::Unconfirmed);
+                        }
+                    }
+                }
+            }
             let Some(proof) = receipt.filter(|r| r.body == *body) else {
-                if fallback.is_some() && !retry {
-                    *primary_unconfirmed = true;
+                if fallback.is_some() && !retry && !lane.held.load(Ordering::Acquire) {
+                    *primary_unconfirmed = Some(active_index);
                     return Err(FleetCatalogError::Unconfirmed);
                 }
                 return Err(if matches!(response, Ok(Ok(false))) {
@@ -562,8 +732,19 @@ impl FleetCatalog {
             if proof.token != hex::encode(pulse.op.id()?) {
                 return Err(FleetCatalogError::Conflict);
             }
-            if switched {
-                lane.standby.store(true, Ordering::Release);
+            // A lost acknowledgment cannot strand other publishers on a
+            // fenced writer. Follow only explicitly provisioned epochs.
+            if active.writer().1.is_some() {
+                let index = routes
+                    .candidates()
+                    .position(|r| r.writer().1 == proof.writer)
+                    .ok_or(FleetCatalogError::Conflict)?;
+                if index < active_index {
+                    return Err(FleetCatalogError::Conflict);
+                }
+                lane.active.fetch_max(index, Ordering::AcqRel);
+            } else if switched {
+                lane.active.fetch_max(active_index + 1, Ordering::AcqRel);
             }
             return Ok(proof);
         }
@@ -584,7 +765,11 @@ impl FleetCatalog {
             .as_ref()
             .filter(|w| w.route.is_none())
             .ok_or(FleetCatalogError::Conflict)?;
-        let (grant, pulse): (Grant, Pulse) = decode(SUBMISSION, bytes, FRAME)?;
+        let (grant, pulse, epoch): (Grant, Pulse, Option<NonZeroU64>) =
+            decode(SUBMISSION, bytes, FRAME)?;
+        if epoch.is_some_and(|expected| expected != writer.epoch) {
+            return Err(FleetCatalogError::Conflict);
+        }
         let node = NodeId::new(pulse.op.body.node).map_err(|_| FleetCatalogError::Conflict)?;
         if !grant.valid(node)
             || grant.policy != writer.policy
@@ -694,7 +879,7 @@ impl FleetCatalog {
         // lost its slot cannot replace a subsequently confirmed boot.
         let current = self.read_batch(grant, None).await?;
         let mut batch = if let Some(committed) = &current {
-            let mut prior = committed.batch.clone();
+            let mut prior = (*committed.batch).clone();
             if !prior.allows(writer.epoch, writer.owner) {
                 for p in pending {
                     let _ = p.reply.send(Err(FleetCatalogError::Conflict));
@@ -785,7 +970,7 @@ impl FleetCatalog {
         // A transport error may have followed a successful commit. Prove
         // the exact revision; subsequent retries find the operation by id.
         let committed = self.read_batch(grant, None).await?;
-        let Some(committed) = committed.filter(|r| r.batch == batch) else {
+        let Some(committed) = committed.filter(|r| *r.batch == batch) else {
             return match put {
                 Err(e) => Err(FleetCatalogError::Storage(e)),
                 Ok(_) => Err(FleetCatalogError::Unconfirmed),

@@ -1102,3 +1102,203 @@ async fn targeted_service_resume_requires_new_generation_and_preserves_boot() ->
     domain.shutdown().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enrollment_follows_mixed_campaign_and_retires_only_its_boot() -> Result<()> {
+    use crate::raft::fleet_catalog::{FleetIssuerStage as Stage, FleetServiceAvailability};
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let (catalog, mut cut) = setup(&domain, 3).await?;
+    let old = issuer()?;
+    let new = issuer()?;
+    let change = RaftFocaTrustChange::new(vec![old.der().clone()], vec![new.der().clone()])?;
+    let mut managed = spec(42);
+    let storage = EngineInstanceId::new([65; 16])?;
+    managed.storage_instance = Some(storage);
+    cut = catalog
+        .register_node(&cut, &request(&cut, 42), &managed, TIMEOUT)
+        .await?
+        .snapshot;
+    let host = catalog.authorize_host(&cut, managed.node, TIMEOUT).await?;
+    let signer = PeerProbeSigner::generate();
+    let addr = ([127, 0, 0, 1], 18080).into();
+    let original = options(&old, addr)?;
+    let replacement = options(&new, addr)?;
+    let boot = host
+        .bind_boot(
+            storage,
+            ProcessGeneration::new([4; 16])?,
+            ProposalId::new([5; 16])?,
+            signer.public_key_bytes(),
+            Some(original.advertise),
+            TIMEOUT,
+        )
+        .await?;
+    cut = catalog.read(TIMEOUT).await?;
+
+    let service = spec(9);
+    let node = service.node;
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().to_owned();
+    let enrollment = FleetServiceEnrollment {
+        spec: service,
+        reservation: request(&cut, 9),
+        replaces: None,
+        campaign: Some((request(&cut, 43).operation, change.clone())),
+    };
+    let serving = catalog.clone();
+    let (stop, rx) = watch::channel(false);
+    let task = domain.spawn(async move {
+        let mut issued = Vec::new();
+        let mut wrong_root = true;
+        enrollment
+            .run(
+                &serving,
+                path,
+                |req| {
+                    let invalid = req.stage == Stage::Overlap && std::mem::take(&mut wrong_root);
+                    let issuer = if invalid || matches!(req.stage, Stage::Reissued | Stage::Final) {
+                        &new
+                    } else {
+                        &old
+                    };
+                    issued.push((req.stage, req.boot, req.replaces));
+                    async move {
+                        let socket = TcpListener::bind("127.0.0.1:0").await?;
+                        Ok(FleetServiceMaterial {
+                            discovery: options(issuer, socket.local_addr()?)?,
+                            socket,
+                            address: ([127, 0, 0, 1], 18081).into(),
+                            application: None,
+                        })
+                    }
+                },
+                rx,
+            )
+            .await?;
+        Ok::<_, anyhow::Error>(issued)
+    })?;
+    let checks = domain
+        .run(async {
+            let mut prior = None;
+            let mut managed_trust = boot.trust_snapshot(TIMEOUT).await?;
+            let reader = boot.trust_reader();
+            let ads = [
+                original.with_overlap(&change)?.advertise,
+                replacement.clone().with_overlap(&change)?.advertise,
+                replacement.advertise,
+            ];
+            let mut leaves = BTreeSet::new();
+            for (i, stage) in [
+                Stage::Original,
+                Stage::Overlap,
+                Stage::Reissued,
+                Stage::Final,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let start = asyncrt::mono_ms();
+                let next = loop {
+                    let current = catalog.service_status(node, TIMEOUT).await?;
+                    if let Some(status) = current.filter(|s| {
+                        Some(s.endpoint.boot) != prior
+                            && matches!(s.availability, FleetServiceAvailability::Live { .. })
+                    }) {
+                        break status.endpoint;
+                    }
+                    ensure!(
+                        asyncrt::mono_ms() - start < 12_000,
+                        "service did not reach {stage:?}"
+                    );
+                    asyncrt::sleep(Duration::from_millis(30)).await;
+                };
+                ensure!(leaves.insert(next.discovery_certificate));
+                prior = Some(next.boot);
+                let snapshot = catalog.read(TIMEOUT).await?;
+                ensure!(snapshot.discovery_service_count() == 1);
+                if i == 0 {
+                    catalog
+                        .begin_mixed_discovery_rollout(
+                            &snapshot,
+                            &request(&snapshot, 43),
+                            &change,
+                            TIMEOUT,
+                        )
+                        .await?;
+                } else {
+                    let status = snapshot.service_rollout().context("missing rollout")?;
+                    ensure!(status.floor.next() == stage && status.floor != stage);
+                    ensure!(status.services.context("missing counts")?[i] == 1);
+                    managed_trust = reader.refresh(Some(&managed_trust), TIMEOUT).await?;
+                    reader
+                        .advance_discovery(&managed_trust, ads[i - 1], &signer, || false, TIMEOUT)
+                        .await?;
+                    let status = catalog
+                        .read(TIMEOUT)
+                        .await?
+                        .service_rollout()
+                        .context("lost rollout")?;
+                    ensure!(status.floor == stage);
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
+    stop.send_replace(true);
+    let issued = task.await??;
+    checks?;
+    ensure!(issued.len() == 5 && issued[0].2.is_none());
+    ensure!(issued[1].2 == Some(issued[0].1) && issued[2].2 == Some(issued[0].1));
+    ensure!(issued[3].2 == Some(issued[2].1) && issued[4].2 == Some(issued[3].1));
+    let cut = catalog.read(TIMEOUT).await?;
+    ensure!(cut.discovery_service_count() == 0 && cut.node_reservation_count() == 1);
+    domain.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heartbeat_operator_rejects_stale_and_reused_standbys() -> Result<()> {
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let (catalog, _) = setup(&domain, 1).await?;
+    let ca = issuer()?;
+    let key = KeyPair::generate()?;
+    let cert = CertificateParams::new(vec!["localhost".into()])?.signed_by(&key, &ca)?;
+    let client = FleetHeartbeatCredentials::new(
+        vec![ca.der().clone()],
+        vec![cert.der().clone()],
+        PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+    )?;
+    let route = |pin, port, epoch| {
+        FleetHeartbeatRoute::new(
+            ([127, 0, 0, 1], port).into(),
+            "localhost".to_owned(),
+            [pin; 32],
+            client.clone(),
+        )?
+        .at_epoch(NonZeroU64::new(epoch).unwrap())
+    };
+    let policy = NonZeroU64::MIN;
+    let chain = route(1, 1001, 4)?.with_standby(route(2, 1002, 5)?)?;
+    let remote = domain
+        .run(async { catalog.with_remote_heartbeat_batches(policy, chain) })
+        .await??;
+    let reader = remote.owned_client(remote.service_domain());
+    ensure!(reader.heartbeat_routing(32).is_err());
+    remote.hold_heartbeat_failover(3, true)?;
+    ensure!(reader.heartbeat_routing(3)?.held && !reader.heartbeat_routing(4)?.held);
+    let tail = reader.heartbeat_routing(3)?.tail_pin;
+    for invalid in [route(1, 1003, 6)?, route(3, 1001, 6)?, route(3, 1003, 5)?] {
+        ensure!(remote
+            .append_heartbeat_standby(policy, tail, invalid)
+            .is_err());
+    }
+    remote.append_heartbeat_standby(policy, tail, route(3, 1003, 6)?)?;
+    ensure!(remote
+        .append_heartbeat_standby(policy, tail, route(4, 1004, 7)?)
+        .is_err());
+    ensure!(reader.heartbeat_routing(3)?.remaining_standbys == 2);
+    remote.hold_heartbeat_failover(3, false)?;
+    ensure!(!reader.heartbeat_routing(3)?.held);
+    domain.shutdown().await;
+    Ok(())
+}

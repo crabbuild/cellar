@@ -429,6 +429,8 @@ async fn boot(
         if owners.is_empty() {
             // Use a live service's original watch (including its timestamp)
             // as the roster oracle. No extra standby or synthetic voter.
+            let prepared =
+                prepared.observe_load_hosts(cluster.hosts.iter().map(RaftCells::discovery_monitor));
             let cluster = &mut cluster;
             return domain
                 .run(

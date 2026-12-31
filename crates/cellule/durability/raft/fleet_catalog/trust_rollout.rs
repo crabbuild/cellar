@@ -12,7 +12,7 @@ const KIND: u8 = 192;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Stage {
+pub enum Stage {
     Original,
     Overlap,
     Reissued,
@@ -20,7 +20,7 @@ pub(crate) enum Stage {
 }
 
 impl Stage {
-    pub(crate) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Original => "original",
             Self::Overlap => "overlap",
@@ -193,7 +193,69 @@ impl FleetSnapshot {
     }
 }
 
+/// One revision of the managed and service issuer barrier. Service counts
+/// are in original, overlap, reissued and final order while a mixed run is active.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FleetServiceRollout {
+    pub revision: u64,
+    pub operation: [u8; 16],
+    pub floor: Stage,
+    pub services: Option<[u32; 4]>,
+    pub held: bool,
+}
+
+impl FleetSnapshot {
+    pub fn service_rollout(&self) -> Option<FleetServiceRollout> {
+        let policy = self.head.trust_rollout.as_ref()?;
+        Some(FleetServiceRollout {
+            revision: self.revision(),
+            operation: policy.operation,
+            floor: policy.floor,
+            services: policy.services,
+            held: self.disruption_held() || self.automation_hold().is_some(),
+        })
+    }
+}
+
 impl FleetCatalog {
+    // Only a live exact predecessor can advance one step. Recheck the cut
+    // after issuance because a campaign can change while a CA is working.
+    pub(crate) async fn issuance_stage(
+        &self,
+        cut: &FleetSnapshot,
+        node: NodeId,
+        predecessor: Option<[u8; 16]>,
+        campaign: Option<&([u8; 16], RaftFocaTrustChange)>,
+        timeout: Duration,
+    ) -> Result<Stage> {
+        self.check_snapshot(cut)?;
+        self.run(timeout, async {
+            let old = self.service_at(cut, node).await?;
+            if old.as_ref().map(|r| r.boot) != predecessor
+                || cut.disruption_held()
+                || cut.automation_hold().is_some()
+            {
+                return Err(FleetCatalogError::Conflict);
+            }
+            let Some(policy) = cut.head.trust_rollout.as_deref() else {
+                return Ok(Stage::Original);
+            };
+            if policy.floor == Stage::Final {
+                return Ok(Stage::Final);
+            }
+            let (operation, change) = campaign.ok_or(FleetCatalogError::Conflict)?;
+            let row = old.ok_or(FleetCatalogError::Conflict)?;
+            if !policy.matches(*operation, change)
+                || policy.services.is_none()
+                || policy.stage(row.ad)? != policy.floor
+            {
+                return Err(FleetCatalogError::Conflict);
+            }
+            Ok(policy.floor.next())
+        })
+        .await
+    }
+
     /// Authorize a trust-root change for discovery. The issuer must supply new
     /// leaves locally to each participating boot. A paused or unreachable boot
     /// still counts until the catalog confirms its exclusion or replacement.

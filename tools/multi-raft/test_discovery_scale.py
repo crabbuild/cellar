@@ -99,6 +99,7 @@ class DiscoveryScaleTests(unittest.TestCase):
     def test_suspended_recovery_requires_all_owners_and_both_groups(self):
         rows = [
             "verified automatic heartbeat takeover shards=32 epoch=2",
+            "verified automatic heartbeat takeover shards=32 epoch=3",
             "all 1000 Foca listeners suspended before loss",
             "verified two repaired RF3 groups, four cell receipts and terminal removal",
             "verified 999 survivors with gossip suspended after both repairs",
@@ -140,6 +141,31 @@ class DiscoveryScaleTests(unittest.TestCase):
             bad[-2][field] = value
             with self.assertRaises(ValueError, msg=field):
                 scale.compare_load(report(bad))
+
+    def test_repeat_load_keeps_the_failure_in_the_second_matrix(self):
+        log = "\n".join(f"verified automatic heartbeat takeover shards=32 epoch={e}"
+                        for e in (2, 3, 2, 3))
+        with patch("discovery_scale.run_hybrid", return_value=log) as run, \
+                patch("discovery_scale.compare_load", side_effect=[[], ValueError("miss")]), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, "miss"):
+            scale.sustained(None, repetitions=2)
+        self.assertEqual(run.call_count, 2)
+        with patch("discovery_scale.run_hybrid", return_value=log.splitlines()[0]), \
+                patch("discovery_scale.compare_load", return_value=[]), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, "epoch"):
+            scale.sustained(None)
+
+    def test_repeat_load_uses_fresh_explicit_prefixes(self):
+        key = "CELLULE_CELL_GROUPS_RUSTFS_PREFIX"
+        with patch.dict(os.environ, {key: "private"}), patch("subprocess.run",
+                return_value=subprocess.CompletedProcess([], 0, results(scale.LOAD), "")) as run, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            scale.run_hybrid(scale.LOAD, None)
+            scale.run_hybrid(scale.LOAD, None)
+            prefixes = {call.kwargs["env"][key] for call in run.call_args_list}
+            self.assertEqual(len(prefixes), 2)
+            self.assertTrue(all(prefix.startswith("private/load-") for prefix in prefixes))
+            self.assertEqual(os.environ[key], "private")
 
     def test_exact_case_inventory(self):
         cases = ("first", "second")

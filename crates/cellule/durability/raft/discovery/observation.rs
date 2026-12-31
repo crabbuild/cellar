@@ -204,6 +204,24 @@ struct State {
 pub(crate) struct Monitor(Arc<Mutex<State>>);
 
 impl Monitor {
+    pub(super) fn issuance_due(
+        &self,
+        operation: [u8; 16],
+        stage: crate::raft::fleet_catalog::TrustStage,
+    ) -> bool {
+        let state = self.0.lock();
+        let Some(cut) = state.source.as_ref().and_then(Source::fresh) else {
+            return false;
+        };
+        !cut.1.disruption_held
+            && cut.1.rollout.as_ref().is_some_and(|policy| {
+                policy.services.is_some()
+                    && policy.operation == operation
+                    && policy.floor == stage
+                    && stage.next() != stage
+            })
+    }
+
     #[cfg(test)]
     pub(super) fn loopback_updates(&self) -> Option<watch::Receiver<Trust>> {
         Some(self.0.lock().source.as_ref()?.rx.clone())

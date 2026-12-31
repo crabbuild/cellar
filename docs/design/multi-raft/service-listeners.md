@@ -23,32 +23,30 @@ provisioner → reservation → bind and publish → local Foca listener
 
 ## Publish and run
 
-Authenticate the workload and [reserve its identity](discovery-scale.md#stage-identities-before-managed-admission).
-Choose separate application and discovery addresses. Give each service
-boot its own dual-role TLS leaf valid for the reserved server name. The
-discovery endpoint may be advertised through a different address from
-the local bind address. The optional application listener requires its exact bound address.
+Authenticate the workload and authorize a [stable reservation](discovery-scale.md#stage-identities-before-managed-admission).
+Prefer batched heartbeats on versioned storage and shared application checks.
+Use [foreground enrollment](../../../crates/cellule/durability/raft/discovery/enrollment.rs) to reserve
+or verify that identity, issue a fresh boot and follow one mixed issuer campaign.
 
 ```rust
-use cellule::raft::hosting::{
-    FleetDiscoveryListener, FleetServiceJournal, FleetServiceRegistration,
+let publishers = catalog.with_remote_heartbeat_batches(policy, route)?;
+let enrollment = FleetServiceEnrollment {
+    spec, reservation, replaces: None, campaign: Some((operation, change)),
 };
-
-let journal = FleetServiceJournal::open(&catalog, node, directory).await?;
-let mut request = new_process_request();
-request.expected_revision = catalog.read(timeout).await?.revision();
-
-let registration = FleetServiceRegistration {
-    reservation,
-    process,
-    address: application_address,
-    replaces: None,
-};
-let owner = FleetDiscoveryListener::for_durable_registration(
-    journal, request, registration, options,
-)?;
-owner.run_bound(socket, stop).await?;
+enrollment.run(&publishers, directory, issue, stop).await?;
 ```
+
+Persist the reservation request and use the exact prior boot for a replacement.
+The host’s `issue` callback binds fresh sockets and returns `FleetServiceMaterial`.
+Give each boot a separate discovery and application leaf valid for the registered name.
+Use the old discovery issuer through overlap and the new issuer thereafter.
+
+Cellule checks the leaf, installs both roots and follows the fleet floor.
+Provide client trust for the application separately. No signing keys enter the catalog.
+Keep both journal directories together. Each handoff needs a free endpoint while the old boot runs.
+A failed preflight leaves the old boot running. Committed replacement can interrupt old calls.
+
+For manual publication use `FleetDiscoveryListener::for_durable_registration`.
 
 1. Open a dedicated absolute directory on trusted persistent node storage.
    Use the same directory and a single writer for each reserved node.
@@ -150,9 +148,9 @@ change alone preserves an assignment. The client needs no gossip listener.
 | Use | One assignment per stream. Do not pool it or use it for storage. Reconnect for the next assignment. The caller owns request timeouts |
 | Failure | Discard failed dials. Never infer the outcome of an application write from a dropped stream |
 
-Call `with_shared_reads()` on a resolver or application to group concurrent
-checks for one credential and phase. The 1 ms collection window counts
-against the original deadline. Later checks always dispatch a new read.
+Named resolvers and enrolled applications share concurrent checks for one instance, credential
+and phase. Select `with_shared_reads()` for manual applications and exact-ID resolvers.
+The 1 ms window uses the original deadline. Later checks always issue a fresh read.
 
 Reserve each [named instance](../../../crates/cellule/durability/raft/discovery/application/names.rs)
 with the digest from `FleetServiceName::new` over namespace, service, protocol and capability.
@@ -178,27 +176,27 @@ against the current publication and denials. Absence means no publication. Read 
 | `Expired` | The window closed or the timing checks failed. Refuse new assignments and recover with a fresh boot |
 
 Listener-owned registration confirms the first heartbeat before serving.
-Individual renewals run every four to six seconds within a 15-second lifetime, including
-during Foca rejoin. A lost response requires read-back of the same body.
-An unconfirmed renewal cannot extend the local deadline. The listener stops and attempts withdrawal if its deadline passes.
+Individual renewals normally run every 4–6 seconds. After slot contention, pace them at 7.5–8.5 seconds
+for a minute. Preserve the five-second confirmation budget and 15-second lifetime during rejoin and overload.
+Require exact read-back after a lost response. A missed deadline stops the listener and triggers withdrawal.
 
 - Monitor each host's offset from the store clock. The guarantee requires
   at most 500 ms of offset, consistent reads and a commit timestamp
   truncated by at most one second. The [clock checks](../../../crates/cellule-logic/service_availability.rs)
   charge read time and reject potentially late commits.
-- By default budget one conditional object per service node and incarnation. Each
-  renewal reads authority, writes that object and checks its receipt.
-  It leaves the fleet head unchanged. Never delete or restore a heartbeat
-  independently.
+- Individual mode uses one conditional object per identity. Catalog clients share 16 write slots.
+  Queue time consumes the original budget. Check `individual_heartbeat_pressure()` for waits and pacing.
 - Enable S3 versioning and retain versions through all validity and retry
   windows. Configure the [writer](../../../crates/cellule/durability/raft/fleet_catalog/service_batches.rs)
   with `with_service_heartbeat_batches(policy, epoch)`. Run `serve_heartbeat_batches`.
   Fence replacements with a strictly greater writer epoch.
 - Provision dedicated [mTLS credentials](../../../crates/cellule/durability/raft/discovery/heartbeat.rs).
   Call `with_remote_heartbeat_batches(policy, route)` before opening journals.
-- Configure `route.with_standby(other)` with a second pinned writer, higher epoch and the same policy.
-  Publishers resend the identical signed pulse. The conditional successor write fences that shard.
-  Only a verified store receipt renews availability.
+- Pin each route with `at_epoch` and chain `with_standby` in increasing order under one policy.
+  Each conditional successor write fences one shard. Only a verified receipt renews availability.
+- Check `heartbeat_routing(shard)`. Use `append_heartbeat_standby` with the current policy and tail pin.
+  Persist the updated chain at the provisioner and distribute it to every publisher. Reprovision after eight writers.
+  `hold_heartbeat_failover(shard, true)` blocks new local promotions. Already dispatched requests may finish.
 - Check placement across 32 shards, each limited to 64 rows and 64 KiB.
   Renew at staggered five-second slots. Missing versions, writer failure or
   full shards can block admission. Change policy or roll back only on fresh boots.
@@ -232,10 +230,10 @@ Rejection stops the listener. Failed reads cannot extend trust. Certificate clai
 - Inspect `catalog.heartbeat_shard(node, timeout)` for occupancy, size and writer epoch.
   `catalog.object_traffic()` separates heartbeat and authority calls, cancellations, errors and payload bytes.
   Counters exclude SDK retries and storage charges.
-- Run the [load harness](../../../tools/multi-raft/discovery_scale.py) with `--hybrid-load` on isolated versioned RustFS.
+- Run the [load harness](../../../tools/multi-raft/discovery_scale.py) with `--hybrid-load --load-repetitions 2` on isolated versioned RustFS.
   `--availability-prices` takes GET and PUT rates per thousand and the rate per GiB read.
-  Run `--hybrid-recovery` separately for standby takeover and two-group repair with gossip suspended.
-  Only availability uses RustFS. Both trials use local transport and a fault-injecting catalog.
+  Run `--hybrid-recovery` for two takeovers and two-group repair with gossip suspended.
+  Only availability uses RustFS. Trials use local transport and a fault-injecting catalog.
 
 Each partition holds at most 512 service publications in addition to managed
 participants. Size for the largest assigned partition. Leave room for growth and churn. Partition count is immutable.

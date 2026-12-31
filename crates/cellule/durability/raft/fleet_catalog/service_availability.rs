@@ -12,10 +12,91 @@ use cellule_logic::{
 };
 use rand::Rng;
 use serde::Deserialize;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 const KIND: u8 = 196;
 const MAX_BYTES: usize = 2048;
 const TURN: Duration = Duration::from_secs(3);
+const CONFIRM_MS: u64 = 5_000;
+
+/// One queue for the entire local catalog family. A backlog is a scheduling
+/// signal only. It cannot change the clock window or any receipt check.
+pub(super) struct WriteSlots {
+    slots: Semaphore,
+    pressure_until: AtomicU64,
+    waits: AtomicU64,
+    peak_wait: AtomicU64,
+}
+
+impl Default for WriteSlots {
+    fn default() -> Self {
+        Self {
+            slots: Semaphore::new(16),
+            pressure_until: AtomicU64::new(0),
+            waits: AtomicU64::new(0),
+            peak_wait: AtomicU64::new(0),
+        }
+    }
+}
+
+impl WriteSlots {
+    async fn acquire(&self) -> Result<SemaphorePermit<'_>> {
+        if let Ok(slot) = self.slots.try_acquire() {
+            return Ok(slot);
+        }
+        let start = asyncrt::mono_ms();
+        self.waits.fetch_add(1, Ordering::Relaxed);
+        self.pressure_until
+            .fetch_max(start.saturating_add(4 * LIFETIME_MS), Ordering::Relaxed);
+        let slot = self
+            .slots
+            .acquire()
+            .await
+            .map_err(|_| FleetCatalogError::Closed)?;
+        self.peak_wait
+            .fetch_max(asyncrt::mono_ms().saturating_sub(start), Ordering::Relaxed);
+        Ok(slot)
+    }
+
+    fn delay(&self, issued: u64, deadline: u64, jitter: u64) -> u64 {
+        // A saturated publisher cannot catch up by queuing even more writes.
+        // Stagger work over 7.5–8.5 s while retaining at least the original
+        // confirmation budget. A short window always schedules earlier.
+        let target = if issued < self.pressure_until.load(Ordering::Relaxed) {
+            LIFETIME_MS / 2 + jitter / 2
+        } else {
+            4000 + jitter
+        };
+        target.min(deadline.saturating_sub(issued).saturating_sub(CONFIRM_MS))
+    }
+}
+
+/// Local write pressure. Counters span clients opened from this catalog.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub struct FleetHeartbeatPressure {
+    pub queued_attempts: u64,
+    pub peak_admitted_wait_ms: u64,
+    pub available_slots: usize,
+    pub pacing: bool,
+}
+
+impl FleetCatalog {
+    pub fn individual_heartbeat_pressure(&self) -> Result<FleetHeartbeatPressure> {
+        let queue = &self.inner.heartbeat_io.individual;
+        let now = self
+            .inner
+            .domain
+            .mono_ms()
+            .map_err(|_| FleetCatalogError::Closed)?;
+        Ok(FleetHeartbeatPressure {
+            queued_attempts: queue.waits.load(Ordering::Relaxed),
+            peak_admitted_wait_ms: queue.peak_wait.load(Ordering::Relaxed),
+            available_slots: queue.slots.available_permits(),
+            pacing: now < queue.pressure_until.load(Ordering::Relaxed),
+        })
+    }
+}
 
 /// Availability of the listener, independent of application readiness.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +151,7 @@ pub(super) struct Receipt {
     pub(super) body: Heartbeat,
     pub(super) token: String,
     pub(super) modified: u64,
+    pub(super) writer: Option<std::num::NonZeroU64>,
 }
 
 pub(super) fn sample() -> Sample {
@@ -112,6 +194,7 @@ impl FleetCatalog {
             body,
             token,
             modified: modified as u64,
+            writer: None,
         }))
     }
 
@@ -233,7 +316,7 @@ impl FleetCatalog {
                 issued: now.wall,
                 predecessor_expiry: 0,
             },
-            deadline: now.mono.saturating_add(5000),
+            deadline: now.mono.saturating_add(CONFIRM_MS),
             renew_at: now.mono,
         };
         lease
@@ -275,7 +358,7 @@ impl ServiceHeartbeat {
         let bytes = encode(KIND, &self.body, MAX_BYTES)?;
         // Retain the same body and predecessor token across ambiguous writes.
         // The read-back must prove this sequence, even after a successful PUT.
-        let mut reconcile = false;
+        let mut reconcile = None;
         let (receipt, deadline) = asyncrt::timeout_at(self.deadline, async {
             loop {
                 let start = sample();
@@ -325,14 +408,18 @@ impl ServiceHeartbeat {
         let delay = if self.signer.is_some() {
             service_batches::renewal_delay(self.node, issued.wall, interval)
         } else {
-            let jitter = asyncrt::rng("service-heartbeat").gen_range(0..=interval * 2 / 5);
-            interval * 4 / 5 + jitter
+            let jitter = asyncrt::rng("service-heartbeat").gen_range(0..=2000);
+            self.catalog
+                .inner
+                .heartbeat_io
+                .individual
+                .delay(issued.mono, deadline, jitter)
         };
         self.renew_at = issued.mono.saturating_add(delay);
         Ok(())
     }
 
-    async fn attempt(&self, bytes: &[u8], reconcile: &mut bool) -> Result<Receipt> {
+    async fn attempt(&self, bytes: &[u8], reconcile: &mut Option<usize>) -> Result<Receipt> {
         let catalog = &self.catalog;
         if let Some(key) = &self.signer {
             return catalog
@@ -345,10 +432,17 @@ impl ServiceHeartbeat {
                 )
                 .await;
         }
+        // One FIFO per catalog, including all owned clients. Queueing uses the
+        // original deadline. Release on cancellation or before retry backoff.
+        // Readers and batch writers never wait for an individual write slot.
+        let _permit = catalog.inner.heartbeat_io.individual.acquire().await?;
+        if asyncrt::mono_ms() >= self.deadline {
+            return Err(FleetCatalogError::Unconfirmed);
+        }
         // A cancelled PUT or failed read-back can hide a committed sequence.
         // Reconcile before spending another conditional write. Recheck current
         // authority even when we already have the exact receipt.
-        let recovered = if *reconcile {
+        let recovered = if reconcile.is_some() {
             self.confirm().await?
         } else {
             None
@@ -365,7 +459,7 @@ impl ServiceHeartbeat {
         if let Some(receipt) = recovered {
             return Ok(receipt);
         }
-        *reconcile = true;
+        *reconcile = Some(0);
         let put = catalog
             .inner
             .bucket
@@ -396,5 +490,39 @@ impl ServiceHeartbeat {
             }
             None => Ok(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn saturated_renewals_keep_the_original_confirmation_budget() -> anyhow::Result<()> {
+        let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+        domain
+            .run(async {
+                let queue = WriteSlots::default();
+                let now = asyncrt::mono_ms();
+                assert_eq!(queue.delay(now, now + 14_500, 0), 4_000);
+                let all = queue.slots.acquire_many(16).await.unwrap();
+                assert!(asyncrt::timeout(Duration::from_millis(10), queue.acquire())
+                    .await
+                    .is_err());
+                assert_eq!(queue.waits.load(Ordering::Relaxed), 1);
+                drop(all);
+                assert_eq!(queue.slots.available_permits(), 16);
+                for jitter in [0, 1, 999, 2000] {
+                    let delay = queue.delay(now, now + 14_500, jitter);
+                    assert!((7500..=8500).contains(&delay));
+                    assert_eq!(queue.delay(now, now + 5400, jitter), 400);
+                    assert_eq!(queue.delay(now, now + CONFIRM_MS, jitter), 0);
+                }
+                let end = queue.pressure_until.load(Ordering::Relaxed);
+                assert_eq!(queue.delay(end, end + 14_500, 2000), 6_000);
+            })
+            .await?;
+        domain.shutdown().await;
+        Ok(())
     }
 }

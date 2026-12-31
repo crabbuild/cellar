@@ -61,6 +61,10 @@ PARTITION_POLICY = (
     "service_registration::restart_preserves_a_newer_boot_and_rejects_damaged_state",
 )
 LIBRARY = (
+    "raft::fleet_catalog::service_availability::tests::saturated_renewals_keep_the_original_confirmation_budget",
+    "raft::discovery::service_owner_tests::enrollment_follows_mixed_campaign_and_retires_only_its_boot",
+    "raft::discovery::service_owner_tests::heartbeat_operator_rejects_stale_and_reused_standbys",
+    "raft::fleet_catalog::service_batches::tests::decoded_shards_require_identical_bytes_policy_and_catalog",
     "raft::discovery::service_owner_tests::targeted_service_resume_requires_new_generation_and_preserves_boot",
     "raft::discovery::service_owner_tests::mixed_issuer_progress_waits_for_service_boot_replacement",
     "raft::fleet_catalog::service_batches::tests::deadline_during_encoding_preserves_old_receipt_and_healthy_neighbors",
@@ -277,6 +281,12 @@ def run_hybrid(selected, backend):
             "--exact", "--test-threads=1", "--color=never", "--format=pretty",
             "--ignored", "--nocapture", *selected]
     env, context = heartbeat_environment(backend.resolve()) if backend else (None, None)
+    if backend is None and selected == LOAD:
+        key = "CELLULE_CELL_GROUPS_RUSTFS_PREFIX"
+        if not os.environ.get(key):
+            raise ValueError("Load trial requires an isolated RustFS prefix")
+        env = dict(os.environ)
+        env[key] = env[key] + "/load-" + secrets.token_hex(8)
     result = subprocess.run(argv, cwd=ROOT, capture_output=True, text=True, env=env)
     print(result.stderr, file=sys.stderr)
     print(result.stdout)
@@ -353,6 +363,7 @@ def verify_recovery(output):
     """Both groups and all service owners must survive the same trial."""
     for pattern in (
         r"verified automatic heartbeat takeover shards=32 epoch=2",
+        r"verified automatic heartbeat takeover shards=32 epoch=3",
         r"all 1000 Foca listeners suspended before loss",
         r"verified two repaired RF3 groups, four cell receipts and terminal removal",
         r"verified 999 survivors with gossip suspended after both repairs",
@@ -363,11 +374,23 @@ def verify_recovery(output):
             raise ValueError(f"Missing or repeated recovery evidence {pattern}")
 
 
-def sustained(prices, *, recovery=False, backend=None):
-    output = run_hybrid(RECOVERY if recovery else LOAD, backend)
+def sustained(prices, *, recovery=False, backend=None, repetitions=1):
     if recovery:
-        return verify_recovery(output)
-    print(json.dumps(compare_load(output, prices), indent=2))
+        return verify_recovery(run_hybrid(RECOVERY, backend))
+    if not 1 <= repetitions <= 10:
+        raise ValueError("Expected 1 to 10 independent load repetitions")
+    reports = []
+    for index in range(repetitions):
+        print(f"Running four workload profiles, repetition {index + 1}/{repetitions}", file=sys.stderr)
+        output = run_hybrid(LOAD, backend)
+        # Reject each complete matrix independently. Never average away a miss.
+        samples = compare_load(output, prices)
+        for epoch in (2, 3):
+            message = f"verified automatic heartbeat takeover shards=32 epoch={epoch}"
+            if output.splitlines().count(message) != 2:
+                raise ValueError(f"Both batched profiles must confirm epoch {epoch}")
+        reports.append(samples)
+    print(json.dumps(reports[0] if repetitions == 1 else reports, indent=2))
 
 
 def main():
@@ -388,10 +411,14 @@ def main():
                         help="verify standby takeover and RF3 repair with 1,000 suspended listeners")
     parser.add_argument("--hybrid-load", action="store_true",
                         help="four 1,000-participant RustFS trials with hot and uniform assignments")
+    parser.add_argument("--load-repetitions", type=int, choices=range(1, 11),
+                        help="gate each full four-profile load trial on a fresh prefix")
     parser.add_argument("--availability-prices", type=float, nargs=3,
                         metavar=("GET_PER_1K", "PUT_PER_1K", "READ_GIB"),
                         help="optional rate card for adapter-level availability traffic")
     args = parser.parse_args()
+    if args.load_repetitions and not args.hybrid_load:
+        parser.error("--load-repetitions requires --hybrid-load")
     if args.availability_prices and not args.hybrid_load:
         parser.error("--availability-prices requires --hybrid-load")
     if args.hybrid_load or args.hybrid_recovery:
@@ -399,7 +426,8 @@ def main():
             parser.error("run load and recovery trials separately")
         if any((args.hybrid_rustfs, args.loopback, args.quorum_loopback, args.reservations, args.extended_loopback)):
             parser.error("hybrid trials run separately")
-        return sustained(args.availability_prices, recovery=args.hybrid_recovery, backend=args.backend)
+        return sustained(args.availability_prices, recovery=args.hybrid_recovery, backend=args.backend,
+                         repetitions=args.load_repetitions or 1)
     if args.hybrid_rustfs:
         if args.loopback or args.quorum_loopback or args.reservations or args.extended_loopback:
             parser.error("--hybrid-rustfs runs separately")

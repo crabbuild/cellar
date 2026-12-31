@@ -63,6 +63,7 @@ impl RestartServiceWork {
                 cluster: source.cluster,
                 incarnation: source.incarnation,
                 turn: Mutex::new(()),
+                heartbeat_io: source.heartbeat_io.clone(),
                 service_batches: None,
                 node_claims: Default::default(),
             }),

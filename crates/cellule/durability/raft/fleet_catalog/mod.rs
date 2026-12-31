@@ -6,6 +6,7 @@ mod automation_hold;
 mod revocation;
 mod trust_rollout;
 pub(crate) use trust_rollout::Stage as TrustStage;
+pub use trust_rollout::{FleetServiceRollout, Stage as FleetIssuerStage};
 mod boots;
 pub use archive_replay::{FleetGroupArchiveReplayOptions, FleetGroupArchiveVerifier};
 mod capacity;
@@ -15,8 +16,10 @@ mod discovery_services;
 mod service_availability;
 mod service_batches;
 mod service_names;
-pub use service_availability::{FleetServiceAvailability, FleetServiceStatus};
-pub use service_batches::FleetHeartbeatShard;
+pub use service_availability::{
+    FleetHeartbeatPressure, FleetServiceAvailability, FleetServiceStatus,
+};
+pub use service_batches::{FleetHeartbeatRouting, FleetHeartbeatShard};
 mod service_journal;
 mod service_lifecycle;
 pub(crate) use discovery_services::{Binding as ServiceBinding, ServicePartition};
@@ -312,6 +315,7 @@ struct Inner {
     // Contending callers receive backpressure rather than an unbounded queue.
     turn: Mutex<()>,
     service_batches: Option<Arc<service_batches::Writer>>,
+    heartbeat_io: Arc<service_batches::HeartbeatIo>,
     node_claims: parking_lot::Mutex<Option<nodes::NodeClaims>>,
 }
 
@@ -385,6 +389,7 @@ impl FleetCatalog {
         Self {
             inner: Arc::new(Inner {
                 bucket: self.inner.bucket.clone(),
+                heartbeat_io: self.inner.heartbeat_io.clone(),
                 service_batches: self
                     .inner
                     .service_batches
@@ -425,6 +430,7 @@ impl FleetCatalog {
         Ok(Self {
             inner: Arc::new(Inner {
                 bucket: bucket.metered(domain.clone()),
+                heartbeat_io: Default::default(),
                 service_batches: None,
                 domain,
                 prefix: format!("{prefix}raft/{}/fleet/", hex::encode(cluster.bytes())),

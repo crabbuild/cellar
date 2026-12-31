@@ -8,7 +8,7 @@ Status: **Proposed** · [Fleet durability](fleet-durability.md) · [Managed Foca
 
 The hybrid design keeps admission, revocation and recovery receipts in the
 S3-backed catalog. Foca tells a host which dependencies to check first.
-Opt-in application read sharing reduces duplicate reads. Ordinary Fleet keeps
+Prefer shared application reads and signed heartbeat batches. Ordinary Fleet keeps
 its own leases. Each Raft group retains its own voting configuration.
 
 See the [discovery contracts](discovery-contracts.md) and
@@ -103,7 +103,7 @@ checks status before and after the challenge. The
 [server](../../crates/cellule/durability/raft/discovery/application/server.rs)
 checks independently before dispatch. Preserve all three checks.
 [Named resolution](../../crates/cellule/durability/raft/discovery/application/names.rs)
-uses the same checks. Batch heartbeats are opt-in. Connections are single use.
+shares concurrent checks per instance and credential. Connections are single use.
 
 For [ordinary Fleet](../../crates/cellule/fleet/peer/lease.rs), direct
 lease refresh requires a fresh response signed by the previously observed
@@ -157,7 +157,7 @@ optional stress tests.
 | --- | ---: | --- |
 | Managed pin and head, 250 ms interval | 8,000 for 1,000 hosts | Preserve direct [safety polls](multi-raft/discovery-operations.md#keep-trust-current) |
 | Mixed pin and head, 500 ms for services | 3,984 for listeners plus 32 for managed hosts | Share compatible reads within a host. Keep both schedules |
-| Mixed service heartbeats, five-second mean | 199.2 individual PUTs | Trial 32 staggered batches every five seconds, about 6.4 PUTs |
+| Mixed service heartbeats, five-second mean before contention | 199.2 individual PUTs | Trial 32 staggered batches every five seconds, about 6.4 PUTs |
 
 These are sizing calculations. Count index pages, receipt reads, retries,
 version storage and transferred bytes separately. The batch estimate assumes
@@ -183,8 +183,8 @@ Reserve independent budgets for leases, revocation and Raft control. Shed electi
 
 ### Protect admission during churn
 
-Keep [individual heartbeats](multi-raft/service-listeners.md#check-availability-after-a-crash)
-as the default. Only service availability can use the opt-in batches.
+Prefer [batched service heartbeats](multi-raft/service-listeners.md#check-availability-after-a-crash)
+with pinned writers and version retention. Unconfigured catalogs use individual heartbeats.
 No heartbeat changes the fleet head, grants a storage role or clears a denial.
 
 If admission itself saturates, assign each unique claim a canonical owner.

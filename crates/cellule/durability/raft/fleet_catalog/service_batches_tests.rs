@@ -195,3 +195,50 @@ fn shard_overflow_and_cancelled_publishers_do_not_abort_renewals() {
     assert_eq!(admitted[0].pulse.op.body.node, [2; 16]);
     assert!(result.rows[2] == initial.rows[2]);
 }
+
+#[test]
+fn decoded_shards_require_identical_bytes_policy_and_catalog() {
+    let io = HeartbeatIo::default();
+    let mut value = batch();
+    let grant = Grant {
+        policy: value.policy,
+        shard: value.shard,
+        publisher: [1; 32],
+    };
+    let bytes: bytes::Bytes = encode(SHARD, &value, BYTES).unwrap().into();
+    let first = io
+        .decode(bytes.clone(), value.catalog, grant, false)
+        .unwrap();
+    let same = io
+        .decode(bytes.clone(), value.catalog, grant, false)
+        .unwrap();
+    assert!(Arc::ptr_eq(&first, &same));
+    assert!(!Arc::ptr_eq(
+        &first,
+        &io.decode(bytes.clone(), value.catalog, grant, true)
+            .unwrap()
+    ));
+    assert!(io.decode(bytes.clone(), [7; 32], grant, false).is_err());
+    assert!(io
+        .decode(
+            bytes,
+            value.catalog,
+            Grant {
+                policy: value.writer,
+                ..grant
+            },
+            false
+        )
+        .is_err());
+    value.revision += 1;
+    let next = io
+        .decode(
+            encode(SHARD, &value, BYTES).unwrap().into(),
+            value.catalog,
+            grant,
+            false,
+        )
+        .unwrap();
+    assert_eq!(next.revision, 2);
+    assert_eq!(first.revision, 1);
+}

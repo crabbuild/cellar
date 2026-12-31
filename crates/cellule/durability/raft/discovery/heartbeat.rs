@@ -72,7 +72,8 @@ pub struct FleetHeartbeatRoute {
     name: ServerName<'static>,
     pin: [u8; 32],
     tls: FleetHeartbeatCredentials,
-    standby: Option<Arc<Self>>,
+    epoch: Option<std::num::NonZeroU64>,
+    standbys: Vec<Self>,
 }
 
 impl FleetHeartbeatRoute {
@@ -95,28 +96,56 @@ impl FleetHeartbeatRoute {
             name: ServerName::try_from(server_name)?,
             pin: writer_pin,
             tls: credentials,
-            standby: None,
+            epoch: None,
+            standbys: Vec::new(),
         })
     }
 
-    /// Preauthorize one replacement. Provision its writer with a strictly
-    /// higher epoch on the same policy. A failure never authorizes a new
-    /// identity from gossip, a lease extension or an unconditional PUT.
-    pub fn with_standby(mut self, standby: Self) -> anyhow::Result<Self> {
+    /// Pin the writer epoch before adding standbys. Each writer checks this
+    /// value before accepting work. Use distinct epochs and identities.
+    pub fn at_epoch(mut self, epoch: std::num::NonZeroU64) -> anyhow::Result<Self> {
         ensure!(
-            self.standby.is_none()
-                && standby.standby.is_none()
-                && self.address != standby.address
-                && self.pin != standby.pin
-                && self.tls.pin == standby.tls.pin,
-            "invalid heartbeat standby"
+            self.standbys.is_empty() && self.epoch.is_none(),
+            "heartbeat epoch already configured"
         );
-        self.standby = Some(Arc::new(standby));
+        self.epoch = Some(epoch);
         Ok(self)
     }
 
-    pub(crate) fn standby(&self) -> Option<&Self> {
-        self.standby.as_deref()
+    /// Preauthorize up to seven successors in increasing epoch order.
+    /// A route without explicit epochs supports only the original single standby.
+    pub fn with_standby(mut self, standby: Self) -> anyhow::Result<Self> {
+        self.append(standby)?;
+        Ok(self)
+    }
+
+    pub(crate) fn append(&mut self, standby: Self) -> anyhow::Result<()> {
+        let tail = self.standbys.last().unwrap_or(self);
+        let ordered = match (tail.epoch, standby.epoch) {
+            (Some(left), Some(right)) => left < right,
+            (None, None) => self.standbys.is_empty(),
+            _ => false,
+        };
+        ensure!(
+            ordered
+                && self.standbys.len() < 7
+                && standby.standbys.is_empty()
+                && self.tls.pin == standby.tls.pin
+                && std::iter::once(&*self)
+                    .chain(self.standbys.iter())
+                    .all(|r| r.address != standby.address && r.pin != standby.pin),
+            "invalid heartbeat standby"
+        );
+        self.standbys.push(standby);
+        Ok(())
+    }
+
+    pub(crate) fn candidates(&self) -> impl Iterator<Item = &Self> {
+        std::iter::once(self).chain(self.standbys.iter())
+    }
+
+    pub(crate) fn writer(&self) -> ([u8; 32], Option<std::num::NonZeroU64>) {
+        (self.pin, self.epoch)
     }
 
     pub(crate) async fn submit(&self, request: &[u8]) -> anyhow::Result<bool> {

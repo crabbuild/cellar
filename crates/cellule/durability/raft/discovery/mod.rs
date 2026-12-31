@@ -11,6 +11,8 @@ pub use application::{
 mod bundle;
 pub use bundle::RaftFocaTrustChange;
 mod codec;
+mod enrollment;
+pub use enrollment::{FleetServiceEnrollment, FleetServiceIssue, FleetServiceMaterial};
 mod exchange;
 pub(crate) mod heartbeat;
 mod hints;

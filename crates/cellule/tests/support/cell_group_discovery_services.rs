@@ -47,6 +47,7 @@ pub(super) struct Prepared {
     metered: Option<Arc<super::fixture::fault::Store>>,
     batch: bool,
     load: Option<bool>,
+    load_hosts: Vec<Monitor>,
     domain: Arc<ExecutionDomain>,
     remote: Handle,
     pending: Vec<Registration>,
@@ -103,6 +104,7 @@ impl Services {
             } else {
                 None
             },
+            load_hosts: Vec::new(),
             metered: owners.is_empty().then(|| first.store.clone()),
             domain: first.domain.clone(),
             remote,
@@ -353,6 +355,13 @@ impl Registration {
 }
 
 impl Prepared {
+    pub(super) fn observe_load_hosts(mut self, hosts: impl Iterator<Item = Monitor>) -> Self {
+        if self.load.is_some() {
+            self.load_hosts.extend(hosts);
+        }
+        self
+    }
+
     pub(super) async fn with_services<F, Fut>(
         mut self,
         monitors: Vec<Monitor>,
@@ -400,13 +409,33 @@ impl Prepared {
             server.fingerprint(),
             client.clone(),
         )?
-        .with_standby(FleetHeartbeatRoute::new(
-            spare.local_addr()?,
+        .at_epoch(NonZeroU64::MIN)?
+        .with_standby(
+            FleetHeartbeatRoute::new(
+                spare.local_addr()?,
+                "localhost".into(),
+                replacement.fingerprint(),
+                client.clone(),
+            )?
+            .at_epoch(NonZeroU64::new(2).unwrap())?,
+        )?;
+        let third = credentials()?;
+        let last = self
+            .domain
+            .spawn_on(&self.remote, async {
+                TcpListener::bind("127.0.0.1:0").await
+            })?
+            .await??;
+        let third_epoch = NonZeroU64::new(3).unwrap();
+        let replenishment = FleetHeartbeatRoute::new(
+            last.local_addr()?,
             "localhost".into(),
-            replacement.fingerprint(),
+            third.fingerprint(),
             client,
-        )?)?;
+        )?
+        .at_epoch(third_epoch)?;
         let writer = self.catalog.clone();
+        let reserve = writer.with_service_heartbeat_batches(NonZeroU64::MIN, third_epoch)?;
         let standby =
             writer.with_service_heartbeat_batches(NonZeroU64::MIN, NonZeroU64::new(2).unwrap())?;
         self.catalog = writer.with_remote_heartbeat_batches(NonZeroU64::MIN, route)?;
@@ -415,10 +444,13 @@ impl Prepared {
             writer.serve_heartbeat_batches(socket, server, stop).await
         })?;
         let (exit, stopped) = watch::channel(false);
+        let (finish, done) = watch::channel(false);
         let secondary = self.domain.spawn_on(&self.remote, async move {
-            standby
-                .serve_heartbeat_batches(spare, replacement, stopped)
-                .await
+            let (second, third) = futures_util::join!(
+                standby.serve_heartbeat_batches(spare, replacement, stopped),
+                reserve.serve_heartbeat_batches(last, third, done),
+            );
+            second.and(third)
         });
         let secondary = match secondary {
             Ok(task) => task,
@@ -428,8 +460,10 @@ impl Prepared {
                 return Err(error.into());
             }
         };
-        let result = Box::pin(self.exercise_owners(monitors, exercise, Some(close))).await;
-        drop(exit);
+        let result =
+            Box::pin(self.exercise_owners(monitors, exercise, Some((close, exit, replenishment))))
+                .await;
+        drop(finish);
         let (primary, secondary) = futures_util::join!(task, secondary);
         primary??;
         secondary??;
@@ -440,7 +474,11 @@ impl Prepared {
         self,
         mut monitors: Vec<Monitor>,
         exercise: F,
-        primary: Option<watch::Sender<bool>>,
+        primary: Option<(
+            watch::Sender<bool>,
+            watch::Sender<bool>,
+            super::super::FleetHeartbeatRoute,
+        )>,
     ) -> Result<()>
     where
         F: FnOnce(Vec<Monitor>, Vec<Peer>) -> Fut,
@@ -451,6 +489,7 @@ impl Prepared {
             metered,
             batch,
             load,
+            mut load_hosts,
             domain,
             remote,
             pending,
@@ -552,6 +591,29 @@ impl Prepared {
             let registered = expected[..reservations.len()].to_vec();
             if let Some(store) = metered.as_ref() {
                 if let Some(shared) = load {
+                    // A fresh local view may still predate the last registration.
+                    // Prove the whole fleet has converged before either steady-state
+                    // sample. Keep all background traffic in both measurements.
+                    ensure!(load_hosts.len() == 4 && monitors.len() == 996);
+                    load_hosts.extend(monitors.iter().cloned());
+                    let rx = monitors[0].loopback_updates().context("service watch")?;
+                    Box::pin(super::converge(
+                        &rx,
+                        &load_hosts,
+                        1000,
+                        cut.revision(),
+                        &registered,
+                    ))
+                    .await
+                    .context("pre-load fleet convergence")?;
+                    let renewals = || {
+                        load_hosts
+                            .iter()
+                            .map(|monitor| monitor.loopback_renewals().0)
+                            .sum::<u64>()
+                    };
+                    let mut previous = renewals();
+                    eprintln!("verified pre-load convergence with {previous} automatic renewals");
                     for hot in [true, false] {
                         Box::pin(assignment_load(
                             (&domain, &remote),
@@ -563,6 +625,12 @@ impl Prepared {
                             shared,
                         ))
                         .await?;
+                        let current = renewals();
+                        eprintln!(
+                            "automatic renewals during load hot={hot}: {}",
+                            current - previous
+                        );
+                        previous = current;
                     }
                 } else {
                     applications[0]
@@ -570,7 +638,7 @@ impl Prepared {
                         .await?;
                 }
             }
-            if let Some(stop) = primary {
+            if let Some((stop, exit, replenishment)) = primary {
                 let mut representatives = std::collections::BTreeMap::new();
                 for peer in &registered {
                     representatives.insert(FleetCatalog::heartbeat_shard_for(peer.node), peer.node);
@@ -588,29 +656,55 @@ impl Prepared {
                         "premature writer replacement"
                     );
                 }
-                stop.send_replace(true);
-                let end = mono_ms() + 12_000;
-                let count = representatives.len();
-                while let Some((&index, &node)) = representatives.first_key_value() {
-                    ensure!(
-                        mono_ms() < end,
-                        "standby missed {} shards",
+                for (epoch, failed) in [(2, stop), (3, exit)] {
+                    if epoch == 3 {
+                        let tail = catalog.heartbeat_routing(0)?;
+                        ensure!(tail.remaining_standbys == 0 || total < 996);
+                        catalog.append_heartbeat_standby(
+                            tail.policy,
+                            tail.tail_pin,
+                            replenishment.clone(),
+                        )?;
+                        ensure!(catalog
+                            .append_heartbeat_standby(
+                                tail.policy,
+                                tail.tail_pin,
+                                replenishment.clone()
+                            )
+                            .is_err());
+                    }
+                    failed.send_replace(true);
+                    let end = mono_ms() + 12_000;
+                    let mut pending = representatives.clone();
+                    while let Some((&index, &node)) = pending.first_key_value() {
+                        ensure!(
+                            mono_ms() < end,
+                            "epoch {epoch} missed {} shards",
+                            pending.len()
+                        );
+                        let shard = catalog
+                            .heartbeat_shard(node, TIMEOUT)
+                            .await?
+                            .context("missing standby shard")?;
+                        ensure!(
+                            shard.shard == index
+                                && shard.rows <= 64
+                                && shard.encoded_bytes <= 65536
+                        );
+                        let route = catalog.heartbeat_routing(index)?;
+                        if shard.writer_epoch.get() == epoch
+                            && route.writer_epoch == Some(shard.writer_epoch)
+                        {
+                            pending.remove(&index);
+                        } else {
+                            sleep(Duration::from_millis(100)).await;
+                        }
+                    }
+                    eprintln!(
+                        "verified automatic heartbeat takeover shards={} epoch={epoch}",
                         representatives.len()
                     );
-                    let shard = catalog
-                        .heartbeat_shard(node, TIMEOUT)
-                        .await?
-                        .context("missing standby shard")?;
-                    ensure!(
-                        shard.shard == index && shard.rows <= 64 && shard.encoded_bytes <= 65536
-                    );
-                    if shard.writer_epoch.get() == 2 {
-                        representatives.remove(&index);
-                    } else {
-                        sleep(Duration::from_millis(100)).await;
-                    }
                 }
-                eprintln!("verified automatic heartbeat takeover shards={count} epoch=2");
             }
             applications[0]
                 .during(expected[0], exercise(monitors, expected))
@@ -652,6 +746,10 @@ impl Prepared {
             eprintln!("service exercise failed before teardown: {error:#}");
         }
         if metered.is_some() {
+            eprintln!(
+                "individual write pressure {}",
+                serde_json::to_string(&catalog.individual_heartbeat_pressure()?)?
+            );
             eprintln!(
                 "service traffic through shutdown {}",
                 serde_json::to_string(&catalog.object_traffic())?

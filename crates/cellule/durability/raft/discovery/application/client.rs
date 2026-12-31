@@ -80,7 +80,7 @@ pub struct FleetServiceResolver {
     protocol: NonZeroU16,
     capability: [u8; 32],
     tls: FleetServiceCredentials,
-    reads: Option<reads::Reads>,
+    pub(super) reads: Option<reads::Reads>,
     slots: Arc<Semaphore>,
 }
 

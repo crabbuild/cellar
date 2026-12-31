@@ -148,7 +148,6 @@ impl FleetDiscoveryListener {
         Ok(self)
     }
 
-    #[cfg(test)]
     pub(super) fn monitor(&self) -> Monitor {
         self.monitor.clone()
     }
@@ -320,7 +319,7 @@ impl FleetDiscoveryListener {
         result
     }
 
-    async fn listen(
+    pub(super) async fn listen(
         &self,
         options: RaftFocaOptions,
         listener: TcpListener,
