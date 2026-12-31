@@ -78,10 +78,8 @@ the old endpoint. D can probe C over discovery without opening a Raft session.
 
 ## Join and bootstrap
 
-1. An authorized provisioner registers the node. Bind an optional discovery
-   address and certificate fingerprint to the exact boot in the node index.
-   Require the existing engine sync, process publication and local checks
-   before starting discovery. A boot claim alone cannot establish readiness.
+1. An authorized provisioner registers the node. Bind the optional address and certificate fingerprint
+   to the exact boot. Require engine sync, process publication and local checks before discovery.
 2. Resolve retained peers, learners and both voter sets during joint consensus.
    [Cold voters](../../../crates/cellule/application/consensus/group_client/startup.rs) request missing birth endpoints
    together under the startup deadline and recheck authority before attachment. They never wait for SWIM.
@@ -93,10 +91,8 @@ the old endpoint. D can probe C over discovery without opening a Raft session.
    [Renewed owners](discovery-operations.md#bound-rejoin-storms) also sample the roster.
    Only authenticated packets establish membership. Keep polling the catalog.
 
-Publish the compact discovery address with the boot so a random probe can
-reuse a cached catalog page. Fetching a storage pin and process view on every
-probe would undo much of the saving. The address authorizes discovery traffic
-only. A missing address excludes the boot from Foca participation.
+Probes use the boot's cached discovery address without fetching a storage pin and process view.
+The address permits only discovery traffic. Boots without one cannot participate in Foca.
 
 ## Identity and rejoin
 
@@ -194,15 +190,12 @@ the claimed value. Expire duplicate suppression on the domain clock.
    range and obtain a fresh membership observation from an authorized peer.
    The group still checks its epoch, membership and leadership.
 
-During replacement, [each voter](../../../crates/cellule/durability/raft/transport_shared.rs)
-resolves the committed learner independently. The learner can receive a seed
-before it knows every original voter. Its bootstrap permit binds those IDs
-to nodes. Only members still in the committed configuration can regain a
-route, subject to the current trust and storage checks.
+During replacement, [each voter](../../../crates/cellule/durability/raft/transport_shared.rs) resolves the committed learner independently.
+A seeded learner uses its bootstrap permit to identify missing original peers.
+Restoring a route requires current membership, trust and storage checks.
 
-Use the [independent trust loop](discovery-operations.md#keep-trust-current). Preserve pinned-peer
-refresh and on-demand lookup even when Foca is active. With an unreadable
-catalog, refuse new authorizations and obey existing lease and log limits.
+Keep the [independent trust loop](discovery-operations.md#keep-trust-current), pinned-peer refresh and on-demand lookup active.
+An unreadable catalog blocks new authorizations. Existing lease and log limits still apply.
 A transient read failure cannot revoke a valid boot.
 
 ## Operating bounds
