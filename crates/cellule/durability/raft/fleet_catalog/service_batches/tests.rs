@@ -104,8 +104,7 @@ fn shard_placement_is_bounded_and_renewals_align() {
     assert!(tiers.iter().all(|n| (1..=ROWS).contains(n)));
 }
 
-#[test]
-fn signed_pulses_bind_the_precise_publication_and_predecessor() {
+fn publication() -> (FleetServiceEndpoint, SigningKey) {
     use cellule_logic::consensus::{ProcessGeneration, ProposalId};
     let node = NodeId::new([1; 16]).unwrap();
     let signer = SigningKey::from_bytes(&[4; 32]);
@@ -128,6 +127,43 @@ fn signed_pulses_bind_the_precise_publication_and_predecessor() {
         application_certificate: None,
         batch: Some(grant),
     };
+    (endpoint, signer)
+}
+
+#[test]
+fn only_the_exact_head_can_reuse_verified_publications() {
+    let (endpoint, _) = publication();
+    let mut head = Head::new(
+        [1; 16],
+        [2; 16],
+        FleetReplicaSeparation::PhysicalHosts,
+        NonZeroU16::MIN,
+    );
+    head.revision = endpoint.revision;
+    let mut cache = Publications::default();
+    cache.insert(&head, &endpoint);
+    assert_eq!(cache.get(&head, endpoint.node).as_ref(), Some(&endpoint));
+    let mut revoked = head.clone();
+    revoked.discovery_denials = Some([3; 32]);
+    assert!(cache.get(&revoked, endpoint.node).is_none());
+    let mut next = head.clone();
+    next.services = Some([4; 32]);
+    assert!(cache.get(&next, endpoint.node).is_none());
+    next.revision += 1;
+    let mut replacement = endpoint.clone();
+    replacement.revision = next.revision;
+    cache.insert(&next, &replacement);
+    cache.insert(&head, &endpoint);
+    assert!(cache.get(&head, endpoint.node).is_none());
+    assert_eq!(cache.get(&next, endpoint.node), Some(replacement));
+}
+
+#[test]
+fn signed_pulses_bind_the_precise_publication_and_predecessor() {
+    use cellule_logic::consensus::ProcessGeneration;
+    let (endpoint, signer) = publication();
+    let grant = endpoint.batch.unwrap();
+    let node = endpoint.node;
     let op = Operation {
         policy: grant.policy,
         shard: grant.shard,

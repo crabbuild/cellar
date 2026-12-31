@@ -6,7 +6,12 @@ use super::{resources::Authority, *};
 use crate::raft::discovery::{Advertisement, RaftFocaOptions};
 use cellule_logic::consensus::{NodeId, ProcessGeneration, ProposalId};
 use serde::Deserialize;
-use std::{collections::BTreeMap, net::SocketAddr, num::NonZeroU64};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    net::SocketAddr,
+    num::NonZeroU64,
+};
+use tokio::sync::OnceCell;
 
 const PREFIX: &str = "discovery-service/";
 const SERVICE: u8 = 194;
@@ -113,6 +118,46 @@ pub(crate) struct ServicePartition {
     // partition happens to be zero.
     partition: Option<u16>,
     pub(crate) entries: BTreeMap<NodeId, Binding>,
+}
+
+// A changed catalog head can wake many listeners at once. Share only the
+// immutable directory lookup and the fully validated projection. Both are
+// scoped to an exact verified head, including issuer, node and denial roots.
+// Each caller supplies its own deadline. Cancellation or failure leaves the
+// cell uninitialized so a remaining caller can perform the read.
+struct Projection {
+    owner: DomainToken,
+    digest: [u8; 32],
+    partition: u16,
+    shard: OnceCell<Option<Partition>>,
+    verified: OnceCell<Arc<ServicePartition>>,
+}
+
+#[derive(Default)]
+pub(super) struct Projections(parking_lot::Mutex<VecDeque<Arc<Projection>>>);
+
+impl Projections {
+    fn entry(&self, owner: &DomainToken, digest: [u8; 32], partition: u16) -> Arc<Projection> {
+        let mut slots = self.0.lock();
+        if let Some(slot) = slots.iter().find(|slot| {
+            slot.digest == digest && slot.partition == partition && slot.owner.same_owner(owner)
+        }) {
+            return slot.clone();
+        }
+        // Limit retained data even when old revisions still have live readers.
+        if slots.len() == 32 {
+            slots.pop_front();
+        }
+        let slot = Arc::new(Projection {
+            owner: owner.clone(),
+            digest,
+            partition,
+            shard: OnceCell::new(),
+            verified: OnceCell::new(),
+        });
+        slots.push_back(slot.clone());
+        slot
+    }
 }
 
 impl FleetTrustSnapshot {
@@ -308,7 +353,16 @@ impl FleetCatalog {
         }
         cut.services = self
             .run(timeout, async {
-                let Some(shard) = self.service_partition(cut.service_root, partition).await? else {
+                let projection = self.inner.heartbeat_io.projections.entry(
+                    &self.inner.domain,
+                    cut.root_digest,
+                    partition,
+                );
+                let Some(shard) = projection
+                    .shard
+                    .get_or_try_init(|| self.service_partition(cut.service_root, partition))
+                    .await?
+                else {
                     return Ok(Arc::new(ServicePartition {
                         partition: Some(partition),
                         ..Default::default()
@@ -320,44 +374,55 @@ impl FleetCatalog {
                     }
                     return Ok(prior.services.clone());
                 }
-                let mut entries = BTreeMap::new();
-                let root = Some(shard.root);
-                let mut cursor = None;
-                loop {
-                    let page = self.inner.scan(root, cursor.as_ref(), 64).await?;
-                    for entry in page.entries {
-                        let (id, row) = Binding::read(&entry.value, &entry.key, cut.revision())?;
-                        if let Some(policy) = &cut.rollout {
-                            policy.stage(row.ad)?;
-                        } else if row.ad.bundle != row.ad.verified_by {
-                            return Err(FleetCatalogError::Conflict);
-                        }
-                        if entries.len() >= usize::from(shard.size)
-                            || cut.partition_of(id) != partition
-                            || cut.node(id).is_some()
-                            || entries.insert(id, row).is_some()
-                        {
-                            return Err(FleetCatalogError::Corrupt("service partition assignment"));
-                        }
-                    }
-                    cursor = page.next;
-                    if cursor.is_none() {
-                        break;
-                    }
-                }
-                if entries.len() != usize::from(shard.size)
-                    || entries.len() > cut.service_count as usize
-                {
-                    return Err(FleetCatalogError::Corrupt("service partition size"));
-                }
-                Ok(Arc::new(ServicePartition {
-                    partition: Some(partition),
-                    root,
-                    entries,
-                }))
+                projection
+                    .verified
+                    .get_or_try_init(|| self.load_service_partition(cut, partition, shard))
+                    .await
+                    .cloned()
             })
             .await?;
         Ok(())
+    }
+
+    async fn load_service_partition(
+        &self,
+        cut: &FleetTrustSnapshot,
+        partition: u16,
+        shard: &Partition,
+    ) -> Result<Arc<ServicePartition>> {
+        let mut entries = BTreeMap::new();
+        let root = Some(shard.root);
+        let mut cursor = None;
+        loop {
+            let page = self.inner.scan(root, cursor.as_ref(), 64).await?;
+            for entry in page.entries {
+                let (id, row) = Binding::read(&entry.value, &entry.key, cut.revision())?;
+                if let Some(policy) = &cut.rollout {
+                    policy.stage(row.ad)?;
+                } else if row.ad.bundle != row.ad.verified_by {
+                    return Err(FleetCatalogError::Conflict);
+                }
+                if entries.len() >= usize::from(shard.size)
+                    || cut.partition_of(id) != partition
+                    || cut.node(id).is_some()
+                    || entries.insert(id, row).is_some()
+                {
+                    return Err(FleetCatalogError::Corrupt("service partition assignment"));
+                }
+            }
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        if entries.len() != usize::from(shard.size) || entries.len() > cut.service_count as usize {
+            return Err(FleetCatalogError::Corrupt("service partition size"));
+        }
+        Ok(Arc::new(ServicePartition {
+            partition: Some(partition),
+            root,
+            entries,
+        }))
     }
 
     /// The request ID becomes the service boot ID. Start the listener only

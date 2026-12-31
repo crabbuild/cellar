@@ -19,7 +19,10 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::RngCore;
 use serde::Deserialize;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::{collections::BTreeSet, num::NonZeroU64};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU64,
+};
 use tokio::sync::oneshot;
 
 const SHARDS: usize = 32;
@@ -235,7 +238,44 @@ impl Batch {
 // Historical receipts are always read from the original object version.
 type Decoded = parking_lot::Mutex<Option<(bytes::Bytes, Arc<Batch>)>>;
 
+// The exact verified head commits to the service, issuer and revocation
+// roots. No current read, negative result, deadline or receipt is cached.
+#[derive(Default)]
+struct Publications {
+    head: Option<Head>,
+    entries: BTreeMap<NodeId, FleetServiceEndpoint>,
+}
+
+impl Publications {
+    fn get(&self, head: &Head, id: NodeId) -> Option<FleetServiceEndpoint> {
+        if self.head.as_ref() != Some(head) {
+            return None;
+        }
+        self.entries.get(&id).cloned()
+    }
+
+    fn insert(&mut self, head: &Head, endpoint: &FleetServiceEndpoint) {
+        if self.head.as_ref() != Some(head) {
+            if self
+                .head
+                .as_ref()
+                .is_some_and(|old| old.revision >= head.revision)
+            {
+                return;
+            }
+            self.entries.clear();
+            self.head = Some(head.clone());
+        }
+        if self.entries.len() < SHARDS * ROWS {
+            self.entries.insert(endpoint.node, endpoint.clone());
+        }
+    }
+}
+
 pub(super) struct HeartbeatIo {
+    pub(super) maintenance: service_observations::Queue<(Head, String)>,
+    publications: parking_lot::Mutex<Publications>,
+    pub(super) projections: discovery_services::Projections,
     pub(super) individual: super::service_availability::WriteSlots,
     pub(super) before: service_observations::Queue<(Head, String)>,
     pub(super) after: service_observations::Queue<(Head, String)>,
@@ -250,6 +290,13 @@ pub(super) struct HeartbeatIo {
 impl Default for HeartbeatIo {
     fn default() -> Self {
         Self {
+            // Space for one listener and one renewal per slot plus writers.
+            maintenance: service_observations::Queue::collect(
+                SERVICE_COLLECT_MS,
+                SHARDS * (2 * ROWS + 1),
+            ),
+            publications: Default::default(),
+            projections: Default::default(),
             individual: Default::default(),
             before: service_observations::Queue::collecting(1),
             after: Default::default(),
@@ -793,6 +840,32 @@ impl FleetCatalog {
         }))
     }
 
+    pub(super) async fn heartbeat_endpoint(
+        &self,
+        cut: &FleetSnapshot,
+        node: NodeId,
+    ) -> Result<Option<FleetServiceEndpoint>> {
+        self.check_snapshot(cut)?;
+        let entries = &self.inner.heartbeat_io.publications;
+        if let Some(endpoint) = entries.lock().get(&cut.head, node) {
+            return Ok(Some(endpoint));
+        }
+        let endpoint = self.endpoint_at(cut, node).await?;
+        if let Some(verified) = &endpoint {
+            entries.lock().insert(&cut.head, verified);
+        }
+        Ok(endpoint)
+    }
+
+    async fn writer_cut(&self, renewal: bool) -> Result<FleetSnapshot> {
+        if renewal {
+            self.maintenance_cut(crate::bucket::CatalogPurpose::Heartbeat)
+                .await
+        } else {
+            self.inner.current().await
+        }
+    }
+
     pub(super) async fn batch_receipt(
         &self,
         endpoint: &FleetServiceEndpoint,
@@ -820,7 +893,7 @@ impl FleetCatalog {
             ReadPurpose::Confirm(None) => self.read_batch(grant, None).await?,
             ReadPurpose::Confirm(Some(generation)) => {
                 // Only publisher turns that already received their writer reply
-                // and read their own authority cut can join. Never join a
+                // and checked fresh authority can join. Never join a
                 // status HEAD or the writer's pre-CAS or post-CAS read.
                 let reader = self.clone();
                 let group = service_observations::Group {
@@ -1045,19 +1118,41 @@ impl FleetCatalog {
         receive.await.map_err(|_| FleetCatalogError::Unconfirmed)?
     }
 
-    async fn check_pulse(
+    // Churn can invalidate every cached binding in a shard. Do not hold
+    // every publisher's RPC open for up to 64 serial index walks per cut.
+    // Bound parallel reads and retain submission order for duplicate checks.
+    async fn pulse_endpoints(
         &self,
         cut: &FleetSnapshot,
+        pulses: Vec<Pending>,
+    ) -> Vec<(Pending, Result<FleetServiceEndpoint>)> {
+        use futures_util::{stream, StreamExt};
+        stream::iter(pulses)
+            .map(|pending| async move {
+                let endpoint = async {
+                    let node = NodeId::new(pending.pulse.op.body.node)
+                        .map_err(|_| FleetCatalogError::Conflict)?;
+                    self.heartbeat_endpoint(cut, node)
+                        .await?
+                        .ok_or(FleetCatalogError::Conflict)
+                }
+                .await;
+                (pending, endpoint)
+            })
+            .buffered(8)
+            .collect()
+            .await
+    }
+
+    async fn check_pulse(
+        &self,
+        endpoint: Result<FleetServiceEndpoint>,
         current: Option<&Committed>,
         origin: &mut Option<Committed>,
         pending: &Pending,
     ) -> Result<Option<Receipt>> {
         let op = &pending.pulse.op;
-        let node = NodeId::new(op.body.node).map_err(|_| FleetCatalogError::Conflict)?;
-        let endpoint = self
-            .endpoint_at(cut, node)
-            .await?
-            .ok_or(FleetCatalogError::Conflict)?;
+        let endpoint = endpoint?;
         pending.pulse.verify(&endpoint, pending.grant)?;
         let previous = match current {
             Some(batch) => {
@@ -1165,13 +1260,14 @@ impl FleetCatalog {
             }
             Err(error) => return Err(error),
         };
-        let cut = self.inner.current().await?;
+        let renewal = pending.iter().all(|p| p.pulse.op.body.sequence > 1);
+        let cut = self.writer_cut(renewal).await?;
         let mut checked = Vec::new();
         let mut seen = BTreeSet::new();
         let mut origin = None;
-        for p in pending {
+        for (p, endpoint) in self.pulse_endpoints(&cut, pending).await {
             match self
-                .check_pulse(&cut, current.as_ref(), &mut origin, &p)
+                .check_pulse(endpoint, current.as_ref(), &mut origin, &p)
                 .await
             {
                 Ok(None) if seen.insert(p.pulse.op.body.node) => checked.push(p),
@@ -1219,15 +1315,10 @@ impl FleetCatalog {
                 Ok(_) => Err(FleetCatalogError::Unconfirmed),
             };
         };
-        let confirmed = self.inner.current().await?;
-        for p in admitted {
-            let node =
-                NodeId::new(p.pulse.op.body.node).map_err(|_| FleetCatalogError::Conflict)?;
+        let confirmed = self.writer_cut(renewal).await?;
+        for (p, endpoint) in self.pulse_endpoints(&confirmed, admitted).await {
             let result = async {
-                let endpoint = self
-                    .endpoint_at(&confirmed, node)
-                    .await?
-                    .ok_or(FleetCatalogError::Conflict)?;
+                let endpoint = endpoint?;
                 self.receipt(&committed, &mut None, &endpoint, p.grant)
                     .await?
                     .ok_or(FleetCatalogError::Conflict)

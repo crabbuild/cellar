@@ -6,6 +6,7 @@ Build the optimized library test binary using the discovery-scale workflow
 profile and cargo test --locked -p cellule --lib --no-run. Pass its executable
 as --binary. Use a new --output directory outside the repository for each run.
 HTTP counts include background requests, misses and conditional failures.
+Use --idle-reads-under 100 to enforce the mixed-fleet budget after all windows.
 """
 
 import argparse
@@ -76,6 +77,13 @@ def verify(output, rate):
         if sum(s.startswith(proof) for s in output.splitlines()) != 1:
             raise ValueError("Missing or repeated proof: " + proof)
     return rows
+
+
+def check_idle_budget(idle, limit):
+    # Compare exact totals. Rounding a rate at the threshold changes the result.
+    reads = sum(idle["totals"].get(k, 0) for k in ("GET", "HEAD", "LIST"))
+    if reads * 1000 >= limit * idle["elapsed_ms"]:
+        raise ValueError(f"Expected idle reads/s below {limit}, saw {reads} reads in {idle['elapsed_ms']} ms")
 
 
 def address():
@@ -153,6 +161,7 @@ def run(binary, out, rate, work, version_all=False):
         (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
         for row in rows:
             print(row["window"], {k: round(v, 2) for k, v in row["per_second"].items()})
+        return rows
     finally:
         if server.poll() is None:
             server.terminate()
@@ -168,16 +177,21 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--rate", type=int, default=100, help="service assignments/sec, 1 to 1000")
+    parser.add_argument("--idle-reads-under", type=int, help="exclusive fleet-wide idle GET + HEAD + LIST limit/s")
     parser.add_argument("--version-all", action="store_true",
                         help="retain versions for every storage path in one bucket")
     args = parser.parse_args()
     if not 1 <= args.rate <= 1000:
         parser.error("--rate must be in 1..1000")
+    if args.idle_reads_under is not None and args.idle_reads_under <= 0:
+        parser.error("--idle-reads-under must be positive")
     os.umask(0o077)
     out = args.output.resolve()
     out.mkdir()
     with tempfile.TemporaryDirectory(prefix="store-", dir=out) as work:
-        run(args.binary.resolve(strict=True), out, args.rate, Path(work), args.version_all)
+        rows = run(args.binary.resolve(strict=True), out, args.rate, Path(work), args.version_all)
+    if args.idle_reads_under is not None:
+        check_idle_budget(rows[0], args.idle_reads_under)
 
 
 if __name__ == "__main__":

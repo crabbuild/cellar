@@ -129,6 +129,103 @@ pub(super) async fn publish(
     Ok((registration, ProposalId::new(req.id)?))
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn periodic_services_share_only_the_next_read_and_keep_direct_checks() -> Result<()> {
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let (catalog, _) = setup(&domain, 1).await?;
+    let old = catalog.base_trust(None, TIMEOUT).await?;
+    let clients: Vec<_> = (0..1000)
+        .map(|_| catalog.owned_client(catalog.service_domain()))
+        .collect();
+    domain
+        .run(async {
+            let gets = || catalog.object_traffic().authority.gets;
+            let start = gets();
+            let polls = futures_util::future::join_all(
+                clients
+                    .iter()
+                    .map(|c| c.periodic_service_trust(&old, TIMEOUT)),
+            );
+            // A direct read cannot use or satisfy a service poll, even if
+            // issued while the service queue is still collecting.
+            let (refreshed, direct) =
+                tokio::join!(biased; polls, catalog.base_trust(Some(&old), TIMEOUT));
+            assert_eq!(direct?.revision(), old.revision());
+            for result in refreshed {
+                assert_eq!(result?.revision(), old.revision());
+            }
+            assert_eq!(gets() - start, 4);
+            assert!(matches!(
+                catalog
+                    .periodic_service_trust(&old, Duration::from_millis(10))
+                    .await,
+                Err(FleetCatalogError::Unconfirmed)
+            ));
+            assert_eq!(gets() - start, 4);
+            catalog.periodic_service_trust(&old, TIMEOUT).await?;
+            assert_eq!(gets() - start, 6);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+    domain.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_partition_requires_the_same_head_domain_and_partition() -> Result<()> {
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let other = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let (catalog, mut snapshot) = setup(&domain, 2).await?;
+    let ca = issuer()?;
+    let tls = options(&ca, "127.0.0.1:20001".parse()?)?;
+    let (service, _) = publish(&catalog, &mut snapshot, 1, &tls).await?;
+    let id = service.reservation.spec.node;
+    let first = catalog.base_trust(None, TIMEOUT).await?;
+    let reader = catalog.owned_client(catalog.service_domain());
+    let mut a = first.clone();
+    let mut b = first.clone();
+    tokio::try_join!(
+        catalog.project_services(id, &mut a, None, TIMEOUT),
+        reader.project_services(id, &mut b, None, TIMEOUT)
+    )?;
+    assert!(Arc::ptr_eq(&a.services, &b.services));
+    assert!(a.services.entries.contains_key(&id));
+    let before = catalog.object_traffic().authority.gets;
+    let mut c = first.clone();
+    reader.project_services(id, &mut c, None, TIMEOUT).await?;
+    assert_eq!(catalog.object_traffic().authority.gets, before);
+    let isolated = catalog.owned_client(other.services().domain_token().context("second domain")?);
+    let mut separate = first.clone();
+    isolated
+        .project_services(id, &mut separate, None, TIMEOUT)
+        .await?;
+    assert!(!Arc::ptr_eq(&a.services, &separate.services));
+    assert!(catalog.object_traffic().authority.gets > before);
+    let different = (2..128)
+        .map(|n| spec(n).node)
+        .find(|n| first.partition_of(*n) != first.partition_of(id))
+        .context("second partition")?;
+    let mut empty = first.clone();
+    catalog
+        .project_services(different, &mut empty, None, TIMEOUT)
+        .await?;
+    assert!(empty.services.entries.is_empty());
+
+    let request = request(&snapshot, 21);
+    catalog
+        .revoke_discovery_certificate(&snapshot, &request, tls.advertise.certificate, TIMEOUT)
+        .await?;
+    let mut denied = catalog.base_trust(None, TIMEOUT).await?;
+    catalog
+        .project_services(id, &mut denied, None, TIMEOUT)
+        .await?;
+    assert!(!Arc::ptr_eq(&a.services, &denied.services));
+    assert!(denied.revoked(tls.advertise.certificate));
+    other.shutdown().await;
+    domain.shutdown().await;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn service_replacement_revocation_and_withdrawal_fence_old_owners() -> Result<()> {
     let domain = ExecutionDomain::new(tokio::runtime::Handle::current());

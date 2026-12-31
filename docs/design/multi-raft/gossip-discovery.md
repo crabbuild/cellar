@@ -72,9 +72,9 @@ sequenceDiagram
     A->>C: Resume authenticated replication
 ```
 
-A failed dial or stale route triggers the same lookup if the hint is lost.
-A restart preserves the voter's member ID. A delayed message cannot restore
-the old endpoint. D can probe C over discovery without opening a Raft session.
+Targeted polling skips remote views matching the exact authorized boot and storage identity.
+Local supersession checks continue. A new boot, failed dial or stale route triggers direct lookup.
+Restart preserves voter identity. Delayed messages cannot restore old endpoints. D probes C without a Raft session.
 
 ## Join and bootstrap
 

@@ -17,6 +17,7 @@ mod service_availability;
 mod service_batches;
 mod service_names;
 mod service_observations;
+pub(crate) use service_observations::SERVICE_COLLECT_MS;
 mod service_reads;
 pub use service_availability::{
     FleetHeartbeatPressure, FleetServiceAvailability, FleetServiceStatus,

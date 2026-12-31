@@ -11,7 +11,7 @@ use crate::{
     asyncrt,
     raft::fleet_catalog::{
         FleetCatalog, FleetCatalogError, FleetRequestIdentity, FleetServiceJournal,
-        FleetServiceRegistration, FleetTrustSnapshot,
+        FleetServiceRegistration, FleetTrustSnapshot, SERVICE_COLLECT_MS,
     },
 };
 use anyhow::{ensure, Context};
@@ -182,7 +182,23 @@ impl FleetDiscoveryListener {
         previous: Option<&FleetTrustSnapshot>,
     ) -> Result<Trust, FleetCatalogError> {
         let checked = asyncrt::mono_ms();
-        let mut cut = self.catalog.base_trust(previous, READ).await?;
+        let cut = self.catalog.base_trust(previous, READ).await?;
+        self.project(checked, cut, previous).await
+    }
+
+    async fn poll_trust(&self, current: &FleetTrustSnapshot) -> Result<Trust, FleetCatalogError> {
+        // Charge queueing to the age of the observation, including slow I/O.
+        let checked = asyncrt::mono_ms();
+        let cut = self.catalog.periodic_service_trust(current, READ).await?;
+        self.project(checked, cut, Some(current)).await
+    }
+
+    async fn project(
+        &self,
+        checked: u64,
+        mut cut: FleetTrustSnapshot,
+        previous: Option<&FleetTrustSnapshot>,
+    ) -> Result<Trust, FleetCatalogError> {
         if let Some(old) = previous {
             cut.check_successor(old)?;
         }
@@ -319,7 +335,10 @@ impl FleetDiscoveryListener {
             return Err(anyhow::Error::new(error).context(context));
         }
         if let Some(journal) = journal {
-            journal.store(None).await?;
+            journal
+                .store(None)
+                .await
+                .context("clear withdrawn service journal")?;
         }
         result
     }
@@ -516,7 +535,7 @@ impl FleetDiscoveryListener {
             match heartbeat {
                 Some(lease) => asyncrt::select! {
                     result = gossip => result,
-                    result = lease.maintain() => result,
+                    result = lease.maintain() => result.context("renew service heartbeat"),
                 },
                 None => gossip.await,
             }
@@ -563,9 +582,9 @@ impl FleetDiscoveryListener {
                 }
                 asyncrt::select! {
                     _ = stop.changed() => return Ok(()),
-                    _ = asyncrt::sleep(Duration::from_millis(POLL_MS)) => (),
+                    _ = asyncrt::sleep(Duration::from_millis(POLL_MS - SERVICE_COLLECT_MS)) => (),
                 }
-                let (checked, cut) = match self.read(Some(current)).await {
+                let (checked, cut) = match self.poll_trust(current).await {
                     Ok(next) => next,
                     Err(
                         FleetCatalogError::Overloaded

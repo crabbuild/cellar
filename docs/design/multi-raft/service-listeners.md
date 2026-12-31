@@ -196,7 +196,7 @@ Require exact read-back after a lost response. A missed deadline stops the liste
   Persist and distribute the chain to every publisher. Reprovision after eight writers.
   `hold_heartbeat_failover(shard, true)` blocks new local promotions. Dispatched requests may finish.
 - Reuse decoded shards only after HEAD matches version, ETag, size and commit time. New versions and historical proofs require GET.
-  In `Configured`, shared applications group acknowledged remote renewals for 4 ms before a fresh GET. Publishers verify authority and signed receipts independently.
+  In `Configured`, shared applications group acknowledged remote renewals for 4 ms before a fresh GET. Fresh pin and head checks bracket the GET. Each publisher verifies its signed receipt.
 - Stagger renewals across 32 shards of up to 64 rows and 64 KiB each. Missing versions or a full shard can block admission.
   Expiry preserves the publication until recovery or withdrawal. Identity claims survive both. Expiry cannot remove a voter.
 - For a [format change](../../../crates/cellule/durability/raft/fleet_catalog/service_batches/rollout.rs), check `endpoint.heartbeat_batch()` and set `registration.replaces` to the current boot.
