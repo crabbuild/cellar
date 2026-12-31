@@ -20,19 +20,19 @@ The [Rust example](../../examples/native-unkernel/README.md) stores command resu
 
 ## Configure the host
 
-Enable `cellule-container/unkernel-wasmtime` (Rust 1.98+). Package the [pinned kernel](../../tools/qualification/unkernel/fetch.py) as a file or with `include_bytes!`.
-Compile once and share the image. Native execution needs neither Node.js nor Docker.
+Enable `cellule-container/unkernel-wasmtime` (Rust 1.98+). Package the [pinned kernel](../../tools/qualification/unkernel/fetch.py) as a file or with `include_bytes!`. Compile once and share the image. Native execution needs neither Node.js nor Docker.
 
 | Image constructor | Behavior |
 | --- | --- |
 | `Image::compile_cached(&bytes, directory)` | Verify the kernel on load. Protect the private absolute cache like executable code. Keys cover kernel, CPU profile and rewriter. Guest data stays out. |
 | `Image::compile_cached_compute(&bytes, directory)` | Scan RAM on capture. Restore private copy-on-write mappings on Linux and macOS when possible, otherwise copy saved pages. |
 | `Image::compile_jit(&bytes, 256)` | Experimental single-CPU acceleration for trusted jobs. No disk cache. |
-| `Image::compile_cached_jit(&bytes, directory, 256)` | Reuse the compute kernel cache. Identical blocks in one VM share live native code. Recovery starts cold. |
+| `Image::compile_cached_jit(&bytes, directory, 256)` | Reuse the compute kernel cache. Identical blocks in one VM share live native code. Guest translations start cold by default. |
 
+- For repeated trusted jobs, `image.with_jit_translation_cache(8 << 20)?` retains compiled modules in memory across boots. Budget up to 16 MiB extra per image and up to 512 entries. Timing can reveal previous jobs, so keep images separate across trust domains. RAM, instances, tables and budgets remain private. Snapshots exclude the cache.
 - Each VM allows 1–512 attempts and 2 MiB of cumulative Wasm. The 16 MiB live limit counts each full image once until its slot and last store release it. ARM64 Linux can save RAM with sealed sparse files (one descriptor per image). Budget separately for compiler scratch, stores and kernel.
 - Reinstalls consume attempts and bytes with fresh instances. Rebinding starts after 1,280 stub calls. High costs raise thresholds. Exhaustion triggers interpretation until budget permits compilation. Optimization cutoffs are 16 KiB standalone, 3 KiB growing, 24 KiB full. `with_fast_jit_compilation()?` skips optimization. `with_jit_chaining()?` enables private tables.
-- Each VM allows 1,024 additional Store bindings until teardown. In `guest_jit_stats()`, `native_bytes` counts cumulative charges, `peak_vm_bytes` peak live bytes, `evicted` inactive images retired under pressure, `chained` tail-call translations, `reused` avoided compilations, `rebound` task bindings and `binding_limit` capacity fallbacks.
+- Each VM allows 1,024 additional Store bindings until teardown. In `guest_jit_stats()`, `native_bytes` counts cumulative charges, `peak_vm_bytes` peak live bytes, `evicted` inactive images retired under pressure, `chained` tail-call translations, `reused` live VM hits, `cache_hits` image hits, `cache_bytes` retained code, `rebound` task bindings and `binding_limit` capacity fallbacks.
 
 This example uses `anyhow` and reads `unkernel.wasm` from the working directory. Share the provider and pass the cell context to each job.
 

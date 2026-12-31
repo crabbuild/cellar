@@ -6,6 +6,7 @@
 //! See upstream src/emu/jitcore.zig at 8c60aa6.
 use super::{
     host,
+    jit_cache::{Cache, Unbound},
     jit_dispatch::{self, BlockArgs, END, FIRST},
     jit_region::{self, Region},
     kernel::Shared,
@@ -58,6 +59,10 @@ pub struct GuestJitStats {
     pub installed: u64,
     /// Installs that reused live native code in this VM without compilation.
     pub reused: u64,
+    /// Additional installs using the optional image cache, with a full VM charge.
+    pub cache_hits: u64,
+    /// Native image bytes retained by the optional cache at sampling time.
+    pub cache_bytes: u64,
     /// Existing translations reused by another warmed task in the VM.
     pub rebound: u64,
     /// Interpreter fallbacks because the live task binding cap was reached.
@@ -93,6 +98,8 @@ pub(super) struct Settings {
     region_compiler: Option<Engine>,
     installed: AtomicU64,
     reused: AtomicU64,
+    cache: Option<Cache>,
+    cache_hits: AtomicU64,
     rebound: AtomicU64,
     binding_limit: AtomicU64,
     chained: AtomicU64,
@@ -119,6 +126,15 @@ impl Settings {
         })
     }
 
+    pub(super) fn enable_cache(&mut self, bytes: usize) -> Result<()> {
+        ensure!(
+            (1..=VM_NATIVE_BYTES as usize).contains(&bytes),
+            "expected 1 byte to 16 MiB of guest code cache"
+        );
+        self.cache = Some(Cache::new(bytes));
+        Ok(())
+    }
+
     pub(super) fn configure_compiler(&mut self, engine: &Engine, fast: bool) -> Result<()> {
         // After host setup the scoped kernel pool is gone. Compiling on a
         // parallel engine here could dispatch guest work to global workers.
@@ -132,6 +148,11 @@ impl Settings {
         };
         config.cranelift_opt_level(wasmtime::OptLevel::None);
         let quick = Engine::new(&config)?;
+        // After all guests retire, an owner may regain exclusive access
+        // and select a different optimization policy for the next boot.
+        if let Some(cache) = &mut self.cache {
+            cache.clear();
+        }
         if fast {
             self.block_compiler = Some(quick);
             self.region_compiler = None;
@@ -181,6 +202,11 @@ impl Settings {
         GuestJitStats {
             installed: self.installed.load(Relaxed),
             reused: self.reused.load(Relaxed),
+            cache_hits: self.cache_hits.load(Relaxed),
+            cache_bytes: self
+                .cache
+                .as_ref()
+                .map_or(0, |cache| cache.retained() as u64),
             rebound: self.rebound.load(Relaxed),
             binding_limit: self.binding_limit.load(Relaxed),
             chained: self.chained.load(Relaxed),
@@ -206,6 +232,7 @@ pub(super) struct Machine {
     native: Arc<AtomicU32>,
     retry_bytes: AtomicUsize,
     probe_bytes: AtomicU32,
+    cached_source_bytes: AtomicU32,
     compile_ns: AtomicU64,
     changes: AtomicU64,
     dispatch: Mutex<Dispatch>,
@@ -291,6 +318,7 @@ impl Machine {
             native: Arc::default(),
             retry_bytes: AtomicUsize::new(0),
             probe_bytes: AtomicU32::new(VM_BYTES),
+            cached_source_bytes: AtomicU32::new(0),
             compile_ns: AtomicU64::new(0),
             changes: AtomicU64::new(0),
             settings,
@@ -420,8 +448,12 @@ impl Machine {
         if !pressure && bytes == 0 {
             return 0;
         }
+        // A fast cache hit says nothing about the cost of compiling the
+        // next cold block. Exclude its source from the average, starting
+        // conservatively until we have a sample. Keep charging every hit.
+        let cold = bytes - u64::from(self.cached_source_bytes.load(Relaxed));
         // 200 ns per source byte is about 205 us per KiB.
-        if pressure || self.compile_ns.load(Relaxed) > bytes * 200 {
+        if pressure || cold == 0 || self.compile_ns.load(Relaxed) > cold * 200 {
             self.settings.backoffs.fetch_add(1, Relaxed);
             2
         } else {
@@ -595,10 +627,20 @@ async fn install(
             return Ok(false);
         }
     }
+    let mut cache_hit = false;
     let image = match cached {
         Some(image) => image,
         None => {
-            let Some(image) = compile(c, ram, vm, bytes)? else {
+            // Cache hits bypass compilation only. Admission, VM accounting,
+            // checking RAM imports and fresh Store bindings still apply.
+            let code = match vm.settings.cache.as_ref().and_then(|cache| cache.get(&key)) {
+                Some(code) => {
+                    cache_hit = true;
+                    code
+                }
+                None => compile(c.engine(), vm, bytes)?,
+            };
+            let Some(image) = prepare(c, ram, vm, code)? else {
                 return Ok(false);
             };
             Arc::new(image)
@@ -612,6 +654,24 @@ async fn install(
     if reused {
         vm.settings.reused.fetch_add(1, Relaxed);
     } else {
+        if cache_hit {
+            vm.cached_source_bytes.fetch_add(len as u32, Relaxed);
+            vm.settings.cache_hits.fetch_add(1, Relaxed);
+        } else if let Some(cache) = &vm.settings.cache {
+            // Publish only after the first successful typed binding.
+            let (module, linked) = match &translation.image.code {
+                Code::Memory(pre) => (pre.module(), false),
+                Code::WithTable(module) => (module, true),
+            };
+            cache.insert(
+                key,
+                Unbound {
+                    module: module.clone(),
+                    linked,
+                    chained: translation.image.chained,
+                },
+            );
+        }
         vm.compiled
             .lock()
             .unwrap()
@@ -624,12 +684,7 @@ async fn install(
     Ok(true)
 }
 
-fn compile(
-    c: &Caller<'_, Shared>,
-    ram: &SharedMemory,
-    vm: &Machine,
-    bytes: Vec<u8>,
-) -> Result<Option<Compiled>> {
+fn compile(engine: &Engine, vm: &Machine, bytes: Vec<u8>) -> Result<Unbound> {
     let linked = validate(&bytes)?;
     let (mut bytes, chained) = if linked {
         ensure!(vm.settings.chaining, "guest chaining is disabled");
@@ -637,7 +692,26 @@ fn compile(
     } else {
         (bytes, false)
     };
-    let module = vm.settings.transient_module(c.engine(), &mut bytes)?;
+    let module = vm.settings.transient_module(engine, &mut bytes)?;
+    Ok(Unbound {
+        module,
+        linked,
+        chained,
+    })
+}
+
+fn prepare(
+    c: &Caller<'_, Shared>,
+    ram: &SharedMemory,
+    vm: &Machine,
+    code: Unbound,
+) -> Result<Option<Compiled>> {
+    let size = code.bytes();
+    let Unbound {
+        module,
+        linked,
+        chained,
+    } = code;
     let mut imports = module.imports();
     let import = imports.next().context("missing guest RAM")?;
     ensure!(
@@ -646,8 +720,7 @@ fn compile(
             && matches!(import.ty(), ExternType::Memory(m) if m.is_shared() && !m.is_64()),
         "unexpected guest block imports"
     );
-    let image = module.image_range();
-    let Some(charge) = vm.charge(image.end as usize - image.start as usize) else {
+    let Some(charge) = vm.charge(size) else {
         return Ok(None);
     };
     if linked {
@@ -1010,6 +1083,15 @@ mod tests {
         assert!(cheap.admit(100, false));
         cheap.compile_ns.store(20_000, Relaxed);
         assert_eq!(cheap.feedback(), 1);
+        let cached = Machine::new(Arc::new(Settings::new(8).unwrap()));
+        assert!(cached.admit(8192, false));
+        cached.cached_source_bytes.store(8192, Relaxed);
+        assert_eq!(cached.feedback(), 2);
+        assert!(cached.admit(100, false));
+        cached.compile_ns.store(21_000, Relaxed);
+        assert_eq!(cached.feedback(), 2);
+        assert!(cached.admit(100, false));
+        assert_eq!(cached.feedback(), 1);
     }
 
     #[test]

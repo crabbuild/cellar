@@ -427,7 +427,7 @@ Startup excludes command execution and teardown. Timed runs check Linux output. 
 Latencies use nearest-rank percentiles in microseconds. Throughput counts completed commands over timed batches. The [paired harness](../../tools/qualification/unkernel/compare.py) uses fresh caches and reverses process order. Ratios below one in `relative_to_wasmkernel` favor Cellule. Peak RSS and CPU include startup. Compare through save to include lazy restoration.
 
 - Single-vCPU `--extended` adds native transfers, parallel compilation, static dispatch and guest translation (256 blocks per VM). Compare `fast` with `jit` for optimization and `chained` for tail calls.
-- `jit_cost` includes startup and recovery. `jit_activity` tracks installs, reuse and compilation per operation.
+- `jit_cost` includes startup and recovery. `jit_activity` tracks installs, reuse and compilation per operation. Native `performance` also records `restores.json` for repeated shell jobs in fresh guests. It reverses cache order, separates the first guest and measures startup, JIT time and total latency.
 - `jit_shell`, `jit_file` and `jit_gzip` split calls by compilation activity. `shell_calls_per_second` uses all calls. `sustained_shell` uses the last half of each process, including compilation stalls. Both rates use combined shell time.
 
 `repeatability` requires 20+ samples per pass, faster p50 and p95 on every workload in both orders and no increase in peak RSS, CPU or wall time.

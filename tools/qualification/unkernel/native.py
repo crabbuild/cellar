@@ -266,6 +266,55 @@ def performance(binary, kernel, output):
         print(json.dumps(report["summary"]), flush=True)
 
 
+def restore_summary(run, profile, rounds):
+    """Separate the first guest from subsequent boots on the same image."""
+    enabled = profile == "restore-jit-cache"
+    if (run.get("profile") != profile or run.get("compiler_threads") != 4
+            or run.get("cache_hit") is not False or run.get("rewrite_hit") is not False):
+        raise ValueError("unexpected restore profile or warm kernel cache")
+    counters = ("installed", "reused", "cache_hits", "compile_ns")
+    stats = run.get("jit")
+    if (not isinstance(stats, dict)
+            or any(type(stats.get(k)) is not int or stats[k] < 0 for k in
+                   (*counters, "cache_bytes", "peak_vm_bytes", "binding_limit", "rejected", "exhausted"))
+            or stats["binding_limit"] or stats["rejected"] or stats["exhausted"]
+            or not 0 < stats["peak_vm_bytes"] <= 16 << 20
+            or stats["cache_bytes"] > 8 << 20 or bool(stats["cache_bytes"]) != enabled
+            or bool(stats["cache_hits"]) != enabled):
+        raise ValueError("invalid guest JIT budgets or cache state")
+    rows = run.get("restores")
+    if (not isinstance(rows, list) or len(rows) != rounds or rounds < 2
+            or any(not isinstance(row, dict)
+                   or any(type(row.get(k)) is not int or row[k] < 0
+                          for k in (*counters, "startup_us", "elapsed_us"))
+                   or not 0 < row["startup_us"] <= row["elapsed_us"]
+                   or not row["installed"] or not row["compile_ns"]
+                   or row["cache_hits"] + row["reused"] > row["installed"] for row in rows)
+            or any(sum(row[k] for row in rows) > stats[k] for k in counters)
+            or enabled != any(row["cache_hits"] for row in rows[1:])):
+        raise ValueError("invalid guest restore activity")
+    return dict(first=rows[0], subsequent={
+        **{k: compare.percentiles([r[k] for r in rows[1:]])
+           for k in ("startup_us", "elapsed_us", "compile_ns")},
+        **{k: sum(r[k] for r in rows[1:]) for k in ("installed", "reused", "cache_hits")},
+    })
+
+
+def restore_performance(binary, kernel, output, rounds=20):
+    profiles = ["restore-jit", "restore-jit-cache"]
+    runs = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for i, profile in enumerate(profiles + profiles[::-1]):
+            directory = Path(tmp).resolve() / str(i)
+            directory.mkdir(mode=0o700)
+            run = compare.execute(directory, [binary, kernel, directory, str(rounds), "1",
+                                              profile, directory / "cache"])
+            summary = restore_summary(run, profile, rounds)
+            runs.append(dict(run=run, summary=summary))
+            print(profile, json.dumps(summary), flush=True)
+    (output / "restores.json").write_text(json.dumps(runs, indent=2))
+
+
 def ninep_summary(report, rounds):
     """Check the complete order, including both ends of the size sweep."""
     expected = [(r, rev, n, op) for r in range(rounds) for rev in (False, True)
@@ -396,6 +445,7 @@ def main():
         ninep(binary, kernel, args.output)
     elif args.suite == "performance":
         performance(binary, kernel, args.output)
+        restore_performance(binary, kernel, args.output)
     elif args.suite == "staging":
         staging(binary, kernel, args.output)
     elif args.suite == "mixed":

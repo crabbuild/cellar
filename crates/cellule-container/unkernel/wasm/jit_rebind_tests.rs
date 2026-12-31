@@ -303,7 +303,8 @@ async fn identical_installs_share_code_but_invalidate_old_bindings() -> Result<(
     let result = domain
         .run(async {
             for linked in [false, true] {
-                duplicate_installs(linked).await?;
+                duplicate_installs(linked, false).await?;
+                duplicate_installs(linked, true).await?;
             }
             Ok(())
         })
@@ -312,7 +313,7 @@ async fn identical_installs_share_code_but_invalidate_old_bindings() -> Result<(
     result?
 }
 
-async fn duplicate_installs(linked: bool) -> Result<()> {
+async fn duplicate_installs(linked: bool, shared: bool) -> Result<()> {
     let engine = Engine::new(
         Config::new()
             .wasm_threads(true)
@@ -320,6 +321,11 @@ async fn duplicate_installs(linked: bool) -> Result<()> {
             .wasm_tail_call(true),
     )?;
     let mut settings = Settings::new(4)?;
+    if shared {
+        assert!(settings.enable_cache(0).is_err());
+        assert!(settings.enable_cache(VM_NATIVE_BYTES as usize + 1).is_err());
+        settings.enable_cache(VM_NATIVE_BYTES as usize)?;
+    }
     settings.configure_compiler(&engine, false)?;
     settings.chaining = linked;
     let settings = Arc::new(settings);
@@ -360,6 +366,18 @@ async fn duplicate_installs(linked: bool) -> Result<()> {
             u64::from(charge)
         );
         assert_eq!(settings.stats().reused - before.reused, 1);
+        // Both VM boots have independent RAM, function tables, and native
+        // charges. Only a second boot with explicit opt-in can hit this cache.
+        host::put(&ram, 0, &[boot + 10])?;
+        assert_eq!(
+            call.call_async(&mut owner, (1, 2, 3, 4)).await?,
+            24 + i64::from(boot)
+        );
+        assert_eq!(
+            settings.stats().cache_hits - before.cache_hits,
+            u64::from(shared && boot == 1)
+        );
+        assert_eq!(settings.stats().cache_bytes > 0, shared);
         // A refused new image must not block a live hit. A miss still
         // waits for room without consuming the last install attempt.
         let pressure = if boot == 1 {
@@ -392,6 +410,10 @@ async fn duplicate_installs(linked: bool) -> Result<()> {
             17 + i64::from(boot)
         );
         assert!(vm.native.load(Relaxed) > charge);
+        assert_eq!(
+            settings.stats().cache_hits - before.cache_hits,
+            2 * u64::from(shared && boot == 1)
+        );
         assert_eq!(install.call_async(&mut owner, input(FIRST)).await?, -1);
         assert_eq!(
             settings.stats().source_bytes - before.source_bytes,

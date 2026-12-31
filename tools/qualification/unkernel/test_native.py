@@ -171,6 +171,37 @@ class Native(unittest.TestCase):
             with self.subTest(elapsed=elapsed, wall=wall), self.assertRaises(ValueError):
                 native.overlap_us(report, elapsed, wall)
 
+    def test_restores_require_reuse_after_first_guest_and_enforce_limits(self):
+        def execute(directory, args):
+            self.assertTrue(directory.is_dir())
+            profile = args[5]
+            enabled = profile == "restore-jit-cache"
+            rows = [dict(installed=3, reused=1, cache_hits=int(enabled and i > 0),
+                         startup_us=10, elapsed_us=30 + i, compile_ns=900) for i in range(3)]
+            return dict(profile=profile, compiler_threads=4, cache_hit=False, rewrite_hit=False,
+                        jit=dict(installed=9, reused=3, cache_hits=2 if enabled else 0,
+                                 cache_bytes=8000 if enabled else 0, peak_vm_bytes=9000,
+                                 binding_limit=0, exhausted=0, rejected=0, compile_ns=2800), restores=rows)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(native.compare, "execute", execute):
+            native.restore_performance("bin", "kernel", Path(tmp), rounds=3)
+            results = json.loads((Path(tmp) / "restores.json").read_text())
+        off, on = "restore-jit", "restore-jit-cache"
+        self.assertEqual([r["run"]["profile"] for r in results], [off, on, on, off])
+        self.assertEqual(results[1]["summary"]["subsequent"]["elapsed_us"]["p50"], 31)
+        run = results[1]["run"]
+        for key, value in (("exhausted", 1), ("cache_bytes", (8 << 20) + 1),
+                           ("peak_vm_bytes", (16 << 20) + 1), ("installed", 8)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                native.restore_summary(dict(run, jit={**run["jit"], key: value}), on, 3)
+        for row in run["restores"][1:]:
+            row["cache_hits"] = 0
+        run["restores"][0]["cache_hits"] = 2
+        with self.assertRaises(ValueError):
+            native.restore_summary(run, on, 3)
+        with self.assertRaises(ValueError):
+            native.restore_summary(dict(run, profile=off), off, 3)
+
     def test_performance_checks_both_cache_states_and_requires_startup(self):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(native.compare, "measure") as measure, \

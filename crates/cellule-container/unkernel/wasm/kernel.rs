@@ -283,6 +283,21 @@ impl Image {
         Ok(self)
     }
 
+    /// Retain up to 16 MiB of compiled guest modules across boots of this
+    /// JIT image. Disabled by default. Use a separate image per trust domain
+    /// because cache timing and code residency can reveal prior workloads.
+    /// Budget these bytes in addition to the per-VM limits. Every VM pays
+    /// its own full image charge, even on a hit. RAM, instances and tables
+    /// remain private. No guest code is persisted or included in snapshots.
+    pub fn with_jit_translation_cache(mut self, bytes: usize) -> Result<Self> {
+        self.jit
+            .as_mut()
+            .and_then(Arc::get_mut)
+            .context("translation caching requires an unused guest JIT image")?
+            .enable_cache(bytes)?;
+        Ok(self)
+    }
+
     /// Cumulative block activity across all guests using this image.
     pub fn guest_jit_stats(&self) -> Option<jit::GuestJitStats> {
         self.jit.as_ref().map(|settings| settings.stats())

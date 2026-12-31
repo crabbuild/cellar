@@ -148,7 +148,15 @@ impl Head {
 
     pub fn read(db: &Storage, artifact: &str, max: usize) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
-        Self::parts(db, artifact, max, |part| bytes.extend_from_slice(part))?;
+        // The cursor owns every blob. Reuse the first allocation, including
+        // the common case where the sealed base fits in one SQLite row.
+        Self::parts(db, artifact, max, |part| {
+            if bytes.is_empty() {
+                bytes = part;
+            } else {
+                bytes.extend_from_slice(&part);
+            }
+        })?;
         Ok(bytes)
     }
 
@@ -156,7 +164,7 @@ impl Head {
         db: &Storage,
         artifact: &str,
         max: usize,
-        mut visit: impl FnMut(&[u8]),
+        mut visit: impl FnMut(Vec<u8>),
     ) -> Result<()> {
         let mut cursor = db.sql_cursor(
             "SELECT part,data FROM unkernel_workspace_parts
@@ -165,18 +173,19 @@ impl Head {
         )?;
         let mut total = 0usize;
         while let Some(row) = cursor.next_raw()? {
-            let [SqlValue::Integer(index), SqlValue::Blob(part)] = row.as_slice() else {
+            let Ok([SqlValue::Integer(index), SqlValue::Blob(part)]) = <[_; 2]>::try_from(row)
+            else {
                 anyhow::bail!("invalid workspace part");
             };
             ensure!(
                 total.is_multiple_of(CHUNK)
-                    && *index == (total / CHUNK) as i64
+                    && index == (total / CHUNK) as i64
                     && (1..=CHUNK).contains(&part.len())
                     && part.len() <= max - total,
                 "invalid workspace part"
             );
-            visit(part);
             total += part.len();
+            visit(part);
         }
         ensure!(total > 0, "missing workspace checkpoint");
         Ok(())

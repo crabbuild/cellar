@@ -749,9 +749,13 @@ impl Memory {
                 // belonging to guest pages, leaving any paired sentinel
                 // untouched. A static zero chunk avoids a VM-sized scratch
                 // reservation. Mark explicit erasures like ordinary patches.
+                // SAFETY: the initial restore barrier also excludes all
+                // writers to the distinct dirty memory. Use the same bounded
+                // word stores as RAM and leave the paired sentinel alone.
+                let map = unsafe { Ram::exclusive(flags) };
                 let count = self.size.div_ceil(PAGE);
                 for at in (0..count).step_by(ZERO.len()) {
-                    host::put(flags, at, &ZERO[..(count - at).min(ZERO.len())])?;
+                    map.put(at, &ZERO[..(count - at).min(ZERO.len())])?;
                 }
                 for (at, bytes) in &self.overlay {
                     super::dirty::mark(Some(flags), *at, bytes.len())?;
