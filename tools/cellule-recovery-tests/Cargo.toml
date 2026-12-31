@@ -26,6 +26,7 @@ object_store = { workspace = true, features = ["aws"] }
 protobuf.workspace = true
 raft.workspace = true
 rand.workspace = true
+rcgen.workspace = true
 reqwest = { workspace = true, features = ["rustls-tls", "json"] }
 rusqlite = { workspace = true, features = ["backup", "blob", "bundled"] }
 rustls.workspace = true
