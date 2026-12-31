@@ -64,10 +64,14 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         .context(USAGE)?
         .parse()?;
     ensure!((1..=100).contains(&rounds) && args.next().is_none(), USAGE);
-    let image = Arc::new(super::load_image(&std::fs::read(kernel)?, 1, false)?);
+    let bytes = std::fs::read(kernel)?;
+    let started = std::time::Instant::now();
+    let (image, profile) = super::file_image(&bytes)?;
+    let load_us = started.elapsed().as_micros();
+    let cache_hit = image.cache_hit();
     let compute = Unkernel::new(Config::wasmtime(
         CLASS,
-        image,
+        Arc::new(image),
         Ownership::LocalChecksAndExpiry,
     )?);
     let directory = tempfile::tempdir()?;
@@ -96,7 +100,10 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
                     order.reverse();
                 }
             }
-            Ok::<_, anyhow::Error>(json!({"bytes":BYTES,"samples":samples}))
+            Ok::<_, anyhow::Error>(json!({
+                "profile": profile, "load_us": load_us, "cache_hit": cache_hit,
+                "bytes": BYTES, "samples": samples
+            }))
         }
         .await;
         host.shutdown().await?;

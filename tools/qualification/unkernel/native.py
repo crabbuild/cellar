@@ -212,15 +212,36 @@ def stage_summary(report, rounds):
     return result
 
 
-def staging(binary, kernel, output):
-    rounds = 20
-    with tempfile.TemporaryDirectory() as tmp:
-        env = dict(os.environ, CELLULE_UNKERNEL_CACHE=tmp)
-        command = [binary, "stage", kernel, str(rounds)]
-        raw = subprocess.check_output(command, env=env, cwd=ROOT, timeout=900)
+def stage_pair(binary, kernel, output, cache, profiles, cached):
+    """Keep kernel load time separate. Every timed sample still starts at guest boot."""
+    summaries = {}
+    for profile in profiles:
+        env = dict(os.environ, CELLULE_UNKERNEL_CACHE=cache, CELLULE_UNKERNEL_FILE_PROFILE=profile)
+        raw = subprocess.check_output([binary, "stage", kernel, "20"], env=env, cwd=ROOT, timeout=900)
         report = json.loads(raw)
-        report["summary"] = stage_summary(report, rounds)
-        (output / "staging.json").write_text(json.dumps(report, indent=2))
+        if (report["profile"] != profile or report["cache_hit"] is not cached
+                or type(report["load_us"]) is not int or report["load_us"] <= 0):
+            raise ValueError("unexpected staging profile or compiler cache state")
+        summaries[profile] = report["summary"] = stage_summary(report, 20)
+        # Preserve the original portable report path for existing readers.
+        name = "staging" if profile == "portable" else profile
+        if cached:
+            name += "-cached"
+        (output / f"{name}.json").write_text(json.dumps(report, indent=2))
+    return [dict(first=profiles[0], files=p["files"], reverse=p["reverse"],
+                 portable_us=p["p95_us"], compute_us=c["p95_us"])
+            for p, c in zip(summaries["portable"], summaries["compute"])]
+
+
+def staging(binary, kernel, output):
+    profiles = ("portable", "compute")
+    with tempfile.TemporaryDirectory() as cache:
+        results = stage_pair(binary, kernel, output, cache, profiles, False)
+        results += stage_pair(binary, kernel, output, cache, profiles[::-1], True)
+    (output / "p95.json").write_text(json.dumps(results, indent=2))
+    for row in results:
+        if row["files"] >= 16:
+            print(row, flush=True)
 
 
 def main():
