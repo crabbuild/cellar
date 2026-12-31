@@ -191,7 +191,34 @@ pub(super) async fn converge(
     minimum_revision: u64,
     services: &[Peer],
 ) -> Result<()> {
+    wait_for_convergence(rx, observers, expected, minimum_revision, services, None).await
+}
+
+/// Count from the final scheduled handoff, including admission and any
+/// wait for catalog propagation. A stale or incomplete observation loses
+/// its timestamp. Only report samples when all peers agree on one roster.
+pub(super) async fn after_join(
+    rx: &watch::Receiver<Trust>,
+    observers: &[Monitor],
+    revision: u64,
+    services: &[Peer],
+    scheduled: u64,
+) -> Result<()> {
+    ensure!(observers.len() == 1000 && services.len() == 996);
+    wait_for_convergence(rx, observers, 1000, revision, services, Some(scheduled)).await
+}
+
+async fn wait_for_convergence(
+    rx: &watch::Receiver<Trust>,
+    observers: &[Monitor],
+    expected: usize,
+    minimum_revision: u64,
+    services: &[Peer],
+    scheduled: Option<u64>,
+) -> Result<()> {
     let start = asyncrt::mono_ms();
+    let mut matches_since = vec![None; observers.len()];
+    let mut prior = None;
     asyncrt::timeout(
         Duration::from_secs(180),
         wait_for_publications(rx, services),
@@ -253,7 +280,11 @@ pub(super) async fn converge(
         let mut samples = Vec::new();
         let mut seen = BTreeSet::new();
         let mut pending_renewals = 0;
-        for observer in observers {
+        if scheduled.is_some() && prior.as_ref() != Some(&rosters) {
+            matches_since.fill(None);
+            prior = Some(rosters.clone());
+        }
+        for (index, observer) in observers.iter().enumerate() {
             let (id, observed) = observer.loopback_members();
             let p = assignment(id, count);
             ensure!(seen.insert(id));
@@ -265,10 +296,26 @@ pub(super) async fn converge(
             );
             let local = &rosters[&p];
             let owner = local.get(&id).context("observer identity")?;
-            if owner.service_only && owner.generation.get() != 1 + observer.loopback_renewals().0 {
+            let pending =
+                owner.service_only && owner.generation.get() != 1 + observer.loopback_renewals().0;
+            if pending {
                 pending_renewals += 1;
             }
-            samples.push(observer.loopback_sample(local));
+            let sample = observer.loopback_sample(local);
+            if let Some(origin) = scheduled {
+                if !pending
+                    && sample.0 + 1 == local.len()
+                    && sample.1
+                    && cut.revision() >= minimum_revision
+                    && observer.loopback_current(cut.revision())
+                    && observer.mode() == RaftDiscoveryMode::Active
+                {
+                    matches_since[index].get_or_insert(asyncrt::mono_ms().saturating_sub(origin));
+                } else {
+                    matches_since[index] = None;
+                }
+            }
+            samples.push(sample);
         }
         let edges: usize = samples.iter().map(|s| s.0).sum();
         let target: usize = rosters.values().map(|r| r.len() * (r.len() - 1)).sum();
@@ -281,6 +328,7 @@ pub(super) async fn converge(
         let elapsed = asyncrt::mono_ms().saturating_sub(start);
         eprintln!("partitions: {count}, local observations {edges}/{target}, recent inbound {recent}, current trust {current}, failed {failed}");
         if ids == seen
+            && (scheduled.is_none() || matches_since.iter().all(Option::is_some))
             && pending_renewals == 0
             && cut.revision() >= minimum_revision
             && edges == target
@@ -298,6 +346,13 @@ pub(super) async fn converge(
                 let partition = assignment(observer.loopback_members().0, count);
                 let roster = &rosters[&partition];
                 ensure!(page.partition == partition && page.partitions == count);
+                if scheduled.is_some() {
+                    ensure!(
+                        page.fresh
+                            && page.phase == "active"
+                            && page.mode == RaftDiscoveryMode::Active
+                    );
+                }
                 ensure!(
                     page.eligible_peers + 1 == roster.len()
                         && page.remote_participants + roster.len() == expected
@@ -312,11 +367,27 @@ pub(super) async fn converge(
                             && p.epoch == member.epoch));
                 }
             }
+            if scheduled.is_some() {
+                let mut times = matches_since
+                    .into_iter()
+                    .collect::<Option<Vec<_>>>()
+                    .context("missing owner convergence sample")?;
+                times.sort_unstable();
+                let p99 = times[(99 * times.len()).div_ceil(100) - 1];
+                eprintln!(
+                    "verified churn convergence {}",
+                    serde_json::json!({
+                        "owners": times.len(), "p99_ms": p99, "last_ms": times.last(),
+                        "edges": edges, "expected_edges": target,
+                    })
+                );
+            }
             eprintln!("converged: {expected} owners in {elapsed} ms across {count} partitions");
             super::tests::failures(observers);
             return Ok(());
         }
         ensure!(elapsed < 180_000, "partition convergence timeout");
-        asyncrt::sleep(Duration::from_secs(5)).await;
+        let interval = if scheduled.is_some() { 250 } else { 5000 };
+        asyncrt::sleep(Duration::from_millis(interval)).await;
     }
 }

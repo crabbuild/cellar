@@ -26,6 +26,7 @@ independent hosts, zones or cloud S3.
 | Question | Tool | Runs as |
 | --- | --- | --- |
 | Can batching cut heartbeat PUTs by at least 90% over 996 services and four managed hosts? | [`discovery_scale.py --hybrid-rustfs --backend "$backend"`](discovery_scale.py) | Optimized loopback trials, fresh versioned bucket for availability only |
+| Do 20 quorum receipts survive ten boot replacements in a minute and two RF3 repairs? | [`discovery_scale.py --hybrid-churn --backend "$backend"`](discovery_scale.py) | Active and suspended 1,000-owner loopback trials, versioned availability only |
 | Does one behavior of a shared group hold against a real store? | [`cell_groups.py`](#run-the-fixed-case-sets) | One native test process |
 | Does a managed daemon survive lost leaders and a store outage? | [`daemon.py`](#test-the-managed-daemon) | Three or four containers |
 | Does a public primitive survive retries, lost leaders and moves? | [`primitive_runner.py`](#test-the-public-primitives) | Three to six containers |
@@ -162,8 +163,7 @@ Live trials run last to avoid exhausting ports.
 
 ### Mixed fleets on loopback
 
-Compare 1,024 services and 16 managed owners with one or all services registering
-serially with local journals. Verify calls across same-address restart and two RF3
+Compare 1,024 services and 16 managed owners with one or all services registering serially with local journals. Verify calls across same-address restart and two RF3
 repairs, renewed heartbeats for every listener-owned boot and retained reservations.
 Time launch, convergence and withdrawals. Use `--loopback` for catalog stress and 2,049 listeners.
 

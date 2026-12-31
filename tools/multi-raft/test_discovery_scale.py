@@ -56,7 +56,8 @@ class DiscoveryScaleTests(unittest.TestCase):
     def test_load_and_recovery_use_the_selected_backend_and_recheck_its_clock(self):
         root = Path("private")
         env = {"CELLULE_CELL_GROUPS_RUSTFS_BUCKET": "isolated"}
-        for flag, cases in (("--hybrid-load", scale.LOAD), ("--hybrid-recovery", scale.RECOVERY)):
+        for flag, cases in (("--hybrid-load", scale.LOAD), ("--hybrid-recovery", scale.RECOVERY),
+                            ("--hybrid-churn", scale.CHURN)):
             with self.subTest(flag=flag), patch("sys.argv", ["test", flag, "--backend", str(root)]), \
                     patch("discovery_scale.heartbeat_environment", return_value=(env, "vm")) as setup, \
                     patch("trial_clock.observe", side_effect=lambda *a: contextlib.nullcontext({})) as monitor, \
@@ -131,15 +132,18 @@ class DiscoveryScaleTests(unittest.TestCase):
 
         def counts(endpoint, bucket, access, secret, prefix):
             self.assertEqual((endpoint, bucket, access, secret), ("local", "isolated", "access", "secret"))
-            return dict(objects=32 if "996-true-" in prefix else 996, min_versions=2)
+            objects = 42 if "-churn-" in prefix else (32 if "996-true-" in prefix else 996)
+            return dict(objects=objects, min_versions=2)
 
         with patch("store_probe.version_inventory", side_effect=counts) as observe:
-            for cases in (scale.LOAD, scale.RECOVERY, scale.HYBRID):
+            for cases in (scale.LOAD, scale.RECOVERY, scale.HYBRID, scale.CHURN):
                 report = scale.retained_heartbeats(env, cases)
                 self.assertEqual([item["case"] for item in report], list(cases))
                 self.assertNotIn("secret", json.dumps(report))
             prefixes = {call.args[-1] for call in observe.call_args_list}
-            self.assertEqual(len(prefixes), 11)
+            self.assertEqual(len(prefixes), 13)
+            for targeted in ("true", "false"):
+                self.assertIn(f"comparison/services-996-true-churn-{targeted}/materialized/", prefixes)
             self.assertIn("comparison/services-996-true-default-true/materialized/", prefixes)
             self.assertIn("comparison/services-996-false-shared-true/materialized/", prefixes)
         for n, minimum in ((31, 10), (32, 1), (996, 3)):
@@ -177,6 +181,61 @@ class DiscoveryScaleTests(unittest.TestCase):
         for invalid in (logs[1:], logs + [logs[0]], logs[:2] + [a] + logs[3:5] + [logs[2]]):
             with self.assertRaises(ValueError):
                 scale.reconcile_heartbeats("\n".join(invalid), inventory_rows)
+
+    def test_only_churn_accepts_both_formats_and_requires_both_histories(self):
+        def traffic(individual=2, conditional=2, batches=4):
+            return "service traffic through shutdown " + json.dumps(dict(
+                batches=dict(puts=batches, conditional_puts=batches, attempted_write_bytes=34),
+                individual=dict(puts=individual, conditional_puts=conditional, attempted_write_bytes=12)))
+
+        def sample(mode):
+            return "verified service churn " + json.dumps(dict(mode=mode)) + "\n"
+
+        inventory = [dict(case=key, versions=6, current_bytes=26, historical_bytes=20) for key in scale.CHURN]
+        a, b = sample("active"), sample("targeted")
+        tail = "\n" + b + traffic()
+        scale.reconcile_heartbeats(b + traffic() + "\n" + a + traffic(), inventory)
+        for invalid in (traffic(), b + traffic(), a + a + traffic(), a + traffic(0, 0),
+                        a + traffic(conditional=1), a + traffic(batches=5)):
+            with self.assertRaises(ValueError):
+                scale.reconcile_heartbeats(invalid + tail, inventory)
+        for wrong in (dict(current_bytes=27), dict(case=scale.RECOVERY[0])):
+            with self.assertRaises(ValueError):
+                scale.reconcile_heartbeats(a + traffic() + tail, [inventory[0] | wrong, inventory[1]])
+
+    def test_churn_requires_each_slot_and_both_recoveries(self):
+        def evidence(mode):
+            yield "verified 996 service-only publications outside the managed roster"
+            for epoch in (2, 3):
+                yield f"verified automatic heartbeat takeover shards=32 epoch={epoch}"
+            if mode == "active":
+                yield "verified churn convergence " + json.dumps(dict(
+                    owners=1000, p99_ms=12500, last_ms=34000, edges=142300, expected_edges=142300))
+            else:
+                yield "all 1000 Foca listeners suspended before loss"
+            yield "verified service churn " + json.dumps(dict(
+                mode=mode, partitions=7, elapsed_ms=60000, quorum_writes=20,
+                timings_ms=[[i * 6000, 805] for i in range(10)]))
+            yield "verified two repaired RF3 groups, four cell receipts and terminal removal"
+            yield "verified 20 churn command receipts after both RF3 repairs"
+            if mode == "targeted":
+                yield "verified 999 survivors with gossip suspended after both repairs"
+            yield "verified 996 current service heartbeats after repair, minimum sequence 3"
+            yield "verified 996 withdrawals in 8000 ms, 0 services retained"
+
+        rows = [*evidence("targeted"), *evidence("active")]
+        output = "\n".join(rows)
+        scale.verify_recovery(output, churn=True)
+        for row in set(rows):
+            for replacement in ("", row + "\n" + row):
+                with self.assertRaises(ValueError):
+                    scale.verify_recovery(output.replace(row, replacement, 1), churn=True)
+        for old, new in (("12500", "30000"), ("142300", "142299"), ("targeted", "active"),
+                         ("[6000, 805]", "[6500, 805]"), ("805", "5000"),
+                         ("[0, 805], ", ""), ('"quorum_writes": 20', '"quorum_writes": 19'),
+                         ('"partitions": 7', '"partitions": 6'), ("60000", "59999")):
+            with self.subTest(change=new), self.assertRaises(ValueError):
+                scale.verify_recovery(output.replace(old, new, 1), churn=True)
 
     def test_versioned_probe_requires_the_original_bytes_and_version(self):
         def reply(status=200, body=b"", etag=None, version=None, modified="now", length="6"):

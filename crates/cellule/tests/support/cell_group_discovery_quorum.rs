@@ -45,7 +45,7 @@ mod rustfs;
 
 #[path = "cell_group_discovery_services.rs"]
 mod service_fleet;
-use service_fleet::Services;
+use service_fleet::{Services, Workload};
 
 type Issuer = rcgen::CertifiedIssuer<'static, rcgen::KeyPair>;
 
@@ -229,6 +229,18 @@ fn rustfs_hybrid_suspended_smoke() -> Result<()> {
 #[ignore = "disable all 1,000 listeners during RF3 repair with a versioned RustFS bucket"]
 fn rustfs_hybrid_suspended_thousand() -> Result<()> {
     pooled_trial(0, Services::Hybrid(996), true, 7)
+}
+
+#[test]
+#[ignore = "1% live service churn with quorum writes and versioned RustFS"]
+fn rustfs_churn_thousand() -> Result<()> {
+    pooled_trial(0, Services::Churn, false, 7)
+}
+
+#[test]
+#[ignore = "1% service churn with all gossip suspended and versioned RustFS"]
+fn rustfs_churn_thousand_targeted() -> Result<()> {
+    pooled_trial(0, Services::Churn, true, 7)
 }
 
 macro_rules! load_case {
@@ -419,7 +431,7 @@ async fn boot(
         !fallback
             || matches!(
                 services,
-                Services::None | Services::Hybrid(_) | Services::Load { .. }
+                Services::None | Services::Hybrid(_) | Services::Churn | Services::Load { .. }
             )
     );
     let prepared = services
@@ -443,8 +455,9 @@ async fn boot(
                 prepared.observe_load_hosts(cluster.hosts.iter().map(RaftCells::discovery_monitor));
             let cluster = &mut cluster;
             return domain
-                .run(
-                    prepared.with_services(Vec::new(), |monitors, expected, load| async move {
+                .run(prepared.with_services(
+                    Vec::new(),
+                    |monitors, mut expected, load| async move {
                         let rx = monitors[0].loopback_updates().context("service watch")?;
                         Box::pin(exercise(
                             cluster,
@@ -453,11 +466,12 @@ async fn boot(
                             &ca,
                             fallback,
                             None,
-                            (&expected, load),
+                            (&mut expected, load),
                         ))
-                        .await
-                    }),
-                )
+                        .await?;
+                        Ok(expected)
+                    },
+                ))
                 .await?;
         }
         let catalog = &cluster.fixtures[0].catalog;
@@ -481,7 +495,7 @@ async fn boot(
                 keys,
                 trust,
                 |rx, monitors| {
-                    prepared.with_services(monitors, |monitors, expected, load| async move {
+                    prepared.with_services(monitors, |monitors, mut expected, load| async move {
                         Box::pin(exercise(
                             cluster,
                             rx,
@@ -489,9 +503,10 @@ async fn boot(
                             &ca,
                             fallback,
                             challenge,
-                            (&expected, load),
+                            (&mut expected, load),
                         ))
-                        .await
+                        .await?;
+                        Ok(expected)
                     })
                 },
             ))
@@ -514,7 +529,7 @@ async fn exercise(
     ca: &Issuer,
     fallback: bool,
     challenge: Option<super::partition_tests::Challenge>,
-    (services, load): (&[super::Peer], Option<service_fleet::AssignmentLoad>),
+    (services, load): (&mut [super::Peer], Option<Workload>),
 ) -> Result<()> {
     let second = Box::pin(activate_additional_group(cluster, "second-archive", 0, 3)).await?;
     let histories = [cluster.history, second];
@@ -748,9 +763,18 @@ async fn exercise(
     // Run exactly the same load after both RF3 groups are live and seeded,
     // before the first process loss. The disabled arm must have released all
     // listeners, including the four managed hosts.
-    if let Some(load) = load {
+    let mut writes = None;
+    if let Some(workload) = load {
         ensure!(managed_total == 4 && services.len() == 996);
-        Box::pin(load.run(&before, revision, fallback)).await?;
+        match workload {
+            Workload::Load(load) => Box::pin(load.run(&before, revision, fallback)).await?,
+            Workload::Churn(churn) => {
+                ensure!(monitors.len() == services.len());
+                writes =
+                    Some(Box::pin(churn.run(&rx, &mut before, services, &observer, &seeds)).await?);
+                monitors.clone_from_slice(&before[..services.len()]);
+            }
+        }
     }
     // Lose a follower of the first group and the leader of the second.
     // Both histories must regain RF3 before the one boot can be removed.
@@ -896,6 +920,9 @@ async fn exercise(
         .await?;
     ensure!(inventory.histories() == 2);
     eprintln!("verified two repaired RF3 groups, four cell receipts and terminal removal");
+    if let Some(writes) = writes {
+        Box::pin(writes.replay(&observer, &seeds)).await?;
+    }
     monitors.extend(cluster.hosts.iter().map(RaftCells::discovery_monitor));
     let mut required_revision = receipt.applied_revision();
     let mut baseline = Vec::new();

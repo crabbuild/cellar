@@ -32,6 +32,14 @@ use tokio::{
     sync::watch,
 };
 
+#[path = "cell_group_discovery_churn.rs"]
+pub(super) mod churn;
+
+pub(super) enum Workload {
+    Load(AssignmentLoad),
+    Churn(churn::Churn),
+}
+
 pub(super) enum Services {
     None,
     // The authenticated challenge target joins live in both profiles.
@@ -39,6 +47,7 @@ pub(super) enum Services {
     Registered(u128),
     Hybrid(u128),
     Individual(u128),
+    Churn,
     Load { batch: bool, shared: bool },
 }
 
@@ -47,6 +56,7 @@ pub(super) struct Prepared {
     metered: Option<Arc<super::fixture::fault::Store>>,
     batch: bool,
     load: Option<bool>,
+    churn: Option<churn::Churn>,
     load_hosts: Vec<Monitor>,
     domain: Arc<ExecutionDomain>,
     remote: Handle,
@@ -59,6 +69,7 @@ impl Services {
         match self {
             Self::Hybrid(n) => Some((*n, true)),
             Self::Individual(n) => Some((*n, false)),
+            Self::Churn => Some((996, true)),
             Self::Load { batch, .. } => Some((996, *batch)),
             _ => None,
         }
@@ -66,6 +77,7 @@ impl Services {
 
     pub(super) fn profile(&self) -> &'static str {
         match self {
+            Self::Churn => "churn",
             Self::Load { shared: true, .. } => "shared",
             Self::Load { shared: false, .. } => "direct",
             _ => "default",
@@ -76,7 +88,7 @@ impl Services {
         self,
         first: &Fixture,
         remote: Handle,
-        ca: &Issuer,
+        ca: &Arc<Issuer>,
         owners: &[super::Service],
         observe_only: bool,
     ) -> Result<Prepared> {
@@ -90,15 +102,20 @@ impl Services {
                 tls
             })
         };
+        let batch = matches!(
+            self,
+            Self::Hybrid(_) | Self::Churn | Self::Load { batch: true, .. }
+        );
         let mut cohort = Prepared {
-            catalog: if matches!(self, Self::Hybrid(_) | Self::Load { batch: true, .. }) {
+            catalog: if batch {
                 first
                     .catalog
                     .with_service_heartbeat_batches(NonZeroU64::MIN, NonZeroU64::MIN)?
             } else {
                 first.catalog.clone()
             },
-            batch: matches!(self, Self::Hybrid(_) | Self::Load { batch: true, .. }),
+            batch,
+            churn: matches!(self, Self::Churn).then(|| churn::Churn::new(ca.clone(), observe_only)),
             load: if let Self::Load { shared, .. } = self {
                 Some(shared)
             } else {
@@ -113,7 +130,7 @@ impl Services {
         };
         let count = match self {
             Self::None => return Ok(cohort),
-            Self::Load { .. } => 996,
+            Self::Load { .. } | Self::Churn => 996,
             Self::Mixed(count)
             | Self::Registered(count)
             | Self::Hybrid(count)
@@ -172,6 +189,9 @@ impl Services {
         cohort
             .pending
             .swap(0, target.context("no service in challenge partition")?);
+        if let Some(churn) = &mut cohort.churn {
+            churn.select(&cut, &cohort.pending)?;
+        }
         Ok(cohort)
     }
 }
@@ -368,8 +388,8 @@ impl Prepared {
         exercise: F,
     ) -> Result<()>
     where
-        F: FnOnce(Vec<Monitor>, Vec<Peer>, Option<AssignmentLoad>) -> Fut,
-        Fut: Future<Output = Result<()>>,
+        F: FnOnce(Vec<Monitor>, Vec<Peer>, Option<Workload>) -> Fut,
+        Fut: Future<Output = Result<Vec<Peer>>>,
     {
         if !self.batch {
             return self.exercise_owners(monitors, exercise, None).await;
@@ -481,14 +501,15 @@ impl Prepared {
         )>,
     ) -> Result<()>
     where
-        F: FnOnce(Vec<Monitor>, Vec<Peer>, Option<AssignmentLoad>) -> Fut,
-        Fut: Future<Output = Result<()>>,
+        F: FnOnce(Vec<Monitor>, Vec<Peer>, Option<Workload>) -> Fut,
+        Fut: Future<Output = Result<Vec<Peer>>>,
     {
         let Self {
             catalog,
             metered,
             batch,
             load,
+            mut churn,
             mut load_hosts,
             domain,
             remote,
@@ -498,7 +519,7 @@ impl Prepared {
         if pending.is_empty() {
             ensure!(published.is_empty());
             wait_for_owners(&monitors).await?;
-            return exercise(monitors, Vec::new(), None).await;
+            return exercise(monitors, Vec::new(), None).await.map(drop);
         }
         let reservations: Vec<_> = pending
             .iter()
@@ -526,15 +547,21 @@ impl Prepared {
                     shutdown,
                     task,
                 } = if let Some(reg) = pending.next() {
-                    reg.start(
-                        &catalog,
-                        &domain,
-                        &remote,
-                        journals.path(),
-                        &mut applications[if load.is_some() { index } else { 0 }],
-                    )
-                    .await
-                    .with_context(|| format!("service registration {index}"))?
+                    if let Some(c) = churn.as_mut().filter(|c| c.selected(index)) {
+                        Box::pin(c.start(index, reg, &catalog, &domain, &remote, journals.path()))
+                            .await
+                            .with_context(|| format!("supervised service {index}"))?
+                    } else {
+                        reg.start(
+                            &catalog,
+                            &domain,
+                            &remote,
+                            journals.path(),
+                            &mut applications[if load.is_some() { index } else { 0 }],
+                        )
+                        .await
+                        .with_context(|| format!("service registration {index}"))?
+                    }
                 } else {
                     let (peer, listener, socket) =
                         published.next().context("missing prepublished boot")?;
@@ -606,7 +633,7 @@ impl Prepared {
                 ))
                 .await
                 .context("pre-load fleet convergence")?;
-                Some(AssignmentLoad {
+                Some(Workload::Load(AssignmentLoad {
                     domain: domain.clone(),
                     remote: remote.clone(),
                     catalog: catalog.clone(),
@@ -619,7 +646,9 @@ impl Prepared {
                             .map(|(app, &peer)| (app.resolver.clone(), app.address, peer))
                             .collect(),
                     ),
-                })
+                }))
+            } else if let Some(c) = churn {
+                Some(Workload::Churn(c))
             } else {
                 if let Some(store) = metered.as_ref() {
                     applications[0]
@@ -630,7 +659,10 @@ impl Prepared {
             };
             if let Some((stop, exit, replenishment)) = primary {
                 let mut representatives = std::collections::BTreeMap::new();
-                for peer in &registered {
+                for (i, peer) in registered.iter().enumerate() {
+                    if matches!(&workload, Some(Workload::Churn(c)) if c.selected(i)) {
+                        continue;
+                    }
                     representatives.insert(FleetCatalog::heartbeat_shard_for(peer.node), peer.node);
                 }
                 if total == 996 {
@@ -696,11 +728,22 @@ impl Prepared {
                     );
                 }
             }
-            applications[0]
+            let replacing: Vec<_> = (0..registered.len())
+                .map(|i| matches!(&workload, Some(Workload::Churn(c)) if c.selected(i)))
+                .collect();
+            let after = applications[0]
                 .during(expected[0], exercise(monitors, expected, workload))
                 .await?;
+            ensure!(after.len() == total);
+            let current = &after[..registered.len()];
             let mut minimum = u64::MAX;
-            for peer in &registered {
+            for ((initial, peer), replaced) in registered.iter().zip(current).zip(replacing) {
+                ensure!(peer.node == initial.node && peer.service_only);
+                if replaced {
+                    ensure!(peer.boot != initial.boot && peer.process != initial.process);
+                } else {
+                    ensure!(peer == initial);
+                }
                 let status = catalog
                     .service_status(peer.node, TIMEOUT)
                     .await?
@@ -966,7 +1009,7 @@ impl ApplicationProbe {
         .await?
     }
 
-    async fn during(&self, peer: Peer, exercise: impl Future<Output = Result<()>>) -> Result<()> {
+    async fn during<T>(&self, peer: Peer, exercise: impl Future<Output = Result<T>>) -> Result<T> {
         self.check(peer).await?;
         let mut exercise = Box::pin(exercise);
         let mut count = 0u32;
@@ -979,17 +1022,17 @@ impl ApplicationProbe {
                 count += 1;
             }
         };
-        asyncrt::select! {
+        let result = asyncrt::select! {
             result = &mut exercise => result?,
             failure = verify => {
                 exercise.await?;
                 return Err(failure);
             },
-        }
+        };
         self.check(peer).await?;
         ensure!(count > 0);
         eprintln!("verified {count} application calls during discovery renewal and RF3 repair");
-        Ok(())
+        Ok(result)
     }
 }
 

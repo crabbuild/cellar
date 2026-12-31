@@ -295,12 +295,12 @@ def run_hybrid(selected, backend):
             "--exact", "--test-threads=1", "--color=never", "--format=pretty",
             "--ignored", "--nocapture", *selected]
     env, context = heartbeat_environment(backend.resolve()) if backend else (None, None)
-    if backend is None and selected == LOAD:
+    if backend is None and selected in (LOAD, CHURN):
         key = "CELLULE_CELL_GROUPS_RUSTFS_PREFIX"
         if not os.environ.get(key):
             raise ValueError("Load trial requires an isolated RustFS prefix")
         env = dict(os.environ)
-        env[key] = env[key] + "/load-" + secrets.token_hex(8)
+        env[key] += ("/churn-" if selected == CHURN else "/load-") + secrets.token_hex(8)
     with ExitStack() as stack:
         clocks = [stack.enter_context(trial_clock.observe())]
         bound = 0
@@ -316,7 +316,7 @@ def run_hybrid(selected, backend):
     if context:
         check_store_clock(context)
     trial_clock.verify(*clocks, offset_ns=bound)
-    if backend:
+    if backend or selected == CHURN:
         inventory = retained_heartbeats(env, selected)
         print("retained heartbeat versions", json.dumps(inventory), file=sys.stderr)
         reconcile_heartbeats(result.stderr, inventory)
@@ -414,25 +414,30 @@ def compare_load(output, prices=None):
 
 
 RECOVERY = ("raft::discovery::quorum_tests::rustfs_hybrid_suspended_thousand",)
+CHURN = ("raft::discovery::quorum_tests::rustfs_churn_thousand",
+         "raft::discovery::quorum_tests::rustfs_churn_thousand_targeted")
 
 
 def retained_heartbeats(env, selected):
     """Match each isolated RustFS prefix to its Rust fixture after withdrawal."""
     from store_probe import version_inventory
 
-    if selected not in (LOAD, RECOVERY, HYBRID):
+    if selected not in (LOAD, RECOVERY, HYBRID, CHURN):
         raise ValueError("Unknown heartbeat profile")
     inventory = []
     for case in selected:
         batch = "_individual_" not in case
         targeted = case.endswith("_targeted") or selected == RECOVERY
         profile = ("shared" if "_shared" in case else "direct") if selected == LOAD else "default"
+        if selected == CHURN:
+            profile = "churn"
         label = f"services-996-{str(batch).lower()}-{profile}-{str(targeted).lower()}"
         prefix = env["CELLULE_CELL_GROUPS_RUSTFS_PREFIX"] + "/" + label + "/materialized/"
         counts = version_inventory(env["CELLULE_CELL_GROUPS_RUSTFS_ENDPOINT"],
                                    env["CELLULE_CELL_GROUPS_RUSTFS_BUCKET"],
                                    env["AWS_ACCESS_KEY_ID"], env["AWS_SECRET_ACCESS_KEY"], prefix)
-        if counts["objects"] != (32 if batch else 996) or counts["min_versions"] < 2:
+        objects = 42 if selected == CHURN else (32 if batch else 996)
+        if counts["objects"] != objects or counts["min_versions"] < 2:
             raise ValueError(f"Incomplete retained heartbeat history for {case}")
         inventory.append(dict(case=case, **counts))
     return inventory
@@ -449,6 +454,11 @@ def reconcile_heartbeats(output, inventory):
         raise ValueError("Missing or repeated heartbeat inventory")
     workloads = set()
     for line in output.splitlines():
+        if line.startswith("verified service churn "):
+            mode = json.loads(line.removeprefix("verified service churn "))["mode"]
+            if mode not in ("active", "targeted") or workloads:
+                raise ValueError("Invalid churn traffic sample")
+            workloads.add((CHURN[int(mode == "targeted")], "churn"))
         if line.startswith("verified assignment load "):
             row = json.loads(line.removeprefix("verified assignment load "))
             profile = "batch" if row["batch"] else "individual"
@@ -460,11 +470,22 @@ def reconcile_heartbeats(output, inventory):
             continue
         counters = json.loads(line.removeprefix("service traffic through shutdown "))
         active = [name for name in ("individual", "batches") if counters[name]["puts"]]
+        if len(workloads) == 1 and next(iter(workloads))[0] in CHURN:
+            case, _ = workloads.pop()
+            stored = expected.pop(case, None)
+            if not stored or len(active) != 2 or any(
+                    counters[key]["conditional_puts"] != counters[key]["puts"] for key in active):
+                raise ValueError("Expected two conditional heartbeat histories for churn")
+            if (sum(counters[key]["puts"] for key in active) != stored["versions"]
+                    or sum(counters[key]["attempted_write_bytes"] for key in active)
+                    != stored["current_bytes"] + stored["historical_bytes"]):
+                raise ValueError(f"Unreconciled churn versions or bytes for {case}")
+            continue
         if len(active) != 1:
             raise ValueError("Expected writes to exactly one heartbeat format")
         batch = active[0] == "batches"
         matches = [key for key in expected
-                   if ("_individual_" not in key) == batch
+                   if key not in CHURN and ("_individual_" not in key) == batch
                    and workloads == ({(key, "hot"), (key, "uniform")} if key in LOAD else set())]
         if len(matches) != 1:
             raise ValueError("Missing or ambiguous heartbeat traffic sample")
@@ -481,11 +502,11 @@ def reconcile_heartbeats(output, inventory):
         raise ValueError("Incomplete heartbeat traffic samples")
 
 
-def verify_recovery(output, *, load=False):
+def verify_recovery(output, *, load=False, churn=False):
     """Require the recovery proofs in order for each serial Rust fixture.
 
-    Libtest may reorder cases. Identify a case by its own hot and uniform
-    windows and end it at withdrawal. Never pool takeovers across profiles.
+    Libtest may reorder cases. Identify a case by its own application or
+    replacement samples. Never pool takeovers across withdrawals.
     """
     roster = "verified 996 service-only publications outside the managed roster"
     takeover = "verified automatic heartbeat takeover shards=32 epoch="
@@ -500,6 +521,26 @@ def verify_recovery(output, *, load=False):
     for line in output.splitlines():
         if line.startswith(takeover) or line in (roster, suspended, repaired, survivors):
             proofs.append(line)
+        elif line.startswith("verified churn convergence "):
+            view = json.loads(line.removeprefix("verified churn convergence "))
+            if (view["owners"] != 1000 or not 0 < view["edges"] == view["expected_edges"] < 999000
+                    or not 0 < view["p99_ms"] <= view["last_ms"] or view["p99_ms"] >= 30_000):
+                raise ValueError("Incomplete or slow per-owner convergence after churn")
+            proofs.append("convergence")
+        elif line.startswith("verified service churn "):
+            trial = json.loads(line.removeprefix("verified service churn "))
+            timings = trial["timings_ms"]
+            if (trial["mode"] not in ("active", "targeted") or trial["partitions"] != 7
+                    or trial["quorum_writes"] != 20 or trial["elapsed_ms"] < 60_000
+                    or len(timings) != 10 or not all(
+                        type(at) is int and type(ready) is int and ready > 0
+                        and 0 <= at - i * 6000 < 500 and at - i * 6000 <= ready < 5000
+                        for i, (at, ready) in enumerate(timings))):
+                raise ValueError("Invalid service churn schedule or join-to-ready latency")
+            profiles.add((True, False, trial["mode"]))
+            proofs.append("churn")
+        elif line.startswith("verified 20 churn command receipts"):
+            proofs.append(line)
         elif line.startswith(samples):
             row = json.loads(line.removeprefix(samples))
             profiles.add((row["batch"], row["shared"], row["mode"]))
@@ -509,9 +550,9 @@ def verify_recovery(output, *, load=False):
                 raise ValueError("No confirmed service renewal during repair")
             proofs.append("renewed")
         elif re.fullmatch(r"verified 996 withdrawals in [0-9]+ ms, 0 services retained", line):
-            if len(profiles) != (1 if load else 0):
+            if len(profiles) != (1 if load or churn else 0):
                 raise ValueError("Mixed or missing workload profiles before withdrawal")
-            profile = profiles.pop() if load else (True, False, "targeted")
+            profile = profiles.pop() if load or churn else (True, False, "targeted")
             batch, _, mode = profile
             expected = [roster]
             if batch:
@@ -520,7 +561,13 @@ def verify_recovery(output, *, load=False):
                 expected.append(suspended)
             if load:
                 expected.extend(("hot", "uniform"))
+            if churn:
+                if mode == "active":
+                    expected.append("convergence")
+                expected.append("churn")
             expected.append(repaired)
+            if churn:
+                expected.append("verified 20 churn command receipts after both RF3 repairs")
             if mode == "targeted":
                 expected.append(survivors)
             expected.append("renewed")
@@ -528,7 +575,7 @@ def verify_recovery(output, *, load=False):
                 raise ValueError(f"Invalid recovery evidence for {profile}: expected {expected}, got {proofs}")
             complete.add(profile)
             proofs.clear()
-    if proofs or len(complete) != (len(LOAD) if load else 1):
+    if proofs or len(complete) != (len(LOAD) if load else len(CHURN) if churn else 1):
         raise ValueError("Incomplete recovery or withdrawal evidence")
 
 
@@ -564,6 +611,8 @@ def main():
                         help="only compare 1,000-owner profiles with a fresh versioned RustFS prefix")
     parser.add_argument("--hybrid-recovery", action="store_true",
                         help="verify standby takeover and RF3 repair with 1,000 suspended listeners")
+    parser.add_argument("--hybrid-churn", action="store_true",
+                        help="replace ten service boots per minute under RF3 writes, active and suspended")
     parser.add_argument("--hybrid-load", action="store_true",
                         help="eight 1,000-participant RustFS trials with active and targeted discovery")
     parser.add_argument("--load-repetitions", type=int, choices=range(1, 11),
@@ -576,6 +625,11 @@ def main():
         parser.error("--load-repetitions requires --hybrid-load")
     if args.availability_prices and not args.hybrid_load:
         parser.error("--availability-prices requires --hybrid-load")
+    if args.hybrid_churn:
+        if any((args.hybrid_load, args.hybrid_recovery, args.hybrid_rustfs, args.loopback,
+                args.quorum_loopback, args.reservations, args.extended_loopback)):
+            parser.error("churn trials run separately")
+        return verify_recovery(run_hybrid(CHURN, args.backend), churn=True)
     if args.hybrid_load or args.hybrid_recovery:
         if args.hybrid_load and args.hybrid_recovery:
             parser.error("run load and recovery trials separately")
@@ -588,7 +642,7 @@ def main():
             parser.error("--hybrid-rustfs runs separately")
         return hybrid(args.backend)
     if args.backend:
-        parser.error("--backend requires --hybrid-rustfs, --hybrid-recovery or --hybrid-load")
+        parser.error("--backend requires --hybrid-rustfs, --hybrid-recovery, --hybrid-churn or --hybrid-load")
     library = ("cellule", "--lib")
     run(("cellule-logic", "--test", "raft_fleet_topology"), PLACEMENT)
     run(("cellule-logic", "--lib"), AVAILABILITY)
