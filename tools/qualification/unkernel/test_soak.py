@@ -29,6 +29,40 @@ class Endurance(unittest.TestCase):
         self.history["last_settled_rss"] = 165 * MIB
         self.assertFalse(verify(self.report, 86400, 64)["passed"])
 
+    def test_sustained_midrun_growth_cannot_hide_behind_final_recovery(self):
+        for point in self.history["samples"][719:779]:
+            point["rss_bytes"] += 65 * MIB
+        result = verify(self.report, 86400, 64)
+        self.assertEqual(result["growth_mib"], 0)
+        self.assertEqual(result["worst_growth_mib"], 65)
+        self.assertFalse(result["passed"])
+
+    def test_short_run_excludes_warmup_and_tolerates_one_peak(self):
+        self.history.update(cycles=15, elapsed_us=15 * MINUTE, verified_roundtrips=120)
+        self.history["samples"] = self.history["samples"][:15]
+        for point in self.history["samples"][1:3]:
+            point["rss_bytes"] += 90 * MIB
+        self.history["samples"][10]["rss_bytes"] += 90 * MIB
+        self.assertTrue(verify(self.report, 900, 64)["passed"])
+        for point in self.history["samples"][7:11]:
+            point["rss_bytes"] = 164 * MIB
+        self.assertTrue(verify(self.report, 900, 64)["passed"])
+        for point in self.history["samples"][7:11]:
+            point["rss_bytes"] += 1
+        self.assertFalse(verify(self.report, 900, 64)["passed"])
+
+    def test_reject_non_integer_measurements(self):
+        for key, value in (("cycle", True), ("rss_bytes", float("nan")), ("elapsed_us", 61.5 * MINUTE)):
+            samples = self.history["samples"].copy()
+            samples[60] = {**samples[60], key: value}
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "sampling history"):
+                verify(dict(self.report, soak=dict(self.history, samples=samples)), 86400, 64)
+
+    def test_invalid_endpoint(self):
+        self.history["samples"][-1] = None
+        with self.assertRaisesRegex(ValueError, "sampling history"):
+            verify(self.report, 86400, 64)
+
     def test_reject_short_run_and_discontinuous_samples(self):
         with self.assertRaisesRegex(ValueError, "incomplete resident run"):
             verify(self.report, 86401, 64)

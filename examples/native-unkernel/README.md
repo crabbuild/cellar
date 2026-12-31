@@ -40,7 +40,7 @@ filesystem. The history command works even if you move the kernel file away.
 
 The default data directory is `examples/.cellule/native-unkernel`. To choose paths,
 use `run DATA_DIR KERNEL` and `history DATA_DIR`. Pass the same directory both times.
-The default kernel is `tools/qualification/unkernel/unkernel.wasm`.
+Use `tools/qualification/unkernel/unkernel.wasm` for one vCPU and `smp.wasm` from the same directory for 2–16.
 
 ## Fork and recover a Linux workspace
 
@@ -313,14 +313,15 @@ Linux RAM and writable files remain private to each boot.
 
 [Prepare the worker](../../crates/cellule-container/managed-sandboxes.md#try-the-cli) for [streaming and recovery](../../crates/cellule-container/workspaces.md#supervised-process-workers) with trusted jobs.
 Run `unkernel-worker /absolute/path/to/unkernel.wasm /absolute/private/cache 180 --self-test`.
-Try `--profile-test 4` or `--confined-test 2` with the [Linux launcher](../../crates/cellule-container/managed-sandboxes.md#confine-a-linux-worker).
+Switch the kernel argument to `smp.wasm` for `--profile-test 4` or `--confined-test 2` with the [Linux launcher](../../crates/cellule-container/managed-sandboxes.md#confine-a-linux-worker).
 For a 256 MiB round trip with 1 GiB of guest RAM, use `600 --transfer-test 2`.
 
 ## Benchmark Linux startup
 
-Use `Image::compile_cached_parallel(&kernel, &cache, cpus, 4)` for four temporary compiler threads.
-One vCPU selects compute. Two to sixteen select compact dispatch. Both share the corresponding
-private serial cache. Parallel compilation can raise peak memory.
+Use `Image::compile_cached_parallel(&kernel, &cache, cpus, 4)` for compute at one vCPU or compact dispatch at 2–16.
+At one vCPU, choose `compile_cached_parallel_compact_compute` for static dispatch or `compile_cached_parallel_jit` for trusted guest acceleration.
+Only kernel compilation runs in parallel. It shares the serial cache and can raise peak memory.
+
 Run the [profile benchmark](../../tools/qualification/unkernel/codegen.py) with `--scratch "$(mktemp -d)"`
 after building the release `unkernel-compare` example to compare cold and cached loads.
 
@@ -385,7 +386,7 @@ unused pages once and records
 
 For a full day in one release process, choose a settled RSS growth budget
 and a new output directory. The [soak harness](../../tools/qualification/unkernel/soak.py)
-compares the median during hour two with the last hour, including allocator retention.
+compares hour two’s median with every later rolling hour and the final hour before allocator trimming.
 
 ```sh
 python3 tools/qualification/unkernel/soak.py target/release/examples/unkernel-bench ~/Workspace/soak --max-growth-mib 64
@@ -421,30 +422,29 @@ inside the verified root. It does not invoke the image entrypoint.
 | `batch_us` | Time for all cells in one batch to respond |
 | `rss_bytes` | Whole-process resident memory around each round, including shared runtime overhead |
 
-Startup excludes the command and teardown. Every timed run checks Linux output.
-RSS includes runtime overhead and allocator retention after template invalidation.
-Samples depend on host pressure and do not establish a peak or guest RAM limit.
+Startup excludes command execution and teardown. Timed runs check Linux output. RSS samples include runtime and retained allocations after invalidation. Host pressure affects samples, which establish neither peak usage nor a guest RAM limit.
 
-Latencies use nearest-rank percentiles in microseconds. Throughput counts completed commands over timed batches.
-Compare the first batch with later requests to decide where to compile the image.
+Latencies use nearest-rank percentiles in microseconds. Throughput counts completed commands over timed batches. The [paired harness](../../tools/qualification/unkernel/compare.py) uses fresh caches and reverses process order. Ratios below one in `relative_to_wasmkernel` favor Cellule. Peak RSS and CPU include startup. Compare through save to include lazy restoration.
 
-The [paired harness](../../tools/qualification/unkernel/compare.py) uses fresh caches and reverses process order. Ratios below one in `relative_to_wasmkernel` favor Cellule.
-
-At one vCPU, `--extended` adds native transfers, parallel compilation and translation (`jit` and `jit-chained`, 256 blocks per VM). Each `jit_activity` row lists installed blocks, reused blocks and compilation nanoseconds per operation. The summary combines both passes.
+- Single-vCPU `--extended` adds native transfers, parallel compilation, static dispatch and guest translation (256 blocks per VM). Compare `fast` with `jit` for optimization and `chained` for tail calls.
+- `jit_cost` includes startup and recovery. `jit_activity` tracks installs, reuse and compilation per operation.
+- `jit_shell`, `jit_file` and `jit_gzip` split calls by compilation activity. `shell_calls_per_second` uses all calls. `sustained_shell` uses the last half of each process, including compilation stalls. Both rates use combined shell time.
 
 `repeatability` requires 20+ samples per pass, faster p50 and p95 on every workload in both orders and no increase in peak RSS, CPU or wall time.
 
 ```sh
 cargo build --release --locked -j1 -p cellule-container --features unkernel-wasmtime --example unkernel-compare
 python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellule-comparison" --rounds 20 --extended
+python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellule-comparison" --rounds 20 --matched-alpine
+python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellule-comparison" --rounds 20 --pipe-bytes 1048576
 python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellule-comparison" --rounds 20 --native-transfer-bytes 1048576
 python3 tools/qualification/unkernel/compare.py --scratch "$HOME/Workspace/cellule-comparison" --rounds 20 --shared-file-bytes 1048576
 python3 tools/qualification/unkernel/codegen.py --scratch "$HOME/Workspace/cellule-comparison" --rounds 20
 ```
 
-The [compiler comparison](../../tools/qualification/unkernel/codegen.py) restarts the host with only the kernel cache. For `cached-jit`, compare kernel preparation (`compile_us`) with guest translation (`jit.compile_ns`) and the highest per-VM compiled image charge (`jit.peak_vm_bytes`).
-
-Each round verifies a distinct 65,553-byte transfer by default. `--native-transfer-bytes` compares only native I/O and WasmKernel at 1–1,048,576 bytes on one vCPU. `file_us` measures a separate 64 KiB guest write and length check.
-
-The main comparison uses different kernels with 256 MiB and one CPU by default. Compare through save to include lazy restoration. Peak RSS and CPU time include startup.
-The separate kwshm test uses the same base kernel. Both hosts reopen, copy, check and close each time. File creation and one warmup round are outside the latency samples.
+- The [compiler comparison](../../tools/qualification/unkernel/codegen.py) restarts the host with only the kernel cache. For `cached-jit`, compare kernel preparation (`compile_us`) with guest translation (`jit.compile_ns`) and the highest per-VM compiled image charge (`jit.peak_vm_bytes`).
+- Each round verifies a distinct 65,553-byte transfer by default. `--native-transfer-bytes` compares only native I/O and WasmKernel at 1–1,048,576 bytes on one vCPU. `file_us` measures a separate 64 KiB guest write and length check.
+- The default uses different kernels. `--matched-alpine` and `--matched-alpine-jit` use the upstream kernel and set R Alpine on both hosts (one CPU, 256 MiB, guest root). Each checks the Linux release, Alpine version, UID and BusyBox digest. The latter enables four Cellule kernel compiler threads and 256 guest JIT blocks.
+- `--pipe-bytes` times `exec cat` from restore through teardown on fresh matched Alpine guests. Each host verifies changing binary echoes, empty stderr and exit status, including one warmup. Each echo measures first-to-last chunk (`stdout_span_us`) and last chunk through close (`after_stdout_us`).
+- The separate kwshm test uses the same base kernel. Both hosts reopen, copy, check and close each time. File creation and one warmup round are outside the latency samples.
+- WasmKernel's `save_admission_waits` counts waits for an exited command to leave its job table. Measured saves include up to five waits each.

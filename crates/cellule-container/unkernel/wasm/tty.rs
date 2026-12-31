@@ -217,6 +217,56 @@ pub(super) async fn output(
     Ok(result)
 }
 
+// A serialized request/reply pipe needs no background reader. Keep surplus
+// stdout in the stream when a protocol field ends partway through a frame.
+pub(super) struct Pipe {
+    stream: Stream,
+    remaining: usize,
+}
+
+impl Pipe {
+    pub(super) async fn open(client: &Client, options: &Value) -> Result<Self> {
+        let (stream, _) = launch(client, &Env::new(), options).await?;
+        Ok(Self {
+            stream,
+            remaining: 0,
+        })
+    }
+
+    pub(super) async fn send(&self, data: &[u8]) -> Result<()> {
+        write(&self.stream.writer(), data).await
+    }
+
+    pub(super) async fn append(&mut self, mut len: usize, out: &mut Vec<u8>) -> Result<()> {
+        while len > 0 {
+            if self.remaining == 0 {
+                let (kind, size) = header(&mut self.stream).await?;
+                ensure!(kind == DATA && size != 0, "guest file helper failed");
+                self.remaining = size;
+            }
+            let n = self.remaining.min(len);
+            self.stream.append(n, out).await?;
+            self.remaining -= n;
+            len -= n;
+        }
+        Ok(())
+    }
+
+    pub(super) fn at_boundary(&self) -> bool {
+        self.remaining == 0
+    }
+
+    pub(super) async fn finish(mut self) -> Result<()> {
+        self.stream.writer().finish();
+        let (kind, data) = receive(&mut self.stream).await?;
+        ensure!(
+            kind == EXIT && exit(&data)? == 0,
+            "guest file helper did not exit cleanly"
+        );
+        Ok(())
+    }
+}
+
 pub(in crate::unkernel) struct Process {
     pub pid: u32,
     pub tty: bool,
@@ -310,7 +360,11 @@ impl Process {
         self.read_frames(stderr, limit, false).await
     }
 
-    pub(super) async fn read_pipe(&self, stderr: bool, limit: usize) -> Result<Vec<u8>> {
+    pub(in crate::unkernel) async fn read_pipe(
+        &self,
+        stderr: bool,
+        limit: usize,
+    ) -> Result<Vec<u8>> {
         self.read_frames(stderr, limit, !self.tty).await
     }
 

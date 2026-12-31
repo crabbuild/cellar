@@ -661,10 +661,14 @@ async fn run_inner(
         .prepare_merge(&view, operation, &incompatible, &child)
         .is_err());
     let mut gap = parents.clone();
-    let gap_key = cell_routing_key(child.history.namespace, &CellId::new("Counter:gap-21")?);
-    gap[1].range = gap[1]
-        .range
-        .split(gap_key)
+    // Cutting the second parent at any cell inside it leaves a hole before it.
+    // Where a name hashes to depends on the routing domain, so search for one.
+    gap[1].range = (0..10_000)
+        .find_map(|n| {
+            let cell = CellId::new(format!("Counter:gap-{n}")).ok()?;
+            let key = cell_routing_key(child.history.namespace, &cell);
+            parents[1].range.split(key).ok()
+        })
         .context("gap fixture boundary")?
         .1;
     ensure!(directory

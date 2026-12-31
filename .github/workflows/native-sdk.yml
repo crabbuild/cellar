@@ -232,6 +232,15 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Verify the resident guest helper matches its AArch64 source
+        if: matrix.arch == 'x86_64'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y binutils-aarch64-linux-gnu
+          cd crates/cellule-container/unkernel/wasm
+          aarch64-linux-gnu-as session_files.S -o "$RUNNER_TEMP/helper.o"
+          aarch64-linux-gnu-objcopy -O binary -j .text "$RUNNER_TEMP/helper.o" "$RUNNER_TEMP/helper.elf"
+          cmp session_files.elf "$RUNNER_TEMP/helper.elf"
       - name: Build once and run each guest CPU count on this host
         shell: bash
         run: |
@@ -257,6 +266,7 @@ jobs:
               (.summary | keys) == ($profiles + ["wasmkernel"]) and
               (.repeatability | keys) == $profiles and
               (if $n == 1 then true else
+                .kernel_sha256 == "ffa97f46e8530b18dd949fd2c2df3ae2519d7ed8e3f4673e2ed754f82998db6c" and
                 (.runs.compact | length) == 2 and
                 all(.runs.compact[]; .profile == "compact" and .compile_us > 0 and
                     .cache_hit == false and .rewrite_hit == false) end) and
@@ -267,26 +277,26 @@ jobs:
               failed=1
               continue
             fi
-            jq '{host,cpus,relative_to_wasmkernel,
+            jq '{host,cpus,relative_to_wasmkernel,save_admission_waits:.summary.wasmkernel.save_admission_waits,
                  publications:(.summary | del(.wasmkernel) | map_values(.publications))}' "$report"
             mv "$report" "$RUNNER_TEMP/paired-$count.json"
           done
           exit "$failed"
-      - name: Restore compact Linux workspaces with fresh and cached dispatch
+      - name: Restore portable and compact SMP workspaces after dropping the child handle
         if: success() || failure()
         shell: bash
         run: |
           set -euo pipefail
           CELLULE_UNKERNEL_SMP_MATRIX=1 cargo test --release --locked -j2 -p cellule-container \
             --features unkernel-wasmtime --test unkernel -- --ignored --exact \
-            workspaces::workspace_compact_smp 2>&1 | tee "$RUNNER_TEMP/compact-workspaces.log"
-          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/compact-workspaces.log"
+            --test-threads=1 workspaces::workspace_compact_smp workspaces::workspace_smp 2>&1 | tee "$RUNNER_TEMP/smp-workspaces.log"
+          grep -F 'test result: ok. 2 passed;' "$RUNNER_TEMP/smp-workspaces.log"
       - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: paired-linux-${{ matrix.arch }}
           path: |
-            ${{ runner.temp }}/compact-workspaces.log
+            ${{ runner.temp }}/smp-workspaces.log
             ${{ runner.temp }}/paired-*.json
             ${{ runner.temp }}/partial-*.json
           if-no-files-found: error
@@ -311,22 +321,26 @@ jobs:
           python3 -m unittest tools.qualification.unkernel.test_compare
           python3 tools/qualification/unkernel/compare.py --scratch "$RUNNER_TEMP/paired-workload" --rounds 20 --extended \
             > "$RUNNER_TEMP/paired.json"
-          jq -e '["cellule","chained","compute","jit","native","optimized","parallel"] as $profiles |
+          jq -e '["cellule","chained","compact_compute","compute","fast","jit","native","optimized","parallel"] as $profiles |
             (.runs | keys) == ($profiles + ["wasmkernel"]) and
             (.relative_to_wasmkernel | keys) == $profiles and
             (.repeatability | keys) == $profiles and
             all(.repeatability[]; (.passes | length) == 2 and
               ((.latency_gaps | length) + (.faster_in_both_orders | length)) == 11) and
-            all(.summary.jit, .summary.chained;
+            all(.summary.jit, .summary.fast, .summary.chained;
+                .jit_cost.ns_per_source_byte > 0 and .jit_cost.mean_compile_seconds > 0 and
                 (.jit_activity | length) == 7 and
                 .jit_activity.shell.rebound > 0 and .jit_activity.shell.compile_ns > 0) and
-            all(.runs.jit[]; .profile == "jit" and .jit.installed > 0 and .jit.rejected == 0 and
-                .jit.rebound > 0 and .jit.binding_limit == 0 and
+            all(.runs.jit[]; .profile == "jit") and all(.runs.fast[]; .profile == "jit-fast") and
+            all(.runs.jit[], .runs.fast[]; .jit.installed > 0 and .jit.rejected == 0 and
+                .jit.compile_ns > 0 and .jit.rebound > 0 and .jit.binding_limit == 0 and
                 .jit.chained == 0 and .jit.dispatch_tables == 0) and
             all(.runs.chained[]; .profile == "jit-chained" and .jit.installed > 0 and .jit.rejected == 0 and
                 .jit.rebound > 0 and .jit.binding_limit == 0 and
                 .jit.chained > 0 and .jit.chained <= .jit.installed and .jit.dispatch_tables > 0) and
             all(.runs.native[]; .profile == "native" and .cache_hit == false) and
+            all(.runs.compact_compute[]; .profile == "compact-compute" and .compile_us > 0 and
+              .cache_hit == false and .rewrite_hit == false and (.jit == null)) and
             all(.runs.parallel[]; .profile == "parallel" and .compiler_threads == 4 and
               .compile_us > 0 and .cache_hit == false and .rewrite_hit == false) and
             all(.runs.compute[]; .profile == "compute" and .compile_us > 0 and
@@ -343,6 +357,85 @@ jobs:
         with:
           name: unkernel-paired-release
           path: ${{ runner.temp }}/paired.json
+          if-no-files-found: error
+      - name: Compare the same upstream kernel, Alpine root and guest UID in both orders
+        id: matched_alpine
+        run: |
+          set -euo pipefail
+          python3 tools/qualification/unkernel/compare.py --scratch "$RUNNER_TEMP/paired-workload" \
+            --rounds 20 --matched-alpine --partial "$RUNNER_TEMP/partial-alpine.json" \
+            > "$RUNNER_TEMP/paired-alpine.json"
+          jq -e --slurpfile base "$RUNNER_TEMP/paired.json" '
+            .cpus == 1 and .memory_mib == 256 and .transfer_bytes == 65553 and
+            .reference == $base[0].reference and .rootfs_set == $base[0].reference_set and
+            .kernel_sha256 == $base[0].kernel_sha256 and .guest_uid == 0 and
+            .rootfs_sha256 == "ec3c3a141b4b0be202b526b9217a7bc2c9cedce99a7ee0764b6913629375ab3c" and
+            .order == ["matched", "wasmkernel", "wasmkernel", "matched"] and
+            (.runs | keys) == ["matched", "wasmkernel"] and
+            (.summary | keys) == ["matched", "wasmkernel"] and
+            .binaries.matched == $base[0].binaries.native and
+            .binaries.wasmkernel == $base[0].binaries.wasmkernel and
+            ([.runs[][] | .guest] | unique | length == 1) and
+            all(.runs[]; length == 2 and all(.[]; (.guest | length) > 0 and (.samples | length) == 20)) and
+            all(.summary[]; .observations == 40 and .fork_write_save_us.p50 > 0) and
+            (.repeatability.matched.passes | length) == 2' "$RUNNER_TEMP/paired-alpine.json"
+          jq '.summary, .repeatability.matched' "$RUNNER_TEMP/paired-alpine.json"
+          python3 tools/qualification/unkernel/compare.py --scratch "$RUNNER_TEMP/paired-workload" \
+            --rounds 20 --matched-alpine-jit --partial "$RUNNER_TEMP/partial-alpine-jit.json" \
+            > "$RUNNER_TEMP/paired-alpine-jit.json"
+          jq -e --slurpfile control "$RUNNER_TEMP/paired-alpine.json" '
+            $control[0] as $base |
+            .order == ["matched-jit", "wasmkernel", "wasmkernel", "matched-jit"] and
+            .cpus == $base.cpus and .memory_mib == $base.memory_mib and
+            .transfer_bytes == $base.transfer_bytes and .reference == $base.reference and
+            .kernel_sha256 == $base.kernel_sha256 and .rootfs_sha256 == $base.rootfs_sha256 and
+            .binaries["matched-jit"] == $base.binaries.matched and .binaries.wasmkernel == $base.binaries.wasmkernel and
+            (.runs | keys) == ["matched-jit", "wasmkernel"] and
+            all(.runs[]; length == 2 and all(.[]; .guest == $base.runs.matched[0].guest and (.samples | length) == 20)) and
+            all(.runs["matched-jit"][]; .compiler_threads == 4 and .jit.installed > 0 and .jit.rejected == 0) and
+            (.repeatability["matched-jit"].passes | length) == 2' "$RUNNER_TEMP/paired-alpine-jit.json"
+          jq '.summary, .repeatability["matched-jit"]' "$RUNNER_TEMP/paired-alpine-jit.json"
+      - uses: actions/upload-artifact@v6
+        if: always() && (steps.matched_alpine.outcome == 'success' || steps.matched_alpine.outcome == 'failure')
+        with:
+          name: unkernel-paired-alpine
+          path: |
+            ${{ runner.temp }}/paired-alpine.json
+            ${{ runner.temp }}/partial-alpine.json
+            ${{ runner.temp }}/paired-alpine-jit.json
+            ${{ runner.temp }}/partial-alpine-jit.json
+          if-no-files-found: error
+      - name: Verify 1 MiB binary echoes from fresh prepared Alpine guests
+        run: |
+          set -euo pipefail
+          python3 tools/qualification/unkernel/compare.py --scratch "$RUNNER_TEMP/paired-workload" \
+            --rounds 20 --pipe-bytes 1048576 > "$RUNNER_TEMP/paired-pipe.json"
+          jq -e --slurpfile alpine "$RUNNER_TEMP/paired-alpine.json" '
+            $alpine[0] as $base |
+            .cpus == 1 and .memory_mib == 256 and .transfer_bytes == 1048576 and
+            .reference == $base.reference and .rootfs_set == $base.rootfs_set and
+            .kernel_sha256 == $base.kernel_sha256 and .rootfs_sha256 == $base.rootfs_sha256 and
+            .guest_uid == 0 and .binaries.cellule == $base.binaries.matched and
+            .binaries.wasmkernel == $base.binaries.wasmkernel and
+            .order == ["cellule", "wasmkernel", "wasmkernel", "cellule"] and
+            .metrics == ["first_stdout_us", "last_stdout_us", "echo_close_us"] and
+            .relative_to_wasmkernel.cellule.echo_close_us.p50 > 0 and
+            (.repeatability.cellule.passes | length == 2 and
+              all(.[]; .first_stdout_us.p50 > 0 and .last_stdout_us.p50 > 0 and .echo_close_us.p95 > 0)) and
+            (.runs | keys) == ["cellule", "wasmkernel"] and
+            (.summary | keys) == ["cellule", "wasmkernel"] and
+            all(.runs[]; length == 2 and all(.[];
+              .profile == "pipe" and .guest == $base.runs.matched[0].guest and
+              .transfer_bytes == 1048576 and (.samples | length) == 20 and
+              all(.samples[]; length == 3 and .[0] > 0 and .[0] <= .[1] and .[1] <= .[2]))) and
+            all(.summary[]; .observations == 40 and .first_stdout_us.p50 > 0 and
+              .stdout_span_us.p50 >= 0 and .after_stdout_us.p50 >= 0 and
+              .echo_close_us.p95 >= .last_stdout_us.p95 and .last_stdout_us.p95 >= .first_stdout_us.p95)' "$RUNNER_TEMP/paired-pipe.json"
+          jq '.summary, .relative_to_wasmkernel, .repeatability' "$RUNNER_TEMP/paired-pipe.json"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: unkernel-paired-pipe-1mib
+          path: ${{ runner.temp }}/paired-pipe.json
           if-no-files-found: error
       - name: Verify native 1 MiB transfers against the same WasmKernel build
         id: native_transfer
@@ -394,6 +487,10 @@ jobs:
           name: unkernel-paired-shared-1mib
           path: ${{ runner.temp }}/paired-shared.json
           if-no-files-found: error
+      - name: Verify bounded save admission in the pinned comparison adapter
+        run: |
+          cd "$RUNNER_TEMP/paired-workload/wk"
+          cargo +1.98.1 test --locked --release -j1 -p wasmkernel-sandbox --example cellule_reference
       - name: Resume live processes in WasmKernel and Cellule
         run: |
           set -euo pipefail
@@ -419,14 +516,16 @@ jobs:
             guest_jit_survives_budget_exhaustion_restart_and_fork \
             guest_jit_rebuilds_private_blocks_on_a_kernel_cache_hit \
             guest_jit_rebuilds_private_dispatch_after_restore \
+            fast_guest_jit_rebuilds_after_exhaustion_restart_and_fork \
             shared_tree::expanded_tree_preserves_unchanged_files_and_rolls_back_after_restart \
             wasi_reads_only_explicit_inputs_through_linux \
             workspaces::incremental::workspace_forks_under_load \
             workspaces::incremental::compute_forks_with_one_checkpoint_budget \
+            workspaces::incremental::compact_compute_forks_with_one_checkpoint_budget \
             workspaces::shared_files::shared_files_survive_fork_and_restart \
             workspaces::transfer::workspace_handoff \
             workspaces::sandbox::sandbox_sdk_end_to_end 2>&1 | tee "$RUNNER_TEMP/guest-recovery.log"
-          grep -F 'test result: ok. 10 passed;' "$RUNNER_TEMP/guest-recovery.log"
+          grep -F 'test result: ok. 12 passed;' "$RUNNER_TEMP/guest-recovery.log"
       - name: Exercise read-only inputs and disposable scratch with Rust Preview 1 commands
         shell: bash
         run: |
@@ -444,13 +543,19 @@ jobs:
             --example unkernel-wasi -- tools/qualification/unkernel/unkernel.wasm \
             --scratch "$RUNNER_TEMP/scratch.wasm" | tee "$RUNNER_TEMP/wasi-scratch.json"
           jq -e '. == {"exit":0,"stderr":"","stdout":"b25lAHR3bwo="}' "$RUNNER_TEMP/wasi-scratch.json"
-      - name: Compare portable, serial, compute, parallel and JIT compilation across restarts
+      - name: Compare portable, serial, compute, compact, parallel and JIT compilation across restarts
         run: |
           python3 tools/qualification/unkernel/codegen.py --scratch "$(mktemp -d)" > "$RUNNER_TEMP/codegen.json"
-          jq -e '[.runs[] | select(.profile == "parallel")] |
+          jq -e '[.runs[] | select(.profile == "compact-compute")] |
             map(.cache_hit) == [false,true] and map(.rewrite_hit) == [false,true] and
-            all(.[]; .compiler_threads == 4 and .compile_us > 0 and .peak_rss_bytes > 0)' "$RUNNER_TEMP/codegen.json"
-          jq -e '.runs as $runs | all(["cached-jit", "cached-jit-chained"][];
+            all(.[]; .jit == null and .compile_us > 0 and .peak_rss_bytes > 0 and
+              (.samples | length) == 20)' "$RUNNER_TEMP/codegen.json"
+          jq -e '.runs as $runs | all(["parallel", "parallel-compact-compute", "parallel-cached-jit"][];
+            . as $profile | [$runs[] | select(.profile == $profile)] |
+            map(.cache_hit) == [false,true] and map(.rewrite_hit) == [false,true] and
+            all(.[]; .compiler_threads == 4 and .compile_us > 0 and .peak_rss_bytes > 0 and
+              (.samples | length) == 20 and ((.jit != null) == ($profile == "parallel-cached-jit"))))' "$RUNNER_TEMP/codegen.json"
+          jq -e '.runs as $runs | all(["cached-jit", "cached-jit-fast", "cached-jit-chained", "parallel-cached-jit"][];
             . as $profile | [$runs[] | select(.profile == $profile)] |
             map(.cache_hit) == [false,true] and map(.rewrite_hit) == [false,true] and
             all(.[]; .jit.installed > 0 and .jit.rejected == 0 and .jit.compile_ns > 0 and
@@ -477,6 +582,8 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Test sustained memory checks
+        run: python3 -m unittest tools.qualification.unkernel.test_soak
       - name: Build the pinned release host
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
@@ -510,6 +617,8 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Test sustained memory checks
+        run: python3 -m unittest tools.qualification.unkernel.test_soak
       - name: Build the governed host and offline process worker
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
@@ -524,7 +633,7 @@ jobs:
             "$(mktemp -d)" 180 --self-test
       - name: Check isolated SMP, bidirectional streaming and the parent gateway inside Linux namespaces
         run: |
-          "target/$SOAK_PROFILE/examples/unkernel-worker" "$PWD/tools/qualification/unkernel/unkernel.wasm" \
+          "target/$SOAK_PROFILE/examples/unkernel-worker" "$PWD/tools/qualification/unkernel/smp.wasm" \
             "$(mktemp -d)" 240 --confined-test 2
       - name: Check process retirement and repeated resident-host cycles
         env:
@@ -547,15 +656,16 @@ jobs:
             .results.prepared.startup_us.n == 12 and .results.warm.provider_us.n == 120 and
             .governor.memory_bytes == 0 and .governor.guests == 0 and
             .governor.checkpoint_bytes == 0 and .governor.vcpus == 0' "$RUNNER_TEMP/soak.json"
-      - name: Compare settled memory before any final allocator trim
-        if: startsWith(inputs.mode, 'linux-release')
+      - name: Check sustained memory growth before allocator trim
         run: |
           python3 - "$RUNNER_TEMP/soak.json" "$CELLULE_UNKERNEL_SOAK_SECONDS" <<'PYTHON'
           import json
           from pathlib import Path
           import sys
           from tools.qualification.unkernel.soak import verify
-          result = verify(json.loads(Path(sys.argv[1]).read_text()), int(sys.argv[2]), 64)
+          path = Path(sys.argv[1])
+          result = verify(json.loads(path.read_text()), int(sys.argv[2]), 64)
+          path.with_name("soak-summary.json").write_text(json.dumps(result, indent=2))
           print(json.dumps(result))
           if not result["passed"]:
               raise SystemExit("Settled RSS growth exceeded 64 MiB")
@@ -564,7 +674,9 @@ jobs:
         if: always()
         with:
           name: unkernel-soak
-          path: ${{ runner.temp }}/soak.json
+          path: |
+            ${{ runner.temp }}/soak.json
+            ${{ runner.temp }}/soak-summary.json
           if-no-files-found: error
   unkernel_managed_load:
     if: inputs.mode == 'linux-managed-load' || inputs.mode == 'linux-sandbox' || inputs.mode == 'qualification' || inputs.mode == 'linux-release' || inputs.mode == 'linux-coverage'
@@ -820,13 +932,13 @@ jobs:
           set -euo pipefail
           cache="$(mktemp -d)"
           for cpus in 4 8 16; do
-            target/debug/examples/unkernel-worker "$PWD/tools/qualification/unkernel/unkernel.wasm" \
+            target/debug/examples/unkernel-worker "$PWD/tools/qualification/unkernel/smp.wasm" \
               "$cache" 240 --profile-test "$cpus"
             echo "passed supervised CPU count $cpus, live pipes, 2 MiB file, recovery and release"
           done
       - name: Stream 256 MiB across isolated processes and recover the committed file
         run: |
-          target/debug/examples/unkernel-worker "$PWD/tools/qualification/unkernel/unkernel.wasm" \
+          target/debug/examples/unkernel-worker "$PWD/tools/qualification/unkernel/smp.wasm" \
             "$(mktemp -d)" 600 --transfer-test 2
       - name: Check guest scale, stream boundaries, snapshot recovery and revocation
         shell: bash

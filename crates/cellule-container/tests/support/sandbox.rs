@@ -229,6 +229,28 @@ impl Cell for Activation {
     }
 }
 
+// A new transfer must reuse the same Linux process. The helper executable
+// has already been unlinked, and its fd is private to the guest.
+async fn file_helper_pid(live: &ManagedSession, ctx: &Context) -> Result<Vec<u8>> {
+    let script = r#"for exe in /proc/[0-9]*/exe; do
+        case "$(readlink "$exe")" in
+            /tmp/.cellule.*" (deleted)") echo "$exe";;
+        esac
+    done"#;
+    let p = live.spawn(ctx, ["sh", "-ec", script]).await?;
+    let mut out = Vec::new();
+    loop {
+        let bytes = p.stdout(ctx).await?;
+        if bytes.is_empty() {
+            break;
+        }
+        ensure!(out.len() + bytes.len() <= 128);
+        out.extend(bytes);
+    }
+    ensure!(p.wait(ctx).await? == 0);
+    Ok(out)
+}
+
 async fn session_files(provider: &Unkernel, ctx: &Context, restart: bool) -> Result<()> {
     let path = "/tmp/binary ' $(false)";
     let bytes: Vec<u8> = (0..1 << 20).map(|i| (i ^ (i >> 12)) as u8).collect();
@@ -248,22 +270,70 @@ async fn session_files(provider: &Unkernel, ctx: &Context, restart: bool) -> Res
             .is_err());
         ensure!(live.read_file(ctx, path, bytes.len() + 1).await.is_err());
         live.write_file(ctx, path, b"").await?;
+        let helper = file_helper_pid(&live, ctx).await?;
+        ensure!(
+            helper.starts_with(b"/proc/") && helper.iter().filter(|b| **b == b'\n').count() == 1,
+            "helper not found"
+        );
         ensure!(live.read_file(ctx, path, 0).await?.is_empty());
         live.write_file(ctx, path, &bytes).await?;
         ensure!(live.read_file(ctx, path, bytes.len()).await? == bytes);
+        let other = "/tmp/other\nfile";
+        let ((), read) = futures_util::future::try_join(
+            live.write_file(ctx, other, b"other"),
+            live.read_file(ctx, path, bytes.len()),
+        )
+        .await?;
+        ensure!(read == bytes && live.read_file(ctx, other, 5).await? == b"other");
+        ensure!(file_helper_pid(&live, ctx).await? == helper);
         ensure!(live.quiescent());
         ensure!(live.commit(ctx).await?.generation() == 1);
         return Ok(());
     }
     ensure!(sandbox.generation() == 1 && sandbox.stat_file(path).await?.mode == 0o600);
     let live = sandbox.session(timeout).await?;
+    ensure!(file_helper_pid(&live, ctx).await?.is_empty());
     ensure!(live.read_file(ctx, path, bytes.len()).await? == bytes);
     live.write_file(ctx, path, b"uncommitted").await?;
     ensure!(live.read_file(ctx, path, 2).await.is_err());
     ensure!(live.commit(ctx).await.is_err());
     let mut saved = provider.sandbox(ctx, "session-files").await?;
     ensure!(saved.generation() == 1 && saved.read_file(path, bytes.len()).await? == bytes);
-    let stale = saved.session(timeout).await?;
+    saved.hibernate().await?;
+    for (target, write) in [
+        ("/tmp/link", true),
+        ("/tmp/link", false),
+        ("/tmp", true),
+        ("/dev/null", false),
+    ] {
+        let live = provider
+            .sandbox(ctx, "session-files")
+            .await?
+            .session(timeout)
+            .await?;
+        let setup = live
+            .spawn(
+                ctx,
+                [
+                    "sh",
+                    "-ec",
+                    "ln -s /tmp/state /tmp/link; echo target >/tmp/state",
+                ],
+            )
+            .await?;
+        ensure!(setup.wait(ctx).await? == 0);
+        if write {
+            ensure!(live.write_file(ctx, target, b"bad").await.is_err());
+        } else {
+            ensure!(live.read_file(ctx, target, 8).await.is_err());
+        }
+        ensure!(live.commit(ctx).await.is_err());
+    }
+    let stale = provider
+        .sandbox(ctx, "session-files")
+        .await?
+        .session(timeout)
+        .await?;
     let mut owner = provider.sandbox(ctx, "session-files").await?;
     ensure!(stale.write_file(ctx, path, b"late").await.is_err());
     ensure!(owner.read_file(path, bytes.len()).await? == bytes);
@@ -333,7 +403,11 @@ pub(super) async fn invoke(provider: &Unkernel, ctx: &Context, phase: &str) -> R
             ensure!(live.fork_live(ctx, "session-child").await.is_err());
             task.close_stdin(ctx).await?;
             ensure!(task.wait(ctx).await? == 0);
+            ensure!(live.read_file(ctx, "/tmp/state", 7).await? == b"before\n");
             let child = live.fork_live(ctx, "session-child").await?;
+            ensure!(file_helper_pid(&live, ctx).await?.is_empty());
+            live.write_file(ctx, "/tmp/state", b"private").await?;
+            ensure!(live.read_file(ctx, "/tmp/state", 7).await? == b"private");
             ensure!(child.generation() == 1 && !child.resident());
             let change = live
                 .spawn(
@@ -502,6 +576,70 @@ pub(super) async fn invoke(provider: &Unkernel, ctx: &Context, phase: &str) -> R
             drop(session);
             new_owner.delete(ctx).await?;
         }
+        "sdk-duplex" => {
+            // Fill the guest's output before it reads any input. Serializing
+            // stdin with the drains would deadlock once both windows fill.
+            let mut file = provider.sandbox(ctx, "duplex").await?;
+            let input: Vec<u8> = (0..393_233).map(|n| (n % 251) as u8).collect();
+            let prefix = 256 * 1024;
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let send = async {
+                for chunk in input.chunks(65_537) {
+                    tx.send(chunk.to_vec()).await?;
+                }
+                drop(tx);
+                Ok::<_, anyhow::Error>(())
+            };
+            let job = shell(
+                "dd if=/dev/zero bs=4096 count=64 2>/dev/null; cat >&2; echo saved >/tmp/mark",
+            )
+            .stdin_stream(input.len(), rx)?
+            .max_output_bytes(prefix + input.len())
+            .timeout(Duration::from_secs(15));
+            let (out, ()) = futures_util::future::try_join(file.run(job), send).await?;
+            ensure!(out.exit_code == 0 && out.stderr == input);
+            ensure!(out.stdout.len() == prefix && out.stdout.iter().all(|b| *b == 0));
+            ensure!(file.generation() == 1);
+
+            // Cancel a blocked input producer after the guest has started.
+            // The failed attempt must not commit changes or retain a pipe.
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let job = shell("rm /tmp/mark; cat >/dev/null")
+                .stdin_stream(1, rx)?
+                .timeout(Duration::from_millis(100));
+            let error = file.run(job).await.unwrap_err();
+            ensure!(error.is::<CommandTimeout>(), "{error:#}");
+            ensure!(tx.is_closed() && file.generation() == 1);
+            ensure!(file.read_file("/tmp/mark", 6).await? == b"saved\n");
+
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            drop(rx);
+            ensure!(file.read_file_stream("/tmp/mark", 6, tx).await.is_err());
+            ensure!(file.generation() == 1);
+
+            // A new claim retires the VM even if the command already exited
+            // and only the caller's open stdin channel keeps the job pending.
+            let (input, source) = tokio::sync::mpsc::channel(1);
+            let (output, mut sink) = tokio::sync::mpsc::channel(1);
+            let job = shell("rm /tmp/mark; printf ready")
+                .stdin_stream(1, source)?
+                .stream_to(output)
+                .timeout(Duration::from_secs(5));
+            let reclaim = async {
+                ensure!(sink.recv().await == Some(OutputChunk::Stdout(b"ready".to_vec())));
+                provider.sandbox(ctx, "duplex").await
+            };
+            let (result, owner) = futures_util::future::join(file.run(job), reclaim).await;
+            let mut owner = owner?;
+            let error = result.unwrap_err();
+            let cancelled = error
+                .downcast_ref::<cellule_container::Cancelled>()
+                .context("retired guest left stdin blocked")?;
+            ensure!(!cancelled.before_dispatch());
+            ensure!(input.is_closed() && owner.generation() == 1);
+            ensure!(owner.read_file("/tmp/mark", 6).await? == b"saved\n");
+            owner.delete().await?;
+        }
         "sdk-file" => {
             let mut file = provider.sandbox(ctx, "transfer").await?;
             let path = "/tmp/binary file";
@@ -536,6 +674,28 @@ pub(super) async fn invoke(provider: &Unkernel, ctx: &Context, phase: &str) -> R
             futures_util::future::try_join(file.read_file_stream(path, length, tx), collect)
                 .await?;
             ensure!(file.generation() == 1);
+            // Buffered writes must truncate in place, reset permissions,
+            // reject non-regular targets and publish only on success.
+            let setup = file
+                .run(shell(
+                    "echo old >/tmp/item; chmod 644 /tmp/item; ln -s item /tmp/link",
+                ))
+                .await?;
+            ensure!(setup.exit_code == 0 && file.generation() == 2);
+            for bad in ["/", "/tmp", "/tmp/link", "/missing/item"] {
+                ensure!(file.write_file(bad, b"bad").await.is_err());
+                ensure!(file.generation() == 2);
+            }
+            ensure!(file.read_file("/tmp/link", 4).await.is_err());
+            ensure!(file.read_file("/tmp/item", 4).await? == b"old\n");
+            file.write_file("/tmp/item", b"").await?;
+            ensure!(file.generation() == 3 && file.stat_file("/tmp/item").await?.mode == 0o600);
+            ensure!(file.read_file("/tmp/item", 0).await?.is_empty());
+            let payload: Vec<_> = (0..65553).map(|n| (n ^ (n >> 8)) as u8).collect();
+            file.write_file("/tmp/item", payload.clone()).await?;
+            ensure!(file.generation() == 4);
+            file.hibernate().await?;
+            ensure!(file.read_file("/tmp/item", payload.len()).await? == payload);
             file.delete().await?;
         }
         "sdk-errors" => {
@@ -622,6 +782,7 @@ async fn sandbox_sdk_end_to_end() -> Result<()> {
         &[
             "sdk-stream",
             "sdk-errors",
+            "sdk-duplex",
             "sdk-file",
             "sdk-bytes",
             "sdk-live-fork",

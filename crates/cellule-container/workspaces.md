@@ -79,11 +79,10 @@ async fn report(compute: &Unkernel, ctx: &Context) -> anyhow::Result<Vec<u8>> {
 }
 ```
 
-The native [command options](unkernel/command.rs) also work with disposable
-and prepared jobs. Use `env` and `user` to set the guest environment and user.
-Stdin and input files share 1 MiB. Streamed frames keep the combined output
-budget and replace buffered output. Drain concurrently. Each pipe keeps its
-own ordering.
+Disposable and prepared jobs accept the same [command options](unkernel/command.rs),
+including `env` and `user`. Stdin and input files share 1 MiB. Streaming replaces
+buffered output and retains the combined limit. Drain both pipes concurrently.
+Each preserves its own order.
 
 Use `write_file_stream(path, length, receiver)` and `read_file_stream(path, maximum, sender)`
 with bounded Tokio channels of `Vec<u8>`. Pump the other end concurrently.
@@ -94,7 +93,8 @@ is 256 MiB, subject to guest disk capacity. Discard partial results on error.
 Wait for the final result to confirm a commit. Use buffered output with `run_once`.
 Command deadlines include pipe backpressure and exclude setup and persistence.
 
-[Interactive sessions](unkernel/workspace/session.rs) support `session.terminal_with(ctx, argv, terminal)`.
+[Managed sessions](unkernel/workspace/session.rs) serialize regular file calls on one [guest process](unkernel/wasm/session_files.S).
+Its first use needs writable, executable `/tmp` and `/proc`. It exits before fork or commit and restarts on demand.
 
 | Session API | Behavior |
 | --- | --- |
@@ -304,7 +304,7 @@ the committed checkpoint until they diverge. Each guest gets private RAM.
 | --- | --- |
 | Small write | One authenticated delta records changed and cleared 4 KiB pages against the immutable base. |
 | Large write | High churn, a delta over 1 MiB or no usable base triggers a new full checkpoint. Budget for full copies in SQLite and replicas. |
-| Recovery | Read one base and at most one delta. A resident VM can retain up to 64 MiB of sparse base pages for reuse across forks. |
+| Recovery | Verify one base and at most one delta. Reopened forks in the same cell and epoch can share up to 64 MiB of immutable base pages per resident VM. Each restore checks the stored bytes. |
 | Retention | `Config::workspace_retention(names, bytes)` caps workspace and template names together and sealed bytes per cell. Shared bases count once. Exceeding either limit rolls back publication. Remote effects may survive. Recovery and deletion remain available. |
 | Deletion | The last reference releases the stored data. Loaded templates remain valid until invalidated or dropped. |
 
@@ -324,10 +324,10 @@ The serialized format stays independent of host mappings.
 - For 2–16 vCPUs, try `Image::compile_cached_compact(&kernel, &cache, cpus)`
   with a private absolute cache path. This experimental [profile](unkernel/wasm/compact.rs)
   shares one 64 KiB dispatch page per VM across separate task Stores.
-  It excludes guest JIT blocks.
-- Compact boots set `rcutree.jiffies_till_first_fqs=0` to reduce checkpoint
-  waits after a command. Restores preserve guest settings and rebuild the
-  dispatch page from the verified kernel.
+  For one vCPU, `Image::compile_cached_compact_compute(&kernel, &cache)` uses the same dispatch and scans live pages on capture. Both exclude guest JIT blocks.
+- SMP boots set `rcutree.jiffies_till_first_fqs=0` to reduce checkpoint
+  waits after a command. Restores preserve guest settings. Compact profiles
+  rebuild the dispatch page from the verified kernel.
 - Same-account saves reuse charged pages and record explicit clears. Changing
   more than half the retained RAM triggers a full checkpoint.
 

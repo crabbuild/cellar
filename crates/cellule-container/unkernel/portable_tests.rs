@@ -18,7 +18,7 @@ fn checkpoints_interoperate_with_rustcrypto() -> Result<()> {
             memory: crate::unkernel::wasm::Memory::decode(&mut &[7; 8192][..], 8192, None)?,
             monotonic: 128,
             cid: 3,
-            max: 2048,
+            max: 32404,
         };
         let nonce = [u8::from(sparse); 12];
         let artifact = codec().seal(&snapshot, nonce)?;
@@ -46,7 +46,9 @@ fn checkpoints_interoperate_with_rustcrypto() -> Result<()> {
                 )
                 .expect("seal reference envelope"),
         );
-        assert_eq!(codec().open(reference)?.memory, snapshot.memory);
+        let restored = codec().open(reference)?;
+        assert_eq!(restored.memory, snapshot.memory);
+        assert_eq!(restored.max, snapshot.max);
     }
     Ok(())
 }

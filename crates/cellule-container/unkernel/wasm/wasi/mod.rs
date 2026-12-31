@@ -18,7 +18,6 @@ use cellule::{
     asyncrt,
     sdk::{containers::ExecOutput, Context},
 };
-use serde_json::Value;
 use std::{future::Future, time::Duration};
 
 // Linear memory plus the protocol buffers and table. The precompiled image,
@@ -123,8 +122,8 @@ impl Guest {
     pub(in crate::unkernel) async fn with_wasi(
         &self,
         program: &WasiProgram,
-        command: impl Future<Output = Result<Value>>,
-    ) -> Result<Value> {
+        command: impl Future<Output = Result<ExecOutput>>,
+    ) -> Result<ExecOutput> {
         // Linux CPU samples do not include host-side Wasm execution.
         ensure!(
             self.cpu.is_none(),
@@ -138,12 +137,12 @@ impl Guest {
             result = service => result?,
             result = &mut command => {
                 let out = result?;
-                anyhow::bail!("kwwasi exited before protocol completion (status {})",out["exit_code"]);
+                anyhow::bail!("kwwasi exited before protocol completion (status {})",out.exit_code);
             },
         };
         let output = command.await?;
         ensure!(
-            output["exit_code"].as_u64() == Some(code as u64),
+            output.exit_code == i64::from(code),
             "WASI exit status mismatch"
         );
         Ok(output)

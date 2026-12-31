@@ -25,17 +25,26 @@ use wasmtime::{
 
 pub(in crate::unkernel) const HASH: &str =
     "462be42ae29e3b0797dbb49fd55bf1a092d8b7f31c4dcd781c42038edd52d61b";
+pub(super) const SMP_HASH: &str =
+    "ffa97f46e8530b18dd949fd2c2df3ae2519d7ed8e3f4673e2ed754f82998db6c";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Profile {
     Portable,
     Serial,
     Compact,
+    CompactCompute,
     Compute,
     #[cfg(feature = "unkernel-hvf")]
     Hardware,
     #[cfg(feature = "unkernel-kvm")]
     KvmLoops,
+}
+
+impl Profile {
+    fn full_scan(self) -> bool {
+        matches!(self, Self::Compute | Self::CompactCompute)
+    }
 }
 
 /// A compile-once, shareable unkernel image. Each boot allocates private RAM.
@@ -90,7 +99,8 @@ impl Image {
     }
 
     /// Compile the pinned Linux image for 1–16 CPUs. More than one CPU uses
-    /// the SMP kernel embedded in the upstream bundle.
+    /// the pinned fence-preserving smp.wasm. Fresh SMP boots
+    /// start the first RCU quiescent-state scan without a tick delay.
     pub fn compile_with_cpus(bytes: &[u8], cpus: u32) -> Result<Self> {
         Self::load(bytes, None, cpus, Profile::Portable)
     }
@@ -148,6 +158,35 @@ impl Image {
         Self::load(bytes, Some(directory), 1, Profile::Compute)
     }
 
+    /// Experimental single-CPU compute profile with static kernel dispatch.
+    /// Avoid a function table per Linux task by sharing one immutable lookup
+    /// page within each VM. Guest block JIT is unavailable. Checkpoints scan
+    /// RAM as in [compute](Self::compile_cached_compute). Use a private cache.
+    pub fn compile_cached_compact_compute(
+        bytes: &[u8],
+        directory: &std::path::Path,
+    ) -> Result<Self> {
+        Self::load(bytes, Some(directory), 1, Profile::CompactCompute)
+    }
+
+    /// Compile [compact compute](Self::compile_cached_compact_compute) with
+    /// 2–16 temporary kernel compiler threads. Shares the serial profile's
+    /// private cache. Budget for higher peak memory during compilation.
+    pub fn compile_cached_parallel_compact_compute(
+        bytes: &[u8],
+        directory: &std::path::Path,
+        compiler_threads: usize,
+    ) -> Result<Self> {
+        let pool = CompilerPool::new(compiler_threads)?;
+        Self::load_with_pool(
+            bytes,
+            Some(directory),
+            1,
+            Profile::CompactCompute,
+            Some(pool),
+        )
+    }
+
     /// Optimize the kernel using 2–16 temporary compiler threads at host setup.
     /// One vCPU selects [compute](Self::compile_cached_compute), 2–16 select
     /// [compact dispatch](Self::compile_cached_compact). In both cases the
@@ -175,7 +214,7 @@ impl Image {
     /// The engine has no disk cache so guest code cannot populate it.
     /// A checkpoint scans RAM and never includes compiled code.
     pub fn compile_jit(bytes: &[u8], max_blocks: u32) -> Result<Self> {
-        Self::load_jit(bytes, None, max_blocks)
+        Self::load_jit(bytes, None, max_blocks, None)
     }
 
     /// Reuse a trusted kernel cache across restarts with guest JIT enabled.
@@ -187,18 +226,46 @@ impl Image {
         directory: &std::path::Path,
         max_blocks: u32,
     ) -> Result<Self> {
-        Self::load_jit(bytes, Some(directory), max_blocks)
+        Self::load_jit(bytes, Some(directory), max_blocks, None)
+    }
+
+    /// Like [cached JIT](Self::compile_cached_jit), with 2–16 temporary
+    /// compiler threads for the trusted kernel only. Budget extra peak
+    /// memory at setup. Guest block compilation stays serial and private.
+    pub fn compile_cached_parallel_jit(
+        bytes: &[u8],
+        directory: &std::path::Path,
+        max_blocks: u32,
+        compiler_threads: usize,
+    ) -> Result<Self> {
+        let pool = CompilerPool::new(compiler_threads)?;
+        Self::load_jit(bytes, Some(directory), max_blocks, Some(pool))
     }
 
     fn load_jit(
         bytes: &[u8],
         directory: Option<&std::path::Path>,
         max_blocks: u32,
+        pool: Option<CompilerPool>,
     ) -> Result<Self> {
-        let settings = jit::Settings::new(max_blocks)?;
-        let mut image = Self::load(bytes, directory, 1, Profile::Compute)?;
+        let mut settings = jit::Settings::new(max_blocks)?;
+        let mut image = Self::load_with_pool(bytes, directory, 1, Profile::Compute, pool)?;
+        settings.configure_compiler(&image.engine, false)?;
         image.jit = Some(Arc::new(settings));
         Ok(image)
+    }
+
+    /// Prefer lower compilation latency for short-lived guest JIT blocks.
+    /// Disables optional Cranelift optimizations for those blocks only. Hot
+    /// loops may run more slowly. The kernel keeps its optimized compiler
+    /// and cache. Select at setup on a single-CPU JIT image only.
+    pub fn with_fast_jit_compilation(mut self) -> Result<Self> {
+        self.jit
+            .as_mut()
+            .and_then(Arc::get_mut)
+            .context("fast compilation requires an unused guest JIT image")?
+            .configure_compiler(&self.engine, true)?;
+        Ok(self)
     }
 
     /// Allow experimental tail calls between guest JIT blocks. Each Linux
@@ -378,14 +445,23 @@ impl Image {
     ) -> Result<Self> {
         let hardware = !matches!(
             profile,
-            Profile::Portable | Profile::Serial | Profile::Compact | Profile::Compute
+            Profile::Portable
+                | Profile::Serial
+                | Profile::Compact
+                | Profile::Compute
+                | Profile::CompactCompute
         );
 
-        const SET_R: &str = "ffa97f46e8530b18dd949fd2c2df3ae2519d7ed8e3f4673e2ed754f82998db6c";
-        let expected = if hardware { SET_R } else { HASH };
+        // The older bundled SMP patch lost its atomic fences during lowering.
+        // Never admit that code or restore its checkpoints on another kernel.
+        let (name, expected) = if hardware || cpus > 1 {
+            ("smp.wasm", SMP_HASH)
+        } else {
+            ("unkernel.wasm", HASH)
+        };
         ensure!(
             hex::encode(Sha256::digest(bytes)) == expected,
-            "expected the pinned unkernel.wasm ({expected})"
+            "expected the pinned {name} ({expected})"
         );
         ensure!(!hardware || cpus == 1, "invalid hardware CPU profile");
         #[cfg(feature = "unkernel-hvf")]
@@ -396,7 +472,7 @@ impl Image {
         }
         // Limit full scans to the single-CPU profile. Tracked SMP guests
         // always use exact marks to avoid overlapping multi-byte writes.
-        let compute = profile == Profile::Compute;
+        let compute = profile.full_scan();
         ensure!(!compute || cpus == 1, "compute requires one virtual CPU");
         let paired_flags = profile == Profile::Serial && cpus == 1;
         let shared_init = cpus > 1 || hardware;
@@ -407,7 +483,7 @@ impl Image {
             .wasm_multi_memory(true)
             .wasm_threads(true)
             .epoch_interruption(true);
-        let compact = profile == Profile::Compact;
+        let compact = matches!(profile, Profile::Compact | Profile::CompactCompute);
         if compact || compute {
             config.wasm_tail_call(true);
         }
@@ -436,7 +512,7 @@ impl Image {
             let subtree = match profile {
                 Profile::Portable => "wasmtime",
                 Profile::Serial => "wasmtime-serial",
-                Profile::Compact => "wasmtime-compact",
+                Profile::Compact | Profile::CompactCompute => "wasmtime-compact",
                 Profile::Compute => "wasmtime-compute",
                 #[cfg(feature = "unkernel-hvf")]
                 Profile::Hardware => "wasmtime-hvf",
@@ -480,7 +556,7 @@ impl Image {
                 } else {
                     Some(Marks::Exact)
                 };
-                let module = Self::rewrite(bytes, cpus, marks)?;
+                let module = Self::rewrite(bytes, cpus, marks, compact)?;
                 if compact {
                     super::compact::rewrite(&module)?
                 } else {
@@ -512,8 +588,7 @@ impl Image {
             let _ = super::cache::save(&path, &wasm);
         }
         // Avoid keeping the rewrite, initramfs, disk template and initial
-        // RAM resident together at the compiler's peak. The SMP patch only
-        // changes code. Device assets come from the same pinned input.
+        // RAM resident together at the compiler's peak.
         drop(wasm);
         let mut initrd = None;
         let mut template = None;
@@ -576,17 +651,18 @@ impl Image {
         })
     }
 
-    // A cached rewrite already includes the SMP relocations. Only derive
-    // the secondary kernel and allocate encoding buffers on a miss.
-    fn rewrite(bytes: &[u8], cpus: u32, marks: Option<super::dirty::Marks>) -> Result<Vec<u8>> {
+    fn rewrite(
+        bytes: &[u8],
+        cpus: u32,
+        marks: Option<super::dirty::Marks>,
+        compact: bool,
+    ) -> Result<Vec<u8>> {
         let shared_init = cpus > 1 || marks.is_none();
-        let smp = (cpus > 1)
-            .then(|| super::bundle::derive(bytes))
-            .transpose()?;
-        let bytes = smp.as_deref().unwrap_or(bytes);
         use super::rewrite::{Bodies, Module as Rewrite};
         let mut module = Rewrite::new();
-        let stubs = (marks == Some(super::dirty::Marks::FullScan))
+        // Guest translation stubs update an indirect table. The static
+        // dispatch rewrite removes that table and checks it is never changed.
+        let stubs = (!compact && marks == Some(super::dirty::Marks::FullScan))
             .then(|| super::jit_stubs::Plan::read(bytes))
             .transpose()?;
         let mut exports = ExportSection::new();
@@ -777,10 +853,11 @@ impl Image {
         ensure!(meter.sample(), "CPU budget exhausted");
         let memory = SharedMemory::new(&self.engine, MemoryType::shared(mib * 16, mib * 16)?)?;
         let mut host = Host::new(bus, stop.clone(), self.initrd.clone());
+        host.smp = self.cpus > 1;
         if let Some(ranks) = &self.ranks {
             host.ranks = Some(ranks.allocate(&self.engine)?);
         }
-        if self.profile == Profile::Compute {
+        if self.profile.full_scan() {
             host.tracker = super::memory::Tracker::compute();
         } else {
             // Reserve one sentinel byte for a paired mark on the final page.

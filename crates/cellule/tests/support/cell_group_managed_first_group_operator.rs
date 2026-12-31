@@ -126,12 +126,11 @@ async fn managed_first_group_cli_admin_and_cold_quorum() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_nodes_refuse_requalification_and_name_open_maintenance() -> Result<()> {
     use cellule::fleet::management::{
-        RaftFleetBegin, RaftFleetBirthResolution, RaftFleetControl, RaftFleetFailure,
-        RaftFleetFailureCode, RaftFleetMaintenanceAction, RaftFleetMaintenancePhase,
-        RaftFleetMaintenancePrepare, RaftFleetNodeCapacity, RaftFleetNodeDescriptor,
-        RaftFleetNodeOperation, RaftFleetOutcome, RaftFleetRegisterNode,
+        RaftFleetBirthResolution, RaftFleetControl, RaftFleetFailure, RaftFleetFailureCode,
+        RaftFleetMaintenanceAction, RaftFleetMaintenancePhase, RaftFleetMaintenancePrepare,
+        RaftFleetNodeCapacity, RaftFleetNodeDescriptor, RaftFleetNodeOperation, RaftFleetOutcome,
+        RaftFleetRegisterNode,
     };
-    use cellule::raft::hosting::FleetTopologyPolicy;
     let first = Fixture::with_class(false, counter_class()?).await?;
     let cluster = Box::pin(ManagedCluster::start_with_applications(
         first,
@@ -274,35 +273,36 @@ async fn managed_nodes_refuse_requalification_and_name_open_maintenance() -> Res
                 && open.phase == RaftFleetMaintenancePhase::Requested,
             "{open:?}"
         );
-        // A topology operation cannot start over the open maintenance, and the
-        // refusal names the operation that holds the slot.
-        let status = control.status(TIMEOUT).await?;
-        let mut keep = before
+        // A second maintenance cannot start over the open one, and the refusal
+        // names the operation to finish first. A maintenance that is only
+        // requested holds no disruption slot, so a topology operation is not
+        // refused here. The park test covers a slot that is held.
+        let (other, other_process) = before
             .nodes
             .iter()
-            .map(|node| node.node.clone())
-            .collect::<Vec<_>>();
-        keep.push(hex::encode([224; 16]));
+            .filter(|candidate| candidate.node != node)
+            .find_map(|candidate| Some((candidate.node.clone(), candidate.process.clone()?)))
+            .context("a second booted node")?;
         let blocked = control
-            .begin(
+            .prepare_node_maintenance(
                 "operator",
-                RaftFleetBegin {
-                    catalog_id: status.catalog_id,
-                    operation_id: hex::encode([223; 16]),
-                    expected_revision: status.observed_revision,
-                    keep,
-                    policy: FleetTopologyPolicy {
-                        revision: 1,
-                        distinct_zones: false,
-                        distinct_regions: false,
-                        max_work: 1_000,
+                &other,
+                RaftFleetMaintenancePrepare {
+                    operation: RaftFleetNodeOperation {
+                        catalog_id: before.catalog_id.clone(),
+                        operation_id: hex::encode([223; 16]),
+                        request_id: hex::encode([224; 16]),
+                        expected_revision: after.observed_revision,
                     },
+                    expected_process: other_process,
+                    grace_seconds: 30,
+                    birth_resolution: RaftFleetBirthResolution::Finish,
                 },
                 TIMEOUT,
             )
             .await
             .err()
-            .context("a topology operation began over a maintenance")?;
+            .context("a second maintenance began over an open one")?;
         ensure!(
             blocked.code == RaftFleetFailureCode::Blocked && blocked.message.contains(&operation),
             "{blocked:?}"

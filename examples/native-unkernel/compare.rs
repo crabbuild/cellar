@@ -10,7 +10,7 @@ use anyhow::{ensure, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cellule::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
 use cellule_container::{
-    unkernel::{CheckpointPublication, Config, Image, Job, Unkernel},
+    unkernel::{CheckpointPublication, Config, Image, Job, OutputChunk, Unkernel},
     Adapter, Limits, Operation, Ownership,
 };
 use host::{Host, CLASS};
@@ -19,7 +19,7 @@ use std::{
     collections::BTreeMap,
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const WORKLOADS: [&str; 3] = ["head -c 65536 /dev/zero >/tmp/bench && [ \"$(wc -c </tmp/bench)\" -eq 65536 ] && echo ok", "sha256sum /tmp/bench | grep -q ^de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc31 && echo ok", "gzip -c /tmp/bench >/tmp/bench.gz && gzip -dc /tmp/bench.gz >/tmp/unpacked && cmp /tmp/bench /tmp/unpacked && echo ok"];
@@ -30,8 +30,28 @@ struct Comparison {
     adapter: Adapter,
     rounds: usize,
     mode: TransferMode,
+    matched: bool,
     transfer_bytes: usize,
-    progress: Arc<Mutex<(usize, &'static str)>>,
+    progress: Arc<Mutex<Progress>>,
+}
+
+// Every round shares one handler deadline. Record the latest transition
+// outside the sampled operations, without capturing any command or payload.
+#[derive(Clone, Copy)]
+struct Progress {
+    round: usize,
+    phase: &'static str,
+    since: Instant,
+}
+
+impl Progress {
+    fn enter(&mut self, round: usize, phase: &'static str) {
+        *self = Self {
+            round,
+            phase,
+            since: cellule::asyncrt::instant(),
+        };
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -39,13 +59,74 @@ enum TransferMode {
     Adapter,
     Native,
     Shared,
+    Pipe,
 }
 
 impl Comparison {
+    // Measure from a fresh prepared guest to first output and through
+    // teardown. Verify a different binary payload every round, including
+    // one untimed warmup. Keep this separate from filesystem operations.
+    async fn pipes(&self, ctx: &Context, mut report: serde_json::Value) -> Result<Output> {
+        self.progress.lock().unwrap().enter(0, "prepare pipe guest");
+        let template = self.runtime.prepare(ctx, Job::new(["true"])).await?;
+        let mut samples = Vec::new();
+        for round in 0..=self.rounds {
+            self.progress.lock().unwrap().enter(round, "echo and close");
+            let expected = payload(self.transfer_bytes, round);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            let job = Job::new(["/bin/sh", "-c", "exec cat"])
+                .stdin(expected.clone())
+                .max_output_bytes(expected.len())
+                .stream_to(tx);
+            let mut received = Vec::with_capacity(expected.len());
+            let start = cellule::asyncrt::instant();
+            let drain = async {
+                let mut first = None;
+                let mut last = None;
+                while let Some(chunk) = rx.recv().await {
+                    let OutputChunk::Stdout(bytes) = chunk else {
+                        anyhow::bail!("unexpected stderr from cat");
+                    };
+                    ensure!(!bytes.is_empty() && bytes.len() <= expected.len() - received.len());
+                    if received.is_empty() || bytes.len() == expected.len() - received.len() {
+                        let elapsed = start.elapsed().as_micros();
+                        first.get_or_insert(elapsed);
+                        if bytes.len() == expected.len() - received.len() {
+                            last = Some(elapsed);
+                        }
+                    }
+                    received.extend_from_slice(&bytes);
+                }
+                Ok::<_, anyhow::Error>((
+                    first.context("missing pipe output")?,
+                    last.context("incomplete pipe output")?,
+                ))
+            };
+            let (exit, (first, last)) = futures_util::future::try_join(
+                self.runtime.run_prepared(ctx, &template, job),
+                drain,
+            )
+            .await?;
+            let total = start.elapsed().as_micros();
+            ensure!(exit.exit_code == 0 && exit.stdout.is_empty() && exit.stderr.is_empty());
+            ensure!(received == expected, "pipe content mismatch");
+            ensure!(
+                self.runtime.active_guests() == 0,
+                "pipe guest still running"
+            );
+            if round != 0 {
+                samples.push([first, last, total]);
+            }
+        }
+        report["samples"] = json!(samples);
+        Ok(Output::Http(Response::from_json(&report)?.into_http(ctx)?))
+    }
+
     // Dedicated device measurement. Each call includes opening the name,
     // checking the mapping and releasing the kernel's export. Neither
     // creating the file nor the first verified round contributes samples.
     async fn shared_files(&self, ctx: &Context) -> Result<Output> {
+        self.progress.lock().unwrap().enter(0, "create shared file");
         let live = self
             .runtime
             .sandbox(ctx, "transfer")
@@ -57,12 +138,12 @@ impl Comparison {
         let mut samples = Vec::new();
         for round in 0..=self.rounds {
             let bytes = payload(self.transfer_bytes, round);
-            *self.progress.lock().unwrap() = (round, "shared write");
+            self.progress.lock().unwrap().enter(round, "shared write");
             let start = cellule::asyncrt::instant();
             live.write_shared_file_at(ctx, "transfer", 0, &bytes)
                 .await?;
             let upload = start.elapsed().as_micros();
-            *self.progress.lock().unwrap() = (round, "shared read");
+            self.progress.lock().unwrap().enter(round, "shared read");
             let start = cellule::asyncrt::instant();
             let copy = live
                 .read_shared_file_at(ctx, "transfer", 0, bytes.len())
@@ -73,6 +154,10 @@ impl Comparison {
                 samples.push([upload, download]);
             }
         }
+        self.progress
+            .lock()
+            .unwrap()
+            .enter(0, "close shared session");
         live.abort().await?;
         ensure!(
             self.runtime.active_guests() == 0,
@@ -128,7 +213,7 @@ impl Cell for Comparison {
             // The host may cancel this future at the handler deadline.
             // Record only static labels, outside each timed operation.
             let progress = |round, operation: &'static str| {
-                *self.progress.lock().unwrap() = (round, operation);
+                self.progress.lock().unwrap().enter(round, operation);
             };
             progress(0, "start");
             let session = self.adapter.session();
@@ -137,6 +222,30 @@ impl Cell for Comparison {
             };
             let call = async |op, input| session.execute(&ctx, op, input, &limits).await;
             call(Operation::Start, json!({"options":{}})).await?;
+            let mut report = json!({});
+            if self.matched {
+                progress(0, "verify Alpine guest");
+                let probe =
+                    "uname -r && cat /etc/alpine-release && id -u && sha256sum /bin/busybox";
+                let result = call(
+                    Operation::ExecOutput,
+                    json!({
+                        "options":{"cmd":["sh","-ec",probe]}, "max_bytes":512
+                    }),
+                )
+                .await?;
+                ensure!(
+                    result["exit_code"] == 0 && result["stderr"] == "",
+                    "Alpine probe failed: {result}"
+                );
+                report["guest"] = json!(String::from_utf8(
+                    STANDARD.decode(result["stdout"].as_str().context("missing Alpine probe")?)?
+                )?);
+            }
+            if self.mode == TransferMode::Pipe {
+                call(Operation::Destroy, json!({})).await?;
+                return Box::pin(self.pipes(&ctx, report)).await;
+            }
             let command = json!({"options":{"cmd":["uname","-s"]},"max_bytes":64});
             let arithmetic = json!({
                 "options":{"cmd":["sh","-ec","i=0; while [ $i -lt 1000 ]; do i=$((i+1)); done; echo $i"]},
@@ -149,28 +258,29 @@ impl Cell for Comparison {
             // later workspace boots contribute only to the process totals.
             let mut activity = BTreeMap::<&'static str, Vec<[u64; 3]>>::new();
             let mut previous = self.image.guest_jit_stats();
-            let mut record = |name| {
-                if let (Some(before), Some(after)) = (previous, self.image.guest_jit_stats()) {
+            let mut record = |name: Option<&'static str>| {
+                let current = self.image.guest_jit_stats();
+                if let (Some(name), Some(before), Some(after)) = (name, previous, current) {
                     activity.entry(name).or_default().push([
                         after.installed - before.installed,
                         after.rebound - before.rebound,
                         after.compile_ns - before.compile_ns,
                     ]);
-                    previous = Some(after);
                 }
+                previous = current;
             };
             for round in 1..=self.rounds {
                 progress(round, "warm uname");
                 let start = cellule::asyncrt::instant();
                 let result = call(Operation::ExecOutput, command.clone()).await?;
                 let uname = start.elapsed().as_micros();
-                record("uname");
+                record(Some("uname"));
                 ensure!(result == json!({"stdout":"TGludXgK","stderr":"","exit_code":0}));
                 progress(round, "shell loop");
                 let start = cellule::asyncrt::instant();
                 let result = call(Operation::ExecOutput, arithmetic.clone()).await?;
                 let shell = start.elapsed().as_micros();
-                record("shell");
+                record(Some("shell"));
                 ensure!(result == json!({"stdout":"MTAwMAo=","stderr":"","exit_code":0}));
                 let mut times = [0; 3];
                 for ((time, script), name) in times
@@ -183,7 +293,7 @@ impl Cell for Comparison {
                     let start = cellule::asyncrt::instant();
                     let out = call(Operation::ExecOutput, command).await?;
                     *time = start.elapsed().as_micros();
-                    record(name);
+                    record(Some(name));
                     ensure!(
                         out == json!({"stdout":"b2sK","stderr":"","exit_code":0}),
                         "failed {script}: {out}"
@@ -202,7 +312,7 @@ impl Cell for Comparison {
                     json!({"path":"/tmp/transfer","mode":384,"data":STANDARD.encode(&payload)});
                 let result = call(Operation::WriteFile, input).await?;
                 let upload = start.elapsed().as_micros();
-                record("upload");
+                record(Some("upload"));
                 ensure!(result.is_null(), "unexpected upload response");
                 progress(round, "download");
                 let start = cellule::asyncrt::instant();
@@ -210,7 +320,7 @@ impl Cell for Comparison {
                 let result = call(Operation::ReadFile, input).await?;
                 let data = STANDARD.decode(result.as_str().context("missing downloaded file")?)?;
                 let download = start.elapsed().as_micros();
-                record("download");
+                record(Some("download"));
                 ensure!(data == payload, "binary transfer mismatch");
                 transfers.push((upload, download));
             }
@@ -219,25 +329,31 @@ impl Cell for Comparison {
             if self.mode == TransferMode::Native {
                 // Use a private session only for the byte API. Keep one VM
                 // resident at a time. The extra boot counts in process totals.
+                progress(0, "start native transfer session");
                 let live = self
                     .runtime
                     .sandbox(&ctx, "transfer")
                     .await?
                     .session(Duration::from_secs(10))
                     .await?;
+                // Exclude the second boot from the first upload's counters.
+                record(None);
                 for round in 1..=self.rounds {
                     let payload = payload(self.transfer_bytes, round);
                     progress(round, "native upload");
                     let start = cellule::asyncrt::instant();
                     live.write_file(&ctx, "/tmp/transfer", &payload).await?;
                     let upload = start.elapsed().as_micros();
+                    record(Some("upload"));
                     progress(round, "native download");
                     let start = cellule::asyncrt::instant();
                     let data = live.read_file(&ctx, "/tmp/transfer", payload.len()).await?;
                     let download = start.elapsed().as_micros();
+                    record(Some("download"));
                     ensure!(data == payload, "native transfer mismatch");
                     transfers.push((upload, download));
                 }
+                progress(0, "close native transfer session");
                 live.abort().await?;
             }
             ensure!(transfers.len() == warm.len());
@@ -313,7 +429,9 @@ impl Cell for Comparison {
             ensure!(
                 self.runtime.active_guests() == 0 && self.runtime.retained_template_bytes() == 0
             );
-            let mut report = json!({"samples":samples, "publications":publications});
+            progress(0, "serialize results");
+            report["samples"] = json!(samples);
+            report["publications"] = json!(publications);
             if !activity.is_empty() {
                 report["jit_activity"] = json!(activity);
             }
@@ -325,12 +443,18 @@ impl Cell for Comparison {
 #[allow(clippy::disallowed_methods)] // CLI setup before starting the host.
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let kernel = std::fs::read(args.next().context("kernel")?)?;
+    let input = PathBuf::from(args.next().context("kernel")?);
     let directory = PathBuf::from(args.next().context("scratch")?);
     let rounds: usize = args.next().context("rounds")?.parse()?;
     let cpus = args.next().context("cpus")?.parse()?;
     ensure!((1..=100).contains(&rounds));
     let profile = args.next();
+    let matched = matches!(profile.as_deref(), Some("matched" | "matched-jit" | "pipe"));
+    let kernel = std::fs::read(if matched {
+        input.join("smp.wasm")
+    } else {
+        input.clone()
+    })?;
     let cache = match &profile {
         None => directory.join("cache"),
         Some(_) => PathBuf::from(args.next().context("private compiler cache")?),
@@ -338,8 +462,8 @@ fn main() -> Result<()> {
     let transfer_bytes = match args.next() {
         Some(value) => {
             ensure!(
-                matches!(profile.as_deref(), Some("native" | "kwshm")),
-                "native or shared transfers only"
+                matches!(profile.as_deref(), Some("native" | "kwshm" | "pipe")),
+                "native, shared or pipe transfers only"
             );
             value.parse::<usize>()?
         }
@@ -357,30 +481,58 @@ fn main() -> Result<()> {
         Some("kwshm") if cpus == 1 => {
             Image::compile_cached(&kernel, &cache)?.with_shared_files()?
         }
-        Some("compute" | "native") if cpus == 1 => Image::compile_cached_compute(&kernel, &cache)?,
+        Some("compute" | "native" | "matched" | "pipe") if cpus == 1 => {
+            Image::compile_cached_compute(&kernel, &cache)?
+        }
         Some("jit") if cpus == 1 => Image::compile_jit(&kernel, 256)?,
+        Some("jit-fast") if cpus == 1 => {
+            Image::compile_jit(&kernel, 256)?.with_fast_jit_compilation()?
+        }
         Some("jit-chained") if cpus == 1 => {
             Image::compile_jit(&kernel, 256)?.with_jit_chaining()?
         }
         Some("cached-jit") if cpus == 1 => Image::compile_cached_jit(&kernel, &cache, 256)?,
+        Some("cached-jit-fast") if cpus == 1 => {
+            Image::compile_cached_jit(&kernel, &cache, 256)?.with_fast_jit_compilation()?
+        }
         Some("cached-jit-chained") if cpus == 1 => {
             Image::compile_cached_jit(&kernel, &cache, 256)?.with_jit_chaining()?
         }
         Some("serial") => Image::compile_cached_serial(&kernel, &cache, cpus)?,
+        Some("parallel-compact-compute") if cpus == 1 => {
+            Image::compile_cached_parallel_compact_compute(&kernel, &cache, COMPILER_THREADS)?
+        }
+        Some("parallel-cached-jit" | "matched-jit") if cpus == 1 => {
+            Image::compile_cached_parallel_jit(&kernel, &cache, 256, COMPILER_THREADS)?
+        }
         Some("parallel") => {
             Image::compile_cached_parallel(&kernel, &cache, cpus, COMPILER_THREADS)?
         }
         Some("compact") => Image::compile_cached_compact(&kernel, &cache, cpus)?,
+        Some("compact-compute") if cpus == 1 => {
+            Image::compile_cached_compact_compute(&kernel, &cache)?
+        }
         None | Some("portable") => Image::compile_cached_with_cpus(&kernel, &cache, cpus)?,
         _ => anyhow::bail!("unknown compiler profile"),
     };
     let compile_us = start.elapsed().as_micros();
     drop(kernel);
+    let image = if matched {
+        // Use set R's Alpine image with the pinned upstream kernel. Keep
+        // the ordinary runtime's distro and kernel checks unchanged.
+        image.with_rootfs(
+            std::fs::read(input.join("alpine.erofs"))?,
+            "ec3c3a141b4b0be202b526b9217a7bc2c9cedce99a7ee0764b6913629375ab3c",
+        )?
+    } else {
+        image
+    };
     let cache_hit = image.cache_hit();
     let rewrite_hit = image.rewrite_cache_hit();
     let image = Arc::new(image);
     let mode = match profile.as_deref() {
-        Some("native") => TransferMode::Native,
+        Some("native" | "matched" | "matched-jit") => TransferMode::Native,
+        Some("pipe") => TransferMode::Pipe,
         Some("kwshm") => TransferMode::Shared,
         _ => TransferMode::Adapter,
     };
@@ -388,7 +540,11 @@ fn main() -> Result<()> {
         .limits(2, 256, Duration::from_secs(300))?
         .checkpoint_key([42; 32]);
     let runtime = Arc::new(Unkernel::new(config));
-    let progress = Arc::new(Mutex::new((0, "start host")));
+    let progress = Arc::new(Mutex::new(Progress {
+        round: 0,
+        phase: "start handler",
+        since: Instant::now(),
+    }));
     let result = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -403,25 +559,34 @@ fn main() -> Result<()> {
                     adapter: Adapter::new(runtime.clone()),
                     rounds,
                     mode,
+                    matched,
                     transfer_bytes,
                     progress: current.clone(),
                 })
             })
             .await?;
+            let started = Instant::now();
+            progress.lock().unwrap().since = started;
             let result = host.call("compare", "POST", Default::default()).await;
-            let last = *progress.lock().unwrap();
+            let finished = Instant::now();
+            let result = result.with_context(|| {
+                let Progress { round, phase, since } = *progress.lock().unwrap();
+                let phase_ms = finished.saturating_duration_since(since).as_millis();
+                let call_ms = finished.duration_since(started).as_millis();
+                format!("comparison failed at {phase} (round {round}/{rounds}, {cpus} vCPUs, {phase_ms} ms in phase, {call_ms} ms in call)")
+            });
             host.shutdown().await?;
-            result.with_context(|| {
-                let (round, phase) = last;
-                format!("comparison failed at {phase} (round {round}/{rounds}, {cpus} vCPUs)")
-            })
+            result
         })?;
     let result = if let Some(profile) = profile {
         let mut report = result;
         report["profile"] = json!(profile);
         report["transfer_bytes"] = json!(transfer_bytes);
         report["compile_us"] = json!(compile_us);
-        if profile == "parallel" {
+        if matches!(
+            profile.as_str(),
+            "parallel" | "parallel-compact-compute" | "parallel-cached-jit" | "matched-jit"
+        ) {
             report["compiler_threads"] = json!(COMPILER_THREADS);
         }
         report["cache_hit"] = json!(cache_hit);

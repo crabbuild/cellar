@@ -215,7 +215,7 @@ pub async fn exercise_refusals(cluster: &ManagedCluster) -> Result<()> {
         },
     };
     let mut stranger = nodes.clone();
-    stranger[3] = hex::encode([238; 32]);
+    stranger[3] = hex::encode([238; 16]);
     refused(
         control.begin("fixture", begin(stranger), TIMEOUT).await,
         "keep set",

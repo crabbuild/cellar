@@ -2,7 +2,7 @@
 
 use super::{Claim, Job, Unkernel, Workspace};
 use crate::{
-    unkernel::{job::LIMITS, IsolatedWorker},
+    unkernel::{job::LIMITS, wasm::files, IsolatedWorker},
     Operation,
 };
 use anyhow::{ensure, Context as _, Result};
@@ -97,9 +97,10 @@ impl<'a> Sandbox<'a> {
         path: &str,
         bytes: Vec<u8>,
     ) -> Result<()> {
-        let result = self
-            .run_on(worker, Job::new(["/bin/sh", "-c", ":"]).file(path, bytes))
-            .await?;
+        // Run the writer itself as the transaction's command. A failed
+        // command cannot publish, and a successful one needs no second exec.
+        let job = self.writer(path)?.stdin(bytes);
+        let result = self.run_on(worker, job).await?;
         ensure!(result.exit_code == 0, "sandbox write failed");
         Ok(())
     }
@@ -135,11 +136,7 @@ impl<'a> Sandbox<'a> {
         length: usize,
         source: mpsc::Receiver<Vec<u8>>,
     ) -> Result<()> {
-        FilePath::new(path)?;
-        ensure!(path != "/", "invalid destination");
-        let script = r#"test ! -L "$1"; if test -e "$1"; then test -f "$1"; fi; umask 077; cat > "$1"; chmod 600 "$1""#;
-        let job =
-            Job::new(["/bin/sh", "-ec", script, "file", path]).stdin_stream(length, source)?;
+        let job = self.writer(path)?.stdin_stream(length, source)?;
         let result = self.run_on(worker, job).await?;
         ensure!(result.exit_code == 0, "sandbox upload failed");
         Ok(())
@@ -154,15 +151,15 @@ impl<'a> Sandbox<'a> {
         sink: mpsc::Sender<Vec<u8>>,
     ) -> Result<()> {
         FilePath::new(path)?;
-        let mut job = Self::download(path);
+        let mut job = self.download(path)?;
         job.io.download(max_bytes, sink)?;
         let input = job.prepare()?;
         let result = self
-            .inspect_inner(async move |session, _, context| {
-                Box::pin(job.io.execute(session, context, input)).await
+            .inspect_inner(async move |session, guest, context| {
+                Box::pin(job.io.execute(session, context, guest, input)).await
             })
             .await?;
-        ensure!(result["exit_code"] == 0, "sandbox download failed");
+        ensure!(result.exit_code == 0, "sandbox download failed");
         Ok(())
     }
 
@@ -176,7 +173,7 @@ impl<'a> Sandbox<'a> {
         sink: mpsc::Sender<Vec<u8>>,
     ) -> Result<()> {
         FilePath::new(path)?;
-        let mut job = Self::download(path);
+        let mut job = self.download(path)?;
         job.io.download(max_bytes, sink)?;
         let result = self
             .workspace
@@ -186,9 +183,31 @@ impl<'a> Sandbox<'a> {
         Ok(())
     }
 
-    fn download(path: &str) -> Job {
-        let script = r#"test -f "$1"; test ! -L "$1"; cat "$1""#;
-        Job::new(["/bin/sh", "-ec", script, "file", path])
+    fn file_job(&self, script: &str, path: &str, mode: &str) -> Result<Job> {
+        let image = self
+            .workspace
+            .provider
+            .host
+            .config
+            .runtime
+            .image()
+            .context("missing workspace image")?;
+        Ok(Job::new(files::command(
+            image.root_id() != "base",
+            script,
+            path,
+            mode,
+        )))
+    }
+
+    fn writer(&self, path: &str) -> Result<Job> {
+        FilePath::new(path)?;
+        ensure!(path != "/", "invalid destination");
+        self.file_job(files::WRITE, path, "600")
+    }
+
+    fn download(&self, path: &str) -> Result<Job> {
+        self.file_job(files::READ, path, "")
     }
 
     /// Read a bounded regular file in an offline child process. The private
@@ -204,7 +223,7 @@ impl<'a> Sandbox<'a> {
             &json!({"path":path,"max_bytes":max_bytes}),
             &LIMITS,
         )?;
-        let job = Self::download(path).max_output_bytes(max_bytes);
+        let job = self.download(path)?.max_output_bytes(max_bytes);
         let result = self
             .workspace
             .isolated(self.context, worker, job, false)

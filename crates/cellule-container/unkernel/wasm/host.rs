@@ -3,7 +3,7 @@
 //! The pinned unkernel ABI. Only the bundled initramfs is visible to WASI.
 use super::{
     ram::Ram,
-    vsock::{Bus, Park},
+    vsock::{Blocker, Bus, Park},
 };
 use anyhow::{ensure, Context as _, Result};
 use cellule::asyncrt;
@@ -24,6 +24,7 @@ pub(super) struct Host {
     pub disk: Option<bytes::Bytes>,
     pub dirty: Option<SharedMemory>,
     pub ranks: Option<SharedMemory>,
+    pub(super) smp: bool,
     pub(super) tracker: super::memory::Tracker,
     pub irq: usize,
     pub stop: CancellationToken,
@@ -65,13 +66,47 @@ fn put_packet(
     super::dirty::mark(dirty, at, n)
 }
 
+// kw_park_blocker is TASK_COMM_LEN + 16 in the pinned Linux kernel.
+// The name is guest-controlled. Keep only the category and never log it
+// or let a malformed diagnostic replace the original refusal.
+fn park_blocker(memory: &SharedMemory, address: i64) -> Blocker {
+    let Ok(at) = usize::try_from(address) else {
+        return Blocker::Unknown;
+    };
+    if at == 0 {
+        return Blocker::Unknown;
+    }
+    let Ok(bytes) = get::<32>(memory, at) else {
+        return Blocker::Unknown;
+    };
+    let Some(end) = bytes.iter().position(|&byte| byte == 0) else {
+        return Blocker::Unknown;
+    };
+    let label = &bytes[..end];
+    if let Some(number) = label.strip_prefix(b"cpu") {
+        if !number.is_empty() && number.iter().all(u8::is_ascii_digit) {
+            return Blocker::Cpu;
+        }
+    }
+    if let [name_and_pid @ .., b']', b':', _] = label {
+        if let Some(open) = name_and_pid.iter().rposition(|&b| b == b'[') {
+            let pid = &name_and_pid[open + 1..];
+            if !pid.is_empty() && pid.iter().all(u8::is_ascii_digit) {
+                return Blocker::Task;
+            }
+        }
+    }
+    Blocker::Unknown
+}
+
 impl Host {
     fn boot_args(&self) -> [&'static [u8]; 2] {
-        // Compact SMP guests can park immediately after a command. Let
+        // SMP guests can park immediately after a command. Let
         // Linux start its first RCU quiescent-state scan without waiting
         // a tick for each grace period. Set this only on boot so a restore
         // preserves the guest's own tuning. Keep the root overlay in RAM.
-        let command: &[u8] = if self.ranks.is_some() {
+        // The wait depends on CPU topology, independent of dispatch mode.
+        let command: &[u8] = if self.smp {
             b"console=hvc0 rdinit=/init kw.root=initramfs rcutree.jiffies_till_first_fqs=0\0"
         } else {
             b"console=hvc0 rdinit=/init kw.root=initramfs\0"
@@ -94,6 +129,7 @@ impl Host {
             data: None,
             dirty: None,
             ranks: None,
+            smp: false,
             tracker: Default::default(),
             irq: 0,
             start: asyncrt::instant(),
@@ -111,6 +147,7 @@ impl Host {
         host.bus.console = self.bus.console.clone();
         host.dirty = self.dirty.clone();
         host.ranks = self.ranks.clone();
+        host.smp = self.smp;
         host.disk = self.disk.clone();
         host.tasks = self.tasks.clone();
         host.meter = self.meter.secondary();
@@ -249,6 +286,11 @@ impl Host {
             {
                 return Ok(0)
             }
+            // The fenced SMP image also supports an optional native CPU.
+            // The interpreter explicitly declines the probe with ENODEV.
+            // A subsequent native CPU call remains an unsupported import.
+            "wasm_driver_wkcpu_init" => return Ok(-19),
+            "wasm_sync_begin" | "wasm_sync_end" => {}
             "kw_host_jit_caps"
             | "kw_host_jit_free"
             | "wasm_driver_virtio_init"
@@ -265,8 +307,15 @@ impl Host {
                 // No consistent memory exists and no save has begun. Keep
                 // this distinct from device, capture and publication errors.
                 if status == -16 {
-                    let _ = reply.send(Ok(Park::Busy));
+                    let blocker = park_blocker(m, args[1].unwrap_i64());
+                    let _ = reply.send(Ok(Park::Busy(blocker)));
                     return Ok(0);
+                }
+                // Once IRQ 8 is raised, consume its callback even if the
+                // requester went away. Refuse a successful park before
+                // reading the free map or modifying the snapshot tracker.
+                if status == 0 && reply.is_closed() {
+                    return Ok(-16);
                 }
                 let saved = (|| {
                     ensure!(status == 0, "kernel refused checkpoint ({status})");

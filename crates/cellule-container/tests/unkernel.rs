@@ -1347,13 +1347,30 @@ async fn jit_workload(provider: &Unkernel, ctx: &Context, recover: bool) -> Resu
         echo "$sum" >>/tmp/history
         cat /tmp/history"#;
     let mut ws = provider.sandbox(ctx, "hot").await?;
-    ensure!(ws.generation() == i64::from(recover));
+    let generation = if recover { 2 } else { 0 };
+    ensure!(ws.generation() == generation);
     let output = ws.run(Job::new(["sh", "-ec", script])).await?;
+    ensure!(ws.generation() == generation + 1);
     let history = b"2001000\n".repeat(if recover { 2 } else { 1 });
     ensure!(
         output.exit_code == 0 && output.stdout == history,
         "{output:?}"
     );
+    // Cross an exec boundary with a non-block-aligned file. A fresh shell
+    // must see both the zero-filled prefix and the current generation's
+    // history, even when it reuses code compiled by the first job.
+    let round_trip = r#"
+        cat /tmp/data /tmp/history >/tmp/mixed
+        gzip -c /tmp/mixed >/tmp/mixed.gz
+        gzip -dc /tmp/mixed.gz >/tmp/unpacked
+        cmp /tmp/mixed /tmp/unpacked
+        tail -c +65537 /tmp/unpacked"#;
+    let output = ws.run(Job::new(["sh", "-ec", round_trip])).await?;
+    ensure!(
+        output.exit_code == 0 && output.stderr.is_empty() && output.stdout == history,
+        "{output:?}"
+    );
+    ensure!(ws.generation() == generation + 2);
     if recover {
         ws.hibernate().await?;
         let mut fork = ws.fork("trial").await?;
@@ -1372,7 +1389,7 @@ async fn jit_workload(provider: &Unkernel, ctx: &Context, recover: bool) -> Resu
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the pinned unkernel kernel"]
 async fn guest_jit_survives_budget_exhaustion_restart_and_fork() -> Result<()> {
-    exercise_jit_recovery(None, false).await
+    exercise_jit_recovery(None, false, false).await
 }
 
 #[cfg(feature = "unkernel-wasmtime")]
@@ -1380,7 +1397,7 @@ async fn guest_jit_survives_budget_exhaustion_restart_and_fork() -> Result<()> {
 #[ignore = "requires the pinned unkernel kernel"]
 async fn guest_jit_rebuilds_private_blocks_on_a_kernel_cache_hit() -> Result<()> {
     let cache = tempfile::tempdir()?;
-    exercise_jit_recovery(Some(cache.path()), false).await
+    exercise_jit_recovery(Some(cache.path()), false, false).await
 }
 
 #[cfg(feature = "unkernel-wasmtime")]
@@ -1388,20 +1405,38 @@ async fn guest_jit_rebuilds_private_blocks_on_a_kernel_cache_hit() -> Result<()>
 #[ignore = "requires the pinned unkernel kernel"]
 async fn guest_jit_rebuilds_private_dispatch_after_restore() -> Result<()> {
     let cache = tempfile::tempdir()?;
-    exercise_jit_recovery(Some(cache.path()), true).await
+    exercise_jit_recovery(Some(cache.path()), true, false).await
 }
 
 #[cfg(feature = "unkernel-wasmtime")]
-async fn exercise_jit_recovery(cache: Option<&std::path::Path>, chaining: bool) -> Result<()> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the pinned unkernel kernel"]
+async fn fast_guest_jit_rebuilds_after_exhaustion_restart_and_fork() -> Result<()> {
+    let cache = tempfile::tempdir()?;
+    exercise_jit_recovery(Some(cache.path()), true, true).await
+}
+
+#[cfg(feature = "unkernel-wasmtime")]
+async fn exercise_jit_recovery(
+    cache: Option<&std::path::Path>,
+    chaining: bool,
+    fast: bool,
+) -> Result<()> {
     use cellule_container::unkernel::Image;
     let kernel = std::fs::read(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tools/qualification/unkernel/unkernel.wasm"),
     )?;
-    let compile = || -> Result<Image> {
+    let compile = |parallel: bool| -> Result<Image> {
         let image = match cache {
+            Some(path) if parallel => Image::compile_cached_parallel_jit(&kernel, path, 8, 3)?,
             Some(path) => Image::compile_cached_jit(&kernel, path, 8)?,
             None => Image::compile_jit(&kernel, 8)?,
+        };
+        let image = if fast {
+            image.with_fast_jit_compilation()?
+        } else {
+            image
         };
         if chaining {
             image.with_jit_chaining()
@@ -1409,13 +1444,14 @@ async fn exercise_jit_recovery(cache: Option<&std::path::Path>, chaining: bool) 
             Ok(image)
         }
     };
-    let image = Arc::new(compile()?);
+    let image = Arc::new(compile(chaining)?);
     ensure!(!image.cache_hit() && !image.rewrite_cache_hit());
     let directory = tempfile::tempdir()?;
     for phase in ["jit-seed", "jit-recover"] {
         let image = match cache {
             Some(_) if phase == "jit-recover" => {
-                let fresh = compile()?;
+                // Switch compiler parallelism across recovery in both directions.
+                let fresh = compile(!chaining)?;
                 ensure!(fresh.cache_hit() && fresh.rewrite_cache_hit());
                 ensure!(fresh.guest_jit_stats() == Some(Default::default()));
                 Arc::new(fresh)

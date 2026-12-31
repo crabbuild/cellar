@@ -497,7 +497,7 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
                     )
                     .await,
                 Err(crate::raft::fleet_catalog::FleetCatalogError::Refused(reason))
-                    if reason.contains("Another node already has")
+                    if reason.contains("Another node already has") && reason.contains("storage instance")
             ));
             assert_eq!(other.read(timeout).await?.revision(), cut.revision());
         }

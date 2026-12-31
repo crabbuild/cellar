@@ -13,12 +13,15 @@ const MAX_MODULE: u64 = 64 << 20;
 
 pub(super) fn path(root: &Path, smp: bool, paired: bool) -> PathBuf {
     let mut key = Sha256::new();
-    key.update(super::kernel::HASH);
+    key.update(if smp {
+        super::kernel::SMP_HASH
+    } else {
+        super::kernel::HASH
+    });
     key.update([u8::from(smp), u8::from(paired)]);
     for source in [
         include_bytes!("kernel.rs").as_slice(),
         include_bytes!("rewrite.rs"),
-        include_bytes!("bundle.rs"),
         include_bytes!("dirty.rs"),
         include_bytes!("cpu.rs"),
     ] {

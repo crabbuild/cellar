@@ -1,6 +1,6 @@
 // Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-//! Static dispatch for the digest-pinned SMP kernel. Each parked Linux task
+//! Static dispatch for the digest-pinned Linux kernel. Each parked Linux task
 //! owns a Store. Wasmtime otherwise reserves a table and thousands of native
 //! function references in every Store. This opt-in rewrite keeps the dispatch
 //! code in the shared Module and one lookup page per VM, across all CPUs.

@@ -133,7 +133,7 @@ impl Workspace {
         } else {
             self.head.check(db)?;
             let (state, base) = checkpoint::load(
-                &self.provider.host.config,
+                &self.provider,
                 context,
                 db,
                 &self.head.artifact,
