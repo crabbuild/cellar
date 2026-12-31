@@ -318,6 +318,8 @@ class DiscoveryScaleTests(unittest.TestCase):
         self.assertEqual(len(result), 16)
         self.assertEqual(len(set(scale.LOAD)), 8)
         self.assertEqual(sum(case.endswith("_targeted") for case in scale.LOAD), 4)
+        self.assertEqual(result[0]["availability_reads"], 3000)
+        self.assertEqual(result[-1]["availability_reads"], 4000)
         self.assertEqual(result[0]["estimated_availability_cost"], 10.0)
         self.assertEqual(result[-1]["estimated_availability_cost"], 7.4)
         for invalid in (rows[:8], rows[8:], rows[:-1], rows + rows[:1]):

@@ -193,6 +193,7 @@ pub(super) struct Receipt {
 #[derive(Clone, Copy)]
 pub(super) enum ReadPurpose {
     Observe,
+    Shared(service_observations::Group),
     Confirm,
 }
 
@@ -240,6 +241,26 @@ impl FleetCatalog {
         }))
     }
 
+    async fn service_cut(
+        &self,
+        purpose: ReadPurpose,
+        queue: &service_observations::Queue<(Head, String)>,
+    ) -> Result<FleetSnapshot> {
+        let ReadPurpose::Shared(group) = purpose else {
+            return self.inner.current().await;
+        };
+        let inner = self.inner.clone();
+        // Share the verified data, never another reader's snapshot capability.
+        let (head, token) = queue
+            .enqueue(&self.inner.domain, group, None, async move {
+                let cut = inner.current().await?;
+                Ok((cut.head, cut.token))
+            })?
+            .await
+            .map_err(service_observations::failure)?;
+        self.inner.snapshot(head, token)
+    }
+
     // A publication selects exactly one availability source. A configured
     // batch reader checks the grant around the shard read. A default reader
     // keeps the original one-cut individual path for unbatched services.
@@ -254,7 +275,9 @@ impl FleetCatalog {
         } else {
             None
         };
-        let mut cut = self.inner.current().await?;
+        let mut cut = self
+            .service_cut(purpose, &self.inner.heartbeat_io.before)
+            .await?;
         let Some(mut endpoint) = self.endpoint_at(&cut, id).await? else {
             return Ok(None);
         };
@@ -268,7 +291,9 @@ impl FleetCatalog {
             };
             // Always recheck the mutable pin and head. Only reuse the
             // already verified immutable pages under an identical head.
-            let next = self.inner.current().await?;
+            let next = self
+                .service_cut(purpose, &self.inner.heartbeat_io.after)
+                .await?;
             if next.head == cut.head {
                 return Ok(Some((endpoint, receipt)));
             }
@@ -293,13 +318,33 @@ impl FleetCatalog {
         id: NodeId,
         timeout: Duration,
     ) -> Result<Option<FleetServiceStatus>> {
+        self.observe_service(id, timeout, ReadPurpose::Observe)
+            .await
+    }
+
+    pub(crate) async fn shared_service_status(
+        &self,
+        id: NodeId,
+        timeout: Duration,
+        phase: crate::bucket::CatalogPurpose,
+        generation: u64,
+    ) -> Result<Option<FleetServiceStatus>> {
+        let group = service_observations::Group { phase, generation };
+        self.observe_service(id, timeout, ReadPurpose::Shared(group))
+            .await
+    }
+
+    async fn observe_service(
+        &self,
+        id: NodeId,
+        timeout: Duration,
+        purpose: ReadPurpose,
+    ) -> Result<Option<FleetServiceStatus>> {
         self.inner
             .domain
             .run(self.run(timeout, async {
                 let start = sample();
-                let Some((endpoint, receipt)) =
-                    self.read_service_state(id, ReadPurpose::Observe).await?
-                else {
+                let Some((endpoint, receipt)) = self.read_service_state(id, purpose).await? else {
                     return Ok(None);
                 };
                 let mut status = FleetServiceStatus {

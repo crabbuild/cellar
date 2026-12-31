@@ -2142,6 +2142,16 @@ fn automatic_renewal_spreads_shared_failures_without_delaying_operator_actions()
 }
 
 #[test]
+fn connected_seed_fanout_leaves_capacity_for_a_probe() {
+    use service::dial_budget;
+    assert_eq!(dial_budget(false, false, true), (4, 0));
+    assert_eq!(dial_budget(false, true, false), (4, 0));
+    assert_eq!(dial_budget(false, true, true), (3, 8192));
+    assert_eq!(dial_budget(true, true, true), (2, 16384));
+    assert_eq!(dial_budget(true, false, true), (2, 16384));
+}
+
+#[test]
 fn local_pressure_slows_gossip_without_extending_probe_deadlines() {
     let mut pressure = service::Pressure::default();
     pressure.slow_transfer(0, 249);

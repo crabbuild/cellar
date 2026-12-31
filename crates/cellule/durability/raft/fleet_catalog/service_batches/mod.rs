@@ -227,6 +227,9 @@ type Decoded = parking_lot::Mutex<Option<(bytes::Bytes, Arc<Batch>)>>;
 
 pub(super) struct HeartbeatIo {
     pub(super) individual: super::service_availability::WriteSlots,
+    pub(super) before: service_observations::Queue<(Head, String)>,
+    pub(super) after: service_observations::Queue<(Head, String)>,
+    shards: [service_observations::Queue<Option<Committed>>; SHARDS],
     latest: [Decoded; SHARDS],
     history: [Decoded; SHARDS],
     // One validated GET per shard. These entries have no freshness of their own.
@@ -237,6 +240,9 @@ impl Default for HeartbeatIo {
     fn default() -> Self {
         Self {
             individual: Default::default(),
+            before: Default::default(),
+            after: Default::default(),
+            shards: std::array::from_fn(|_| Default::default()),
             latest: std::array::from_fn(|_| Default::default()),
             history: std::array::from_fn(|_| Default::default()),
             observations: std::array::from_fn(|_| Default::default()),
@@ -758,6 +764,21 @@ impl FleetCatalog {
         use service_availability::ReadPurpose;
         let current = match purpose {
             ReadPurpose::Observe => self.observe_batch(grant).await?,
+            ReadPurpose::Shared(group) => {
+                // The observation covers the whole shard. A publisher's
+                // grant, signature and original receipt are checked below.
+                let reader = self.clone();
+                self.inner
+                    .heartbeat_io
+                    .shards
+                    .get(usize::from(grant.shard))
+                    .ok_or(FleetCatalogError::Conflict)?
+                    .enqueue(&self.inner.domain, group, Some(grant.policy), async move {
+                        reader.observe_batch(grant).await
+                    })?
+                    .await
+                    .map_err(service_observations::failure)?
+            }
             ReadPurpose::Confirm => self.read_batch(grant, None).await?,
         };
         let Some(current) = current else {

@@ -96,7 +96,7 @@ impl Reads {
             }
             let result = phase
                 .purpose()
-                .during(reader.service_status(node, LIMIT))
+                .during(reader.shared_service_status(node, LIMIT, phase.purpose(), generation))
                 .await
                 .map_err(Arc::new);
             let mut q = state.0.lock();
