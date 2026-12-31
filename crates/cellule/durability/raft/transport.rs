@@ -373,6 +373,9 @@ struct Registry {
     // One bounded lifecycle token per physical route. Advisory process/member
     // refreshes keep it; explicit replacement/removal starts another lifetime.
     physical_owners: BTreeMap<GroupHistory, Arc<()>>,
+    // Only bindings absent from a seeded member's initial transport route.
+    // The original member IDs carry no node identity in committed ConfState.
+    missing_birth_peers: BTreeMap<GroupHistory, Box<[crate::raft::catalog::InitialMember]>>,
     group_checkpoint_pool: Option<crate::raft::cell_groups::CellGroupCheckpointPool>,
     group_archive_seeds: Option<crate::raft::cell_groups::ArchiveSeedClient>,
     group_checkpoints: BTreeMap<GroupHistory, std::sync::Weak<group_snapshots::Endpoint>>,
@@ -568,6 +571,7 @@ impl RaftTransport {
                 tasks: 0,
                 physical_groups: BTreeMap::new(),
                 physical_owners: BTreeMap::new(),
+                missing_birth_peers: BTreeMap::new(),
                 group_checkpoint_pool: None,
                 group_archive_seeds: None,
                 group_checkpoints: BTreeMap::new(),

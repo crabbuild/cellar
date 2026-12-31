@@ -332,6 +332,7 @@ pub enum ArchiveSetup {
 
 pub enum FirstGroupSetup {
     Normal,
+    ColdSpare,
     ExerciseReplay,
     Operator,
 }
@@ -788,7 +789,12 @@ impl ManagedCluster {
             }
             let cut = f.catalog.read(TIMEOUT).await?;
             for (index, host) in hosts.iter().take(3).enumerate() {
-                for fixture in &fixtures {
+                let peers = if matches!(first_group, FirstGroupSetup::ColdSpare) {
+                    &fixtures[..3]
+                } else {
+                    &fixtures[..]
+                };
+                for fixture in peers {
                     inspect_current(host, fixture.spec.node, cut.revision()).await?;
                 }
                 if public_operator {

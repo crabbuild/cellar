@@ -194,6 +194,12 @@ the claimed value. Expire duplicate suppression on the domain clock.
    range and obtain a fresh membership observation from an authorized peer.
    The group still checks its epoch, membership and leadership.
 
+During replacement, [each voter](../../../crates/cellule/durability/raft/transport_shared.rs)
+resolves the committed learner independently. The learner can receive a seed
+before it knows every original voter. Its bootstrap permit binds those IDs
+to nodes. Only members still in the committed configuration can regain a
+route, subject to the current trust and storage checks.
+
 Use the [independent trust loop](discovery-operations.md#keep-trust-current). Preserve pinned-peer
 refresh and on-demand lookup even when Foca is active. With an unreadable
 catalog, refuse new authorizations and obey existing lease and log limits.
