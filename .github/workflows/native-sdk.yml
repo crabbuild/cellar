@@ -618,6 +618,11 @@ jobs:
         run: |
           python3 -m tools.qualification.unkernel.native mixed target/release/examples/native-unkernel \
             "$REPORTS/mixed" --expect-arch "${{ matrix.arch }}"
+      - name: Exercise unrestricted npm builds across consecutive checkpoint generations
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && inputs.mode != 'linux-native' }}
+        run: |
+          python3 -m tools.qualification.unkernel.native mixed target/release/examples/native-unkernel \
+            "$REPORTS/unrestricted" --expect-arch "${{ matrix.arch }}" --unrestricted
       - name: Benchmark fresh guest file staging in both orders
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |

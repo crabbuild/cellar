@@ -121,17 +121,29 @@ impl Run {
                 // install a temporary executable on a fresh Linux root.
                 let helper = (fresh && files.len() >= 4).then(super::wasm::SessionFiles::default);
                 let guard = self.stop.clone().drop_guard();
-                for (path, bytes) in files {
-                    authority.before_effect(context).await?;
-                    check()?;
-                    anyhow::ensure!(self.running(), crate::Validation);
-                    vm.check_cpu()?;
+                let mut remaining = files;
+                while !remaining.is_empty() {
+                    let len = if helper.is_some() {
+                        super::wasm::SessionFiles::batch_len(remaining)
+                    } else {
+                        1
+                    };
+                    let (batch, rest) = remaining.split_at(len);
+                    // Retain each file's durability gate before submitting
+                    // the group. A failed reply retires the entire guest.
+                    for _ in batch {
+                        authority.before_effect(context).await?;
+                        check()?;
+                        anyhow::ensure!(self.running(), crate::Validation);
+                        vm.check_cpu()?;
+                    }
                     match &helper {
-                        Some(agent) => agent.write(vm, path, bytes).await?,
-                        None => vm.write_file(path, bytes).await?,
+                        Some(agent) => agent.stage(vm, batch).await?,
+                        None => vm.write_file(&batch[0].0, &batch[0].1).await?,
                     }
                     vm.check_cpu()?;
                     authority.check(context)?;
+                    remaining = rest;
                 }
                 // Never let the file process or its pipe enter a checkpoint.
                 if let Some(agent) = helper {

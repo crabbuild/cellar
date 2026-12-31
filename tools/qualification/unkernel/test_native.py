@@ -184,3 +184,60 @@ class Native(unittest.TestCase):
                 native.run_on([5], ["cycle"], timeout=1)
             run.assert_called_once_with(["cycle"], timeout=1)
             self.assertEqual([call.args for call in pin.call_args_list], [(0, [5]), (0, {2, 5})])
+
+    def test_unrestricted_rounds_inherit_scheduling_and_resume_the_same_workspace(self):
+        cycles = []
+        builds = []
+
+        def launch(argv, **kwargs):
+            self.assertEqual(argv[0], "example")
+            if argv[1] == "oci":
+                builds.append(argv[3])
+                return json.dumps(dict(records=[], invocation_us=600))
+            cpu, start, count = map(int, argv[-3:])
+            cycles.append((cpu, argv[3], start, count))
+            return json.dumps(batch(cpu, start, count))
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(native.os, "sched_getaffinity", create=True, return_value={6, 2}), \
+                patch.object(native, "run_on", side_effect=AssertionError("unexpected affinity change")), \
+                patch.object(subprocess, "check_output", side_effect=launch), \
+                patch.object(applications, "check") as check, patch("builtins.print"), \
+                patch.object(native.time, "monotonic_ns", side_effect=[0, 1_000_000] * 10):
+            output = Path(tmp)
+            native.mixed("example", "kernel", "disk", "digest", output, unrestricted=True)
+            self.assertEqual(len(set(builds)), 11)
+            self.assertEqual(check.call_count, 11)
+            self.assertEqual(len(cycles), 30)
+            for cpu in (8, 16):
+                self.assertEqual(len({path for c, path, _, _ in cycles if c == cpu}), 1)
+                self.assertEqual([(start, n) for c, _, start, n in cycles if c == cpu],
+                                 [(i * 35 + offset, n) for i in range(5)
+                                  for offset, n in [(0, 2), (2, 32), (34, 1)]])
+                for i in range(5):
+                    row = json.loads((output / f"mixed-{cpu}-{i}.json").read_text())
+                    self.assertTrue(row["unrestricted"])
+                    self.assertEqual(row["build_nice_increment"], 0)
+                    self.assertEqual(row["build_cpus"], [2, 6])
+                    self.assertEqual(row["minimum_overlap_us"], 240)
+                    self.assertEqual(row["reopened"]["after_rollback"], 35 * (i + 1))
+
+    def test_unrestricted_checkpoint_timeout_ends_campaign_without_replay(self):
+        calls = []
+
+        def launch(argv, **kwargs):
+            if argv[1] == "oci":
+                return json.dumps(dict(records=[], invocation_us=600))
+            cpu, start, count = map(int, argv[-3:])
+            calls.append((cpu, start, count))
+            if start == 2:
+                raise subprocess.TimeoutExpired("cycle", 20)
+            return json.dumps(batch(cpu, start, count))
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(native.os, "sched_getaffinity", create=True, return_value={0, 1}), \
+                patch.object(subprocess, "check_output", side_effect=launch), patch.object(applications, "check"):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                native.mixed("example", "kernel", "disk", "digest", Path(tmp), unrestricted=True)
+            self.assertEqual(calls, [(8, 0, 2), (8, 2, 32)])
+            self.assertEqual(list(Path(tmp).iterdir()), [])
