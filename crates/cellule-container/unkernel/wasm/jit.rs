@@ -31,10 +31,11 @@ const VM_BYTES: u32 = 2 * 1024 * 1024;
 // A growing region can be replaced on the next exit. Spend less time
 // optimizing those intermediate versions and more on full dispatch tables.
 // Even full regions must switch to quick compilation to bound stalls.
-// Preserve the higher standalone cutoff for independent self-loops.
-const FAST_BLOCK_BYTES: usize = 4 * 1024;
+// Give independent loops and stable 32-entry dispatch tables more
+// optimization time than a growing region that can be replaced immediately.
+const FAST_BLOCK_BYTES: usize = 6 * 1024;
 const FAST_GROWING_REGION_BYTES: usize = 3 * 1024;
-const FAST_FULL_REGION_BYTES: usize = 12 * 1024;
+const FAST_FULL_REGION_BYTES: usize = 16 * 1024;
 
 // Wasmtime keeps compiled code alive in instantiated Stores. Count the
 // entire compilation image, including metadata, before instantiation.

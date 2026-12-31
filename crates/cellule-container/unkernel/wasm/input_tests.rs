@@ -957,8 +957,15 @@ fn directory_link_counts_follow_replacement_detach_and_inferred_parents() -> Res
 // Time the real wire decoder and response builder with a fixed amount of
 // work per sample. Keep tree construction, validation and JSON outside the
 // timer. Both size orders exercise the same warmed server and reply buffer.
-#[test]
-fn private_tree_wire_performance() -> Result<()> {
+#[tokio::test]
+async fn private_tree_wire_performance() -> Result<()> {
+    let domain = cellule::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain.run(async { measure_private_tree() }).await;
+    domain.shutdown().await;
+    result?
+}
+
+fn measure_private_tree() -> Result<()> {
     use crate::unkernel::ShareLimits;
     use cellule::asyncrt::instant;
     use serde_json::json;

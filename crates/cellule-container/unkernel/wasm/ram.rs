@@ -100,7 +100,12 @@ impl<'a> Ram<'a> {
         let (groups, rest) = words.as_chunks::<4>();
         let (bufs, end) = middle.as_chunks_mut::<8>().0.as_chunks_mut::<4>();
         for (src, dst) in groups.iter().zip(bufs) {
-            *dst = src.each_ref().map(|word| word.load(Relaxed).to_ne_bytes());
+            *dst = [
+                src[0].load(Relaxed).to_ne_bytes(),
+                src[1].load(Relaxed).to_ne_bytes(),
+                src[2].load(Relaxed).to_ne_bytes(),
+                src[3].load(Relaxed).to_ne_bytes(),
+            ];
         }
         for (src, dst) in rest.iter().zip(end) {
             *dst = src.load(Relaxed).to_ne_bytes();
@@ -116,14 +121,7 @@ impl<'a> Ram<'a> {
         let (first, rest) = data.split_at(head.len());
         let (middle, last) = rest.split_at(std::mem::size_of_val(words));
         store_bytes(head, first);
-        let (groups, rest) = words.as_chunks::<4>();
-        let (bufs, end) = middle.as_chunks::<8>().0.as_chunks::<4>();
-        for (dst, src) in groups.iter().zip(bufs) {
-            for i in 0..4 {
-                dst[i].store(u64::from_ne_bytes(src[i]), Relaxed);
-            }
-        }
-        for (dst, src) in rest.iter().zip(end) {
+        for (dst, src) in words.iter().zip(middle.as_chunks::<8>().0) {
             dst.store(u64::from_ne_bytes(*src), Relaxed);
         }
         store_bytes(tail, last);
