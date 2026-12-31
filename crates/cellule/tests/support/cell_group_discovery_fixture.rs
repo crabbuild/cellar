@@ -9,10 +9,8 @@ pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
 
 // Match the managed fixture's allowance for three election windows.
 pub(super) const LEADER_TIMEOUT: Duration = Duration::from_secs(12);
-#[path = "raft_catalog_fault.rs"]
-pub(super) mod fault;
-#[path = "html.rs"]
-mod graph;
+pub(super) use crate::test_catalog_fault as fault;
+use crate::test_deployment as graph;
 #[path = "cell_group_managed_fixture_node.rs"]
 pub(super) mod node;
 #[path = "cell_group_managed_fixture_peer_ports.rs"]

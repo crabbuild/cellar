@@ -1049,6 +1049,52 @@ async fn an_owner_that_lost_the_cell_hides_no_earlier_epoch() -> anyhow::Result<
 }
 
 #[tokio::test]
+async fn an_epoch_that_never_served_hides_no_write() -> anyhow::Result<()> {
+    in_domain(async {
+        let cell = Busy::start(true, 64 << 10).await?;
+        let (bucket, former) = (cell.bucket, cell.owner);
+        // The next owner has listed the history, but its first upload hangs.
+        let (node, traffic, _directory) = node(&bucket, |_| ())?;
+        node.set_paged_fleet(true);
+        traffic.decide("/0000/", Fate::Held);
+        let others = async {
+            within_limit("the owner begins", traffic.held.notified()).await;
+            // The former owner does not know yet. The owner after both finds and
+            // serves this write, and changes other pages.
+            former.write(-1).await?;
+            let next = Owner::claim(&bucket, 4, true).await?;
+            assert_eq!(next.read().await?, -1);
+            next.sql(|database| {
+                database.execute_batch("CREATE TABLE more(n); INSERT INTO more VALUES (4)")
+            })
+            .await?;
+            let synced = next.node.sync_wait(CELL, 4, LIMIT).await;
+            anyhow::ensure!(matches!(synced, SyncWait::Durable));
+            traffic.resume.notify_one();
+            anyhow::Ok(())
+        };
+        let (late, served) = join(node.activate(activation(CELL, 3)), others).await;
+        served?;
+        late?;
+        // Now two epochs end where the last one begins, and one lacks the write.
+        let [two, three, four] = [2, 3, 4].map(|epoch| direct(&bucket, epoch));
+        let end = two.ltx_files(0, TXID(0)).await?.last().unwrap().max_txid;
+        let late = three.ltx_files(0, TXID(0)).await?;
+        assert_eq!((late.len(), late[0].max_txid), (1, end));
+        assert_eq!(four.ltx_files(0, TXID(0)).await?[0].min_txid.0, end.0 + 1);
+
+        let last = Owner::claim(&bucket, 5, false).await?;
+        assert_eq!(last.read().await?, -1);
+        let more = |database: &rusqlite::Connection| {
+            database.query_row("SELECT n FROM more", [], |row| row.get::<_, i64>(0))
+        };
+        assert_eq!(last.sql(more).await?, 4);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn a_merge_can_outlive_the_epoch_that_it_read() -> anyhow::Result<()> {
     in_domain(async {
         let mut cell = Busy::start(true, 64 << 10).await?;

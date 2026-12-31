@@ -124,6 +124,8 @@ pub struct Header {
     pub wal_size: i64,
     pub wal_salt1: u32,
     pub wal_salt2: u32,
+    /// Zero, except in the marker of an epoch that continues an earlier one: there
+    /// it is the number of that epoch, see [`crate::client::epochs`].
     pub node_id: u64,
 }
 

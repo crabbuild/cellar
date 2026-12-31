@@ -5,12 +5,13 @@
 //! Which superseded LTX epoch prefixes an owner may delete.
 //!
 //! Every activation opens a new epoch prefix, and a restore reads only the
-//! epochs of its chain: it walks down from the newest epoch and stops at the
-//! first span that opens at TXID 1, the chain's base. Every epoch below the
-//! base is never read again, yet nothing removed it, so a bucket grew with
-//! database size times activations (denoland/celld#240). A merged file can hold
-//! the end of earlier epochs too ([`crate::history`]). It never moves the
-//! beginning of its own, so it never brings one below the base back.
+//! epochs of its chain: it walks from the newest epoch to the one that each
+//! continues, and stops at the first span that opens at TXID 1, the chain's
+//! base. Every epoch below the base is never read again, yet nothing removed
+//! it, so a bucket grew with database size times activations
+//! (denoland/celld#240). A merged file can hold the end of earlier epochs too
+//! ([`crate::history`]). It never moves the beginning of its own, so it never
+//! brings one below the base back.
 //!
 //! The decision is pure; the owner supplies the facts by I/O. The chain is the
 //! one the restore code builds (`EpochChain::spans`), over every listed epoch
@@ -56,8 +57,8 @@ pub struct Plan {
 /// own activation still reads objects by the chain it built at activation:
 /// a paged cell faults pages from those objects until its background fill
 /// completes. The chain can gain a later base in the meantime (a fenced
-/// owner's late snapshot that ends exactly at the cut links in above the old
-/// base), and deleting below the new base would remove objects the fill
+/// owner's late snapshot opens its epoch, which the chain holds, at TXID 1),
+/// and deleting below the new base would remove objects the fill
 /// still reads. An epoch is deleted only when it is below the
 /// base, is neither the owner's epoch nor the one before it, and its newest
 /// object is at least `grace_ms` old. The previous-epoch rule is a margin

@@ -152,9 +152,7 @@ async fn failed_preflight_joins_infrastructure_with_retained_handles() -> anyhow
     Ok(())
 }
 
-#[allow(dead_code)]
-#[path = "../../tests/support/raft_catalog_fault.rs"]
-mod catalog_fault;
+use crate::test_catalog_fault as catalog_fault;
 
 pub(super) struct StartupNode {
     pub(super) root: tempfile::TempDir,
