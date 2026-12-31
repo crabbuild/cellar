@@ -344,7 +344,15 @@ impl FleetDiscoveryListener {
         let heartbeat = if self.registration.is_some() {
             Some(
                 self.catalog
-                    .start_heartbeat(self.local, self.boot, self.process, signer)
+                    .start_heartbeat(
+                        self.local,
+                        self.boot,
+                        self.process,
+                        signer,
+                        application
+                            .as_ref()
+                            .is_some_and(FleetServiceApplication::shares_reads),
+                    )
                     .await
                     .context("initial service availability")?,
             )

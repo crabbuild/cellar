@@ -86,6 +86,8 @@ LIBRARY = (
     "raft::fleet_catalog::service_batches::tests::shard_overflow_and_cancelled_publishers_do_not_abort_renewals",
     "raft::discovery::listener::tests::renewal_backoff_polls_trust_and_rejects_revocation_before_the_next_write",
     "raft::fleet_catalog::service_batches::tests::writer_identity_and_epoch_fence_predecessors",
+    "raft::fleet_catalog::service_batches::tests::only_acknowledged_opted_in_renewals_share_confirmation",
+    "raft::fleet_catalog::service_batches::tests::publisher_reads_are_isolated_from_status_and_other_shards",
     "raft::fleet_catalog::service_batches::tests::shard_placement_is_bounded_and_renewals_align",
     "raft::discovery::quorum_tests::service_fleet::heartbeat_sample_requires_the_current_version_of_each_written_key",
     "raft::fleet_catalog::service_batches::tests::signed_pulses_bind_the_precise_publication_and_predecessor",
@@ -295,7 +297,7 @@ def heartbeat_environment(root):
     return env, record["context"]
 
 
-def run_hybrid(selected, backend):
+def run_hybrid(selected, backend, *, overload=False):
     # Keep libtest output separate from traffic counters. The Rust fixture
     # requires explicit loopback credentials and never falls back to memory.
     argv = ["cargo", "test", "--locked", "-p", "cellule", "--lib", "--",
@@ -308,6 +310,11 @@ def run_hybrid(selected, backend):
             raise ValueError("Load trial requires an isolated RustFS prefix")
         env = dict(os.environ)
         env[key] += ("/churn-" if selected == CHURN else "/load-") + secrets.token_hex(8)
+    if selected == LOAD:
+        env = dict(env)
+        env.pop("CELLULE_TEST_DISCOVERY_OVERLOAD", None)
+        if overload:
+            env["CELLULE_TEST_DISCOVERY_OVERLOAD"] = "1"
     with ExitStack() as stack:
         clocks = [stack.enter_context(trial_clock.observe())]
         bound = 0
@@ -412,6 +419,13 @@ def compare_load(output, prices=None):
                     if (10 * after["availability_puts"] * before["elapsed_ms"]
                             > before["availability_puts"] * after["elapsed_ms"]):
                         raise ValueError(f"{mode} steady-state heartbeat PUT savings below 90%")
+        # Each window verifies exactly 10,000 assignments. Compare whole
+        # counts so a slower run cannot manufacture per-second savings.
+        direct = rows[mode, True, False, "uniform"]
+        shared = rows[mode, True, True, "uniform"]
+        for field in ("availability_reads", "availability_read_bytes"):
+            if not 0 < shared[field] < direct[field]:
+                raise ValueError(f"{mode} uniform shared batches did not reduce {field}")
     if prices is not None:
         if len(prices) != 3 or any(not math.isfinite(p) or p < 0 for p in prices):
             raise ValueError("Provide nonnegative GET/1k, PUT/1k and read GiB rates")
@@ -514,7 +528,25 @@ def reconcile_heartbeats(output, inventory):
         raise ValueError("Incomplete heartbeat traffic samples")
 
 
-def verify_recovery(output, *, load=False, churn=False):
+def verify_overload(line):
+    trial = json.loads(line.removeprefix("verified assignment overload "))
+    fields = ("bursts", "hot_verified", "uniform_verified", "overloaded", "elapsed_ms",
+              "burst_p99_ms", "burst_max_ms", "availability_gets", "availability_heads",
+              "read_bytes", "puts", "authority_puts")
+    if (not isinstance(trial, dict) or trial.get("mode") not in ("active", "targeted")
+            or any(type(trial.get(key)) is not int for key in fields)
+            or trial["bursts"] != 600 or trial["hot_verified"] != 19_200
+            or trial["uniform_verified"] != 38_400 or trial["overloaded"] != 19_200
+            or not 60_000 <= trial["elapsed_ms"] <= 62_000
+            or not 0 < trial["burst_p99_ms"] <= trial["burst_max_ms"] < 2_000
+            or not trial["availability_gets"] >= trial["puts"] > 0
+            or min(trial["availability_heads"], trial["read_bytes"]) <= 0
+            or trial["authority_puts"]):
+        raise ValueError("Invalid sustained assignment overload proof")
+    return trial["mode"]
+
+
+def verify_recovery(output, *, load=False, churn=False, overload=False):
     """Require the recovery proofs in order for each serial Rust fixture.
 
     Libtest may reorder cases. Identify a case by its own application or
@@ -530,9 +562,14 @@ def verify_recovery(output, *, load=False, churn=False):
     proofs = []
     profiles = set()
     complete = set()
+    if overload and not load:
+        raise ValueError("Overload requires the full load matrix")
     for line in output.splitlines():
         if line.startswith(takeover) or line in (roster, suspended, repaired, survivors):
             proofs.append(line)
+        elif line.startswith("verified assignment overload "):
+            profiles.add((True, True, verify_overload(line)))
+            proofs.append("overload")
         elif line.startswith("verified churn convergence "):
             view = json.loads(line.removeprefix("verified churn convergence "))
             if (view["owners"] != 1000 or not 0 < view["edges"] == view["expected_edges"] < 999000
@@ -573,12 +610,14 @@ def verify_recovery(output, *, load=False, churn=False):
             if len(profiles) != (1 if load or churn else 0):
                 raise ValueError("Mixed or missing workload profiles before withdrawal")
             profile = profiles.pop() if load or churn else (True, False, "targeted")
-            batch, _, mode = profile
+            batch, shared, mode = profile
             expected = [roster]
             if batch:
                 expected.extend((takeover + "2", takeover + "3"))
             if mode == "targeted":
                 expected.append(suspended)
+            if overload and batch and shared:
+                expected.append("overload")
             if load:
                 expected.extend(("hot", "uniform"))
             if churn:
@@ -599,7 +638,7 @@ def verify_recovery(output, *, load=False, churn=False):
         raise ValueError("Incomplete recovery or withdrawal evidence")
 
 
-def sustained(prices, *, recovery=False, backend=None, repetitions=1):
+def sustained(prices, *, recovery=False, backend=None, repetitions=1, overload=False):
     if recovery:
         return verify_recovery(run_hybrid(RECOVERY, backend))
     if not 1 <= repetitions <= 10:
@@ -607,10 +646,10 @@ def sustained(prices, *, recovery=False, backend=None, repetitions=1):
     reports = []
     for index in range(repetitions):
         print(f"Running eight workload profiles, repetition {index + 1}/{repetitions}", file=sys.stderr)
-        output = run_hybrid(LOAD, backend)
+        output = run_hybrid(LOAD, backend, overload=overload)
         # Reject each complete matrix independently. Never average away a miss.
         samples = compare_load(output, prices)
-        verify_recovery(output, load=True)
+        verify_recovery(output, load=True, overload=overload)
         reports.append(samples)
     print(json.dumps(reports[0] if repetitions == 1 else reports, indent=2))
 
@@ -635,12 +674,16 @@ def main():
                         help="replace ten service boots per minute under RF3 writes, active and suspended")
     parser.add_argument("--hybrid-load", action="store_true",
                         help="eight 1,000-participant RustFS trials with active and targeted discovery")
+    parser.add_argument("--sustained-overload", action="store_true",
+                        help="saturate one resolver for 60 seconds before each batched/shared load trial")
     parser.add_argument("--load-repetitions", type=int, choices=range(1, 11),
                         help="gate each full eight-profile load trial on a fresh prefix")
     parser.add_argument("--availability-prices", type=float, nargs=3,
                         metavar=("GET_PER_1K", "PUT_PER_1K", "READ_GIB"),
                         help="optional rate card for adapter-level availability traffic")
     args = parser.parse_args()
+    if args.sustained_overload and not args.hybrid_load:
+        parser.error("--sustained-overload requires --hybrid-load")
     if args.load_repetitions and not args.hybrid_load:
         parser.error("--load-repetitions requires --hybrid-load")
     if args.availability_prices and not args.hybrid_load:
@@ -656,7 +699,7 @@ def main():
         if any((args.hybrid_rustfs, args.loopback, args.quorum_loopback, args.reservations, args.extended_loopback)):
             parser.error("hybrid trials run separately")
         return sustained(args.availability_prices, recovery=args.hybrid_recovery, backend=args.backend,
-                         repetitions=args.load_repetitions or 1)
+                         repetitions=args.load_repetitions or 1, overload=args.sustained_overload)
     if args.hybrid_rustfs:
         if args.loopback or args.quorum_loopback or args.reservations or args.extended_loopback:
             parser.error("--hybrid-rustfs runs separately")

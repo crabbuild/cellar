@@ -38,6 +38,9 @@ pub(super) mod churn;
 #[path = "cell_group_discovery_rustfs.rs"]
 pub(super) mod benchmark;
 
+#[path = "cell_group_discovery_overload.rs"]
+mod overload;
+
 pub(super) enum Workload {
     Full(AssignmentLoad, benchmark::Meter),
     Load(AssignmentLoad),
@@ -1099,7 +1102,7 @@ impl AssignmentLoad {
         ensure!(self.targets.len() == 996 && monitors.len() == 1000);
         let mode = if fallback { "targeted" } else { "active" };
         let barrier = || -> Result<()> {
-            for monitor in monitors {
+            for (index, monitor) in monitors.iter().enumerate() {
                 if fallback {
                     super::suspended(monitor, revision)?;
                 } else {
@@ -1111,7 +1114,8 @@ impl AssignmentLoad {
                             && page.phase == "active"
                             && page.observed_revision >= revision
                             && page.trust_age_ms < 5000,
-                        "assignment owner without fresh active Foca"
+                        "assignment owner {index} without fresh active Foca, phase={} revision={}/{} trust_age_ms={} renewals={:?}",
+                        page.phase, page.observed_revision, revision, page.trust_age_ms, monitor.loopback_renewals()
                     );
                 }
             }
@@ -1124,9 +1128,20 @@ impl AssignmentLoad {
             .collect();
         let initial = previous.iter().sum::<u64>();
         eprintln!("verified pre-load convergence with {initial} automatic renewals");
+        if self.batch && self.shared && overload::enabled()? {
+            let evidence = Box::pin(self.sustain_overload(mode, &barrier)).await?;
+            barrier()?;
+            ensure!(
+                monitors
+                    .iter()
+                    .zip(&previous)
+                    .all(|(m, n)| m.loopback_renewals().0 == *n),
+                "automatic renewal during overload"
+            );
+            eprintln!("verified assignment overload {evidence}");
+        }
         for hot in [true, false] {
             let mut sample = self.measure(hot, mode).await?;
-            barrier()?;
             let mut renewals = 0;
             for (index, (monitor, before)) in monitors.iter().zip(&mut previous).enumerate() {
                 let (current, last) = monitor.loopback_renewals();
@@ -1142,6 +1157,10 @@ impl AssignmentLoad {
             }
             eprintln!("automatic renewals during load hot={hot}: {renewals}");
             sample["automatic_renewals"] = renewals.into();
+            if let Err(error) = barrier() {
+                eprintln!("unqualified assignment load {sample}");
+                return Err(error);
+            }
             eprintln!("verified assignment load {sample}");
         }
         Ok(())

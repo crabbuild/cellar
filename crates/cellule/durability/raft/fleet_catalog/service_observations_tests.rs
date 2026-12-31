@@ -48,7 +48,7 @@ async fn seal_before_io_and_never_reuse_completed_reads() {
 async fn initial_cut_coalesces_until_io_and_drops_cancelled_reads() {
     let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
     let owner = domain.services().domain_token().unwrap();
-    let queue = Queue::initial();
+    let queue = Queue::collecting(1);
     domain
         .run(async {
             let mut cancelled = queue

@@ -63,11 +63,16 @@ impl FleetServiceApplication {
         })
     }
 
-    /// Group concurrent authority checks within this credential and phase.
-    /// Adds a one-millisecond collection window inside each call's deadline.
+    /// Group concurrent authority checks and remote batch renewal reads.
+    /// Application checks collect for one millisecond per queue. Acknowledged
+    /// remote renewals collect for four milliseconds within their own budget.
     pub fn with_shared_reads(mut self) -> Self {
         self.reads = Some(reads::Reads::default());
         self
+    }
+
+    pub(in crate::raft::discovery) fn shares_reads(&self) -> bool {
+        self.reads.is_some()
     }
 
     pub(in crate::raft::discovery) fn validate(

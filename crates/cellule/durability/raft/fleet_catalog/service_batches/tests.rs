@@ -14,6 +14,72 @@ fn batch() -> Batch {
 }
 
 #[test]
+fn only_acknowledged_opted_in_renewals_share_confirmation() {
+    let mut status = FleetServiceReadStatus {
+        generation: 7,
+        ..Default::default()
+    };
+    assert_eq!(confirmation_generation(true, 2, true, status), Some(7));
+    assert_eq!(confirmation_generation(false, 2, true, status), None);
+    assert_eq!(confirmation_generation(true, 1, true, status), None);
+    assert_eq!(confirmation_generation(true, 2, false, status), None);
+    for mode in [FleetServiceReadMode::Shadow, FleetServiceReadMode::Direct] {
+        status.mode = mode;
+        assert_eq!(confirmation_generation(true, 2, true, status), None);
+    }
+}
+
+#[tokio::test]
+async fn publisher_reads_are_isolated_from_status_and_other_shards() {
+    let domain = asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let owner = domain.services().domain_token().unwrap();
+    let io = HeartbeatIo::default();
+    let group = service_observations::Group {
+        phase: crate::bucket::CatalogPurpose::Heartbeat,
+        generation: 1,
+    };
+    domain
+        .run(async {
+            let read = |queue: &service_observations::Queue<Option<Committed>>,
+                        version: &'static str| {
+                queue
+                    .enqueue(&owner, group, Some(NonZeroU64::MIN), async move {
+                        Ok(Some(Committed {
+                            batch: Arc::new(batch()),
+                            token: "token".into(),
+                            version: version.into(),
+                            modified: 10_000,
+                        }))
+                    })
+                    .unwrap()
+            };
+            let a = read(&io.confirmations[0], "first");
+            let b = read(&io.confirmations[0], "joined");
+            let status = read(&io.shards[0], "status");
+            let other = read(&io.confirmations[1], "other");
+            for (future, expected) in [
+                (a, "first"),
+                (b, "first"),
+                (status, "status"),
+                (other, "other"),
+            ] {
+                assert_eq!(future.await.unwrap().unwrap().version, expected);
+            }
+            assert_eq!(
+                read(&io.confirmations[0], "new")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .version,
+                "new"
+            );
+        })
+        .await
+        .unwrap();
+    domain.shutdown().await;
+}
+
+#[test]
 fn writer_identity_and_epoch_fence_predecessors() {
     let current = batch();
     assert!(!current.allows(NonZeroU64::MIN, current.owner));

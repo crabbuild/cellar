@@ -108,7 +108,7 @@ impl FleetServiceResolver {
     }
 
     /// Group concurrent authority checks within this credential and phase.
-    /// Adds a one-millisecond collection window inside each call's deadline.
+    /// Each collection window uses one millisecond of the original deadline.
     pub fn with_shared_reads(mut self) -> Self {
         self.reads = Some(reads::Reads::default());
         self

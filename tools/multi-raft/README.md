@@ -2,8 +2,7 @@
 
 # Raft campaign tools
 
-Check that cells in shared Raft groups keep their promises when processes, disks,
-leaders and the object store fail.
+Check that cells in shared Raft groups keep their promises when processes, disks, leaders and the object store fail.
 
 [Multi-Raft design](../../docs/design/multi-raft/README.md) · [Performance tools](../perf/README.md) · [Recovery tests](../cellule-recovery-tests/README.md) · [Release gates](release/README.md)
 
@@ -26,6 +25,7 @@ independent hosts, zones or cloud S3.
 | Question | Tool | Runs as |
 | --- | --- | --- |
 | Can batching cut heartbeat PUTs by at least 90% over 996 services and four managed hosts? | [`discovery_scale.py --hybrid-rustfs --backend "$backend"`](discovery_scale.py) | Optimized loopback trials, fresh versioned bucket for availability only |
+| Can shared batches reduce uniform GET + HEAD counts and read bytes after saturation? | [`discovery_scale.py --hybrid-load --sustained-overload --backend "$backend"`](discovery_scale.py) | Before each batched/shared trial, [600 bursts](../../crates/cellule/tests/support/cell_group_discovery_overload.rs) over 60 seconds must refuse 32 excess hot dials each while serving 32 hot and 64 rotating requests. Both gossip modes must recover and repair both RF3 groups. |
 | Do 20 quorum receipts survive ten boot replacements in a minute and two RF3 repairs? | [`discovery_scale.py --hybrid-churn --backend "$backend"`](discovery_scale.py) | Active and suspended 1,000-owner loopback trials, versioned availability only |
 | Does one behavior of a shared group hold against a real store? | [`cell_groups.py`](#run-the-fixed-case-sets) | One native test process |
 | Does a managed daemon survive lost leaders and a store outage? | [`daemon.py`](#test-the-managed-daemon) | Three or four containers |

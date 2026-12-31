@@ -29,6 +29,16 @@ const SHARD: u8 = 197;
 const REQUEST: u8 = 198;
 const SUBMISSION: u8 = 199;
 
+fn confirmation_generation(
+    enabled: bool,
+    sequence: u64,
+    acknowledged: bool,
+    status: FleetServiceReadStatus,
+) -> Option<u64> {
+    (enabled && sequence > 1 && acknowledged && status.mode == FleetServiceReadMode::Configured)
+        .then_some(status.generation)
+}
+
 fn shard(node: NodeId) -> u8 {
     hash(&node.bytes())[0] % SHARDS as u8
 }
@@ -230,6 +240,7 @@ pub(super) struct HeartbeatIo {
     pub(super) before: service_observations::Queue<(Head, String)>,
     pub(super) after: service_observations::Queue<(Head, String)>,
     shards: [service_observations::Queue<Option<Committed>>; SHARDS],
+    confirmations: [service_observations::Queue<Option<Committed>>; SHARDS],
     latest: [Decoded; SHARDS],
     history: [Decoded; SHARDS],
     // One validated GET per shard. These entries have no freshness of their own.
@@ -240,9 +251,13 @@ impl Default for HeartbeatIo {
     fn default() -> Self {
         Self {
             individual: Default::default(),
-            before: service_observations::Queue::initial(),
+            before: service_observations::Queue::collecting(1),
             after: Default::default(),
-            shards: std::array::from_fn(|_| Default::default()),
+            shards: std::array::from_fn(|_| service_observations::Queue::collecting(1)),
+            // Reply delivery and separate authority checks spread a writer's
+            // cohort across several ticks. This wait is inside the publisher
+            // turn and never delays admission or extends the previous lease.
+            confirmations: std::array::from_fn(|_| service_observations::Queue::collecting(4)),
             latest: std::array::from_fn(|_| Default::default()),
             history: std::array::from_fn(|_| Default::default()),
             observations: std::array::from_fn(|_| Default::default()),
@@ -802,7 +817,27 @@ impl FleetCatalog {
                     .await
                     .map_err(service_observations::failure)?
             }
-            ReadPurpose::Confirm => self.read_batch(grant, None).await?,
+            ReadPurpose::Confirm(None) => self.read_batch(grant, None).await?,
+            ReadPurpose::Confirm(Some(generation)) => {
+                // Only publisher turns that already received their writer reply
+                // and read their own authority cut can join. Never join a
+                // status HEAD or the writer's pre-CAS or post-CAS read.
+                let reader = self.clone();
+                let group = service_observations::Group {
+                    phase: crate::bucket::CatalogPurpose::Heartbeat,
+                    generation,
+                };
+                self.inner
+                    .heartbeat_io
+                    .confirmations
+                    .get(usize::from(grant.shard))
+                    .ok_or(FleetCatalogError::Conflict)?
+                    .enqueue(&self.inner.domain, group, Some(grant.policy), async move {
+                        reader.read_batch(grant, None).await
+                    })?
+                    .await
+                    .map_err(service_observations::failure)?
+            }
         };
         let Some(current) = current else {
             return Ok(None);
@@ -817,6 +852,7 @@ impl FleetCatalog {
         key: &SigningKey,
         deadline: u64,
         primary_unconfirmed: &mut Option<usize>,
+        share_confirmations: bool,
     ) -> Result<Receipt> {
         let node = NodeId::new(body.node).map_err(|_| FleetCatalogError::Conflict)?;
         let grant = self
@@ -860,10 +896,23 @@ impl FleetCatalog {
                     switched = matches!(response, Ok(Ok(true)));
                 }
             }
-            let Some((endpoint, receipt)) = self
-                .read_service_state(node, service_availability::ReadPurpose::Confirm)
-                .await?
-            else {
+            use service_availability::ReadPurpose;
+            // Startup and ambiguous submissions always reconcile independently.
+            let generation = confirmation_generation(
+                share_confirmations,
+                body.sequence,
+                matches!(response, Ok(Ok(true))),
+                self.service_read_status(),
+            );
+            let mut state = self
+                .read_service_state(node, ReadPurpose::Confirm(generation))
+                .await?;
+            if generation.is_some_and(|g| self.service_read_status().generation != g) {
+                state = self
+                    .read_service_state(node, ReadPurpose::Confirm(None))
+                    .await?;
+            }
+            let Some((endpoint, receipt)) = state else {
                 return Err(FleetCatalogError::Conflict);
             };
             pulse.verify(&endpoint, grant)?;

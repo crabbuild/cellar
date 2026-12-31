@@ -194,7 +194,9 @@ pub(super) struct Receipt {
 pub(super) enum ReadPurpose {
     Observe,
     Shared(service_observations::Group),
-    Confirm,
+    // Optional shared-read generation. The two surrounding authority cuts
+    // remain independent for every publisher.
+    Confirm(Option<u64>),
 }
 
 pub(super) fn sample() -> Sample {
@@ -376,6 +378,7 @@ impl FleetCatalog {
         boot: ProposalId,
         process: ProcessGeneration,
         signer: Option<ed25519_dalek::SigningKey>,
+        share_confirmations: bool,
     ) -> anyhow::Result<ServiceHeartbeat> {
         let catalog = self.owned_client(self.service_domain());
         // Capture the previous token BEFORE checking our boot. A delayed
@@ -395,6 +398,7 @@ impl FleetCatalog {
         let mut lease = ServiceHeartbeat {
             catalog,
             node,
+            share_confirmations,
             token: prior.map(|r| r.token),
             signer,
             body: Heartbeat {
@@ -420,6 +424,7 @@ impl FleetCatalog {
 pub(crate) struct ServiceHeartbeat {
     catalog: FleetCatalog,
     node: NodeId,
+    share_confirmations: bool,
     body: Heartbeat,
     token: Option<String>,
     signer: Option<ed25519_dalek::SigningKey>,
@@ -536,6 +541,7 @@ impl ServiceHeartbeat {
                     key,
                     self.deadline,
                     reconcile,
+                    self.share_confirmations,
                 )
                 .await;
         }

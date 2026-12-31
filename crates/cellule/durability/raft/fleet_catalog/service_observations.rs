@@ -1,6 +1,6 @@
 // Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-//! Combine concurrent application reads before the first object request.
+//! Combine concurrent observations before the first object request.
 //! There is no completed-result cache. Each catalog family owns separate
 //! queues for the two authority cuts and for each availability shard.
 use super::{DomainToken, FleetCatalogError, Result};
@@ -31,22 +31,22 @@ struct Pending<T> {
 
 pub(super) struct Queue<T> {
     pending: Arc<Mutex<Vec<Pending<T>>>>,
-    initial: bool,
+    collect_ms: u64,
 }
 
 impl<T> Default for Queue<T> {
     fn default() -> Self {
         Self {
             pending: Arc::default(),
-            initial: false,
+            collect_ms: 0,
         }
     }
 }
 
 impl<T: Clone + Send + Sync + 'static> Queue<T> {
-    pub(super) fn initial() -> Self {
+    pub(super) fn collecting(collect_ms: u64) -> Self {
         Self {
-            initial: true,
+            collect_ms,
             ..Self::default()
         }
     }
@@ -78,13 +78,13 @@ impl<T: Clone + Send + Sync + 'static> Queue<T> {
         let id = Arc::new(());
         let claimed = id.clone();
         let queue = self.pending.clone();
-        let initial = self.initial;
+        let collect_ms = self.collect_ms;
         let future = async move {
-            // Per-instance timers and heartbeat GETs can wake on different
-            // workers. Collect for one tick only at the first authority cut,
-            // inside the caller's deadline. Shard and recheck reads just yield.
-            if initial {
-                crate::asyncrt::sleep(std::time::Duration::from_millis(1)).await;
+            // Timers, authority checks and writer replies can wake on
+            // different workers. Collect before I/O, inside each caller's
+            // original budget. The final authority cut only yields.
+            if collect_ms != 0 {
+                crate::asyncrt::sleep(std::time::Duration::from_millis(collect_ms)).await;
             } else {
                 tokio::task::yield_now().await;
             }

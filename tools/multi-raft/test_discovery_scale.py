@@ -307,11 +307,11 @@ class DiscoveryScaleTests(unittest.TestCase):
                         resolve_reads=250 if shared else 500, confirm_reads=250 if shared else 500,
                         admit_reads=250 if shared else 500, managed_trust_reads=300, heartbeat_reads=42,
                         movement_reads=0, authority_heads=0, automatic_renewals=0, renewal_reads=0, renewal_puts=0,
-                        client_reads=500 if shared else 1000, availability_gets=3000,
+                        client_reads=500 if shared else 1000, availability_gets=5000 if batch and not shared else 3000,
                         availability_puts=200 if batch else 2000, historical_gets=20,
                         conditional_puts=200 if batch else 2000, other_format_puts=0,
                         availability_heads=1000 if batch else 0, availability_lists=0,
-                        availability_read_bytes=1024**3, availability_write_bytes=23,
+                        availability_read_bytes=(2 if batch and not shared else 1) * 1024**3, availability_write_bytes=23,
                         authority_gets=123, authority_puts=0, errors=0, conflicts=0, cancelled=0)
         rows = [sample(mode, b, s, t) for mode in ("active", "targeted")
                 for b in (False, True) for s in (False, True) for t in ("hot", "uniform")]
@@ -327,6 +327,10 @@ class DiscoveryScaleTests(unittest.TestCase):
         self.assertEqual(result[-1]["availability_reads"], 4000)
         self.assertEqual(result[0]["estimated_availability_cost"], 10.0)
         self.assertEqual(result[-1]["estimated_availability_cost"], 7.4)
+        for field, value in (("availability_heads", 3000), ("availability_read_bytes", 0),
+                             ("availability_read_bytes", 2 * 1024**3)):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "targeted uniform"):
+                scale.compare_load(report([*rows[:-1], dict(rows[-1], **{field: value})]))
         for invalid in (rows[:8], rows[8:], rows[:-1], rows + rows[:1]):
             with self.assertRaises(ValueError):
                 scale.compare_load(report(invalid))
@@ -367,7 +371,7 @@ class DiscoveryScaleTests(unittest.TestCase):
             scale.compare_load(report(bad))
 
     @staticmethod
-    def load_proofs():
+    def load_proofs(overload=False):
         for batch in (True, False):
             for mode in ("targeted", "active"):
                 for shared in (True, False):
@@ -377,6 +381,12 @@ class DiscoveryScaleTests(unittest.TestCase):
                             yield f"verified automatic heartbeat takeover shards=32 epoch={epoch}"
                     if mode == "targeted":
                         yield "all 1000 Foca listeners suspended before loss"
+                    if overload and batch and shared:
+                        yield "verified assignment overload " + json.dumps(dict(
+                            mode=mode, bursts=600, hot_verified=19_200, uniform_verified=38_400,
+                            overloaded=19_200, elapsed_ms=60_002, burst_p99_ms=61, burst_max_ms=150,
+                            availability_gets=720, availability_heads=100_000, read_bytes=12_000_000,
+                            puts=380, authority_puts=0))
                     for target in ("hot", "uniform"):
                         row = dict(batch=batch, shared=shared, mode=mode, target=target)
                         yield "verified assignment load " + json.dumps(row)
@@ -385,6 +395,26 @@ class DiscoveryScaleTests(unittest.TestCase):
                         yield "verified 999 survivors with gossip suspended after both repairs"
                     yield "verified 996 current service heartbeats after repair, minimum sequence 3"
                     yield "verified 996 withdrawals in 8000 ms, 0 services retained"
+
+    def test_overload_requires_both_modes_and_exact_typed_outcomes_before_recovery(self):
+        lines = list(self.load_proofs(overload=True))
+        output = "\n".join(lines)
+        scale.verify_recovery(output, load=True, overload=True)
+        with self.assertRaises(ValueError):
+            scale.verify_recovery(output, load=True)
+        proofs = [line for line in lines if line.startswith("verified assignment overload ")]
+        self.assertEqual(len(proofs), 2)
+        for proof in proofs:
+            for replacement in ("", proof + "\n" + proof, proofs[1 - proofs.index(proof)]):
+                with self.assertRaises(ValueError):
+                    scale.verify_recovery(output.replace(proof, replacement, 1), load=True, overload=True)
+        for key, value in (("authority_puts", 1), ("overloaded", 19_199), ("uniform_verified", 0),
+                           ("hot_verified", True), ("bursts", 599), ("burst_max_ms", 2000),
+                           ("elapsed_ms", 59_999), ("puts", 0), ("availability_heads", 0)):
+            row = json.loads(proofs[0].removeprefix("verified assignment overload "))
+            row[key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                scale.verify_overload("verified assignment overload " + json.dumps(row))
 
     def test_each_load_case_needs_its_own_recovery_proofs(self):
         lines = list(self.load_proofs())
@@ -419,8 +449,11 @@ class DiscoveryScaleTests(unittest.TestCase):
         with patch.dict(os.environ, {key: "private"}), patch("subprocess.run",
                 return_value=subprocess.CompletedProcess([], 0, results(scale.LOAD), "")) as run, \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            scale.run_hybrid(scale.LOAD, None)
-            scale.run_hybrid(scale.LOAD, None)
+            with patch.dict(os.environ, {"CELLULE_TEST_DISCOVERY_OVERLOAD": "1"}):
+                scale.run_hybrid(scale.LOAD, None)
+                scale.run_hybrid(scale.LOAD, None, overload=True)
+            self.assertNotIn("CELLULE_TEST_DISCOVERY_OVERLOAD", run.call_args_list[0].kwargs["env"])
+            self.assertEqual(run.call_args_list[1].kwargs["env"]["CELLULE_TEST_DISCOVERY_OVERLOAD"], "1")
             prefixes = {call.kwargs["env"][key] for call in run.call_args_list}
             self.assertEqual(len(prefixes), 2)
             self.assertTrue(all(prefix.startswith("private/load-") for prefix in prefixes))

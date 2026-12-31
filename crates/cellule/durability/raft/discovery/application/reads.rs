@@ -87,16 +87,32 @@ impl Reads {
         let state = self.clone();
         let read = async move {
             asyncrt::sleep(Duration::from_millis(1)).await;
-            {
+            let grouped = {
                 let mut q = state.0.lock();
                 if epoch != q.epoch {
                     return Err(Arc::new(FleetCatalogError::Conflict));
                 }
-                q.pending.retain(|p| p.phase != phase);
-            }
+                let index = q
+                    .pending
+                    .iter()
+                    .position(|p| p.phase == phase)
+                    .ok_or_else(|| Arc::new(FleetCatalogError::Conflict))?;
+                q.pending.swap_remove(index).admitted > 1
+            };
             let result = phase
                 .purpose()
-                .during(reader.shared_service_status(node, LIMIT, phase.purpose(), generation))
+                .during(async {
+                    // A hot endpoint already has a cohort. Issue its fresh
+                    // check now, leaving cross-instance collection windows
+                    // for singleton reads spread over many endpoints.
+                    if grouped {
+                        reader.service_status(node, LIMIT).await
+                    } else {
+                        reader
+                            .shared_service_status(node, LIMIT, phase.purpose(), generation)
+                            .await
+                    }
+                })
                 .await
                 .map_err(Arc::new);
             let mut q = state.0.lock();

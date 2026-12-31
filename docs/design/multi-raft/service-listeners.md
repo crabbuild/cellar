@@ -149,8 +149,8 @@ change alone preserves an assignment. The client needs no gossip listener.
 | Failure | Discard failed dials. Never infer the outcome of an application write from a dropped stream |
 
 Named resolvers and enrolled applications group checks by instance, credential and phase. Manual applications and exact-ID resolvers opt in with `with_shared_reads()`.
-The instance queue and first [catalog read](../../../crates/cellule/durability/raft/fleet_catalog/service_observations.rs) each collect for 1 ms within the original deadline. Shard reads and rechecks add no timer.
-Queues close before I/O. Each instance verifies its grant, signature, expiry and connection independently.
+Instances collect for 1 ms. Only singletons wait another 1 ms per [catalog and shard queue](../../../crates/cellule/durability/raft/fleet_catalog/service_observations.rs).
+Queues close before I/O. Each instance checks its grant, signature, expiry and connection independently.
 
 - Use `catalog.set_service_read_mode(generation, mode)` with the generation from `service_read_status()`. Reapply overrides on each catalog open.
 - Start in `Direct`. In [Shadow](../../../crates/cellule/durability/raft/fleet_catalog/service_reads.rs), each proposed check needs a fresh direct confirmation.
@@ -195,8 +195,8 @@ Require exact read-back after a lost response. A missed deadline stops the liste
 - Inspect `heartbeat_routing(shard)`. Call `append_heartbeat_standby` with the current policy and tail pin.
   Persist and distribute the chain to every publisher. Reprovision after eight writers.
   `hold_heartbeat_failover(shard, true)` blocks new local promotions. Dispatched requests may finish.
-- Status can reuse a decoded shard after a fresh HEAD matches version, ETag, size and commit time.
-  Confirmation, historical proofs and new versions require GET. Verify signed rows and current authority on every read.
+- Reuse decoded shards only after HEAD matches version, ETag, size and commit time. New versions and historical proofs require GET.
+  In `Configured`, shared applications group acknowledged remote renewals for 4 ms before a fresh GET. Publishers verify authority and signed receipts independently.
 - Stagger renewals across 32 shards of up to 64 rows and 64 KiB each. Missing versions or a full shard can block admission.
   Expiry preserves the publication until recovery or withdrawal. Identity claims survive both. Expiry cannot remove a voter.
 - For a [format change](../../../crates/cellule/durability/raft/fleet_catalog/service_batches/rollout.rs), check `endpoint.heartbeat_batch()` and set `registration.replaces` to the current boot.
@@ -233,7 +233,7 @@ Rejection stops the listener. Failed reads cannot extend trust. Certificate clai
 - Inspect `catalog.heartbeat_shard(node, timeout)` for occupancy, size and writer epoch.
   `catalog.object_traffic().activity` attributes adapter calls by verification phase, managed trust, registration, heartbeat and movement.
   These overlap object totals. SDK retries and storage charges require provider logs.
-- Run [`--hybrid-load --load-repetitions 2`](../../../tools/multi-raft/discovery_scale.py) on isolated versioned RustFS. Exercise hot and uniform traffic for individual and batched heartbeats with direct and shared reads, first with active Foca and again with all 1,000 listeners suspended.
+- Run [`--hybrid-load --sustained-overload --load-repetitions 2`](../../../tools/multi-raft/discovery_scale.py) on isolated versioned RustFS. Test hot and uniform traffic with active and suspended gossip. Shared batches must reduce both uniform reads and bytes against direct batches.
 - Steady state requires zero authority PUTs and zero automatic renewals. Check `activity.discovery_renewal` for managed and service generation writes. A generation change needs a fenced catalog commit. Replaying that exact change checks its receipt without another write.
 - `--availability-prices` takes GET/HEAD and PUT rates per thousand and the rate per GiB read.
   Run `--hybrid-recovery` for suspended repair or `--hybrid-churn` for ten replacements under writes. Only availability uses RustFS. Compare observed renewals and roster changes with convergence time after the last scheduled replacement.
