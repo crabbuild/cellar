@@ -147,6 +147,37 @@ class DiscoveryScaleTests(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, "Incomplete retained"):
                 scale.retained_heartbeats(env, scale.RECOVERY)
 
+    def test_reconcile_retention_by_profile_even_if_libtest_reorders_cases(self):
+        def record(batch, writes, size):
+            empty = dict(puts=0, conditional_puts=0, attempted_write_bytes=0)
+            active = dict(puts=writes, conditional_puts=writes, attempted_write_bytes=size)
+            return "service traffic through shutdown " + json.dumps(dict(
+                batches=active if batch else empty, individual=empty if batch else active))
+
+        def inventory(case, versions, size):
+            return dict(case=case, versions=versions, current_bytes=1, historical_bytes=size - 1)
+
+        a = record(True, 13, 59)
+        b = record(False, 25, 35)
+        scale.reconcile_heartbeats(a, [inventory(scale.RECOVERY[0], 13, 59)])
+        pair = [inventory(scale.HYBRID[0], 25, 35), inventory(scale.HYBRID[1], 13, 59)]
+        scale.reconcile_heartbeats(a + "\n" + b, pair)
+        for invalid in ("", a, b, a + "\n" + a, record(True, 12, 59) + "\n" + b,
+                        a + "\n" + record(False, 25, 36), a + "\n" + record(False, 26, 35)):
+            with self.assertRaises(ValueError):
+                scale.reconcile_heartbeats(invalid, pair)
+
+        def sample(mode, target):
+            return "verified assignment load " + json.dumps(dict(mode=mode, shared=True, batch=True, target=target))
+        active = next(key for key in scale.LOAD if key.endswith("batch_shared"))
+        inventory_rows = [inventory(active, 13, 59), inventory(active + "_targeted", 14, 70)]
+        logs = [sample("targeted", "hot"), sample("targeted", "uniform"), record(True, 14, 70),
+                sample("active", "hot"), sample("active", "uniform"), a]
+        scale.reconcile_heartbeats("\n".join(logs), inventory_rows)
+        for invalid in (logs[1:], logs + [logs[0]], logs[:2] + [a] + logs[3:5] + [logs[2]]):
+            with self.assertRaises(ValueError):
+                scale.reconcile_heartbeats("\n".join(invalid), inventory_rows)
+
     def test_versioned_probe_requires_the_original_bytes_and_version(self):
         def reply(status=200, body=b"", etag=None, version=None, modified="now", length="6"):
             response = MagicMock(status=status, headers={"ETag": etag, "x-amz-version-id": version,

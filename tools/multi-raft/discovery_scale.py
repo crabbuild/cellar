@@ -8,7 +8,8 @@ With --backend, provide a running local.py backend. The runner allocates a
 fresh versioned bucket and checks guest clock offset before and after the run.
 Sample clock steps throughout the trial on each controlled kernel.
 After withdrawal, --backend inventories retained versions and payload bytes for
-each full trial. Its LIST calls are separate from timed workload traffic.
+each full trial. Compare them with submitted PUTs and bytes through shutdown.
+Inventory LIST calls are separate from timed workload traffic.
 Keep host and guest clocks within 500 ms throughout. Without --backend supply
 the explicit loopback RustFS fixture environment and a fresh versioned prefix.
 
@@ -313,6 +314,7 @@ def run_hybrid(selected, backend):
     if backend:
         inventory = retained_heartbeats(env, selected)
         print("retained heartbeat versions", json.dumps(inventory), file=sys.stderr)
+        reconcile_heartbeats(result.stderr, inventory)
     return result.stderr
 
 
@@ -422,6 +424,49 @@ def retained_heartbeats(env, selected):
             raise ValueError(f"Incomplete retained heartbeat history for {case}")
         inventory.append(dict(case=case, **counts))
     return inventory
+
+
+def reconcile_heartbeats(output, inventory):
+    """Match provider versions against full-lifecycle PUTs, including lost replies.
+
+    Libtest executes serially but may reorder selectors. Identify each load
+    case by its two samples, never by its position in the command line.
+    """
+    expected = {item["case"]: item for item in inventory}
+    if not expected or len(expected) != len(inventory):
+        raise ValueError("Missing or repeated heartbeat inventory")
+    workloads = set()
+    for line in output.splitlines():
+        if line.startswith("verified assignment load "):
+            row = json.loads(line.removeprefix("verified assignment load "))
+            profile = "batch" if row["batch"] else "individual"
+            reads = "shared" if row["shared"] else "direct"
+            suffix = "_targeted" if row["mode"] == "targeted" else ""
+            case = f"raft::discovery::quorum_tests::rustfs_load_{profile}_{reads}{suffix}"
+            workloads.add((case, row["target"]))
+        if not line.startswith("service traffic through shutdown "):
+            continue
+        counters = json.loads(line.removeprefix("service traffic through shutdown "))
+        active = [name for name in ("individual", "batches") if counters[name]["puts"]]
+        if len(active) != 1:
+            raise ValueError("Expected writes to exactly one heartbeat format")
+        batch = active[0] == "batches"
+        matches = [key for key in expected
+                   if ("_individual_" not in key) == batch
+                   and workloads == ({(key, "hot"), (key, "uniform")} if key in LOAD else set())]
+        if len(matches) != 1:
+            raise ValueError("Missing or ambiguous heartbeat traffic sample")
+        workloads.clear()
+        case = matches[0]
+        stored = expected.pop(case)
+        sent = counters[active[0]]
+        # These isolated cases inject a lost response after commit. A
+        # rejected or ambiguous PUT needs a separate fault investigation.
+        if (sent["puts"] != sent["conditional_puts"] or sent["puts"] != stored["versions"]
+                or sent["attempted_write_bytes"] != stored["current_bytes"] + stored["historical_bytes"]):
+            raise ValueError(f"Unreconciled heartbeat versions or bytes for {case}")
+    if expected or workloads:
+        raise ValueError("Incomplete heartbeat traffic samples")
 
 
 def verify_recovery(output):
