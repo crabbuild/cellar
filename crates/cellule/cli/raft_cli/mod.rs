@@ -287,6 +287,18 @@ async fn execute(options: &options::Options) -> Result<Value> {
             if view.observed_revision == 0 || view.active.as_ref().is_some_and(|v| v.terminal) {
                 return Err(unavailable());
             }
+            if let Some(controller) = &view.controller {
+                controller.validate().map_err(|_| unavailable())?;
+                if controller.clean_elapsed_ms.is_some()
+                    && view
+                        .automation_hold
+                        .as_ref()
+                        .and_then(|hold| hold.reviewed_revision)
+                        .is_none()
+                {
+                    return Err(unavailable());
+                }
+            }
             for operation in view.active.iter().chain(view.placement.iter()) {
                 operation.validate().map_err(|_| unavailable())?;
                 check_catalog(Some(&view.catalog_id), &operation.catalog_id)?;

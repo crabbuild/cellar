@@ -57,7 +57,8 @@ pub trait FleetFailureRecoveryPlatform: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<FleetIsolationAttestation>> + Send + 'a>>;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FleetFailureRecoveryPhase {
     IsolationPending,
     Repairing,

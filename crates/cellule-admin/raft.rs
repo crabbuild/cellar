@@ -232,10 +232,11 @@ pub(crate) async fn status_metrics(
             .automation_hold
             .is_some_and(|h| h.reviewed_revision.is_none()),
     );
-    let text = format!(
+    let mut text = format!(
         "# TYPE cellule_raft_automation_held gauge\ncellule_raft_automation_held {held}\n\
          # TYPE cellule_raft_automation_review_pending gauge\ncellule_raft_automation_review_pending {pending}\n"
     );
+    append_controller_metrics(&mut text, status.controller.as_ref());
     Ok((
         [(
             axum::http::header::CONTENT_TYPE,
@@ -244,6 +245,53 @@ pub(crate) async fn status_metrics(
         text,
     )
         .into_response())
+}
+
+// Emit no synthetic zero ages or counts when there is no local sample. Keep
+// identities and operation IDs in the authorized status response only.
+fn append_controller_metrics(
+    text: &mut String,
+    controller: Option<&cellule::fleet::management::RaftFleetController>,
+) {
+    use std::fmt::Write as _;
+    let mut gauge = |key: &str, value: u64| {
+        let _ = writeln!(
+            text,
+            "# TYPE cellule_raft_controller_{key} gauge\ncellule_raft_controller_{key} {value}"
+        );
+    };
+    gauge("observed", u64::from(controller.is_some()));
+    let Some(view) = controller else {
+        return;
+    };
+    gauge("matches_control", u64::from(view.matches_control));
+    gauge(
+        "consecutive_round_failures",
+        u64::from(view.consecutive_round_failures),
+    );
+    for (name, count) in [
+        ("active_peers", view.active_peers),
+        ("healthy_peers", view.healthy),
+        ("suspect_peers", view.suspect),
+        ("unavailable_peers", view.unavailable),
+        ("unknown_peers", view.unknown),
+    ] {
+        gauge(name, count as u64);
+    }
+    if let Some(age) = view.round_age_ms {
+        gauge("round_age_ms", age);
+    }
+    if let Some(elapsed) = view.clean_elapsed_ms {
+        gauge("clean_elapsed_ms", elapsed);
+    }
+    if let Some(witness) = &view.witness {
+        gauge("witness_failures", u64::from(witness.failures));
+        gauge("witness_age_ms", witness.age_ms);
+    }
+    if let Some(repair) = &view.repair {
+        gauge("verified_histories", repair.verified_histories);
+        gauge("total_histories", repair.total_histories);
+    }
 }
 
 pub(crate) async fn status(

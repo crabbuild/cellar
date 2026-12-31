@@ -192,6 +192,9 @@ impl MovementServiceWork {
         } else if let Some(recovery) = &mut self.recovery {
             recovery.admit_origin(host)?;
         }
+        if self.detection.is_some() || self.recovery.is_some() {
+            registration.publish_detection(self.catalog.catalog_id()?, self.status.subscribe())?;
+        }
         self.node_stop = Some(registration.stop_receiver());
         self._registration = Some(registration);
         if let Some(detection) = &mut self.detection {
