@@ -1126,20 +1126,33 @@ async fn inspect_current(
     node: NodeId,
     revision: u64,
 ) -> Result<RaftHostObservation> {
-    let deadline = Instant::now() + TIMEOUT;
+    let started = Instant::now();
+    let deadline = started + TIMEOUT;
     let mut last_error = None;
+    let mut attempts = 0_u32;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         ensure!(
             !remaining.is_zero(),
-            "daemon could not inspect {node:?} at fleet revision {revision}: {last_error:?}"
+            "daemon could not inspect {node:?} at fleet revision {revision} after {attempts} attempts: {last_error:?}"
         );
+        attempts += 1;
         match RaftCellsOperator::new(service)
             .inspect_peer_node(node, revision, remaining)
             .await
         {
-            Ok(observed) => return Ok(observed.view),
-            Err(error) => last_error = Some(error),
+            Ok(observed) => {
+                tracing::debug!(target: "cellule_raft_repair", ?node, revision, attempts,
+                    elapsed_ms = started.elapsed().as_millis(), "inspection verified");
+                return Ok(observed.view);
+            }
+            Err(error) => {
+                if attempts.is_power_of_two() {
+                    tracing::debug!(target: "cellule_raft_repair", ?node, revision, attempts,
+                        elapsed_ms = started.elapsed().as_millis(), ?error, "inspection retry");
+                }
+                last_error = Some(error);
+            }
         }
         cellule::asyncrt::sleep(Duration::from_millis(10)).await;
     }

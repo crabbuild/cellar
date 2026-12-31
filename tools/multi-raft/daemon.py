@@ -209,7 +209,34 @@ def verify_standby(events):
             and joined["startup_cancelled"], "standby boot, binding or joined startup proof differs")
 
 
+def verify_observer(events):
+    lease = "repair_observer_lease"
+    phases = ("repair_worker_ready", lease, "repair_failure_joined", "repair_removal_receipt",
+              lease, lease, "repair_removed")
+    records = [event for event in events if event["phase"] in phases]
+    require(tuple(event["phase"] for event in records) == phases, "missing ordered observer evidence")
+    _, start, failed, receipt, before, after, removed = records
+    require(receipt["member"] == failed["member"] == removed["member"]
+            and receipt["revision"] == removed["revision"]
+            and receipt["isolation_digest"] == removed["isolation_digest"]
+            and receipt["isolation_digest"] != "0" * 64, "independent inspection differs from removal receipt")
+    require([event["stage"] for event in (start, before, after)] ==
+            ["before_loss", "before_inspection", "after_inspection"], "misordered observer lease reads")
+    identity = start["identity_sha256"]
+    require(re.fullmatch(r"[0-9a-f]{64}", identity) and identity != "0" * 64
+            and all(row["identity_sha256"] == identity for row in (before, after)),
+            "observer identity changed during repair")
+    for row in (start, before, after):
+        require(all(type(row[key]) is int and row[key] >= 0 for key in ("observed_ms", "expires_ms", "read_ms"))
+                and 0 < row["expires_ms"] - row["observed_ms"] <= 1000,
+                "missing or expired one-second observer lease")
+    require(start["observed_ms"] <= before["observed_ms"] <= after["observed_ms"]
+            and start["expires_ms"] < before["expires_ms"] <= after["expires_ms"],
+            "original observer did not renew through inspection")
+
+
 def verify_repair(events):
+    verify_observer(events)
     phases = ("repair_standby_ready", "repair_worker_ready", "repair_failure_joined", "repair_removed",
               "repair_replacement_sql", "repair_replacement_sql", "repair_drain_complete")
     records = [event for event in events if event["phase"] in phases]

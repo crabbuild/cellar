@@ -252,6 +252,10 @@ python3 tools/multi-raft/daemon.py --image "$image" \
 
 Three voters need five CPUs and 11.5 GiB, and four need six CPUs and 14.5 GiB.
 `record.json` holds the outcome. Each image mode has an operation journal.
+Repair checks the observer's RustFS lease before voter loss and on both sides
+of live membership inspection. A removal receipt alone leaves the drill
+unconfirmed. If inspection fails, compare the lease headroom and inspection
+retries in the controller log before reconciling the existing removal.
 
 ## Test the public primitives
 
