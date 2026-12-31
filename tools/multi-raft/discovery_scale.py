@@ -79,6 +79,7 @@ LIBRARY = (
     "raft::discovery::service_owner_tests::heartbeat_operator_rejects_stale_and_reused_standbys",
     "raft::fleet_catalog::service_batches::tests::decoded_shards_require_identical_bytes_policy_and_catalog",
     "raft::fleet_catalog::service_batches::tests::only_exact_version_metadata_can_reuse_a_batch_body",
+    "raft::fleet_catalog::service_batches::tests::completed_or_abandoned_turn_cannot_flush_the_next_cohort",
     "raft::discovery::service_owner_tests::targeted_service_resume_requires_new_generation_and_preserves_boot",
     "raft::discovery::service_owner_tests::mixed_issuer_progress_waits_for_service_boot_replacement",
     "raft::fleet_catalog::service_batches::tests::deadline_during_encoding_preserves_old_receipt_and_healthy_neighbors",
@@ -106,6 +107,7 @@ LIBRARY = (
     "raft::discovery::tests::local_pressure_slows_gossip_without_extending_probe_deadlines",
     "raft::discovery::tests::connected_seed_fanout_leaves_capacity_for_a_probe",
     "raft::fleet_catalog::service_observations::tests::seal_before_io_and_never_reuse_completed_reads",
+    "raft::fleet_catalog::service_observations::tests::initial_cut_coalesces_until_io_and_drops_cancelled_reads",
     "raft::fleet_catalog::service_observations::tests::isolate_phase_owner_policy_and_read_generation",
     "raft::fleet_catalog::service_observations::tests::cancellation_and_failure_do_not_authorize_or_retry",
     "raft::discovery::tests::suspension_during_renewal_closes_transport_and_preserves_publication",
@@ -358,7 +360,8 @@ def compare_load(output, prices=None):
                   "availability_gets", "availability_puts", "historical_gets", "availability_heads",
                   "availability_lists", "conditional_puts", "other_format_puts",
                   "availability_read_bytes", "availability_write_bytes", "authority_gets",
-                  "authority_puts", "conflicts", "errors", "cancelled")
+                  "authority_puts", "authority_heads", "automatic_renewals", "renewal_reads",
+                  "renewal_puts", "conflicts", "errors", "cancelled")
         if any(type(row.get(k)) is not int or row[k] < 0 for k in fields):
             raise ValueError("Invalid workload counters")
         # The p99 for each phase can refer to a different call. Each phase is
@@ -384,6 +387,7 @@ def compare_load(output, prices=None):
                 or (row["batch"] and row["availability_heads"] == 0)
                 or row["availability_gets"] < max(row["availability_puts"], row["historical_gets"])
                 or row["conditional_puts"] != row["availability_puts"] or row["other_format_puts"]
+                or row["automatic_renewals"] or row["renewal_puts"]
                 or row["availability_lists"] or row["authority_puts"] or row["cancelled"] or row["errors"] or row["conflicts"]):
             raise ValueError(f"Unqualified assignment sample {row}")
         rows[key] = row

@@ -240,7 +240,7 @@ impl Default for HeartbeatIo {
     fn default() -> Self {
         Self {
             individual: Default::default(),
-            before: Default::default(),
+            before: service_observations::Queue::initial(),
             after: Default::default(),
             shards: std::array::from_fn(|_| Default::default()),
             latest: std::array::from_fn(|_| Default::default()),
@@ -332,6 +332,29 @@ struct Lane {
     held: AtomicBool,
     pending: parking_lot::Mutex<Vec<Pending>>,
     flush: Mutex<()>,
+}
+
+enum FlushTurn {
+    Finished(Result<Receipt>),
+    Dispatch(Vec<Pending>),
+}
+
+impl Lane {
+    // Called under the flush lock. A previous dispatcher may have resolved
+    // our receipt between polling the receiver and acquiring the lock. Its
+    // waiters must not drain a later cohort before its collection window.
+    fn begin_flush(&self, receive: &mut oneshot::Receiver<Result<Receipt>>) -> FlushTurn {
+        use oneshot::error::TryRecvError;
+        match receive.try_recv() {
+            Ok(result) => FlushTurn::Finished(result),
+            Err(TryRecvError::Closed) => FlushTurn::Finished(Err(FleetCatalogError::Unconfirmed)),
+            Err(TryRecvError::Empty) => {
+                let mut pending = std::mem::take(&mut *self.pending.lock());
+                pending.retain(|p| !p.reply.is_closed());
+                FlushTurn::Dispatch(pending)
+            }
+        }
+    }
 }
 
 pub(super) struct Writer {
@@ -958,8 +981,10 @@ impl FleetCatalog {
             result = &mut receive => return result.map_err(|_| FleetCatalogError::Unconfirmed)?,
             guard = turn => guard,
         };
-        let mut pending = std::mem::take(&mut *lane.pending.lock());
-        pending.retain(|p| !p.reply.is_closed());
+        let pending = match lane.begin_flush(&mut receive) {
+            FlushTurn::Finished(result) => return result,
+            FlushTurn::Dispatch(pending) => pending,
+        };
         if !pending.is_empty() {
             // Do not select on our own receipt during dispatch. It may be
             // ready while the remaining publishers still need their proofs.

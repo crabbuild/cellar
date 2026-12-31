@@ -535,7 +535,7 @@ impl FleetCatalog {
             changes: vec![service_change(node, Some(boot), Some(bytes))],
         };
         mutation.validate()?;
-        self.run(timeout, async {
+        let renewal = self.run(timeout, async {
             let cut = self.inner.current().await?;
             if cut.revision() == base.revision() {
                 if hash(&encode(HEAD_KIND, &cut.head, ROOT_LIMIT)?) != base.root_digest {
@@ -560,8 +560,10 @@ impl FleetCatalog {
             ))
             .await?;
             Ok(commit.applied_revision)
-        })
-        .await
+        });
+        crate::bucket::CatalogPurpose::DiscoveryRenewal
+            .during(renewal)
+            .await
     }
 
     pub(super) async fn apply_service_change(

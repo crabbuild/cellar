@@ -1090,7 +1090,7 @@ impl AssignmentLoad {
         let initial = previous.iter().sum::<u64>();
         eprintln!("verified pre-load convergence with {initial} automatic renewals");
         for hot in [true, false] {
-            let sample = self.measure(hot, mode).await?;
+            let mut sample = self.measure(hot, mode).await?;
             barrier()?;
             let mut renewals = 0;
             for (index, (monitor, before)) in monitors.iter().zip(&mut previous).enumerate() {
@@ -1106,6 +1106,7 @@ impl AssignmentLoad {
                 }
             }
             eprintln!("automatic renewals during load hot={hot}: {renewals}");
+            sample["automatic_renewals"] = renewals.into();
             eprintln!("verified assignment load {sample}");
         }
         Ok(())
@@ -1209,6 +1210,8 @@ impl AssignmentLoad {
             "confirm_reads": reads(|t| &t.client_confirm),
             "admit_reads": reads(|t| &t.server_admit),
             "managed_trust_reads": reads(|t| &t.managed_trust),
+            "renewal_reads": reads(|t| &t.discovery_renewal),
+            "renewal_puts": after.activity.discovery_renewal.puts-before.activity.discovery_renewal.puts,
             "heartbeat_reads": reads(|t| &t.heartbeat),
             "movement_reads": reads(|t| &t.movement),
             "mode":mode, "target": target, "batch": batch, "shared": shared, "owners": targets.len(),
@@ -1221,6 +1224,7 @@ impl AssignmentLoad {
             "conflicts": a.conflicts-b.conflicts, "cancelled": a.cancelled-b.cancelled,
             "errors": a.failures-b.failures, "authority_gets": after.authority.gets-before.authority.gets,
             "authority_puts": after.authority.puts-before.authority.puts,
+            "authority_heads": after.authority.heads-before.authority.heads,
             "availability_lists": a.lists-b.lists,
             "conditional_puts": a.conditional_puts-b.conditional_puts,
             "other_format_puts": (after.individual.puts - before.individual.puts)

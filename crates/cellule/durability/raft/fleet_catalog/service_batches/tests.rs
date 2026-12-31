@@ -141,6 +141,38 @@ fn pending(n: u8, deadline: u64) -> (Pending, oneshot::Receiver<Result<Receipt>>
 }
 
 #[test]
+fn completed_or_abandoned_turn_cannot_flush_the_next_cohort() {
+    let lane = Lane::default();
+    let _guard = lane.flush.try_lock().unwrap();
+    let (done, mut completed) = pending(1, 10);
+    let (aborted, mut abandoned) = pending(2, 10);
+    assert!(done.reply.send(Err(FleetCatalogError::Conflict)).is_ok());
+    drop(aborted);
+
+    let (next, mut fresh) = pending(3, 20);
+    let (cancelled, gone) = pending(4, 20);
+    let (neighbor, _live) = pending(5, 20);
+    drop(gone);
+    lane.pending.lock().extend([next, cancelled, neighbor]);
+    assert!(matches!(
+        lane.begin_flush(&mut completed),
+        FlushTurn::Finished(Err(FleetCatalogError::Conflict))
+    ));
+    assert!(matches!(
+        lane.begin_flush(&mut abandoned),
+        FlushTurn::Finished(Err(FleetCatalogError::Unconfirmed))
+    ));
+    assert_eq!(lane.pending.lock().len(), 3);
+    let FlushTurn::Dispatch(entries) = lane.begin_flush(&mut fresh) else {
+        panic!("fresh caller lost its turn");
+    };
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].pulse.op.body.node, [3; 16]);
+    assert_eq!(entries[1].pulse.op.body.node, [5; 16]);
+    assert!(lane.pending.lock().is_empty());
+}
+
+#[test]
 fn deadline_during_encoding_preserves_old_receipt_and_healthy_neighbors() {
     let mut initial = batch();
     let (late, mut lost) = pending(1, 10);

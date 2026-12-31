@@ -29,15 +29,28 @@ struct Pending<T> {
     id: Arc<()>,
 }
 
-pub(super) struct Queue<T>(Arc<Mutex<Vec<Pending<T>>>>);
+pub(super) struct Queue<T> {
+    pending: Arc<Mutex<Vec<Pending<T>>>>,
+    initial: bool,
+}
 
 impl<T> Default for Queue<T> {
     fn default() -> Self {
-        Self(Arc::default())
+        Self {
+            pending: Arc::default(),
+            initial: false,
+        }
     }
 }
 
 impl<T: Clone + Send + Sync + 'static> Queue<T> {
+    pub(super) fn initial() -> Self {
+        Self {
+            initial: true,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn enqueue(
         &self,
         owner: &DomainToken,
@@ -45,7 +58,7 @@ impl<T: Clone + Send + Sync + 'static> Queue<T> {
         policy: Option<NonZeroU64>,
         read: impl Future<Output = Result<T>> + Send + 'static,
     ) -> Result<Shared<Read<T>>> {
-        let mut pending = self.0.lock();
+        let mut pending = self.pending.lock();
         pending.retain(|p| p.future.upgrade().is_some());
         for p in pending.iter_mut() {
             if p.group == group && p.policy == policy && p.owner.same_owner(owner) && p.waiters < 64
@@ -64,11 +77,17 @@ impl<T: Clone + Send + Sync + 'static> Queue<T> {
         }
         let id = Arc::new(());
         let claimed = id.clone();
-        let queue = self.0.clone();
+        let queue = self.pending.clone();
+        let initial = self.initial;
         let future = async move {
-            // Let already runnable callers join without adding a timer to
-            // every handshake. No late join once the read can have begun.
-            tokio::task::yield_now().await;
+            // Per-instance timers and heartbeat GETs can wake on different
+            // workers. Collect for one tick only at the first authority cut,
+            // inside the caller's deadline. Shard and recheck reads just yield.
+            if initial {
+                crate::asyncrt::sleep(std::time::Duration::from_millis(1)).await;
+            } else {
+                tokio::task::yield_now().await;
+            }
             queue.lock().retain(|p| !Arc::ptr_eq(&claimed, &p.id));
             read.await
         }

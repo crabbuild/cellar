@@ -149,7 +149,7 @@ change alone preserves an assignment. The client needs no gossip listener.
 | Failure | Discard failed dials. Never infer the outcome of an application write from a dropped stream |
 
 Named resolvers and enrolled applications group checks by instance, credential and phase. Manual applications and exact-ID resolvers opt in with `with_shared_reads()`.
-Within the original deadline, the 1 ms queue precedes [catalog and shard reads](../../../crates/cellule/durability/raft/fleet_catalog/service_observations.rs) shared across concurrent instances.
+The instance queue and first [catalog read](../../../crates/cellule/durability/raft/fleet_catalog/service_observations.rs) each collect for 1 ms within the original deadline. Shard reads and rechecks add no timer.
 Queues close before I/O. Each instance verifies its grant, signature, expiry and connection independently.
 
 - Use `catalog.set_service_read_mode(generation, mode)` with the generation from `service_read_status()`. Reapply overrides on each catalog open.
@@ -233,8 +233,8 @@ Rejection stops the listener. Failed reads cannot extend trust. Certificate clai
 - Inspect `catalog.heartbeat_shard(node, timeout)` for occupancy, size and writer epoch.
   `catalog.object_traffic().activity` attributes adapter calls by verification phase, managed trust, registration, heartbeat and movement.
   These overlap object totals. SDK retries and storage charges require provider logs.
-- Run [`--hybrid-load --load-repetitions 2`](../../../tools/multi-raft/discovery_scale.py) on isolated versioned RustFS. Compare individual and batched heartbeats with direct and shared reads.
-  Require hot and uniform samples with active Foca and again with all 1,000 listeners suspended.
+- Run [`--hybrid-load --load-repetitions 2`](../../../tools/multi-raft/discovery_scale.py) on isolated versioned RustFS. Exercise hot and uniform traffic for individual and batched heartbeats with direct and shared reads, first with active Foca and again with all 1,000 listeners suspended.
+- Steady state requires zero authority PUTs and zero automatic renewals. Check `activity.discovery_renewal` for managed and service generation writes. A generation change needs a fenced catalog commit. Replaying that exact change checks its receipt without another write.
 - `--availability-prices` takes GET/HEAD and PUT rates per thousand and the rate per GiB read.
   Run `--hybrid-recovery` for suspended repair or `--hybrid-churn` for ten replacements under writes. Only availability uses RustFS.
 

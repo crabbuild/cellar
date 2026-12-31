@@ -637,15 +637,26 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
         .await
         .is_err());
     assert_eq!(catalog.read(timeout).await?.revision(), trust.revision());
+    let before_renewal = catalog.object_traffic();
     let revision = reader
         .advance_discovery(&trust, ad, &signer, || false, timeout)
         .await?;
     assert_eq!(revision, trust.revision() + 1);
+    let committed = catalog.object_traffic();
+    assert!(
+        committed.activity.discovery_renewal.puts > before_renewal.activity.discovery_renewal.puts
+    );
     assert_eq!(
         reader
             .advance_discovery(&trust, ad, &signer, || false, timeout)
             .await?,
         revision
+    );
+    let replayed = catalog.object_traffic();
+    assert!(replayed.activity.discovery_renewal.gets > committed.activity.discovery_renewal.gets);
+    assert_eq!(
+        replayed.activity.discovery_renewal.puts,
+        committed.activity.discovery_renewal.puts
     );
     // A different proposal against the same stale cut cannot use
     // the receipt of the committed renewal, even for the same owner.

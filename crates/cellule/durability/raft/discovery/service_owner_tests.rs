@@ -416,6 +416,7 @@ async fn service_defunct_renews_the_exact_boot_and_rejects_stale_replay() -> Res
         .run(async {
             wait_running(&domain, &owner).await?;
             let trust = owner.monitor().loopback_trust().context("service trust")?;
+            let before = catalog.object_traffic();
             ensure!(matches!(
                 catalog
                     .renew_service(&trust, id, &sender, || false, TIMEOUT)
@@ -468,10 +469,23 @@ async fn service_defunct_renews_the_exact_boot_and_rejects_stale_replay() -> Res
                     && endpoint.process == service.process
                     && endpoint.revision == cut.revision() + 1
             );
+            let committed = catalog.object_traffic();
+            let puts = committed.activity.discovery_renewal.puts;
+            ensure!(puts > before.activity.discovery_renewal.puts);
+            ensure!(
+                committed.authority.puts - before.authority.puts
+                    == puts - before.activity.discovery_renewal.puts
+            );
             let replay = catalog
                 .renew_service(&trust, id, &tls, || false, TIMEOUT)
                 .await?;
             ensure!(replay == endpoint.revision);
+            let after = catalog.object_traffic();
+            ensure!(
+                after.activity.discovery_renewal.gets > committed.activity.discovery_renewal.gets
+            );
+            ensure!(after.activity.discovery_renewal.puts == puts);
+            ensure!(after.authority.puts == committed.authority.puts);
             let before = owner.page(None, 1)?.unwrap().rejected_frames;
             ensure!(sender
                 .send(tls.advertise, "localhost".into(), scope, packet.into())

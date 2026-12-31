@@ -301,7 +301,7 @@ class DiscoveryScaleTests(unittest.TestCase):
                         phase_p99_ms=dict(queue=50, connect=150, challenge=120),
                         resolve_reads=250 if shared else 500, confirm_reads=250 if shared else 500,
                         admit_reads=250 if shared else 500, managed_trust_reads=300, heartbeat_reads=42,
-                        movement_reads=0,
+                        movement_reads=0, authority_heads=0, automatic_renewals=0, renewal_reads=0, renewal_puts=0,
                         client_reads=500 if shared else 1000, availability_gets=3000,
                         availability_puts=200 if batch else 2000, historical_gets=20,
                         conditional_puts=200 if batch else 2000, other_format_puts=0,
@@ -331,7 +331,9 @@ class DiscoveryScaleTests(unittest.TestCase):
                 scale.compare_load(report([dict(rows[0], phase_p99_ms=phases), *rows[1:]]))
         for field, value in [("verified", 9999), ("p99_ms", 250), ("cancelled", 1),
                              ("elapsed_ms", 10300), ("availability_puts", 201),
-                             ("authority_puts", 1), ("availability_heads", 0), ("client_reads", 501), ("batch", 1),
+                             ("authority_puts", 1), ("automatic_renewals", 1), ("renewal_puts", 1),
+                             ("renewal_reads", -1), ("authority_heads", True),
+                             ("availability_heads", 0), ("client_reads", 501), ("batch", 1),
                              ("conditional_puts", 199), ("other_format_puts", 1),
                              ("admit_reads", 251), ("confirm_reads", 0), ("managed_trust_reads", 0),
                              ("availability_lists", 1), ("mode", "active"), ("mode", "observe_only")]:

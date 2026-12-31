@@ -27,7 +27,7 @@ async fn seal_before_io_and_never_reuse_completed_reads() {
         .unwrap();
     assert!(futures_util::poll!(&mut first).is_pending());
     assert!(futures_util::poll!(&mut first).is_pending());
-    assert!(queue.0.lock().is_empty());
+    assert!(queue.pending.lock().is_empty());
     // A read that has started, but whose answer has yet to arrive, is
     // already too old to satisfy a caller joining now.
     let late = queue
@@ -41,6 +41,47 @@ async fn seal_before_io_and_never_reuse_completed_reads() {
         .enqueue(&owner, RESOLVE, None, async { Ok(3) })
         .unwrap();
     assert_eq!(next.await.unwrap(), 3);
+    domain.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn initial_cut_coalesces_until_io_and_drops_cancelled_reads() {
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let owner = domain.services().domain_token().unwrap();
+    let queue = Queue::initial();
+    domain
+        .run(async {
+            let mut cancelled = queue
+                .enqueue(&owner, RESOLVE, None, async { Ok(0) })
+                .unwrap();
+            assert!(futures_util::poll!(&mut cancelled).is_pending());
+            drop(cancelled);
+            let (start, started) = tokio::sync::oneshot::channel();
+            let (finish, finished) = tokio::sync::oneshot::channel();
+            let mut first = queue
+                .enqueue(&owner, RESOLVE, None, async move {
+                    start.send(()).unwrap();
+                    Ok(finished.await.unwrap())
+                })
+                .unwrap();
+            assert!(futures_util::poll!(&mut first).is_pending());
+            let second = queue
+                .enqueue(&owner, RESOLVE, None, async { Ok(2) })
+                .unwrap();
+            let check = async {
+                started.await.unwrap();
+                assert!(queue.pending.lock().is_empty());
+                let late = queue
+                    .enqueue(&owner, RESOLVE, None, async { Ok(3) })
+                    .unwrap();
+                assert_eq!(late.await.unwrap(), 3);
+                finish.send(1).unwrap();
+            };
+            let (a, b, ()) = tokio::join!(first, second, check);
+            assert_eq!((a.unwrap(), b.unwrap()), (1, 1));
+        })
+        .await
+        .unwrap();
     domain.shutdown().await;
 }
 
@@ -122,11 +163,11 @@ async fn cancellation_and_failure_do_not_authorize_or_retry() {
     let readers: Vec<_> = (0..513)
         .map(|_| queue.enqueue(&owner, RESOLVE, None, read()).unwrap())
         .collect();
-    assert_eq!(queue.0.lock().len(), 8);
+    assert_eq!(queue.pending.lock().len(), 8);
     for reader in readers {
         assert!(reader.await.is_err());
     }
     assert_eq!(calls.load(Ordering::SeqCst), 10);
-    assert!(queue.0.lock().is_empty());
+    assert!(queue.pending.lock().is_empty());
     domain.shutdown().await;
 }
