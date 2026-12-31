@@ -370,18 +370,15 @@ The probe checks resource release each cycle and reports first, last, maximum an
 On Linux glibc it trims once after timing and records `rss_after_trim` while resident. Other platforms report null.
 
 [Native qualification](../../tools/qualification/unkernel/native.py) uses Docker to package an ARM64 guest on each native host.
-Cached OCI jobs use the compute profile, a 60-second guest lifetime and a 70-second handler. Use `linux-native-10k` for 10,000 commits per host.
-`mixed` needs two CPUs minimum. It verifies overlap with lower-priority npm on one CPU and SMP on all allowed CPUs.
-The 10,000-commit and full-day modes also run `mixed --unrestricted` with inherited affinity and priority.
-Each of five rounds per topology verifies two primer commits, a 32-commit batch overlapping an npm build and one commit after reopening the same workspace.
-Those 350 commits are independent of the isolated campaign.
+Cached OCI compute jobs allow 60 seconds per guest and 70 per handler. `mixed` needs two CPUs and lowers npm priority on one CPU.
 
 | SDK workflow mode | Minimum duration | Coverage |
 | --- | --- | --- |
 | `linux-managed-load` | 3 minutes | Two cells sharing a sandbox name, stale epochs, failed-command rollback and resource reclamation |
 | `linux-soak` | 15 minutes | Worker retirement, cache reuse and repeated guest lifecycles |
 | `linux-native` | 15 minutes | ARM64 and x86-64 hosts, [applications](../../tools/qualification/unkernel/applications.py), 20 commits per topology, concurrent npm builds, cold staging, SMP KWSNAP1 and a 64 MiB RSS growth budget |
-| `linux-native-day` | 24 hours | Same checks on dedicated Linux runners labeled `cellule-unkernel-soak` and `ARM64` or `X64` |
+| `linux-native-10k` | Workload dependent | 10,000 isolated commits per host plus 350 commits in five `mixed --unrestricted` rounds at 8 and 16 vCPUs with inherited scheduling |
+| `linux-native-day` | 24 hours | `linux-native` plus the 350 unrestricted commits on dedicated Linux runners labeled `cellule-unkernel-soak` and `ARM64` or `X64` |
 | `linux-coverage` | Workload dependent | Scale tests, managed worker recovery, dashboard leases and ARM64 image compatibility |
 | `linux-scale` | Workload dependent | Worker revocation, SMP forks, disk restore, large streams and gateway stress |
 | `linux-release-soak` | 2 hours | The release soak and memory samples alone |
