@@ -147,17 +147,17 @@ fallback. Never replay a mutation whose outcome is unknown.
 | Storage hosts | Verified active peer set and paged controller inventory | Storage admission authorizes placement evaluation |
 | Raft groups | Local replicas, replication load and concurrent movement | A new group on existing hosts creates no new gossip participants |
 
-Use two separate 1,000-node profiles. The mixed case has 996 automatically
-registered services and four managed hosts running two three-voter groups.
-The [storage case](multi-raft/fleet-scale.md#scope-and-sizing) has 1,000
-managed hosts. Report live group counts separately. Larger populations are
-optional stress tests.
+Test 996 registered listeners with four hosts and two three-voter groups separately from
+[1,000 storage hosts](multi-raft/fleet-scale.md#scope-and-sizing). Report live group counts.
+Run the single-process [mixed benchmark](../../tools/multi-raft/full_fleet.py) with
+`--idle-reads-under 100` to check total GET, HEAD and LIST rates. Sharing
+requires a common catalog family and execution domain.
 
 | Source of S3 requests | Nominal requests per second before retries | What can change |
 | --- | ---: | --- |
 | Managed pin and head, 250 ms interval | 8,000 for 1,000 hosts | Preserve direct [safety polls](multi-raft/discovery-operations.md#keep-trust-current) |
-| Mixed pin and head, 500 ms for services | 3,984 for listeners plus 32 for managed hosts | Share compatible reads within a host. Keep both schedules |
-| Mixed service heartbeats, five-second mean before contention | 199.2 individual PUTs | Trial 32 staggered batches every five seconds, about 6.4 PUTs |
+| Mixed pin and head, 500 ms for services | 3,984 for listeners plus 32 for managed hosts | [Collect](../../crates/cellule/durability/raft/fleet_catalog/service_observations.rs) listener and renewal checks for 200 ms before I/O within the original deadlines |
+| Mixed service heartbeats, five-second mean before contention | 199.2 individual PUTs | 32 staggered batches average 6.4 PUTs. Group opted-in confirmation GETs by shard and policy for 4 ms before I/O. Verify each receipt |
 
 These are sizing calculations. Count index pages, receipt reads, retries,
 version storage and transferred bytes separately. The batch estimate assumes

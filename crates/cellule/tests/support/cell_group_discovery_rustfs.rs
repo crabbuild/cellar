@@ -73,6 +73,8 @@ fn family(key: &str) -> &'static str {
         "fleet_metadata"
     } else if key.contains("/cell-group-archives/") || key.contains("/archives/") {
         "archive"
+    } else if key.contains("/raft/") && key.contains("/nodes/") {
+        "node_directory"
     } else if key.contains("/cell-groups/") {
         "group_directory"
     } else {

@@ -26,6 +26,14 @@ class FleetTraffic(unittest.TestCase):
         self.assertEqual(result["per_second"]["PUT"], 7.4)
         self.assertEqual(result["per_second"]["LIST"], 1)
 
+    def test_idle_budget_counts_head_and_list_and_fails_at_the_exact_limit(self):
+        row = dict(elapsed_ms=30_000, totals=dict(GET=2998, HEAD=1, LIST=1, PUT=250))
+        with self.assertRaisesRegex(ValueError, "3000 reads"):
+            full_fleet.check_idle_budget(row, 100)
+        full_fleet.check_idle_budget(row | {"elapsed_ms": 30_001}, 100)
+        with self.assertRaises(ValueError):
+            full_fleet.check_idle_budget(row | {"elapsed_ms": 29_999}, 100)
+
     def test_missing_evidence_and_accounting_errors_invalidate_the_run(self):
         for field, value in (("leases_renewed", 3), ("elapsed_ms", 29_999)):
             with self.assertRaises(ValueError):

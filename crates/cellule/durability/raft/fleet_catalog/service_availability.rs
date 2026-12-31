@@ -194,8 +194,8 @@ pub(super) struct Receipt {
 pub(super) enum ReadPurpose {
     Observe,
     Shared(service_observations::Group),
-    // Optional shared-read generation. The two surrounding authority cuts
-    // remain independent for every publisher.
+    // Only acknowledged renewals in a configured generation can share
+    // pending reads. Check the mutable authority again after the shard GET.
     Confirm(Option<u64>),
 }
 
@@ -248,6 +248,11 @@ impl FleetCatalog {
         purpose: ReadPurpose,
         queue: &service_observations::Queue<(Head, String)>,
     ) -> Result<FleetSnapshot> {
+        if matches!(purpose, ReadPurpose::Confirm(Some(_))) {
+            return self
+                .maintenance_cut(crate::bucket::CatalogPurpose::Heartbeat)
+                .await;
+        }
         let ReadPurpose::Shared(group) = purpose else {
             return self.inner.current().await;
         };
@@ -261,6 +266,18 @@ impl FleetCatalog {
             .await
             .map_err(service_observations::failure)?;
         self.inner.snapshot(head, token)
+    }
+
+    async fn published_endpoint(
+        &self,
+        cut: &FleetSnapshot,
+        id: NodeId,
+        purpose: ReadPurpose,
+    ) -> Result<Option<FleetServiceEndpoint>> {
+        match purpose {
+            ReadPurpose::Confirm(Some(_)) => self.heartbeat_endpoint(cut, id).await,
+            _ => self.endpoint_at(cut, id).await,
+        }
     }
 
     // A publication selects exactly one availability source. A configured
@@ -280,7 +297,7 @@ impl FleetCatalog {
         let mut cut = self
             .service_cut(purpose, &self.inner.heartbeat_io.before)
             .await?;
-        let Some(mut endpoint) = self.endpoint_at(&cut, id).await? else {
+        let Some(mut endpoint) = self.published_endpoint(&cut, id, purpose).await? else {
             return Ok(None);
         };
         if individual && endpoint.batch.is_none() {
@@ -302,7 +319,7 @@ impl FleetCatalog {
             if next.revision() <= cut.revision() {
                 return Err(FleetCatalogError::Conflict);
             }
-            let Some(latest) = self.endpoint_at(&next, id).await? else {
+            let Some(latest) = self.published_endpoint(&next, id, purpose).await? else {
                 return Ok(None);
             };
             if latest.boot == endpoint.boot && latest.batch == endpoint.batch {

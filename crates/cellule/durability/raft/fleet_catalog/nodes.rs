@@ -1241,8 +1241,30 @@ impl FleetCatalog {
         previous: Option<&FleetTrustSnapshot>,
         timeout: Duration,
     ) -> Result<FleetTrustSnapshot> {
+        self.read_trust(previous, timeout, false).await
+    }
+
+    pub(crate) async fn periodic_service_trust(
+        &self,
+        previous: &FleetTrustSnapshot,
+        timeout: Duration,
+    ) -> Result<FleetTrustSnapshot> {
+        self.read_trust(Some(previous), timeout, true).await
+    }
+
+    async fn read_trust(
+        &self,
+        previous: Option<&FleetTrustSnapshot>,
+        timeout: Duration,
+        periodic_service: bool,
+    ) -> Result<FleetTrustSnapshot> {
         self.run(timeout, async {
-            let snapshot = self.inner.current().await?;
+            let snapshot = if periodic_service {
+                self.maintenance_cut(crate::bucket::CatalogPurpose::Other)
+                    .await?
+            } else {
+                self.inner.current().await?
+            };
             let catalog = self.birth_owner()?.catalog;
             let cluster = ClusterId::new(self.inner.cluster)
                 .map_err(|_| FleetCatalogError::Corrupt("cluster"))?;

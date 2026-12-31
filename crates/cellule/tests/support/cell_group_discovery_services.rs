@@ -826,8 +826,8 @@ impl Prepared {
                 serde_json::to_string(&catalog.object_traffic())?
             );
         }
-        for result in results {
-            result??;
+        for (index, result) in results.into_iter().enumerate() {
+            result?.with_context(|| format!("service listener {index} during drain"))?;
         }
         outcome?;
         let elapsed = mono_ms() - drain;
