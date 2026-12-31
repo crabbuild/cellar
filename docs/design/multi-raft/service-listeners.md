@@ -94,10 +94,8 @@ accounts for staged reservations. The trust deadline stays at five seconds.
 
 ## Resolve a dependency
 
-For a single authenticated assignment, provision a separate application
-CA policy and distinct `FleetServiceCredentials` for each server boot and
-caller. Pass only the intended peer roots to each side. The server accepts
-clients signed by those roots. Keep authorization of individual operations inside the application.
+Use a separate application CA policy and distinct `FleetServiceCredentials` for each caller and server boot.
+Trust only the intended peer roots. The application must authorize each operation.
 
 ```rust
 use cellule::raft::hosting::{FleetServiceApplication, FleetServiceResolver};
@@ -110,10 +108,8 @@ let owner = owner.with_application(application)?;
 owner.run_bound(discovery_socket, stop).await?;
 ```
 
-Bind the application socket before registration. The
-[server](../../../crates/cellule/durability/raft/discovery/application/server.rs)
-checks the reserved server name and registers the application leaf and
-gossip leaf as distinct permanent claims in the same catalog commit. Use a fresh leaf of each kind on replacement.
+Bind before registration. The [server](../../../crates/cellule/durability/raft/discovery/application/server.rs) verifies the reserved name and atomically registers distinct permanent claims for the gossip and application leaves.
+Replace both leaves on every new boot.
 
 - Set the readiness watch to true after the application can serve the
   configured protocol. False or sender closure refuses new assignments.
@@ -151,6 +147,10 @@ change alone preserves an assignment. The client needs no gossip listener.
 Named resolvers and enrolled applications share concurrent checks for one instance, credential
 and phase. Select `with_shared_reads()` for manual applications and exact-ID resolvers.
 The 1 ms window uses the original deadline. Later checks always issue a fresh read.
+
+- Use `catalog.set_service_read_mode(generation, mode)` with the generation from `service_read_status()`. Reapply overrides on each catalog open.
+- Start in `Direct`. In [Shadow](../../../crates/cellule/durability/raft/fleet_catalog/service_reads.rs), each proposed check needs a fresh direct confirmation.
+- A mismatch or failed comparison refuses the assignment and forces direct reads. Review counters before choosing `Configured` to honor reader settings.
 
 Reserve each [named instance](../../../crates/cellule/durability/raft/discovery/application/names.rs)
 with the digest from `FleetServiceName::new` over namespace, service, protocol and capability.

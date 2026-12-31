@@ -4,7 +4,10 @@
 //! queue. A read leaves the queue before its first authority operation.
 use super::*;
 use crate::bucket::CatalogPurpose;
-use crate::raft::fleet_catalog::{FleetCatalogError, FleetServiceStatus};
+use crate::raft::fleet_catalog::{
+    Comparison, FleetCatalogError, FleetServiceAvailability, FleetServiceReadMode,
+    FleetServiceStatus,
+};
 use cellule_logic::consensus::NodeId;
 use futures_util::{
     future::{BoxFuture, Shared, WeakShared},
@@ -43,6 +46,7 @@ struct Queue {
     pending: Vec<Pending>,
     revision: u64,
     epoch: u64,
+    generation: u64,
 }
 
 #[derive(Clone, Default)]
@@ -54,8 +58,17 @@ impl Reads {
         phase: Phase,
         catalog: &FleetCatalog,
         node: NodeId,
+        generation: u64,
     ) -> Result<(u64, Shared<Read>), FleetServiceDialError> {
         let mut queue = self.0.lock();
+        if generation < queue.generation {
+            return Err(FleetServiceDialError::Superseded);
+        }
+        if generation != queue.generation {
+            queue.generation = generation;
+            queue.epoch = queue.epoch.wrapping_add(1);
+            queue.pending.clear();
+        }
         let epoch = queue.epoch;
         queue.pending.retain(|p| p.future.upgrade().is_some());
         if let Some(entry) = queue.pending.iter_mut().find(|p| p.phase == phase) {
@@ -121,14 +134,90 @@ pub(super) async fn status(
     node: NodeId,
     timeout: Duration,
 ) -> Result<Option<FleetServiceStatus>, FleetServiceDialError> {
-    let Some(reads) = reads else {
-        return Ok(phase
+    let direct = || async {
+        phase
             .purpose()
             .during(catalog.service_status(node, timeout))
-            .await?);
+            .await
+            .map_err(FleetServiceDialError::from)
     };
+    let Some(reads) = reads else {
+        return direct().await;
+    };
+    let policy = catalog.service_read_status();
+    if policy.mode == FleetServiceReadMode::Direct {
+        return direct().await;
+    }
+    let proposed = shared(reads, phase, catalog, node, policy.generation).await;
+    if policy.mode == FleetServiceReadMode::Configured {
+        if catalog.service_read_status().generation != policy.generation {
+            return Err(FleetServiceDialError::Superseded);
+        }
+        return proposed;
+    }
+    // Shadowing cannot authorize an assignment. Always perform a later,
+    // independent check inside this caller's original handshake budget.
+    let mut current = direct().await;
+    let comparison = match (&proposed, &mut current) {
+        (Ok(None), Ok(None)) => Comparison::Match,
+        (Ok(Some(before)), Ok(Some(after))) => compare(before, after),
+        (Ok(_), Ok(_)) => Comparison::Disagreement,
+        _ => Comparison::Failed,
+    };
+    if !catalog.finish_shadow_read(policy.generation, comparison) {
+        return Err(current
+            .err()
+            .or_else(|| proposed.err())
+            .unwrap_or(FleetServiceDialError::Superseded));
+    }
+    current
+}
+
+// Unrelated head changes and ordinary renewal can occur between the two
+// observations. Neither a changed binding nor an older proof is equivalent.
+fn compare(before: &FleetServiceStatus, after: &mut FleetServiceStatus) -> Comparison {
+    if !successor(&before.endpoint, &after.endpoint) {
+        return Comparison::Disagreement;
+    }
+    use FleetServiceAvailability::Live;
+    match (before.availability, after.availability) {
+        (
+            Live {
+                sequence: a,
+                expires_at_ms: old,
+            },
+            Live {
+                sequence: b,
+                expires_at_ms: new,
+            },
+        ) => {
+            let (Some(first), Some(second)) = (before.deadline, after.deadline) else {
+                return Comparison::Failed;
+            };
+            if !((a == b && old == new) || (a < b && old < new)) {
+                return Comparison::Disagreement;
+            }
+            let end = first.min(second);
+            if end <= asyncrt::mono_ms() {
+                return Comparison::Failed;
+            }
+            after.deadline = Some(end);
+            Comparison::Match
+        }
+        (a, b) if a == b => Comparison::Match,
+        _ => Comparison::Disagreement,
+    }
+}
+
+async fn shared(
+    reads: &Reads,
+    phase: Phase,
+    catalog: &FleetCatalog,
+    node: NodeId,
+    generation: u64,
+) -> Result<Option<FleetServiceStatus>, FleetServiceDialError> {
     // Each waiter is already inside its own absolute handshake deadline.
-    let (epoch, read) = reads.enqueue(phase, catalog, node)?;
+    let (epoch, read) = reads.enqueue(phase, catalog, node, generation)?;
     let result = read.await.map_err(|error| match *error {
         FleetCatalogError::Conflict => FleetServiceDialError::Unauthorized,
         FleetCatalogError::Overloaded => FleetServiceDialError::Overloaded,

@@ -5,7 +5,8 @@
 use super::*;
 use cellule::raft::hosting::{
     FleetServiceApplication, FleetServiceAvailability as Availability, FleetServiceConnection,
-    FleetServiceCredentials, FleetServiceDialError as DialError, FleetServiceResolver,
+    FleetServiceCredentials, FleetServiceDialError as DialError, FleetServiceReadMode as ReadMode,
+    FleetServiceResolver,
 };
 use std::{num::NonZeroU16, sync::atomic::AtomicUsize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -36,6 +37,15 @@ async fn serve(f: &Fixture, drain: Duration) -> Result<Live> {
 }
 
 async fn serve_capability(f: &Fixture, drain: Duration, capability: [u8; 32]) -> Result<Live> {
+    serve_checks(f, drain, capability, false).await
+}
+
+async fn serve_checks(
+    f: &Fixture,
+    drain: Duration,
+    capability: [u8; 32],
+    shared: bool,
+) -> Result<Live> {
     let (request, mut reg) = reserve_with_capability(f, capability).await?;
     let id = reg.reservation.spec.node;
     let root = tempfile::tempdir()?;
@@ -69,6 +79,11 @@ async fn serve_capability(f: &Fixture, drain: Duration, capability: [u8; 32]) ->
             }
         },
     )?;
+    let application = if shared {
+        application.with_shared_reads()
+    } else {
+        application
+    };
     let listener = Arc::new(
         FleetDiscoveryListener::for_durable_registration(
             journal,
@@ -104,6 +119,11 @@ async fn serve_capability(f: &Fixture, drain: Duration, capability: [u8; 32]) ->
         client.clone(),
         NonZeroU16::MIN,
     )?;
+    let resolver = if shared {
+        resolver.with_shared_reads()
+    } else {
+        resolver
+    };
     Ok(Live {
         _root: root,
         reg,
@@ -466,6 +486,17 @@ async fn paused_dial(
     Arc<fault::RegistryGate>,
     asyncrt::TaskHandle<Result<FleetServiceConnection, DialError>>,
 )> {
+    pause_at_read(f, live, 2).await
+}
+
+async fn pause_at_read(
+    f: &Fixture,
+    live: &Live,
+    turn: usize,
+) -> Result<(
+    Arc<fault::RegistryGate>,
+    asyncrt::TaskHandle<Result<FleetServiceConnection, DialError>>,
+)> {
     let gate = Arc::new(fault::RegistryGate::default());
     gate.armed.store(true, Ordering::Release);
     let waiter = gate.clone();
@@ -478,12 +509,87 @@ async fn paused_dial(
         live.resolver.connect(TIMEOUT).await,
         Err(DialError::Overloaded)
     ));
-    gate.armed.store(true, Ordering::Release);
-    gate.resume.notify_one();
-    // The second read follows a successful TLS exchange. The server waits
-    // for START and must not dispatch the interrupted assignment.
-    enter(f, &gate).await?;
+    // Each phase uses one read normally and two during shadow comparison.
+    // A paused final read follows TLS but still precedes START.
+    for _ in 1..turn {
+        gate.armed.store(true, Ordering::Release);
+        gate.resume.notify_one();
+        enter(f, &gate).await?;
+    }
     Ok((gate, task))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shadow_verifies_each_phase_and_rollback_rejects_inflight_reads() -> Result<()> {
+    let f = Fixture::new().await?;
+    let live = serve_checks(&f, TIMEOUT, [4; 32], true).await?;
+    live.ready.send_replace(true);
+    let before = f.catalog.read(TIMEOUT).await?;
+    let shadow = f.catalog.set_service_read_mode(0, ReadMode::Shadow)?;
+    let mut session = live.resolver.connect(TIMEOUT).await?;
+    ensure!(session.stream.read_u8().await? == 17);
+    session.stream.write_u8(44).await?;
+    session.stream.flush().await?;
+    ensure!(session.stream.read_u8().await? == 44);
+    drop(session);
+    let checked = f.catalog.service_read_status();
+    ensure!(checked.generation == shadow.generation && checked.matches == 3);
+    ensure!(checked.disagreements == 0 && checked.failures == 0);
+    let active = f
+        .catalog
+        .set_service_read_mode(shadow.generation, ReadMode::Configured)?;
+    let (gate, pending) = paused_dial(&f, &live).await?;
+    let direct = f
+        .catalog
+        .set_service_read_mode(active.generation, ReadMode::Direct)?;
+    // Returning to the same setting cannot revive the old proof.
+    let again = f
+        .catalog
+        .set_service_read_mode(direct.generation, ReadMode::Configured)?;
+    gate.resume.notify_one();
+    ensure!(matches!(pending.await?, Err(DialError::Superseded)));
+    ensure!(live.calls.load(Ordering::Acquire) == 1);
+    let direct = f
+        .catalog
+        .set_service_read_mode(again.generation, ReadMode::Direct)?;
+    let mut session = live.resolver.connect(TIMEOUT).await?;
+    ensure!(session.stream.read_u8().await? == 17);
+    drop(session);
+    ensure!(f.catalog.service_read_status() == direct);
+    ensure!(f.catalog.read(TIMEOUT).await?.revision() == before.revision());
+    live.stop.send_replace(true);
+    live.task.await??;
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_shadow_read_falls_back_only_in_its_own_catalog() -> Result<()> {
+    let f = Fixture::new().await?;
+    let other = Fixture::new().await?;
+    let live = serve_checks(&f, TIMEOUT, [4; 32], true).await?;
+    live.ready.send_replace(true);
+    let shadow = f.catalog.set_service_read_mode(0, ReadMode::Shadow)?;
+    let unaffected = other.catalog.set_service_read_mode(0, ReadMode::Shadow)?;
+    ensure!(
+        fault::missing_read(Fixture::key("head"), live.resolver.connect(TIMEOUT))
+            .await
+            .is_err()
+    );
+    let fallback = f.catalog.service_read_status();
+    ensure!(fallback.generation > shadow.generation && fallback.mode == ReadMode::Direct);
+    ensure!(fallback.failures == 1 && fallback.disagreements == 0);
+    ensure!(other.catalog.service_read_status() == unaffected);
+    ensure!(live.calls.load(Ordering::Acquire) == 0);
+    let mut session = live.resolver.connect(TIMEOUT).await?;
+    ensure!(session.stream.read_u8().await? == 17);
+    drop(session);
+    ensure!(live.calls.load(Ordering::Acquire) == 1 && f.catalog.service_read_status() == fallback);
+    live.stop.send_replace(true);
+    live.task.await??;
+    f.close().await;
+    other.close().await;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -519,11 +625,25 @@ async fn slow_verification_spares_capacity_and_rechecks_readiness() -> Result<()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replacement_during_final_read_fences_an_authenticated_dial() -> Result<()> {
+    replace_during_final_read(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shadow_replacement_disables_sharing_without_dispatch() -> Result<()> {
+    replace_during_final_read(true).await
+}
+
+async fn replace_during_final_read(shadow: bool) -> Result<()> {
     let f = Fixture::new().await?;
-    let mut live = serve(&f, TIMEOUT).await?;
+    let mut live = serve_checks(&f, TIMEOUT, [4; 32], shadow).await?;
     let node = live.reg.reservation.spec.node;
     live.ready.send_replace(true);
-    let (gate, task) = paused_dial(&f, &live).await?;
+    let observed = if shadow {
+        f.catalog.set_service_read_mode(0, ReadMode::Shadow)?
+    } else {
+        f.catalog.service_read_status()
+    };
+    let (gate, task) = pause_at_read(&f, &live, if shadow { 4 } else { 2 }).await?;
     let before = f.catalog.read(TIMEOUT).await?;
     let first = f.catalog.resolve_service(node, TIMEOUT).await?.unwrap();
     live.reg.replaces = Some(first.boot);
@@ -542,6 +662,16 @@ async fn replacement_during_final_read_fences_an_authenticated_dial() -> Result<
     gate.resume.notify_one();
     ensure!(matches!(task.await?, Err(DialError::Superseded)));
     ensure!(live.calls.load(Ordering::Acquire) == 0);
+    if shadow {
+        let fallback = f.catalog.service_read_status();
+        ensure!(fallback.mode == ReadMode::Direct && fallback.matches == 1);
+        ensure!(fallback.disagreements == 1 && fallback.failures == 0);
+        ensure!(f
+            .catalog
+            .set_service_read_mode(observed.generation, ReadMode::Configured)
+            .is_err());
+        ensure!(fallback == f.catalog.service_read_status());
+    }
     let err = live.task.await?.unwrap_err();
     ensure!(err.to_string().contains("superseded or revoked"));
     let successor = f.catalog.resolve_service(node, TIMEOUT).await?.unwrap();

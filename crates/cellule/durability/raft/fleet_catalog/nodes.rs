@@ -517,6 +517,7 @@ impl FleetHostAuthorization {
                 incarnation: source.incarnation,
                 turn: Mutex::new(()),
                 heartbeat_io: source.heartbeat_io.clone(),
+                service_reads: source.service_reads.clone(),
                 service_batches: None,
                 node_claims: Default::default(),
             }),

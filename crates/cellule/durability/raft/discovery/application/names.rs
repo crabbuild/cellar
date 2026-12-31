@@ -105,9 +105,11 @@ pub struct FleetNamedService {
     name: FleetServiceName,
     tls: FleetServiceCredentials,
     cursor: Arc<AtomicUsize>,
-    readers: Arc<parking_lot::Mutex<BTreeMap<NodeId, reads::Reads>>>,
+    readers: Arc<parking_lot::Mutex<InstanceReaders>>,
     slots: Arc<Semaphore>,
 }
+
+type InstanceReaders = BTreeMap<(NodeId, ProposalId), reads::Reads>;
 
 impl FleetNamedService {
     pub fn new(
@@ -181,14 +183,15 @@ impl FleetNamedService {
                             self.tls.clone(),
                             NonZeroU16::MIN,
                         )?;
-                        // Each instance has its own phase queues. The resolver
+                        // Each exact boot has its own phase queues. The resolver
                         // remains scoped to one name and caller credential.
                         resolver.reads = Some({
                             let mut readers = self.readers.lock();
                             if readers.len() >= 1024 {
-                                readers.retain(|id, _| view.instances.contains_key(id));
+                                readers
+                                    .retain(|(id, boot), _| view.instances.get(id) == Some(boot));
                             }
-                            readers.entry(id).or_default().clone()
+                            readers.entry((id, boot)).or_default().clone()
                         });
                         match resolver
                             .connect_boot(Duration::from_millis(remaining), Some(boot))

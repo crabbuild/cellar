@@ -16,10 +16,13 @@ mod discovery_services;
 mod service_availability;
 mod service_batches;
 mod service_names;
+mod service_reads;
 pub use service_availability::{
     FleetHeartbeatPressure, FleetServiceAvailability, FleetServiceStatus,
 };
 pub use service_batches::{FleetHeartbeatRouting, FleetHeartbeatShard};
+pub(crate) use service_reads::Comparison;
+pub use service_reads::{FleetServiceReadMode, FleetServiceReadStatus};
 mod service_journal;
 mod service_lifecycle;
 pub(crate) use discovery_services::{Binding as ServiceBinding, ServicePartition};
@@ -316,6 +319,7 @@ struct Inner {
     turn: Mutex<()>,
     service_batches: Option<Arc<service_batches::Writer>>,
     heartbeat_io: Arc<service_batches::HeartbeatIo>,
+    service_reads: Arc<parking_lot::Mutex<FleetServiceReadStatus>>,
     node_claims: parking_lot::Mutex<Option<nodes::NodeClaims>>,
 }
 
@@ -390,6 +394,7 @@ impl FleetCatalog {
             inner: Arc::new(Inner {
                 bucket: self.inner.bucket.clone(),
                 heartbeat_io: self.inner.heartbeat_io.clone(),
+                service_reads: self.inner.service_reads.clone(),
                 service_batches: self
                     .inner
                     .service_batches
@@ -431,6 +436,7 @@ impl FleetCatalog {
             inner: Arc::new(Inner {
                 bucket: bucket.metered(domain.clone()),
                 heartbeat_io: Default::default(),
+                service_reads: Default::default(),
                 service_batches: None,
                 domain,
                 prefix: format!("{prefix}raft/{}/fleet/", hex::encode(cluster.bytes())),
