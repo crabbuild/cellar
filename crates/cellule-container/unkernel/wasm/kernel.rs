@@ -1179,6 +1179,7 @@ impl Image {
                 smp: self.cpus > 1,
             }),
             secondary,
+            Some(store),
             &self.exports,
         );
         while !stop.is_cancelled() {
@@ -1204,6 +1205,7 @@ impl Image {
                     &pre,
                     state.clone(),
                     Some((switch.prev, switch.next)),
+                    None,
                     None,
                     None,
                     &self.exports,
@@ -1328,6 +1330,7 @@ fn task<'a>(
     fork: Option<(i64, i64)>,
     restore: Option<Restore>,
     secondary: Option<(i64, bool)>,
+    bootstrap: Option<Store<Shared>>,
     exports: &'a TaskExports,
 ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
     Box::pin(async move {
@@ -1340,7 +1343,11 @@ fn task<'a>(
             .clone()
             .try_acquire_owned()
             .context("guest task limit")?;
-        let mut store = Store::new(pre.module().engine(), Shared::new(state.clone()));
+        // The primary task can take the empty Store used to define this
+        // CPU's shared-memory imports. Forks still allocate a fresh Store
+        // after admission and never inherit any private task handles.
+        let mut store = bootstrap
+            .unwrap_or_else(|| Store::new(pre.module().engine(), Shared::new(state.clone())));
         store.set_epoch_deadline(1);
         store.epoch_deadline_callback(|c| {
             let mut state = c.data().lock().unwrap();

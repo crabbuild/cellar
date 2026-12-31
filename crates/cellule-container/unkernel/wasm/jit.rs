@@ -359,13 +359,13 @@ impl Machine {
 
     // The pinned kwemu ABI accepts 1 for normal cost and 2 to double
     // the execution count required before translating newly decoded blocks.
-    // Use the VM's cumulative cost after 16 KiB to smooth individual stalls.
+    // Apply the first translation's cost before a burst of short-lived
+    // tasks can bind cold blocks. The cumulative average lets later cheap
+    // translations restore the normal threshold.
     fn feedback(&self) -> i32 {
         let bytes = u64::from(VM_BYTES - self.bytes.load(Relaxed));
-        // Large page alignment can fill the image budget before enough
-        // source has accumulated for a useful timing estimate.
         let pressure = self.native.load(Relaxed) >= VM_NATIVE_BYTES * 3 / 4;
-        if !pressure && bytes < 16 * 1024 {
+        if !pressure && bytes == 0 {
             return 0;
         }
         // 200 ns per source byte is about 205 us per KiB.
@@ -926,15 +926,20 @@ mod tests {
     fn kwemu_cost_feedback_is_local_and_can_recover() {
         let settings = Arc::new(Settings::new(8).unwrap());
         let vm = Machine::new(settings.clone());
+        assert_eq!(vm.feedback(), 0);
         vm.compile_ns.store(4_000_000, Relaxed);
         assert!(vm.admit(8192, false));
-        assert_eq!(vm.feedback(), 0);
+        assert_eq!(vm.feedback(), 2);
         assert!(vm.admit(8192, false));
         assert_eq!(vm.feedback(), 2);
         assert!(vm.admit(8192, false));
         assert_eq!(vm.feedback(), 1);
         assert_eq!(Machine::new(settings.clone()).feedback(), 0);
-        assert_eq!(settings.stats().backoffs, 1);
+        assert_eq!(settings.stats().backoffs, 2);
+        let cheap = Machine::new(settings);
+        assert!(cheap.admit(100, false));
+        cheap.compile_ns.store(20_000, Relaxed);
+        assert_eq!(cheap.feedback(), 1);
     }
 
     #[test]

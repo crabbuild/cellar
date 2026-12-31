@@ -121,7 +121,16 @@ impl<'a> Ram<'a> {
         let (first, rest) = data.split_at(head.len());
         let (middle, last) = rest.split_at(std::mem::size_of_val(words));
         store_bytes(head, first);
-        for (dst, src) in words.iter().zip(middle.as_chunks::<8>().0) {
+        // Restore aligned runs in groups as on the capture path.
+        let (groups, rest) = words.as_chunks::<4>();
+        let (bufs, end) = middle.as_chunks::<8>().0.as_chunks::<4>();
+        for (dst, src) in groups.iter().zip(bufs) {
+            dst[0].store(u64::from_ne_bytes(src[0]), Relaxed);
+            dst[1].store(u64::from_ne_bytes(src[1]), Relaxed);
+            dst[2].store(u64::from_ne_bytes(src[2]), Relaxed);
+            dst[3].store(u64::from_ne_bytes(src[3]), Relaxed);
+        }
+        for (dst, src) in rest.iter().zip(end) {
             dst.store(u64::from_ne_bytes(*src), Relaxed);
         }
         store_bytes(tail, last);
