@@ -7,7 +7,7 @@ use crate::{
     asyncrt,
     raft::fleet_catalog::{
         FleetCatalog, FleetCatalogError, FleetIssuerStage, FleetNodeReservation, FleetNodeSpec,
-        FleetRequestIdentity, FleetServiceJournal, FleetServiceRegistration,
+        FleetRequestIdentity, FleetServiceEndpoint, FleetServiceJournal, FleetServiceRegistration,
     },
 };
 use anyhow::{ensure, Context, Result};
@@ -24,6 +24,15 @@ pub struct FleetServiceEnrollment {
     pub reservation: FleetRequestIdentity,
     pub replaces: Option<ProposalId>,
     pub campaign: Option<([u8; 16], RaftFocaTrustChange)>,
+}
+
+/// A trusted host's request to replace one observed boot. Derive the target
+/// publisher handle from the same open catalog. The listener always verifies
+/// the committed predecessor and issues new credentials before switching.
+#[derive(Clone)]
+pub struct FleetHeartbeatHandoff {
+    pub current: FleetServiceEndpoint,
+    pub publishers: FleetCatalog,
 }
 
 /// A fresh identity for the issuer. Use the original issuer for Original and
@@ -49,6 +58,7 @@ pub struct FleetServiceMaterial {
 }
 
 struct Boot {
+    catalog: FleetCatalog,
     listener: FleetDiscoveryListener,
     request: FleetRequestIdentity,
     stage: FleetIssuerStage,
@@ -208,6 +218,7 @@ impl FleetServiceEnrollment {
         journal: &FleetServiceJournal,
         grant: &FleetNodeReservation,
         prepared: (FleetServiceIssue, FleetServiceMaterial),
+        handoff: Option<&watch::Receiver<Option<FleetHeartbeatHandoff>>>,
         stop: &watch::Receiver<bool>,
     ) -> Result<Option<Boot>> {
         let (identity, material) = prepared;
@@ -237,6 +248,26 @@ impl FleetServiceEnrollment {
             address: material.address,
             replaces: identity.replaces,
         };
+        if handoff.is_some() {
+            if let Err(error) = catalog
+                .preview_heartbeat_change(&request, &registration, TURN)
+                .await
+            {
+                let reason = match error {
+                    FleetCatalogError::Conflict => "conflict",
+                    FleetCatalogError::Limit | FleetCatalogError::Overloaded => "capacity",
+                    FleetCatalogError::Invalid(_) | FleetCatalogError::Refused(_) => "refused",
+                    FleetCatalogError::Corrupt(_) => "corrupt",
+                    _ => "unavailable",
+                };
+                tracing::warn!(
+                    event = "service_heartbeat_preflight_deferred",
+                    reason,
+                    "keeping current service boot"
+                );
+                return Ok(None);
+            }
+        }
         let listener = FleetDiscoveryListener::for_registration(
             catalog,
             request.clone(),
@@ -257,10 +288,14 @@ impl FleetServiceEnrollment {
                         .map(FleetServiceApplication::pin),
                     signer.as_ref(),
                 ),
-                || stopping(stop),
+                || {
+                    stopping(stop)
+                        || handoff.is_some_and(|rx| !matches!(rx.has_changed(), Ok(false)))
+                },
             )
             .await?;
         Ok(published.then_some(Boot {
+            catalog: catalog.clone(),
             listener,
             request,
             stage,
@@ -278,7 +313,31 @@ impl FleetServiceEnrollment {
         &self,
         catalog: &FleetCatalog,
         directory: PathBuf,
+        issue: I,
+        stop: watch::Receiver<bool>,
+    ) -> Result<()>
+    where
+        I: FnMut(FleetServiceIssue) -> Fut + Send,
+        Fut: Future<Output = Result<FleetServiceMaterial>> + Send,
+    {
+        self.run_with_heartbeat_changes(catalog, directory, issue, watch::channel(None).1, stop)
+            .await
+    }
+
+    /// As `run`, with optional local heartbeat format changes. Start the watch
+    /// at None. For each handoff send the latest observed boot and a publisher
+    /// handle using the other format. A newer request or a closed channel can
+    /// cancel preflight. Once journaled, reconcile the exact publication.
+    ///
+    /// A watch send is not a receipt. Observe the new boot, format and live
+    /// heartbeat through service_status. Reissue after a deferred preflight
+    /// or a revision race. Restart with the desired publisher configuration.
+    pub async fn run_with_heartbeat_changes<I, Fut>(
+        &self,
+        catalog: &FleetCatalog,
+        directory: PathBuf,
         mut issue: I,
+        mut changes: watch::Receiver<Option<FleetHeartbeatHandoff>>,
         stop: watch::Receiver<bool>,
     ) -> Result<()>
     where
@@ -301,12 +360,13 @@ impl FleetServiceEnrollment {
                 let mut slot = 0;
                 let first = self.prepare(&catalog, self.replaces, &mut issue).await?;
                 let Some(mut active) = self
-                    .publish(&catalog, &journals[slot], &grant, first, &stop)
+                    .publish(&catalog, &journals[slot], &grant, first, None, &stop)
                     .await?
                 else {
                     return Ok(());
                 };
                 loop {
+                    let catalog = active.catalog.clone();
                     let current = active.request.clone();
                     let boot = ProposalId::new(current.id)?;
                     let monitor = active.listener.monitor();
@@ -318,21 +378,49 @@ impl FleetServiceEnrollment {
                         // trust snapshots. This observation only schedules a check.
                         let ready = async {
                             loop {
-                                asyncrt::sleep(Duration::from_millis(500)).await;
-                                if self
-                                    .campaign
-                                    .as_ref()
-                                    .is_some_and(|(op, _)| monitor.issuance_due(*op, stage))
-                                {
-                                    return self.prepare(&catalog, Some(boot), &mut issue).await;
+                                if let Some((op, _)) = &self.campaign {
+                                    asyncrt::sleep(Duration::from_millis(500)).await;
+                                    if monitor.issuance_due(*op, stage) {
+                                        let prepared =
+                                            self.prepare(&catalog, Some(boot), &mut issue).await?;
+                                        return Ok::<_, anyhow::Error>((prepared, None));
+                                    }
+                                    if !matches!(changes.has_changed(), Ok(true)) {
+                                        continue;
+                                    }
+                                } else if changes.changed().await.is_err() {
+                                    // No campaign or command source remains. Only
+                                    // the serving task can complete this selection.
+                                    return std::future::pending().await;
                                 }
+                                let change = changes.borrow_and_update().clone();
+                                let Some(change) = change else {
+                                    continue;
+                                };
+                                if change.current.node != node
+                                    || change.current.boot != boot
+                                    || change.current.catalog != catalog.catalog_id()?
+                                {
+                                    continue;
+                                }
+                                let Ok(next) = catalog.heartbeat_handoff_client(&change.publishers)
+                                else {
+                                    tracing::warn!(
+                                        event = "service_heartbeat_preflight_deferred",
+                                        reason = "invalid_target",
+                                        "keeping current service boot"
+                                    );
+                                    continue;
+                                };
+                                let prepared = self.prepare(&next, Some(boot), &mut issue).await?;
+                                return Ok((prepared, Some(next)));
                             }
                         };
                         let prepared = asyncrt::select! {
                             outcome = &mut serving => break outcome.map(|_| None),
                             prepared = ready => prepared,
                         };
-                        let Ok(prepared) = prepared else {
+                        let Ok((prepared, handoff)) = prepared else {
                             tracing::warn!(
                                 event = "service_credential_preflight_deferred",
                                 "keeping current service boot"
@@ -347,10 +435,11 @@ impl FleetServiceEnrollment {
                             continue;
                         }
                         let mut publication = Box::pin(self.publish(
-                            &catalog,
+                            handoff.as_ref().unwrap_or(&catalog),
                             &journals[1 - slot],
                             &grant,
                             prepared,
+                            handoff.as_ref().map(|_| &changes),
                             &stop,
                         ));
                         // Once entered, finish the exact journaled operation even
@@ -374,6 +463,7 @@ impl FleetServiceEnrollment {
                             {
                                 continue
                             }
+                            Ok(None) if !stopping(&stop) => continue,
                             Ok(None) => break (&mut serving).await.map(|_| None),
                             result => break result,
                         }

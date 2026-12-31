@@ -197,6 +197,49 @@ fn shard_overflow_and_cancelled_publishers_do_not_abort_renewals() {
 }
 
 #[test]
+fn preview_and_writer_reserve_the_same_bytes_for_carried_versions() {
+    let mut base = batch();
+    base.catalog = [255; 32];
+    base.policy = NonZeroU64::MAX;
+    let mut size = base.reserved_size().unwrap();
+    for id in 128..128 + ROWS as u8 {
+        // Long decimal fields and the maximum origin make bytes the
+        // limiting resource even when there is a free row.
+        let (mut renewal, mut response) = pending(id, 42);
+        let op = &mut renewal.pulse.op;
+        op.policy = base.policy;
+        op.predecessor = Some(hex::encode([id; 32]));
+        op.body.catalog = base.catalog;
+        op.body.boot = [254; 16];
+        op.body.process = [253; 16];
+        op.body.sequence = u64::MAX - 1;
+        op.body.issued = u64::MAX - 60_000;
+        op.body.predecessor_expiry = op.body.issued + 10_000;
+        let mut preview = base.clone();
+        let projected = preview.place(&renewal.pulse, size);
+        let actual = prepare_batch(&base, vec![renewal], || 1).unwrap();
+        if let Some((mut written, wire, _)) = actual {
+            size = projected.unwrap();
+            assert_eq!(size, wire.len() + ORIGIN_GROWTH);
+            assert!(written == preview);
+            written.rows.last_mut().unwrap().origin = Some("v".repeat(256));
+            assert_eq!(size, encode(SHARD, &written, BYTES).unwrap().len());
+            base = written;
+        } else {
+            assert!(!base.rows.is_empty() && base.rows.len() < ROWS);
+            assert!(matches!(projected, Err(FleetCatalogError::Limit)));
+            assert!(matches!(
+                response.try_recv(),
+                Ok(Err(FleetCatalogError::Limit))
+            ));
+            assert!(preview == base);
+            return;
+        }
+    }
+    panic!("maximum carried rows should hit the byte limit first");
+}
+
+#[test]
 fn decoded_shards_require_identical_bytes_policy_and_catalog() {
     let io = HeartbeatIo::default();
     let mut value = batch();

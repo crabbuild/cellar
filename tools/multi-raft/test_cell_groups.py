@@ -159,6 +159,8 @@ class SqlCampaignTests(unittest.TestCase):
                 self.assertTrue(probe.call_args.kwargs["versioned"])
                 self.assertIn("service_registration::application::rustfs_heartbeat_cutover_and_rollback_fence_delayed_writers",
                               cases)
+                self.assertIn("service_registration::application::rustfs_foreground_heartbeat_handoff_checks_remote_epoch_and_offline_rollback",
+                              cases)
             self.assertEqual(record["target_directory"], str(binaries))
             self.assertEqual(record["cargo_environment"].get("CARGO_TARGET_DIR"),
                              str(binaries) if stock_target else os.environ.get("CARGO_TARGET_DIR"))

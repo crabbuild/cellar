@@ -64,8 +64,8 @@ pub use crate::raft::completion::{
 };
 pub use crate::raft::disaster::S3DisasterRecovery;
 pub use crate::raft::discovery::{
-    FleetDiscoveryListener, FleetHeartbeatCredentials, FleetHeartbeatRoute, FleetNamedService,
-    FleetServiceApplication, FleetServiceConnection, FleetServiceCredentials,
+    FleetDiscoveryListener, FleetHeartbeatCredentials, FleetHeartbeatHandoff, FleetHeartbeatRoute,
+    FleetNamedService, FleetServiceApplication, FleetServiceConnection, FleetServiceCredentials,
     FleetServiceDialError, FleetServiceEnrollment, FleetServiceInstances, FleetServiceIssue,
     FleetServiceMaterial, FleetServiceName, FleetServiceResolver, FleetServiceWatch,
     RaftDiscoveryConnectionFailures, RaftDiscoveryMember, RaftDiscoveryMode, RaftDiscoveryPage,

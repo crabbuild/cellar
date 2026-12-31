@@ -330,6 +330,7 @@ struct Lane {
 
 pub(super) struct Writer {
     route: Option<parking_lot::RwLock<FleetHeartbeatRoute>>,
+    previews: tokio::sync::Semaphore,
     policy: NonZeroU64,
     epoch: NonZeroU64,
     owner: [u8; 16],
@@ -577,6 +578,7 @@ impl FleetCatalog {
             .ok_or(FleetCatalogError::Conflict)?
             .service_batches = Some(Arc::new(Writer {
             route: route.map(parking_lot::RwLock::new),
+            previews: tokio::sync::Semaphore::new(4),
             policy,
             epoch,
             owner,

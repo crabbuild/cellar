@@ -148,17 +148,22 @@ impl FleetHeartbeatRoute {
         (self.pin, self.epoch)
     }
 
-    pub(crate) async fn submit(&self, request: &[u8]) -> anyhow::Result<bool> {
-        ensure!(request.len() <= FRAME);
+    async fn connect(&self) -> anyhow::Result<tokio_rustls::client::TlsStream<TcpStream>> {
         let tcp = TcpStream::connect(self.address).await?;
         tcp.set_nodelay(true)?;
-        let mut stream = TlsConnector::from(self.tls.client.clone())
+        let stream = TlsConnector::from(self.tls.client.clone())
             .connect(self.name.clone(), tcp)
             .await?;
         ensure!(
             peer(stream.get_ref().1) == Some(self.pin),
             "incorrect heartbeat writer"
         );
+        Ok(stream)
+    }
+
+    pub(crate) async fn submit(&self, request: &[u8]) -> anyhow::Result<bool> {
+        ensure!((1..=FRAME).contains(&request.len()));
+        let mut stream = self.connect().await?;
         stream.write_u16(request.len().try_into()?).await?;
         stream.write_all(request).await?;
         stream.flush().await?;
@@ -167,6 +172,33 @@ impl FleetHeartbeatRoute {
             REJECTED => Ok(false),
             _ => anyhow::bail!("unconfirmed heartbeat"),
         }
+    }
+
+    // Zero cannot be the length of a submission. A preview has its own
+    // bounded request and response, never a one-byte publication receipt.
+    pub(crate) async fn preview(&self, request: &[u8]) -> Result<Vec<u8>, FleetCatalogError> {
+        let exchange = async {
+            ensure!((1..=FRAME).contains(&request.len()));
+            let mut stream = self.connect().await?;
+            stream.write_u16(0).await?;
+            stream.write_u16(request.len().try_into()?).await?;
+            stream.write_all(request).await?;
+            stream.flush().await?;
+            let length = stream.read_u16().await?;
+            match length {
+                0 => return Ok(Err(FleetCatalogError::Conflict)),
+                u16::MAX => return Ok(Err(FleetCatalogError::Limit)),
+                _ => (),
+            }
+            ensure!(usize::from(length) <= FRAME);
+            let mut response = vec![0; usize::from(length)];
+            stream.read_exact(&mut response).await?;
+            Ok::<_, anyhow::Error>(Ok(response))
+        };
+        asyncrt::timeout(BUDGET, exchange)
+            .await
+            .map_err(|_| FleetCatalogError::Unconfirmed)?
+            .map_err(|_| FleetCatalogError::Unconfirmed)?
     }
 }
 
@@ -217,11 +249,31 @@ impl FleetCatalog {
             peer(stream.get_ref().1).is_some_and(|pin| pin != tls.pin),
             "heartbeat publisher identity"
         );
-        let length = usize::from(stream.read_u16().await?);
+        let prefix = stream.read_u16().await?;
+        let preview = prefix == 0;
+        let length = usize::from(if preview {
+            stream.read_u16().await?
+        } else {
+            prefix
+        });
         ensure!((1..=FRAME).contains(&length));
         let mut request = vec![0; length];
         stream.read_exact(&mut request).await?;
         let catalog = self.owned_client(self.service_domain());
+        if preview {
+            match catalog.receive_heartbeat_preview(&request).await {
+                Ok(bytes) => {
+                    ensure!((1..=FRAME).contains(&bytes.len()));
+                    stream.write_u16(bytes.len().try_into()?).await?;
+                    stream.write_all(&bytes).await?;
+                }
+                Err(FleetCatalogError::Limit) => stream.write_u16(u16::MAX).await?,
+                Err(FleetCatalogError::Conflict) => stream.write_u16(0).await?,
+                Err(_) => return Ok(()),
+            }
+            stream.flush().await?;
+            return Ok(());
+        }
         let code = match catalog.receive_heartbeat(&request).await {
             Ok(()) => ACCEPTED,
             Err(

@@ -1329,7 +1329,8 @@ SUITES = {
         ("service_registration::application::rustfs_lost_heartbeat_reply_recovers_without_a_catalog_revision",
          "service_registration::application::rustfs_crashed_service_expires_and_a_late_commit_cannot_revive_it",
          "service_registration::application::rustfs_replacement_rejects_the_interrupted_process_heartbeat",
-         "service_registration::application::rustfs_heartbeat_cutover_and_rollback_fence_delayed_writers"),
+         "service_registration::application::rustfs_heartbeat_cutover_and_rollback_fence_delayed_writers",
+         "service_registration::application::rustfs_foreground_heartbeat_handoff_checks_remote_epoch_and_offline_rollback"),
         "versioned service heartbeats with reply loss, delayed commit, boot replacement and format rollback",
         "One loopback RustFS store and local TLS. Process cancellation retains the exact conditional request. "
         "Clock synchronization and commit timestamps require provider-specific qualification.",

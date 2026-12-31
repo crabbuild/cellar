@@ -46,6 +46,10 @@ Provide client trust for the application separately. No signing keys enter the c
 Keep both journal directories together. Each handoff needs a free endpoint while the old boot runs.
 A failed preflight leaves the old boot running. Committed replacement can interrupt old calls.
 
+Start `run_with_heartbeat_changes` with a watch set to `None`. Pin remote writer epochs.
+Send `FleetHeartbeatHandoff` with the current endpoint and a target handle from the same catalog.
+Confirm the new live boot and format via `service_status`.
+
 For manual publication use `FleetDiscoveryListener::for_durable_registration`.
 
 1. Open a dedicated absolute directory on trusted persistent node storage.

@@ -3,10 +3,13 @@
 //! Exact-ID application assignments over a real, separately issued mTLS
 //! channel. Only the caller's catalog read is delayed in the race tests.
 use super::*;
+use anyhow::Context;
 use cellule::raft::hosting::{
-    FleetHeartbeatChange, FleetServiceApplication, FleetServiceAvailability as Availability,
-    FleetServiceConnection, FleetServiceCredentials, FleetServiceDialError as DialError,
-    FleetServiceReadMode as ReadMode, FleetServiceResolver, RaftDiscoveryMode,
+    FleetHeartbeatChange, FleetHeartbeatCredentials, FleetHeartbeatHandoff, FleetHeartbeatRoute,
+    FleetServiceApplication, FleetServiceAvailability as Availability, FleetServiceConnection,
+    FleetServiceCredentials, FleetServiceDialError as DialError, FleetServiceEndpoint,
+    FleetServiceEnrollment, FleetServiceMaterial, FleetServiceReadMode as ReadMode,
+    FleetServiceResolver, RaftDiscoveryMode,
 };
 use std::{
     num::{NonZeroU16, NonZeroU64},
@@ -398,6 +401,254 @@ async fn batch_writer(f: &Fixture) -> Result<FleetCatalog> {
         .await??)
 }
 
+fn writer_credentials(ca: &CertifiedIssuer<'_, KeyPair>) -> Result<FleetHeartbeatCredentials> {
+    let key = KeyPair::generate()?;
+    let leaf = CertificateParams::new(vec!["localhost".into()])?.signed_by(&key, ca)?;
+    FleetHeartbeatCredentials::new(
+        vec![ca.der().clone()],
+        vec![leaf.der().clone()],
+        PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+    )
+}
+
+fn shard_suffix(node: NodeId) -> String {
+    format!(
+        "/availability-batches/{}/1/{}",
+        hex::encode([2; 16]),
+        FleetCatalog::heartbeat_shard_for(node)
+    )
+}
+
+async fn confirm_handoff(
+    f: &Fixture,
+    node: NodeId,
+    previous: Option<ProposalId>,
+    resolver: &FleetServiceResolver,
+) -> Result<FleetServiceEndpoint> {
+    let start = asyncrt::mono_ms();
+    let endpoint = loop {
+        if let Some(live) = f.catalog.service_status(node, TIMEOUT).await?.filter(|s| {
+            Some(s.endpoint.boot) != previous && matches!(s.availability, Availability::Live { .. })
+        }) {
+            break live.endpoint;
+        }
+        ensure!(asyncrt::mono_ms() - start < 12_000, "handoff deadline");
+        asyncrt::sleep(Duration::from_millis(30)).await;
+    };
+    let mut connection = resolver.connect(TIMEOUT).await?;
+    ensure!(connection.endpoint.boot == endpoint.boot);
+    let mut served = [0; 16];
+    connection.stream.read_exact(&mut served).await?;
+    ensure!(served == endpoint.boot.bytes());
+    Ok(endpoint)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires explicit owned versioned RustFS endpoint, bucket and isolated prefix"]
+async fn rustfs_foreground_heartbeat_handoff_checks_remote_epoch_and_offline_rollback() -> Result<()>
+{
+    let store = fault::Store::around(rustfs::outage_store("service-heartbeat-handoff", false)?);
+    let f = Fixture::with_store(store).await?;
+    let (_, service) = reserve(&f).await?;
+    let node = service.reservation.spec.node;
+    let mut roots = CertificateParams::new(Vec::<String>::new())?;
+    roots.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca = CertifiedIssuer::self_signed(roots, KeyPair::generate()?)?;
+    let writer = batch_writer(&f).await?;
+    let socket = TcpListener::bind("127.0.0.1:0").await?;
+    let tls = writer_credentials(&ca)?;
+    let route = FleetHeartbeatRoute::new(
+        socket.local_addr()?,
+        "localhost".into(),
+        tls.fingerprint(),
+        writer_credentials(&ca)?,
+    )?;
+    let remote = |route| {
+        f.catalog
+            .with_remote_heartbeat_batches(NonZeroU64::MIN, route)
+    };
+    let (unbound, wrong, publisher) = f
+        .domain
+        .run(async {
+            Ok::<_, anyhow::Error>((
+                remote(route.clone())?,
+                remote(route.clone().at_epoch(NonZeroU64::new(2).unwrap())?)?,
+                remote(route.at_epoch(NonZeroU64::MIN)?)?,
+            ))
+        })
+        .await??;
+    let resolver = FleetServiceResolver::new(
+        &f.catalog,
+        node,
+        NonZeroU16::MIN,
+        service.reservation.spec.capability_digest,
+        credentials(&ca)?,
+        NonZeroU16::MIN,
+    )?
+    .with_shared_reads();
+    let enrollment = FleetServiceEnrollment {
+        spec: service.reservation.spec.clone(),
+        reservation: request(1, 1),
+        replaces: None,
+        campaign: None,
+    };
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().to_owned();
+    let catalog = f.catalog.clone();
+    let (end, shutdown) = watch::channel(false);
+    let gate = Arc::new(fault::RegistryGate::default());
+    let blocked = gate.clone();
+    let store = f.store.clone();
+    let server = f.domain.spawn(async move {
+        fault::gate_store_read(
+            &store,
+            shard_suffix(node),
+            blocked,
+            writer.serve_heartbeat_batches(socket, tls, shutdown),
+        )
+        .await
+    })?;
+    let (stop, stopped) = watch::channel(false);
+    let (changes, commands) = watch::channel(None);
+    // Each issued application's readiness handle closes when the candidate
+    // is discarded. This lets us observe a failed preflight without a sleep.
+    let (issued, mut candidates) = tokio::sync::mpsc::channel(4);
+    let owner = f.domain.spawn(async move {
+        enrollment
+            .run_with_heartbeat_changes(
+                &catalog,
+                path,
+                |identity| {
+                    let leaf = credentials(&ca);
+                    let issued = issued.clone();
+                    async move {
+                        let socket = TcpListener::bind("127.0.0.1:0").await?;
+                        let endpoint = TcpListener::bind("127.0.0.1:0").await?;
+                        let address = endpoint.local_addr()?;
+                        let (ready, rx) = watch::channel(true);
+                        issued.try_send(ready)?;
+                        let application = FleetServiceApplication::new(
+                            endpoint,
+                            leaf?,
+                            NonZeroU16::MIN,
+                            rx,
+                            NonZeroU16::MIN,
+                            TIMEOUT,
+                            move |mut stream| async move {
+                                if stream.write_all(&identity.boot.bytes()).await.is_ok() {
+                                    let _ = stream.shutdown().await;
+                                }
+                            },
+                        )?;
+                        Ok(FleetServiceMaterial {
+                            discovery: options(&socket, "localhost")?,
+                            socket,
+                            address,
+                            application: Some(application),
+                        })
+                    }
+                },
+                commands,
+                stopped,
+            )
+            .await
+    })?;
+    let checks = f
+        .domain
+        .run(async {
+            let first = confirm_handoff(&f, node, None, &resolver).await?;
+            let original = candidates.try_recv()?;
+            let mut next = service;
+            next.replaces = Some(first.boot);
+            next.process = ProcessGeneration::new([15; 16])?;
+            let change = request(20, first.revision);
+            ensure!(matches!(
+                unbound
+                    .preview_heartbeat_change(&change, &next, TIMEOUT)
+                    .await,
+                Err(FleetCatalogError::Invalid(_))
+            ));
+            ensure!(matches!(
+                wrong
+                    .preview_heartbeat_change(&change, &next, TIMEOUT)
+                    .await,
+                Err(FleetCatalogError::Conflict)
+            ));
+            changes.send_replace(Some(FleetHeartbeatHandoff {
+                current: first.clone(),
+                publishers: wrong,
+            }));
+            let bad = asyncrt::timeout(TIMEOUT, candidates.recv())
+                .await
+                .map_err(|_| anyhow::anyhow!("missing candidate"))?
+                .context("owner closed")?;
+            asyncrt::timeout(TIMEOUT, bad.closed())
+                .await
+                .map_err(|_| anyhow::anyhow!("stale candidate retained"))?;
+            ensure!(!original.is_closed() && f.catalog.object_traffic().batches.puts == 0);
+            ensure!(confirm_handoff(&f, node, None, &resolver).await? == first);
+            // Supersede a valid command while the remote writer is sizing
+            // its proposal. Nothing has entered the journal at this point.
+            gate.armed.store(true, Ordering::Release);
+            changes.send_replace(Some(FleetHeartbeatHandoff {
+                current: first.clone(),
+                publishers: publisher.clone(),
+            }));
+            asyncrt::timeout(TIMEOUT, gate.entered.notified())
+                .await
+                .map_err(|_| anyhow::anyhow!("writer did not inspect the shard"))?;
+            let cancelled = candidates.try_recv()?;
+            changes.send_replace(None);
+            gate.resume.notify_one();
+            asyncrt::timeout(TIMEOUT, cancelled.closed())
+                .await
+                .map_err(|_| anyhow::anyhow!("cancelled candidate retained"))?;
+            ensure!(f.catalog.object_traffic().batches.puts == 0);
+            ensure!(confirm_handoff(&f, node, None, &resolver).await? == first);
+            changes.send_replace(Some(FleetHeartbeatHandoff {
+                current: first.clone(),
+                publishers: publisher,
+            }));
+            let active = confirm_handoff(&f, node, Some(first.boot), &resolver).await?;
+            ensure!(
+                active.heartbeat_batch()
+                    == Some((NonZeroU64::MIN, FleetCatalog::heartbeat_shard_for(node)))
+            );
+            ensure!(
+                active.process != first.process
+                    && active.discovery_certificate != first.discovery_certificate
+            );
+            let batched = candidates.try_recv()?;
+            ensure!(original.is_closed() && !batched.is_closed());
+            end.send_replace(true);
+            asyncrt::timeout(TIMEOUT, end.closed())
+                .await
+                .map_err(|_| anyhow::anyhow!("writer did not stop"))?;
+            let puts = f.catalog.object_traffic().batches.puts;
+            ensure!(puts > 0);
+            changes.send_replace(Some(FleetHeartbeatHandoff {
+                current: active.clone(),
+                publishers: f.catalog.clone(),
+            }));
+            let direct = confirm_handoff(&f, node, Some(active.boot), &resolver).await?;
+            ensure!(direct.heartbeat_batch().is_none() && direct.boot != first.boot);
+            ensure!(direct.process != active.process && batched.is_closed());
+            ensure!(f.catalog.object_traffic().batches.puts == puts);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+    stop.send_replace(true);
+    end.send_replace(true);
+    let served = owner.await?;
+    server.await??;
+    served?;
+    checks??;
+    let cut = f.catalog.read(TIMEOUT).await?;
+    ensure!(cut.discovery_service_count() == 0 && cut.node_reservation_count() == 1);
+    f.close().await;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shadow_batch_rechecks_authority_and_never_admits_a_reused_process() -> Result<()> {
     let f = Fixture::new().await?;
@@ -445,11 +696,7 @@ async fn shadow_batch_rechecks_authority_and_never_admits_a_reused_process() -> 
     gate.armed.store(true, Ordering::Release);
     let blocked = gate.clone();
     let store = f.store.clone();
-    let suffix = format!(
-        "/availability-batches/{}/1/{}",
-        hex::encode([2; 16]),
-        FleetCatalog::heartbeat_shard_for(node)
-    );
+    let suffix = shard_suffix(node);
     let preview = f.domain.spawn(async move {
         fault::gate_store_read(
             &store,
