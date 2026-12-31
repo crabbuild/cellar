@@ -1106,10 +1106,32 @@ pub async fn probe_status(
             return Ok::<_, anyhow::Error>(());
         }
         let node = hex::encode(RaftCellsOperator::new(observer).identity().node.bytes());
-        ensure!(view["observer"] == node && view["active_peers"] == 3);
+        // A dispatched isolation can already have removed a boot from the
+        // active probe set. Check both transports against the catalog.
+        let (_, control) = control(fixture, directory)?;
+        let inventory = control.inventory(1, TIMEOUT).await?;
+        ensure!(inventory.nodes.len() == 4);
+        let active = inventory
+            .nodes
+            .iter()
+            .filter(|peer| {
+                peer.node != node
+                    && peer.state == cellule::raft::hosting::FleetNodeState::Active
+                    && peer.process.is_some()
+                    && !peer.isolated
+            })
+            .count();
+        ensure!(active > 0 && view["observer"] == node);
+        ensure!(
+            view["active_peers"] == active,
+            "CLI returned {} active peers, catalog has {active}",
+            view["active_peers"]
+        );
         ensure!(view["clean_elapsed_ms"].is_null());
         ensure!(metrics.contains("cellule_raft_controller_observed 1"));
-        ensure!(metrics.contains("cellule_raft_controller_active_peers 3"));
+        ensure!(metrics
+            .lines()
+            .any(|line| line == format!("cellule_raft_controller_active_peers {active}")));
         ensure!(!metrics.contains(&node));
         Ok(())
     }
