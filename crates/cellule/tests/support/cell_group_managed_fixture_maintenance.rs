@@ -55,7 +55,11 @@ pub async fn run_public(store: impl Fn(bool) -> Result<Arc<fault::Store>>) -> Re
     Ok(())
 }
 
-async fn exercise(mut cluster: ManagedCluster, joined: bool, lose_observation: bool) -> Result<()> {
+pub(crate) async fn exercise(
+    mut cluster: ManagedCluster,
+    joined: bool,
+    lose_observation: bool,
+) -> Result<()> {
     let work = async {
         let (seed, obsolete) = replace(&cluster)
             .await
@@ -274,8 +278,14 @@ async fn cycle(
         .authorize_capacity(&cut, node, TIMEOUT)
         .await
         .is_err());
+    let mut identity = intent(221, cut.revision());
+    if cluster.fixtures[target_index].discovery.is_some() {
+        // A fully populated principal and the Foca advertisement must fit the
+        // same bounded catalog entry as a boot without discovery.
+        identity.principal = "p".repeat(256);
+    }
     let gate = FleetRestartGateRequest {
-        identity: intent(221, cut.revision()),
+        identity,
         node,
         expected_process: process,
         gate: ProposalId::new([222; 16])?,
