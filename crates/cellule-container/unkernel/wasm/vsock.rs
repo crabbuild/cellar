@@ -51,12 +51,11 @@ pub(super) enum Blocker {
 impl Blocker {
     pub(super) fn settle(self) -> Duration {
         // The pinned SMP kernel gives its workqueues HZ/2 to drain before
-        // parking kernel threads. When a task blocked the previous park,
-        // reserve one interval for its dependencies to resume and a second
-        // for the worker to drain before the single retry. A missing CPU
+        // parking kernel threads. After a failed cycle, let a blocked worker
+        // run with its dependencies awake for that interval. A missing CPU
         // needs only another scheduling opportunity after the idle rendezvous.
         Duration::from_millis(match self {
-            Self::Task => 1_000,
+            Self::Task => 500,
             Self::Cpu => 100,
             Self::Unknown => 10,
         })

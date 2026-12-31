@@ -106,9 +106,6 @@ async fn exercise() -> Result<()> {
         }
         if replies.len() > 1 {
             assert!(start.elapsed() >= park_blocker(&ram, blocker).settle());
-            if blocker == 64 {
-                assert!(start.elapsed() >= Duration::from_secs(1));
-            }
         }
         let outcome = futures_util::poll!(&mut request);
         let std::task::Poll::Ready(result) = outcome else {
