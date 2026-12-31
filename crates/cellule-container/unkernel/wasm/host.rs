@@ -105,9 +105,11 @@ impl Host {
         // Linux start its first RCU quiescent-state scan without waiting
         // a tick for each grace period. Set this only on boot so a restore
         // preserves the guest's own tuning. Keep the root overlay in RAM.
-        // The wait depends on CPU topology, independent of dispatch mode.
+        // Keep unbound kernel workers on the boot CPU. Migrating them
+        // between secondary schedulers can stall the Linux park barrier
+        // on oversubscribed hosts. User tasks keep all online vCPUs.
         let command: &[u8] = if self.smp {
-            b"console=hvc0 rdinit=/init kw.root=initramfs rcutree.jiffies_till_first_fqs=0\0"
+            b"console=hvc0 rdinit=/init kw.root=initramfs rcutree.jiffies_till_first_fqs=0 workqueue.unbound_cpus=0\0"
         } else {
             b"console=hvc0 rdinit=/init kw.root=initramfs\0"
         };
@@ -601,6 +603,29 @@ mod park_tests;
 mod tests {
     use super::*;
     use wasmtime::{Config, Engine, MemoryType};
+
+    #[tokio::test]
+    async fn only_smp_boot_limits_unbound_kernel_workers() -> Result<()> {
+        let domain = asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+        let result = domain
+            .run(async {
+                let (_client, bus) = Bus::new();
+                let mut host = Host::new(bus, CancellationToken::new(), Arc::from([]));
+                assert_eq!(
+                    host.boot_args()[1],
+                    b"console=hvc0 rdinit=/init kw.root=initramfs\0"
+                );
+                host.smp = true;
+                let cmd = std::ffi::CStr::from_bytes_with_nul(host.boot_args()[1])?.to_str()?;
+                let options = cmd.split_ascii_whitespace().collect::<Vec<_>>();
+                assert!(options.contains(&"workqueue.unbound_cpus=0"));
+                assert!(options.contains(&"rcutree.jiffies_till_first_fqs=0"));
+                Ok::<_, anyhow::Error>(())
+            })
+            .await;
+        domain.shutdown().await;
+        result?
+    }
 
     #[test]
     fn packet_prefix_is_checked_before_writing_and_marks_only_touched_pages() -> Result<()> {

@@ -25,6 +25,7 @@ class Case:
     stdout: str
     stderr: str = ""
     status: int = 0
+    guest_seconds: int = 60
 
 
 SQLITE = """
@@ -132,7 +133,8 @@ CASES = (
     Case("gzip-pipes", ("python3", "-I", "-c", PIPE),
          hashlib.sha256(bytes(range(256)) * 512 + b"end").hexdigest() + "\n"),
     Case("tar-awk-sort", ("/bin/sh", "-ec", ARCHIVE), "apple 9\npear 11\n"),
-    Case("pip-wheel", ("python3", "-I", "-c", WHEEL), "passed 2\n"),
+    # Include installation and the isolated test interpreter in one guest.
+    Case("pip-wheel", ("python3", "-I", "-c", WHEEL), "passed 2\n", guest_seconds=120),
     Case("failure-status", ("/bin/sh", "-ec", "echo partial; echo rejected >&2; exit 23"),
          "partial\n", "rejected\n", 23),
 )
@@ -285,14 +287,16 @@ def exercise(binary, kernel, disk, digest, output, suite=SUITES[0]):
                 name = f"{order}-{case.name}"
                 command = [binary, "oci", "run", name, kernel, disk, digest,
                            *launch(suite, case)]
+                launch_env = dict(env, CELLULE_UNKERNEL_OCI_SECONDS=str(case.guest_seconds))
                 started = time.monotonic_ns()
                 try:
-                    raw = subprocess.check_output(command, cwd=root, env=env, timeout=240)
+                    raw = subprocess.check_output(command, cwd=root, env=launch_env, timeout=240)
                     elapsed = (time.monotonic_ns() - started) // 1000
                     check(case, json.loads(raw))
                 except (ValueError, subprocess.SubprocessError) as error:
                     raise RuntimeError(f"application failed: {name}") from error
-                measurements.append(dict(case=case.name, order=order, process_us=elapsed))
+                measurements.append(dict(case=case.name, order=order, process_us=elapsed,
+                                         guest_seconds=case.guest_seconds))
                 print(f"{name} passed in {elapsed} us", flush=True)
                 (output / f"{suite.name}.json").write_text(json.dumps({
                     "image": suite.image, "builder": BUILDER, "rootfs_sha256": digest,
