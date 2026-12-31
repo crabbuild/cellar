@@ -203,6 +203,17 @@ fn listener_registered_services_repair_across_seven_partitions() -> Result<()> {
 
 #[test]
 #[ignore = "requires a private versioned loopback RustFS bucket"]
+fn rustfs_all_paths_thousand() -> Result<()> {
+    pooled_trial(
+        0,
+        Services::Full(service_fleet::benchmark::Meter::default()),
+        false,
+        7,
+    )
+}
+
+#[test]
+#[ignore = "requires a private versioned loopback RustFS bucket"]
 fn rustfs_hybrid_smoke() -> Result<()> {
     pooled_trial(0, Services::Hybrid(32), false, 3)
 }
@@ -316,7 +327,13 @@ async fn run(
     );
     let class = application.resolve_raft_class("Counter")?;
     let mut store = fixture::fault::Store::default();
-    if let Some((n, hybrid)) = services.versioned() {
+    let mut fleet = None;
+    if let Services::Full(meter) = &services {
+        let (backing, history, buckets) = meter.open()?;
+        store = fixture::fault::Store::around(backing);
+        store.availability_store = Some(history);
+        fleet = Some(buckets);
+    } else if let Some((n, hybrid)) = services.versioned() {
         // Keep the existing fault store for catalog metadata and RF3. Only
         // availability I/O goes through the versioned HTTP S3 endpoint.
         store.availability_store = Some(rustfs::store(
@@ -345,6 +362,11 @@ async fn run(
             .get()
             == partitions
     );
+    if let Some(buckets) = fleet {
+        first.fleet_buckets = Some(buckets);
+        first.node_lease_ttl_ms = Some(10_000);
+        eprintln!("all-paths catalog initialized");
+    }
     first.discovery = Some(ca.clone());
     first.placement_domains = Some(
         (4u8..=7)
@@ -764,10 +786,16 @@ async fn exercise(
     // before the first process loss. The disabled arm must have released all
     // listeners, including the four managed hosts.
     let mut writes = None;
+    let mut repair = None;
     if let Some(workload) = load {
         ensure!(managed_total == 4 && services.len() == 996);
         match workload {
             Workload::Load(load) => Box::pin(load.run(&before, revision, fallback)).await?,
+            Workload::Full(load, meter) => {
+                ensure!(!fallback);
+                Box::pin(meter.run(&load, &before, revision, &observer, &seeds)).await?;
+                repair = Some(meter.begin("repair"));
+            }
             Workload::Churn(churn) => {
                 ensure!(monitors.len() == services.len());
                 writes =
@@ -920,6 +948,11 @@ async fn exercise(
         .await?;
     ensure!(inventory.histories() == 2);
     eprintln!("verified two repaired RF3 groups, four cell receipts and terminal removal");
+    if let Some(window) = repair {
+        window
+            .finish(serde_json::json!({"groups": 2, "receipts": 4}))
+            .await?;
+    }
     if let Some(writes) = writes {
         Box::pin(writes.replay(&observer, &seeds)).await?;
     }

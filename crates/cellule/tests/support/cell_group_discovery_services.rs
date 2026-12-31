@@ -35,12 +35,17 @@ use tokio::{
 #[path = "cell_group_discovery_churn.rs"]
 pub(super) mod churn;
 
+#[path = "cell_group_discovery_rustfs.rs"]
+pub(super) mod benchmark;
+
 pub(super) enum Workload {
+    Full(AssignmentLoad, benchmark::Meter),
     Load(AssignmentLoad),
     Churn(churn::Churn),
 }
 
 pub(super) enum Services {
+    Full(benchmark::Meter),
     None,
     // The authenticated challenge target joins live in both profiles.
     Mixed(u128),
@@ -57,6 +62,7 @@ pub(super) struct Prepared {
     batch: bool,
     load: Option<bool>,
     churn: Option<churn::Churn>,
+    full: Option<benchmark::Meter>,
     load_hosts: Vec<Monitor>,
     domain: Arc<ExecutionDomain>,
     remote: Handle,
@@ -104,7 +110,7 @@ impl Services {
         };
         let batch = matches!(
             self,
-            Self::Hybrid(_) | Self::Churn | Self::Load { batch: true, .. }
+            Self::Hybrid(_) | Self::Churn | Self::Full(_) | Self::Load { batch: true, .. }
         );
         let mut cohort = Prepared {
             catalog: if batch {
@@ -116,10 +122,14 @@ impl Services {
             },
             batch,
             churn: matches!(self, Self::Churn).then(|| churn::Churn::new(ca.clone(), observe_only)),
-            load: if let Self::Load { shared, .. } = self {
-                Some(shared)
-            } else {
-                None
+            full: match &self {
+                Self::Full(meter) => Some(meter.clone()),
+                _ => None,
+            },
+            load: match self {
+                Self::Load { shared, .. } => Some(shared),
+                Self::Full(_) => Some(true),
+                _ => None,
             },
             load_hosts: Vec::new(),
             metered: owners.is_empty().then(|| first.store.clone()),
@@ -130,7 +140,7 @@ impl Services {
         };
         let count = match self {
             Self::None => return Ok(cohort),
-            Self::Load { .. } | Self::Churn => 996,
+            Self::Load { .. } | Self::Churn | Self::Full(_) => 996,
             Self::Mixed(count)
             | Self::Registered(count)
             | Self::Hybrid(count)
@@ -511,6 +521,7 @@ impl Prepared {
             load,
             mut churn,
             mut load_hosts,
+            full,
             domain,
             remote,
             pending,
@@ -578,6 +589,13 @@ impl Prepared {
                     }
                 };
                 tasks.push((shutdown, task));
+                if full.is_some() && (index + 1).is_multiple_of(100) {
+                    eprintln!(
+                        "all-paths published {} in {} ms",
+                        index + 1,
+                        mono_ms() - start
+                    );
+                }
                 if index < reservations.len() {
                     let live = catalog
                         .service_status(peer.node, TIMEOUT)
@@ -633,7 +651,7 @@ impl Prepared {
                 ))
                 .await
                 .context("pre-load fleet convergence")?;
-                Some(Workload::Load(AssignmentLoad {
+                let load = AssignmentLoad {
                     domain: domain.clone(),
                     remote: remote.clone(),
                     catalog: catalog.clone(),
@@ -646,7 +664,11 @@ impl Prepared {
                             .map(|(app, &peer)| (app.resolver.clone(), app.address, peer))
                             .collect(),
                     ),
-                }))
+                };
+                Some(match full.as_ref() {
+                    Some(meter) => Workload::Full(load, meter.clone()),
+                    None => Workload::Load(load),
+                })
             } else if let Some(c) = churn {
                 Some(Workload::Churn(c))
             } else {
@@ -731,9 +753,15 @@ impl Prepared {
             let replacing: Vec<_> = (0..registered.len())
                 .map(|i| matches!(&workload, Some(Workload::Churn(c)) if c.selected(i)))
                 .collect();
-            let after = applications[0]
-                .during(expected[0], exercise(monitors, expected, workload))
-                .await?;
+            // The all-path benchmark verifies application calls inside the
+            // load windows only. Keep its idle window free of probe traffic.
+            let after = if full.is_some() {
+                exercise(monitors, expected, workload).await?
+            } else {
+                applications[0]
+                    .during(expected[0], exercise(monitors, expected, workload))
+                    .await?
+            };
             ensure!(after.len() == total);
             let current = &after[..registered.len()];
             let mut minimum = u64::MAX;
@@ -774,6 +802,13 @@ impl Prepared {
         for (shutdown, task) in tasks {
             drop(shutdown);
             results.push(task.await);
+            if full.is_some() && results.len().is_multiple_of(100) {
+                eprintln!(
+                    "all-paths drained {} in {} ms",
+                    results.len(),
+                    mono_ms() - drain
+                );
+            }
         }
         if let Err(error) = &outcome {
             eprintln!("service exercise failed before teardown: {error:#}");

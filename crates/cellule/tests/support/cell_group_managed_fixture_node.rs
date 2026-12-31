@@ -94,6 +94,7 @@ pub struct Fixture {
     pub wall_clock: Option<Arc<cellule::asyncrt::WallClock>>,
     /// An explicit node lease TTL for clock-step drills, in place of 1 s.
     pub node_lease_ttl_ms: Option<u64>,
+    pub fleet_buckets: Option<(Bucket, Bucket)>,
     pub effects: Option<RaftEffectOptions>,
     pub cell_limits: cellule::application::limits::CellLimits,
     pub sql_workers: usize,
@@ -342,6 +343,7 @@ impl Fixture {
             wall_clocks: Default::default(),
             wall_clock: None,
             node_lease_ttl_ms: None,
+            fleet_buckets: None,
             effects: None,
             cell_limits: Default::default(),
             sql_workers: 2,
@@ -391,6 +393,7 @@ impl Fixture {
                     .cloned()
                     .or_else(|| self.wall_clock.clone()),
                 node_lease_ttl_ms: self.node_lease_ttl_ms,
+                fleet_buckets: self.fleet_buckets.clone(),
             },
         ))
         .await
@@ -771,6 +774,7 @@ struct Frontend {
     blob_bucket: Option<Bucket>,
     wall_clock: Option<Arc<cellule::asyncrt::WallClock>>,
     node_lease_ttl_ms: Option<u64>,
+    fleet_buckets: Option<(Bucket, Bucket)>,
 }
 
 async fn start_configured_node(
@@ -793,6 +797,7 @@ async fn start_configured_node(
         blob_bucket,
         wall_clock,
         node_lease_ttl_ms,
+        fleet_buckets,
     } = frontend;
     let classes = vec![];
     let shutdown = ShutdownPolicy::default();
@@ -836,6 +841,29 @@ async fn start_configured_node(
     config.expose_errors = true;
     let peer_http = reqwest::Client::builder().no_proxy().build()?;
     let peer_auth = Arc::new(PeerAuth::new([11; 32], label)?);
+    let fleet = fleet_buckets
+        .map(|(bucket, lease_bucket)| -> Result<NodeFleet> {
+            Ok(NodeFleet {
+                replica_storage: ReplicaStorage::new(
+                    bucket.store.clone(),
+                    ReplicaStorageOptions {
+                        prefix: bucket.prefix.clone(),
+                        ..Default::default()
+                    },
+                )?,
+                bucket,
+                lease_bucket,
+                replication: ReplicationOptions::default(),
+                log_transport: Arc::new(SignedPeerTransport::from_clients(
+                    peer_http.clone(),
+                    peer_http.clone(),
+                    peer_auth.clone(),
+                )),
+                log: LogOptions::default(),
+                fleet_durability: true,
+            })
+        })
+        .transpose()?;
     let services = NodeServices {
         wall_clock,
         http_client: None,
@@ -846,7 +874,7 @@ async fn start_configured_node(
         peer_http,
         peer_auth,
         probe_signer,
-        fleet: None,
+        fleet,
         containers: None,
         metrics: None,
     };
