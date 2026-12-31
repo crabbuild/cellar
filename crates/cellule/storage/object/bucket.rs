@@ -30,8 +30,9 @@
 
 #[path = "traffic.rs"]
 mod traffic;
+pub(crate) use traffic::CatalogPurpose;
 use traffic::{Attempt, Meter, Operation};
-pub use traffic::{CatalogTraffic, ObjectTraffic};
+pub use traffic::{CatalogActivity, CatalogTraffic, ObjectTraffic};
 
 pub use crate::object_multipart::{
     MultipartGcProgress, MultipartMaintenancePolicy, ResumableMultipartStore, StreamedPart,

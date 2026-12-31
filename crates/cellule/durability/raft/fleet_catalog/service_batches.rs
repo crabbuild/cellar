@@ -915,7 +915,9 @@ impl FleetCatalog {
         if !pending.is_empty() {
             // Do not select on our own receipt during dispatch. It may be
             // ready while the remaining publishers still need their proofs.
-            self.flush_batch(writer, grant, pending).await?;
+            crate::bucket::CatalogPurpose::Heartbeat
+                .during(self.flush_batch(writer, grant, pending))
+                .await?;
         }
         drop(guard);
         receive.await.map_err(|_| FleetCatalogError::Unconfirmed)?

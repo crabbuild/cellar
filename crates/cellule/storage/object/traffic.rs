@@ -30,6 +30,51 @@ pub struct CatalogTraffic {
     pub individual: ObjectTraffic,
     pub batches: ObjectTraffic,
     pub authority: ObjectTraffic,
+    /// A second breakdown of the same attempts. Do not add these counts to
+    /// the object families above.
+    pub activity: CatalogActivity,
+}
+
+/// Adapter work by the operation that submitted it. Unscoped work, including
+/// independent spawned jobs, is counted as other. No endpoint or key labels.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub struct CatalogActivity {
+    pub client_resolve: ObjectTraffic,
+    pub client_confirm: ObjectTraffic,
+    pub server_admit: ObjectTraffic,
+    pub managed_trust: ObjectTraffic,
+    pub heartbeat: ObjectTraffic,
+    pub registration: ObjectTraffic,
+    pub movement: ObjectTraffic,
+    pub other: ObjectTraffic,
+}
+
+tokio::task_local! {
+    static PURPOSE: CatalogPurpose;
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) enum CatalogPurpose {
+    ClientResolve,
+    ClientConfirm,
+    ServerAdmit,
+    ManagedTrust,
+    Heartbeat,
+    Registration,
+    Movement,
+    #[default]
+    Other,
+}
+
+impl CatalogPurpose {
+    /// Applies only while polling this future. The innermost scope owns
+    /// the attempt even when another waiter polls or cancels the future.
+    pub(crate) fn during<F: std::future::Future>(
+        self,
+        work: F,
+    ) -> impl std::future::Future<Output = F::Output> {
+        PURPOSE.scope(self, work)
+    }
 }
 
 pub(super) enum Operation {
@@ -65,19 +110,31 @@ enum Group {
     Authority,
 }
 
-impl Group {
-    fn select(self, all: &mut CatalogTraffic) -> &mut ObjectTraffic {
-        match self {
-            Self::Individual => &mut all.individual,
-            Self::Batches => &mut all.batches,
-            Self::Authority => &mut all.authority,
-        }
+impl CatalogTraffic {
+    fn counters(&mut self, group: Group, purpose: CatalogPurpose) -> [&mut ObjectTraffic; 2] {
+        let family = match group {
+            Group::Individual => &mut self.individual,
+            Group::Batches => &mut self.batches,
+            Group::Authority => &mut self.authority,
+        };
+        let activity = match purpose {
+            CatalogPurpose::ClientResolve => &mut self.activity.client_resolve,
+            CatalogPurpose::ClientConfirm => &mut self.activity.client_confirm,
+            CatalogPurpose::ServerAdmit => &mut self.activity.server_admit,
+            CatalogPurpose::ManagedTrust => &mut self.activity.managed_trust,
+            CatalogPurpose::Heartbeat => &mut self.activity.heartbeat,
+            CatalogPurpose::Registration => &mut self.activity.registration,
+            CatalogPurpose::Movement => &mut self.activity.movement,
+            CatalogPurpose::Other => &mut self.activity.other,
+        };
+        [family, activity]
     }
 }
 
 pub(super) struct Attempt<'a> {
     meter: Option<&'a Meter>,
     group: Group,
+    purpose: CatalogPurpose,
     start: Option<u64>,
     done: bool,
     failed: bool,
@@ -92,27 +149,31 @@ impl<'a> Attempt<'a> {
             Some(tail) if tail.starts_with("availability-batches/") => Group::Batches,
             _ => Group::Authority,
         };
+        let mut purpose = CatalogPurpose::Other;
         if let Some(m) = meter {
+            purpose = PURPOSE.try_with(|p| *p).unwrap_or_default();
             let mut totals = m.totals.lock();
-            let counter = group.select(&mut totals);
-            match op {
-                Operation::Get(history) => {
-                    counter.gets += 1;
-                    counter.historical_gets += u64::from(history);
+            for counter in totals.counters(group, purpose) {
+                match op {
+                    Operation::Get(history) => {
+                        counter.gets += 1;
+                        counter.historical_gets += u64::from(history);
+                    }
+                    Operation::Put(size, conditional) => {
+                        counter.puts += 1;
+                        counter.conditional_puts += u64::from(conditional);
+                        counter.attempted_write_bytes =
+                            counter.attempted_write_bytes.saturating_add(size as u64);
+                    }
+                    Operation::Head => counter.heads += 1,
+                    Operation::List => counter.lists += 1,
                 }
-                Operation::Put(size, conditional) => {
-                    counter.puts += 1;
-                    counter.conditional_puts += u64::from(conditional);
-                    counter.attempted_write_bytes =
-                        counter.attempted_write_bytes.saturating_add(size as u64);
-                }
-                Operation::Head => counter.heads += 1,
-                Operation::List => counter.lists += 1,
             }
         }
         Self {
             meter,
             group,
+            purpose,
             start: meter.and_then(|m| (m.now)()),
             done: false,
             failed: false,
@@ -143,13 +204,14 @@ impl Drop for Attempt<'_> {
             .zip((meter.now)())
             .map_or(0, |(a, b)| b.saturating_sub(a));
         let mut totals = meter.totals.lock();
-        let row = self.group.select(&mut totals);
-        row.cancelled += u64::from(!self.done);
-        row.failures += u64::from(self.failed);
-        row.conflicts += u64::from(self.conflict);
-        row.read_bytes = row.read_bytes.saturating_add(self.bytes);
-        row.elapsed_us = row.elapsed_us.saturating_add(elapsed);
-        row.slowest_us = row.slowest_us.max(elapsed);
+        for row in totals.counters(self.group, self.purpose) {
+            row.cancelled += u64::from(!self.done);
+            row.failures += u64::from(self.failed);
+            row.conflicts += u64::from(self.conflict);
+            row.read_bytes = row.read_bytes.saturating_add(self.bytes);
+            row.elapsed_us = row.elapsed_us.saturating_add(elapsed);
+            row.slowest_us = row.slowest_us.max(elapsed);
+        }
     }
 }
 
@@ -190,4 +252,34 @@ fn meters_distinguish_contention_from_failure_and_cancellation() {
     );
     assert_eq!((batch.failures, batch.cancelled), (1, 0));
     assert_eq!((totals.authority.gets, totals.authority.cancelled), (1, 1));
+}
+
+#[test]
+fn poll_scope_survives_nested_verification_and_cancellation_outside_the_task() {
+    use futures_util::FutureExt;
+    let meter = Meter {
+        now: Box::new(|| Some(10)),
+        totals: Mutex::default(),
+    };
+    let submit = || Attempt::new(Some(&meter), "root/fleet/head", Operation::Get(false));
+    let attempt = CatalogPurpose::Movement
+        .during(async {
+            let confirm = CatalogPurpose::ClientConfirm
+                .during(async { submit() })
+                .await;
+            let mut outer = submit();
+            outer.finish(&Ok(()));
+            confirm
+        })
+        .now_or_never()
+        .unwrap();
+    drop(attempt);
+    drop(submit());
+    let totals = meter.snapshot();
+    assert_eq!((totals.authority.gets, totals.authority.cancelled), (3, 2));
+    assert_eq!(totals.activity.client_confirm.gets, 1);
+    assert_eq!(totals.activity.client_confirm.cancelled, 1);
+    assert_eq!(totals.activity.movement.gets, 1);
+    assert_eq!(totals.activity.movement.cancelled, 0);
+    assert_eq!(totals.activity.other.cancelled, 1);
 }

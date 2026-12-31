@@ -1117,7 +1117,9 @@ fn main() -> Result<()> {
     }
     if std::env::var_os("CELLULE_RAFT_DAEMON_REPAIR_GATE").is_some() {
         tracing_subscriber::fmt()
-            .with_env_filter("cellule_raft_repair=debug")
+            .with_env_filter(
+                "cellule_raft_repair=debug,cellule::actor::effects=info,cellule::actor=warn",
+            )
             .with_ansi(false)
             .try_init()
             .map_err(|error| anyhow::anyhow!("repair trace subscriber: {error}"))?;

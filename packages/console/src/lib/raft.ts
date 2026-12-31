@@ -44,7 +44,38 @@ export type RaftOperation = {
   observed_revision: number
   last_superseded_admission: string | null
 }
+export type RaftController = {
+  /** Client-side upper bound on time spent fetching this sample. */
+  request_ms: number
+  observer: string
+  probe_revision: number
+  matches_control: boolean
+  round_age_ms: number | null
+  consecutive_round_failures: number
+  active_peers: number
+  healthy: number
+  suspect: number
+  unavailable: number
+  unknown: number
+  clean_elapsed_ms: number | null
+  witness: {
+    target: string
+    witness: string
+    failures: number
+    age_ms: number
+  } | null
+  repair: {
+    operation_id: string
+    node: string
+    phase: string
+    verified_histories: number
+    total_histories: number
+    removed_revision: number | null
+  } | null
+}
+
 export type RaftStatus = {
+  controller: RaftController | null
   automation_hold: {
     hold_id: string
     raised_revision: number
@@ -191,6 +222,7 @@ export async function raftRequest<T>(
   path: string,
   options: RequestInit = {}
 ): Promise<T> {
+  const start = performance.now()
   const { response, data } = await send(
     token,
     fleetPath(fleet, `/raft${path}`),
@@ -206,6 +238,17 @@ export async function raftRequest<T>(
         : `Request failed (HTTP ${response.status}).`,
       response.status
     )
+  }
+  // All status readers share a cache. Charge the whole round trip even
+  // when the operations page reuses a response from another page.
+  if (path === "/status" && data?.controller) {
+    return {
+      ...data,
+      controller: {
+        ...data.controller,
+        request_ms: Math.ceil(performance.now() - start),
+      },
+    } as T
   }
   return data as T
 }

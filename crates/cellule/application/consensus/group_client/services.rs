@@ -5,7 +5,7 @@
 use super::*;
 use crate::raft::{
     budget::{Budget, Permit},
-    fleet_catalog::FleetCatalogError,
+    fleet_catalog::{FleetCatalogError, FleetMovementServiceStatus},
 };
 use tokio::sync::{watch, Notify};
 
@@ -42,6 +42,9 @@ struct Entry {
     id: u64,
     bytes: usize,
     stop: watch::Sender<bool>,
+    // The registration owns the subscription, never a service or stop handle.
+    // Explicit and automatic workers occupy the same exclusive slot.
+    detection: Option<([u8; 32], watch::Receiver<FleetMovementServiceStatus>)>,
 }
 
 #[derive(Default)]
@@ -89,6 +92,24 @@ impl Drop for ControlServiceCompletion {
 impl ControlServiceLease {
     pub(crate) fn stop_receiver(&self) -> watch::Receiver<bool> {
         self.stop.clone()
+    }
+
+    pub(crate) fn publish_detection(
+        &self,
+        catalog: [u8; 32],
+        status: watch::Receiver<FleetMovementServiceStatus>,
+    ) -> Result<(), FleetCatalogError> {
+        let mut state = self
+            .owner
+            .state
+            .lock()
+            .map_err(|_| FleetCatalogError::Closed)?;
+        let entry = state.slots[ControlServiceKind::Movement.slot()]
+            .as_mut()
+            .filter(|entry| entry.id == self.id)
+            .ok_or(FleetCatalogError::Closed)?;
+        entry.detection = Some((catalog, status));
+        Ok(())
     }
 }
 
@@ -138,7 +159,12 @@ impl Services {
         state.next = state.next.checked_add(1).ok_or(FleetCatalogError::Limit)?;
         let id = state.next;
         let (stop, receiver) = watch::channel(false);
-        state.slots[kind.slot()] = Some(Entry { id, bytes, stop });
+        state.slots[kind.slot()] = Some(Entry {
+            id,
+            bytes,
+            stop,
+            detection: None,
+        });
         Ok(ControlServiceLease {
             owner: self.clone(),
             kind,
@@ -375,6 +401,27 @@ impl RaftCells {
 }
 
 impl RaftCellsOperator<'_> {
+    /// Read the node's own worker on its clock. A management server can
+    /// observe multiple catalogs and must never mix their local evidence.
+    pub(crate) fn local_detection(&self, catalog: [u8; 32]) -> Option<FleetMovementServiceStatus> {
+        if self.is_closed() {
+            return None;
+        }
+        let receiver = {
+            let state = self.cells.handle.core.services.state.lock().ok()?;
+            let (owner, receiver) = state.slots[ControlServiceKind::Movement.slot()]
+                .as_ref()?
+                .detection
+                .as_ref()?;
+            if state.closing || *owner != catalog {
+                return None;
+            }
+            receiver.clone()
+        };
+        let status = FleetMovementServiceStatus::snapshot(&receiver, &self.cells.handle.domain);
+        status.running.then_some(status)
+    }
+
     /// Diagnostic status of the configured whole-group movement owner.
     pub fn automatic_topology_status(
         &self,

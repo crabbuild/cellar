@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import discovery_scale as scale
 import store_probe
+import trial_clock
 
 
 def results(names):
@@ -58,7 +59,8 @@ class DiscoveryScaleTests(unittest.TestCase):
         for flag, cases in (("--hybrid-load", scale.LOAD), ("--hybrid-recovery", scale.RECOVERY)):
             with self.subTest(flag=flag), patch("sys.argv", ["test", flag, "--backend", str(root)]), \
                     patch("discovery_scale.heartbeat_environment", return_value=(env, "vm")) as setup, \
-                    patch("discovery_scale.check_store_clock", side_effect=ValueError("drift")) as clock, \
+                    patch("trial_clock.observe", side_effect=lambda *a: contextlib.nullcontext({})) as monitor, \
+                    patch("discovery_scale.check_store_clock", side_effect=[0, ValueError("drift")]) as clock, \
                     patch("subprocess.run", return_value=subprocess.CompletedProcess(
                         [], 0, results(cases), "")) as run, contextlib.redirect_stdout(io.StringIO()):
                 with self.assertRaisesRegex(ValueError, "drift"):
@@ -66,7 +68,26 @@ class DiscoveryScaleTests(unittest.TestCase):
                 setup.assert_called_once_with(root.resolve())
                 self.assertEqual(run.call_args.kwargs["env"], env)
                 self.assertEqual(run.call_args.args[0][-len(cases):], list(cases))
-                clock.assert_called_once_with("vm")
+                self.assertEqual(clock.call_count, 2)
+                self.assertEqual(monitor.call_count, 2)
+                monitor.assert_called_with("vm")
+
+    def test_transient_clock_steps_and_coverage_gaps_invalidate_successful_load(self):
+        observed = dict(samples=200, range_ns=125_000_000, gap_ns=55_000_000)
+        trial_clock.verify(observed, observed, offset_ns=250_000_000)
+        with self.assertRaisesRegex(ValueError, "500 ms"):
+            trial_clock.verify(observed, observed, offset_ns=250_000_001)
+        for invalid in (dict(range_ns=5_400_000_000), dict(samples=1),
+                        dict(gap_ns=500_000_001), dict(range_ns=-1)):
+            with self.assertRaises(ValueError):
+                trial_clock.verify(observed | invalid)
+        case = scale.RECOVERY
+        stepped = observed | dict(range_ns=5_400_000_000)
+        with patch("trial_clock.observe", return_value=contextlib.nullcontext(stepped)), \
+                patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, results(case), "")), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaisesRegex(ValueError, "500 ms"):
+            scale.run_hybrid(case, None)
 
     def test_versioned_probe_requires_the_original_bytes_and_version(self):
         def reply(status=200, body=b"", etag=None, version=None, modified="now", length="6"):
@@ -123,37 +144,66 @@ class DiscoveryScaleTests(unittest.TestCase):
                 scale.verify_recovery(output + "\n" + row)
 
     def test_load_requires_complete_profiles_and_price_units(self):
-        def sample(batch, shared, target):
-            return dict(target=target, batch=batch, shared=shared, owners=996, callers=100,
+        def sample(mode, batch, shared, target):
+            return dict(mode=mode, target=target, batch=batch, shared=shared, owners=996, callers=100,
                         verified=10_000, elapsed_ms=10_000, p99_ms=200,
-                        client_reads=500 if shared else 1000, availability_gets=3000, availability_heads=1000 if batch else 0,
+                        resolve_reads=250 if shared else 500, confirm_reads=250 if shared else 500,
+                        admit_reads=250 if shared else 500, managed_trust_reads=300, heartbeat_reads=42,
+                        movement_reads=0,
+                        client_reads=500 if shared else 1000, availability_gets=3000,
                         availability_puts=200 if batch else 2000, historical_gets=20,
+                        conditional_puts=200 if batch else 2000, other_format_puts=0,
+                        availability_heads=1000 if batch else 0, availability_lists=0,
                         availability_read_bytes=1024**3, availability_write_bytes=23,
                         authority_gets=123, authority_puts=0, errors=0, conflicts=0, cancelled=0)
-        rows = [sample(b, s, t) for b in (False, True) for s in (False, True)
-                for t in ("hot", "uniform")]
+        rows = [sample(mode, b, s, t) for mode in ("active", "targeted")
+                for b in (False, True) for s in (False, True) for t in ("hot", "uniform")]
 
         def report(items):
             return "\n".join("verified assignment load " + json.dumps(x) for x in items)
 
         result = scale.compare_load(report(rows), (1, 2, 3))
-        self.assertEqual(len(result), 8)
+        self.assertEqual(len(result), 16)
+        self.assertEqual(len(set(scale.LOAD)), 8)
+        self.assertEqual(sum(case.endswith("_targeted") for case in scale.LOAD), 4)
         self.assertEqual(result[0]["estimated_availability_cost"], 10.0)
         self.assertEqual(result[-1]["estimated_availability_cost"], 7.4)
-        for invalid in (rows[:-1], rows + rows[:1]):
+        for invalid in (rows[:8], rows[8:], rows[:-1], rows + rows[:1]):
             with self.assertRaises(ValueError):
                 scale.compare_load(report(invalid))
         for field, value in [("verified", 9999), ("p99_ms", 250), ("cancelled", 1),
                              ("elapsed_ms", 10300), ("availability_puts", 201),
-                             ("authority_puts", 1), ("availability_heads", 0), ("client_reads", 501), ("batch", 1)]:
+                             ("authority_puts", 1), ("availability_heads", 0), ("client_reads", 501), ("batch", 1),
+                             ("conditional_puts", 199), ("other_format_puts", 1),
+                             ("admit_reads", 251), ("confirm_reads", 0), ("managed_trust_reads", 0),
+                             ("availability_lists", 1), ("mode", "active"), ("mode", "observe_only")]:
             bad = [dict(row) for row in rows]
             bad[-2][field] = value
             with self.assertRaises(ValueError, msg=field):
                 scale.compare_load(report(bad))
 
+        # Both one-factor comparisons can pass while enabling both changes
+        # misses the original baseline. One failing mode invalidates the pair.
+        bad = [dict(row) for row in rows]
+        for row in bad:
+            if row["mode"] == "targeted" and row["batch"]:
+                row["client_reads"] *= 2
+                row["resolve_reads"] *= 2
+                row["confirm_reads"] *= 2
+        with self.assertRaisesRegex(ValueError, "targeted hot-target"):
+            scale.compare_load(report(bad))
+        bad = [dict(row) for row in rows]
+        for row in bad:
+            if row["mode"] == "active" and row["shared"]:
+                row["availability_gets"] *= 2
+                row["availability_puts"] *= 2
+                row["conditional_puts"] *= 2
+        with self.assertRaisesRegex(ValueError, "active steady-state"):
+            scale.compare_load(report(bad))
+
     def test_repeat_load_keeps_the_failure_in_the_second_matrix(self):
         log = "\n".join(f"verified automatic heartbeat takeover shards=32 epoch={e}"
-                        for e in (2, 3, 2, 3))
+                        for e in (2, 3) * 4)
         with patch("discovery_scale.run_hybrid", return_value=log) as run, \
                 patch("discovery_scale.compare_load", side_effect=[[], ValueError("miss")]), \
                 contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, "miss"):
@@ -203,6 +253,7 @@ class DiscoveryScaleTests(unittest.TestCase):
             "service_registration::application::invalid_application_identity_is_refused_before_publication",
             "service_registration::application::slow_verification_spares_capacity_and_rechecks_readiness",
             "service_registration::application::replacement_during_final_read_fences_an_authenticated_dial",
+            "service_registration::application::revocation_during_shared_confirmation_never_dispatches",
             "service_registration::application::denial_and_dial_timeout_do_not_admit_work",
             "service_registration::application::lost_heartbeat_reply_recovers_without_a_catalog_revision",
             "service_registration::application::crashed_service_expires_and_a_late_commit_cannot_revive_it",

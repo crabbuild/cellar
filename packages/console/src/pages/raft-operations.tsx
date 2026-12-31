@@ -45,12 +45,14 @@ import {
   smallestKeepSet,
   unqualified,
   useRaft,
+  type RaftController,
   type RaftInventory,
   type RaftOperation,
   type RaftPendingPark,
   type RaftStatus,
 } from "@/lib/raft"
 import { useSession } from "@/lib/session"
+import { ago, elapsed, useNow } from "@/lib/time"
 import { useKept } from "@/lib/workspaces"
 import { range } from "@/pages/raft-topology"
 
@@ -136,7 +138,7 @@ export default function RaftOperations() {
 }
 
 function FleetWork({ fleet }: { fleet: string }) {
-  const status = useRaft<RaftStatus>(fleet, "/status")
+  const status = useRaft<RaftStatus>(fleet, "/status", { live: true })
   const inventory = useRaft<RaftInventory>(fleet, "/inventory?limit=1024")
   const data = inventory.data
   return (
@@ -159,7 +161,11 @@ function FleetWork({ fleet }: { fleet: string }) {
       ) : null}
       <Feedback query={status}>
         {status.data ? (
-          <TopologyStatus status={status.data} inventory={data} />
+          <TopologyStatus
+            status={status.data}
+            inventory={data}
+            received={status.dataUpdatedAt}
+          />
         ) : null}
       </Feedback>
       <LookupCard fleet={fleet} />
@@ -253,12 +259,85 @@ function UnfinishedPark({
   )
 }
 
+function ControllerSnapshot({
+  view,
+  received,
+}: {
+  view: RaftController
+  received: number
+}) {
+  const now = useNow()
+  const { repair, witness } = view
+  const age = view.request_ms + Math.max(0, now - received)
+  const stale =
+    !view.matches_control ||
+    view.round_age_ms === null ||
+    view.round_age_ms + age > 5000
+  return (
+    <section aria-label="Direct probes" className="space-y-2 text-sm">
+      <div className="flex flex-wrap items-center gap-2">
+        <h3 className="font-medium">Direct probes</h3>
+        <span className="text-muted-foreground">
+          Observer {short(view.observer)} · revision {view.probe_revision} ·
+          received {ago(received, now)}
+        </span>
+      </div>
+      {stale ? (
+        <p>
+          Probe evidence is stale or incomplete. Refresh the status and check
+          the controller before investigating peers.
+        </p>
+      ) : (
+        <>
+          <p>
+            {view.active_peers} active peers · {view.healthy} healthy ·{" "}
+            {view.suspect} suspect · {view.unavailable} unavailable ·{" "}
+            {view.unknown} unknown
+          </p>
+          {witness && witness.age_ms + age <= 5000 ? (
+            <p>
+              Witness {short(witness.witness)} recorded {witness.failures}{" "}
+              direct failures for {short(witness.target)}. The sample was{" "}
+              {elapsed(witness.age_ms)} old at collection.
+            </p>
+          ) : null}
+          {view.clean_elapsed_ms !== null ? (
+            <p>
+              Verified {Math.floor(view.clean_elapsed_ms / 1000)} seconds toward
+              the five-minute review window. The hold stays in effect until the
+              catalog confirms release.
+            </p>
+          ) : null}
+        </>
+      )}
+      {view.consecutive_round_failures > 0 ? (
+        <p>
+          Consecutive controller failures · {view.consecutive_round_failures}
+        </p>
+      ) : null}
+      {repair ? (
+        <p className="break-all">
+          Last repair for {short(repair.node)} ·{" "}
+          {repair.phase.replaceAll("_", " ")} · {repair.verified_histories} of{" "}
+          {repair.total_histories} histories verified.
+          {repair.removed_revision !== null
+            ? ` Removal recorded at revision ${repair.removed_revision}.`
+            : null}{" "}
+          Operation <code>{repair.operation_id}</code>
+        </p>
+      ) : null}
+    </section>
+  )
+}
+
 function TopologyStatus({
   status,
   inventory,
+  received,
 }: {
   status: RaftStatus
   inventory?: RaftInventory
+  received: number
 }) {
   const hold = status.automation_hold
   const active = inventory?.nodes.filter((n) => n.state === "Active") ?? []
@@ -314,6 +393,14 @@ function TopologyStatus({
               </p>
             )}
           </section>
+        ) : null}
+        {status.controller ? (
+          <ControllerSnapshot view={status.controller} received={received} />
+        ) : hold ? (
+          <p className="text-sm text-muted-foreground">
+            No local probe report. Check a management endpoint on the active
+            recovery controller.
+          </p>
         ) : null}
         {status.active ? (
           <section className="space-y-2">

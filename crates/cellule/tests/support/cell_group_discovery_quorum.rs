@@ -232,7 +232,7 @@ fn rustfs_hybrid_suspended_thousand() -> Result<()> {
 }
 
 macro_rules! load_case {
-    ($name:ident, $batch:literal, $shared:literal) => {
+    ($name:ident, $batch:literal, $shared:literal, $fallback:literal) => {
         #[test]
         #[ignore = "996 application endpoints and 100 callers on an isolated RustFS bucket"]
         fn $name() -> Result<()> {
@@ -242,16 +242,20 @@ macro_rules! load_case {
                     batch: $batch,
                     shared: $shared,
                 },
-                false,
+                $fallback,
                 7,
             )
         }
     };
 }
-load_case!(rustfs_load_individual_direct, false, false);
-load_case!(rustfs_load_individual_shared, false, true);
-load_case!(rustfs_load_batch_direct, true, false);
-load_case!(rustfs_load_batch_shared, true, true);
+load_case!(rustfs_load_individual_direct, false, false, false);
+load_case!(rustfs_load_individual_shared, false, true, false);
+load_case!(rustfs_load_batch_direct, true, false, false);
+load_case!(rustfs_load_batch_shared, true, true, false);
+load_case!(rustfs_load_individual_direct_targeted, false, false, true);
+load_case!(rustfs_load_individual_shared_targeted, false, true, true);
+load_case!(rustfs_load_batch_direct_targeted, true, false, true);
+load_case!(rustfs_load_batch_shared_targeted, true, true, true);
 
 /// Keep the same ten workers, but don't queue four hosts' lease renewals
 /// behind the other 996 machines' gossip. The actual managed owners still
@@ -411,7 +415,13 @@ async fn boot(
             hints: Queue::default(),
         });
     }
-    ensure!(!fallback || matches!(services, Services::None | Services::Hybrid(_)));
+    ensure!(
+        !fallback
+            || matches!(
+                services,
+                Services::None | Services::Hybrid(_) | Services::Load { .. }
+            )
+    );
     let prepared = services
         .prepare(&first, remote.clone(), &ca, &owners, fallback)
         .await?;
@@ -434,10 +444,16 @@ async fn boot(
             let cluster = &mut cluster;
             return domain
                 .run(
-                    prepared.with_services(Vec::new(), |monitors, expected| async move {
+                    prepared.with_services(Vec::new(), |monitors, expected, load| async move {
                         let rx = monitors[0].loopback_updates().context("service watch")?;
                         Box::pin(exercise(
-                            cluster, rx, monitors, &ca, fallback, None, &expected,
+                            cluster,
+                            rx,
+                            monitors,
+                            &ca,
+                            fallback,
+                            None,
+                            (&expected, load),
                         ))
                         .await
                     }),
@@ -465,9 +481,15 @@ async fn boot(
                 keys,
                 trust,
                 |rx, monitors| {
-                    prepared.with_services(monitors, |monitors, expected| async move {
+                    prepared.with_services(monitors, |monitors, expected, load| async move {
                         Box::pin(exercise(
-                            cluster, rx, monitors, &ca, fallback, challenge, &expected,
+                            cluster,
+                            rx,
+                            monitors,
+                            &ca,
+                            fallback,
+                            challenge,
+                            (&expected, load),
                         ))
                         .await
                     })
@@ -492,7 +514,7 @@ async fn exercise(
     ca: &Issuer,
     fallback: bool,
     challenge: Option<super::partition_tests::Challenge>,
-    services: &[super::Peer],
+    (services, load): (&[super::Peer], Option<service_fleet::AssignmentLoad>),
 ) -> Result<()> {
     let second = Box::pin(activate_additional_group(cluster, "second-archive", 0, 3)).await?;
     let histories = [cluster.history, second];
@@ -722,6 +744,13 @@ async fn exercise(
         ensure!(paused.mode == RaftDiscoveryMode::TargetedOnly && paused.generation == installed);
         drop(occupied);
         eprintln!("all {total} Foca listeners suspended before loss");
+    }
+    // Run exactly the same load after both RF3 groups are live and seeded,
+    // before the first process loss. The disabled arm must have released all
+    // listeners, including the four managed hosts.
+    if let Some(load) = load {
+        ensure!(managed_total == 4 && services.len() == 996);
+        Box::pin(load.run(&before, revision, fallback)).await?;
     }
     // Lose a follower of the first group and the leader of the second.
     // Both histories must regain RF3 before the one boot can be removed.

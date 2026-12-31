@@ -1050,6 +1050,96 @@ pub async fn await_hold(
     .context("waiting for a durable overlapping-failure hold")?
 }
 
+pub async fn controller(
+    fixture: &Fixture,
+    directory: &RangeDirectory,
+    observer: &RaftCells,
+) -> Result<cellule::fleet::management::RaftFleetController> {
+    let (_, control) = control(fixture, directory)?;
+    let status = control
+        .with_node_observer(observer.clone())
+        .status(TIMEOUT)
+        .await?;
+    let view = status
+        .controller
+        .context("missing registered recovery worker")?;
+    view.validate()?;
+    Ok(view)
+}
+
+pub async fn probe_status(
+    fixture: &Fixture,
+    directory: &RangeDirectory,
+    observer: &RaftCells,
+    running: bool,
+) -> Result<()> {
+    let root = operator_root()?;
+    let cli = open_cli(
+        fixture,
+        directory,
+        root.path(),
+        "probe-reader",
+        Some(observer),
+    )
+    .await?;
+    let result = async {
+        let status = cli.call(&["status"], READER).await?.success()?;
+        let view = &status["controller"];
+        let metrics = reqwest::Client::builder()
+            .timeout(TIMEOUT)
+            .no_proxy()
+            .build()?
+            .get(format!(
+                "{}/api/v1/fleets/{FLEET}/raft/status/metrics",
+                cli.url
+            ))
+            .bearer_auth(READER)
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        if !running {
+            ensure!(view.is_null());
+            ensure!(metrics.contains("cellule_raft_controller_observed 0"));
+            ensure!(!metrics.contains("cellule_raft_controller_round_age_ms"));
+            return Ok::<_, anyhow::Error>(());
+        }
+        let node = hex::encode(RaftCellsOperator::new(observer).identity().node.bytes());
+        // A dispatched isolation can already have removed a boot from the
+        // active probe set. Check both transports against the catalog.
+        let (_, control) = control(fixture, directory)?;
+        let inventory = control.inventory(1, TIMEOUT).await?;
+        ensure!(inventory.nodes.len() == 4);
+        let active = inventory
+            .nodes
+            .iter()
+            .filter(|peer| {
+                peer.node != node
+                    && peer.state == cellule::raft::hosting::FleetNodeState::Active
+                    && peer.process.is_some()
+                    && !peer.isolated
+            })
+            .count();
+        ensure!(active > 0 && view["observer"] == node);
+        ensure!(
+            view["active_peers"] == active,
+            "CLI returned {} active peers, catalog has {active}",
+            view["active_peers"]
+        );
+        ensure!(view["clean_elapsed_ms"].is_null());
+        ensure!(metrics.contains("cellule_raft_controller_observed 1"));
+        ensure!(metrics
+            .lines()
+            .any(|line| line == format!("cellule_raft_controller_active_peers {active}")));
+        ensure!(!metrics.contains(&node));
+        Ok(())
+    }
+    .await;
+    cli.close().await?;
+    result
+}
+
 pub async fn review_hold(fixture: &Fixture, directory: &RangeDirectory, id: &str) -> Result<()> {
     let root = operator_root()?;
     let cli = open_cli(fixture, directory, root.path(), "hold-reviewer", None).await?;
@@ -1116,15 +1206,31 @@ pub async fn await_release(
     directory: &RangeDirectory,
     id: &str,
     service: &cellule::raft::hosting::FleetMovementService,
+    observer: &RaftCells,
 ) -> Result<()> {
     let (_, control) = control(fixture, directory)?;
+    let control = control.with_node_observer(observer.clone());
+    let mut observed_progress = false;
     tokio::time::timeout(Duration::from_secs(350), async {
         loop {
             ensure!(service.status().running);
-            let Some(hold) = control.status(TIMEOUT).await?.automation_hold else {
+            let status = control.status(TIMEOUT).await?;
+            let Some(hold) = status.automation_hold else {
+                ensure!(
+                    observed_progress,
+                    "reviewed hold released without visible probe progress"
+                );
                 return Ok(());
             };
             ensure!(hold.hold_id == id && hold.reviewed_revision.is_some());
+            if let Some(view) = status.controller {
+                if view.clean_elapsed_ms.is_some_and(|elapsed| elapsed > 0) {
+                    ensure!(
+                        view.matches_control && view.round_age_ms.is_some_and(|age| age <= 5000)
+                    );
+                    observed_progress = true;
+                }
+            }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     })

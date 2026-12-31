@@ -215,17 +215,26 @@ pub struct FleetMovementService {
     status: watch::Receiver<FleetMovementServiceStatus>,
 }
 
-impl FleetMovementService {
-    pub fn status(&self) -> FleetMovementServiceStatus {
-        let mut status = self.status.borrow().clone();
+impl FleetMovementServiceStatus {
+    pub(crate) fn snapshot(
+        receiver: &watch::Receiver<Self>,
+        clock: &crate::asyncrt::DomainToken,
+    ) -> Self {
+        let mut status = receiver.borrow().clone();
         if let Some(detection) = &mut status.failure_detection {
             detection.age(if status.running {
-                self.clock.mono_ms().ok()
+                clock.mono_ms().ok()
             } else {
                 None
             });
         }
         status
+    }
+}
+
+impl FleetMovementService {
+    pub fn status(&self) -> FleetMovementServiceStatus {
+        FleetMovementServiceStatus::snapshot(&self.status, &self.clock)
     }
 
     pub fn stop(&self) {
