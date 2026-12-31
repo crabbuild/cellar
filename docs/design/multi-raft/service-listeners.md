@@ -184,8 +184,8 @@ Require exact read-back after a lost response. A missed deadline stops the liste
   at most 500 ms of offset, consistent reads and a commit timestamp
   truncated by at most one second. The [clock checks](../../../crates/cellule-logic/service_availability.rs)
   charge read time and reject potentially late commits.
-- Individual mode uses one conditional object per identity. Catalog clients share 16 write slots.
-  Queue time consumes the original budget. Check `individual_heartbeat_pressure()` for waits and pacing.
+- Individual publishers share 16 slots. Queueing consumes the previous deadline. Issue after admission and preserve timestamps on retries.
+  Compare queue, authority, PUT and read-back peaks in `individual_heartbeat_pressure()`. Check `object_traffic()` for cancellations.
 - Enable S3 versioning and retain versions through all validity and retry
   windows. Configure the [writer](../../../crates/cellule/durability/raft/fleet_catalog/service_batches.rs)
   with `with_service_heartbeat_batches(policy, epoch)`. Run `serve_heartbeat_batches`.
