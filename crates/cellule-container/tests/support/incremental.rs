@@ -185,6 +185,12 @@ pub(super) async fn invoke(context: &Context, provider: &Unkernel, stage: &str) 
                 // the authenticated bytes in SQLite must still prevent boot.
                 drop(source.fork(context, "damaged").await?);
                 let mut child = provider.workspace(context, "damaged").await?;
+                let mut delta = source.fork(context, "damaged-delta").await?;
+                command(&mut delta, context, "echo overlay >/tmp/name").await?;
+                ensure!(delta.last_publication().is_some_and(|p| p.incremental));
+                delta.hibernate(context).await?;
+                drop(delta);
+                let mut delta = provider.workspace(context, "damaged-delta").await?;
                 let (_, _, changed) = db.sql(
                     "UPDATE unkernel_workspace_parts SET data=zeroblob(length(data)) WHERE part=0",
                     &[],
@@ -197,6 +203,14 @@ pub(super) async fn invoke(context: &Context, provider: &Unkernel, stage: &str) 
                     "{err:#}"
                 );
                 ensure!(child.generation() == before && !child.resident());
+                let before = delta.generation();
+                let err = delta.run(context, shell("true")).await.unwrap_err();
+                ensure!(
+                    err.to_string().contains("workspace base changed"),
+                    "{err:#}"
+                );
+                ensure!(delta.generation() == before && !delta.resident());
+                delta.delete(context).await?;
                 child.delete(context).await?;
             }
             source.delete(context).await?;

@@ -1,6 +1,6 @@
 // Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-use super::super::jit_stubs::{Plan, WARMUP};
+use super::super::jit_stubs::{Plan, MISS_DELAY, WARMUP};
 use super::*;
 use tokio_util::sync::CancellationToken;
 use wasm_encoder::{
@@ -243,8 +243,9 @@ async fn exercise(fast: bool, linked: bool) -> Result<()> {
         let mut sibling = Linker::new(&engine);
         let memory = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
         let other = link(&mut sibling, memory, settings.clone())?;
+        let refresh_vm = other.clone();
         sibling.func_wrap("check", "refresh", move |mut c: Caller<'_, Shared>| {
-            other.refresh(&mut c)
+            refresh_vm.refresh(&mut c)
         })?;
         let mut store = Store::new(&engine, Shared::test_task(CancellationToken::new()));
         let boot = sibling.instantiate_async(&mut store, &image).await?;
@@ -253,6 +254,17 @@ async fn exercise(fast: bool, linked: bool) -> Result<()> {
         assert_eq!(cold.get(&mut store).unwrap_i32(), WARMUP);
         cold.set(&mut store, wasmtime::Val::I32(0))?;
         assert_eq!(dispatch.call_async(&mut store, args).await?, -1);
+        assert_eq!(cold.get(&mut store).unwrap_i32(), 0);
+        let pressure = other.charge(VM_NATIVE_BYTES as usize).unwrap();
+        assert_eq!(dispatch.call_async(&mut store, args).await?, -1);
+        assert_eq!(cold.get(&mut store).unwrap_i32(), MISS_DELAY);
+        drop(pressure);
+        for remaining in (0..MISS_DELAY).rev() {
+            assert_eq!(dispatch.call_async(&mut store, args).await?, -1);
+            assert_eq!(cold.get(&mut store).unwrap_i32(), remaining);
+        }
+        assert_eq!(dispatch.call_async(&mut store, args).await?, -1);
+        assert_eq!(cold.get(&mut store).unwrap_i32(), 0);
         assert_eq!(call.call_async(&mut second, args).await?, 15);
     }
     free.call_async(&mut first, FIRST as i32).await?;
@@ -270,14 +282,17 @@ async fn exercise(fast: bool, linked: bool) -> Result<()> {
     assert!(call.call_async(&mut second, args).await.is_err());
     // Both replaced and explicitly freed images survive in both Stores,
     // but each image is charged only once. Only the last drop can refund it.
-    let charged = settings.stats().native_bytes;
+    let charged = settings.stats().native_bytes - u64::from(VM_NATIVE_BYTES);
     assert!(charged > 0);
     assert_eq!(u64::from(vm.native.load(Relaxed)), charged);
     drop(first);
     assert_eq!(u64::from(vm.native.load(Relaxed)), charged);
     drop(second);
     assert_eq!(vm.native.load(Relaxed), 0);
-    assert_eq!(settings.stats().native_bytes, charged);
+    assert_eq!(
+        settings.stats().native_bytes,
+        charged + u64::from(VM_NATIVE_BYTES)
+    );
     assert_eq!(vm.bindings.available_permits(), VM_REBINDINGS);
     Ok(())
 }
@@ -402,25 +417,25 @@ async fn duplicate_installs(linked: bool) -> Result<()> {
 }
 
 #[test]
-fn pressure_reclaims_only_unique_unbound_images_in_binding_order() -> Result<()> {
+fn pressure_reclaims_only_unique_unbound_images_by_binding_frequency() -> Result<()> {
     let vm = Machine::new(Arc::new(Settings::new(8)?));
     let engine = Engine::new(Config::new().wasm_tail_call(true))?;
     let module = kernel(&engine)?;
     let unit = VM_NATIVE_BYTES as usize / 4;
-    let slot = |age, image| {
+    let slot = |count, image| {
         Arc::new(Translation {
-            last_binding: AtomicU64::new(age),
+            bind_count: AtomicU64::new(count),
             image,
         })
     };
-    for (index, age) in [1, 2, 5, 4].into_iter().enumerate() {
+    for (index, count) in [1, 2, 5, 4].into_iter().enumerate() {
         let image = Arc::new(Compiled {
             chained: false,
             code: Code::WithTable(module.clone()),
             entry: module.get_export_index("call").unwrap(),
             _charge: vm.charge(unit).unwrap(),
         });
-        vm.replace(FIRST + index as u32, Some(slot(age, image)));
+        vm.replace(FIRST + index as u32, Some(slot(count, image)));
     }
     let lookup = |index: usize| vm.dispatch.lock().unwrap().live[index].clone();
     let bound = lookup(0).unwrap();

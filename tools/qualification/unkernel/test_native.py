@@ -196,7 +196,11 @@ class Native(unittest.TestCase):
                    **{k: {"p95": 30} for k in ("prepared_startup_us", "reopen_read_save_us", "fork_write_save_us")}}
         with tempfile.TemporaryDirectory() as tmp, patch.object(native, "digest", side_effect=str), \
                 patch.object(native.compare, "summarize", return_value=summary), \
-                patch.object(native.compare, "measure", return_value={"prepared_startup_us": [3] * 60}) as measure:
+                patch.object(native.compare, "measure", return_value={
+                    "prepared_startup_us": [3] * 60, "samples": [[0, 0, 0, 40, 50], [0, 0, 0, 42, 60]],
+                    "publications": [{name: dict(capture_us=1, seal_us=2, publish_us=t, sync_us=3)
+                                      for name in ("fork", "reopen")} for t in (3, 20)],
+                }) as measure:
             out = Path(tmp)
             with self.assertRaisesRegex(ValueError, "identical"):
                 native.paired_performance("a", "a", "kernel", out)
@@ -206,6 +210,9 @@ class Native(unittest.TestCase):
             report = json.loads((out / "paired.json").read_text())
             self.assertEqual(report["candidate_over_baseline"]["sustained_calls"], 1)
             self.assertEqual(report["pair_ratios"], [report["candidate_over_baseline"]] * 4)
+            detail = report["publication_timings"]["candidate"]
+            self.assertEqual(detail["fork"]["publish_us"]["p95"], 20)
+            self.assertEqual(detail["reopen"]["outside_save_us"]["p95"], 41)
             affinity.side_effect = [{0}, {1}]
             with self.assertRaisesRegex(ValueError, "assignment"):
                 native.paired_performance("b", "a", "kernel", out)

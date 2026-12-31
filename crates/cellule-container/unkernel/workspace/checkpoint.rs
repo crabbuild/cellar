@@ -130,8 +130,11 @@ pub(super) async fn load(
     let resident = hint
         .filter(|base| base.id == id && &base.cell == cell)
         .or_else(|| Base::resident(provider, cell, &id));
+    // A resident base is immutable. Decode its independently authenticated
+    // delta while this cell verifies the stored base bytes. Never expose the
+    // result before both checks succeed, even when decoding finishes first.
+    let verify = resident.is_some();
     let base = if let Some(base) = resident {
-        base.verify(db)?;
         base
     } else {
         let bytes = Head::read(db, &id, codec.max_bytes())?;
@@ -151,16 +154,23 @@ pub(super) async fn load(
         .await??
     };
     let Some((_, data)) = delta else {
+        if verify {
+            base.verify(db)?;
+        }
         return Ok((base.state.clone(), base));
     };
-    let overlay = Codec::workspace(config, context, artifact)?.delta(&base.id, base.state.clone());
-    asyncrt::try_blocking(move || {
+    let overlay = Codec::workspace(config, context, artifact)?.delta(&base.id);
+    let state = base.state.clone();
+    let decoding = asyncrt::try_blocking(move || {
         let mut change = overlay.open(data)?;
-        change.memory = base.state.memory.apply(&change.memory)?;
-        let saved = Arc::new(change);
-        Ok((saved, base))
-    })?
-    .await?
+        change.memory = state.memory.apply(&change.memory)?;
+        Ok::<_, anyhow::Error>(Arc::new(change))
+    })?;
+    let verified = if verify { base.verify(db) } else { Ok(()) };
+    // Join the worker on failure as well so its reservation is released.
+    let decoded = decoding.await;
+    verified?;
+    Ok((decoded??, base))
 }
 
 pub(super) async fn seal(
@@ -189,7 +199,7 @@ pub(super) async fn seal(
                 };
                 let bytes = codec
                     .clone()
-                    .delta(&base.id, base.state.clone())
+                    .delta(&base.id)
                     .seal(&change, nonces[..12].try_into()?)?;
                 if bytes.len() <= store::CHUNK && bytes.len() < base.bytes {
                     return Ok(Commit {

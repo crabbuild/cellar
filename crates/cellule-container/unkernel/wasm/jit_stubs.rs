@@ -13,6 +13,7 @@ use wasm_encoder::{BlockType, Encode, Instruction::*};
 use wasmparser::{ElementItems, ElementKind, Operator, Parser, Payload, TypeRef, ValType};
 
 pub(super) const BIND: i32 = -1;
+pub(super) const MISS_DELAY: i32 = 64;
 
 // Short-lived tasks can spend more time instantiating other tasks' blocks
 // than they save running them. Count stub calls in Wasm without entering
@@ -181,9 +182,15 @@ impl Plan {
             I32Const(slot as i32),
             I32Const(BIND),
             Call(self.compile),
+            // A miss returns the number of interpreter calls before the
+            // next probe (zero for immediate retry). Only 1 means bound.
+            GlobalSet(self.countdown),
+            GlobalGet(self.countdown),
             I32Const(1),
             I32Eq,
             If(BlockType::Empty),
+            I32Const(0),
+            GlobalSet(self.countdown),
             LocalGet(0),
             LocalGet(1),
             LocalGet(2),

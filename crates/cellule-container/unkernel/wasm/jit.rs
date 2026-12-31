@@ -33,9 +33,9 @@ const VM_BYTES: u32 = 2 * 1024 * 1024;
 // Even full regions must switch to quick compilation to bound stalls.
 // Give independent loops and stable 32-entry dispatch tables more
 // optimization time than a growing region that can be replaced immediately.
-const FAST_BLOCK_BYTES: usize = 6 * 1024;
+const FAST_BLOCK_BYTES: usize = 16 * 1024;
 const FAST_GROWING_REGION_BYTES: usize = 3 * 1024;
-const FAST_FULL_REGION_BYTES: usize = 16 * 1024;
+const FAST_FULL_REGION_BYTES: usize = 24 * 1024;
 
 // Wasmtime keeps compiled code alive in instantiated Stores. Count the
 // entire compilation image, including metadata, before instantiation.
@@ -239,7 +239,7 @@ struct Dispatch {
 // Reinstalling the same code creates a new slot identity. Parked tasks
 // must still discard their old instances, including private depth globals.
 struct Translation {
-    last_binding: AtomicU64,
+    bind_count: AtomicU64,
     image: Arc<Compiled>,
 }
 
@@ -357,12 +357,14 @@ impl Machine {
                 .filter(|code| Arc::strong_count(code) == 1 && Arc::strong_count(&code.image) == 1)
             {
                 candidates.push((
-                    code.last_binding.load(Relaxed),
+                    code.bind_count.load(Relaxed),
                     index,
                     code.image._charge.bytes,
                 ));
             }
         }
+        // Prefer code used by few tasks. Recency alone can discard a hot
+        // file loop while a different command is running between reads.
         candidates.sort_unstable();
         let mut needed = size - available;
         let Some(last) = candidates.iter().position(|&(_, _, bytes)| {
@@ -603,7 +605,7 @@ async fn install(
         }
     };
     let translation = Arc::new(Translation {
-        last_binding: AtomicU64::new(0),
+        bind_count: AtomicU64::new(0),
         image,
     });
     bind(c, ram, vm, index, &translation).await?;
@@ -692,13 +694,7 @@ async fn bind(
     previous.typed::<BlockArgs, i64>(&*c)?;
     // Instantiation can leave state in the Store even if it fails. Like
     // the binding permits, keep this reference until the whole task exits.
-    translation.last_binding.store(
-        vm.settings
-            .installed
-            .load(Relaxed)
-            .saturating_add(vm.settings.rebound.load(Relaxed)),
-        Relaxed,
-    );
+    translation.bind_count.fetch_add(1, Relaxed);
     let bound = c.data().slots.retained.len();
     c.data_mut().slots.retained.push(translation.clone());
     let instance = match &translation.image.code {
@@ -746,7 +742,14 @@ async fn rebind(
     }
     let translation = vm.dispatch.lock().unwrap().live[(index - FIRST) as usize].clone();
     let Some(translation) = translation else {
-        return Ok(0);
+        // Under pressure an evicted slot can remain hot in the guest.
+        // A short interpreter interval avoids trapping on every iteration.
+        // Capacity misses for a live translation can retry immediately.
+        return Ok(if vm.native.load(Relaxed) >= VM_NATIVE_BYTES * 3 / 4 {
+            super::jit_stubs::MISS_DELAY
+        } else {
+            0
+        });
     };
     let Ok(permit) = vm.bindings.clone().try_acquire_owned() else {
         vm.settings.binding_limit.fetch_add(1, Relaxed);

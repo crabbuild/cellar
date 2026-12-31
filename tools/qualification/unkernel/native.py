@@ -262,6 +262,22 @@ def ninep(binary, kernel, output):
     (output / "guest.json").write_text(json.dumps(report, indent=2))
 
 
+def publication_timings(runs):
+    """Separate transaction stalls from guest work without dropping slow commits."""
+    result = {}
+    for name, metric in (("fork", "fork_write_save_us"), ("reopen", "reopen_read_save_us")):
+        index = compare.METRICS.index(metric)
+        samples = [(row[index], writes[name]) for run in runs
+                   for row, writes in zip(run["samples"], run["publications"])]
+        # Capture, seal, publish and sync are disjoint periods. Subtract
+        # them per command, never by subtracting unrelated percentiles.
+        result[name] = {key: compare.percentiles(write[key] for _, write in samples)
+                        for key in compare.PHASES}
+        result[name]["outside_save_us"] = compare.percentiles(
+            total - sum(write[key] for key in compare.PHASES) for total, write in samples)
+    return result
+
+
 def paired_performance(binary, baseline, kernel, output):
     """Four balanced pairs on one native runner. No shared compiler or guest state."""
     binaries = {"baseline": baseline, "candidate": binary}
@@ -291,7 +307,8 @@ def paired_performance(binary, baseline, kernel, output):
     pairs = [compare_pair(compare.summarize([old]), compare.summarize([new]))
              for old, new in zip(runs["baseline"], runs["candidate"])]
     report = dict(binaries=hashes, affinity=affinity, order=order, runs=runs, summary=summaries,
-                  candidate_over_baseline=ratios, pair_ratios=pairs)
+                  candidate_over_baseline=ratios, pair_ratios=pairs,
+                  publication_timings={name: publication_timings(group) for name, group in runs.items()})
     (output / "paired.json").write_text(json.dumps(report, indent=2))
     print(json.dumps(ratios), flush=True)
 

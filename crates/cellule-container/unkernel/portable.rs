@@ -36,7 +36,6 @@ pub(super) struct Codec {
     binding: Vec<u8>,
     size: usize,
     sparse: bool,
-    delta_base: Option<std::sync::Arc<Checkpoint>>,
     account: Option<super::governor::Account>,
 }
 
@@ -71,7 +70,6 @@ impl Codec {
                 .context("portable checkpoints disabled")?,
             binding,
             sparse: false,
-            delta_base: None,
             account: config.account(&identity.scope),
             size: (config.memory_mib as usize) << 20,
         })
@@ -113,9 +111,8 @@ impl Codec {
         Ok(codec)
     }
 
-    pub(super) fn delta(mut self, base: &str, state: std::sync::Arc<Checkpoint>) -> Self {
-        self.delta_base = Some(state);
-        self.binding.extend_from_slice(b"\0delta-lines\0");
+    pub(super) fn delta(mut self, base: &str) -> Self {
+        self.binding.extend_from_slice(b"\0delta\0");
         self.binding.extend_from_slice(base.as_bytes());
         self
     }
@@ -138,9 +135,7 @@ impl Codec {
         encoder.write_all(&state.monotonic.to_le_bytes())?;
         encoder.write_all(&state.cid.to_le_bytes())?;
         encoder.write_all(&u32::try_from(state.max)?.to_le_bytes())?;
-        if let Some(base) = &self.delta_base {
-            state.memory.encode_patch(&mut encoder, &base.memory)?;
-        } else if self.sparse {
+        if self.sparse {
             state.memory.encode_sparse(&mut encoder)?;
         } else {
             state.memory.encode(&mut encoder)?;
@@ -190,7 +185,7 @@ impl Codec {
     }
 
     pub(super) fn open_base(self, artifact: Vec<u8>) -> Result<Checkpoint> {
-        ensure!(self.sparse && self.delta_base.is_none(), Validation);
+        ensure!(self.sparse, Validation);
         self.decode(artifact, true)
     }
 
@@ -255,9 +250,6 @@ impl Codec {
                 replay.read_exact(&mut [0; 16])?;
                 Ok(replay)
             })?
-        } else if let Some(base) = self.delta_base {
-            ensure!(base.memory.len() == self.size, Validation);
-            base.memory.decode_patch(&mut decoder, self.account)?
         } else if self.sparse {
             Memory::decode_sparse(&mut decoder, self.size, self.account)?
         } else {
