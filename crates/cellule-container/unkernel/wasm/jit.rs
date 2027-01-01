@@ -163,11 +163,23 @@ impl Settings {
         Ok(())
     }
 
-    fn compiler<'a>(&'a self, engine: &'a Engine, bytes: usize, region: Region) -> &'a Engine {
+    fn compiler<'a>(
+        &'a self,
+        engine: &'a Engine,
+        bytes: usize,
+        region: Region,
+        remaining: u32,
+    ) -> &'a Engine {
         let cutoff = match region {
             Region::Growing => FAST_GROWING_REGION_BYTES,
-            Region::Full => FAST_FULL_REGION_BYTES,
-            Region::Other => FAST_BLOCK_BYTES,
+            // Give the first hot loops more optimization time. After the VM
+            // spends a quarter of its source budget, later full regions have
+            // less time to amortize a long compile. A retained image can
+            // outlive this VM, so keep its policy independent of the caller.
+            Region::Full if remaining >= VM_BYTES * 3 / 4 || self.cache.is_some() => {
+                FAST_FULL_REGION_BYTES
+            }
+            Region::Full | Region::Other => FAST_BLOCK_BYTES,
         };
         if bytes >= cutoff {
             if let Some(quick) = &self.region_compiler {
@@ -177,10 +189,10 @@ impl Settings {
         self.block_compiler.as_ref().unwrap_or(engine)
     }
 
-    fn transient_module(&self, engine: &Engine, wasm: &mut [u8]) -> Result<Module> {
+    fn transient_module(&self, engine: &Engine, wasm: &mut [u8], remaining: u32) -> Result<Module> {
         // precompile_module bypasses the cache even on the kernel engine.
         let region = jit_region::simplify(wasm)?;
-        let compiler = self.compiler(engine, wasm.len(), region);
+        let compiler = self.compiler(engine, wasm.len(), region, remaining);
         let compiled = compiler.precompile_module(wasm)?;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some(file) = super::memfd::sparse_code(&compiled) {
@@ -692,7 +704,9 @@ fn compile(engine: &Engine, vm: &Machine, bytes: Vec<u8>) -> Result<Unbound> {
     } else {
         (bytes, false)
     };
-    let module = vm.settings.transient_module(engine, &mut bytes)?;
+    let module = vm
+        .settings
+        .transient_module(engine, &mut bytes, vm.bytes.load(Relaxed))?;
     Ok(Unbound {
         module,
         linked,
@@ -915,6 +929,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn late_full_regions_use_the_block_cutoff_only_without_retention() -> Result<()> {
+        let engine = Engine::default();
+        let mut settings = Settings::new(256)?;
+        settings.configure_compiler(&engine, false)?;
+        let boundary = VM_BYTES * 3 / 4;
+        let optimized = |settings: &Settings, len, remaining| {
+            Engine::same(
+                settings.compiler(&engine, len, Region::Full, remaining),
+                settings.compiler(&engine, 1, Region::Other, remaining),
+            )
+        };
+        assert!(optimized(&settings, FAST_BLOCK_BYTES, boundary));
+        assert!(!optimized(&settings, FAST_BLOCK_BYTES, boundary - 1));
+        assert!(optimized(&settings, FAST_BLOCK_BYTES - 1, 0));
+        assert!(!optimized(&settings, FAST_FULL_REGION_BYTES, VM_BYTES));
+        settings.enable_cache(1 << 20)?;
+        assert!(optimized(&settings, FAST_BLOCK_BYTES, 0));
+        assert!(!optimized(&settings, FAST_FULL_REGION_BYTES, 0));
+        Ok(())
+    }
+
+    #[test]
     fn transient_code_bypasses_a_working_kernel_cache() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut cfg = wasmtime::CacheConfig::new();
@@ -931,41 +967,51 @@ mod tests {
         isolated.configure_compiler(&engine, false)?;
         let mut fast = Settings::new(8)?;
         fast.configure_compiler(&engine, true)?;
-        let small = isolated.compiler(&engine, FAST_BLOCK_BYTES - 1, Region::Other);
-        let large = isolated.compiler(&engine, FAST_BLOCK_BYTES, Region::Other);
+        let small = isolated.compiler(&engine, FAST_BLOCK_BYTES - 1, Region::Other, VM_BYTES);
+        let large = isolated.compiler(&engine, FAST_BLOCK_BYTES, Region::Other, VM_BYTES);
         assert!(!Engine::same(small, large));
         assert!(Engine::same(
             small,
-            isolated.compiler(&engine, FAST_GROWING_REGION_BYTES - 1, Region::Growing)
+            isolated.compiler(
+                &engine,
+                FAST_GROWING_REGION_BYTES - 1,
+                Region::Growing,
+                VM_BYTES
+            )
         ));
         assert!(Engine::same(
             large,
-            isolated.compiler(&engine, FAST_GROWING_REGION_BYTES, Region::Growing)
+            isolated.compiler(
+                &engine,
+                FAST_GROWING_REGION_BYTES,
+                Region::Growing,
+                VM_BYTES
+            )
         ));
         assert!(Engine::same(
             small,
-            isolated.compiler(&engine, FAST_FULL_REGION_BYTES - 1, Region::Full)
+            isolated.compiler(&engine, FAST_FULL_REGION_BYTES - 1, Region::Full, VM_BYTES)
         ));
         assert!(Engine::same(
             large,
-            isolated.compiler(&engine, FAST_FULL_REGION_BYTES, Region::Full)
+            isolated.compiler(&engine, FAST_FULL_REGION_BYTES, Region::Full, VM_BYTES)
         ));
         assert!(Engine::same(
-            fast.compiler(&engine, 1, Region::Other),
-            fast.compiler(&engine, FAST_BLOCK_BYTES, Region::Full)
+            fast.compiler(&engine, 1, Region::Other, VM_BYTES),
+            fast.compiler(&engine, FAST_BLOCK_BYTES, Region::Full, VM_BYTES)
         ));
         assert!(!Engine::same(large, &engine));
         assert!(!large.get_parallel_compilation());
         assert!(Engine::same(
-            fast.compiler(&engine, 1, Region::Other),
-            fast.compiler(&engine, BLOCK_BYTES, Region::Other)
+            fast.compiler(&engine, 1, Region::Other, VM_BYTES),
+            fast.compiler(&engine, BLOCK_BYTES, Region::Other, VM_BYTES)
         ));
         let mut region = wasm_encoder::Module::new();
         region.section(&wasm_encoder::CustomSection {
             name: "padding".into(),
             data: vec![0; FAST_BLOCK_BYTES].into(),
         });
-        let large_module = isolated.transient_module(&engine, &mut region.finish())?;
+        let large_module = isolated.transient_module(&engine, &mut region.finish(), VM_BYTES)?;
         assert!(Engine::same(large_module.engine(), &engine));
         for compiler in [&isolated, &fast] {
             let blocks = compiler.block_compiler.as_ref().unwrap();
@@ -973,10 +1019,12 @@ mod tests {
             assert!(!blocks.get_parallel_compilation());
         }
         for compiler in [&normal, &isolated, &fast] {
-            let module = compiler.transient_module(&engine, &mut wasm)?;
+            let module = compiler.transient_module(&engine, &mut wasm, VM_BYTES)?;
             assert!(Engine::same(module.engine(), &engine));
             let mut invalid = *b"invalid";
-            assert!(compiler.transient_module(&engine, &mut invalid).is_err());
+            assert!(compiler
+                .transient_module(&engine, &mut invalid, VM_BYTES)
+                .is_err());
         }
         assert_eq!((cache.cache_hits(), cache.cache_misses()), (0, 0));
         Module::from_binary(&engine, &wasm)?;
@@ -984,7 +1032,7 @@ mod tests {
         assert_eq!((cache.cache_hits(), cache.cache_misses()), (1, 1));
         // A guest must also bypass an existing compiled entry.
         for compiler in [&normal, &isolated, &fast] {
-            compiler.transient_module(&engine, &mut wasm)?;
+            compiler.transient_module(&engine, &mut wasm, VM_BYTES)?;
         }
         assert_eq!((cache.cache_hits(), cache.cache_misses()), (1, 1));
         Ok(())

@@ -30,8 +30,9 @@ Enable `cellule-container/unkernel-wasmtime` (Rust 1.98+). Package the [pinned k
 | `Image::compile_cached_jit(&bytes, directory, 256)` | Reuse the compute kernel cache. Identical blocks in one VM share live native code. Guest translations start cold by default. |
 
 - For repeated trusted jobs, `image.with_jit_translation_cache(8 << 20)?` retains compiled modules in memory across boots. Budget up to 16 MiB extra per image and up to 512 entries. Timing can reveal previous jobs, so keep images separate across trust domains. RAM, instances, tables and budgets remain private. Snapshots exclude the cache.
-- Each VM allows 1–512 attempts and 2 MiB of cumulative Wasm. The 16 MiB live limit counts each full image once until its slot and last store release it. ARM64 Linux can save RAM with sealed sparse files (one descriptor per image). Budget separately for compiler scratch, stores and kernel.
-- Reinstalls consume attempts and bytes with fresh instances. Rebinding starts after 1,280 stub calls. Costly translations double the 163,840 promotion threshold. Interpret on exhaustion. Use quick compilation from 16 KiB standalone, 3 KiB growing and 24 KiB full. `with_fast_jit_compilation()?` skips optimization. `with_jit_chaining()?` enables private tables.
+- Each VM allows 1–512 attempts and 2 MiB of cumulative Wasm, including reinstalls. Exhaustion triggers interpretation. The 16 MiB limit charges images until their last slot and Store release. ARM64 Linux supports sealed sparse images (one descriptor each). Budget separately for compiler scratch, stores and kernel.
+- Rebinding starts after 1,280 stub calls. Costly translations double the 163,840 promotion threshold. `with_fast_jit_compilation()?` skips optimization. `with_jit_chaining()?` enables private tables.
+- Quick compilation starts at 3 KiB for growing regions, 16 KiB for standalone blocks and 24 KiB for full regions. Without an image translation cache, the full-region cutoff drops to 16 KiB after the VM admits 512 KiB of source.
 - Each VM allows 1,024 additional Store bindings until teardown. In `guest_jit_stats()`, `native_bytes` counts cumulative charges, `peak_vm_bytes` peak live bytes, `evicted` inactive images retired under pressure, `chained` tail-call translations, `reused` live VM hits, `cache_hits` image hits, `cache_bytes` retained code, `rebound` task bindings and `binding_limit` capacity fallbacks.
 
 This example uses `anyhow` and reads `unkernel.wasm` from the working directory. Share the provider and pass the cell context to each job.
@@ -64,8 +65,7 @@ async fn count_lines(
 }
 ```
 
-[Each job](unkernel/job.rs) gets a private guest within the provider's capacity.
-A job leaves existing shells alone. Supply up to 32 distinct absolute file paths
+[Each job](unkernel/job.rs) gets a private guest within the provider's capacity. A job leaves existing shells alone. Supply up to 32 distinct absolute file paths
 under existing directories and at most 1 MiB of input in total. Files use mode
 `0600`. Only use trusted commands. Pass request data through files.
 
