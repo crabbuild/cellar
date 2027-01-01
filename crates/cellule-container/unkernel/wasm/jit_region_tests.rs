@@ -11,6 +11,10 @@ use wasm_encoder::{
 use wasmtime::{Config, Engine, Instance, Store};
 
 fn fixture(ops: &[Instruction<'_>]) -> Vec<u8> {
+    fixture_with_result(ops, LocalGet(0))
+}
+
+fn fixture_with_result(ops: &[Instruction<'_>], result: Instruction<'_>) -> Vec<u8> {
     let mut m = Module::new();
     let mut types = TypeSection::new();
     types.ty().function([I64, I32], [I64]);
@@ -21,7 +25,7 @@ fn fixture(ops: &[Instruction<'_>]) -> Vec<u8> {
     for op in ops {
         f.instruction(op);
     }
-    f.instruction(&LocalGet(0)).instruction(&End);
+    f.instruction(&result).instruction(&End);
     m.section(CodeSection::new().function(&f));
     m.finish()
 }
@@ -229,5 +233,88 @@ fn unsupported_control_or_invalid_depth_does_not_partially_rewrite() -> Result<(
     let mut bytes = original.clone();
     assert!(simplify(&mut bytes).is_err());
     assert_eq!(bytes, original);
+    Ok(())
+}
+
+#[test]
+fn discard_only_private_selector_assignments_on_direct_jumps() -> Result<()> {
+    let dispatch = |body: &[Instruction<'_>], target: &[Instruction<'_>]| {
+        let mut ops = vec![
+            Loop(Empty),
+            Block(Empty),
+            Block(Empty),
+            LocalGet(0),
+            I32WrapI64,
+            BrTable([0, 1].as_slice().into(), 1),
+            End,
+        ];
+        ops.extend_from_slice(body);
+        ops.push(End);
+        ops.extend_from_slice(target);
+        ops.extend([I64Const(9), Return, End]);
+        fixture_with_result(&ops, I64Const(0))
+    };
+    let direct = [I64Const(1), LocalSet(0), Br(1)];
+    let mut wasm = dispatch(&direct, &[]);
+    let expected = execute(&wasm)?;
+    simplify(&mut wasm)?;
+    assert_eq!(execute(&wasm)?, expected);
+    assert!(wasm.windows(6).any(|w| w == [1, 1, 1, 1, 0x0c, 0]));
+
+    // A read in another arm makes the store observable.
+    let mut observed = dispatch(&direct, &[LocalGet(0), Return]);
+    let expected = execute(&observed)?;
+    simplify(&mut observed)?;
+    assert_eq!(execute(&observed)?, expected);
+    assert!(observed
+        .windows(6)
+        .any(|w| w == [0x42, 1, 0x21, 0, 0x0c, 0]));
+
+    // Branch back once without rewriting the selector. The next table
+    // dispatch must still observe the first member's assignment.
+    let mut repeated = dispatch(
+        &direct,
+        &[LocalGet(1), If(Empty), I32Const(0), LocalSet(1), Br(1), End],
+    );
+    let expected = execute(&repeated)?;
+    simplify(&mut repeated)?;
+    assert_eq!(execute(&repeated)?, expected);
+    assert!(repeated
+        .windows(6)
+        .any(|w| w == [0x42, 1, 0x21, 0, 0x0c, 0]));
+    Ok(())
+}
+
+#[test]
+fn outer_loop_can_observe_the_selector_on_reentry() -> Result<()> {
+    let mut wasm = fixture_with_result(
+        &[
+            Loop(Empty),
+            Loop(Empty),
+            Block(Empty),
+            Block(Empty),
+            LocalGet(0),
+            I32WrapI64,
+            BrTable([0, 1].as_slice().into(), 1),
+            End,
+            I64Const(1),
+            LocalSet(0),
+            Br(1),
+            End,
+            LocalGet(1),
+            If(Empty),
+            I32Const(0),
+            LocalSet(1),
+            Br(2),
+            End,
+            End,
+            End,
+        ],
+        I64Const(7),
+    );
+    let before = execute(&wasm)?;
+    simplify(&mut wasm)?;
+    assert!(wasm.windows(6).any(|w| w == [0x42, 1, 0x21, 0, 0x0c, 0]));
+    assert_eq!(execute(&wasm)?, before);
     Ok(())
 }
