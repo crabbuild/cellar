@@ -221,7 +221,8 @@ async fn direct_receipts_expire_when_monotonic_time_pauses() -> anyhow::Result<(
                 };
                 wall.store(issued as i64, Ordering::SeqCst);
                 let status =
-                    FleetServiceStatus::from_receipt(endpoint, Some(receipt), sample()).unwrap();
+                    FleetServiceStatus::from_receipt(endpoint, Some(receipt), sample(), None)
+                        .unwrap();
                 let expires_at_ms = issued + LIFETIME_MS;
                 assert_eq!(
                     status.availability,

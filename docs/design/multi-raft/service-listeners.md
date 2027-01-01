@@ -139,7 +139,7 @@ The [client](../../../crates/cellule/durability/raft/discovery/application/clien
 reads the exact node, verifies the application TLS leaf and checks the
 challenge, scope, node, boot, process, capability and protocol on that
 connection. Both sides recheck authority before dispatch. A gossip generation
-change alone preserves an assignment. The client needs no gossip listener.
+change alone preserves an assignment. The server checks the caller leaf against the same authority cut.
 
 | Boundary | Behavior |
 | --- | --- |
@@ -214,7 +214,7 @@ Require exact read-back after a lost response. A missed deadline stops the liste
 | Unconfirmed withdrawal or crash without a local journal | Read the current binding. Retry withdrawal only for your boot. A revoked binding can still be withdrawn by its known boot ID |
 | Restart, changed address or new certificate | Set `replaces` to the current boot ID. Publish under a fresh request with a new leaf. The old listener stops on its next verified refresh |
 | Defunct owner or stale trust | Check `service_discovery_renewal_scheduled` for the cause and initial delay. Verify binding and credentials. Let the listener rejoin. Replace it if it exits |
-| Compromised credential | Revoke the affected application or gossip fingerprint. Replace or withdraw the binding by its known boot ID |
+| Compromised credential | Revoke the caller, server or gossip leaf with `revoke_discovery_certificate`. Replace affected callers and replace or withdraw affected server boots |
 | Change trust anchors | Drain services or use `begin_mixed_discovery_rollout`. Replace exact boots with fresh leaves at each barrier. Use both roots with old then new issuer, then the new root alone |
 | Retire or promote | Call `withdraw_discovery_service` for the exact current boot. Then cancel the reservation or register it as a managed host |
 

@@ -151,6 +151,9 @@ pub enum FleetServiceAvailability {
 pub struct FleetServiceStatus {
     pub endpoint: FleetServiceEndpoint,
     pub availability: FleetServiceAvailability,
+    // Bound to the same final authority read as the endpoint. The server
+    // checks the authenticated client leaf against this exact denial set.
+    pub(super) denials: Option<[u8; 32]>,
     pub(crate) deadline: Option<u64>,
     pub(crate) wall_end: u64,
 }
@@ -177,9 +180,11 @@ impl FleetServiceStatus {
         endpoint: FleetServiceEndpoint,
         receipt: Option<Receipt>,
         start: Sample,
+        denials: Option<[u8; 32]>,
     ) -> Result<Self> {
         let mut status = FleetServiceStatus {
             endpoint,
+            denials,
             availability: FleetServiceAvailability::Unconfirmed,
             deadline: None,
             wall_end: u64::MAX,
@@ -329,7 +334,7 @@ impl FleetCatalog {
         &self,
         id: NodeId,
         purpose: ReadPurpose,
-    ) -> Result<Option<(FleetServiceEndpoint, Option<Receipt>)>> {
+    ) -> Result<Option<(FleetServiceEndpoint, Option<Receipt>, Option<[u8; 32]>)>> {
         let individual = self.inner.service_batches.is_none();
         let initial = if individual {
             self.heartbeat(id).await?
@@ -343,7 +348,7 @@ impl FleetCatalog {
             return Ok(None);
         };
         if individual && endpoint.batch.is_none() {
-            return Ok(Some((endpoint, initial)));
+            return Ok(Some((endpoint, initial, cut.head.discovery_denials)));
         }
         loop {
             let receipt = match endpoint.batch {
@@ -356,7 +361,7 @@ impl FleetCatalog {
                 .service_cut(purpose, &self.inner.heartbeat_io.after)
                 .await?;
             if next.head == cut.head {
-                return Ok(Some((endpoint, receipt)));
+                return Ok(Some((endpoint, receipt, next.head.discovery_denials)));
             }
             if next.revision() <= cut.revision() {
                 return Err(FleetCatalogError::Conflict);
@@ -365,7 +370,7 @@ impl FleetCatalog {
                 return Ok(None);
             };
             if latest.boot == endpoint.boot && latest.batch == endpoint.batch {
-                return Ok(Some((latest, receipt)));
+                return Ok(Some((latest, receipt, next.head.discovery_denials)));
             }
             endpoint = latest;
             cut = next;
@@ -414,10 +419,11 @@ impl FleetCatalog {
     ) -> impl Future<Output = Result<Option<FleetServiceStatus>>> + Send + '_ {
         let read = self.run(timeout, async move {
             let start = sample();
-            let Some((endpoint, receipt)) = self.read_service_state(id, purpose).await? else {
+            let Some((endpoint, receipt, denials)) = self.read_service_state(id, purpose).await?
+            else {
                 return Ok(None);
             };
-            FleetServiceStatus::from_receipt(endpoint, receipt, start).map(Some)
+            FleetServiceStatus::from_receipt(endpoint, receipt, start, denials).map(Some)
         });
         async move {
             self.inner

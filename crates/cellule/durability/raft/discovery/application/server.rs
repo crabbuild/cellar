@@ -244,6 +244,7 @@ impl FleetServiceApplication {
         // Never trust just the poller's cached cut. This independent turn
         // cannot contend with the listener's catalog turn or renew its trust.
         let reader = catalog.owned_client(catalog.service_domain());
+        let generation = reader.service_read_status().generation;
         let current = reads::status(
             self.reads.as_ref(),
             reads::Phase::Admit(caller),
@@ -255,6 +256,13 @@ impl FleetServiceApplication {
         let Some(current) = current.filter(|row| successor(endpoint, &row.endpoint)) else {
             return reject(stream, DENIED).await;
         };
+        if !crate::bucket::CatalogPurpose::ServerAdmit
+            .during(reader.allows_service_caller(&current, caller))
+            .await?
+            || reader.service_read_status().generation != generation
+        {
+            return reject(stream, DENIED).await;
+        }
         let Some(deadline) = current.live_deadline() else {
             return reject(stream, EXPIRED).await;
         };

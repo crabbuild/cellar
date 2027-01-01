@@ -93,6 +93,7 @@ and storage safety readers independent of application traffic.
 | --- | --- |
 | Foca event | Coalesce by active dependency. An ordinary probe uses local addresses. Never issue a GET per rumor or scan the bucket |
 | Immutable page | Shared service reads retain up to 128 [index pages](../../crates/cellule/durability/raft/fleet_catalog/index.rs) per verified head and execution domain. Recheck digest, type and path on every use. Reject mixed roots, regressions and missing pages |
+| Certificate denials | Reuse one verified [list](../../crates/cellule/durability/raft/fleet_catalog/revocation.rs) by catalog, execution domain and digest. Check the authenticated caller leaf against the server admission cut. A changed digest requires a verified replacement |
 | Mutable pin, head or availability without a grant | Group waiters before starting the read. A caller whose verification point falls after dispatch needs the next read. Charge each original deadline |
 | Denial or replacement | Advance the invalidation epoch, purge affected routes and reject late results. Never pool across a credential or process change |
 
