@@ -68,7 +68,7 @@ async fn bounded_selection_rotates_large_names_and_forgets_replaced_boots() -> a
                 assert_eq!(reference.len(), size);
                 for ordinal in 0..size {
                     let candidates = cursor.select(&catalog, hash, size as u32).await?;
-                    assert!(cursor.page.len() <= PAGE + ATTEMPTS - 1);
+                    assert!(cursor.page.len() < PAGE + ATTEMPTS);
                     assert_eq!(candidates.len(), ATTEMPTS);
                     for (offset, pair) in candidates.iter().enumerate() {
                         assert_eq!(*pair, reference[(ordinal + offset) % size]);
