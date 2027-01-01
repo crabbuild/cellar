@@ -610,9 +610,17 @@ test("phone, tablet, desktop and reduced motion", async ({ page }) => {
     }
   }
 });
-test("read without scripts", async ({ browser, baseURL }) => {
-  const page = await browser.newPage({ javaScriptEnabled: false, baseURL });
+test("read without scripts", async ({ browser, browserName, baseURL }) => {
+  // Exercise native touch navigation in WebKit and mouse navigation in
+  // Chromium and Firefox. No client handler can perform this navigation.
+  const hasTouch = browserName === "webkit";
+  const page = await browser.newPage({
+    javaScriptEnabled: false,
+    baseURL,
+    hasTouch,
+  });
   await page.goto("/#handlers");
+  await expect(page.locator("#handlers h2")).toBeInViewport();
   await expect(page.locator("main > section:visible")).toHaveCount(12);
   await expect(page.locator("#alarms pre")).toContainText('tx.put_json("done"');
   await expect(page.locator("#connections pre:visible")).toHaveCount(3);
@@ -621,10 +629,14 @@ test("read without scripts", async ({ browser, baseURL }) => {
   ).toHaveCount(5);
   await expect(page.locator("#handlers pre")).toContainText("transaction_sync");
   await expect(page.locator(".hero-languages a")).toHaveCount(4);
-  await page
+  const javascript = page
     .locator(".hero-languages")
-    .getByText("JavaScript", { exact: true })
-    .click();
+    .getByText("JavaScript", { exact: true });
+  const example = "/docs/languages/#example-code-3";
+  await expect(javascript).toHaveAttribute("href", example);
+  if (hasTouch) await javascript.tap();
+  else await javascript.click();
+  await expect(page).toHaveURL(example);
   await expect(page.locator("#example-code-3 .codebar a")).toContainText(
     "bindings/app.js",
   );
