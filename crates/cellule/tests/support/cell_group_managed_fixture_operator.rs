@@ -921,7 +921,7 @@ pub async fn discovery(
         fixture,
         directory,
         root.path(),
-        "discovery-reader",
+        "fixture-owner",
         Some(observer),
     )
     .await?;
@@ -1020,11 +1020,99 @@ pub async fn discovery(
             .await?
             .success()?;
         ensure!(diagnosis["recommendation"].is_string());
+        Box::pin(change_discovery_policy(&cli, root.path(), &diagnosis)).await?;
         Ok::<_, anyhow::Error>(())
     }
     .await;
     cli.close().await?;
     result
+}
+
+// Exercise the deployed binary and audit store. The enclosing test seeds
+// actual cell writes before these changes, then replaces a voter and verifies
+// the cells and archive after repair.
+async fn change_discovery_policy(
+    cli: &OperatorCli,
+    root: &Path,
+    original: &serde_json::Value,
+) -> Result<()> {
+    let path = root.join("discovery-mode.json");
+    let args = [
+        "discovery",
+        "set-mode",
+        "--plan",
+        path.to_str().context("plan path")?,
+    ];
+    let plan = |page: &serde_json::Value, id: u8, mode: &str| {
+        serde_json::json!({
+            "catalog_id": page["catalog_id"],
+            "observer": page["observer"],
+            "expected_revision": page["observed_revision"],
+            "mode_basis": page["mode_basis"],
+            "mode": mode,
+            "request_id": hex::encode([id;16]),
+            "reason": "verify discovery fallback",
+        })
+    };
+    let write = |value: &serde_json::Value| -> Result<()> {
+        std::fs::write(&path, serde_json::to_vec(value)?)?;
+        Ok(())
+    };
+    let read = || async { cli.call(&["discovery", "status"], READER).await?.success() };
+    let first = plan(original, 81, "observe_only");
+    write(&first)?;
+    ensure!(cli.call(&args, READER).await?.code == 4);
+    ensure!(cli.call(&args, OWNER).await?.code == 4);
+    ensure!(cli.call(&args, cli::DISCOVERY).await?.success()? == first);
+    let observed = read().await?;
+    ensure!(observed["mode"] == "observe_only" && observed["generation"] == original["generation"]);
+    let activate = plan(&observed, 82, "active");
+    write(&activate)?;
+    ensure!(cli.call(&args, cli::DISCOVERY).await?.success()? == activate);
+    let active = read().await?;
+    ensure!(active["mode"] == "active" && active["mode_basis"] != original["mode_basis"]);
+    // Returning to the original mode must not make an old sample usable.
+    write(&plan(original, 83, "targeted_only"))?;
+    ensure!(cli.call(&args, cli::DISCOVERY).await?.code == 3);
+    write(&first)?;
+    ensure!(cli.call(&args, cli::DISCOVERY).await?.success()? == first);
+    ensure!(read().await?["mode"] == "active");
+    write(&plan(&active, 81, "targeted_only"))?;
+    ensure!(cli.call(&args, cli::DISCOVERY).await?.code == 3);
+    let mut wrong = plan(&active, 84, "targeted_only");
+    wrong["observer"] = hex::encode([99; 16]).into();
+    write(&wrong)?;
+    ensure!(cli.call(&args, cli::DISCOVERY).await?.code == 3);
+    let suspend = plan(&active, 85, "targeted_only");
+    write(&suspend)?;
+    ensure!(cli.call(&args, cli::DISCOVERY).await?.success()? == suspend);
+    let suspended = read().await?;
+    ensure!(suspended["mode"] == "targeted_only" && suspended["phase"] == "suspended");
+    ensure!(suspended["generation"] == original["generation"]);
+    let resume = plan(&suspended, 86, "active");
+    write(&resume)?;
+    ensure!(
+        cli.call_with_timeout(&args, cli::DISCOVERY, Duration::from_secs(32))
+            .await?
+            .success()?
+            == resume
+    );
+    let current = read().await?;
+    ensure!(current["mode"] == "active" && current["generation"] == 3);
+    ensure!(current["last_renewal"] == "resume" && current["automatic_renewals"] == 0);
+    // A lost acknowledgement of suspension cannot stop a resumed owner.
+    write(&suspend)?;
+    ensure!(cli.call(&args, cli::DISCOVERY).await?.success()? == suspend);
+    ensure!(read().await?["mode"] == "active");
+    let store = cellule_admin::AuditStore::open(&root.join("first-group-audit.sqlite"))?;
+    let audit = store.list(FLEET)?;
+    ensure!(audit.len() == 6);
+    ensure!(audit.iter().all(|r| r.action == "raft_discovery_mode"
+        && r.actor == "discovery-operator"
+        && r.target.ends_with("verify discovery fallback")));
+    ensure!(audit.iter().filter(|r| r.status == "accepted").count() == 4);
+    ensure!(audit.iter().filter(|r| r.status == "not_submitted").count() == 2);
+    Ok(())
 }
 
 pub async fn await_hold(

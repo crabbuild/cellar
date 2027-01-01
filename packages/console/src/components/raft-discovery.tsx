@@ -6,6 +6,7 @@ import { ApiError } from "@/lib/api"
 import { short, raftRequest, type RaftDiscovery } from "@/lib/raft"
 import { useSession } from "@/lib/session"
 import { Refresh, Status } from "@/components/console-ui"
+import { DiscoveryMode } from "@/components/raft-discovery-mode"
 import { Button } from "@/components/ui/button"
 import {
   Card,
@@ -81,6 +82,16 @@ export function RaftDiscoveryPanel({ fleet }: { fleet: string }) {
         </CardAction>
       </CardHeader>
       <CardContent className="space-y-3">
+        <DiscoveryMode
+          key={fleet}
+          fleet={fleet}
+          page={query.error ? undefined : page}
+          expired={query.isStale}
+          refresh={() => {
+            if (cursor) setCursor("")
+            else void query.refetch()
+          }}
+        />
         {!page || query.error ? (
           <p role="alert">
             Discovery sample unavailable. Refresh from the first page.

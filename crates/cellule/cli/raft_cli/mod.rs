@@ -265,6 +265,18 @@ async fn execute(options: &options::Options) -> Result<Value> {
             }
             Ok(value)
         }
+        Action::DiscoveryMode(request) => {
+            let accepted = client
+                .post::<crate::fleet::management::RaftFleetDiscoveryChange>(
+                    "discovery/mode",
+                    request.as_ref(),
+                )
+                .await?;
+            if &accepted != request.as_ref() {
+                return Err(unavailable());
+            }
+            serde_json::to_value(accepted).map_err(|_| unavailable())
+        }
         Action::ReviewHold(request) => {
             let receipt = client
                 .post::<crate::fleet::management::RaftFleetAutomationReceipt>(

@@ -39,6 +39,7 @@ cellule raft fleet first-group archive NAMESPACE_HEX --plan PLAN.json --request-
 cellule raft fleet first-group apply NAMESPACE_HEX --plan SETUP.json
 cellule raft fleet operation review-hold HOLD_HEX --request-id REQUEST --expected-revision R
 cellule raft fleet discovery status|members|diagnose [--cursor TOKEN] [--limit 64]
+cellule raft fleet discovery set-mode --catalog-id DIGEST --plan REQUEST.json
 cellule raft fleet status --fleet F --admin-url URL [--json]
 cellule raft fleet rebalance --keep NODE_HEX,... --policy POLICY.json --operation-id OP_HEX --expected-revision R [--wait]
 cellule raft fleet transition status NAMESPACE_HEX --operation-id OP_HEX
@@ -80,6 +81,7 @@ pub(super) enum ParkAction {
 
 pub(super) enum Action {
     Discovery(String, Option<String>, usize),
+    DiscoveryMode(Box<crate::fleet::management::RaftFleetDiscoveryChange>),
     ReviewHold(crate::fleet::management::RaftFleetAutomationReview),
     GrantMaintenance(String, Box<RaftFleetMaintenanceAction>),
     MaintenanceStatus(String),
@@ -701,6 +703,15 @@ pub(super) fn parse(arguments: Vec<String>) -> Result<Options> {
             };
             request.validate(&node)?;
             Action::NodeCapacity(node, Box::new(request), command == "nodes_activate")
+        }
+        ("discovery", Some(verb)) if verb == "set-mode" && !wait && cursor.is_none() => {
+            let path = first_group_plan
+                .take()
+                .ok_or_else(|| invalid("--plan is required"))?;
+            let request = json_file::<crate::fleet::management::RaftFleetDiscoveryChange>(&path)?;
+            request.validate()?;
+            check_catalog(catalog_id.as_deref(), &request.catalog_id)?;
+            Action::DiscoveryMode(Box::new(request))
         }
         ("discovery", Some(verb))
             if !wait

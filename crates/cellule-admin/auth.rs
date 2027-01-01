@@ -19,6 +19,8 @@ pub enum Permission {
     DataWrite,
     Operate,
     Configure,
+    /// Change only the local observer's Foca scheduling policy.
+    FleetDiscovery,
     FleetTopology,
     FleetCancel,
     FleetRegister,

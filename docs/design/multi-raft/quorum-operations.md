@@ -28,10 +28,10 @@ discovery roster is entirely green. Open the [recovery incident](fleet-control.m
 
 ## Management API, CLI and console
 
-The [discovery API](../../../crates/cellule-admin/raft.rs) requires metadata read
-access and a local Foca observer. Read `GET /api/v1/fleets/{fleet}/raft/discovery`
-or use the Cell groups panel. The [CLI](../../23-cli-reference.md#manage-a-raft-fleet)
-exposes `discovery status`, `discovery members` and `discovery diagnose`.
+- Read [observations](../../../crates/cellule-admin/raft.rs) with metadata read access at `GET /api/v1/fleets/{fleet}/raft/discovery`.
+- Use the Cell groups panel or [CLI](../../23-cli-reference.md#manage-a-raft-fleet) for status, members and diagnosis.
+- With `fleet_discovery`, use **Change discovery mode**, `discovery set-mode` or `POST` to that observer's `/discovery/mode`.
+  The audit records the local change. The supervisor checks the boot, generation, revision and policy.
 
 Member pages show 1–128 local peers and the zero-based `partition`. Restart on observer or revision change.
 The `remote_participants` gauge counts other partitions’ peers. Revocation and rollout span all `partitions`.

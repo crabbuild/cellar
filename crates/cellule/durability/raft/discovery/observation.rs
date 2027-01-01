@@ -45,6 +45,9 @@ pub struct RaftDiscoveryPage {
     pub catalog_id: String,
     pub fleet_id: String,
     pub observer: String,
+    /// Opaque precondition for a managed observer's local policy change.
+    /// This is public metadata and never authorizes an operation.
+    pub mode_basis: Option<String>,
     /// Zero-based local Foca partition. Peer counts and pages are local.
     pub partition: u16,
     pub partitions: u16,
@@ -175,6 +178,7 @@ impl Source {
 struct State {
     source: Option<Source>,
     mode: RaftDiscoveryMode,
+    policy_revision: u64,
     control: Option<mpsc::Sender<mode::Request>>,
     proposed: u64,
     suppressed: u64,
@@ -208,6 +212,44 @@ struct State {
 
 #[derive(Clone, Default)]
 pub(crate) struct Monitor(Arc<Mutex<State>>);
+
+impl State {
+    fn mode_basis(
+        &self,
+        local: NodeId,
+        trust: &crate::raft::fleet_catalog::FleetTrustSnapshot,
+    ) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        if self.control.as_ref()?.is_closed() || self.policy_revision == u64::MAX {
+            return None;
+        }
+        let host = trust.node(local).filter(|h| h.permits_transport())?;
+        let (generation, ad) = trust.discovery_for(host)?;
+        let peer = Peer::from_host(host, generation).ok()?;
+        // Even Active -> ObserveOnly -> Active must invalidate the first
+        // sample, although neither change needs a new catalog publication.
+        let mode = match self.mode {
+            RaftDiscoveryMode::Active => 1,
+            RaftDiscoveryMode::ObserveOnly => 2,
+            RaftDiscoveryMode::TargetedOnly => 3,
+        };
+        Some(hex::encode(
+            Sha256::new()
+                .chain_update(b"cellule-discovery-mode-1")
+                .chain_update(trust.catalog())
+                .chain_update(trust.revision().to_be_bytes())
+                .chain_update(local.bytes())
+                .chain_update(peer.boot.bytes())
+                .chain_update(peer.process.bytes())
+                .chain_update(peer.epoch.to_be_bytes())
+                .chain_update(generation.get().to_be_bytes())
+                .chain_update(ad.certificate)
+                .chain_update(self.policy_revision.to_be_bytes())
+                .chain_update([mode])
+                .finalize(),
+        ))
+    }
+}
 
 impl Monitor {
     pub(super) fn issuance_due(
@@ -313,6 +355,14 @@ impl Monitor {
     }
 
     pub(crate) async fn set_mode(&self, mode: RaftDiscoveryMode) -> anyhow::Result<()> {
+        self.request_mode(mode, None).await
+    }
+
+    pub(crate) async fn request_mode(
+        &self,
+        mode: RaftDiscoveryMode,
+        basis: Option<String>,
+    ) -> anyhow::Result<()> {
         let (reply, result) = tokio::sync::oneshot::channel();
         {
             let s = self.0.lock();
@@ -323,12 +373,38 @@ impl Monitor {
             s.control
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("no local Foca owner"))?
-                .try_send(mode::Request { mode, reply })
+                .try_send(mode::Request { mode, basis, reply })
                 .map_err(|_| anyhow::anyhow!("Foca control busy or stopped"))?;
         }
         result
             .await
             .map_err(|_| anyhow::anyhow!("Foca owner stopped, check mode"))?
+    }
+
+    // Recheck in the supervisor after dequeue. In particular, a stale
+    // observer may still stop its listener but may not enable gossip.
+    pub(super) fn accepts_mode(&self, mode: RaftDiscoveryMode, basis: &str) -> bool {
+        let s = self.0.lock();
+        let Some(source) = &s.source else {
+            return false;
+        };
+        let cut = if mode == RaftDiscoveryMode::TargetedOnly {
+            source.rx.borrow()
+        } else {
+            let Some(cut) = source.fresh() else {
+                return false;
+            };
+            let valid = cut
+                .1
+                .node(source.local)
+                .and_then(|host| cut.1.discovery_for(host))
+                .is_some_and(|(_, ad)| !cut.1.revoked(ad.certificate));
+            if !valid {
+                return false;
+            }
+            cut
+        };
+        s.mode_basis(source.local, &cut.1).as_deref() == Some(basis)
     }
 
     pub(super) fn mode(&self) -> RaftDiscoveryMode {
@@ -337,6 +413,7 @@ impl Monitor {
 
     pub(super) fn policy(&self, mode: RaftDiscoveryMode) {
         let mut s = self.0.lock();
+        s.policy_revision = s.policy_revision.saturating_add(1);
         s.mode = mode;
         if mode != RaftDiscoveryMode::Active {
             s.suspects.clear();
@@ -592,6 +669,7 @@ impl Monitor {
         let mut page = RaftDiscoveryPage {
             catalog_id: hex::encode(trust.catalog()),
             fleet_id: hex::encode(trust.fleet()),
+            mode_basis: s.mode_basis(local, &trust),
             observer,
             partition: trust.partition_of(local),
             partitions: trust.discovery_partitions.get(),

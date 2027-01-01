@@ -88,6 +88,65 @@ pub(crate) async fn discovery(
     )
 }
 
+/// A local policy is not a journaled topology mutation. A retry can recover
+/// the original acknowledgement, but must never issue the command again.
+pub(crate) async fn discovery_mode(
+    State(console): State<Arc<Console>>,
+    Extension(principal): Extension<Principal>,
+    Path(fleet): Path<String>,
+    body: Result<Json<cellule::fleet::management::RaftFleetDiscoveryChange>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    principal.require(&fleet, Permission::FleetDiscovery)?;
+    let Ok(Json(request)) = body else {
+        return Ok(failure(RaftFleetFailure::invalid(
+            "invalid discovery change",
+        )));
+    };
+    if let Err(error) = request.validate() {
+        return Ok(failure(error));
+    }
+    let Ok(bytes) = serde_json::to_vec(&request) else {
+        return Ok(failure(RaftFleetFailure::invalid(
+            "invalid discovery change",
+        )));
+    };
+    let mut audit = match console.audit.begin(
+        &format!("raft-{}-{}", request.catalog_id, request.request_id),
+        &fleet,
+        &principal.id,
+        &format!(
+            "raft/discovery/{}/{:?}/revision/{} {}",
+            request.observer, request.mode, request.expected_revision, request.reason
+        ),
+        "raft_discovery_mode",
+        &hex_digest(&bytes),
+    ) {
+        Ok(Begin::Existing(previous)) => {
+            return Ok(match previous.status.as_str() {
+                "accepted" => (StatusCode::ACCEPTED, Json(request)).into_response(),
+                "not_submitted" => failure(RaftFleetFailure {
+                    code: RaftFleetFailureCode::Conflict,
+                    outcome: RaftFleetOutcome::NotSubmitted,
+                    message: "The original change was refused. Inspect the observer again.".into(),
+                }),
+                _ => failure(RaftFleetFailure {
+                    code: RaftFleetFailureCode::Unavailable,
+                    outcome: RaftFleetOutcome::Unknown,
+                    message: "The original request is unconfirmed. Inspect the observer again."
+                        .into(),
+                }),
+            });
+        }
+        Ok(value) => value,
+        Err(error) => return Ok(audit_failure(error)),
+    };
+    let result = match backend(&console, &fleet) {
+        Ok(control) => control.change_discovery_mode(&request, TIMEOUT).await,
+        Err(error) => Err(error),
+    };
+    finish(&console, &mut audit, result.map(|()| request))
+}
+
 /// Scrape one observer directly. Use scrape-target labels for fleet and zone.
 /// No identities, boot generations or error strings become series labels.
 pub(crate) async fn discovery_metrics(

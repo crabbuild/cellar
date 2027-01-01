@@ -11,6 +11,8 @@ pub use automatic_partition::{
 mod connection;
 mod controller;
 pub use controller::{RaftFleetController, RaftFleetRepair, RaftFleetWitness};
+mod discovery;
+pub use discovery::RaftFleetDiscoveryChange;
 mod failure;
 mod first_group;
 mod hibernation;

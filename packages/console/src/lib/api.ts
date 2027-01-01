@@ -13,6 +13,7 @@ export type Permission =
   | "operate"
   | "configure"
   | "fleet_topology"
+  | "fleet_discovery"
   | "fleet_cancel"
   | "fleet_register"
   | "fleet_capacity"

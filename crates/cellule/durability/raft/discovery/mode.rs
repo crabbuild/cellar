@@ -12,7 +12,22 @@ use tokio::{
 
 pub(super) struct Request {
     pub mode: RaftDiscoveryMode,
+    pub basis: Option<String>,
     pub reply: oneshot::Sender<anyhow::Result<()>>,
+}
+
+impl Request {
+    fn admitted(self, monitor: &Monitor) -> Option<Self> {
+        if let Some(basis) = &self.basis {
+            if self.reply.is_closed() || !monitor.accepts_mode(self.mode, basis) {
+                let _ = self
+                    .reply
+                    .send(Err(anyhow::anyhow!("stale discovery mode request")));
+                return None;
+            }
+        }
+        Some(self)
+    }
 }
 
 /// A local transport stop does not require trust or a generation change.
@@ -34,6 +49,9 @@ pub(super) async fn during_renewal<T>(
         };
         let Some(request) = request else {
             return work.await;
+        };
+        let Some(request) = request.admitted(monitor) else {
+            continue;
         };
         if request.mode != RaftDiscoveryMode::TargetedOnly {
             let _ = request
@@ -62,6 +80,9 @@ impl Service {
     // Return to the outer select only when the transport itself must change.
     pub(super) async fn transport_change(&self, control: &mut mpsc::Receiver<Request>) -> Request {
         while let Some(request) = control.recv().await {
+            let Some(request) = request.admitted(&self.monitor) else {
+                continue;
+            };
             let suspend = request.mode == RaftDiscoveryMode::TargetedOnly;
             if suspend == self.listener.is_some() {
                 return request;

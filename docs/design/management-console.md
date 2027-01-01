@@ -118,6 +118,7 @@ Grants are per user and per fleet. **No permission implies another.**
 | `operate` | Node controls, and retrying or pausing event delivery |
 | `configure` | Cron schedules |
 | `fleet_topology`, `fleet_cancel` | Moving Raft voters, and cancelling a move |
+| `fleet_discovery` | Changing local Foca mode on the inspected observer |
 | `fleet_register`, `fleet_capacity` | Adding Raft nodes, and approving their capacity |
 | `fleet_evacuate`, `fleet_stop`, `fleet_remove` | Each step of removing a Raft node |
 | `fleet_maintenance` | Pausing a Raft node and bringing it back |

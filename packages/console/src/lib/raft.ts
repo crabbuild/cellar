@@ -384,6 +384,7 @@ export type RaftDiscovery = {
   generation: number
   phase: string
   mode: "active" | "observe_only" | "targeted_only"
+  mode_basis: string | null
   proposed_refreshes: number
   suppressed_refreshes: number
   trust_bundle: string

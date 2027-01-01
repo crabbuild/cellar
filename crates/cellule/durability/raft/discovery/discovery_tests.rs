@@ -849,6 +849,23 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
         .set_mode(RaftDiscoveryMode::TargetedOnly)
         .await
         .is_err());
+    // A queued command is checked against the observer again, even when
+    // local policy has cycled back without changing the catalog generation.
+    assert!(probe.page(None, 1)?.unwrap().mode_basis.is_none());
+    let channel = probe.control(false);
+    probe.phase("active");
+    let basis = probe.page(None, 1)?.unwrap().mode_basis.unwrap();
+    assert!(probe.accepts_mode(RaftDiscoveryMode::ObserveOnly, &basis));
+    probe.policy(RaftDiscoveryMode::ObserveOnly);
+    probe.policy(RaftDiscoveryMode::Active);
+    assert!(!probe.accepts_mode(RaftDiscoveryMode::TargetedOnly, &basis));
+    let current = probe.page(None, 1)?.unwrap().mode_basis.unwrap();
+    drop(sample);
+    assert!(!probe.page(None, 1)?.unwrap().fresh);
+    assert!(!probe.accepts_mode(RaftDiscoveryMode::Active, &current));
+    assert!(probe.accepts_mode(RaftDiscoveryMode::TargetedOnly, &current));
+    drop(channel);
+    assert!(!probe.accepts_mode(RaftDiscoveryMode::TargetedOnly, &current));
     let (shutdown, stop) = watch::channel(false);
     let poll = reader.independent();
     domain
@@ -2035,6 +2052,7 @@ async fn suspension_during_renewal_closes_transport_and_preserves_publication() 
                         Some((
                             mode::Request {
                                 mode: RaftDiscoveryMode::Active,
+                                basis: None,
                                 reply,
                             },
                             socket,

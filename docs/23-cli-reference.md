@@ -274,6 +274,7 @@ cellule raft fleet status --fleet production --json
 | `status` | Shows the catalog ID, revision, placement operation and automation hold |
 | `operation review-hold ID --request-id REQUEST --expected-revision R --catalog-id CATALOG` | Records [operator review](design/multi-raft/quorum-operations.md#management-api-cli-and-console) before a fresh health check |
 | `discovery status`, `discovery members`, `discovery diagnose` | Reads [local Foca observations](design/multi-raft/discovery-operations.md) and paginates peers with `--limit` and `--cursor` |
+| `discovery set-mode --plan REQUEST.json` | Changes Foca policy on one observer with the `fleet_discovery` grant |
 | `rebalance --keep NODE,... --policy FILE` | Moves replicas onto the nodes that you keep |
 | `operation status\|progress\|wait\|cancel ID` | Follows or cancels one operation |
 | `nodes add\|qualify\|activate` | Adds a node to the fleet |
@@ -291,6 +292,16 @@ cellule raft fleet status --fleet production --json
 - After an unknown outcome, repeat the same IDs, revision and file. The CLI never
   retries a change for you.
 - When `--wait` expires, the operation keeps running.
+
+For `discovery set-mode`, copy `catalog_id`, `observer` and non-null `mode_basis`
+from that observer's `discovery status --json` into the plan. Set `expected_revision`
+to `observed_revision`. Add a fresh nonzero `request_id` (32 lowercase hex digits),
+a single-line `reason` (1–160 bytes) and `mode` (`targeted_only`, `observe_only` or
+`active`).
+
+Use the same observer and audit store for retries. A repeat reports
+the original outcome without sending another command. Read status again to
+verify the current mode and generation. A restart uses the configured policy.
 
 | Exit code | Meaning |
 | --- | --- |
