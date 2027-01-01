@@ -2659,6 +2659,8 @@ async function openDiscovery(page: Page) {
     release: undefined as (() => void) | undefined,
     basis: "fe".repeat(32),
     stale: false,
+    held: false,
+    suspended: false,
   }
   const catalog_id = "fc".repeat(32)
   const observer = "aa".repeat(16)
@@ -2693,8 +2695,14 @@ async function openDiscovery(page: Page) {
         observer,
         fleet_id: "12".repeat(16),
         generation: 2,
-        phase: second || sample.stale ? "stale" : "active",
-        mode: "observe_only",
+        phase:
+          second || sample.stale
+            ? "stale"
+            : sample.suspended
+              ? "suspended"
+              : "active",
+        mode: sample.suspended ? "targeted_only" : "observe_only",
+        disruption_held: sample.held,
         mode_basis: sample.basis,
         proposed_refreshes: 76,
         suppressed_refreshes: 31,
@@ -2759,6 +2767,34 @@ async function openDiscovery(page: Page) {
   await expect(page.getByText("32 of 33 peers observed")).toBeVisible()
   return sample
 }
+
+test("Foca policy permits suspension during repair and waits for release before resume", async ({
+  page,
+}) => {
+  const sample = await openDiscovery(page)
+  const open = page.getByRole("button", { name: "Change discovery mode" })
+  const activate = page.getByRole("radio", { name: /^Active/ })
+  sample.held = true
+  sample.basis = "ab".repeat(32)
+  await page.clock.fastForward(3100)
+  await open.click()
+  await expect(page.getByRole("radio", { name: /Targeted only/ })).toBeEnabled()
+  await expect(activate).toBeEnabled()
+  await page.getByRole("button", { name: "Cancel" }).click()
+  sample.suspended = true
+  sample.basis = "bc".repeat(32)
+  await page.clock.fastForward(3100)
+  const notice = page.getByText(/release the disruption slot/)
+  await expect(notice).toBeVisible()
+  await expect(open).toBeDisabled()
+  sample.held = false
+  sample.basis = "cd".repeat(32)
+  await page.clock.fastForward(3100)
+  await expect(notice).toBeHidden()
+  await open.click()
+  await expect(activate).toBeEnabled()
+  await expect(page.getByRole("radio", { name: /Observe only/ })).toBeEnabled()
+})
 
 test("Foca policy pins the sample, permits stale suspension and never retries an ambiguous reply", async ({
   page,

@@ -859,6 +859,25 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
     probe.policy(RaftDiscoveryMode::ObserveOnly);
     probe.policy(RaftDiscoveryMode::Active);
     assert!(!probe.accepts_mode(RaftDiscoveryMode::TargetedOnly, &basis));
+    // A disruption gates a new signed generation, not the scheduling
+    // policy of an existing listener or the ability to retire it.
+    sample.send_replace((clock.mono_ms()?, disrupted));
+    let live = probe.page(None, 1)?.unwrap().mode_basis.unwrap();
+    assert!(probe.accepts_mode(RaftDiscoveryMode::ObserveOnly, &live));
+    assert!(probe.accepts_mode(RaftDiscoveryMode::TargetedOnly, &live));
+    probe.policy(RaftDiscoveryMode::TargetedOnly);
+    probe.phase("suspended");
+    let held = probe.page(None, 1)?.unwrap();
+    assert!(held.disruption_held && held.recommendation().contains("disruption slot"));
+    let paused = held.mode_basis.unwrap();
+    assert!(!probe.accepts_mode(RaftDiscoveryMode::Active, &paused));
+    assert!(!probe.accepts_mode(RaftDiscoveryMode::ObserveOnly, &paused));
+    assert!(probe.accepts_mode(RaftDiscoveryMode::TargetedOnly, &paused));
+    sample.send_replace((clock.mono_ms()?, trust.clone()));
+    let current = probe.page(None, 1)?.unwrap().mode_basis.unwrap();
+    assert!(probe.accepts_mode(RaftDiscoveryMode::Active, &current));
+    probe.policy(RaftDiscoveryMode::Active);
+    probe.phase("active");
     let current = probe.page(None, 1)?.unwrap().mode_basis.unwrap();
     drop(sample);
     assert!(!probe.page(None, 1)?.unwrap().fresh);

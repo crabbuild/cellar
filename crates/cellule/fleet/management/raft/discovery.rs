@@ -71,6 +71,18 @@ impl RaftFleetControl {
                 message: "Wait for a current discovery identity before enabling gossip.".into(),
             });
         }
+        // Only a resume needs a new generation. Keep suspension and
+        // changes between live scheduling policies available during repair.
+        if page.disruption_held
+            && page.mode == RaftDiscoveryMode::TargetedOnly
+            && request.mode != RaftDiscoveryMode::TargetedOnly
+        {
+            return Err(RaftFleetFailure {
+                code: RaftFleetFailureCode::Blocked,
+                outcome: RaftFleetOutcome::NotSubmitted,
+                message: "Wait for the fleet operation to release the disruption slot before resuming gossip.".into(),
+            });
+        }
         let observer = self
             .node_observer
             .as_ref()

@@ -222,8 +222,8 @@ single-partition all-peer checks.
 with a delayed standby in one and three gossip partitions against RustFS.
 Allow five healthy minutes after review for two-voter rejoin with local images.
 
-Both image modes replay all acknowledged increments on the replacement voter
-with Foca active and suspended at 1,000 registrations. Qualify convergence separately.
+At 1,000 registrations both image modes replay acknowledged writes on the replacement voter with gossip active, suspended or interrupted during repair.
+The interruption case checks blocked resume during evacuation, signed rejoin after removal and a new quorum write. Qualify convergence separately.
 
 The `native-docker*` suites also need the Docker socket of the same VM, and an image
 with BusyBox that the VM already holds:

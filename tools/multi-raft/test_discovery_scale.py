@@ -500,7 +500,7 @@ class DiscoveryScaleTests(unittest.TestCase):
             "service_registration::restart_rechecks_the_receipt_when_publication_beats_the_fence",
             "service_registration::restart_preserves_a_newer_boot_and_rejects_damaged_state",
         })
-        for mode in ("targeted", "active"):
+        for mode in ("targeted", "active", "interrupted"):
             self.assertIn(f"bootstrap::lifecycle::recovery::foca_{mode}_repair_preserves_writes_through_voter_replacement",
                           scale.MANAGED)
         self.assertIn("bootstrap::lifecycle::trust_rollout::foca_trust_rollout_preserves_quorum_across_sparse_partitions",

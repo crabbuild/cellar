@@ -169,6 +169,7 @@ MANAGED = (
     "bootstrap::lifecycle::recovery::foca_thousand_enrollments_voter_rotation_repair_and_archive_verification",
     "bootstrap::lifecycle::recovery::foca_targeted_repair_preserves_writes_through_voter_replacement",
     "bootstrap::lifecycle::recovery::foca_active_repair_preserves_writes_through_voter_replacement",
+    "bootstrap::lifecycle::recovery::foca_interrupted_repair_preserves_writes_through_voter_replacement",
     "bootstrap::lifecycle::recovery::foca_overlapping_failures_survive_controller_handoff_and_review",
     "bootstrap::lifecycle::recovery::foca_overlapping_loss_preserves_dispatched_isolation_and_repair",
     "bootstrap::lifecycle::trust_rollout::foca_suspended_voter_rejects_revoked_leaf_and_rotates_offline",

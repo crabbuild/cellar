@@ -381,6 +381,7 @@ export type RaftDiscovery = {
   observed_revision: number
   trust_age_ms: number
   fresh: boolean
+  disruption_held: boolean
   generation: number
   phase: string
   mode: "active" | "observe_only" | "targeted_only"

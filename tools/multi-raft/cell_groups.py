@@ -1345,8 +1345,9 @@ SUITES = {
          "bootstrap::lifecycle::recovery::rustfs_foca_voter_rotation_repair_and_archive_verification",
          "bootstrap::lifecycle::recovery::rustfs_foca_targeted_repair_preserves_writes_through_voter_replacement",
          "bootstrap::lifecycle::recovery::rustfs_foca_active_repair_preserves_writes_through_voter_replacement",
+         "bootstrap::lifecycle::recovery::rustfs_foca_interrupted_repair_preserves_writes_through_voter_replacement",
          "bootstrap::lifecycle::recovery::rustfs_managed_failure_recovery_restarts_and_verifies_s3_before_removal"),
-        "two-voter rejoin, reviewed hold release, issuer and leaf rotation, restartable repair and quorum writes with active or suspended gossip",
+        "two-voter rejoin, reviewed hold release, issuer and leaf rotation, restartable repair and quorum writes with active, suspended or interrupted gossip",
         "Both image modes, four hosts in one process and fixture platform isolation. "
         "Independent machine failures and 1,000-host convergence require separate qualification.",
     ),

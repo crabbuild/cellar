@@ -404,6 +404,8 @@ class DiscoveryCampaignTests(unittest.TestCase):
         self.campaign("zero", "foca-availability", keep_going=True)
 
     def test_rotation_and_recovery_use_isolated_prefixes_and_frozen_operator(self):
+        self.assertIn("bootstrap::lifecycle::recovery::rustfs_foca_interrupted_repair_preserves_writes_through_voter_replacement",
+                      cell_groups.SUITES["managed-foca-recovery"][1])
         self.campaign(suite="managed-foca-recovery")
         self.campaign("tamper", "managed-foca-recovery")
         self.campaign("zero", "managed-foca-recovery", keep_going=True)

@@ -56,6 +56,9 @@ pub struct RaftDiscoveryPage {
     pub observed_revision: u64,
     pub trust_age_ms: u64,
     pub fresh: bool,
+    /// The sampled catalog reserves the disruption slot. A suspended
+    /// listener cannot publish a new generation until the slot is free.
+    pub disruption_held: bool,
     pub generation: u64,
     pub phase: String,
     pub mode: RaftDiscoveryMode,
@@ -394,6 +397,9 @@ impl Monitor {
             let Some(cut) = source.fresh() else {
                 return false;
             };
+            if s.mode == RaftDiscoveryMode::TargetedOnly && cut.1.disruption_held {
+                return false;
+            }
             let valid = cut
                 .1
                 .node(source.local)
@@ -679,6 +685,7 @@ impl Monitor {
             observed_revision: trust.revision(),
             trust_age_ms: age,
             fresh,
+            disruption_held: trust.disruption_held,
             generation: 0,
             trust_bundle: String::new(),
             certificate_sha256: String::new(),
@@ -830,6 +837,8 @@ impl RaftDiscoveryPage {
             "Restore catalog access and verify the local managed boot."
         } else if self.phase == "revoked" || self.revoked_peers > 0 {
             "Replace revoked discovery leaves. Targeted lookup remains available. Check quorum separately."
+        } else if self.mode == RaftDiscoveryMode::TargetedOnly && self.disruption_held {
+            "Keep using targeted resolution until the fleet operation releases the disruption slot."
         } else if self.mode == RaftDiscoveryMode::TargetedOnly {
             "Foca is suspended. Check targeted endpoint resolution and each quorum separately."
         } else if matches!(self.phase.as_str(), "renewing" | "stopped") {

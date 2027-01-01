@@ -57,7 +57,9 @@ export function DiscoveryMode({
     sample.catalog_id !== page.catalog_id ||
     sample.observer !== page.observer ||
     sample.observed_revision !== page.observed_revision
+  const resumeBlocked = page?.mode === "targeted_only" && page.disruption_held
   const offline =
+    resumeBlocked ||
     expired ||
     !page?.fresh ||
     ["revoked", "renewing", "stopped"].includes(page.phase)
@@ -118,6 +120,7 @@ export function DiscoveryMode({
         <Button
           variant="outline"
           size="sm"
+          disabled={resumeBlocked && page.phase !== "renewing"}
           onClick={() => {
             setMode(undefined)
             setReason("")

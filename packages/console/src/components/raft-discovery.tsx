@@ -123,6 +123,15 @@ export function RaftDiscoveryPanel({ fleet }: { fleet: string }) {
               {page.proposed_refreshes} proposed refreshes ·{" "}
               {page.suppressed_refreshes} suppressed
             </p>
+            {!expired &&
+              page.fresh &&
+              page.disruption_held &&
+              page.mode === "targeted_only" && (
+                <p role="status">
+                  Wait for the fleet operation to release the disruption slot
+                  before resuming gossip.
+                </p>
+              )}
             {degraded ? (
               <p role="alert">
                 {expired

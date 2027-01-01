@@ -12,6 +12,8 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize},
     Mutex,
 };
+#[path = "cell_group_managed_discovery_outage.rs"]
+mod discovery_outage;
 #[path = "cell_group_managed_failure_service.rs"]
 mod failure_service;
 use failure_service::{occupancy, start, wait, Inputs, Platform};
@@ -94,6 +96,22 @@ async fn foca_active_repair_preserves_writes_through_voter_replacement() -> Resu
         Discovery::ActiveWrites,
     ))
     .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn foca_interrupted_repair_preserves_writes_through_voter_replacement() -> Result<()> {
+    Box::pin(recover_with_discovery(
+        false,
+        Arc::new(fault::Store::default()),
+        Discovery::InterruptedWrites,
+    ))
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires explicit owned RustFS endpoint, bucket and isolated prefix"]
+async fn rustfs_foca_interrupted_repair_preserves_writes_through_voter_replacement() -> Result<()> {
+    rustfs_repair_writes("foca-interrupted-writes", Discovery::InterruptedWrites).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -219,6 +237,7 @@ enum Discovery {
     ThousandEnrollments,
     TargetedWrites,
     ActiveWrites,
+    InterruptedWrites,
 }
 
 // Keep the quiet repair cases independent. This workload requires a quorum
@@ -418,7 +437,10 @@ async fn recover_with_discovery(
     mode: Discovery,
 ) -> Result<()> {
     let foca = !matches!(mode, Discovery::Disabled);
-    let loaded = matches!(mode, Discovery::TargetedWrites | Discovery::ActiveWrites);
+    let loaded = matches!(
+        mode,
+        Discovery::TargetedWrites | Discovery::ActiveWrites | Discovery::InterruptedWrites
+    );
     let mut first = Fixture::with_store(rooted, managed_fixture::counter_class()?, store).await?;
     if loaded || matches!(mode, Discovery::ThousandEnrollments) {
         Box::pin(enroll_standbys(&first)).await?;
@@ -689,6 +711,15 @@ async fn recover_with_discovery(
                 == boot.node
         );
         ensure!(f.catalog.pending_movements(&cut, TIMEOUT).await?.is_empty());
+        let outage = if matches!(mode, Discovery::InterruptedWrites) {
+            ensure!(cut.disruption_held());
+            let paused = Box::pin(discovery_outage::Outage::suspend(&cluster, &inputs.hosts, cut.revision())).await?;
+            ensure!(f.catalog.read(TIMEOUT).await?.revision() == cut.revision());
+            ensure!(inputs.calls.load(Ordering::Acquire) == 0);
+            Some(paused)
+        } else {
+            None
+        };
         platform.hold.store(false, Ordering::Release);
         service = Some(start(&f.catalog, observer, &inputs, &platform, &verifier).await?);
         let worker = service.as_ref().unwrap();
@@ -713,6 +744,9 @@ async fn recover_with_discovery(
                         if worker.status().failure_recovery.is_some_and(|r| {
                             r.phase == FleetFailureRecoveryPhase::Repairing
                         }) {
+                            if let Some(paused) = &outage {
+                                paused.verify_suspended(&inputs.hosts)?;
+                            }
                             load.append(observer, &seed).await?;
                         }
                     }
@@ -814,7 +848,7 @@ async fn recover_with_discovery(
             independent.group_payload_reads.load(Ordering::Acquire) > payload_reads,
             "terminal proof borrowed serving state instead of S3 replay"
         );
-        if let Some(load) = writes {
+        if let Some(mut load) = writes {
             let removal_elapsed = started.elapsed();
             let head_reads = store.fleet_head_reads.load(Ordering::Acquire) - head_reads;
             let view_reads = store.view_reads.load(Ordering::Acquire) - view_reads;
@@ -825,7 +859,7 @@ async fn recover_with_discovery(
                     .context("survivor")?;
                 ensure!(page.fresh);
                 max_age_ms = max_age_ms.max(page.trust_age_ms);
-                if matches!(mode, Discovery::TargetedWrites) {
+                if matches!(mode, Discovery::TargetedWrites | Discovery::InterruptedWrites) {
                     ensure!(page.mode == RaftDiscoveryMode::TargetedOnly && page.phase == "suspended");
                 } else {
                     ensure!(page.mode == RaftDiscoveryMode::Active && page.phase == "active");
@@ -835,6 +869,12 @@ async fn recover_with_discovery(
             transfer_to_replacement(&inputs.hosts, obsolete, cluster.history).await?;
             let replacement = &cluster.hosts[3];
             load.verify(replacement, &seed).await?;
+            if let Some(paused) = outage {
+                Box::pin(paused.rejoin(&cluster, &inputs.hosts, registered.spec.node)).await?;
+                load.append(replacement, &seed).await?;
+                let current = f.catalog.read(TIMEOUT).await?;
+                ensure!(f.catalog.authorize_host(&current, cluster.fixtures[obsolete].spec.node, TIMEOUT).await.is_err());
+            }
             verify_cells(replacement, &seed, load.next).await?;
             eprintln!(
                 "{mode:?} extents={rooted} verified_increments={} isolation_ms={} removal_ms={} fleet_head_reads={head_reads} view_reads={view_reads} survivor_max_trust_age_ms={max_age_ms}",

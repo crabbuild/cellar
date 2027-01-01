@@ -1028,6 +1028,18 @@ pub async fn discovery(
     result
 }
 
+fn discovery_plan(page: &serde_json::Value, id: u8, mode: &str) -> serde_json::Value {
+    serde_json::json!({
+        "catalog_id": page["catalog_id"],
+        "observer": page["observer"],
+        "expected_revision": page["observed_revision"],
+        "mode_basis": page["mode_basis"],
+        "mode": mode,
+        "request_id": hex::encode([id;16]),
+        "reason": "verify discovery fallback",
+    })
+}
+
 // Exercise the deployed binary and audit store. The enclosing test seeds
 // actual cell writes before these changes, then replaces a voter and verifies
 // the cells and archive after repair.
@@ -1043,17 +1055,7 @@ async fn change_discovery_policy(
         "--plan",
         path.to_str().context("plan path")?,
     ];
-    let plan = |page: &serde_json::Value, id: u8, mode: &str| {
-        serde_json::json!({
-            "catalog_id": page["catalog_id"],
-            "observer": page["observer"],
-            "expected_revision": page["observed_revision"],
-            "mode_basis": page["mode_basis"],
-            "mode": mode,
-            "request_id": hex::encode([id;16]),
-            "reason": "verify discovery fallback",
-        })
-    };
+    let plan = discovery_plan;
     let write = |value: &serde_json::Value| -> Result<()> {
         std::fs::write(&path, serde_json::to_vec(value)?)?;
         Ok(())
@@ -1113,6 +1115,86 @@ async fn change_discovery_policy(
     ensure!(audit.iter().filter(|r| r.status == "accepted").count() == 4);
     ensure!(audit.iter().filter(|r| r.status == "not_submitted").count() == 2);
     Ok(())
+}
+
+/// Suspend and attempt an early resume while isolation is pending. After
+/// removal, issue a separate resume against the newly observed revision.
+pub async fn repair_discovery(
+    fixture: &Fixture,
+    directory: &RangeDirectory,
+    observer: &RaftCells,
+    revision: u64,
+    during_repair: bool,
+) -> Result<()> {
+    let op = RaftCellsOperator::new(observer);
+    tokio::time::timeout(TIMEOUT * 2, async {
+        loop {
+            let page = op.discovery(None, 1)?.context("missing repair observer")?;
+            if page.fresh && page.observed_revision >= revision {
+                ensure!(page.observed_revision == revision);
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .context("waiting for repair observer trust")??;
+    let root = tempfile::tempdir()?;
+    let cli = open_cli(
+        fixture,
+        directory,
+        root.path(),
+        "fixture-owner",
+        Some(observer),
+    )
+    .await?;
+    let result = async {
+        let path = root.path().join("discovery-mode.json");
+        let args = [
+            "discovery",
+            "set-mode",
+            "--plan",
+            path.to_str().context("plan path")?,
+        ];
+        let read = || async { cli.call(&["discovery", "status"], READER).await?.success() };
+        let page = read().await?;
+        ensure!(page["observed_revision"] == revision && page["fresh"] == true);
+        ensure!(page["disruption_held"] == during_repair);
+        let id = op.identity().node.bytes()[0];
+        let plan = if during_repair {
+            ensure!(page["mode"] == "active");
+            discovery_plan(&page, 100 + id, "targeted_only")
+        } else {
+            ensure!(page["mode"] == "targeted_only");
+            discovery_plan(&page, 120 + id, "active")
+        };
+        std::fs::write(&path, serde_json::to_vec(&plan)?)?;
+        ensure!(
+            cli.call_with_timeout(&args, cli::DISCOVERY, Duration::from_secs(32))
+                .await?
+                .success()?
+                == plan
+        );
+        if during_repair {
+            let paused = read().await?;
+            ensure!(paused["phase"] == "suspended" && paused["disruption_held"] == true);
+            let early = discovery_plan(&paused, 110 + id, "active");
+            std::fs::write(&path, serde_json::to_vec(&early)?)?;
+            let reply = cli.call(&args, cli::DISCOVERY).await?;
+            let failure: RaftFleetFailure = serde_json::from_value(reply.value["error"].clone())?;
+            ensure!(
+                reply.code == 4
+                    && failure.code == RaftFleetFailureCode::Blocked
+                    && failure.outcome == RaftFleetOutcome::NotSubmitted,
+                "{failure:?}"
+            );
+            ensure!(read().await?["mode_basis"] == paused["mode_basis"]);
+        }
+        Ok(())
+    }
+    .await;
+    cli.close().await?;
+    result
 }
 
 pub async fn await_hold(

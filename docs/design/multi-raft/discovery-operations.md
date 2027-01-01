@@ -224,7 +224,7 @@ before adopting another transport. Keep targeted-only mode during investigation.
 Scrape `/api/v1/fleets/{fleet}/raft/discovery/metrics` on each observer with
 a `MetadataRead` grant. Use job `cellule-raft-discovery`, a 15-second interval and labels `fleet` and `zone`.
 Pin each target to one observer. Add a `cluster` label wherever fleets can share a name.
-Use [discovery set-mode](../../23-cli-reference.md#manage-a-raft-fleet) to suspend even with stale trust. Resuming requires fresh trust and a new signed generation.
+Use [discovery set-mode](../../23-cli-reference.md#manage-a-raft-fleet) to suspend even with stale trust. Resume requires `disruption_held=false`, fresh trust and a new signed generation.
 
 - The [alerts](../../../tools/multi-raft/discovery.rules.yml) warn after three automatic renewals in ten minutes. Check `last_renewal`. Rotations and resumes consume slots but do not increase `automatic_renewals`.
 - `CelluleDiscoveryTransportPressure` warns after two minutes of local backoff with incomplete coverage. Check `backoff_reason` and compare `feed_requests`, `renewal_samples` (extra requests) and `feed_replies` (accepted replies).
