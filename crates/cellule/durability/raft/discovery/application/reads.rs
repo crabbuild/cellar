@@ -217,11 +217,11 @@ fn compare(before: &FleetServiceStatus, after: &mut FleetServiceStatus) -> Compa
             if !((a == b && old == new) || (a < b && old < new)) {
                 return Comparison::Disagreement;
             }
-            let end = first.min(second);
-            if end <= asyncrt::mono_ms() {
+            after.deadline = Some(first.min(second));
+            after.wall_end = before.wall_end.min(after.wall_end);
+            if after.live_deadline().is_none() {
                 return Comparison::Failed;
             }
-            after.deadline = Some(end);
             Comparison::Match
         }
         (a, b) if a == b => Comparison::Match,
@@ -244,7 +244,7 @@ async fn shared(
         _ => FleetServiceDialError::SharedAuthority(error),
     })?;
     if let Some(status) = &result {
-        if status.deadline.is_some_and(|end| end <= asyncrt::mono_ms()) {
+        if status.deadline.is_some() && status.live_deadline().is_none() {
             return Err(FleetServiceDialError::Expired);
         }
         let current = reads.0.lock();

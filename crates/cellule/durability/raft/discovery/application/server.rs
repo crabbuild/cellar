@@ -210,7 +210,7 @@ impl FleetServiceApplication {
         let Some(current) = current.filter(|row| successor(endpoint, &row.endpoint)) else {
             return reject(stream, DENIED).await;
         };
-        let Some(deadline) = current.deadline.filter(|&d| d > asyncrt::mono_ms()) else {
+        let Some(deadline) = current.live_deadline() else {
             return reject(stream, EXPIRED).await;
         };
         let end = end.min(deadline);

@@ -240,7 +240,7 @@ fn live_until(status: &FleetServiceStatus) -> Result<u64, Error> {
     match status.availability {
         FleetServiceAvailability::Unconfirmed => Err(Error::NotReady),
         FleetServiceAvailability::Expired => Err(Error::Expired),
-        FleetServiceAvailability::Live { .. } => status.deadline.ok_or(Error::Expired),
+        FleetServiceAvailability::Live { .. } => status.live_deadline().ok_or(Error::Expired),
     }
 }
 

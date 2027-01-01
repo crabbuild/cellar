@@ -8,7 +8,7 @@ use crate::asyncrt;
 use anyhow::Context;
 use cellule_logic::{
     consensus::{NodeId, ProcessGeneration, ProposalId},
-    service_availability::{Sample, Window, LIFETIME_MS},
+    service_availability::{Sample, Window, LIFETIME_MS, OFFSET_MS},
 };
 use rand::Rng;
 use serde::Deserialize;
@@ -168,6 +168,11 @@ pub(super) struct Heartbeat {
 }
 
 impl FleetServiceStatus {
+    pub(crate) fn live_deadline(&self) -> Option<u64> {
+        self.deadline
+            .filter(|&end| asyncrt::mono_ms() < end && (asyncrt::wall_ms() as u64) < self.wall_end)
+    }
+
     pub(super) fn from_receipt(
         endpoint: FleetServiceEndpoint,
         receipt: Option<Receipt>,
@@ -183,9 +188,13 @@ impl FleetServiceStatus {
             let window = r.body.window();
             status.deadline = window.deadline(r.modified, start, sample());
             status.availability = if status.deadline.is_some() {
+                // Monotonic time can pause during suspension. Keep the same
+                // clock margin as Window::deadline through final dispatch.
+                let expires_at_ms = window.expiry().ok_or(FleetCatalogError::Limit)?;
+                status.wall_end = expires_at_ms.saturating_sub(OFFSET_MS);
                 FleetServiceAvailability::Live {
                     sequence: window.sequence,
-                    expires_at_ms: window.expiry().ok_or(FleetCatalogError::Limit)?,
+                    expires_at_ms,
                 }
             } else {
                 FleetServiceAvailability::Expired

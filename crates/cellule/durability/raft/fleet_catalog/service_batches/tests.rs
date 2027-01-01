@@ -161,6 +161,63 @@ fn publication() -> (FleetServiceEndpoint, SigningKey) {
     (endpoint, signer)
 }
 
+#[tokio::test]
+async fn direct_receipts_expire_when_monotonic_time_pauses() -> anyhow::Result<()> {
+    use cellule_logic::service_availability::{LIFETIME_MS, OFFSET_MS};
+    use std::sync::atomic::AtomicI64;
+
+    let wall = Arc::new(AtomicI64::new(0));
+    let clock = wall.clone();
+    let domain = asyncrt::ExecutionDomain::with_wall_clock(
+        tokio::runtime::Handle::current(),
+        Arc::new(move || clock.load(Ordering::SeqCst)),
+    );
+    domain
+        .run(async {
+            let issued = 1_000_000;
+            for batched in [false, true] {
+                let (mut endpoint, _) = publication();
+                if !batched {
+                    endpoint.batch = None;
+                }
+                let receipt = Receipt {
+                    body: Heartbeat {
+                        catalog: endpoint.catalog,
+                        node: endpoint.node.bytes(),
+                        boot: endpoint.boot.bytes(),
+                        process: endpoint.process.bytes(),
+                        sequence: 1,
+                        issued,
+                        predecessor_expiry: 0,
+                    },
+                    token: "token".into(),
+                    modified: issued,
+                    writer: batched.then_some(NonZeroU64::MIN),
+                };
+                wall.store(issued as i64, Ordering::SeqCst);
+                let status =
+                    FleetServiceStatus::from_receipt(endpoint, Some(receipt), sample()).unwrap();
+                let expires_at_ms = issued + LIFETIME_MS;
+                assert_eq!(
+                    status.availability,
+                    FleetServiceAvailability::Live {
+                        sequence: 1,
+                        expires_at_ms
+                    }
+                );
+                let cutoff = (expires_at_ms - OFFSET_MS) as i64;
+                wall.store(cutoff - 1, Ordering::SeqCst);
+                let deadline = status.live_deadline().unwrap();
+                wall.store(cutoff, Ordering::SeqCst);
+                assert!(sample().mono < deadline);
+                assert_eq!(status.live_deadline(), None);
+            }
+        })
+        .await?;
+    domain.shutdown().await;
+    Ok(())
+}
+
 #[test]
 fn only_the_exact_head_can_reuse_verified_publications() {
     let (endpoint, _) = publication();

@@ -244,12 +244,7 @@ impl FleetCatalog {
                             return Err(FleetCatalogError::Unconfirmed);
                         }
                         status.deadline = status.deadline.map(|end| end.min(mono));
-                        status.wall_end = match status.availability {
-                            FleetServiceAvailability::Live { expires_at_ms, .. } => {
-                                wall.min(expires_at_ms.saturating_sub(OFFSET_MS))
-                            }
-                            _ => wall,
-                        };
+                        status.wall_end = status.wall_end.min(wall);
                         return Ok(Some(status));
                     }
                 }
