@@ -3536,6 +3536,7 @@
         "cellule::sdk::Node::adopt",
         "cellule::sdk::Node::cancel",
         "cellule::sdk::Node::finished",
+        "cellule::sdk::Node::follow_service_discovery",
         "cellule::sdk::Node::info",
         "cellule::sdk::Node::is_closed",
         "cellule::sdk::Node::is_ready",
@@ -3810,6 +3811,7 @@
         "Compiled application registry, invocation context and deployment configuration",
         "Fleet command receipts require a protected native root and refuse Raft storage",
         "Managed Linux sandbox endpoint: one authorized cell per client, bounded requests and replies",
+        "Embedded Fleet nodes can use mapped listener hints to schedule due refreshes of live cached leases. A hint cannot grant or renew ownership.",
         "Exact or scoped named service assignment. Watches report published instances only. Each connection authenticates one live boot and protocol before dispatch."
       ],
       "state": "ephemeral",
