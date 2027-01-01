@@ -487,6 +487,8 @@ class DiscoveryScaleTests(unittest.TestCase):
         self.assertEqual({case for case in scale.PARTITION_POLICY if case.startswith("service_registration::")}, {
             "service_registration::sdk::node::fleet_node_drains_admitted_rpc_and_retires_registration",
             "service_registration::sdk::generated_client_follows_live_scale_out_and_withdrawal",
+            "service_registration::sdk::rotation::caller_source_rejects_foreign_scopes_and_late_issuance",
+            "service_registration::sdk::rotation::caller_rotation_and_revocation_preserve_admitted_work",
             "service_registration::sdk::invalid_declarations_leave_no_registration",
             "service_registration::sdk::malformed_frames_backpressure_and_ambiguous_timeout_never_replay",
             "service_registration::lost_publication_and_withdrawal_replies_preserve_one_boot",

@@ -167,6 +167,8 @@ class SqlCampaignTests(unittest.TestCase):
                 self.assertTrue(probe.call_args.kwargs["versioned"])
                 self.assertIn("service_registration::sdk::rustfs_generated_client_follows_live_scale_out_and_withdrawal",
                               cases)
+                self.assertIn("service_registration::sdk::rotation::rustfs_caller_rotation_and_revocation_preserve_admitted_work",
+                              cases)
                 self.assertIn("service_registration::application::rustfs_heartbeat_renews_through_two_unavailable_writers",
                               cases)
                 self.assertIn("service_registration::application::rustfs_bounded_grants_reject_a_dial_across_independent_revocation",

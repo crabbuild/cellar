@@ -3,6 +3,9 @@
 //! Application assignments use a separate TLS channel and an exact boot
 //! proof. Discovery hints and cached liveness never authorize a connection.
 mod client;
+mod credentials;
+pub(crate) use credentials::CallerCredentials;
+pub use credentials::FleetServiceCredentialSource;
 mod names;
 pub use names::{FleetNamedService, FleetServiceInstances, FleetServiceName, FleetServiceWatch};
 mod reads;

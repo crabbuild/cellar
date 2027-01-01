@@ -1335,6 +1335,7 @@ SUITES = {
     "foca-availability": (
         "native_raft_fleet_catalog",
         ("service_registration::sdk::rustfs_generated_client_follows_live_scale_out_and_withdrawal",
+         "service_registration::sdk::rotation::rustfs_caller_rotation_and_revocation_preserve_admitted_work",
          "service_registration::application::rustfs_lost_heartbeat_reply_recovers_without_a_catalog_revision",
          "service_registration::application::rustfs_crashed_service_expires_and_a_late_commit_cannot_revive_it",
          "service_registration::application::rustfs_replacement_rejects_the_interrupted_process_heartbeat",
@@ -1342,7 +1343,7 @@ SUITES = {
          "service_registration::application::rustfs_bounded_grants_reject_a_dial_across_independent_revocation",
          "service_registration::application::rustfs_heartbeat_renews_through_two_unavailable_writers",
          "service_registration::application::rustfs_foreground_heartbeat_handoff_checks_remote_epoch_and_offline_rollback"),
-        "verified named RPC across scale changes and versioned heartbeats with reply loss, delayed commit, boot replacement and format rollback",
+        "verified named RPC across scaling, caller rotation and revocation, plus versioned heartbeats with reply loss, delayed commit, boot replacement and format rollback",
         "One loopback RustFS store and local TLS. Process cancellation retains the exact conditional request. "
         "Clock synchronization and commit timestamps require provider-specific qualification.",
     ),

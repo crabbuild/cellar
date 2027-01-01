@@ -16,6 +16,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 mod generated;
 #[path = "raft_service_node.rs"]
 mod node;
+#[path = "raft_caller_rotation.rs"]
+mod rotation;
 use generated::{
     InventoryRegistration, InventoryService, InventoryServiceHandler, ReserveRequest,
     ReserveResponse,
@@ -41,17 +43,22 @@ struct Platform {
 }
 
 impl Platform {
-    fn new() -> Result<Self> {
-        let application = issuer()?;
+    fn issue_caller(application: &Ca) -> Result<(FleetServiceCredentials, [u8; 32])> {
         let key = KeyPair::generate()?;
         let leaf =
-            CertificateParams::new(vec!["localhost".into()])?.signed_by(&key, &*application)?;
+            CertificateParams::new(vec!["localhost".into()])?.signed_by(&key, &**application)?;
         let fingerprint = Sha256::digest(leaf.der().as_ref()).into();
         let caller = FleetServiceCredentials::new(
             vec![application.der().clone()],
             vec![leaf.der().clone()],
             PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
         )?;
+        Ok((caller, fingerprint))
+    }
+
+    fn new() -> Result<Self> {
+        let application = issuer()?;
+        let (caller, fingerprint) = Self::issue_caller(&application)?;
         Ok(Self {
             root: tempfile::tempdir()?,
             discovery: issuer()?,

@@ -178,9 +178,27 @@ impl CelluleBuilder {
     /// Declare an outbound capability. All requests for this dependency share
     /// the same dial budget and candidate cursor, including calls from handlers.
     pub fn dependency<T: ServiceApi>(
-        mut self,
+        self,
         name: impl Into<String>,
         credentials: FleetServiceCredentials,
+    ) -> Self {
+        self.declare::<T>(name, CallerCredentials::fixed(credentials))
+    }
+
+    /// Subscribe this dependency to live platform-issued caller credentials.
+    /// All clones see rotation. The issuer must retain the source through drain.
+    pub fn rotating_dependency<T: ServiceApi>(
+        self,
+        name: impl Into<String>,
+        source: &FleetServiceCredentialSource,
+    ) -> Self {
+        self.declare::<T>(name, CallerCredentials::subscribe(source))
+    }
+
+    fn declare<T: ServiceApi>(
+        mut self,
+        name: impl Into<String>,
+        credentials: CallerCredentials,
     ) -> Self {
         let name = name.into();
         self.dependencies

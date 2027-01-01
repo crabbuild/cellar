@@ -10,8 +10,9 @@ use crate::{
     asyncrt,
     raft::{
         discovery::{
-            FleetNamedService, FleetServiceConnection, FleetServiceCredentials,
-            FleetServiceDialError, FleetServiceName, FleetServiceWatch,
+            CallerCredentials, FleetNamedService, FleetServiceConnection,
+            FleetServiceCredentialSource, FleetServiceCredentials, FleetServiceDialError,
+            FleetServiceName, FleetServiceWatch,
         },
         fleet_catalog::FleetCatalog,
     },
@@ -57,7 +58,7 @@ impl ServiceDirectory {
         catalog: &FleetCatalog,
         namespace: &str,
         label: &str,
-        credentials: FleetServiceCredentials,
+        credentials: CallerCredentials,
         limit: NonZeroU16,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -69,7 +70,7 @@ impl ServiceDirectory {
         self.dependencies.insert(
             label.into(),
             Dependency {
-                resolver: FleetNamedService::new(catalog, identity, credentials, limit),
+                resolver: FleetNamedService::from_caller(catalog, identity, credentials, limit)?,
                 capability: capability::<T>(&contract),
                 domain: catalog.service_domain(),
                 calls: Arc::new(Semaphore::new(usize::from(limit.get()))),

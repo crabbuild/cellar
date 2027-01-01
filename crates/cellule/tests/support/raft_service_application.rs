@@ -277,7 +277,7 @@ async fn drain_timeout_cancels_work_and_retires_only_the_service() -> Result<()>
     Ok(())
 }
 
-async fn enter(f: &Fixture, gate: &fault::RegistryGate) -> Result<()> {
+pub(super) async fn enter(f: &Fixture, gate: &fault::RegistryGate) -> Result<()> {
     f.domain
         .run(asyncrt::timeout(TIMEOUT, gate.entered.notified()))
         .await??;
@@ -392,7 +392,7 @@ async fn deliver(f: &Fixture) -> object_store::Result<object_store::PutResult> {
     f.store.put_opts(&path, payload, options).await
 }
 
-async fn batch_writer(f: &Fixture) -> Result<FleetCatalog> {
+pub(super) async fn batch_writer(f: &Fixture) -> Result<FleetCatalog> {
     Ok(f.domain
         .run(async {
             f.catalog

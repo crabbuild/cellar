@@ -101,9 +101,9 @@ supports one assignment over separate application TLS. The
 [client](../../crates/cellule/durability/raft/discovery/application/client.rs)
 checks status before and after the challenge. The
 [server](../../crates/cellule/durability/raft/discovery/application/server.rs)
-checks independently before dispatch. Preserve all three checks.
+checks the endpoint and authenticated caller against one authority cut before dispatch.
 [Named resolution](../../crates/cellule/durability/raft/discovery/application/names.rs)
-shares concurrent checks per instance and credential. Connections are single use.
+shares checks per instance and [caller generation](../../tools/cellule-rpc-codegen/README.md#rotate-a-caller-certificate). Connections are single use.
 
 For [ordinary Fleet](../../crates/cellule/fleet/peer/lease.rs), direct
 lease refresh requires a fresh response signed by the previously observed

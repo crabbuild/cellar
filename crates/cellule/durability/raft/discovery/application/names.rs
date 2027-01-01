@@ -113,19 +113,53 @@ impl FleetServiceWatch {
 pub struct FleetNamedService {
     catalog: FleetCatalog,
     name: FleetServiceName,
-    tls: FleetServiceCredentials,
+    tls: CallerCredentials,
     cursor: Arc<tokio::sync::Mutex<ServiceSelection>>,
     readers: Arc<parking_lot::Mutex<InstanceReaders>>,
     slots: Arc<Semaphore>,
 }
 
-type InstanceReaders = BTreeMap<(NodeId, ProposalId), reads::Reads>;
+type InstanceReaders = BTreeMap<(u64, NodeId, ProposalId), reads::Reads>;
 
 impl FleetNamedService {
     pub fn new(
         catalog: &FleetCatalog,
         name: FleetServiceName,
         tls: FleetServiceCredentials,
+        max_dials: NonZeroU16,
+    ) -> Self {
+        Self::build(catalog, name, CallerCredentials::fixed(tls), max_dials)
+    }
+
+    /// Follow the platform's credential updates without recreating the resolver.
+    pub fn rotating(
+        catalog: &FleetCatalog,
+        name: FleetServiceName,
+        source: &FleetServiceCredentialSource,
+        max_dials: NonZeroU16,
+    ) -> Result<Self, Error> {
+        Self::from_caller(
+            catalog,
+            name,
+            CallerCredentials::subscribe(source),
+            max_dials,
+        )
+    }
+
+    pub(crate) fn from_caller(
+        catalog: &FleetCatalog,
+        name: FleetServiceName,
+        tls: CallerCredentials,
+        max_dials: NonZeroU16,
+    ) -> Result<Self, Error> {
+        tls.validate(catalog, name)?;
+        Ok(Self::build(catalog, name, tls, max_dials))
+    }
+
+    fn build(
+        catalog: &FleetCatalog,
+        name: FleetServiceName,
+        tls: CallerCredentials,
         max_dials: NonZeroU16,
     ) -> Self {
         Self {
@@ -153,7 +187,12 @@ impl FleetNamedService {
         let domain = self.catalog.service_domain();
         let reader = self.catalog.owned_client(domain.clone());
         let (revision, instances) = domain
-            .run(reader.service_candidates(self.name.digest, timeout))
+            .run(self.tls.checkout(|_, _| async {
+                reader
+                    .service_candidates(self.name.digest, timeout)
+                    .await
+                    .map_err(Error::Authority)
+            }))
             .await
             .map_err(|_| Error::Authority(FleetCatalogError::Closed))??;
         Ok(FleetServiceInstances {
@@ -181,56 +220,60 @@ impl FleetNamedService {
         domain
             .run(async {
                 let end = asyncrt::mono_ms().saturating_add(timeout.as_millis() as u64);
-                asyncrt::timeout_at(end, async {
-                    let mut candidates = self
-                        .catalog
-                        .select_service_candidates(
-                            self.name.digest,
-                            &self.cursor,
-                            observer.map(|b| b.node),
-                            timeout,
-                        )
-                        .await?;
-                    if candidates.is_empty() {
-                        return Err(Error::NotFound);
-                    }
-                    // Preserve fair first choices across partitions. Only rank
-                    // the remaining catalog candidates for a pre-dispatch retry.
-                    if let Some(boot) = observer {
-                        boot.monitor.prefer_observed(&mut candidates[1..]);
-                    }
-                    for (id, boot) in candidates {
-                        let remaining = end.saturating_sub(asyncrt::mono_ms());
-                        if remaining == 0 {
-                            return Err(Error::Deadline);
+                asyncrt::timeout_at(
+                    end,
+                    self.tls.checkout(|credentials, generation| async move {
+                        let mut candidates = self
+                            .catalog
+                            .select_service_candidates(
+                                self.name.digest,
+                                &self.cursor,
+                                observer.map(|b| b.node),
+                                timeout,
+                            )
+                            .await?;
+                        if candidates.is_empty() {
+                            return Err(Error::NotFound);
                         }
-                        let mut resolver = FleetServiceResolver::new(
-                            &self.catalog,
-                            id,
-                            self.name.protocol,
-                            self.name.digest,
-                            self.tls.clone(),
-                            NonZeroU16::MIN,
-                        )?;
-                        // Each exact boot has its own phase queues. The resolver
-                        // remains scoped to one name and caller credential.
-                        resolver.reads = Some({
-                            let mut readers = self.readers.lock();
-                            if readers.len() >= 1024 && !readers.contains_key(&(id, boot)) {
-                                readers.pop_first();
+                        // Preserve fair first choices across partitions. Only rank
+                        // the remaining catalog candidates for a pre-dispatch retry.
+                        if let Some(boot) = observer {
+                            boot.monitor.prefer_observed(&mut candidates[1..]);
+                        }
+                        for (id, boot) in candidates {
+                            let remaining = end.saturating_sub(asyncrt::mono_ms());
+                            if remaining == 0 {
+                                return Err(Error::Deadline);
                             }
-                            readers.entry((id, boot)).or_default().clone()
-                        });
-                        match resolver
-                            .connect_boot(Duration::from_millis(remaining), Some(boot))
-                            .await
-                        {
-                            Err(Error::NotFound | Error::NotReady) => continue,
-                            result => return result,
+                            let mut resolver = FleetServiceResolver::new(
+                                &self.catalog,
+                                id,
+                                self.name.protocol,
+                                self.name.digest,
+                                credentials.clone(),
+                                NonZeroU16::MIN,
+                            )?;
+                            // Each exact boot has its own phase queues. The resolver
+                            // remains scoped to one name and caller credential.
+                            resolver.reads = Some({
+                                let mut readers = self.readers.lock();
+                                let key = (generation, id, boot);
+                                if readers.len() >= 1024 && !readers.contains_key(&key) {
+                                    readers.pop_first();
+                                }
+                                readers.entry(key).or_default().clone()
+                            });
+                            match resolver
+                                .connect_boot(Duration::from_millis(remaining), Some(boot))
+                                .await
+                            {
+                                Err(Error::NotFound | Error::NotReady) => continue,
+                                result => return result,
+                            }
                         }
-                    }
-                    Err(Error::NotReady)
-                })
+                        Err(Error::NotReady)
+                    }),
+                )
                 .await
                 .map_err(|_| Error::Deadline)?
             })
