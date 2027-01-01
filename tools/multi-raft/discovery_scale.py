@@ -42,6 +42,10 @@ AVAILABILITY = (
     "service_availability::tests::delayed_renewal_cannot_revive_the_predecessor",
 )
 PARTITION_POLICY = (
+    "service_registration::sdk::node::fleet_node_drains_admitted_rpc_and_retires_registration",
+    "service_registration::sdk::generated_client_follows_live_scale_out_and_withdrawal",
+    "service_registration::sdk::malformed_frames_backpressure_and_ambiguous_timeout_never_replay",
+    "service_registration::sdk::invalid_declarations_leave_no_registration",
     "service_registration::application::named_watch_tracks_publication_and_withdrawal_but_does_not_authorize",
     "discovery_partitions_are_pinned_and_independent_of_enrollment_order",
     "reservation_and_promotion_reconcile_lost_root_responses",
@@ -75,6 +79,7 @@ PARTITION_POLICY = (
     "service_registration::restart_preserves_a_newer_boot_and_rejects_damaged_state",
 )
 LIBRARY = (
+    "raft::fleet_catalog::service_names::tests::bounded_selection_rotates_large_names_and_forgets_replaced_boots",
     "raft::discovery::heartbeat::tests::handoff_drains_dispatched_work_and_rejects_incomplete_frames",
     "raft::discovery::heartbeat::tests::writer_loss_cancels_an_in_progress_drain",
     "raft::fleet_catalog::service_batches::tests::batch_reads_enter_the_catalog_clock_and_refuse_a_closed_owner",

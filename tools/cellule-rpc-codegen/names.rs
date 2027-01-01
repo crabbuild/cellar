@@ -6,7 +6,7 @@ use heck::{ToLowerCamelCase, ToSnakeCase, ToUpperCamelCase};
 use prost_types::FileDescriptorSet;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub fn validate(descriptor: &FileDescriptorSet) -> Result<()> {
+pub fn validate(descriptor: &FileDescriptorSet, discovery: bool) -> Result<()> {
     let mut packages: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for file in &descriptor.file {
         let names = packages
@@ -30,7 +30,15 @@ pub fn validate(descriptor: &FileDescriptorSet) -> Result<()> {
             .or_default();
         for service in &file.service {
             let name = service.name.as_deref().unwrap_or_default();
-            for suffix in ["Client", "Handler", "Registration"] {
+            let extra = if discovery {
+                &["Service", "ServiceHandler"][..]
+            } else {
+                &[]
+            };
+            for suffix in ["Client", "Handler", "Registration"]
+                .into_iter()
+                .chain(extra.iter().copied())
+            {
                 let generated = format!("{}{suffix}", name.to_upper_camel_case());
                 ensure!(
                     names.insert(generated.clone()),
@@ -54,7 +62,9 @@ pub fn validate(descriptor: &FileDescriptorSet) -> Result<()> {
                 let snake = method.to_snake_case();
                 let camel = method.to_lower_camel_case();
                 ensure!(
-                    rust.insert(snake.clone()) && rust.insert(format!("{snake}_with_options")),
+                    rust.insert(snake.clone())
+                        && rust.insert(format!("{snake}_with_options"))
+                        && (!discovery || rust.insert(format!("{snake}_with_timeout"))),
                     "generated Rust method collision: {method}"
                 );
                 ensure!(
@@ -121,7 +131,7 @@ mod tests {
 
     #[test]
     fn generated_names_reject_cross_language_and_helper_collisions() {
-        validate(&schema(&["Increment", "GetCount"], &["Count"])).unwrap();
+        validate(&schema(&["Increment", "GetCount"], &["Count"]), true).unwrap();
         for methods in [
             vec!["GetCount", "get_count"],
             vec!["Increment", "IncrementWithOptions"],
@@ -130,10 +140,18 @@ mod tests {
             vec!["Async"],
         ] {
             assert!(
-                validate(&schema(&methods, &[])).is_err(),
+                validate(&schema(&methods, &[]), false).is_err(),
                 "accepted {methods:?}"
             );
         }
-        assert!(validate(&schema(&["Increment"], &["CounterClient"])).is_err());
+        assert!(validate(&schema(&["Increment"], &["CounterClient"]), false).is_err());
+        for descriptor in [
+            schema(&["Increment"], &["CounterService"]),
+            schema(&["Increment"], &["CounterServiceHandler"]),
+            schema(&["Increment", "IncrementWithTimeout"], &[]),
+        ] {
+            validate(&descriptor, false).unwrap();
+            assert!(validate(&descriptor, true).is_err());
+        }
     }
 }

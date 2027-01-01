@@ -11,7 +11,7 @@ S3-backed catalog. Foca tells a host which dependencies to check first.
 Prefer shared application reads and signed heartbeat batches. Ordinary Fleet keeps
 its own leases. Each Raft group retains its own voting configuration.
 
-See the [discovery contracts](discovery-contracts.md) and
+See the [embedded Rust SDK](../../tools/cellule-rpc-codegen/README.md#call-a-named-service-from-rust), [discovery contracts](discovery-contracts.md) and
 [implementation plan](https://github.com/crabbuild/cellar/issues/607).
 
 ## How a caller finds a service

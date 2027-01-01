@@ -1,6 +1,7 @@
 // Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 use super::*;
+use crate::raft::discovery::ServiceIngress;
 use cellule_logic::consensus::{NodeId, ProcessGeneration, ProposalId};
 use futures_util::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
 use std::{future::Future, net::SocketAddr, num::NonZeroU16};
@@ -16,14 +17,24 @@ const HANDSHAKES: usize = 32;
 type Stream = TlsStream<TcpStream>;
 type Handler = dyn Fn(Stream) -> BoxFuture<'static, ()> + Send + Sync;
 
+struct Assignment {
+    stream: Stream,
+    capacity: OwnedSemaphorePermit,
+    ingress: Option<crate::actor::PublicRequestGuard>,
+    deadline: u64,
+    wall_end: u64,
+}
+
 /// A bound application protocol served alongside one durable registration.
 /// Each admitted stream is a single assignment. The handler must own its
 /// work until completion, tolerate cancellation and check request permissions.
 pub struct FleetServiceApplication {
     socket: TcpListener,
+    advertised_ip: Option<std::net::IpAddr>,
     tls: FleetServiceCredentials,
     protocol: NonZeroU16,
     ready: watch::Receiver<bool>,
+    ingress: Option<Arc<dyn ServiceIngress>>,
     reads: Option<reads::Reads>,
     capacity: Arc<Semaphore>,
     drain: Duration,
@@ -53,6 +64,8 @@ impl FleetServiceApplication {
         );
         Ok(Self {
             socket,
+            advertised_ip: None,
+            ingress: None,
             tls,
             protocol,
             ready,
@@ -71,6 +84,21 @@ impl FleetServiceApplication {
         self
     }
 
+    /// The embedded builder may bind all interfaces and advertise one
+    /// concrete address. The port must always be the actual bound port.
+    pub(crate) fn advertise_ip(mut self, ip: std::net::IpAddr) -> anyhow::Result<Self> {
+        let bound = self.socket.local_addr()?;
+        ensure!(
+            !ip.is_unspecified()
+                && !ip.is_multicast()
+                && ip.is_ipv4() == bound.is_ipv4()
+                && (bound.ip().is_unspecified() || bound.ip() == ip),
+            "invalid service advertisement"
+        );
+        self.advertised_ip = Some(ip);
+        Ok(self)
+    }
+
     pub(in crate::raft::discovery) fn shares_reads(&self) -> bool {
         self.reads.is_some()
     }
@@ -81,8 +109,9 @@ impl FleetServiceApplication {
         name: &str,
         discovery: [u8; 32],
     ) -> anyhow::Result<()> {
+        let bound = self.socket.local_addr()?;
         ensure!(
-            self.socket.local_addr()? == address,
+            SocketAddr::new(self.advertised_ip.unwrap_or(bound.ip()), bound.port()) == address,
             "service application bind mismatch"
         );
         ensure!(
@@ -98,7 +127,16 @@ impl FleetServiceApplication {
         self.tls.pin
     }
 
+    pub(crate) fn with_ingress(mut self, ingress: Option<Arc<dyn ServiceIngress>>) -> Self {
+        self.ingress = ingress;
+        self
+    }
+
     fn available(&self) -> bool {
+        self.service_ready() && self.ingress.as_ref().is_none_or(|node| node.ready())
+    }
+
+    fn service_ready(&self) -> bool {
         self.ready.has_changed().is_ok() && *self.ready.borrow()
     }
 
@@ -126,9 +164,14 @@ impl FleetServiceApplication {
         );
         let mut opening = FuturesUnordered::new();
         let mut active = FuturesUnordered::new();
+        let mut node_closed = match &self.ingress {
+            Some(node) => node.closed(),
+            None => Box::pin(std::future::pending()),
+        };
         while !*stop.borrow() && stop.has_changed().is_ok() {
             asyncrt::select! {
                 _ = stop.changed() => break,
+                _ = &mut node_closed => break,
                 result = &mut gossip => { result?; break; },
                 incoming = self.socket.accept(), if opening.len() < HANDSHAKES => {
                     let (tcp,_) = incoming?;
@@ -138,13 +181,15 @@ impl FleetServiceApplication {
                 Some(result) = opening.next(), if !opening.is_empty() => {
                     // A malformed, denied or stalled connection only loses
                     // its own slot. Never take down discovery or other calls.
-                    if let Ok(Ok(Some((stream,permit,(deadline,wall_end))))) = result {
-                        if *stop.borrow() || stop.has_changed().is_err() || !self.available() || asyncrt::mono_ms() >= deadline || asyncrt::wall_ms() as u64 >= wall_end {
+                    if let Ok(Ok(Some(assignment))) = result {
+                        // A node drain occurring after admission waits for this
+                        // guard. Only the service's own stop can cancel startup.
+                        if *stop.borrow() || stop.has_changed().is_err() || !self.service_ready() || asyncrt::mono_ms() >= assignment.deadline || asyncrt::wall_ms() as u64 >= assignment.wall_end {
                             continue;
                         }
-                        let work = (self.handler)(stream);
+                        let work = (self.handler)(assignment.stream);
                         active.push(async move {
-                            let _permit = permit;
+                            let _guards = (assignment.capacity,assignment.ingress);
                             work.await;
                         });
                     }
@@ -166,7 +211,7 @@ impl FleetServiceApplication {
         catalog: &FleetCatalog,
         endpoint: &FleetServiceEndpoint,
         end: u64,
-    ) -> anyhow::Result<Option<(Stream, OwnedSemaphorePermit, (u64, u64))>> {
+    ) -> anyhow::Result<Option<Assignment>> {
         tcp.set_nodelay(true)?;
         let mut stream = TlsAcceptor::from(self.tls.server.clone())
             .accept(tcp)
@@ -221,20 +266,33 @@ impl FleetServiceApplication {
             asyncrt::mono_ms() < end && (asyncrt::wall_ms() as u64) < current.wall_end,
             "service handshake expired"
         );
+        // Count this exact stream before the client can send application data.
+        // The guard also covers transmission failure and handler cancellation.
+        let ingress = if let Some(node) = &self.ingress {
+            let Some(guard) = node.admit() else {
+                return reject(stream, UNREADY).await;
+            };
+            Some(guard)
+        } else {
+            None
+        };
         stream.write_u8(ADMIT).await?;
         stream.flush().await?;
         ensure!(
             asyncrt::mono_ms() < end && (asyncrt::wall_ms() as u64) < current.wall_end,
             "service handshake expired"
         );
-        Ok(Some((stream, permit, (end, current.wall_end))))
+        Ok(Some(Assignment {
+            stream,
+            capacity: permit,
+            ingress,
+            deadline: end,
+            wall_end: current.wall_end,
+        }))
     }
 }
 
-async fn reject(
-    mut stream: Stream,
-    status: u8,
-) -> anyhow::Result<Option<(Stream, OwnedSemaphorePermit, (u64, u64))>> {
+async fn reject(mut stream: Stream, status: u8) -> anyhow::Result<Option<Assignment>> {
     stream.write_u8(status).await?;
     stream.shutdown().await?;
     Ok(None)

@@ -1,0 +1,83 @@
+{
+  "digest": "caf28b09cbd2005221a25a66c94baffcae6c3add9a83f54866c34bb3cf0ba310",
+  "limits": {
+    "max_decoded_slots": 1000000,
+    "max_depth": 64,
+    "max_elements": 100000,
+    "max_message_bytes": 1048576
+  },
+  "methods": [
+    {
+      "input": "commerce.v1.ReserveRequest",
+      "name": "commerce.v1.Inventory/Reserve",
+      "output": "commerce.v1.ReserveResponse"
+    }
+  ],
+  "types": {
+    "commerce.v1.ReserveRequest": [
+      "message",
+      [
+        [
+          1,
+          "product_id",
+          9,
+          0,
+          false,
+          "",
+          false,
+          "",
+          0
+        ],
+        [
+          2,
+          "quantity",
+          13,
+          0,
+          false,
+          "",
+          false,
+          "",
+          0
+        ],
+        [
+          3,
+          "request_id",
+          9,
+          0,
+          false,
+          "",
+          false,
+          "",
+          0
+        ]
+      ]
+    ],
+    "commerce.v1.ReserveResponse": [
+      "message",
+      [
+        [
+          1,
+          "request_id",
+          9,
+          0,
+          false,
+          "",
+          false,
+          "",
+          0
+        ],
+        [
+          2,
+          "instance",
+          9,
+          0,
+          false,
+          "",
+          false,
+          "",
+          0
+        ]
+      ]
+    ]
+  }
+}

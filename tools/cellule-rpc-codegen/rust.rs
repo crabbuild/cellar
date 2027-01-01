@@ -8,6 +8,7 @@ pub fn generate(
     directory: &Path,
     descriptor: &prost_types::FileDescriptorSet,
     bytes: &[u8],
+    discovery: bool,
 ) -> Result<()> {
     let failure = Rc::new(RefCell::new(None));
     prost_build::Config::new()
@@ -15,6 +16,7 @@ pub fn generate(
         .prost_path("::cellule::sdk::rpc::prost")
         .prost_types_path("::cellule::sdk::rpc::prost_types")
         .service_generator(Box::new(Generator {
+            discovery,
             descriptor: format!("{bytes:?}"),
             failure: failure.clone(),
         }))
@@ -26,6 +28,7 @@ pub fn generate(
 }
 
 pub struct Generator {
+    discovery: bool,
     descriptor: String,
     failure: Rc<RefCell<Option<anyhow::Error>>>,
 }
@@ -103,6 +106,9 @@ impl ServiceGenerator for Generator {
         writeln!(out, "router.validate().map_err(|_| ::cellule::sdk::rpc::Failure::new(::cellule::sdk::rpc::Code::InvalidArgument))?;
             Ok(router)
         }} }}").expect("writing to a string");
+        if self.discovery {
+            super::discovery::generate(&service, &contract, out);
+        }
     }
 }
 
@@ -110,6 +116,28 @@ impl ServiceGenerator for Generator {
 mod tests {
     use super::*;
     use prost_types::{DescriptorProto, FileDescriptorProto};
+
+    #[test]
+    fn discovery_inventory_fixture_matches_generator() {
+        use prost::Message;
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../rpc/fixtures/discovery-generated");
+        let bytes = std::fs::read(fixture.join("contracts.binpb")).unwrap();
+        let contract =
+            cellule::sdk::rpc::Contract::from_descriptor(&bytes, Default::default()).unwrap();
+        let descriptor = prost_types::FileDescriptorSet::decode(contract.descriptor()).unwrap();
+        super::super::names::validate(&descriptor, true).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        generate(directory.path(), &descriptor, contract.descriptor(), true).unwrap();
+        let name = "commerce.v1.rs";
+        assert_eq!(
+            std::fs::read(directory.path().join(name)).unwrap(),
+            std::fs::read(fixture.join("rust").join(name)).unwrap()
+        );
+        let inventory: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fixture.join("rpc.json")).unwrap()).unwrap();
+        assert_eq!(inventory, contract.inventory());
+    }
 
     #[test]
     fn native_allocation_fixture_matches_the_real_generator() {
@@ -120,7 +148,7 @@ mod tests {
             cellule::sdk::rpc::Contract::from_descriptor(&bytes, Default::default()).unwrap();
         let descriptor = prost_types::FileDescriptorSet::decode(contract.descriptor()).unwrap();
         let directory = tempfile::tempdir().unwrap();
-        generate(directory.path(), &descriptor, contract.descriptor()).unwrap();
+        generate(directory.path(), &descriptor, contract.descriptor(), false).unwrap();
         let name = "cellule.rpc.native_layout.v1.rs";
         assert_eq!(
             std::fs::read(directory.path().join(name)).unwrap(),
@@ -166,6 +194,7 @@ mod tests {
         let failure = Rc::new(RefCell::new(None));
         let buffers = prost_build::Config::new()
             .service_generator(Box::new(Generator {
+                discovery: false,
                 descriptor: String::new(),
                 failure: failure.clone(),
             }))

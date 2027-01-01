@@ -426,6 +426,27 @@ impl<'a> NodeRaft<'a> {
 
 struct CloseOnDrop(Option<Arc<ExecutionDomain>>);
 
+impl crate::raft::discovery::ServiceIngress for AppHandle {
+    fn ready(&self) -> bool {
+        !self.tx.is_closed()
+            && self.fleet_ready()
+            && !self.public_admission_closed()
+            && self
+                .runtime
+                .as_ref()
+                .is_some_and(|runtime| runtime.generation().event_readiness.check().is_ok())
+    }
+
+    fn admit(&self) -> Option<crate::actor::PublicRequestGuard> {
+        self.admit_public()
+    }
+
+    fn closed(&self) -> futures_util::future::BoxFuture<'static, ()> {
+        let actor = self.tx.clone();
+        Box::pin(async move { actor.closed().await })
+    }
+}
+
 impl Drop for CloseOnDrop {
     fn drop(&mut self) {
         if let Some(domain) = &self.0 {
@@ -853,6 +874,12 @@ impl Node {
 
     pub fn is_closed(&self) -> bool {
         self.domain.is_closed()
+    }
+
+    /// Share the existing ingress gate and graceful shutdown counter with
+    /// verified service assignments. The SDK never gives the actor to a handler.
+    pub(crate) fn service_ingress(&self) -> Arc<dyn crate::raft::discovery::ServiceIngress> {
+        Arc::new(self.app.clone())
     }
 
     fn install_lease_discovery(

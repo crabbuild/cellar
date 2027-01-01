@@ -3,6 +3,17 @@
 //! Managed Foca adapter. The caller supplies a single verified roster per
 //! cluster, fleet and catalog. No transport or voting authority is exposed.
 mod application;
+
+/// Only the public ingress gate crosses the boundary from an embedded node.
+/// Keep the node's actor and storage graph out of discovery handles.
+pub(crate) trait ServiceIngress: Send + Sync {
+    fn ready(&self) -> bool;
+
+    fn admit(&self) -> Option<crate::actor::PublicRequestGuard>;
+
+    fn closed(&self) -> futures_util::future::BoxFuture<'static, ()>;
+}
+
 pub use application::{
     FleetNamedService, FleetServiceApplication, FleetServiceConnection, FleetServiceCredentials,
     FleetServiceDialError, FleetServiceInstances, FleetServiceName, FleetServiceResolver,

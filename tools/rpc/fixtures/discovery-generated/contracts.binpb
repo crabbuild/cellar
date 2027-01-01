@@ -1,0 +1,15 @@
+
+³
+inventory.protocommerce.v1"j
+ReserveRequest
+
+product_id (	R	productId
+quantity (Rquantity
+
+request_id (	R	requestId"L
+ReserveResponse
+
+request_id (	R	requestId
+instance (	Rinstance2Q
+	InventoryD
+Reserve.commerce.v1.ReserveRequest.commerce.v1.ReserveResponsebproto3

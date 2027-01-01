@@ -165,6 +165,8 @@ class SqlCampaignTests(unittest.TestCase):
                     "node_discovery::rustfs_lease_discovery_replaces_a_crashed_writer_at_the_same_address"))
             if suite == "foca-availability":
                 self.assertTrue(probe.call_args.kwargs["versioned"])
+                self.assertIn("service_registration::sdk::rustfs_generated_client_follows_live_scale_out_and_withdrawal",
+                              cases)
                 self.assertIn("service_registration::application::rustfs_heartbeat_renews_through_two_unavailable_writers",
                               cases)
                 self.assertIn("service_registration::application::rustfs_bounded_grants_reject_a_dial_across_independent_revocation",
