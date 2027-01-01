@@ -239,7 +239,8 @@ class Native(unittest.TestCase):
 
     @patch.object(native.os, "sched_getaffinity", create=True, return_value={0, 1})
     def test_native_pairs_have_distinct_process_directories_and_both_orders(self, affinity):
-        summary = {"sustained_shell": {"calls_per_second": 20},
+        summary = {"sustained_shell": {"calls_per_second": 20}, "jit_cost": {"compile_ns": 900},
+                   "file_us": {"p95": 32},
                    **{k: {"p95": 30} for k in ("prepared_startup_us", "reopen_read_save_us", "fork_write_save_us")}}
         with tempfile.TemporaryDirectory() as tmp, patch.object(native, "digest", side_effect=str), \
                 patch.object(native.compare, "summarize", return_value=summary), \
@@ -260,6 +261,18 @@ class Native(unittest.TestCase):
             detail = report["publication_timings"]["candidate"]
             self.assertEqual(detail["fork"]["publish_us"]["p95"], 20)
             self.assertEqual(detail["reopen"]["outside_save_us"]["p95"], 41)
+            self.assertEqual(report["rounds"], 60)
+            self.assertTrue(all(call.args[3] == 60 for call in measure.call_args_list))
+            measure.reset_mock()
+            faster = dict(summary, file_us={"p95": 24}, jit_cost={"compile_ns": 720})
+            with patch.object(native.compare, "summarize", side_effect=[summary, faster] * 5):
+                native.paired_performance("b", "a", "kernel", out, 100)
+            report = json.loads((out / "paired.json").read_text())
+            self.assertEqual(report["rounds"], 100)
+            self.assertTrue(all(call.args[3] == 100 for call in measure.call_args_list))
+            for ratio in [report["candidate_over_baseline"], *report["pair_ratios"]]:
+                self.assertEqual(ratio["file_us"], 0.75)
+                self.assertEqual(ratio["compile_ns"], 0.8)
             affinity.side_effect = [{0}, {1}]
             with self.assertRaisesRegex(ValueError, "assignment"):
                 native.paired_performance("b", "a", "kernel", out)

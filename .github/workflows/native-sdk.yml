@@ -38,6 +38,7 @@ on:
           - linux-release
           - linux-release-soak
           - linux-comparison
+          - linux-jit-paired
           - linux-paired-matrix
           - linux-hvf
           - nightly
@@ -221,6 +222,49 @@ jobs:
         with:
           name: unkernel-hvf
           path: ${{ runner.temp }}/hvf.json
+          if-no-files-found: error
+  paired_linux_jit:
+    if: inputs.mode == 'linux-jit-paired'
+    name: File latency and translation cost on ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-22.04 }
+          - { arch: aarch64, runner: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          ref: 637a56829e5a200e4c8a55a9ec2c2417facecc30
+          path: qualification-baseline
+          persist-credentials: false
+      - name: Build both hosts with the same release settings
+        run: |
+          test "$(uname -sm)" = "Linux ${{ matrix.arch }}"
+          python3 -m unittest tools.qualification.unkernel.test_compare tools.qualification.unkernel.test_native
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          python3 tools/qualification/unkernel/fetch.py
+          for tree in qualification-baseline .; do
+            (cd "$tree" && cargo build --release --locked -j2 -p cellule-container \
+              --features unkernel-wasmtime --example unkernel-compare)
+          done
+      - name: Compare fresh processes in both orders at two run lengths
+        run: |
+          binary=target/release/examples/unkernel-compare
+          for rounds in 60 100; do
+            python3 -m tools.qualification.unkernel.native paired "$binary" "$RUNNER_TEMP/jit/$rounds" \
+              --baseline "qualification-baseline/$binary" --rounds "$rounds" --expect-arch "${{ matrix.arch }}"
+          done
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
+        with:
+          name: linux-jit-paired-${{ matrix.arch }}-${{ github.sha }}
+          path: ${{ runner.temp }}/jit
           if-no-files-found: error
   paired_linux_profiles:
     if: inputs.mode == 'linux-paired-matrix'

@@ -20,6 +20,50 @@ pub(super) const MISS_DELAY: i32 = 64;
 // the host. Direct installs and already-bound calls bypass this counter.
 pub(super) const WARMUP: i32 = 1280;
 
+// The digest-pinned serial kernel updates the promotion threshold in
+// this defined function after a successful kw_host_jit_compile. Require
+// more execution before replacing a region with another native image.
+// Keep kwemu's cost multiplier, saturation and overflow check intact.
+const TRANSLATE: u32 = 15_708;
+const PROMOTION_THRESHOLD: i32 = 160 * 1024;
+
+fn retune_promotion(body: &[u8], compile: u32) -> Result<Vec<u8>> {
+    let function = wasmparser::FunctionBody::new(wasmparser::BinaryReader::new(body, 0));
+    let mut reader = function.get_operators_reader()?;
+    let mut called = false;
+    let mut out = body.to_vec();
+    let mut value = Vec::new();
+    I32Const(PROMOTION_THRESHOLD).encode(&mut value);
+    let mut count = 0;
+    while !reader.eof() {
+        let start = reader.original_position() as usize;
+        match reader.read()? {
+            Operator::Call { function_index } if function_index == compile => called = true,
+            Operator::I32Const { value: 131_072 } if called => {
+                let end = reader.original_position() as usize;
+                ensure!(
+                    end - start == value.len()
+                        && matches!(
+                            (count, reader.read()?),
+                            (0, Operator::I32Const { value: 2 }) | (1, Operator::I32Ne)
+                        ),
+                    "unexpected kwemu threshold expression"
+                );
+                out[start..end].copy_from_slice(&value);
+                count += 1;
+            }
+            Operator::MemoryAtomicWait32 { .. } => {
+                anyhow::bail!("unexpected wait in kwemu compiler")
+            }
+            _ => {}
+        }
+    }
+    // Both the left shift's operand and the comparison after shifting
+    // back must use the same value, or kwemu will saturate the result.
+    ensure!(count == 2, "unexpected kwemu promotion thresholds");
+    Ok(out)
+}
+
 pub(super) struct Plan {
     compile: u32,
     block: u32,
@@ -164,6 +208,10 @@ impl Plan {
             .slots
             .get(defined as usize)
             .context("unknown kernel function")?;
+        if defined == TRANSLATE {
+            ensure!(slot == 0, "unexpected kwemu compiler slot");
+            return retune_promotion(body, self.compile).map(Some);
+        }
         if slot == 0 {
             return Ok(None);
         }
@@ -207,5 +255,44 @@ impl Plan {
         }
         code.extend_from_slice(&body[1..]);
         Ok(Some(code))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn promotion_changes_both_operands_only_after_the_compile_call() -> Result<()> {
+        let body = |threshold| {
+            let mut buf = vec![0];
+            for op in [
+                I32Const(131_072),
+                Drop,
+                Call(3),
+                Drop,
+                I32Const(threshold),
+                I32Const(2),
+                I32Shl,
+                I32Const(2),
+                I32ShrU,
+                I32Const(threshold),
+                I32Ne,
+                End,
+            ] {
+                op.encode(&mut buf);
+            }
+            buf
+        };
+        let original = body(131_072);
+        assert_eq!(retune_promotion(&original, 3)?, body(PROMOTION_THRESHOLD));
+        assert!(retune_promotion(&original, 4).is_err());
+        let mut changed = original.clone();
+        let comparison = changed.len() - 2;
+        changed[comparison] = 0x46; // i32.eq instead of i32.ne
+        assert!(retune_promotion(&changed, 3).is_err());
+        assert!(retune_promotion(&body(100), 3).is_err());
+        assert!(retune_promotion(&original[..original.len() - 6], 3).is_err());
+        Ok(())
     }
 }

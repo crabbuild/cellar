@@ -36,7 +36,7 @@ const VM_BYTES: u32 = 2 * 1024 * 1024;
 // optimization time than a growing region that can be replaced immediately.
 const FAST_BLOCK_BYTES: usize = 16 * 1024;
 const FAST_GROWING_REGION_BYTES: usize = 3 * 1024;
-const FAST_FULL_REGION_BYTES: usize = 24 * 1024;
+const FAST_FULL_REGION_BYTES: usize = 18 * 1024;
 
 // Wasmtime keeps compiled code alive in instantiated Stores. Count the
 // entire compilation image, including metadata, before instantiation.

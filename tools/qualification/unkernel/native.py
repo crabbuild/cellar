@@ -360,7 +360,7 @@ def publication_timings(runs):
     return result
 
 
-def paired_performance(binary, baseline, kernel, output):
+def paired_performance(binary, baseline, kernel, output, rounds=60):
     """Four balanced pairs on one native runner. No shared compiler or guest state."""
     binaries = {"baseline": baseline, "candidate": binary}
     hashes = {name: digest(path) for name, path in binaries.items()}
@@ -372,7 +372,7 @@ def paired_performance(binary, baseline, kernel, output):
              "candidate", "baseline", "baseline", "candidate"]
     with tempfile.TemporaryDirectory() as tmp:
         for i, name in enumerate(order):
-            run = compare.measure(binaries[name], kernel, Path(tmp) / str(i), 60, 1, "parallel-cached-jit")
+            run = compare.measure(binaries[name], kernel, Path(tmp) / str(i), rounds, 1, "parallel-cached-jit")
             if "prepared_startup_us" not in run or sorted(os.sched_getaffinity(0)) != affinity:
                 raise ValueError("missing startup samples or runner CPU assignment changed")
             runs[name].append(run)
@@ -381,14 +381,15 @@ def paired_performance(binary, baseline, kernel, output):
     def compare_pair(old, new):
         ratios = {"sustained_calls": new["sustained_shell"]["calls_per_second"] /
                   old["sustained_shell"]["calls_per_second"]}
-        for key in ("prepared_startup_us", "reopen_read_save_us", "fork_write_save_us"):
+        ratios["compile_ns"] = new["jit_cost"]["compile_ns"] / old["jit_cost"]["compile_ns"]
+        for key in ("file_us", "prepared_startup_us", "reopen_read_save_us", "fork_write_save_us"):
             ratios[key] = new[key]["p95"] / old[key]["p95"]
         return ratios
 
     ratios = compare_pair(summaries["baseline"], summaries["candidate"])
     pairs = [compare_pair(compare.summarize([old]), compare.summarize([new]))
              for old, new in zip(runs["baseline"], runs["candidate"])]
-    report = dict(binaries=hashes, affinity=affinity, order=order, runs=runs, summary=summaries,
+    report = dict(binaries=hashes, affinity=affinity, order=order, rounds=rounds, runs=runs, summary=summaries,
                   candidate_over_baseline=ratios, pair_ratios=pairs,
                   publication_timings={name: publication_timings(group) for name, group in runs.items()})
     (output / "paired.json").write_text(json.dumps(report, indent=2))
@@ -406,13 +407,17 @@ def main():
                         help="mixed only: run five rounds with inherited CPU affinity and priority")
     counts = parser.add_mutually_exclusive_group()
     counts.add_argument("--commits", type=int, help="total commits split across 2, 8 and 16 vCPUs")
-    counts.add_argument("--rounds", type=int, help="checkpoint commits per guest CPU count (20 by default)")
+    counts.add_argument("--rounds", type=int, help="commits per guest CPU count or samples per paired process")
     args = parser.parse_args()
     if (args.suite == "paired") != (args.baseline is not None):
         parser.error("paired requires --baseline and other suites forbid it")
     if args.unrestricted and args.suite != "mixed":
         parser.error("--unrestricted requires mixed")
-    if args.rounds is not None or args.commits is not None:
+    if args.suite == "paired":
+        if args.commits is not None or args.rounds not in (None, 60, 100):
+            parser.error("paired accepts only --rounds 60 or 100")
+        args.rounds = args.rounds or 60
+    elif args.rounds is not None or args.commits is not None:
         if args.suite != "checkpoints":
             parser.error("commit counts apply only to checkpoints")
         try:
@@ -442,7 +447,7 @@ def main():
     elif args.suite == "paired":
         baseline = args.baseline.resolve()
         require_native(baseline, args.expect_arch)
-        paired_performance(binary, baseline, kernel, args.output)
+        paired_performance(binary, baseline, kernel, args.output, args.rounds)
     elif args.suite == "ninep":
         ninep(binary, kernel, args.output)
     elif args.suite == "performance":

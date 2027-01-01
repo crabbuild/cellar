@@ -366,8 +366,7 @@ done
 ```
 
 Repeat cycles with `CELLULE_UNKERNEL_SOAK_SECONDS`, `CELLULE_UNKERNEL_GOVERNOR=1` and `CELLULE_UNKERNEL_TEMPLATES=1`.
-The probe checks resource release each cycle and reports first, last, maximum and per-minute settled RSS.
-On Linux glibc it trims once after timing and records `rss_after_trim` while resident. Other platforms report null.
+The probe checks resource release each cycle and reports first, last, maximum and per-minute settled RSS. On Linux glibc it trims once after timing and records `rss_after_trim` while resident. Other platforms report null.
 
 [Native qualification](../../tools/qualification/unkernel/native.py) uses Docker to package an ARM64 guest on each native host.
 OCI guests default to 60 seconds. `CELLULE_UNKERNEL_OCI_SECONDS` accepts 1–120. Handlers get ten extra seconds.
@@ -377,6 +376,7 @@ Controlled `mixed` lowers npm priority on one CPU. `--unrestricted` preserves sc
 | --- | --- | --- |
 | `linux-managed-load` | 3 minutes | Two cells sharing a sandbox name, stale epochs, failed-command rollback and resource reclamation |
 | `linux-soak` | 15 minutes | Worker retirement, cache reuse and repeated guest lifecycles |
+| `linux-jit-paired` | Workload dependent | Four same-host pairs at 60 and 100 rounds with fresh caches. Compare file p95, total JIT time, sustained shell calls per second and durable restore. |
 | `linux-native` | 15 minutes | ARM64 and x86-64 hosts, [applications](../../tools/qualification/unkernel/applications.py), 20 commits per topology, concurrent npm builds, cold staging, SMP KWSNAP1 and a 64 MiB RSS growth budget |
 | `linux-native-10k` | Workload dependent | 10,000 isolated commits per host plus 350 commits in five `mixed --unrestricted` rounds at 8 and 16 vCPUs with inherited scheduling |
 | `linux-native-extended` | 1 hour | `linux-native-10k` with paired CPU, JIT and restore measurements, wire and guest 9P benchmarks, a resident soak and an ARM64 KVM probe |
