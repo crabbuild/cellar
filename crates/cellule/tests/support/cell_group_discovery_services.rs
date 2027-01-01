@@ -405,7 +405,9 @@ impl Prepared {
         Fut: Future<Output = Result<Vec<Peer>>>,
     {
         if !self.batch {
-            return self.exercise_owners(monitors, exercise, None).await;
+            // Like the batched path, keep the registration and repair future
+            // out of the caller's frame while the RF3 scenario is polled.
+            return Box::pin(self.exercise_owners(monitors, exercise, None)).await;
         }
         use super::super::{FleetHeartbeatCredentials, FleetHeartbeatRoute};
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
@@ -549,7 +551,7 @@ impl Prepared {
         let journals = tempfile::tempdir()?;
         let mut tasks = Vec::with_capacity(total);
         let start = mono_ms();
-        let outcome = async {
+        let outcome = Box::pin(async {
             let mut expected = Vec::with_capacity(total);
             let mut join_ms = Vec::new();
             let mut pending = pending.into_iter();
@@ -794,8 +796,7 @@ impl Prepared {
             let after = if full.is_some() {
                 exercise(monitors, expected, workload).await?
             } else {
-                applications[0]
-                    .during(expected[0], exercise(monitors, expected, workload))
+                Box::pin(applications[0].during(expected[0], exercise(monitors, expected, workload)))
                     .await?
             };
             ensure!(after.len() == total);
@@ -826,7 +827,7 @@ impl Prepared {
                 registered.len()
             );
             Ok::<_, anyhow::Error>(())
-        }
+        })
         .await;
         // Shut down externally managed listeners together. Serialize actual
         // withdrawals on the shared head and join every task even on error.
