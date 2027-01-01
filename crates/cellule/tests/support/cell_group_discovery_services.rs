@@ -1129,7 +1129,17 @@ impl AssignmentLoad {
         let initial = previous.iter().sum::<u64>();
         eprintln!("verified pre-load convergence with {initial} automatic renewals");
         if self.batch && self.shared && overload::enabled()? {
-            let evidence = Box::pin(self.sustain_overload(mode, &barrier)).await?;
+            let check = || {
+                for (index, monitor) in monitors.iter().enumerate() {
+                    ensure!(
+                        monitor.loopback_load_ready(revision, fallback),
+                        "assignment owner {index} lost {mode} readiness at revision {revision}, renewals={:?}",
+                        monitor.loopback_renewals()
+                    );
+                }
+                Ok(())
+            };
+            let evidence = Box::pin(self.sustain_overload(mode, check)).await?;
             barrier()?;
             ensure!(
                 monitors
@@ -1272,7 +1282,7 @@ impl AssignmentLoad {
             "callers": 100, "verified": samples.len(), "elapsed_ms": elapsed, "p99_ms": total,
             "phase_p99_ms": phase_p99_ms,
             "client_reads": client_reads, "availability_gets": a.gets-b.gets,
-            "availability_heads": a.heads-b.heads,
+            "availability_heads": a.heads-b.heads, "historical_heads": a.historical_heads-b.historical_heads,
             "availability_puts": a.puts-b.puts, "historical_gets": a.historical_gets-b.historical_gets,
             "availability_read_bytes": a.read_bytes-b.read_bytes, "availability_write_bytes": a.attempted_write_bytes-b.attempted_write_bytes,
             "conflicts": a.conflicts-b.conflicts, "cancelled": a.cancelled-b.cancelled,

@@ -291,6 +291,30 @@ impl Monitor {
         (state.source.as_ref().unwrap().local, state.observed.clone())
     }
 
+    // Sample all owners inside the overload schedule without constructing
+    // and walking every diagnostic roster. Keep the public page checks at
+    // both boundaries. A suspended monitor must have no queued suspect,
+    // including a suspect that would have been discarded by next_probe.
+    #[cfg(test)]
+    pub(super) fn loopback_load_ready(&self, revision: u64, suspended: bool) -> bool {
+        let state = self.0.lock();
+        let Some(trust) = state.source.as_ref().and_then(Source::fresh) else {
+            return false;
+        };
+        if trust.1.revision() < revision {
+            return false;
+        }
+        if suspended {
+            state.mode == RaftDiscoveryMode::TargetedOnly
+                && state.phase == "suspended"
+                && state.observed.is_empty()
+                && state.suspects.is_empty()
+                && state.last.is_none()
+        } else {
+            state.mode == RaftDiscoveryMode::Active && state.phase == "active"
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn loopback_current(&self, revision: u64) -> bool {
         let state = self.0.lock();

@@ -193,6 +193,8 @@ pub(super) struct Receipt {
 #[derive(Clone, Copy)]
 pub(super) enum ReadPurpose {
     Observe,
+    // Already grouped at one application instance. No more collection delays.
+    Grouped,
     Shared(service_observations::Group),
     // Only acknowledged renewals in a configured generation can share
     // pending reads. Check the mutable authority again after the shard GET.
@@ -275,8 +277,9 @@ impl FleetCatalog {
         purpose: ReadPurpose,
     ) -> Result<Option<FleetServiceEndpoint>> {
         match purpose {
-            ReadPurpose::Confirm(Some(_)) => self.heartbeat_endpoint(cut, id).await,
-            ReadPurpose::Shared(_) => cut.with_service_pages(self.endpoint_at(cut, id)).await,
+            ReadPurpose::Confirm(Some(_)) | ReadPurpose::Shared(_) | ReadPurpose::Grouped => {
+                self.heartbeat_endpoint(cut, id).await
+            }
             _ => self.endpoint_at(cut, id).await,
         }
     }
@@ -339,6 +342,15 @@ impl FleetCatalog {
         timeout: Duration,
     ) -> Result<Option<FleetServiceStatus>> {
         self.observe_service(id, timeout, ReadPurpose::Observe)
+            .await
+    }
+
+    pub(crate) async fn grouped_service_status(
+        &self,
+        id: NodeId,
+        timeout: Duration,
+    ) -> Result<Option<FleetServiceStatus>> {
+        self.observe_service(id, timeout, ReadPurpose::Grouped)
             .await
     }
 

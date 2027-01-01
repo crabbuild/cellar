@@ -80,6 +80,9 @@ LIBRARY = (
     "raft::discovery::service_owner_tests::heartbeat_operator_rejects_stale_and_reused_standbys",
     "raft::fleet_catalog::service_batches::tests::decoded_shards_require_identical_bytes_policy_and_catalog",
     "raft::fleet_catalog::service_batches::tests::only_exact_version_metadata_can_reuse_a_batch_body",
+    "raft::fleet_catalog::service_batches::tests::original_proofs_are_scoped_to_one_read_and_version",
+    "raft::fleet_catalog::service_batches::tests::only_the_exact_head_can_reuse_verified_publications",
+    "bucket::traffic::meters_distinguish_contention_from_failure_and_cancellation",
     "raft::fleet_catalog::service_batches::tests::completed_or_abandoned_turn_cannot_flush_the_next_cohort",
     "raft::fleet_catalog::service_batches::tests::writer_timeout_is_retryable_only_for_valid_heartbeat_windows",
     "raft::fleet_catalog::service_batches::tests::duplicate_submissions_reconcile_without_admitting_two_rows",
@@ -304,12 +307,17 @@ def heartbeat_environment(root):
     return env, record["context"]
 
 
+ORIGIN_PROOF = "raft::discovery::quorum_tests::rustfs_carried_heartbeat_rechecks_original_version"
+
+
 def run_hybrid(selected, backend, *, overload=False):
+    # Always exercise a carried row, even when all 32 shards renew in lockstep.
+    cases = (ORIGIN_PROOF, *selected) if selected == LOAD else selected
     # Keep libtest output separate from traffic counters. The Rust fixture
     # requires explicit loopback credentials and never falls back to memory.
     argv = ["cargo", "test", "--locked", "-p", "cellule", "--lib", "--",
             "--exact", "--test-threads=1", "--color=never", "--format=pretty",
-            "--ignored", "--nocapture", *selected]
+            "--ignored", "--nocapture", *cases]
     env, context = heartbeat_environment(backend.resolve()) if backend else (None, None)
     if backend is None and selected in (LOAD, CHURN):
         key = "CELLULE_CELL_GROUPS_RUSTFS_PREFIX"
@@ -333,7 +341,7 @@ def run_hybrid(selected, backend, *, overload=False):
     print(result.stdout)
     print("trial clocks", json.dumps(dict(offset_bound_ns=bound, clocks=clocks)), file=sys.stderr)
     result.check_returncode()
-    verify(result.stdout, selected)
+    verify(result.stdout, cases)
     if context:
         check_store_clock(context)
     trial_clock.verify(*clocks, offset_ns=bound)
@@ -372,7 +380,7 @@ def compare_load(output, prices=None):
         fields = ("owners", "callers", "verified", "elapsed_ms", "p99_ms", "client_reads",
                   "resolve_reads", "confirm_reads", "admit_reads", "managed_trust_reads",
                   "heartbeat_reads", "movement_reads",
-                  "availability_gets", "availability_puts", "historical_gets", "availability_heads",
+                  "availability_gets", "availability_puts", "historical_gets", "availability_heads", "historical_heads",
                   "availability_lists", "conditional_puts", "other_format_puts",
                   "availability_read_bytes", "availability_write_bytes", "authority_gets",
                   "authority_puts", "authority_heads", "automatic_renewals", "renewal_reads",
@@ -391,15 +399,19 @@ def compare_load(output, prices=None):
         client = row["resolve_reads"] + row["confirm_reads"]
         row["application_reads"] = client + row["admit_reads"]
         # The application breakdown overlaps the object families. Never add
-        # it to the availability request count. Historical GETs are a subset.
+        # it to the availability request count. Historical GETs and HEADs are subsets.
         row["availability_reads"] = row["availability_gets"] + row["availability_heads"]
+        row["historical_reads"] = row["historical_gets"] + row["historical_heads"]
         if (row["owners"] != 996 or row["callers"] != 100 or row["verified"] != 10_000
                 or min(row["resolve_reads"], row["confirm_reads"], row["admit_reads"],
                        row["managed_trust_reads"], row["heartbeat_reads"]) == 0
                 or row["client_reads"] > client
                 or not 10_000 <= row["elapsed_ms"] <= 10_250 or row["p99_ms"] >= 250
                 or row["client_reads"] == 0 or row["availability_puts"] == 0
-                or (row["batch"] and row["availability_heads"] == 0)
+                or (row["batch"] and row["availability_heads"] <= row["historical_heads"])
+                or row["historical_heads"] > row["availability_heads"]
+                or (row["historical_heads"] and not (row["batch"] and row["shared"]))
+                or (row["historical_reads"] and not row["batch"])
                 or row["availability_gets"] < max(row["availability_puts"], row["historical_gets"])
                 or row["conditional_puts"] != row["availability_puts"] or row["other_format_puts"]
                 or row["automatic_renewals"] or row["renewal_puts"]
@@ -539,13 +551,16 @@ def verify_overload(line):
     trial = json.loads(line.removeprefix("verified assignment overload "))
     fields = ("bursts", "hot_verified", "uniform_verified", "overloaded", "elapsed_ms",
               "burst_p99_ms", "burst_max_ms", "availability_gets", "availability_heads",
-              "read_bytes", "puts", "authority_puts")
+              "read_bytes", "puts", "authority_puts", "historical_gets", "historical_heads", "check_max_ms")
     if (not isinstance(trial, dict) or trial.get("mode") not in ("active", "targeted")
             or any(type(trial.get(key)) is not int for key in fields)
             or trial["bursts"] != 600 or trial["hot_verified"] != 19_200
             or trial["uniform_verified"] != 38_400 or trial["overloaded"] != 19_200
             or not 60_000 <= trial["elapsed_ms"] <= 62_000
             or not 0 < trial["burst_p99_ms"] <= trial["burst_max_ms"] < 2_000
+            or not 0 <= trial["historical_heads"] < trial["availability_heads"]
+            or not 0 <= trial["historical_gets"] <= trial["availability_gets"]
+            or not 0 <= trial["check_max_ms"] <= trial["elapsed_ms"]
             or not trial["availability_gets"] >= trial["puts"] > 0
             or min(trial["availability_heads"], trial["read_bytes"]) <= 0
             or trial["authority_puts"]):

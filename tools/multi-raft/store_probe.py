@@ -109,8 +109,13 @@ def probe(endpoint, bucket, access, secret, *, versioned=False):
             raise RuntimeError("S3 probe requires HEAD and GET to identify the same current version")
         query = "versionId=" + urllib.parse.quote(before, safe="")
         historical = expect("read-original", 200, request("GET", path, query=query), b"first")
-        if historical.get("x-amz-version-id") != before or historical.get("ETag") != first:
+        if (historical.get("x-amz-version-id") != before or historical.get("ETag") != first
+                or historical.get("Content-Length") != "5" or not historical.get("Last-Modified")):
             raise RuntimeError("S3 probe returned the wrong historical version")
+        proof = expect("head-original", 200, request("HEAD", path, query=query), b"")
+        if any(proof.get(k) != historical.get(k) for k in
+               ("x-amz-version-id", "ETag", "Last-Modified", "Content-Length")):
+            raise RuntimeError("S3 probe requires HEAD and GET to identify the same historical version")
     return observations
 
 

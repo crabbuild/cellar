@@ -231,6 +231,32 @@ fn rustfs_all_paths_thousand() -> Result<()> {
     )
 }
 
+#[tokio::test]
+#[ignore = "requires a private versioned loopback RustFS bucket"]
+async fn rustfs_carried_heartbeat_rechecks_original_version() -> Result<()> {
+    let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let store = rustfs::store("carried-heartbeat", false)?;
+    let bucket = Bucket::from_clients(
+        store.clone(),
+        store,
+        Arc::new(super::tests::NoListing),
+        StorageBackend::S3,
+        "discovery".into(),
+        "".into(),
+    )?;
+    let catalog = crate::raft::fleet_catalog::FleetCatalog::new(
+        &domain,
+        bucket,
+        ClusterId::new([1; 16])?,
+        IncarnationId::new([2; 16])?,
+        "proof/fleet/",
+    )?;
+    catalog.initialize(TIMEOUT).await?;
+    let proof = domain.run(catalog.test_carried_heartbeat()).await?;
+    domain.shutdown().await;
+    proof
+}
+
 #[test]
 #[ignore = "requires a private versioned loopback RustFS bucket"]
 fn rustfs_hybrid_smoke() -> Result<()> {

@@ -280,12 +280,13 @@ pub(super) struct HeartbeatIo {
     pub(super) individual: super::service_availability::WriteSlots,
     pub(super) before: service_observations::Queue<(Head, String)>,
     pub(super) after: service_observations::Queue<(Head, String)>,
-    shards: [service_observations::Queue<Option<Committed>>; SHARDS],
+    shards: [service_observations::Queue<Option<Arc<ShardRead>>>; SHARDS],
     confirmations: [service_observations::Queue<Option<Committed>>; SHARDS],
     latest: [Decoded; SHARDS],
     history: [Decoded; SHARDS],
     // One validated GET per shard. These entries have no freshness of their own.
     observations: [parking_lot::Mutex<Option<Observed>>; SHARDS],
+    originals: [parking_lot::Mutex<Option<Observed>>; SHARDS],
 }
 
 impl Default for HeartbeatIo {
@@ -300,7 +301,9 @@ impl Default for HeartbeatIo {
             projections: Default::default(),
             pages: Default::default(),
             individual: Default::default(),
-            before: service_observations::Queue::collecting(1),
+            // The instance already collected for a millisecond. Yield once
+            // at each authority cut, without stacking another timer.
+            before: Default::default(),
             after: Default::default(),
             shards: std::array::from_fn(|_| service_observations::Queue::collecting(1)),
             // Reply delivery and separate authority checks spread a writer's
@@ -310,6 +313,7 @@ impl Default for HeartbeatIo {
             latest: std::array::from_fn(|_| Default::default()),
             history: std::array::from_fn(|_| Default::default()),
             observations: std::array::from_fn(|_| Default::default()),
+            originals: std::array::from_fn(|_| Default::default()),
         }
     }
 }
@@ -343,8 +347,46 @@ impl HeartbeatIo {
     }
 }
 
-/// A current-version GET can supply bytes for an independently issued HEAD.
+// Only callers sealed together before the current shard I/O can reach this
+// map. Keys come from validated rows, so there are at most ROWS per read.
+// A new current read always creates a new scope, even at the same revision.
+type OriginCell =
+    tokio::sync::OnceCell<std::result::Result<Option<Committed>, Arc<FleetCatalogError>>>;
+
+#[derive(Default)]
+struct Origins(parking_lot::Mutex<BTreeMap<String, Arc<OriginCell>>>);
+
+impl Origins {
+    async fn get(
+        &self,
+        version: &str,
+        load: impl std::future::Future<Output = Result<Option<Committed>>>,
+    ) -> Result<Option<Committed>> {
+        let cell = self.0.lock().entry(version.to_owned()).or_default().clone();
+        cell.get_or_init(|| async { load.await.map_err(Arc::new) })
+            .await
+            .clone()
+            .map_err(service_observations::failure)
+    }
+}
+
+struct ShardRead {
+    current: Committed,
+    origins: Origins,
+}
+
+impl ShardRead {
+    fn new(current: Committed) -> Arc<Self> {
+        Arc::new(Self {
+            current,
+            origins: Origins::default(),
+        })
+    }
+}
+
+/// A versioned GET can supply bytes for an independently issued HEAD.
 /// No signed row, authority decision or expiry is shared across checks.
+#[derive(Clone)]
 struct Observed {
     size: u64,
     value: Committed,
@@ -802,8 +844,14 @@ impl FleetCatalog {
             version,
             modified,
         };
-        if !historical && value.token.len() <= 1024 {
-            let slot = &self.inner.heartbeat_io.observations[usize::from(grant.shard)];
+        if value.token.len() <= 1024 {
+            let io = &self.inner.heartbeat_io;
+            let slots = if historical {
+                &io.originals
+            } else {
+                &io.observations
+            };
+            let slot = &slots[usize::from(grant.shard)];
             *slot.lock() = Some(Observed {
                 size,
                 value: value.clone(),
@@ -812,49 +860,55 @@ impl FleetCatalog {
         Ok(Some(value))
     }
 
-    // Status reads only. Confirmation, takeover, historical origins and
-    // writer CAS always perform their original full versioned GETs.
-    async fn observe_batch(&self, grant: Grant) -> Result<Option<Committed>> {
+    // Only shared status checks use versioned HEAD for historical rows.
+    // Writer, takeover, direct history and publisher proofs still use GET.
+    async fn observe_batch(
+        &self,
+        grant: Grant,
+        version: Option<&str>,
+    ) -> Result<Option<Committed>> {
         let catalog = self.catalog_id()?;
-        let slot = self
-            .inner
-            .heartbeat_io
-            .observations
+        let io = &self.inner.heartbeat_io;
+        let slots = if version.is_some() {
+            &io.originals
+        } else {
+            &io.observations
+        };
+        let slot = slots
             .get(usize::from(grant.shard))
             .ok_or(FleetCatalogError::Conflict)?;
-        let warm = slot
+        // Pin the candidate across I/O. An unrelated read can replace the
+        // slot while HEAD is pending, but cannot change these proof bytes.
+        let candidate = slot
             .lock()
             .as_ref()
-            .is_some_and(|entry| entry.matches_key(catalog, grant));
-        if warm {
+            .filter(|entry| {
+                entry.matches_key(catalog, grant)
+                    && version.is_none_or(|v| v == entry.value.version)
+            })
+            .cloned();
+        if let Some(entry) = candidate {
             let Some(head) = self
                 .inner
                 .bucket
-                .head_revision(&self.batch_key(grant))
+                .head_version(&self.batch_key(grant), version)
                 .await
                 .map_err(FleetCatalogError::Storage)?
             else {
                 return Ok(None);
             };
-            // A concurrent reader may have replaced the slot. Match the key
-            // again under the lock. A miss takes all proof fields from GET.
-            if let Some(entry) = slot
-                .lock()
-                .as_ref()
-                .filter(|e| e.matches_key(catalog, grant))
-            {
-                if let Some(value) = entry.revalidate(&head)? {
-                    return Ok(Some(value));
-                }
+            if let Some(value) = entry.revalidate(&head)? {
+                return Ok(Some(value));
             }
         }
-        self.read_batch(grant, None).await
+        self.read_batch(grant, version).await
     }
 
     async fn receipt(
         &self,
         current: &Committed,
         origin: &mut Option<Committed>,
+        shared: Option<&Origins>,
         endpoint: &FleetServiceEndpoint,
         grant: Grant,
     ) -> Result<Option<Receipt>> {
@@ -877,7 +931,14 @@ impl FleetCatalog {
                     || previous.batch.shard != grant.shard
                     || previous.batch.policy != grant.policy
             }) {
-                *origin = self.read_batch(grant, Some(version)).await?;
+                *origin = match shared {
+                    Some(scope) => {
+                        scope
+                            .get(version, self.observe_batch(grant, Some(version)))
+                            .await?
+                    }
+                    None => self.read_batch(grant, Some(version)).await?,
+                };
             }
             let original = origin.as_ref().ok_or_else(missing)?;
             let proof = original.batch.row(endpoint.node).ok_or_else(missing)?;
@@ -933,21 +994,48 @@ impl FleetCatalog {
     ) -> Result<Option<Receipt>> {
         use service_availability::ReadPurpose;
         let current = match purpose {
-            ReadPurpose::Observe => self.observe_batch(grant).await?,
+            ReadPurpose::Observe => self.observe_batch(grant, None).await?,
+            ReadPurpose::Grouped => {
+                let Some(current) = self.observe_batch(grant, None).await? else {
+                    return Ok(None);
+                };
+                return self
+                    .receipt(
+                        &current,
+                        &mut None,
+                        Some(&Origins::default()),
+                        endpoint,
+                        grant,
+                    )
+                    .await;
+            }
             ReadPurpose::Shared(group) => {
                 // The observation covers the whole shard. A publisher's
                 // grant, signature and original receipt are checked below.
                 let reader = self.clone();
-                self.inner
+                let Some(read) = self
+                    .inner
                     .heartbeat_io
                     .shards
                     .get(usize::from(grant.shard))
                     .ok_or(FleetCatalogError::Conflict)?
                     .enqueue(&self.inner.domain, group, Some(grant.policy), async move {
-                        reader.observe_batch(grant).await
+                        Ok(reader.observe_batch(grant, None).await?.map(ShardRead::new))
                     })?
                     .await
                     .map_err(service_observations::failure)?
+                else {
+                    return Ok(None);
+                };
+                return self
+                    .receipt(
+                        &read.current,
+                        &mut None,
+                        Some(&read.origins),
+                        endpoint,
+                        grant,
+                    )
+                    .await;
             }
             ReadPurpose::Confirm(None) => self.read_batch(grant, None).await?,
             ReadPurpose::Confirm(Some(generation)) => {
@@ -974,7 +1062,8 @@ impl FleetCatalog {
         let Some(current) = current else {
             return Ok(None);
         };
-        self.receipt(&current, &mut None, endpoint, grant).await
+        self.receipt(&current, &mut None, None, endpoint, grant)
+            .await
     }
 
     pub(super) async fn submit_heartbeat(
@@ -1235,7 +1324,7 @@ impl FleetCatalog {
         pending.pulse.verify(&endpoint, pending.grant)?;
         let previous = match current {
             Some(batch) => {
-                self.receipt(batch, origin, &endpoint, pending.grant)
+                self.receipt(batch, origin, None, &endpoint, pending.grant)
                     .await?
             }
             None => None,
@@ -1392,7 +1481,7 @@ impl FleetCatalog {
         for (p, endpoint) in self.pulse_endpoints(&confirmed, admitted).await {
             let result = async {
                 let endpoint = endpoint?;
-                self.receipt(&committed, &mut None, &endpoint, p.grant)
+                self.receipt(&committed, &mut None, None, &endpoint, p.grant)
                     .await?
                     .ok_or(FleetCatalogError::Conflict)
             }

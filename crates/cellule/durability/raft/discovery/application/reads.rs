@@ -103,10 +103,9 @@ impl Reads {
                 .purpose()
                 .during(async {
                     // A hot endpoint already has a cohort. Issue its fresh
-                    // check now, leaving cross-instance collection windows
-                    // for singleton reads spread over many endpoints.
+                    // check now. Only singletons collect across endpoints.
                     if grouped {
-                        reader.service_status(node, LIMIT).await
+                        reader.grouped_service_status(node, LIMIT).await
                     } else {
                         reader
                             .shared_service_status(node, LIMIT, phase.purpose(), generation)

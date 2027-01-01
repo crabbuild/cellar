@@ -1322,15 +1322,51 @@ impl Bucket {
 
     /// Size and CAS token, or `None` when the key does not exist.
     pub async fn head(&self, key: &str) -> anyhow::Result<Option<(u64, String)>> {
-        Ok(self.head_revision(key).await?.map(|h| (h.size, h.token)))
+        Ok(self
+            .object_head(key, None)
+            .await?
+            .map(|h| (h.size, h.token)))
     }
 
-    pub(crate) async fn head_revision(&self, key: &str) -> anyhow::Result<Option<RevisionHead>> {
-        let mut attempt = Attempt::new(self.traffic.as_deref(), key, Operation::Head);
+    /// PrefixStore::head drops the version ID. Use get_opts with head=true
+    /// for both current and historical heartbeat metadata, even with a prefix.
+    pub(crate) async fn head_version(
+        &self,
+        key: &str,
+        version: Option<&str>,
+    ) -> anyhow::Result<Option<RevisionHead>> {
+        let options = GetOptions {
+            head: true,
+            version: version.map(str::to_owned),
+            ..Default::default()
+        };
+        self.object_head(key, Some(options)).await
+    }
+
+    async fn object_head(
+        &self,
+        key: &str,
+        options: Option<GetOptions>,
+    ) -> anyhow::Result<Option<RevisionHead>> {
+        let version = options.as_ref().and_then(|opts| opts.version.clone());
+        let mut attempt = Attempt::new(
+            self.traffic.as_deref(),
+            key,
+            Operation::Head(version.is_some()),
+        );
         let result = async {
             let key = self.key(key);
-            match self.store.head(&Path::from(key.as_str())).await {
+            let path = Path::from(key.as_str());
+            let response = match options {
+                Some(opts) => self.store.get_opts(&path, opts).await.map(|r| r.meta),
+                None => self.store.head(&path).await,
+            };
+            match response {
                 Ok(meta) => {
+                    anyhow::ensure!(
+                        version.is_none() || meta.version == version,
+                        "wrong object version"
+                    );
                     let token = self
                         .backend
                         .token(meta.e_tag, meta.version.clone())

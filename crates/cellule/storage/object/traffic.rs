@@ -12,6 +12,8 @@ pub struct ObjectTraffic {
     pub gets: u64,
     pub historical_gets: u64,
     pub heads: u64,
+    /// Subset of HEADs that checked one immutable version.
+    pub historical_heads: u64,
     pub lists: u64,
     pub puts: u64,
     pub conditional_puts: u64,
@@ -83,7 +85,7 @@ impl CatalogPurpose {
 
 pub(super) enum Operation {
     Get(bool),
-    Head,
+    Head(bool),
     List,
     Put(usize, bool),
 }
@@ -170,7 +172,10 @@ impl<'a> Attempt<'a> {
                         counter.attempted_write_bytes =
                             counter.attempted_write_bytes.saturating_add(size as u64);
                     }
-                    Operation::Head => counter.heads += 1,
+                    Operation::Head(history) => {
+                        counter.heads += 1;
+                        counter.historical_heads += u64::from(history);
+                    }
                     Operation::List => counter.lists += 1,
                 }
             }
@@ -236,6 +241,13 @@ fn meters_distinguish_contention_from_failure_and_cancellation() {
             Operation::Get(true),
         );
         history.read(99);
+        for historical in [true, false] {
+            submit(
+                "root/fleet/availability-batches/shard",
+                Operation::Head(historical),
+            )
+            .finish(&Ok(()));
+        }
         history.finish(&Err::<(), _>(anyhow::anyhow!("truncated")));
         let _cancelled = submit("root/fleet/head", Operation::Get(false));
     }
@@ -251,6 +263,7 @@ fn meters_distinguish_contention_from_failure_and_cancellation() {
     );
     assert_eq!(individual.attempted_write_bytes, 35);
     let batch = totals.batches;
+    assert_eq!((batch.heads, batch.historical_heads), (2, 1));
     assert_eq!(
         (batch.gets, batch.historical_gets, batch.read_bytes),
         (1, 1, 99)

@@ -56,7 +56,7 @@ class DiscoveryScaleTests(unittest.TestCase):
     def test_load_and_recovery_use_the_selected_backend_and_recheck_its_clock(self):
         root = Path("private")
         env = {"CELLULE_CELL_GROUPS_RUSTFS_BUCKET": "isolated"}
-        for flag, cases in (("--hybrid-load", scale.LOAD), ("--hybrid-recovery", scale.RECOVERY),
+        for flag, cases in (("--hybrid-load", (scale.ORIGIN_PROOF, *scale.LOAD)), ("--hybrid-recovery", scale.RECOVERY),
                             ("--hybrid-churn", scale.CHURN)):
             with self.subTest(flag=flag), patch("sys.argv", ["test", flag, "--backend", str(root)]), \
                     patch("discovery_scale.heartbeat_environment", return_value=(env, "vm")) as setup, \
@@ -249,23 +249,28 @@ class DiscoveryScaleTests(unittest.TestCase):
             response.read.return_value = body
             return response
 
-        for version, body, change in [
-            ("v+/1", b"first", {}), ("v2", b"first", {}), ("v+/1", b"second", {}),
-            ("v+/1", b"first", {"version": "v+/1"}), ("v+/1", b"first", {"etag": "a"}),
-            ("v+/1", b"first", {"modified": "later"}), ("v+/1", b"first", {"length": "5"}),
+        for version, body, change, origin in [
+            ("v+/1", b"first", {}, {}), ("v2", b"first", {}, {}), ("v+/1", b"second", {}, {}),
+            *(("v+/1", b"first", delta, {}) for delta in (
+                {"version": "v+/1"}, {"etag": "a"}, {"modified": "later"}, {"length": "5"})),
+            *(("v+/1", b"first", {}, delta) for delta in (
+                {"version": "v2"}, {"etag": "b"}, {"modified": "later"}, {"length": "6"}, {"status": 404})),
         ]:
-            valid = not change and version == "v+/1" and body == b"first"
+            valid = not change and not origin and version == "v+/1" and body == b"first"
             replies = [reply(), reply(), reply(etag="a", version="v+/1"), reply(body=b"first"),
                        reply(412), reply(etag="b", version="v2"), reply(412),
                        reply(body=b"second", etag="b", version="v2"),
                        reply(**{**dict(etag="b", version="v2"), **change}),
-                       reply(body=body, etag="a", version=version)]
-            with self.subTest(version=version, body=body, head=change), \
+                       reply(body=body, etag="a", version=version, length="5"),
+                       reply(**{**dict(etag="a", version="v+/1", length="5"), **origin})]
+            with self.subTest(version=version, body=body, head=change, origin=origin), \
                     patch("urllib.request.urlopen", side_effect=replies) as request, \
                     contextlib.nullcontext() if valid else self.assertRaises(RuntimeError):
                 store_probe.probe("http://127.0.0.1:9000", "bucket", "access", "secret", versioned=True)
-                self.assertEqual(request.call_args_list[-2].args[0].method, "HEAD")
-                self.assertTrue(request.call_args.args[0].full_url.endswith("?versionId=v%2B%2F1"))
+                self.assertEqual(request.call_args_list[-3].args[0].method, "HEAD")
+                for call, method in zip(request.call_args_list[-2:], ("GET", "HEAD")):
+                    self.assertEqual(call.args[0].method, method)
+                    self.assertTrue(call.args[0].full_url.endswith("?versionId=v%2B%2F1"))
 
     def test_hybrid_requires_both_profiles_and_normalizes_by_duration(self):
         sample = "verified heartbeat sample owners=996 batch={} elapsed_ms={} puts={} gets=3000 historical_gets=0"
@@ -308,7 +313,8 @@ class DiscoveryScaleTests(unittest.TestCase):
                         admit_reads=250 if shared else 500, managed_trust_reads=300, heartbeat_reads=42,
                         movement_reads=0, authority_heads=0, automatic_renewals=0, renewal_reads=0, renewal_puts=0,
                         client_reads=500 if shared else 1000, availability_gets=5000 if batch and not shared else 3000,
-                        availability_puts=200 if batch else 2000, historical_gets=20,
+                        availability_puts=200 if batch else 2000, historical_gets=20 if batch else 0,
+                        historical_heads=10 if batch and shared else 0,
                         conditional_puts=200 if batch else 2000, other_format_puts=0,
                         availability_heads=1000 if batch else 0, availability_lists=0,
                         availability_read_bytes=(2 if batch and not shared else 1) * 1024**3, availability_write_bytes=23,
@@ -325,6 +331,7 @@ class DiscoveryScaleTests(unittest.TestCase):
         self.assertEqual(sum(case.endswith("_targeted") for case in scale.LOAD), 4)
         self.assertEqual(result[0]["availability_reads"], 3000)
         self.assertEqual(result[-1]["availability_reads"], 4000)
+        self.assertEqual(result[-1]["historical_reads"], 30)
         self.assertEqual(result[0]["estimated_availability_cost"], 10.0)
         self.assertEqual(result[-1]["estimated_availability_cost"], 7.4)
         for field, value in (("availability_heads", 3000), ("availability_read_bytes", 0),
@@ -343,6 +350,7 @@ class DiscoveryScaleTests(unittest.TestCase):
                              ("authority_puts", 1), ("automatic_renewals", 1), ("renewal_puts", 1),
                              ("renewal_reads", -1), ("authority_heads", True),
                              ("availability_heads", 0), ("client_reads", 501), ("batch", 1),
+                             ("historical_heads", 1000), ("historical_gets", 3001),
                              ("conditional_puts", 199), ("other_format_puts", 1),
                              ("admit_reads", 251), ("confirm_reads", 0), ("managed_trust_reads", 0),
                              ("availability_lists", 1), ("mode", "active"), ("mode", "observe_only")]:
@@ -386,6 +394,7 @@ class DiscoveryScaleTests(unittest.TestCase):
                             mode=mode, bursts=600, hot_verified=19_200, uniform_verified=38_400,
                             overloaded=19_200, elapsed_ms=60_002, burst_p99_ms=61, burst_max_ms=150,
                             availability_gets=720, availability_heads=100_000, read_bytes=12_000_000,
+                            historical_gets=5, historical_heads=33, check_max_ms=2,
                             puts=380, authority_puts=0))
                     for target in ("hot", "uniform"):
                         row = dict(batch=batch, shared=shared, mode=mode, target=target)
@@ -410,6 +419,7 @@ class DiscoveryScaleTests(unittest.TestCase):
                     scale.verify_recovery(output.replace(proof, replacement, 1), load=True, overload=True)
         for key, value in (("authority_puts", 1), ("overloaded", 19_199), ("uniform_verified", 0),
                            ("hot_verified", True), ("bursts", 599), ("burst_max_ms", 2000),
+                           ("historical_gets", 721), ("historical_heads", 100_000), ("check_max_ms", -1),
                            ("elapsed_ms", 59_999), ("puts", 0), ("availability_heads", 0)):
             row = json.loads(proofs[0].removeprefix("verified assignment overload "))
             row[key] = value
@@ -447,7 +457,7 @@ class DiscoveryScaleTests(unittest.TestCase):
     def test_repeat_load_uses_fresh_explicit_prefixes(self):
         key = "CELLULE_CELL_GROUPS_RUSTFS_PREFIX"
         with patch.dict(os.environ, {key: "private"}), patch("subprocess.run",
-                return_value=subprocess.CompletedProcess([], 0, results(scale.LOAD), "")) as run, \
+                return_value=subprocess.CompletedProcess([], 0, results((scale.ORIGIN_PROOF, *scale.LOAD)), "")) as run, \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             with patch.dict(os.environ, {"CELLULE_TEST_DISCOVERY_OVERLOAD": "1"}):
                 scale.run_hybrid(scale.LOAD, None)

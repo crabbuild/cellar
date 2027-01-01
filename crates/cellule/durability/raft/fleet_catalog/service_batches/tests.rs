@@ -55,16 +55,21 @@ async fn publisher_reads_are_isolated_from_status_and_other_shards() {
             };
             let a = read(&io.confirmations[0], "first");
             let b = read(&io.confirmations[0], "joined");
-            let status = read(&io.shards[0], "status");
+            let status = io.shards[0]
+                .enqueue(&owner, group, Some(NonZeroU64::MIN), async {
+                    Ok(Some(ShardRead::new(Committed {
+                        batch: Arc::new(batch()),
+                        token: "token".into(),
+                        version: "status".into(),
+                        modified: 10_000,
+                    })))
+                })
+                .unwrap();
             let other = read(&io.confirmations[1], "other");
-            for (future, expected) in [
-                (a, "first"),
-                (b, "first"),
-                (status, "status"),
-                (other, "other"),
-            ] {
+            for (future, expected) in [(a, "first"), (b, "first"), (other, "other")] {
                 assert_eq!(future.await.unwrap().unwrap().version, expected);
             }
+            assert_eq!(status.await.unwrap().unwrap().current.version, "status");
             assert_eq!(
                 read(&io.confirmations[0], "new")
                     .await
@@ -549,5 +554,138 @@ fn only_exact_version_metadata_can_reuse_a_batch_body() {
         },
     ] {
         assert!(entry.revalidate(&head).is_err());
+    }
+}
+
+#[tokio::test]
+async fn original_proofs_are_scoped_to_one_read_and_version() {
+    let scope = Origins::default();
+    let load = |version: &'static str| async move {
+        Ok(Some(Committed {
+            batch: Arc::new(batch()),
+            token: "token".into(),
+            version: version.into(),
+            modified: 10_000,
+        }))
+    };
+    {
+        let cancelled = scope.get("first", std::future::pending());
+        tokio::pin!(cancelled);
+        assert!(futures_util::poll!(&mut cancelled).is_pending());
+    }
+    let first = scope.get("first", load("first")).await.unwrap().unwrap();
+    let second = scope
+        .get("first", async { panic!("duplicate I/O") })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(Arc::ptr_eq(&first.batch, &second.batch));
+    assert!(scope
+        .get("missing", async { Ok(None) })
+        .await
+        .unwrap()
+        .is_none());
+    assert!(scope
+        .get("missing", load("missing"))
+        .await
+        .unwrap()
+        .is_none());
+    for _ in 0..2 {
+        assert!(matches!(
+            scope
+                .get("broken", async {
+                    Err(FleetCatalogError::Corrupt("original heartbeat receipt"))
+                })
+                .await,
+            Err(FleetCatalogError::Corrupt("original heartbeat receipt"))
+        ));
+    }
+    assert!(Origins::default()
+        .get("first", async { Ok(None) })
+        .await
+        .unwrap()
+        .is_none());
+}
+
+impl FleetCatalog {
+    // Exercise the production version selector even when the normal
+    // workload happens to renew every row in a single writer turn.
+    pub(crate) async fn test_carried_heartbeat(&self) -> anyhow::Result<()> {
+        let (mut endpoint, signer) = publication();
+        endpoint.catalog = self.catalog_id()?;
+        let grant = endpoint.batch.unwrap();
+        let mut original = batch();
+        original.catalog = endpoint.catalog;
+        original.shard = grant.shard;
+        let pulse = Pulse::signed(
+            Heartbeat {
+                catalog: endpoint.catalog,
+                node: endpoint.node.bytes(),
+                boot: endpoint.boot.bytes(),
+                process: endpoint.process.bytes(),
+                sequence: 1,
+                issued: 10_000,
+                predecessor_expiry: 0,
+            },
+            None,
+            grant,
+            &signer,
+        )?;
+        original.rows.push(Row {
+            pulse,
+            origin: None,
+        });
+        let key = self.batch_key(grant);
+        let put = |batch: &Batch| {
+            self.inner
+                .bucket
+                .put(&key, encode(SHARD, batch, BYTES).unwrap())
+        };
+        put(&original).await?;
+        let first = self.read_batch(grant, None).await?.unwrap();
+        let mut current = original;
+        current.revision += 1;
+        current.rows[0].origin = Some(first.version.clone());
+        put(&current).await?;
+        let group = service_observations::Group {
+            phase: crate::bucket::CatalogPurpose::ClientResolve,
+            generation: 1,
+        };
+        let read = || {
+            self.batch_receipt(
+                &endpoint,
+                grant,
+                service_availability::ReadPurpose::Shared(group),
+            )
+        };
+        let before = self.object_traffic().batches;
+        for _ in 0..2 {
+            let (a, b) = tokio::try_join!(read(), read())?;
+            for result in [a, b] {
+                assert_eq!(result.unwrap().modified, first.modified);
+            }
+        }
+        let after = self.object_traffic().batches;
+        assert_eq!(after.historical_gets - before.historical_gets, 1);
+        assert_eq!(after.historical_heads - before.historical_heads, 1);
+        // A direct check cannot substitute that HEAD for a full proof GET.
+        self.batch_receipt(&endpoint, grant, service_availability::ReadPurpose::Observe)
+            .await?
+            .unwrap();
+        assert_eq!(
+            self.object_traffic().batches.historical_gets,
+            after.historical_gets + 1
+        );
+        // A new origin must prove the very same signed pulse. It cannot
+        // borrow a previously verified version, even for an identical key.
+        let carried = self.read_batch(grant, None).await?.unwrap();
+        current.revision += 1;
+        current.rows[0].origin = Some(carried.version);
+        put(&current).await?;
+        assert!(matches!(
+            read().await,
+            Err(FleetCatalogError::Corrupt("original heartbeat receipt"))
+        ));
+        Ok(())
     }
 }

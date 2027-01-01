@@ -30,6 +30,7 @@ impl AssignmentLoad {
         let before = self.catalog.object_traffic();
         let mut completion = Vec::with_capacity(BURSTS);
         let start = mono_ms();
+        let mut check_max_ms = 0;
         for turn in 0..BURSTS {
             let scheduled = start + turn as u64 * INTERVAL_MS;
             sleep_until(scheduled).await;
@@ -79,7 +80,9 @@ impl AssignmentLoad {
             ensure!(elapsed < 2000, "burst {turn} fell behind by {elapsed} ms");
             completion.push(elapsed);
             if (turn + 1) % 10 == 0 {
+                let started = mono_ms();
                 check().with_context(|| format!("overload burst {turn}"))?;
+                check_max_ms = check_max_ms.max(mono_ms().saturating_sub(started));
             }
         }
         sleep_until(start + BURSTS as u64 * INTERVAL_MS).await;
@@ -104,8 +107,10 @@ impl AssignmentLoad {
             "hot_verified": SLOTS * BURSTS, "overloaded": (HOT - SLOTS) * BURSTS,
             "uniform_verified": UNIFORM * BURSTS,
             "burst_p99_ms": completion[BURSTS * 99 / 100 - 1],
-            "burst_max_ms": completion[BURSTS - 1],
+            "burst_max_ms": completion[BURSTS - 1], "check_max_ms": check_max_ms,
             "availability_gets": a.gets - b.gets, "availability_heads": a.heads - b.heads,
+            "historical_gets": a.historical_gets - b.historical_gets,
+            "historical_heads": a.historical_heads - b.historical_heads,
             "read_bytes": a.read_bytes - b.read_bytes, "puts": puts,
             "authority_puts": after.authority.puts - before.authority.puts,
         }))
