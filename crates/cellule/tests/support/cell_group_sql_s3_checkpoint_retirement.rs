@@ -77,16 +77,18 @@ pub(super) async fn progress(store: Arc<object_store::memory::InMemory>, stop: b
         },
     )
     .await?;
+    let source_name = cell_away_from_apply(cluster.birth.route(), "checkpoint")?;
+    let held_name = cell_away_from_apply(cluster.birth.route(), "held")?;
     let initial = RuntimeCluster::from_cluster(cluster, 256, 256, 1_000_000).await?;
     let (mut fixture, route, source, other) =
-        enroll_sql_cells_with_admission(initial, true, filesystem, true).await?;
+        enroll_named_sql_cells(initial, true, filesystem, true, [&source_name, &held_name]).await?;
     for node in 0..3 {
         // Both cells run on one SQL worker and the group's applies return
         // through the other, so holding the cells' worker leaves apply running.
         let pool = CellGroupSqlPool::start(
             &fixture.cluster.voters[node].log,
             CellSqlLimits {
-                workers: 2,
+                workers: ISOLATED_SQL_WORKERS,
                 queue_per_worker: 1,
                 max_pending_cells: 2,
                 group_pending_cells: 2,
