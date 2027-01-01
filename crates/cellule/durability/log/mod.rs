@@ -8252,7 +8252,9 @@ fn spawn_maintenance(
     if !fleet {
         return;
     }
+    let ordinary = manager.ownership.profile().is_none();
     roots.spawn_owned("node_log_posture_watch", async move {
+        let mut recruitment = ordinary.then(|| startup_retry::Recruitment::new(mono_ms()));
         let mut tick = crate::asyncrt::interval(std::time::Duration::from_millis(POSTURE_TICK_MS));
         tick.set_missed_tick_behavior(crate::asyncrt::MissedTickBehavior::Delay);
         let mut repair_since: Option<u64> = None;
@@ -8290,9 +8292,8 @@ fn spawn_maintenance(
                 // One follower satisfies the serving floor. A later peer
                 // still needs recruitment to reach the requested two-follower
                 // target; otherwise it waits for the 30-second maintenance pass.
-                if watcher.ownership.profile().is_none()
-                    && watcher.ensemble_width() >= watcher.followers.target()
-                {
+                if ordinary && watcher.ensemble_width() >= watcher.followers.target() {
+                    recruitment = None;
                     continue;
                 }
             } else if repair_since.is_none() {
@@ -8315,17 +8316,23 @@ fn spawn_maintenance(
                 last_repair_try
             };
             let now = mono_ms();
-            if now.saturating_sub(last_try) >= repair_interval.as_millis() as u64
+            let early = recruitment.as_mut().is_some_and(|checks| checks.due(now));
+            if early
+                || now.saturating_sub(last_try) >= repair_interval.as_millis() as u64
                 || next_return.is_some_and(|at| at <= now)
             {
                 last_repair_try = now;
                 let epoch_before = crate::ltx_repl::Shipper::epoch(&*watcher);
                 if let Err(error) = watcher.maintain().await {
+                    recruitment = None;
                     warn!(%error, "posture repair failed");
                 }
                 next_return = watcher.health.lock().unwrap().next_return(now);
                 let stepped = crate::ltx_repl::Shipper::epoch(&*watcher) != epoch_before;
-                repair_interval = if watcher.peer_shortfall.load(Ordering::SeqCst) {
+                // A boot probe must not double the wait for a peer still recovering.
+                repair_interval = if early {
+                    REPAIR_RETRY
+                } else if watcher.peer_shortfall.load(Ordering::SeqCst) {
                     // No live peer would improve the ensemble: a lone node,
                     // a two-node fleet, or every other peer rests or is
                     // quarantined. Each pass lists `nodes/` and reads every

@@ -1,10 +1,36 @@
 // Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-//! Wake failed startup recovery when an actual witness lease returns.
+//! Revisit peer leases during startup recovery and follower recruitment.
 use crate::ownership_store::BucketOwnership;
 use cellule_logic::NodeLeaseRecord;
 use futures_util::StreamExt;
 use std::time::Duration;
+
+/// Peers publish leases only after predecessor recovery. The immediate
+/// maintenance pass can miss them. Recheck on the next two posture ticks,
+/// skipping missed deadlines so a stalled read cannot cause a burst.
+pub(super) struct Recruitment {
+    started: u64,
+    checked: u64,
+}
+
+impl Recruitment {
+    pub(super) fn new(started: u64) -> Self {
+        Self {
+            started,
+            checked: 0,
+        }
+    }
+
+    pub(super) fn due(&mut self, now: u64) -> bool {
+        let tick = now.saturating_sub(self.started) / super::POSTURE_TICK_MS;
+        if tick <= self.checked || tick > 2 {
+            return false;
+        }
+        self.checked = tick;
+        true
+    }
+}
 
 /// Anchor early checks to the start of the wait so lease reads do not push
 /// the fourth check past 250 ms. Skip missed checks instead of catching up
@@ -104,6 +130,24 @@ pub(super) async fn wait(error: &anyhow::Error, ownership: &BucketOwnership, bac
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recruitment_skips_the_immediate_tick_and_stops_after_two_probes() {
+        let mut checks = super::Recruitment::new(10_000);
+        let due: Vec<_> = [0, 249, 250, 251, 500, 749, 750, 1_000, 30_000]
+            .into_iter()
+            .filter(|ms| checks.due(10_000 + ms))
+            .collect();
+        assert_eq!(due, [250, 500]);
+    }
+
+    #[test]
+    fn delayed_recruitment_does_not_catch_up() {
+        let mut checks = super::Recruitment::new(0);
+        assert!(checks.due(600));
+        assert!(!checks.due(601));
+        assert!(!checks.due(850));
+    }
+
     #[test]
     fn claim_observation_backs_off_to_four_reads_per_second() {
         let start = 1_000;
