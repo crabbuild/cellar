@@ -14,6 +14,43 @@ fn batch() -> Batch {
 }
 
 #[test]
+fn confirmation_sees_only_provisioned_writers_appended_during_submission() -> anyhow::Result<()> {
+    use crate::raft::discovery::FleetHeartbeatCredentials;
+    use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+
+    let mut params = CertificateParams::new(Vec::<String>::new())?;
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca = CertifiedIssuer::self_signed(params, KeyPair::generate()?)?;
+    let key = KeyPair::generate()?;
+    let cert = CertificateParams::new(vec!["localhost".into()])?.signed_by(&key, &ca)?;
+    let client = FleetHeartbeatCredentials::new(
+        vec![ca.der().clone()],
+        vec![cert.der().clone()],
+        PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+    )?;
+    let candidate = |id: u8, epoch| {
+        FleetHeartbeatRoute::new(
+            ([127, 0, 0, 1], 1000 + u16::from(id)).into(),
+            "localhost".to_owned(),
+            [id; 32],
+            client.clone(),
+        )?
+        .at_epoch(NonZeroU64::new(epoch).unwrap())
+    };
+    let route = parking_lot::RwLock::new(candidate(1, 1)?.with_standby(candidate(2, 2)?)?);
+    let submission = route.read().clone();
+    assert_eq!(confirmation_route(&route, NonZeroU64::new(4)), (2, None));
+    route.write().append(candidate(3, 4)?)?;
+    assert_eq!(submission.candidates().count(), 2);
+    assert_eq!(confirmation_route(&route, NonZeroU64::new(4)), (3, Some(2)));
+    assert_eq!(confirmation_route(&route, NonZeroU64::new(2)), (3, Some(1)));
+    assert_eq!(confirmation_route(&route, NonZeroU64::new(3)), (3, None));
+    assert_eq!(confirmation_route(&route, None), (3, None));
+    Ok(())
+}
+
+#[test]
 fn only_acknowledged_opted_in_renewals_share_confirmation() {
     let mut status = FleetServiceReadStatus {
         generation: 7,

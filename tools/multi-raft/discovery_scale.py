@@ -99,6 +99,7 @@ LIBRARY = (
     "raft::fleet_catalog::service_batches::tests::shard_overflow_and_cancelled_publishers_do_not_abort_renewals",
     "raft::discovery::listener::tests::renewal_backoff_polls_trust_and_rejects_revocation_before_the_next_write",
     "raft::fleet_catalog::service_batches::tests::writer_identity_and_epoch_fence_predecessors",
+    "raft::fleet_catalog::service_batches::tests::confirmation_sees_only_provisioned_writers_appended_during_submission",
     "raft::fleet_catalog::service_batches::tests::only_acknowledged_opted_in_renewals_share_confirmation",
     "raft::fleet_catalog::service_batches::tests::publisher_reads_are_isolated_from_status_and_other_shards",
     "raft::fleet_catalog::service_batches::tests::shard_placement_is_bounded_and_renewals_align",

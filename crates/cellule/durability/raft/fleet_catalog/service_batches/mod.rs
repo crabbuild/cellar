@@ -32,6 +32,24 @@ const SHARD: u8 = 197;
 const REQUEST: u8 = 198;
 const SUBMISSION: u8 = 199;
 
+// A publisher can be waiting on the writer or its read-back when an
+// operator appends a standby. The submission snapshot is then too old to
+// identify the writer of a carried pulse. Only the provisioned append-only
+// chain can supply this index. Never infer a route from the epoch alone.
+fn confirmation_route(
+    route: &parking_lot::RwLock<FleetHeartbeatRoute>,
+    epoch: Option<NonZeroU64>,
+) -> (usize, Option<usize>) {
+    let current = route.read();
+    let count = current.candidates().count();
+    let index = epoch.and_then(|epoch| {
+        current
+            .candidates()
+            .position(|r| r.writer().1 == Some(epoch))
+    });
+    (count, index)
+}
+
 fn confirmation_generation(
     enabled: bool,
     sequence: u64,
@@ -1255,20 +1273,15 @@ impl FleetCatalog {
                 return Err(FleetCatalogError::Conflict);
             };
             pulse.verify(&endpoint, grant)?;
-            // A restarted client may be several writers behind. A verified
-            // previous pulse can select a known newer route for retry only.
-            if let Some(observed) = receipt.as_ref().filter(|r| r.body != *body) {
-                if active.writer().1.is_some() {
-                    if let Some(i) = routes
-                        .candidates()
-                        .position(|r| r.writer().1 == observed.writer)
-                    {
-                        if i > active_index {
-                            lane.active.fetch_max(i, Ordering::AcqRel);
-                            *retry = None;
-                            return Err(FleetCatalogError::Unconfirmed);
-                        }
-                    }
+            let (count, observed_index) =
+                confirmation_route(route, receipt.as_ref().and_then(|r| r.writer));
+            // A verified previous pulse can select a newer provisioned
+            // route for retry only. It cannot confirm the submitted pulse.
+            if receipt.as_ref().is_some_and(|r| r.body != *body) {
+                if let Some(i) = observed_index.filter(|&i| i > active_index) {
+                    lane.active.fetch_max(i, Ordering::AcqRel);
+                    *retry = None;
+                    return Err(FleetCatalogError::Unconfirmed);
                 }
             }
             let Some(proof) = receipt.filter(|r| r.body == *body) else {
@@ -1298,10 +1311,7 @@ impl FleetCatalog {
             // A lost acknowledgment cannot strand other publishers on a
             // fenced writer. Follow only explicitly provisioned epochs.
             if active.writer().1.is_some() {
-                let index = routes
-                    .candidates()
-                    .position(|r| r.writer().1 == proof.writer)
-                    .ok_or(FleetCatalogError::Conflict)?;
+                let index = observed_index.ok_or(FleetCatalogError::Conflict)?;
                 if index < active_index {
                     return Err(FleetCatalogError::Conflict);
                 }
