@@ -9,7 +9,7 @@ Status: **Experimental** · [Managed Foca](gossip-discovery.md) · [Partition si
 One Raft fleet catalog can serve managed storage hosts and service-only
 listeners. Both roles share authenticated local Foca exchanges. Only managed
 hosts appear in the storage trust roster or qualify for recovery probes.
-Ordinary lease-based fleets still use their existing directory.
+Ordinary fleets can use [lease discovery](../discovery-contracts.md#fleet) without a Raft catalog.
 
 ```text
 provisioner → reservation → bind and publish → local Foca listener

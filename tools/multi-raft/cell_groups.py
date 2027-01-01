@@ -1324,6 +1324,14 @@ SUITES = {
         "Both image modes use owned disks, local TLS and fixture isolation. Permanent platform fencing, "
         "joint membership loss and distributed scale require separate qualification.",
     ),
+    "foca-fleet": (
+        "native_node",
+        ("node_discovery::rustfs_node_owns_fleet_discovery_rotation_fallback_and_shutdown",
+         "node_discovery::rustfs_lease_discovery_replaces_a_crashed_writer_at_the_same_address"),
+        "ordinary Fleet lease publication, TLS rotation, targeted fallback and cold writer replacement",
+        "Embedded nodes on one host share a private versioned RustFS store. "
+        "This suite does not use a Raft catalog or establish cross-zone capacity.",
+    ),
     "foca-availability": (
         "native_raft_fleet_catalog",
         ("service_registration::application::rustfs_lost_heartbeat_reply_recovers_without_a_catalog_revision",
@@ -1751,7 +1759,7 @@ def main():
     args = parser.parse_args()
     docker_suite = args.suite in ("native-docker", "native-docker-sessions")
     formal = args.suite in ("cg13-recovery", "cg15-reclaim")
-    isolated_cases = formal or docker_suite or args.suite in ("managed-foca-recovery", "managed-foca-disaster", "foca-availability", "binding-capacity", "queue-primitives", KV_PAYLOAD_SUITE)
+    isolated_cases = formal or docker_suite or args.suite in ("managed-foca-recovery", "managed-foca-disaster", "foca-availability", "foca-fleet", "binding-capacity", "queue-primitives", KV_PAYLOAD_SUITE)
     if args.keep_going and not isolated_cases and args.suite not in ADAPTER_PACKAGES and args.suite not in ("controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-primitives", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "auxiliary-streams", "shared-worker-loader", "shared-tcp-sockets"):
         parser.error("--keep-going requires a process-isolated primitive or binding recovery suite")
     target, cases, scope, limitations = SUITES[args.suite]
@@ -1773,7 +1781,9 @@ def main():
         "source_revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
         "source_inputs": sources(args.suite), "backend": remote, "prefix": prefix, "commands": [],
         "keep_going": args.keep_going, "passed_cases": [], "failed_cases": [],
-        "limitations": (("Payload data protocol with RustFS in one local VM; no Raft voters or image fixtures. "
+        "limitations": (("Lease-authorized Fleet with RustFS in one local VM. "
+                         if args.suite == "foca-fleet" else
+                         "Payload data protocol with RustFS in one local VM; no Raft voters or image fixtures. "
                          if args.suite == "immutable-payloads" else
                          "Host-native three-voter TLS fixture, both image forms, with RustFS in one local VM. ")
                         + limitations + " Independent hosts remain a separate gate."),
@@ -1798,7 +1808,7 @@ def main():
         bucket = remote["owner"] + "-cg-" + secrets.token_hex(4)
         record["s3_probe"] = probe(remote["endpoint"], bucket,
                                    credentials["RUSTFS_ACCESS_KEY"], credentials["RUSTFS_SECRET_KEY"],
-                                   versioned=args.suite == "foca-availability")
+                                   versioned=args.suite in ("foca-availability", "foca-fleet"))
         record["bucket"] = bucket
         env = dict(os.environ)
         # Avoid inheriting session credentials or arbitrary AWS endpoint overrides.
@@ -2051,7 +2061,7 @@ def main():
                       "rustfs_cases": (sum(case.startswith("rustfs_") for case in cases)
                                        if args.suite == "native-docker" else len(cases)),
                       "image_modes_per_case": (None if args.suite == "native-docker" else
-                                               0 if args.suite == "immutable-payloads" else
+                                               0 if args.suite in ("immutable-payloads", "foca-fleet") else
                                                1 if args.suite in (
                                                    "binding-capacity", "binding-settlement-diagnostic",
                                                    "managed-shutdown-retirement", "python-dependent-typed-rpc",

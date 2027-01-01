@@ -30,9 +30,9 @@ flowchart LR
     V --> C
 ```
 
-An embedded node can run `Node::follow_service_discovery` alongside one existing listener.
-Supply a fixed map of discovery IDs to ordinary Fleet names. Only live cached leases due for refresh
-qualify. Stop the consumer before shutdown. The host owns the listener and the mapping.
+Use `Node::start_with_lease_discovery` for [node-owned Fleet discovery](discovery-contracts.md#fleet).
+To reuse a service listener, map IDs to names with `Node::follow_service_discovery`.
+Hints schedule due lease refreshes. Stop and await caller-owned consumers before shutdown.
 
 The SDK supports scoped service selection and bounded pull watches. A name can
 select another ready instance. A voter or installed follower lookup must

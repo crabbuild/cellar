@@ -10,6 +10,8 @@ use crate::log_options::LogOptions;
 use crate::node_lifecycle::{NodeOutcome, ShutdownPolicy};
 use crate::node_log::{DurabilityOwner, LogTransport, NodeLogManager, OwnLog};
 use crate::peer_probe::PeerProbeSigner;
+use crate::raft::discovery::LeaseListener;
+pub use crate::raft::discovery::{FleetLeaseDiscovery, FleetLeaseDiscoveryStatus};
 use crate::replica_storage::ReplicaStorage;
 use crate::replication_options::ReplicationOptions;
 use crate::runtime_policy::RuntimePolicy;
@@ -399,6 +401,8 @@ pub struct NodeInfo {
 pub struct Node {
     domain: Arc<ExecutionDomain>,
     raft_auth: Arc<PeerAuth>,
+    fleet_bucket: Option<Bucket>,
+    lease_listener: Option<LeaseListener>,
     app: AppHandle,
     info: NodeInfo,
     command: mpsc::UnboundedSender<ShutdownMode>,
@@ -526,6 +530,26 @@ impl Node {
         .await
     }
 
+    /// Start a Fleet node and let its execution domain own the Foca listener.
+    /// Recovery and lease acquisition finish before registration. A gossip
+    /// failure leaves targeted service available. Inspect progress with
+    /// [Self::lease_discovery_status] separately from node readiness.
+    pub async fn start_with_lease_discovery(
+        config: NodeConfig,
+        services: NodeServices,
+        graph: DeploymentGraph,
+        applications: CompiledApplications,
+        discovery: Arc<FleetLeaseDiscovery>,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            services.fleet.is_some(),
+            "lease discovery requires a Fleet bucket"
+        );
+        let mut node = Self::start(config, services, graph, applications).await?;
+        node.install_lease_discovery(discovery)?;
+        Ok(node)
+    }
+
     /// Start against an immutable protected Fleet deployment. The local
     /// disk identity and deployment authority must match before recovery.
     pub async fn start_with_fleet_policy(
@@ -601,6 +625,7 @@ impl Node {
     ) -> anyhow::Result<Self> {
         config.validate(&services)?;
         let raft_auth = services.peer_auth.clone();
+        let fleet_bucket = services.fleet.as_ref().map(|fleet| fleet.bucket.clone());
         let filesystem = Arc::new(cellule_ltx::host::RootedFileSystem::new(
             services.filesystem.clone(),
         ));
@@ -767,6 +792,8 @@ impl Node {
         Ok(Self {
             domain,
             raft_auth,
+            fleet_bucket,
+            lease_listener: None,
             app,
             info,
             command,
@@ -826,6 +853,80 @@ impl Node {
 
     pub fn is_closed(&self) -> bool {
         self.domain.is_closed()
+    }
+
+    fn install_lease_discovery(
+        &mut self,
+        discovery: Arc<FleetLeaseDiscovery>,
+    ) -> anyhow::Result<()> {
+        let bucket = self
+            .fleet_bucket
+            .clone()
+            .context("lease discovery requires a Fleet bucket")?;
+        self.lease_listener = Some(LeaseListener::start(
+            &self.domain,
+            bucket,
+            self.app.clone(),
+            discovery,
+        )?);
+        Ok(())
+    }
+
+    /// Start, rotate or stop the node-owned listener on any embedded Fleet node.
+    /// Invalid TLS credentials leave the current listener running. A valid
+    /// replacement joins its predecessor before rebinding the same address.
+    /// Registration is asynchronous. Pass `None` to join the listener and
+    /// return to targeted reads. The normal lease writer withdraws the binding
+    /// on renewal. Any previously confirmed lease still expires independently.
+    pub async fn set_lease_discovery(
+        &mut self,
+        discovery: Option<Arc<FleetLeaseDiscovery>>,
+    ) -> anyhow::Result<()> {
+        if let Some(next) = &discovery {
+            anyhow::ensure!(
+                self.fleet_bucket.is_some(),
+                "lease discovery requires a Fleet bucket"
+            );
+            anyhow::ensure!(!self.app.is_draining(), "node is draining");
+            self.domain.run(next.preflight()).await??;
+        }
+        if let Some(current) = &mut self.lease_listener {
+            // Retain the handle across cancellation so the next call still
+            // joins this task before attempting to reuse its socket.
+            let result = current.stop().await;
+            self.lease_listener = None;
+            result?;
+        }
+        if let Some(next) = discovery {
+            self.install_lease_discovery(next)?;
+        }
+        Ok(())
+    }
+
+    /// Inspect local registration independently of Fleet health and voting.
+    pub fn lease_discovery_status(&self) -> FleetLeaseDiscoveryStatus {
+        self.lease_listener
+            .as_ref()
+            .map_or(FleetLeaseDiscoveryStatus::Disabled, LeaseListener::status)
+    }
+
+    /// Run a mutually authenticated Foca listener from ordinary Fleet leases.
+    /// The existing capacity sample supplies candidate names. No Raft catalog,
+    /// extra lease writer or manually maintained peer map is required.
+    /// Signal stop and await this future before shutting the node down.
+    pub async fn run_lease_discovery(
+        &self,
+        discovery: &FleetLeaseDiscovery,
+        stop: tokio::sync::watch::Receiver<bool>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(self.lease_listener.is_none(), "node owns Fleet discovery");
+        let bucket = self
+            .fleet_bucket
+            .as_ref()
+            .context("lease discovery requires a Fleet bucket")?;
+        self.domain
+            .run(Box::pin(discovery.run(bucket, &self.app, stop, None)))
+            .await?
     }
 
     /// Consume hints from an existing service listener for an explicitly

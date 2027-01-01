@@ -38,7 +38,7 @@ pub(crate) async fn refresh<E>(
         )
         .await
         {
-            Ok(Ok(lease)) => return Ok(Some(lease)),
+            Ok(Ok(lease)) => return Ok(Some(lease.into_record(String::new()))),
             Ok(Err(error)) => {
                 let error = format!("{error:#}");
                 tracing::debug!(event = "peer_lease_untold", %owner, %error, "asking the bucket");
@@ -51,14 +51,14 @@ pub(crate) async fn refresh<E>(
     stored.await
 }
 
-async fn ask(
+pub(crate) async fn ask(
     http: &reqwest::Client,
     auth: &PeerAuth,
     owner: &str,
     addr: &str,
     generation: &str,
     lineage: Option<&str>,
-) -> anyhow::Result<NodeLeaseRecord> {
+) -> anyhow::Result<NodeLeaseWire> {
     let lineage = lineage.context("no lease lineage")?;
     let challenge = crate::peer_probe::lease_challenge();
     let request = http
@@ -91,7 +91,7 @@ async fn ask(
             && lease.probe_public_key == generation,
         "lease identity changed"
     );
-    Ok(lease.into_record(String::new()))
+    Ok(lease)
 }
 
 #[cfg(test)]

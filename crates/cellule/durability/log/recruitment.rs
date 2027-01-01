@@ -106,6 +106,7 @@ mod tests {
 
     fn lease(node: &str, expires_ms: u64, followers: &[&str]) -> NodeLeaseWire {
         NodeLeaseWire {
+            discovery: None,
             profile: None,
             lineage: "lineage".into(),
             node: node.into(),

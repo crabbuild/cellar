@@ -554,7 +554,7 @@ class DiscoveryScaleTests(unittest.TestCase):
             with patch("sys.argv", args), patch("subprocess.run", side_effect=cargo) as run, \
                     contextlib.redirect_stdout(io.StringIO()):
                 scale.main()
-            groups = [scale.PLACEMENT, scale.AVAILABILITY, scale.PARTITION_POLICY, scale.LIBRARY, scale.SCALE, scale.MANAGED,
+            groups = [scale.PLACEMENT, scale.AVAILABILITY, scale.PARTITION_POLICY, scale.LIBRARY, scale.SCALE, scale.FLEET, scale.MANAGED,
                       scale.TRANSITIONS, scale.DISASTER]
             if set(flags) & {"--reservations", "--loopback", "--extended-loopback"}:
                 groups.extend((scale.RESERVATIONS, scale.SERVICE_BINDINGS))
@@ -572,6 +572,8 @@ class DiscoveryScaleTests(unittest.TestCase):
                 self.assertIn("--exact", argv)
                 self.assertIn("--test-threads=1", argv)
                 self.assertEqual(argv[-len(group):], list(group))
+                if group == scale.FLEET:
+                    self.assertEqual(argv[argv.index("--test")+1], "native_node")
                 stream = group in (scale.RESERVATIONS, scale.SERVICE_BINDINGS, scale.SERVICE_QUORUM, scale.SERVICE_LOOPBACK,
                                    scale.REGISTERED_QUORUM, scale.SERVICE_EXTENDED, scale.INVENTORY,
                                    scale.LOOPBACK, scale.MANAGED_LOOPBACK, scale.FALLBACK_LOOPBACK,

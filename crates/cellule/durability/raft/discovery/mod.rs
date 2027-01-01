@@ -19,7 +19,10 @@ pub use enrollment::{
 mod exchange;
 pub(crate) mod heartbeat;
 mod hints;
+mod leases;
 pub use heartbeat::{FleetHeartbeatCredentials, FleetHeartbeatRoute};
+pub use leases::{FleetLeaseDiscovery, FleetLeaseDiscoveryStatus};
+pub(crate) use leases::{LeaseListener, LeaseOffer};
 mod listener;
 mod mode;
 pub use listener::FleetDiscoveryListener;

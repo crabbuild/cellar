@@ -182,17 +182,16 @@ cross-partition dependencies and recheck failed dials with gossip disabled.
 
 ### Fleet
 
-Publish a discovery binding only after the
-[node lease](../../crates/cellule/fleet/ownership.rs) commits. Bind lineage,
-node, generation, protocol, address and lease key. Recheck the current lease
-around a binding read. Never extend its validity through service renewal.
-Keep [lease I/O](../../crates/cellule/fleet/lease_runtime.rs) independent of
-discovery queues and [follower selection](../../crates/cellule/durability/log/recruitment.rs)
-under Fleet control.
+Pass [FleetLeaseDiscovery](../../crates/cellule/durability/raft/discovery/leases/mod.rs) to [`Node::start_with_lease_discovery`](../../crates/cellule/node/embedded.rs). Use distinct TLS leaves and up to 1,024 listeners per partition.
+The [lease writer](../../crates/cellule/fleet/ownership.rs) confirms the binding and generation before serving. The sample suggests names.
+A point read binds lineage, key, endpoint and protocol. Only a fresh [signed lease](../../crates/cellule/fleet/peer/lease.rs) extends that binding.
 
-Extend the peer handshake to prove the leased generation
-on the connected channel. A [diagnostic probe](../../crates/cellule/fleet/peer/probe.rs)
-alone does not supply that proof.
+| Operation | Contract |
+| --- | --- |
+| Inspect | Check `lease_discovery_status()` separately from readiness. Listener failure preserves [lease I/O](../../crates/cellule/fleet/lease_runtime.rs), [follower selection](../../crates/cellule/durability/log/recruitment.rs) and exact-process authentication |
+| Stage one leaf | Pass `published_session()` to [`rotate_at(session, unix_ms, options)`](../../crates/cellule/durability/raft/discovery/leases/rotation.rs). Zero activates immediately. Keep roots, mode and endpoints fixed. The socket stays bound through TLS preflight and lease confirmation |
+| Reconcile | Check the returned nonce in the lease. On a peer, `last_inbound_session()` identifies the last accepted sender while still observed. Caller cancellation leaves the change staged. Rejoin or restart discards pending changes. Update startup credentials separately |
+| Replace or disable | `set_lease_discovery(Some(next))` preflights credentials and joins the old listener before rebinding. Pass `None` for targeted reads. The next lease renewal withdraws the binding |
 
 ### Multi-Raft
 

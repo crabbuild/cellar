@@ -466,6 +466,21 @@ impl Monitor {
         s.observed.insert(peer.node, peer);
     }
 
+    pub(super) fn observed_names(&self, peers: &BTreeMap<String, Peer>) -> Vec<String> {
+        let state = self.0.lock();
+        peers
+            .iter()
+            .filter(|(_, peer)| state.observed.get(&peer.node) == Some(*peer))
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    pub(super) fn last_inbound(&self) -> Option<Peer> {
+        let state = self.0.lock();
+        let (peer, _) = state.incoming?;
+        (state.observed.get(&peer.node) == Some(&peer)).then_some(peer)
+    }
+
     pub(super) fn down(&self, peer: Peer) {
         let mut s = self.0.lock();
         if s.observed.get(&peer.node) == Some(&peer) {

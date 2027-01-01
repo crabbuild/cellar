@@ -78,6 +78,9 @@ LIBRARY = (
     "raft::fleet_catalog::service_batches::tests::batch_reads_enter_the_catalog_clock_and_refuse_a_closed_owner",
     "raft::fleet_catalog::service_batches::tests::direct_receipts_expire_when_monotonic_time_pauses",
     "raft::fleet_catalog::service_grants::tests::independent_revoker_must_drain_even_after_a_lost_close",
+    "raft::discovery::leases::identity::tests::malformed_discovery_does_not_poison_ordinary_lease_reads",
+    "raft::discovery::leases::identity::tests::fleet_binding_is_specific_to_the_endpoint_and_both_deadlines",
+    "raft::discovery::leases::identity::tests::capacity_candidates_reject_old_samples_wrong_scopes_and_overflow",
     "raft::discovery::quorum_tests::suspended_discovery_ports_stay_with_their_fixture",
     "raft::fleet_catalog::service_availability::tests::saturated_renewals_keep_the_original_confirmation_budget",
     "raft::fleet_catalog::service_availability::tests::queued_renewal_issues_once_admitted_within_predecessor_budget",
@@ -142,6 +145,7 @@ LIBRARY = (
     "raft::discovery::tests::missing_peer_retries_bound_failed_rounds_without_starving_healing",
     "raft::discovery::tests::retained_generations_trigger_bounded_owner_replacement",
     "raft::discovery::tests::transport_counters_distinguish_local_deadlines_from_remote_failures",
+    "raft::discovery::tests::inbound_evidence_requires_the_observed_session_and_an_accepted_request",
     "raft::fleet_catalog::records::tests::probes_span_only_uninterrupted_discovery_publications",
     "raft::fleet_catalog::records::tests::service_generation_keeps_probe_evidence_only_for_the_exact_binding",
     "raft::fleet_catalog::trust_rollout::discovery_advancing_the_trust_floor_restarts_probe_authority",
@@ -171,6 +175,11 @@ SCALE = (
     "raft::discovery::quorum_tests::service_only_owners_stay_out_of_repair_and_voting",
 )
 TRANSITIONS = ("retirement_keeps_required_archive_pins",)
+FLEET = (
+    "node_discovery::node_owns_fleet_discovery_rotation_fallback_and_shutdown",
+    "node_discovery::lease_discovery_replaces_a_crashed_writer_at_the_same_address",
+    "node_discovery::ordinary_fleet_discovers_lease_peers_rotates_and_serves_without_gossip",
+)
 MANAGED = (
     "inspection_group::group_inspection_catches_up_and_cancels_owned_discovery",
     "targeted_standby_does_not_sweep_unassigned_hosts",
@@ -741,6 +750,7 @@ def main():
     run(("cellule", "--test", "native_raft_fleet_catalog"), PARTITION_POLICY)
     run(library, LIBRARY)
     run(library, SCALE, ignored=True)
+    run(("cellule", "--test", "native_node"), FLEET)
     run(("cellule", "--test", "native_cell_groups_managed"), MANAGED)
     run(("cellule", "--test", "native_cell_groups_transitions"), TRANSITIONS)
     run(("cellule", "--test", "native_cell_groups_disaster"), DISASTER)

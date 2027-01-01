@@ -53,6 +53,7 @@ fn deployment_of(followers: &[&str]) -> anyhow::Result<(Profile, NodeLeaseWire)>
         commit_buffers: crate::replication_work::Pool::new(1),
     };
     let lease = NodeLeaseWire {
+        discovery: None,
         node: "b".into(),
         addr: "worker".into(),
         profile: Some(profile.digest.clone()),

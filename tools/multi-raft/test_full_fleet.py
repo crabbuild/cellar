@@ -15,7 +15,8 @@ class FleetTraffic(unittest.TestCase):
         active = label in ("hot", "uniform")
         if active:
             phases.update(resolve=18, confirm=18, admit=24)
-            work.update(assignments=3000, quorum_writes=60, assignment_reads=60)
+            work.update(assignments=3000, quorum_writes=60, assignment_reads=60,
+                        target_per_sec=100, callers=100, burst=2 if label == "hot" else 1, p99_ms=35)
         if label == "repair":
             work = dict(groups=2, receipts=4)
         return dict(window=label, elapsed_ms=30000, leases_renewed=4, workload=work, http=dict(
@@ -23,6 +24,34 @@ class FleetTraffic(unittest.TestCase):
                           service_grant=dict(GET=20) if active else {},
                           lease=dict(PUT=30, HEAD=30), ordinary=dict(LIST=30)),
             statuses={"200": 1812}, pending=0, cancelled=0))
+
+    def test_serial_admissions_use_nearest_rank_and_count_slow_joins(self):
+        launch = "registered 996 live services, 0 prepublished, launch 250000 ms"
+        samples = [5100] * 9 + [150] * 987
+        trace = launch + "\n" + full_fleet.JOINS + json.dumps(samples)
+        self.assertEqual(full_fleet.registration(trace),
+                         dict(services=996, launch_ms=250000, p99_ms=150, max_ms=5100))
+        for invalid in (launch, trace.splitlines()[1], trace + "\n" + launch, trace + "\n" + trace,
+                        trace.replace("0 prepublished", "1 prepublished"), trace.replace("250000", "150000")):
+            with self.assertRaises(ValueError):
+                full_fleet.registration(invalid)
+        for invalid in (samples[:-1], samples + [1], [5000] * 10 + [150] * 986,
+                        *([bad] + samples[1:] for bad in (False, 0, -1, 1.5, "2"))):
+            with self.assertRaises(ValueError):
+                full_fleet.registration(launch + "\n" + full_fleet.JOINS + json.dumps(invalid))
+
+    def test_assignment_schedule_and_latency_must_match_the_requested_load(self):
+        for label, rate, burst in (("hot", 1000, 20), ("uniform", 1000, 1), ("hot", 1, 1)):
+            sample = self.sample(label)
+            work = sample["workload"]
+            work.update(target_per_sec=rate, assignments=rate * 30, callers=min(rate, 100), burst=burst)
+            full_fleet.rates(sample, rate)
+            for key, bad in (("callers", 24), ("target_per_sec", 100), ("burst", 21 - burst),
+                             ("p99_ms", 250), ("p99_ms", 0), ("p99_ms", True), ("p99_ms", None)):
+                with self.assertRaisesRegex(ValueError, "schedule or latency"):
+                    full_fleet.rates(sample | {"workload": work | {key: bad}}, rate)
+            with self.assertRaisesRegex(ValueError, "schedule or latency"):
+                full_fleet.rates(sample | {"elapsed_ms": 30_251}, rate)
 
     def test_physical_requests_are_counted_once(self):
         result = full_fleet.rates(self.sample("hot"), 100)
@@ -81,6 +110,10 @@ class FleetTraffic(unittest.TestCase):
                  "verified 996 current service heartbeats after repair, minimum sequence 5",
                  "verified 996 withdrawals in 12500 ms, 0 services retained"]
         self.assertEqual(len(full_fleet.verify("\n".join(rows), 100)), 4)
+        for old, new in (("epoch=2", "epoch=20"), ("sequence 5", "sequence 1"),
+                         ("sequence 5", "sequence 0"), ("0 services retained", "1 service retained")):
+            with self.assertRaises(ValueError):
+                full_fleet.verify("\n".join(rows).replace(old, new), 100)
         for i in range(len(rows)):
             with self.assertRaises(ValueError):
                 full_fleet.verify("\n".join(rows[:i] + rows[i + 1:]), 100)

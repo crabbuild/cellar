@@ -183,8 +183,9 @@ pub use crate::daemon::CompiledApplications;
 pub use crate::daemon::NativeDaemon as Host;
 #[cfg(not(cellule_internal_tests))]
 pub use crate::daemon::{
-    ExternalNodeServices, IngressBody, IngressHandle, IngressResponse, Node, NodeConfig, NodeFleet,
-    NodeInfo, NodeMaintenancePolicy, NodeServices, NodeStartupPolicy, SandboxErasurePolicy,
+    ExternalNodeServices, FleetLeaseDiscovery, FleetLeaseDiscoveryStatus, IngressBody,
+    IngressHandle, IngressResponse, Node, NodeConfig, NodeFleet, NodeInfo, NodeMaintenancePolicy,
+    NodeServices, NodeStartupPolicy, SandboxErasurePolicy,
 };
 pub use crate::deploy::{
     workflow_class, EVENT_CATALOG_CLASS, EVENT_STREAM_CLASS, KV_CLASS, QUEUE_CLASS, SQL_CLASS,

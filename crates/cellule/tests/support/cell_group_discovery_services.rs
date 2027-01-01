@@ -551,6 +551,7 @@ impl Prepared {
         let start = mono_ms();
         let outcome = async {
             let mut expected = Vec::with_capacity(total);
+            let mut join_ms = Vec::new();
             let mut pending = pending.into_iter();
             let mut published = published.into_iter();
             for index in 0..total {
@@ -611,6 +612,15 @@ impl Prepared {
                         live.availability,
                         FleetServiceAvailability::Live { .. }
                     ));
+                    if full.is_some() {
+                        // Measure the entire serial admission turn, including
+                        // publication retries and the exact-process mTLS echo.
+                        // This probe is outside every steady-state window.
+                        Box::pin(applications[index].check(peer))
+                            .await
+                            .with_context(|| format!("service {index} first assignment"))?;
+                        join_ms.push(mono_ms() - turn);
+                    }
                 }
                 monitors.push(monitor);
                 expected.push(peer);
@@ -652,6 +662,13 @@ impl Prepared {
                 reservations.len(),
                 mono_ms() - start
             );
+            if full.is_some() {
+                ensure!(manual == 0 && join_ms.len() == 996);
+                eprintln!(
+                    "verified fleet join-to-echo ms {}",
+                    serde_json::to_string(&join_ms)?
+                );
+            }
             let registered = expected[..reservations.len()].to_vec();
             let workload = if let Some(shared) = load {
                 ensure!(metered.is_some() && applications.len() == registered.len());
