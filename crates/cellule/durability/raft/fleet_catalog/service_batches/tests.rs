@@ -356,6 +356,80 @@ fn pending(n: u8, deadline: u64) -> (Pending, oneshot::Receiver<Result<Receipt>>
 }
 
 #[test]
+fn only_exact_live_successors_can_skip_the_preflight_get() -> anyhow::Result<()> {
+    use cellule_logic::service_availability::Sample;
+    let (endpoint, key) = publication();
+    let grant = endpoint.batch.unwrap();
+    let first = Heartbeat {
+        catalog: endpoint.catalog,
+        node: endpoint.node.bytes(),
+        boot: endpoint.boot.bytes(),
+        process: endpoint.process.bytes(),
+        issued: 100_000,
+        sequence: 1,
+        predecessor_expiry: 0,
+    };
+    let pulse = Pulse::signed(first.clone(), None, grant, &key)?;
+    let previous = hex::encode(pulse.op.id()?);
+    let mut batch = batch();
+    batch.shard = grant.shard;
+    batch.rows.push(Row {
+        pulse: pulse.clone(),
+        origin: None,
+    });
+    let mut base = RenewalBase {
+        committed: Committed {
+            batch: Arc::new(batch),
+            modified: first.issued,
+            version: "v1".into(),
+            token: "etag1".into(),
+        },
+        start: Sample {
+            wall: first.issued,
+            mono: 10,
+        },
+    };
+    let (mut p, _rx) = pending(1, u64::MAX);
+    p.grant = grant;
+    let now = Sample {
+        wall: first.issued + 5_000,
+        mono: 5_010,
+    };
+    let next = Heartbeat {
+        issued: now.wall,
+        sequence: 2,
+        predecessor_expiry: first.window().expiry().unwrap(),
+        ..first
+    };
+    let renewal = Pulse::signed(next, Some(previous), grant, &key)?;
+    p.pulse = renewal.clone();
+    let covers = |p: &Pending, now| base.covers(std::slice::from_ref(p), now);
+    assert!(covers(&p, now));
+    assert!(!covers(
+        &p,
+        Sample {
+            wall: now.wall + 9_500,
+            ..now
+        }
+    ));
+    assert!(!covers(&p, Sample { mono: 9, ..now }));
+    p.pulse.op.body.boot = [9; 16];
+    assert!(!covers(&p, now));
+    p.pulse = renewal.clone();
+    p.pulse.op.predecessor = Some("wrong".into());
+    assert!(!covers(&p, now));
+    p.pulse = pulse;
+    assert!(!covers(&p, now));
+    p.pulse = renewal;
+    let (other, _rx) = pending(2, u64::MAX);
+    let cohort = [p, other];
+    assert!(!base.covers(&cohort, now));
+    Arc::make_mut(&mut base.committed.batch).rows[0].origin = Some("old".into());
+    assert!(!base.covers(&cohort[..1], now));
+    Ok(())
+}
+
+#[test]
 fn standby_attempts_respect_holds_and_concurrent_promotions() {
     let lane = Lane::default();
     assert_eq!(lane.standby(None, 0, 3), None);
@@ -806,7 +880,7 @@ impl FleetCatalog {
         assert_eq!(after.gets - before.gets, 4);
         assert_eq!(after.historical_gets - before.historical_gets, 2);
         assert_eq!(after.heads, before.heads);
-        // A writer must also perform its own full GET for each turn.
+        // Duplicate submissions always require a full GET on each turn.
         // Duplicate operations still verify their own signature and token.
         let (reply, _receiver) = oneshot::channel();
         let retry = Pending {

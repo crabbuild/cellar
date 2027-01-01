@@ -116,7 +116,9 @@ impl<T: Clone + Send + Sync + 'static> Queue<T> {
 
 // A fixed interval from the first waiter. New arrivals never extend it.
 // Listeners subtract this time from their idle sleep, keeping the poll bound.
-pub(crate) const SERVICE_COLLECT_MS: u64 = 200;
+// Two cuts plus the 100 ms shard collection leave 400 ms for I/O
+// even on a 1,100 ms standby turn. Managed trust never enters this queue.
+pub(crate) const SERVICE_COLLECT_MS: u64 = 300;
 
 impl FleetCatalog {
     // Only background listener polls and steady batch renewals may join.

@@ -365,11 +365,19 @@ async fn crash_during_heartbeat(f: &Fixture, live: &mut Live) -> Result<u64> {
     else {
         anyhow::bail!("unconfirmed first heartbeat")
     };
+    let before = f.catalog.object_traffic().batches;
     f.store.capture_heartbeat.store(true, Ordering::Release);
     wait(f, || {
         Ok(f.store.pending_heartbeat.lock().unwrap().is_some())
     })
     .await?;
+    if status.endpoint.heartbeat_batch().is_some() {
+        // No additional read to prepare the first renewal. The previous
+        // exact readback supplies If-Match, never a success for this turn.
+        let after = f.catalog.object_traffic().batches;
+        ensure!(after.conditional_puts == before.conditional_puts + 1);
+        ensure!((after.gets, after.heads) == (before.gets, before.heads));
+    }
     live.task.abort();
     ensure!((&mut live.task)
         .await
