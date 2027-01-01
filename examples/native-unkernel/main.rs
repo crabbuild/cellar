@@ -6,6 +6,8 @@
 
 mod checkpoint;
 mod host;
+#[cfg(unix)]
+mod ninep;
 mod prepare;
 mod stage;
 mod workspace;
@@ -265,7 +267,7 @@ fn guest_seconds(name: &str) -> Result<u64> {
 }
 
 fn main() -> Result<()> {
-    const USAGE: &str = "usage: native-unkernel [logs|orders|alpine|debian|volume|oci|pdf] (run | once KEY | status KEY | history) [DATA_DIR] [KERNEL] [IMAGE_DIR | ROOTFS SHA256 [ARG ...]]\n       native-unkernel oci timed DATA_DIR KERNEL ROOTFS SHA256 [ARG ...]\n       native-unkernel stage KERNEL ROUNDS\n       native-unkernel pdf batch DATA_DIR KERNEL IMAGE_DIR PDF...\n       native-unkernel checkpoint (save|resume) DATA_DIR FILE KEY_FILE [KERNEL]\n       native-unkernel prepare [KERNEL]\n       native-unkernel workspace (init|verify) DATA_DIR KEY_FILE [CPUS]\n       native-unkernel workspace cycle DATA_DIR KEY_FILE CPUS START COUNT";
+    const USAGE: &str = "usage: native-unkernel [logs|orders|alpine|debian|volume|oci|pdf] (run | once KEY | status KEY | history) [DATA_DIR] [KERNEL] [IMAGE_DIR | ROOTFS SHA256 [ARG ...]]\n       native-unkernel oci timed DATA_DIR KERNEL ROOTFS SHA256 [ARG ...]\n       native-unkernel stage KERNEL ROUNDS [--ninep]\n       native-unkernel pdf batch DATA_DIR KERNEL IMAGE_DIR PDF...\n       native-unkernel checkpoint (save|resume) DATA_DIR FILE KEY_FILE [KERNEL]\n       native-unkernel prepare [KERNEL]\n       native-unkernel workspace (init|verify) DATA_DIR KEY_FILE [CPUS]\n       native-unkernel workspace cycle DATA_DIR KEY_FILE CPUS START COUNT";
     let mut args = std::env::args_os().skip(1);
     let first = args.next().context(USAGE)?;
     let (name, action) = match first.to_str() {

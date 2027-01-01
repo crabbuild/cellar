@@ -182,16 +182,14 @@ async fn enroll_sql_cells(
     enroll_sql_cells_with_admission(fixture, rooted, filesystem, false).await
 }
 
-// With two workers, every selected cell shares a worker with the others
-// while the group's apply can still finish. Derive placement using the
-// same inputs as CellGroupSqlPool rather than relying on fixed names.
-const ISOLATED_SQL_WORKERS: usize = 2;
-
-fn cell_away_from_apply(route: &GroupRoute, prefix: &str) -> Result<String> {
+// A blocked callback or query must leave the group's apply worker free.
+// Mirror CellGroupSqlPool's two routing keys, independent of the cell names.
+fn cell_away_from_apply(route: &GroupRoute, prefix: &str, workers: usize) -> Result<String> {
     use sha2::{Digest, Sha256};
 
+    anyhow::ensure!(workers > 1, "apply needs a separate SQL worker");
     let worker = |hash: [u8; 32]| -> Result<u64> {
-        Ok(u64::from_le_bytes(hash[..8].try_into()?) % ISOLATED_SQL_WORKERS as u64)
+        Ok(u64::from_le_bytes(hash[..8].try_into()?) % workers as u64)
     };
     let mut group = Sha256::new();
     for id in [

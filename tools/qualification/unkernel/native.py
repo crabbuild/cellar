@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import time
 
-from . import applications
+from . import applications, compare
 from .compare import BASE_KERNEL
 from .fetch import SMP_SHA256
 from .soak import ELF_MACHINES, digest, require_native
@@ -120,9 +120,13 @@ def run_on(cpus, command, **kwargs):
 
 
 def mixed(binary, kernel, disk, disk_hash, output, *, unrestricted=False):
-    build_cpus, checkpoint_cpus = cpu_sets(os.sched_getaffinity(0))
-    if unrestricted:
-        build_cpus = checkpoint_cpus
+    if unrestricted and not hasattr(os, "sched_getaffinity"):
+        # A local macOS run has no Linux affinity mask to report.
+        build_cpus = checkpoint_cpus = None
+    else:
+        build_cpus, checkpoint_cpus = cpu_sets(os.sched_getaffinity(0))
+        if unrestricted:
+            build_cpus = checkpoint_cpus
 
     def run(cpus, command, **kwargs):
         if unrestricted:
@@ -182,6 +186,7 @@ def mixed(binary, kernel, disk, disk_hash, output, *, unrestricted=False):
                 reopened = cycle(start + 34, 1)
                 result = dict(image=suite.image, rootfs_sha256=disk_hash, case="npm-build",
                               build_cpus=build_cpus, build_nice_increment=0 if unrestricted else 6,
+                              scheduling="unrestricted" if unrestricted else "controlled",
                               checkpoint_cpus=checkpoint_cpus, unrestricted=unrestricted,
                               primer=primer, concurrent=report, invocation_us=invocation,
                               wall_us=wall, minimum_overlap_us=overlap, reopened=reopened)
@@ -244,21 +249,175 @@ def staging(binary, kernel, output):
             print(row, flush=True)
 
 
+def performance(binary, kernel, output):
+    """Keep both raw processes and the summary, with independent guest data."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        cache = root / "cache"
+        runs = []
+        # Match the paired suite and pool 120 publications of each kind.
+        # With only 40, nearest-rank p99 is always the single worst sample.
+        for hit in (False, True):
+            run = compare.measure(binary, kernel, root / ("warm" if hit else "cold"),
+                                  60, 1, "parallel-cached-jit", cache=cache, hit=hit)
+            if "prepared_startup_us" not in run:
+                raise ValueError("missing prepared startup timing")
+            runs.append(run)
+        report = dict(runs=runs, summary=compare.summarize(runs))
+        (output / "performance.json").write_text(json.dumps(report, indent=2))
+        print(json.dumps(report["summary"]), flush=True)
+
+
+def restore_summary(run, profile, rounds):
+    """Separate the first guest from subsequent boots on the same image."""
+    enabled = profile == "restore-jit-cache"
+    if (run.get("profile") != profile or run.get("compiler_threads") != 4
+            or run.get("cache_hit") is not False or run.get("rewrite_hit") is not False):
+        raise ValueError("unexpected restore profile or warm kernel cache")
+    counters = ("installed", "reused", "cache_hits", "compile_ns")
+    stats = run.get("jit")
+    if (not isinstance(stats, dict)
+            or any(type(stats.get(k)) is not int or stats[k] < 0 for k in
+                   (*counters, "cache_bytes", "peak_vm_bytes", "binding_limit", "rejected", "exhausted"))
+            or stats["binding_limit"] or stats["rejected"] or stats["exhausted"]
+            or not 0 < stats["peak_vm_bytes"] <= 16 << 20
+            or stats["cache_bytes"] > 8 << 20 or bool(stats["cache_bytes"]) != enabled
+            or bool(stats["cache_hits"]) != enabled):
+        raise ValueError("invalid guest JIT budgets or cache state")
+    rows = run.get("restores")
+    if (not isinstance(rows, list) or len(rows) != rounds or rounds < 2
+            or any(not isinstance(row, dict)
+                   or any(type(row.get(k)) is not int or row[k] < 0
+                          for k in (*counters, "startup_us", "elapsed_us"))
+                   or not 0 < row["startup_us"] <= row["elapsed_us"]
+                   or not row["installed"] or not row["compile_ns"]
+                   or row["cache_hits"] + row["reused"] > row["installed"] for row in rows)
+            or any(sum(row[k] for row in rows) > stats[k] for k in counters)
+            or enabled != any(row["cache_hits"] for row in rows[1:])):
+        raise ValueError("invalid guest restore activity")
+    return dict(first=rows[0], subsequent={
+        **{k: compare.percentiles([r[k] for r in rows[1:]])
+           for k in ("startup_us", "elapsed_us", "compile_ns")},
+        **{k: sum(r[k] for r in rows[1:]) for k in ("installed", "reused", "cache_hits")},
+    })
+
+
+def restore_performance(binary, kernel, output, rounds=20):
+    profiles = ["restore-jit", "restore-jit-cache"]
+    runs = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for i, profile in enumerate(profiles + profiles[::-1]):
+            directory = Path(tmp).resolve() / str(i)
+            directory.mkdir(mode=0o700)
+            run = compare.execute(directory, [binary, kernel, directory, str(rounds), "1",
+                                              profile, directory / "cache"])
+            summary = restore_summary(run, profile, rounds)
+            runs.append(dict(run=run, summary=summary))
+            print(profile, json.dumps(summary), flush=True)
+    (output / "restores.json").write_text(json.dumps(runs, indent=2))
+
+
+def ninep_summary(report, rounds):
+    """Check the complete order, including both ends of the size sweep."""
+    expected = [(r, rev, n, op) for r in range(rounds) for rev in (False, True)
+                for n in ((96, 16, 1) if rev else (1, 16, 96)) for op in ("metadata", "read", "write")]
+    rows = report["samples"]
+    if (report["bytes"] != 65536 or len(rows) != len(expected)
+            or any(type(row["round"]) is not int or type(row["reverse"]) is not bool
+                   or type(row["files"]) is not int or type(row["elapsed_us"]) is not int
+                   or row["elapsed_us"] <= 0
+                   or (row["round"], row["reverse"], row["files"], row["case"]) != key
+                   for row, key in zip(rows, expected))):
+        raise ValueError("invalid 9P measurements")
+    return [dict(case=op, files=n, reverse=rev, us=compare.percentiles(
+        row["elapsed_us"] for row in rows if (row["case"], row["files"], row["reverse"]) == (op, n, rev)))
+        for rev in (False, True) for n in (1, 16, 96) for op in ("metadata", "read", "write")]
+
+
+def ninep(binary, kernel, output):
+    with tempfile.TemporaryDirectory() as tmp:
+        env = dict(os.environ, CELLULE_UNKERNEL_CACHE=tmp)
+        data = subprocess.check_output([binary, "stage", kernel, "20", "--ninep"],
+                                       env=env, cwd=ROOT, timeout=1200)
+    report = json.loads(data)
+    report["summary"] = ninep_summary(report, 20)
+    (output / "guest.json").write_text(json.dumps(report, indent=2))
+
+
+def publication_timings(runs):
+    """Separate transaction stalls from guest work without dropping slow commits."""
+    result = {}
+    for name, metric in (("fork", "fork_write_save_us"), ("reopen", "reopen_read_save_us")):
+        index = compare.METRICS.index(metric)
+        samples = [(row[index], writes[name]) for run in runs
+                   for row, writes in zip(run["samples"], run["publications"])]
+        # Capture, seal, publish and sync are disjoint periods. Subtract
+        # them per command, never by subtracting unrelated percentiles.
+        result[name] = {key: compare.percentiles(write[key] for _, write in samples)
+                        for key in compare.PHASES}
+        result[name]["outside_save_us"] = compare.percentiles(
+            total - sum(write[key] for key in compare.PHASES) for total, write in samples)
+    return result
+
+
+def paired_performance(binary, baseline, kernel, output, rounds=60):
+    """Four balanced pairs on one native runner. No shared compiler or guest state."""
+    binaries = {"baseline": baseline, "candidate": binary}
+    hashes = {name: digest(path) for name, path in binaries.items()}
+    if hashes["baseline"] == hashes["candidate"]:
+        raise ValueError("identical comparison binaries")
+    affinity = sorted(os.sched_getaffinity(0))
+    runs = {key: [] for key in binaries}
+    order = ["baseline", "candidate", "candidate", "baseline",
+             "candidate", "baseline", "baseline", "candidate"]
+    with tempfile.TemporaryDirectory() as tmp:
+        for i, name in enumerate(order):
+            run = compare.measure(binaries[name], kernel, Path(tmp) / str(i), rounds, 1, "parallel-cached-jit")
+            if "prepared_startup_us" not in run or sorted(os.sched_getaffinity(0)) != affinity:
+                raise ValueError("missing startup samples or runner CPU assignment changed")
+            runs[name].append(run)
+    summaries = {name: compare.summarize(group) for name, group in runs.items()}
+
+    def compare_pair(old, new):
+        ratios = {"sustained_calls": new["sustained_shell"]["calls_per_second"] /
+                  old["sustained_shell"]["calls_per_second"]}
+        ratios["compile_ns"] = new["jit_cost"]["compile_ns"] / old["jit_cost"]["compile_ns"]
+        for key in ("file_us", "prepared_startup_us", "reopen_read_save_us", "fork_write_save_us"):
+            ratios[key] = new[key]["p95"] / old[key]["p95"]
+        return ratios
+
+    ratios = compare_pair(summaries["baseline"], summaries["candidate"])
+    pairs = [compare_pair(compare.summarize([old]), compare.summarize([new]))
+             for old, new in zip(runs["baseline"], runs["candidate"])]
+    report = dict(binaries=hashes, affinity=affinity, order=order, rounds=rounds, runs=runs, summary=summaries,
+                  candidate_over_baseline=ratios, pair_ratios=pairs,
+                  publication_timings={name: publication_timings(group) for name, group in runs.items()})
+    (output / "paired.json").write_text(json.dumps(report, indent=2))
+    print(json.dumps(ratios), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=("applications", "checkpoints", "staging", "mixed"))
+    parser.add_argument("suite", choices=("applications", "checkpoints", "staging", "mixed", "performance", "ninep", "paired"))
     parser.add_argument("binary", type=Path)
     parser.add_argument("output", type=Path, help="new directory for JSON reports only")
+    parser.add_argument("--baseline", type=Path, help="native comparison binary for paired runs")
     parser.add_argument("--expect-arch", choices=ELF_MACHINES, required=True)
     parser.add_argument("--unrestricted", action="store_true",
                         help="mixed only: run five rounds with inherited CPU affinity and priority")
     counts = parser.add_mutually_exclusive_group()
     counts.add_argument("--commits", type=int, help="total commits split across 2, 8 and 16 vCPUs")
-    counts.add_argument("--rounds", type=int, help="checkpoint commits per guest CPU count (20 by default)")
+    counts.add_argument("--rounds", type=int, help="commits per guest CPU count or samples per paired process")
     args = parser.parse_args()
+    if (args.suite == "paired") != (args.baseline is not None):
+        parser.error("paired requires --baseline and other suites forbid it")
     if args.unrestricted and args.suite != "mixed":
-        parser.error("--unrestricted applies only to mixed")
-    if args.rounds is not None or args.commits is not None:
+        parser.error("--unrestricted requires mixed")
+    if args.suite == "paired":
+        if args.commits is not None or args.rounds not in (None, 60, 100):
+            parser.error("paired accepts only --rounds 60 or 100")
+        args.rounds = args.rounds or 60
+    elif args.rounds is not None or args.commits is not None:
         if args.suite != "checkpoints":
             parser.error("commit counts apply only to checkpoints")
         try:
@@ -285,6 +444,15 @@ def main():
     }, indent=2))
     if args.suite == "applications":
         applications.run(binary, kernel, args.output)
+    elif args.suite == "paired":
+        baseline = args.baseline.resolve()
+        require_native(baseline, args.expect_arch)
+        paired_performance(binary, baseline, kernel, args.output, args.rounds)
+    elif args.suite == "ninep":
+        ninep(binary, kernel, args.output)
+    elif args.suite == "performance":
+        performance(binary, kernel, args.output)
+        restore_performance(binary, kernel, args.output)
     elif args.suite == "staging":
         staging(binary, kernel, args.output)
     elif args.suite == "mixed":

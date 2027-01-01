@@ -20,19 +20,20 @@ The [Rust example](../../examples/native-unkernel/README.md) stores command resu
 
 ## Configure the host
 
-Enable `cellule-container/unkernel-wasmtime` (Rust 1.98+). Package the [pinned kernel](../../tools/qualification/unkernel/fetch.py) as a file or with `include_bytes!`.
-Compile once and share the image. Native execution needs neither Node.js nor Docker.
+Enable `cellule-container/unkernel-wasmtime` (Rust 1.98+). Package the [pinned kernel](../../tools/qualification/unkernel/fetch.py) as a file or with `include_bytes!`. Compile once and share the image. Native execution needs neither Node.js nor Docker.
 
 | Image constructor | Behavior |
 | --- | --- |
 | `Image::compile_cached(&bytes, directory)` | Verify the kernel on load. Protect the private absolute cache like executable code. Keys cover kernel, CPU profile and rewriter. Guest data stays out. |
 | `Image::compile_cached_compute(&bytes, directory)` | Scan RAM on capture. Restore private copy-on-write mappings on Linux and macOS when possible, otherwise copy saved pages. |
 | `Image::compile_jit(&bytes, 256)` | Experimental single-CPU acceleration for trusted jobs. No disk cache. |
-| `Image::compile_cached_jit(&bytes, directory, 256)` | Reuse the compute kernel cache. Each VM compiles its own guest blocks in memory, including after recovery. |
+| `Image::compile_cached_jit(&bytes, directory, 256)` | Reuse the compute kernel cache. Identical blocks in one VM share live native code. Guest translations start cold by default. |
 
-- Each VM allows 1–512 attempts and 2 MiB of cumulative Wasm. The 16 MiB live limit counts each full image once until its slot and last store release it. ARM64 Linux can save RAM with sealed sparse files (one descriptor per image). Budget separately for compiler scratch, stores and kernel.
-- Reuse starts after 1,280 stub calls. Costly compiles raise thresholds. Exhaustion triggers interpretation. Image pressure pauses compilation until that size fits again. Optimization stops at 4 KiB for standalone blocks, 3 KiB for growing regions and 12 KiB for full 16-member regions. `with_fast_jit_compilation()?` skips optimization. `with_jit_chaining()?` enables private tables.
-- Stores hold up to 1,024 extra bindings per VM until teardown. In `guest_jit_stats()`, `native_bytes` counts cumulative charges and `peak_vm_bytes` tracks peak live bytes in one VM. `chained` counts tail-call translations, `rebound` counts reuse and `binding_limit` counts capacity fallbacks.
+- For repeated trusted jobs, `image.with_jit_translation_cache(8 << 20)?` retains compiled modules in memory across boots. Budget up to 16 MiB extra per image and up to 512 entries. Timing can reveal previous jobs, so keep images separate across trust domains. RAM, instances, tables and budgets remain private. Snapshots exclude the cache.
+- Each VM allows 1–512 attempts and 2 MiB of cumulative Wasm, including reinstalls. Exhaustion triggers interpretation. The 16 MiB limit charges images until their last slot and Store release. ARM64 Linux supports sealed sparse images (one descriptor each). Budget separately for compiler scratch, stores and kernel.
+- Rebinding starts after 1,280 stub calls. Costly translations double the 163,840 promotion threshold. `with_fast_jit_compilation()?` skips optimization. `with_jit_chaining()?` enables private tables.
+- Quick compilation starts at 3 KiB for growing regions, 16 KiB for standalone blocks and 24 KiB for full regions. Without an image translation cache, the full-region cutoff drops to 16 KiB after the VM admits 512 KiB of source.
+- Each VM allows 1,024 additional Store bindings until teardown. In `guest_jit_stats()`, `native_bytes` counts cumulative charges, `peak_vm_bytes` peak live bytes, `evicted` inactive images retired under pressure, `chained` tail-call translations, `reused` live VM hits, `cache_hits` image hits, `cache_bytes` retained code, `rebound` task bindings and `binding_limit` capacity fallbacks.
 
 This example uses `anyhow` and reads `unkernel.wasm` from the working directory. Share the provider and pass the cell context to each job.
 
@@ -64,8 +65,7 @@ async fn count_lines(
 }
 ```
 
-[Each job](unkernel/job.rs) gets a private guest within the provider's capacity.
-A job leaves existing shells alone. Supply up to 32 distinct absolute file paths
+[Each job](unkernel/job.rs) gets a private guest within the provider's capacity. A job leaves existing shells alone. Supply up to 32 distinct absolute file paths
 under existing directories and at most 1 MiB of input in total. Files use mode
 `0600`. Only use trusted commands. Pass request data through files.
 
@@ -225,8 +225,8 @@ The native backend can preserve guest RAM, running Linux processes and the
 disposable root overlay between jobs. Linux parks its tasks at a consistent
 point. Cellule retires the original guest before returning the checkpoint.
 
-On a busy multi-CPU guest, Cellule waits up to 500 ms for the reported blocker
-then retries parking once within the original deadline. It never replays the command.
+Before capture, a busy multi-CPU guest gets one park retry after up to 500 ms. A blocking
+task allows two more after 1 and 2 seconds. The deadline holds and commands never replay.
 
 ```rust,no_run
 use cellule::sdk::{containers::ExecOutput, Context};

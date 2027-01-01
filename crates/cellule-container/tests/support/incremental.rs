@@ -185,6 +185,12 @@ pub(super) async fn invoke(context: &Context, provider: &Unkernel, stage: &str) 
                 // the authenticated bytes in SQLite must still prevent boot.
                 drop(source.fork(context, "damaged").await?);
                 let mut child = provider.workspace(context, "damaged").await?;
+                let mut delta = source.fork(context, "damaged-delta").await?;
+                command(&mut delta, context, "echo overlay >/tmp/name").await?;
+                ensure!(delta.last_publication().is_some_and(|p| p.incremental));
+                delta.hibernate(context).await?;
+                drop(delta);
+                let mut delta = provider.workspace(context, "damaged-delta").await?;
                 let (_, _, changed) = db.sql(
                     "UPDATE unkernel_workspace_parts SET data=zeroblob(length(data)) WHERE part=0",
                     &[],
@@ -197,9 +203,61 @@ pub(super) async fn invoke(context: &Context, provider: &Unkernel, stage: &str) 
                     "{err:#}"
                 );
                 ensure!(child.generation() == before && !child.resident());
+                let before = delta.generation();
+                let err = delta.run(context, shell("true")).await.unwrap_err();
+                ensure!(
+                    err.to_string().contains("workspace base changed"),
+                    "{err:#}"
+                );
+                ensure!(delta.generation() == before && !delta.resident());
+                delta.delete(context).await?;
                 child.delete(context).await?;
             }
             source.delete(context).await?;
+            ensure!(stored_bytes(&db)? == 0);
+        }
+        "inc-replace" => {
+            let mut ws = provider.create_workspace(context, "replace").await?;
+            command(&mut ws, context, "echo base >/tmp/data").await?;
+            command(&mut ws, context, "echo old >/tmp/data").await?;
+            ensure!(ws.last_publication().is_some_and(|p| p.incremental));
+            let before = stored_bytes(&db)?;
+            // Fail precisely between reclamation and replacement. The next
+            // cold open must see the old head, delta and its only base.
+            db.sql(
+                "CREATE TRIGGER reject_delta BEFORE INSERT ON unkernel_workspace_deltas
+                 WHEN NOT EXISTS (SELECT 1 FROM unkernel_workspace_deltas)
+                 BEGIN SELECT RAISE(ABORT,'replacement refused'); END",
+                &[],
+            )?;
+            let error = ws
+                .run(context, shell("echo lost >/tmp/data"))
+                .await
+                .unwrap_err();
+            ensure!(
+                format!("{error:#}").contains("replacement refused"),
+                "{error:#}"
+            );
+            ensure!(ws.generation() == 2 && !ws.resident() && stored_bytes(&db)? == before);
+            db.sql("DROP TRIGGER reject_delta", &[])?;
+            drop(ws);
+            let mut ws = provider.workspace(context, "replace").await?;
+            ensure!(ws.generation() == 2);
+            ensure!(
+                command(&mut ws, context, "cat /tmp/data; echo pinned >/tmp/data").await?
+                    == b"old\n"
+            );
+            ensure!(ws.last_publication().is_some_and(|p| p.incremental));
+            ws.save_template(context, "pin").await?;
+            command(&mut ws, context, "echo new >/tmp/data").await?;
+            ws.delete(context).await?;
+            let pin = provider.load_template(context, "pin").await?;
+            let result = provider
+                .run_prepared(context, &pin, shell("cat /tmp/data"))
+                .await?;
+            ensure!(result.exit_code == 0 && result.stdout == b"pinned\n");
+            pin.invalidate();
+            provider.delete_template(context, "pin").await?;
             ensure!(stored_bytes(&db)? == 0);
         }
         "inc-validate" => {
@@ -309,6 +367,7 @@ async fn workspace_forks_under_load() -> Result<()> {
         "inc-limit",
         "inc-create",
         "inc-restore",
+        "inc-replace",
         "inc-validate",
         "inc-resident",
     ];

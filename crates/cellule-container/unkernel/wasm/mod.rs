@@ -21,6 +21,7 @@ mod input;
 pub(super) use input::Input;
 mod jit;
 pub use jit::GuestJitStats;
+mod jit_cache;
 mod jit_dispatch;
 mod jit_region;
 mod jit_stubs;
@@ -353,23 +354,28 @@ impl Guest {
             "/bin/busybox"
         };
 
-        // Mix independent host randomness before staging job data. Keep the
-        // seed off the process command line. This cannot reset user-space PRNGs.
-        const SEED: &str = r#"echo "$1" > /proc/sys/kernel/hostname; exec "$0" cat > /dev/urandom"#;
-        // Use one guest shell for the root check and identity setup. The
-        // explicit exit covers both sides of the check's AND list under sh -e.
-        let script = if self.verify_root {
-            // Drain the seed on rejection too. Otherwise a fast exit can
-            // close the socket before the caller sees the root-check status.
-            format!("{ROOT_CHECK} || {{ \"$0\" cat >/dev/null; exit 90; }}\n{SEED}")
-        } else {
-            SEED.to_owned()
-        };
-        let opts = json!({"cmd":[shell,"sh","-ec",script,shell,name]});
-        let (_, _, status) =
-            tty::output(&self.client, &Env::new(), &opts, &random[16..], 4096).await?;
+        // Feed ash a single script through stdin. Only host-generated
+        // hex and fixed commands enter it. Keep the 32-byte seed off argv
+        // and use builtins for both writes, without a second exec or a
+        // byte-at-a-time shell read. This cannot reset user-space PRNGs.
+        let mut script = String::new();
+        if self.verify_root {
+            script.push_str(ROOT_CHECK);
+            script.push_str(" || exit 90\n");
+        }
+        let seed = hex::encode(&random[16..]);
+        script.push_str(&format!(
+            "PATH=/dev/null\necho {name} > /proc/sys/kernel/hostname\necho {seed} > /dev/urandom\necho ready\n"
+        ));
+        let opts = json!({"cmd":[shell,"sh","-es"]});
+        let (out, _, status) =
+            tty::output(&self.client, &Env::new(), &opts, script.as_bytes(), 4096).await?;
         anyhow::ensure!(status != 90, "configured root failed to boot");
-        anyhow::ensure!(status == 0, "failed to initialize cloned guest");
+        // EOF alone can terminate sh -s successfully after a short input.
+        anyhow::ensure!(
+            status == 0 && out == b"ready\n",
+            "failed to initialize cloned guest"
+        );
         Ok(())
     }
 

@@ -434,7 +434,7 @@ fn trees_validate_parents_and_directory_budgets() -> Result<()> {
     assert_eq!(replies[4], 111);
     assert_eq!(&replies[7..9], &[3, 0]);
     assert_eq!([replies[9], replies[22], replies[35]], [0x80, 0x80, 0]);
-    assert_eq!(server.fids[&2], 2);
+    assert_eq!(server.fids[&2].id, 2);
     Ok(())
 }
 
@@ -475,9 +475,9 @@ fn expanded_private_tree_paginates_by_stable_slot_after_a_move() -> Result<()> {
         tree::rename(&mut files, 1, 2, "renamed").unwrap();
         assert_eq!(tree::walk(&files, 1, ".."), Ok(2));
         assert_eq!(tree::walk(&files, 1, "f4093"), Ok(4096));
-        assert_eq!(tree::links(&files, ROOT), 3);
-        assert_eq!(tree::links(&files, 2), 3);
-        assert_eq!(tree::links(&files, 3), 0);
+        assert_eq!(files.links(ROOT), 3);
+        assert_eq!(files.links(2), 3);
+        assert_eq!(files.links(3), 0);
         assert_eq!(files.used, 4094);
     }
     assert!(page(&mut server, cookie)?.ends_with(b"f0001"));
@@ -511,7 +511,7 @@ fn larger_shares_charge_each_private_inode_once_and_require_an_explicit_grant() 
             Err(28)
         );
         tree::unlink(&mut files, 1, false).unwrap();
-        assert_eq!(tree::links(&files, 1), 1);
+        assert_eq!(files.links(1), 1);
         assert_eq!(files.used, 9 << 20);
         share::change(&mut files, 0, 0, None)?;
         assert_eq!(files.used, 1 << 20);
@@ -617,7 +617,7 @@ fn hard_links_share_io_and_survive_rename_replacement_and_unlink() -> Result<()>
         assert_eq!(tree::inode(&files, alias), owner);
         let d = tree::create(&mut files, ROOT, "d", File::Private(vec![1], 0o600)).unwrap();
         tree::rename(&mut files, d, ROOT, "b").unwrap();
-        assert_eq!(tree::links(&files, owner), 1);
+        assert_eq!(files.links(owner), 1);
     }
     let mut records = next.contents()?;
     records.sort();
@@ -662,7 +662,7 @@ fn hard_links_cannot_escape_grants_form_cycles_or_double_charge_data() -> Result
             tree::link(&mut files, ROOT, i, &format!("alias{i}")).unwrap();
         }
         assert_eq!(tree::link(&mut files, ROOT, 1, "extra"), Err(28));
-        assert_eq!(tree::links(&files, 1), 128);
+        assert_eq!(files.links(1), 128);
         share::change(&mut files, 0, 0, Some(b"x"))?;
         assert!(share::change(&mut files, 0, share::MAX, Some(b"x")).is_err());
     }
@@ -855,5 +855,204 @@ fn directory_mount_freezes_names_and_rejects_links_and_overflow() -> Result<()> 
         std::fs::write(tmp.path().join(i.to_string()), [])?;
     }
     assert!(Input::directory(&root, false).is_err());
+    Ok(())
+}
+
+#[test]
+fn append_is_per_fid_and_tracks_eof_through_hard_links_and_truncation() -> Result<()> {
+    let input = Input::private(vec![
+        ("a".into(), b"abc".to_vec()),
+        ("//b//a".into(), vec![]),
+    ])?;
+    let mut server = Server::new(input.clone());
+    server.bind(1, 1).unwrap();
+    server.bind(2, 2).unwrap();
+    let mut open = 1u32.to_le_bytes().to_vec();
+    open.extend((DOTL_APPEND | 1).to_le_bytes());
+    assert_eq!(exchange(&mut server, 12, &open)?[4], 13);
+    let write = |server: &mut Server, fid: u32, byte: u8| -> Result<()> {
+        let mut request = fid.to_le_bytes().to_vec();
+        request.extend(0u64.to_le_bytes());
+        request.extend(1u32.to_le_bytes());
+        request.push(byte);
+        assert_eq!(
+            exchange(server, 118, &request)?,
+            frame(119, &1u32.to_le_bytes())
+        );
+        Ok(())
+    };
+    write(&mut server, 1, b'd')?;
+    write(&mut server, 2, b'X')?;
+    assert_eq!(attributes(&mut server, 1)?.2, 4);
+    assert_eq!(exchange(&mut server, 26, &setattr(2, 8, 0, 2))?[4], 27);
+    write(&mut server, 1, b'e')?;
+    assert_eq!(exchange(&mut server, 120, &1u32.to_le_bytes())?[4], 121);
+    server.bind(1, 1).unwrap();
+    write(&mut server, 1, b'Y')?;
+    let mut stored = input.contents()?;
+    stored.sort();
+    assert_eq!(
+        stored,
+        vec![("//b//a".into(), vec![]), ("a".into(), b"Ybe".to_vec())]
+    );
+    Ok(())
+}
+
+#[test]
+fn directory_only_opens_fail_before_truncation_and_create_preserves_append() -> Result<()> {
+    let input = Input::private(vec![("a".into(), b"abc".to_vec())])?;
+    let mut server = Server::new(input.clone());
+    server.bind(1, 1).unwrap();
+    server.bind(2, ROOT).unwrap();
+    let mut open = 1u32.to_le_bytes().to_vec();
+    open.extend((DOTL_DIRECTORY | 0o1000).to_le_bytes());
+    assert_eq!(
+        exchange(&mut server, 12, &open)?,
+        frame(7, &20u32.to_le_bytes())
+    );
+    let mut create = b"\x02\0\0\0\x01\0b".to_vec();
+    create.extend((DOTL_APPEND | 1).to_le_bytes());
+    create.extend(0o600u32.to_le_bytes());
+    create.extend(0u32.to_le_bytes());
+    assert_eq!(exchange(&mut server, 14, &create)?[4], 15);
+    for _ in 0..2 {
+        assert_eq!(
+            exchange(&mut server, 118, b"\x02\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0x")?[4],
+            119
+        );
+    }
+    assert_eq!(
+        input.contents()?,
+        vec![("a".into(), b"abc".to_vec()), ("b".into(), b"xx".to_vec())]
+    );
+    Ok(())
+}
+
+#[test]
+fn directory_link_counts_follow_replacement_detach_and_inferred_parents() -> Result<()> {
+    let frozen = Input::new([
+        ("x/y/z".into(), Bytes::new()),
+        ("x/w/t".into(), Bytes::new()),
+    ])?;
+    let files = frozen.files.lock().unwrap();
+    assert_eq!(files.links(ROOT), 3);
+    assert_eq!(files.links(files.resolve("x").unwrap()), 4);
+    drop(files);
+    let input = Input::private(vec![("x/".into(), vec![]), ("y/".into(), vec![])])?;
+    let mut files = input.files.lock().unwrap();
+    let a = tree::create(&mut files, 1, "a", File::Directory(0o700)).unwrap();
+    let b = tree::create(&mut files, 2, "b", File::Directory(0o700)).unwrap();
+    assert_eq!((files.links(1), files.links(2)), (3, 3));
+    tree::rename(&mut files, a, 2, "b").unwrap();
+    assert_eq!((files.links(1), files.links(2)), (2, 3));
+    assert_eq!((files.links(a), files.links(b)), (2, 0));
+    tree::unlink(&mut files, a, true).unwrap();
+    assert_eq!(
+        (files.links(a), files.links(2), files.links(ROOT)),
+        (0, 2, 4)
+    );
+    Ok(())
+}
+
+// Time the real wire decoder and response builder with a fixed amount of
+// work per sample. Keep tree construction, validation and JSON outside the
+// timer. Both size orders exercise the same warmed server and reply buffer.
+#[tokio::test]
+async fn private_tree_wire_performance() -> Result<()> {
+    let domain = cellule::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain.run(async { measure_private_tree() }).await;
+    domain.shutdown().await;
+    result?
+}
+
+fn measure_private_tree() -> Result<()> {
+    use crate::unkernel::ShareLimits;
+    use cellule::asyncrt::instant;
+    use serde_json::json;
+
+    let mut servers = Vec::new();
+    for entries in [16usize, 512, 4096] {
+        let mut tree: Vec<_> = (0..entries - 1)
+            .map(|i| (format!("d{i:04}/"), vec![]))
+            .collect();
+        tree.push(("d0000/file".into(), vec![0x35; 4096]));
+        let input = Input::private_with_limits(tree, ShareLimits::new(entries, 1)?)?;
+        let mut server = Server::new(input);
+        server.bind(1, ROOT).unwrap();
+        assert_eq!(attributes(&mut server, 1)?.1, entries as u64 + 1);
+        let stat = exchange(&mut server, 8, &1u32.to_le_bytes())?;
+        assert_eq!(u64::from_le_bytes(stat[23..31].try_into()?), 255);
+        assert_eq!(u64::from_le_bytes(stat[47..55].try_into()?), 0);
+        servers.push((entries, server));
+    }
+
+    let mut attr = 1u32.to_le_bytes().to_vec();
+    attr.extend(0x7ffu64.to_le_bytes());
+    let walk = frame(110, b"\x01\0\0\0\x02\0\0\0\x02\0\x05\0d0000\x04\0file");
+    let range = |fid: u32, count: u32| {
+        let mut bytes = fid.to_le_bytes().to_vec();
+        bytes.extend(0u64.to_le_bytes());
+        bytes.extend(count.to_le_bytes());
+        bytes
+    };
+    let mut page = range(2, 4096);
+    page.extend([0xa7; 4096]);
+    let clunk = frame(120, &2u32.to_le_bytes());
+    let metadata = [frame(24, &attr), frame(8, &1u32.to_le_bytes())].concat();
+    let lookup = [walk.clone(), clunk.clone()].concat();
+    let listing = frame(40, &range(1, 29 * 8));
+    let transfer = [walk, frame(118, &page), frame(116, &range(2, 4096)), clunk].concat();
+    let cases = [
+        ("getattr_statfs", metadata, &[25, 9][..]),
+        ("walk_clunk", lookup, &[111, 121][..]),
+        ("readdir_8", listing, &[41][..]),
+        ("walk_write_read_clunk", transfer, &[111, 119, 117, 121][..]),
+    ];
+    let mut samples = Vec::new();
+    let iterations = if cfg!(debug_assertions) { 2 } else { 128 };
+    for round in 0..20 {
+        let reverse = round % 2 == 1;
+        for i in 0..servers.len() {
+            let index = if reverse { servers.len() - 1 - i } else { i };
+            let (entries, server) = &mut servers[index];
+            for (case, request, kinds) in &cases {
+                let mut reply = Vec::new();
+                server.feed(request, &mut reply)?;
+                let mut frames = reply.as_slice();
+                for &kind in *kinds {
+                    assert_eq!(frames[4], kind);
+                    let size = u32::from_le_bytes(frames[..4].try_into()?) as usize;
+                    let (response, tail) = frames.split_at(size);
+                    match kind {
+                        41 => assert_eq!(response.len(), 11 + 29 * 8),
+                        111 => assert_eq!(&response[7..9], &2u16.to_le_bytes()),
+                        119 => assert_eq!(&response[7..], &4096u32.to_le_bytes()),
+                        117 => assert_eq!(&response[11..], &[0xa7; 4096]),
+                        _ => {}
+                    }
+                    frames = tail;
+                }
+                assert!(frames.is_empty());
+                let expected = reply.clone();
+                let start = instant();
+                for _ in 0..iterations {
+                    reply.clear();
+                    server.feed(request, &mut reply)?;
+                    std::hint::black_box(&reply);
+                }
+                let elapsed = start.elapsed().as_nanos();
+                assert_eq!(reply, expected);
+                assert_eq!(server.fids.len(), 1);
+                samples.push(
+                    json!({"entries":entries, "case":case, "round":round, "reverse":reverse,
+                    "ns":elapsed}),
+                );
+            }
+        }
+    }
+    assert_eq!(samples.len(), 240);
+    let report = json!({"iterations":iterations, "samples":samples});
+    cellule::cli_output::Output::new(cellule::cli_output::Format::Text)
+        .line(format_args!("NINEP {report}"))?;
     Ok(())
 }

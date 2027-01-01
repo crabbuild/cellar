@@ -31,6 +31,7 @@ struct Comparison {
     rounds: usize,
     mode: TransferMode,
     matched: bool,
+    restore_only: bool,
     transfer_bytes: usize,
     progress: Arc<Mutex<Progress>>,
 }
@@ -201,11 +202,52 @@ fn check(out: cellule::sdk::containers::ExecOutput, expected: &[u8]) -> Result<(
     Ok(())
 }
 
+impl Comparison {
+    // Run the same CPU workload after each restore. Unlike a warm loop, no
+    // invocation can inherit RAM writes, task bindings or a prior VM budget.
+    async fn restored_shells(&self, ctx: &Context) -> Result<Output> {
+        let template = self.runtime.prepare(ctx, Job::new(["true"])).await?;
+        let mut rows = Vec::with_capacity(self.rounds);
+        let stats = || self.image.guest_jit_stats().context("expected a JIT image");
+        let mut previous = stats()?;
+        for round in 1..=self.rounds {
+            self.progress
+                .lock()
+                .unwrap()
+                .enter(round, "restore and translate");
+            let script = "test ! -e /tmp/iteration; touch /tmp/iteration; i=0; while [ $i -lt 4096 ]; do i=$((i+1)); done; echo $i";
+            let job = Job::new(["sh", "-ec", script]);
+            let start = cellule::asyncrt::instant();
+            let (output, ready) = self.runtime.run_prepared_timed(ctx, &template, job).await?;
+            let elapsed = start.elapsed();
+            check(output, b"4096\n")?;
+            ensure!(ready <= elapsed && self.runtime.active_guests() == 0);
+            let current = stats()?;
+            rows.push(json!({
+                "startup_us": ready.as_micros(), "elapsed_us": elapsed.as_micros(),
+                "installed": current.installed - previous.installed,
+                "reused": current.reused - previous.reused,
+                "cache_hits": current.cache_hits - previous.cache_hits,
+                "compile_ns": current.compile_ns - previous.compile_ns,
+            }));
+            previous = current;
+        }
+        template.invalidate();
+        ensure!(self.runtime.retained_template_bytes() == 0);
+        Ok(Output::Http(
+            Response::from_json(&json!({"restores": rows}))?.into_http(ctx)?,
+        ))
+    }
+}
+
 impl Cell for Comparison {
     fn invoke(self: Arc<Self>, ctx: Context, event: Invocation) -> HandlerFuture<Output> {
         Box::pin(async move {
             if !matches!(event, Invocation::Fetch(_)) {
                 return Ok(Output::Done);
+            }
+            if self.restore_only {
+                return self.restored_shells(&ctx).await;
             }
             if self.mode == TransferMode::Shared {
                 return self.shared_files(&ctx).await;
@@ -366,19 +408,24 @@ impl Cell for Comparison {
             check(parent.run(&ctx, shell("echo parent >/tmp/id")).await?, b"")?;
             let mut samples = Vec::new();
             let mut publications = Vec::new();
+            let mut startup = Vec::with_capacity(self.rounds);
             for ((warm_us, shell_us, [file, hash, compression]), (upload, download)) in
                 warm.into_iter().zip(transfers)
             {
                 let round = samples.len() + 1;
                 progress(round, "restore prepared guest");
                 let start = cellule::asyncrt::instant();
-                check(
-                    self.runtime
-                        .run_prepared(&ctx, &template, Job::new(["uname", "-s"]))
-                        .await?,
-                    b"Linux\n",
-                )?;
+                let (output, ready) = self
+                    .runtime
+                    .run_prepared_timed(&ctx, &template, Job::new(["uname", "-s"]))
+                    .await?;
+                check(output, b"Linux\n")?;
                 let prepared = start.elapsed().as_micros();
+                ensure!(
+                    ready.as_micros() <= prepared,
+                    "startup exceeded prepared call"
+                );
+                startup.push(ready.as_micros());
                 progress(round, "fork child and commit");
                 let start = cellule::asyncrt::instant();
                 let mut child = parent.fork(&ctx, "child").await?;
@@ -432,6 +479,7 @@ impl Cell for Comparison {
             progress(0, "serialize results");
             report["samples"] = json!(samples);
             report["publications"] = json!(publications);
+            report["prepared_startup_us"] = json!(startup);
             if !activity.is_empty() {
                 report["jit_activity"] = json!(activity);
             }
@@ -449,6 +497,10 @@ fn main() -> Result<()> {
     let cpus = args.next().context("cpus")?.parse()?;
     ensure!((1..=100).contains(&rounds));
     let profile = args.next();
+    let restore_only = matches!(
+        profile.as_deref(),
+        Some("restore-jit" | "restore-jit-cache")
+    );
     let matched = matches!(profile.as_deref(), Some("matched" | "matched-jit" | "pipe"));
     let kernel = std::fs::read(if matched {
         input.join("smp.wasm")
@@ -502,7 +554,11 @@ fn main() -> Result<()> {
         Some("parallel-compact-compute") if cpus == 1 => {
             Image::compile_cached_parallel_compact_compute(&kernel, &cache, COMPILER_THREADS)?
         }
-        Some("parallel-cached-jit" | "matched-jit") if cpus == 1 => {
+        Some("restore-jit-cache") if cpus == 1 => {
+            Image::compile_cached_parallel_jit(&kernel, &cache, 256, COMPILER_THREADS)?
+                .with_jit_translation_cache(8 << 20)?
+        }
+        Some("parallel-cached-jit" | "matched-jit" | "restore-jit") if cpus == 1 => {
             Image::compile_cached_parallel_jit(&kernel, &cache, 256, COMPILER_THREADS)?
         }
         Some("parallel") => {
@@ -560,6 +616,7 @@ fn main() -> Result<()> {
                     rounds,
                     mode,
                     matched,
+                    restore_only,
                     transfer_bytes,
                     progress: current.clone(),
                 })
@@ -585,7 +642,12 @@ fn main() -> Result<()> {
         report["compile_us"] = json!(compile_us);
         if matches!(
             profile.as_str(),
-            "parallel" | "parallel-compact-compute" | "parallel-cached-jit" | "matched-jit"
+            "parallel"
+                | "parallel-compact-compute"
+                | "parallel-cached-jit"
+                | "matched-jit"
+                | "restore-jit"
+                | "restore-jit-cache"
         ) {
             report["compiler_threads"] = json!(COMPILER_THREADS);
         }
@@ -596,8 +658,9 @@ fn main() -> Result<()> {
                 stats.installed > 0 && stats.rejected == 0,
                 "guest JIT: {stats:?}"
             );
-            report["jit"] = json!({"installed":stats.installed, "exhausted":stats.exhausted,
-                "rebound":stats.rebound,"binding_limit":stats.binding_limit,
+            report["jit"] = json!({"installed":stats.installed, "exhausted":stats.exhausted,"evicted":stats.evicted,
+                "cache_hits":stats.cache_hits,"cache_bytes":stats.cache_bytes,
+                "reused":stats.reused,"rebound":stats.rebound,"binding_limit":stats.binding_limit,
                 "chained":stats.chained, "dispatch_tables":stats.dispatch_tables,
                 "rejected":stats.rejected, "source_bytes":stats.source_bytes,
                 "native_bytes":stats.native_bytes, "peak_vm_bytes":stats.peak_vm_bytes,

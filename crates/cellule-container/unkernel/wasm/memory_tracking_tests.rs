@@ -416,10 +416,19 @@ fn dirty_and_full_captures_agree_across_cow_siblings_and_reuse() -> Result<()> {
     let c = memory()?;
     let fc = memory()?;
     let mut tc = Tracker::default();
+    host::put(&fc, 0, &[9; 17])?;
     // SAFETY: c has not been handed to a guest.
     unsafe {
         restored.restore(&c, 0, Some(&fc), &mut tc)?;
     }
+    let mut expected = vec![0; 16];
+    for (at, patch) in &restored.overlay {
+        expected[at / PAGE..(at + patch.len()).div_ceil(PAGE)].fill(1);
+    }
+    assert_eq!(expected[2], 1); // Explicit erasure of a previously live page.
+    assert!(expected.contains(&0));
+    assert_eq!(host::read(&fc, 0, 16)?, expected);
+    assert_eq!(host::read(&fc, 16, 1)?, [9]); // Paired-mark sentinel.
     assert_eq!(host::read(&c, 2 * PAGE, PAGE)?, vec![0; PAGE]);
     assert_eq!(host::read(&c, 3 * PAGE, PAGE)?, vec![0; PAGE]);
     compare(&mut tc, &c, &fc, &[], 0)?;

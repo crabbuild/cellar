@@ -5,6 +5,8 @@
 #![recursion_limit = "256"]
 
 mod host;
+#[cfg(unix)]
+mod ninep;
 use anyhow::{ensure, Context as _, Result};
 use cellule::sdk::{http::Response, Cell, Context, HandlerFuture, Invocation, Output};
 use cellule_container::{
@@ -56,6 +58,23 @@ impl Cell for Probe {
                 );
                 exits.push(n);
             }
+            // Run storage workloads outside the peer lifecycle timer. A
+            // native exit is required for every guest, including writeback.
+            #[cfg(unix)]
+            let ninep = {
+                let mut results = Vec::new();
+                for case in ninep::CASES {
+                    let before = self.1.native_syscalls();
+                    let elapsed = ninep::measure(&self.0, &ctx, &format!("{case}-16")).await?;
+                    let exits = self.1.native_syscalls() - before;
+                    ensure!(exits > 0, "9P workload did not execute on hardware");
+                    results
+                        .push(json!({"case": case, "elapsed_us": elapsed, "syscall_exits": exits}));
+                }
+                results
+            };
+            #[cfg(not(unix))]
+            let ninep: Vec<serde_json::Value> = Vec::new();
             let live = self.0.resource_usage().context("missing governor")?;
             ensure!(live.peak_memory_bytes == LIVE_MIB << 20 && live.memory_bytes == 0);
             // The only copy of this data is in guest tmpfs. Retire the
@@ -96,7 +115,7 @@ impl Cell for Probe {
             ensure!(usage.guests == 0 && usage.vcpus == 0);
             Ok(Output::Http(
                 Response::from_json(
-                    &json!({"engine":"hvf","syscall_exits":exits,"durable_syscall_exits":durable_exits,"boot_run_retire_us":elapsed,
+                    &json!({"engine":"hvf","ninep":ninep,"syscall_exits":exits,"durable_syscall_exits":durable_exits,"boot_run_retire_us":elapsed,
                         "cache_hit": self.1.cache_hit(), "live_reserved_bytes": live.peak_memory_bytes,
                         "peak_checkpoint_bytes": usage.peak_checkpoint_bytes, "peak_reserved_bytes": usage.peak_memory_bytes}),
                 )?

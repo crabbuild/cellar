@@ -77,18 +77,22 @@ pub(super) async fn progress(store: Arc<object_store::memory::InMemory>, stop: b
         },
     )
     .await?;
-    let source_name = cell_away_from_apply(cluster.birth.route(), "checkpoint")?;
-    let held_name = cell_away_from_apply(cluster.birth.route(), "held")?;
+
+    // With exactly two workers, both cells share the worker opposite
+    // apply. Holding the query then fences handoff without blocking proof.
+    const WORKERS: usize = 2;
+    let route = cluster.birth.route();
+    let source_name = cell_away_from_apply(route, "checkpoint", WORKERS)?;
+    let other_name = cell_away_from_apply(route, "query", WORKERS)?;
     let initial = RuntimeCluster::from_cluster(cluster, 256, 256, 1_000_000).await?;
     let (mut fixture, route, source, other) =
-        enroll_named_sql_cells(initial, true, filesystem, true, [&source_name, &held_name]).await?;
+        enroll_named_sql_cells(initial, true, filesystem, true, [&source_name, &other_name])
+            .await?;
     for node in 0..3 {
-        // Both cells run on one SQL worker and the group's applies return
-        // through the other, so holding the cells' worker leaves apply running.
         let pool = CellGroupSqlPool::start(
             &fixture.cluster.voters[node].log,
             CellSqlLimits {
-                workers: ISOLATED_SQL_WORKERS,
+                workers: WORKERS,
                 queue_per_worker: 1,
                 max_pending_cells: 2,
                 group_pending_cells: 2,

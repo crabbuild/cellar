@@ -20,6 +20,10 @@ const INVALID: u32 = 22;
 const READ_ONLY: u32 = 30;
 const UNSUPPORTED: u32 = 95;
 
+// Linux 9P2000.L wire flags are independent of the host's open(2) ABI.
+const DOTL_APPEND: u32 = 0o2000;
+const DOTL_DIRECTORY: u32 = 0o200000;
+
 #[derive(Clone)]
 pub(in crate::unkernel) struct Input {
     files: Arc<Mutex<Files>>,
@@ -144,10 +148,16 @@ impl Input {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Fid {
+    id: usize,
+    append: bool,
+}
+
 pub(super) struct Server {
     input: Input,
     limit: usize,
-    fids: BTreeMap<u32, usize>,
+    fids: BTreeMap<u32, Fid>,
     pending: Vec<u8>,
 }
 
@@ -305,7 +315,7 @@ impl Server {
         if self.fids.len() >= 512 || self.fids.contains_key(&fid) {
             return Err(INVALID);
         }
-        self.fids.insert(fid, id);
+        self.fids.insert(fid, Fid { id, append: false });
         Ok(())
     }
 
@@ -339,7 +349,7 @@ impl Server {
             _ => {}
         }
         let fid = input.word()?;
-        let id = *self.fids.get(&fid).ok_or(NOT_FOUND)?;
+        let Fid { id, append } = *self.fids.get(&fid).ok_or(NOT_FOUND)?;
         let directory = self.input.files.clone();
         let mut files = directory.lock().unwrap();
         let writable = self.input.writable;
@@ -373,7 +383,13 @@ impl Server {
                     return Err(INVALID);
                 }
                 if next == fid {
-                    self.fids.insert(fid, dest);
+                    self.fids.insert(
+                        fid,
+                        Fid {
+                            id: dest,
+                            append: false,
+                        },
+                    );
                 } else {
                     self.bind(next, dest)?;
                 }
@@ -399,7 +415,7 @@ impl Server {
                     out.extend(v.to_le_bytes());
                 }
                 for v in [
-                    tree::links(&files, node),
+                    files.links(node),
                     0,
                     len,
                     4096,
@@ -448,12 +464,25 @@ impl Server {
             12 => {
                 // Tlopen
                 let flags = input.word()?;
-                if flags & (3 | 0o100 | 0o1000 | 0o2000) != 0 && (!writable || dir) {
+                if !input.0.is_empty() {
+                    return Err(INVALID);
+                }
+                if flags & DOTL_DIRECTORY != 0 && !dir {
+                    return Err(20); // ENOTDIR, before any truncation.
+                }
+                if flags & (3 | 0o100 | 0o1000 | DOTL_APPEND) != 0 && (!writable || dir) {
                     return Err(READ_ONLY);
                 }
                 if flags & 0o1000 != 0 {
                     share::change(&mut files, node - 1, 0, None).map_err(|_| 5u32)?;
                 }
+                self.fids.insert(
+                    fid,
+                    Fid {
+                        id,
+                        append: self.input.create && flags & DOTL_APPEND != 0,
+                    },
+                );
                 qid(out, node, ty);
                 out.extend(0u32.to_le_bytes());
             }
@@ -472,21 +501,30 @@ impl Server {
             14 if self.input.create && dir => {
                 // Tlcreate creates a regular file and retargets this fid.
                 let name = input.text()?;
-                let _flags = input.word()?;
+                let flags = input.word()?;
                 let mode = input.word()?;
                 let _gid = input.word()?;
                 if !input.0.is_empty() {
                     return Err(INVALID);
                 }
+                if flags & DOTL_DIRECTORY != 0 {
+                    return Err(INVALID);
+                }
                 let mode = permissions(mode, false)?;
                 let child = tree::create(&mut files, id, name, File::Private(Vec::new(), mode))?;
-                self.fids.insert(fid, child);
+                self.fids.insert(
+                    fid,
+                    Fid {
+                        id: child,
+                        append: flags & DOTL_APPEND != 0,
+                    },
+                );
                 qid(out, child, 0);
                 out.extend(0u32.to_le_bytes());
             }
             70 if self.input.create && dir => {
                 // Tlink takes a directory fid, a source fid and a bare name.
-                let source = *self.fids.get(&input.word()?).ok_or(NOT_FOUND)?;
+                let source = self.fids.get(&input.word()?).ok_or(NOT_FOUND)?.id;
                 let name = input.text()?;
                 if !input.0.is_empty() {
                     return Err(INVALID);
@@ -513,7 +551,7 @@ impl Server {
                 } else {
                     id
                 };
-                let target = *self.fids.get(&input.word()?).ok_or(NOT_FOUND)?;
+                let target = self.fids.get(&input.word()?).ok_or(NOT_FOUND)?.id;
                 let name = input.text()?;
                 if !input.0.is_empty() {
                     return Err(INVALID);
@@ -538,6 +576,13 @@ impl Server {
                 if input.0.len() != count {
                     return Err(INVALID);
                 }
+                // Resolve EOF while holding the same tree lock as the
+                // quota check and write. Aliases share the inode, not flags.
+                let offset = if append {
+                    files[node - 1].1.len().map_err(|_| 5u32)?
+                } else {
+                    offset
+                };
                 share::change(&mut files, node - 1, offset, Some(input.0)).map_err(|_| 28u32)?;
                 out.extend((count as u32).to_le_bytes());
             }
@@ -620,22 +665,20 @@ impl Server {
                 // Tstatfs
                 out.extend(0x01021997u32.to_le_bytes());
                 out.extend(4096u32.to_le_bytes());
-                let mut used = 0u64;
-                let mut blocks = 0u64;
-                for (_, file) in files.iter() {
-                    let bytes = file.len().map_err(|_| 5u32)? as u64;
-                    used += bytes;
-                    blocks += bytes.div_ceil(4096);
-                }
                 // Private writes consume bytes, not rounded file blocks.
                 // Names and unlinked inodes remain charged until unmount.
                 // The synthetic root never consumes a guest entry.
                 let (total, free, entries, remaining) = if self.input.create {
                     let capacity = files.limits.bytes as u64;
-                    let free = capacity.checked_sub(used).ok_or(5u32)? / 4096;
+                    let free = capacity.checked_sub(files.used as u64).ok_or(5u32)? / 4096;
                     let slots = files.limits.entries as u64;
                     (capacity / 4096, free, slots + 1, slots - files.len() as u64)
                 } else {
+                    // Live grants may be modified outside this mount.
+                    let mut blocks = 0;
+                    for (_, file) in files.iter() {
+                        blocks += (file.len().map_err(|_| 5u32)? as u64).div_ceil(4096);
+                    }
                     (blocks, 0, files.len() as u64 + 1, 0)
                 };
                 for v in [total, free, free, entries, remaining, 1] {

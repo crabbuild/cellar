@@ -374,6 +374,7 @@ pub(super) async fn setup_with_warm_writers(
     class: &RaftClass,
     warm_writers: usize,
 ) -> Result<(RuntimeCluster, GroupRoute, CellHistory, CellHistory)> {
+    const WORKERS: usize = 2;
     let filesystem: Arc<dyn cellule_ltx::FileSystem> = Arc::new(DirectFileSystem);
     let cluster = birth(
         true,
@@ -383,7 +384,7 @@ pub(super) async fn setup_with_warm_writers(
         RaftRuntimeOptions::default(),
     )
     .await?;
-    let blocked = cell_away_from_apply(cluster.birth.route(), "warm")?;
+    let blocked = cell_away_from_apply(cluster.birth.route(), "warm", WORKERS)?;
     setup_cluster_with_pools(
         true,
         cluster,
@@ -393,7 +394,7 @@ pub(super) async fn setup_with_warm_writers(
             Ok(CellGroupSqlPool::start_with_warm_writers(
                 &fixture.cluster.voters[node].log,
                 CellSqlLimits {
-                    workers: ISOLATED_SQL_WORKERS,
+                    workers: WORKERS,
                     queue_per_worker: 2,
                     max_pending_cells: 2,
                     group_pending_cells: 2,

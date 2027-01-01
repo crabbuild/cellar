@@ -18,7 +18,7 @@ fn all_alignments_and_tails_preserve_adjacent_bytes() -> Result<()> {
     let payload: Vec<u8> = (0..8193).map(|n| (n * 31 + 57) as u8).collect();
     for ram in [bytes, exclusive] {
         for at in 4088..4096 {
-            for len in (0..=40).chain([255, 256, 4095, 4096, 4097, 8193]) {
+            for len in (0..=72).chain([255, 256, 4095, 4096, 4097, 8193]) {
                 let input = &payload[..len];
                 bytes.put(at - 1, &vec![0xac; len + 2])?;
                 ram.put(at, input)?;

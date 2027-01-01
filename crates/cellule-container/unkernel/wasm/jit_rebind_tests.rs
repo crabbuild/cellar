@@ -1,6 +1,6 @@
 // Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-use super::super::jit_stubs::{Plan, WARMUP};
+use super::super::jit_stubs::{Plan, MISS_DELAY, WARMUP};
 use super::*;
 use tokio_util::sync::CancellationToken;
 use wasm_encoder::{
@@ -72,7 +72,7 @@ fn kernel(engine: &Engine) -> Result<Module> {
     elements.active(
         Some(0),
         &ConstExpr::i32_const(FIRST as i32 - 3),
-        Elements::Functions(std::borrow::Cow::Borrowed(&[3; 4])),
+        Elements::Functions(std::borrow::Cow::Borrowed(&[3; 5])),
     );
     m.section(&elements);
     let mut code = CodeSection::new();
@@ -243,8 +243,9 @@ async fn exercise(fast: bool, linked: bool) -> Result<()> {
         let mut sibling = Linker::new(&engine);
         let memory = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
         let other = link(&mut sibling, memory, settings.clone())?;
+        let refresh_vm = other.clone();
         sibling.func_wrap("check", "refresh", move |mut c: Caller<'_, Shared>| {
-            other.refresh(&mut c)
+            refresh_vm.refresh(&mut c)
         })?;
         let mut store = Store::new(&engine, Shared::test_task(CancellationToken::new()));
         let boot = sibling.instantiate_async(&mut store, &image).await?;
@@ -253,6 +254,17 @@ async fn exercise(fast: bool, linked: bool) -> Result<()> {
         assert_eq!(cold.get(&mut store).unwrap_i32(), WARMUP);
         cold.set(&mut store, wasmtime::Val::I32(0))?;
         assert_eq!(dispatch.call_async(&mut store, args).await?, -1);
+        assert_eq!(cold.get(&mut store).unwrap_i32(), 0);
+        let pressure = other.charge(VM_NATIVE_BYTES as usize).unwrap();
+        assert_eq!(dispatch.call_async(&mut store, args).await?, -1);
+        assert_eq!(cold.get(&mut store).unwrap_i32(), MISS_DELAY);
+        drop(pressure);
+        for remaining in (0..MISS_DELAY).rev() {
+            assert_eq!(dispatch.call_async(&mut store, args).await?, -1);
+            assert_eq!(cold.get(&mut store).unwrap_i32(), remaining);
+        }
+        assert_eq!(dispatch.call_async(&mut store, args).await?, -1);
+        assert_eq!(cold.get(&mut store).unwrap_i32(), 0);
         assert_eq!(call.call_async(&mut second, args).await?, 15);
     }
     free.call_async(&mut first, FIRST as i32).await?;
@@ -270,14 +282,202 @@ async fn exercise(fast: bool, linked: bool) -> Result<()> {
     assert!(call.call_async(&mut second, args).await.is_err());
     // Both replaced and explicitly freed images survive in both Stores,
     // but each image is charged only once. Only the last drop can refund it.
-    let charged = settings.stats().native_bytes;
+    let charged = settings.stats().native_bytes - u64::from(VM_NATIVE_BYTES);
     assert!(charged > 0);
     assert_eq!(u64::from(vm.native.load(Relaxed)), charged);
     drop(first);
     assert_eq!(u64::from(vm.native.load(Relaxed)), charged);
     drop(second);
     assert_eq!(vm.native.load(Relaxed), 0);
-    assert_eq!(settings.stats().native_bytes, charged);
+    assert_eq!(
+        settings.stats().native_bytes,
+        charged + u64::from(VM_NATIVE_BYTES)
+    );
     assert_eq!(vm.bindings.available_permits(), VM_REBINDINGS);
+    Ok(())
+}
+
+#[tokio::test]
+async fn identical_installs_share_code_but_invalidate_old_bindings() -> Result<()> {
+    let domain = cellule::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain
+        .run(async {
+            for linked in [false, true] {
+                duplicate_installs(linked, false).await?;
+                duplicate_installs(linked, true).await?;
+            }
+            Ok(())
+        })
+        .await;
+    domain.shutdown().await;
+    result?
+}
+
+async fn duplicate_installs(linked: bool, shared: bool) -> Result<()> {
+    let engine = Engine::new(
+        Config::new()
+            .wasm_threads(true)
+            .shared_memory(true)
+            .wasm_tail_call(true),
+    )?;
+    let mut settings = Settings::new(4)?;
+    if shared {
+        assert!(settings.enable_cache(0).is_err());
+        assert!(settings.enable_cache(VM_NATIVE_BYTES as usize + 1).is_err());
+        settings.enable_cache(VM_NATIVE_BYTES as usize)?;
+    }
+    settings.configure_compiler(&engine, false)?;
+    settings.chaining = linked;
+    let settings = Arc::new(settings);
+    let kernel = kernel(&engine)?;
+    let bytes = block(4, linked);
+    for boot in 0..2 {
+        let ram = SharedMemory::new(&engine, MemoryType::shared(1, 1)?)?;
+        let mut linker = Linker::new(&engine);
+        let vm = link(&mut linker, ram.clone(), settings.clone())?;
+        let parked = vm.clone();
+        linker.func_wrap("check", "refresh", move |mut c: Caller<'_, Shared>| {
+            parked.refresh(&mut c)
+        })?;
+        let pre = linker.instantiate_pre(&kernel)?;
+        let task = || Store::new(&engine, Shared::test_task(CancellationToken::new()));
+        let (mut owner, mut peer) = (task(), task());
+        let first = pre.instantiate_async(&mut owner).await?;
+        let second = pre.instantiate_async(&mut peer).await?;
+
+        type Request = (i64, i64, i32, i32);
+        let install = first.get_typed_func::<Request, i32>(&mut owner, "compile")?;
+        let bind = second.get_typed_func::<Request, i32>(&mut peer, "compile")?;
+        let refresh = second.get_typed_func::<(), ()>(&mut peer, "refresh")?;
+        let free = first.get_typed_func::<i32, ()>(&mut owner, "free")?;
+        let call = first.get_typed_func::<BlockArgs, i64>(&mut owner, "call")?;
+        host::put(&ram, 128, &bytes)?;
+        let input = |slot: u32| (128, bytes.len() as i64, slot as i32, 0);
+        let before = settings.stats();
+        for slot in [FIRST, FIRST + 1] {
+            assert!(install.call_async(&mut owner, input(slot)).await? >= 0);
+            let request = (0, 0, slot as i32, super::super::jit_stubs::BIND);
+            assert_eq!(bind.call_async(&mut peer, request).await?, 1);
+        }
+        let charge = vm.native.load(Relaxed);
+        assert!(charge > 0);
+        assert_eq!(
+            settings.stats().native_bytes - before.native_bytes,
+            u64::from(charge)
+        );
+        assert_eq!(settings.stats().reused - before.reused, 1);
+        // Both VM boots have independent RAM, function tables, and native
+        // charges. Only a second boot with explicit opt-in can hit this cache.
+        host::put(&ram, 0, &[boot + 10])?;
+        assert_eq!(
+            call.call_async(&mut owner, (1, 2, 3, 4)).await?,
+            24 + i64::from(boot)
+        );
+        assert_eq!(
+            settings.stats().cache_hits - before.cache_hits,
+            u64::from(shared && boot == 1)
+        );
+        assert_eq!(settings.stats().cache_bytes > 0, shared);
+        // A refused new image must not block a live hit. A miss still
+        // waits for room without consuming the last install attempt.
+        let pressure = if boot == 1 {
+            let full = vm.charge((VM_NATIVE_BYTES - charge) as usize).unwrap();
+            assert!(vm.charge(1).is_none());
+            host::put(&ram, 128, &block(7, linked))?;
+            assert_eq!(install.call_async(&mut owner, input(FIRST)).await?, -1);
+            host::put(&ram, 128, &bytes)?;
+            Some(full)
+        } else {
+            None
+        };
+        // Even byte-identical replacement must invalidate the old instance.
+        assert!(install.call_async(&mut owner, input(FIRST)).await? >= 0);
+        refresh.call_async(&mut peer, ()).await?;
+        assert!(!peer.data().slots.entries.contains_key(&FIRST));
+        assert!(peer.data().slots.entries.contains_key(&(FIRST + 1)));
+        assert_eq!(settings.stats().reused - before.reused, 2);
+        if pressure.is_some() {
+            assert_eq!(vm.native.load(Relaxed), VM_NATIVE_BYTES);
+        }
+        drop(pressure);
+        assert_eq!(vm.native.load(Relaxed), charge);
+        // Changing one immediate must compile a distinct image.
+        host::put(&ram, 128, &block(7, linked))?;
+        host::put(&ram, 0, &[boot])?;
+        assert!(install.call_async(&mut owner, input(FIRST)).await? >= 0);
+        assert_eq!(
+            call.call_async(&mut owner, (1, 2, 3, 4)).await?,
+            17 + i64::from(boot)
+        );
+        assert!(vm.native.load(Relaxed) > charge);
+        assert_eq!(
+            settings.stats().cache_hits - before.cache_hits,
+            2 * u64::from(shared && boot == 1)
+        );
+        assert_eq!(install.call_async(&mut owner, input(FIRST)).await?, -1);
+        assert_eq!(
+            settings.stats().source_bytes - before.source_bytes,
+            4 * bytes.len() as u64
+        );
+        for slot in [FIRST, FIRST + 1] {
+            free.call_async(&mut owner, slot as i32).await?;
+        }
+        refresh.call_async(&mut peer, ()).await?;
+        assert!(peer.data().slots.entries.is_empty());
+        drop(owner);
+        assert_eq!(vm.native.load(Relaxed), charge);
+        drop(peer);
+        assert_eq!(vm.native.load(Relaxed), 0);
+        assert!(vm
+            .compiled
+            .lock()
+            .unwrap()
+            .values()
+            .all(|image| image.upgrade().is_none()));
+    }
+    Ok(())
+}
+
+#[test]
+fn pressure_reclaims_only_unique_unbound_images_by_binding_frequency() -> Result<()> {
+    let vm = Machine::new(Arc::new(Settings::new(8)?));
+    let engine = Engine::new(Config::new().wasm_tail_call(true))?;
+    let module = kernel(&engine)?;
+    let unit = VM_NATIVE_BYTES as usize / 4;
+    let slot = |count, image| {
+        Arc::new(Translation {
+            bind_count: AtomicU64::new(count),
+            image,
+        })
+    };
+    for (index, count) in [1, 2, 5, 4].into_iter().enumerate() {
+        let image = Arc::new(Compiled {
+            chained: false,
+            code: Code::WithTable(module.clone()),
+            entry: module.get_export_index("call").unwrap(),
+            _charge: vm.charge(unit).unwrap(),
+        });
+        vm.replace(FIRST + index as u32, Some(slot(count, image)));
+    }
+    let lookup = |index: usize| vm.dispatch.lock().unwrap().live[index].clone();
+    let bound = lookup(0).unwrap();
+    vm.replace(FIRST + 4, Some(slot(3, lookup(1).unwrap().image.clone())));
+    assert!(vm.charge(3 * unit).is_none());
+    assert_eq!(vm.settings.stats().evicted, 0);
+    let charge = vm.charge(unit).unwrap();
+    assert!(lookup(3).is_none());
+    for i in [0, 1, 2, 4] {
+        assert!(lookup(i).is_some());
+    }
+    assert_eq!(vm.settings.stats().evicted, 1);
+    assert_eq!(vm.native.load(Relaxed), VM_NATIVE_BYTES);
+    drop(bound);
+    drop(charge);
+    let _next = vm.charge(unit * 3).unwrap();
+    assert!(lookup(0).is_none() && lookup(2).is_none());
+    assert!(lookup(1).is_some() && lookup(4).is_some());
+    assert_eq!(vm.settings.stats().evicted, 3);
+    assert_eq!(vm.settings.stats().exhausted, 1);
+    assert_eq!(vm.changes.load(Relaxed), 0);
     Ok(())
 }

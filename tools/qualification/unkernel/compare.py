@@ -202,11 +202,13 @@ def validate(data, rounds, profile, hit, transfer_bytes=DEFAULT_TRANSFER_BYTES):
         chaining = profile.endswith("-chained")
         if (not isinstance(stats, dict)
                 or any(type(stats.get(k)) is not int or stats[k] < 0
-                       for k in ("installed", "rebound", "binding_limit", "chained", "dispatch_tables",
+                       for k in ("installed", "reused", "rebound", "binding_limit", "chained", "dispatch_tables",
                                  "exhausted", "rejected", "source_bytes", "native_bytes",
                                  "peak_vm_bytes", "compile_ns", "backoffs"))
                 or any((stats[k] > 0) != chaining for k in ("chained", "dispatch_tables"))
-                or stats["chained"] > stats["installed"]
+                or type(stats.get("evicted", 0)) is not int
+                or not 0 <= stats.get("evicted", 0) <= stats["installed"]
+                or stats["reused"] >= stats["installed"] or stats["chained"] > stats["installed"]
                 or stats["dispatch_tables"] > stats["installed"] + stats["rebound"]
                 or stats["binding_limit"] or (rounds >= 20 and not stats["rebound"])
                 or not stats["installed"] or stats["rejected"] or not stats["source_bytes"]
@@ -222,6 +224,12 @@ def validate(data, rounds, profile, hit, transfer_bytes=DEFAULT_TRANSFER_BYTES):
                 or min(row[-2:]) <= 0
                 for row in rows)):
         raise ValueError("invalid benchmark samples")
+    if "prepared_startup_us" in data:
+        startup = data["prepared_startup_us"]
+        if (not isinstance(startup, list) or len(startup) != rounds
+                or any(type(us) is not int or not 0 < us <= row[1]
+                       for us, row in zip(startup, rows, strict=True))):
+            raise ValueError("invalid prepared startup samples")
     if profile is not None:
         validate_publications(data.get("publications"), rows)
     else:
@@ -369,6 +377,9 @@ def summarize(runs, metrics=METRICS):
         if elapsed_us:
             latencies["shell_calls_per_second"] = len(rows) * 1_000_000 / elapsed_us
         latencies["sustained_shell"] = sustained_shell(runs, shell)
+    if all("prepared_startup_us" in run for run in runs):
+        latencies["prepared_startup_us"] = percentiles(
+            us for run in runs for us in run["prepared_startup_us"])
     if all("save_admission_waits" in run for run in runs):
         latencies["save_admission_waits"] = sum(run["save_admission_waits"] for run in runs)
     if all("jit_activity" in run for run in runs):
@@ -381,9 +392,19 @@ def summarize(runs, metrics=METRICS):
         elapsed = sum(run["jit"]["compile_ns"] for run in runs)
         latencies["jit_cost"] = dict(
             source_bytes=compiled, compile_ns=elapsed,
+            reused=sum(run["jit"]["reused"] for run in runs),
             ns_per_source_byte=elapsed / compiled,
             mean_compile_seconds=elapsed / len(runs) / 1e9,
         )
+        # A VM can retire and replace images. Keep its peak live charge
+        # separate from cumulative image bytes and whole-process peak RSS.
+        latencies["jit_memory"] = dict(
+            peak_vm_bytes=max(run["jit"]["peak_vm_bytes"] for run in runs),
+            **{key: sum(run["jit"][key] for run in runs)
+               for key in ("native_bytes", "installed", "rebound", "exhausted")},
+        )
+        if all("evicted" in run["jit"] for run in runs):
+            latencies["jit_memory"]["evicted"] = sum(run["jit"]["evicted"] for run in runs)
         activity = {}
         for op in JIT_OPERATIONS:
             samples = [sample for run in runs for sample in run["jit_activity"][op]]
@@ -397,8 +418,13 @@ def summarize(runs, metrics=METRICS):
             publications[name] = dict(
                 incremental=sum(w["incremental"] for w in writes),
                 full=sum(not w["incremental"] for w in writes),
-                median={k: statistics.median(w[k] for w in writes) for k in PHASES + SIZES})
+                median={k: statistics.median(w[k] for w in writes) for k in PHASES + SIZES},
+                publish_us=percentiles(w["publish_us"] for w in writes))
         latencies["publications"] = publications
+        # A periodic database stall can fall on either transaction.
+        latencies["combined_publish_us"] = percentiles(
+            pair[name]["publish_us"] for run in runs for pair in run["publications"]
+            for name in ("fork", "reopen"))
     return dict(latencies, observations=len(rows),
                 mean_wall_seconds=statistics.mean(run["seconds"] for run in runs),
                 mean_peak_mib=statistics.mean(run["peak_rss_bytes"] for run in runs) / 2**20,
