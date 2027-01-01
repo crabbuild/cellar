@@ -1426,6 +1426,22 @@ pub struct FollowerState {
     pub sealed_to: u64,
 }
 
+impl FollowerState {
+    fn sealed(self, epoch: u64) -> Self {
+        let mut log = log_tier::FollowerLog {
+            fragment_epoch: self.fragment_epoch,
+            base: self.base,
+            end: self.end,
+            sealed_to: self.sealed_to,
+        };
+        log.seal(epoch);
+        Self {
+            sealed_to: log.sealed_to,
+            ..self
+        }
+    }
+}
+
 // A committed follower batch carries the state transition that its entries
 // make durable. The SHA-256 footer distinguishes a complete fsynced batch from
 // a crash-torn direct write. Append credit also requires the independent
@@ -2073,7 +2089,8 @@ impl FollowerStore {
 
     #[doc(hidden)]
     pub fn load(&self, leader: &str) -> anyhow::Result<FollowerState> {
-        self.load_cancellable(leader, None, self.filesystem.as_ref())
+        self.load_cancellable(leader, None, self.filesystem.as_ref(), None)
+            .map(|(state, _)| state)
     }
 
     fn load_cancellable(
@@ -2081,11 +2098,12 @@ impl FollowerStore {
         leader: &str,
         cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
         filesystem: &dyn cellule_ltx::FileSystem,
-    ) -> anyhow::Result<FollowerState> {
+        seal: Option<u64>,
+    ) -> anyhow::Result<(FollowerState, bool)> {
         check_follower_work(cancelled.as_deref())?;
         validate_log_leader(leader)?;
         if let Some(loaded) = self.logs.lock().unwrap().get(leader) {
-            return Ok(loaded.state);
+            return Ok((loaded.state, false));
         }
         let seed = follower_state::load(
             filesystem,
@@ -2094,9 +2112,12 @@ impl FollowerStore {
             &self.node,
         )
         .with_context(|| format!("invalid follower state for {leader}"))?;
+        let mut published = None;
         let seed = match seed {
             Some((checkpoint, Some(start))) => {
-                let recovered = self.recover_journal(leader, checkpoint, start, filesystem)?;
+                let recovered =
+                    self.recover_journal(leader, checkpoint, start, filesystem, seal)?;
+                published = Some(recovered);
                 Some(recovered)
             }
             inactive => {
@@ -2136,7 +2157,9 @@ impl FollowerStore {
                 acknowledged_range_missing,
             },
         );
-        Ok(state)
+        // Only this load's successful journal fold is a fresh barrier. A
+        // retained batch can still advance the recovered end past that fold.
+        Ok((state, published == Some(state)))
     }
 
     fn cache_state(&self, leader: &str, state: FollowerState) {
@@ -2315,23 +2338,25 @@ impl FollowerStore {
         // A damaged old batch has no readable epoch. If cleanup fails, its
         // range can poison the new fragment's completeness evidence. Refuse
         // adoption until cleanup succeeds; persist also syncs these deletions.
-        if let Err(error) = self
-            .checkpoint_journal(leader)
-            .and_then(|_| self.remove_entries_below(leader, u64::MAX))
-        {
-            warn!(leader, epoch, %error, "fragment adoption could not remove the old files");
-            return false;
-        }
-        self.persist(
-            leader,
-            FollowerState {
-                fragment_epoch: epoch,
-                base: first_seq.saturating_sub(1),
-                end: first_seq.saturating_sub(1),
-                sealed_to: state.sealed_to,
-            },
-        )
-        .is_ok()
+        crate::asyncrt::blocking_region(|| {
+            if let Err(error) = self
+                .checkpoint_journal(leader)
+                .and_then(|_| self.remove_entries_below(leader, u64::MAX))
+            {
+                warn!(leader, epoch, %error, "fragment adoption could not remove the old files");
+                return false;
+            }
+            self.persist(
+                leader,
+                FollowerState {
+                    fragment_epoch: epoch,
+                    base: first_seq.saturating_sub(1),
+                    end: first_seq.saturating_sub(1),
+                    sealed_to: state.sealed_to,
+                },
+            )
+            .is_ok()
+        })
     }
 
     /// Delete what an append left that failed, or that a crash interrupted, before
@@ -2623,6 +2648,13 @@ impl FollowerStore {
         // Materialize any outstanding journal before returning to immutable
         // batches. Both paths run under the same fragment guard and permits.
         let journal = crate::asyncrt::blocking_region(|| {
+            // Only a pure idle probe may leave the verified journal in place.
+            // A duplicate, truncation or cold recovery still needs the full fold.
+            if total_entries == 0 && truncate_to == 0 {
+                if let Some(timing) = self.probe_journal(&leader, state)? {
+                    return Ok(Some(timing));
+                }
+            }
             self.journal_commit(&leader, state, new_state, &accepted, settled.is_some())
         });
         match journal {
@@ -2766,19 +2798,19 @@ impl FollowerStore {
         let guard = self.guard(&req.leader);
         let _held = guard.lock().await;
         let _settled = self.settle(&req.leader).await;
-        let state = self.load(&req.leader)?;
-        let mut log = log_tier::FollowerLog {
-            fragment_epoch: state.fragment_epoch,
-            base: state.base,
-            end: state.end,
-            sealed_to: state.sealed_to,
-        };
-        let end = log.seal(req.epoch);
-        let sealed = FollowerState {
-            sealed_to: log.sealed_to,
-            ..state
-        };
-        self.persist_seal(&req.leader, sealed)?;
+        // Keep both guards while the disk works, but let the executor
+        // service lease renewals and other leaders during the barrier.
+        crate::asyncrt::blocking_region(|| self.seal_locked(req))
+    }
+
+    fn seal_locked(&self, req: &SealReq) -> anyhow::Result<SealResp> {
+        let (state, folded) =
+            self.load_cancellable(&req.leader, None, self.filesystem.as_ref(), Some(req.epoch))?;
+        let sealed = state.sealed(req.epoch);
+        let end = sealed.end;
+        if !folded || sealed != state {
+            self.persist_seal(&req.leader, sealed)?;
+        }
         // Verify each committed payload once while retaining only bounded
         // metadata. The held guard freezes the range against append/adoption/GC;
         // certifying it does not require materializing a TailResp payload.
@@ -2924,7 +2956,8 @@ impl FollowerStore {
     ) -> anyhow::Result<TailRange> {
         // Only checksum-protected committed batches supply retained entries.
         // Unsupported development layouts cannot supply recovery evidence.
-        let state = self.load_cancellable(&req.leader, Some(cancelled.clone()), filesystem)?;
+        let (state, _) =
+            self.load_cancellable(&req.leader, Some(cancelled.clone()), filesystem, None)?;
         self.checkpoint_journal(&req.leader)?;
         let base = state.base;
         let end = state.end;
@@ -5601,8 +5634,8 @@ impl NodeLogManager {
         false
     }
 
-    /// Idle disk probes: an empty append still persists (and fsyncs) the
-    /// follower's state file, so a quiet fleet finds a dying follower disk
+    /// Idle disk probes sync a verified journal end or a follower checkpoint
+    /// so a quiet fleet finds a dying follower disk
     /// before load does. One owned probe runs per quiet member per interval.
     /// A hanging probe marks the member outstanding and the backstop acts.
     pub fn probe_followers(self: &Arc<Self>) {
