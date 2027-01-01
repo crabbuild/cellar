@@ -23,14 +23,14 @@ const LARGE_IMAGES: bool = cfg!(all(target_os = "linux", target_arch = "aarch64"
 // Short-lived tasks can spend more time instantiating other tasks' blocks
 // than they save running them. Count stub calls in Wasm without entering
 // the host. Direct installs and already-bound calls bypass this counter.
-pub(super) const WARMUP: i32 = if LARGE_IMAGES { 1280 } else { 896 };
+pub(super) const WARMUP: i32 = 1280;
 
 // The digest-pinned serial kernel updates the promotion threshold in
 // this defined function after a successful kw_host_jit_compile. Require
 // more execution before replacing a region with another native image.
 // Keep kwemu's cost multiplier, saturation and overflow check intact.
 const TRANSLATE: u32 = 15_708;
-const PROMOTION_THRESHOLD: i32 = if LARGE_IMAGES { 384 * 1024 } else { 192 * 1024 };
+const PROMOTION_THRESHOLD: i32 = if LARGE_IMAGES { 384 * 1024 } else { 160 * 1024 };
 
 // The rewrite cache may be shared by hosts with different image layouts.
 // Include both emitted constants even when the source file is identical.
