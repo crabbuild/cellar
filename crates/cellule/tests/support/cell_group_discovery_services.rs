@@ -796,8 +796,10 @@ impl Prepared {
             let after = if full.is_some() {
                 exercise(monitors, expected, workload).await?
             } else {
-                Box::pin(applications[0].during(expected[0], exercise(monitors, expected, workload)))
-                    .await?
+                Box::pin(
+                    applications[0].during(expected[0], exercise(monitors, expected, workload)),
+                )
+                .await?
             };
             ensure!(after.len() == total);
             let current = &after[..registered.len()];
