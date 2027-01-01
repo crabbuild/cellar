@@ -303,16 +303,16 @@ the committed checkpoint until they diverge. Each guest gets private RAM.
 
 | Event | Storage and memory |
 | --- | --- |
-| Small write | One authenticated delta records changed and cleared 4 KiB pages against the immutable base. |
+| Small write | One authenticated delta carries only changed 64-byte lines in each affected 4 KiB page, including clears. |
 | Large write | High churn, a delta over 1 MiB or no usable base triggers a new full checkpoint. Budget for full copies in SQLite and replicas. |
 | Recovery | Verify one base and at most one delta. Reopened forks in the same cell and epoch can share up to 64 MiB of immutable base pages per resident VM. Each restore checks the stored bytes. |
 | Retention | `Config::workspace_retention(names, bytes)` caps workspace and template names together and sealed bytes per cell. Shared bases count once. Exceeding either limit rolls back publication. Remote effects may survive. Recovery and deletion remain available. |
 | Deletion | The last reference releases the stored data. Loaded templates remain valid until invalidated or dropped. |
 
-Sparse workspace and fork payloads of at least 1 MiB use a single Zstandard
-frame with a 256 KiB window. Smaller changes and portable tickets use DEFLATE.
-The authenticated envelope selects the decoder. Upgrade every reader before
-publishing Zstandard checkpoints to other hosts.
+Earlier page-only deltas fail authentication. Full checkpoints and portable tickets retain their formats.
+Workspace and fork payloads of at least 1 MiB before line filtering use one Zstandard frame with a 256 KiB window.
+Smaller changes and portable tickets use DEFLATE. The authenticated envelope selects the decoder.
+Upgrade all readers before publishing Zstandard checkpoints to other hosts.
 
 Forks restore a private copy-on-write mapping and replay any delta when possible.
 The serialized format stays independent of host mappings.

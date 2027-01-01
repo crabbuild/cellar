@@ -24,6 +24,19 @@ use std::{
 
 const WORKLOADS: [&str; 3] = ["head -c 65536 /dev/zero >/tmp/bench && [ \"$(wc -c </tmp/bench)\" -eq 65536 ] && echo ok", "sha256sum /tmp/bench | grep -q ^de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc31 && echo ok", "gzip -c /tmp/bench >/tmp/bench.gz && gzip -dc /tmp/bench.gz >/tmp/unpacked && cmp /tmp/bench /tmp/unpacked && echo ok"];
 
+// Record cumulative high-water marks outside the measured operations.
+// wait4 in the parent still supplies the final whole-process peak.
+#[cfg(target_os = "linux")]
+fn peak_rss_bytes() -> Result<u64> {
+    let mut usage = std::mem::MaybeUninit::uninit();
+    // SAFETY: getrusage fills the supplied structure on success.
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: getrusage succeeded. Linux reports ru_maxrss in KiB.
+    Ok(u64::try_from(unsafe { usage.assume_init() }.ru_maxrss)? * 1024)
+}
+
 struct Comparison {
     image: Arc<Image>,
     runtime: Arc<Unkernel>,
@@ -366,6 +379,10 @@ impl Cell for Comparison {
                 ensure!(data == payload, "binary transfer mismatch");
                 transfers.push((upload, download));
             }
+            #[cfg(target_os = "linux")]
+            {
+                report["peak_after_commands_bytes"] = json!(peak_rss_bytes()?);
+            }
             progress(0, "destroy warm guest");
             call(Operation::Destroy, json!({})).await?;
             if self.mode == TransferMode::Native {
@@ -407,6 +424,10 @@ impl Cell for Comparison {
             progress(0, "initialize parent");
             check(parent.run(&ctx, shell("echo parent >/tmp/id")).await?, b"")?;
             let mut samples = Vec::new();
+            #[cfg(target_os = "linux")]
+            {
+                report["peak_after_parent_bytes"] = json!(peak_rss_bytes()?);
+            }
             let mut publications = Vec::new();
             let mut startup = Vec::with_capacity(self.rounds);
             for ((warm_us, shell_us, [file, hash, compression]), (upload, download)) in
@@ -572,6 +593,8 @@ fn main() -> Result<()> {
         _ => anyhow::bail!("unknown compiler profile"),
     };
     let compile_us = start.elapsed().as_micros();
+    #[cfg(target_os = "linux")]
+    let compile_peak = peak_rss_bytes()?;
     drop(kernel);
     let image = if matched {
         // Use set R's Alpine image with the pinned upstream kernel. Keep
@@ -650,6 +673,10 @@ fn main() -> Result<()> {
                 | "restore-jit-cache"
         ) {
             report["compiler_threads"] = json!(COMPILER_THREADS);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            report["peak_after_compile_bytes"] = json!(compile_peak);
         }
         report["cache_hit"] = json!(cache_hit);
         report["rewrite_hit"] = json!(rewrite_hit);

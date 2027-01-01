@@ -20,7 +20,9 @@ impl CompilerPool {
         // An implicit scope join can finish before thread-local destructors.
         // Join each OS thread explicitly so its compiler scratch is gone
         // before returning, including after a partial pool startup failure.
-        std::thread::scope(|scope| {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let before = cellule::memory::libc_malloc_stats();
+        let result = std::thread::scope(|scope| {
             let mut workers = Vec::with_capacity(self.0);
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(self.0)
@@ -45,7 +47,22 @@ impl CompilerPool {
             let result = output.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
             ensure!(!failed, "Linux kernel compiler worker panicked");
             result
-        })
+        });
+        // The compiler can leave large free chunks in the workers' glibc
+        // arenas. Return them before allocating guest RAM. Only pay for a
+        // process-wide trim after substantial growth during this setup,
+        // never when compiling an individual guest translation. The node's
+        // timed pressure sampler needs a domain, which may not exist yet.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if let (Some(start), Some(end)) = (before, cellule::memory::libc_malloc_stats()) {
+            if end.free_bytes.saturating_sub(start.free_bytes) >= 32 << 20 {
+                // SAFETY: glibc only releases free pages from its own arenas.
+                unsafe {
+                    libc::malloc_trim(0);
+                }
+            }
+        }
+        result
     }
 }
 

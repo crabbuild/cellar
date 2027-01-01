@@ -2084,6 +2084,8 @@ pub(crate) fn storage_sync(scope: &str) -> HandlerFuture<()> {
         // Independently observe coverage without consuming response gates:
         // dropping an unpolled sync future must not loosen the event's reply.
         let discovery = launch_arm_gate(scope, storage::alarm_snapshot(scope)?);
+        #[cfg(not(cellule_internal_tests))]
+        storage::local_wal::on_sync(scope);
         Ok((gate, discovery))
     })();
     let scope = scope.to_string();

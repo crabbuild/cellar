@@ -21,6 +21,8 @@ mod cached;
 mod command;
 mod commits;
 mod eager_sql;
+#[cfg(not(cellule_internal_tests))]
+pub(crate) mod local_wal;
 #[cfg(test)]
 pub(crate) use cached::watch_compilations;
 pub(crate) use cached::CachedSql;
@@ -158,6 +160,9 @@ pub struct Cells {
 /// prevents asynchronous object-store work from recovering an epoch through a
 /// later ownership lookup after a takeover.
 struct OpenCell {
+    // Drop before the writer, including on activation replacement.
+    #[cfg(not(cellule_internal_tests))]
+    local_wal: Option<local_wal::Backfill>,
     connection: Connection,
     epoch: u64,
     replicated_wake: bool,
@@ -1017,7 +1022,17 @@ pub(crate) fn open_at_epoch(
             root_scope: scope.to_string(),
             facet_path: Vec::new(),
         },
-    )
+    )?;
+    #[cfg(not(cellule_internal_tests))]
+    if !replicated && !replicated_wake && vfs.is_none() && std::path::Path::new(path).is_absolute()
+    {
+        dbs(|cells| {
+            if let Some(cell) = cells.borrow_mut().get_mut(scope) {
+                cell.local_wal = Some(local_wal::Backfill::default());
+            }
+        });
+    }
+    Ok(())
 }
 
 #[cfg(cellule_internal_tests)]
@@ -1109,6 +1124,8 @@ fn finish_open(
         d.borrow_mut().insert(
             scope.to_string(),
             OpenCell {
+                #[cfg(not(cellule_internal_tests))]
+                local_wal: None,
                 connection: c,
                 epoch,
                 replicated_wake,

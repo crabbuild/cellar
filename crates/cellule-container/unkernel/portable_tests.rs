@@ -7,6 +7,7 @@ fn checkpoints_interoperate_with_rustcrypto() -> Result<()> {
     use aes_gcm::{aead::Aead, aead::Payload, Aes256Gcm, KeyInit};
     for sparse in [false, true] {
         let codec = || Codec {
+            relative_to: None,
             account: None,
             key: [3; 32],
             binding: b"test-cell".to_vec(),
@@ -62,6 +63,7 @@ fn fragmented_checkpoint_crosses_multiple_compression_windows() -> Result<()> {
     }
     for sparse in [true, false] {
         let codec = || Codec {
+            relative_to: None,
             account: None,
             key: [6; 32],
             binding: b"fragmented".to_vec(),
@@ -95,13 +97,13 @@ fn fragmented_checkpoint_crosses_multiple_compression_windows() -> Result<()> {
 fn sparse_frames_require_one_bounded_authenticated_stream() -> Result<()> {
     use aes_gcm::{aead::Aead, aead::Payload, Aes256Gcm, KeyInit};
     let codec = Codec {
+        relative_to: None,
         account: None,
         key: [5; 32],
         binding: b"workspace".to_vec(),
         size: 2 << 20,
         sparse: true,
-    }
-    .delta("base");
+    };
     let raw = vec![13; codec.size];
     let state = Checkpoint {
         template_charge: None,
@@ -110,9 +112,20 @@ fn sparse_frames_require_one_bounded_authenticated_stream() -> Result<()> {
         cid: 8,
         max: 2048,
     };
+    let base = Arc::new(Checkpoint {
+        template_charge: None,
+        memory: crate::unkernel::wasm::Memory::decode(&mut std::io::repeat(0), raw.len(), None)?,
+        monotonic: 43,
+        cid: 8,
+        max: 2048,
+    });
+    let other_base = codec.clone().delta("other", &base);
+    let codec = codec.delta("base", &base);
     let encoded = codec.clone().seal(&state, [10; 12])?;
     assert!(encoded.starts_with(ZSTD_MAGIC));
     assert_eq!(codec.clone().open(encoded.clone())?.memory, state.memory);
+    assert!(codec.clone().open_base(encoded.clone()).is_err());
+    assert!(other_base.open(encoded.clone()).is_err());
     let mut changed = encoded.clone();
     changed[..MAGIC.len()].copy_from_slice(MAGIC);
     let error = codec
@@ -175,6 +188,7 @@ fn restored_workspace_charges_one_sparse_backing() -> Result<()> {
     use crate::unkernel::{governor::test_account, wasm::Memory, ResourceLimit, RuntimeLimits};
     let account = test_account(RuntimeLimits::default().checkpoint_memory_mib(1))?;
     let codec = || Codec {
+        relative_to: None,
         key: [3; 32],
         binding: b"restore".to_vec(),
         account: Some(account.clone()),
@@ -214,6 +228,7 @@ fn restored_workspace_charges_one_sparse_backing() -> Result<()> {
 #[test]
 fn sealed_state_is_bounded_and_bound_to_the_host_configuration() -> Result<()> {
     let codec = || Codec {
+        relative_to: None,
         account: None,
         key: [3; 32],
         binding: b"test-cell".to_vec(),

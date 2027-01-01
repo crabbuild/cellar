@@ -126,10 +126,7 @@ pub(super) async fn load(
     let cell = context.identity().context("missing workspace cell")?;
     let codec = Codec::workspace(config, context, &id)?;
     let overlay = match delta {
-        Some((_, data)) => Some((
-            Codec::workspace(config, context, artifact)?.delta(&id),
-            data,
-        )),
+        Some((_, data)) => Some((Codec::workspace(config, context, artifact)?, data)),
         None => None,
     };
     // Sharing RAM never replaces checking all durable bytes. The delta
@@ -144,8 +141,8 @@ pub(super) async fn load(
         };
         // Verify the stored base while the immutable resident copy is used
         // to decode its delta. Join the worker even on verification failure.
-        let state = base.state.clone();
-        let decoding = asyncrt::try_blocking(move || apply(&state, codec, data))?;
+        let resident = base.clone();
+        let decoding = asyncrt::try_blocking(move || apply(&resident, codec, data))?;
         let verified = base.verify(db);
         let decoded = decoding.await;
         verified?;
@@ -165,7 +162,7 @@ pub(super) async fn load(
             state: Arc::new(codec.open_base(bytes)?),
         });
         let saved = match overlay {
-            Some((codec, data)) => apply(&base.state, codec, data)?,
+            Some((codec, data)) => apply(&base, codec, data)?,
             None => base.state.clone(),
         };
         Ok((saved, base))
@@ -173,9 +170,9 @@ pub(super) async fn load(
     .await?
 }
 
-fn apply(base: &Checkpoint, codec: Codec, data: Vec<u8>) -> Result<Arc<Checkpoint>> {
-    let mut change = codec.open(data)?;
-    change.memory = base.memory.apply(&change.memory)?;
+fn apply(base: &Base, codec: Codec, data: Vec<u8>) -> Result<Arc<Checkpoint>> {
+    let mut change = codec.delta(&base.id, &base.state).open(data)?;
+    change.memory = base.state.memory.apply(&change.memory)?;
     Ok(Arc::new(change))
 }
 
@@ -205,7 +202,7 @@ pub(super) async fn seal(
                 };
                 let bytes = codec
                     .clone()
-                    .delta(&base.id)
+                    .delta(&base.id, &base.state)
                     .seal(&change, nonces[..12].try_into()?)?;
                 if bytes.len() <= store::CHUNK && bytes.len() < base.bytes {
                     return Ok(Commit {
