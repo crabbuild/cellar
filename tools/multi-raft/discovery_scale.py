@@ -73,6 +73,8 @@ PARTITION_POLICY = (
     "service_registration::restart_preserves_a_newer_boot_and_rejects_damaged_state",
 )
 LIBRARY = (
+    "raft::discovery::heartbeat::tests::handoff_drains_dispatched_work_and_rejects_incomplete_frames",
+    "raft::discovery::heartbeat::tests::writer_loss_cancels_an_in_progress_drain",
     "raft::fleet_catalog::service_batches::tests::batch_reads_enter_the_catalog_clock_and_refuse_a_closed_owner",
     "raft::fleet_catalog::service_grants::tests::independent_revoker_must_drain_even_after_a_lost_close",
     "raft::discovery::quorum_tests::suspended_discovery_ports_stay_with_their_fixture",

@@ -209,9 +209,43 @@ fn peer(session: &rustls::CommonState) -> Option<[u8; 32]> {
     Some(Sha256::digest(session.peer_certificates()?.first()?.as_ref()).into())
 }
 
+// An explicit stop cannot admit another frame, including a partial request
+// already queued on an accepted connection. Recheck when both branches wake.
+async fn receive_before_stop<F: std::future::Future>(
+    mut stop: watch::Receiver<bool>,
+    receive: F,
+) -> Option<F::Output> {
+    if *stop.borrow() || !matches!(stop.has_changed(), Ok(false)) {
+        return None;
+    }
+    asyncrt::select_biased! { "stop closes admission before another publisher frame";
+        _ = stop.changed() => None,
+        frame = receive => matches!(stop.has_changed(), Ok(false)).then_some(frame),
+    }
+}
+
+// A planned handoff can land during the writer's conditional PUT. Finish
+// already dispatched work inside its original budget. Channel loss is still
+// abrupt, including while draining. No detached I/O survives the server.
+async fn finish_dispatched<F: std::future::Future>(
+    mut stop: watch::Receiver<bool>,
+    mut calls: FuturesUnordered<F>,
+) {
+    if !*stop.borrow_and_update() {
+        return;
+    }
+    while !calls.is_empty() && stop.has_changed().is_ok() {
+        asyncrt::select_biased! { "writer loss cancels pending work before the next drain poll";
+            _ = stop.changed() => break,
+            _ = calls.next() => (),
+        }
+    }
+}
+
 impl FleetCatalog {
-    /// Serve a bounded number of one-shot publisher requests. Dropping this
-    /// future or closing the stop channel cancels all uncompleted requests.
+    /// Serve bounded one-shot publisher requests. Sending true stops acceptance
+    /// and drains dispatched requests under their original deadlines. Dropping
+    /// this future or closing the channel cancels unfinished requests.
     /// Publishers must reconcile ambiguous writes against S3.
     pub async fn serve_heartbeat_batches(
         &self,
@@ -228,11 +262,15 @@ impl FleetCatalog {
                         _ = stop.changed() => break,
                         accepted = listener.accept(), if calls.len() < 128 => {
                             let (tcp, _) = accepted?;
-                            calls.push(asyncrt::timeout(BUDGET, self.serve_heartbeat(tcp, &tls)));
+                            let deadline = asyncrt::mono_ms().saturating_add(BUDGET.as_millis() as u64);
+                            let call = self.serve_heartbeat(tcp, &tls, stop.clone());
+                            calls.push(asyncrt::timeout_at(deadline, call));
                         },
                         Some(_) = calls.next(), if !calls.is_empty() => (),
                     }
                 }
+                drop(listener);
+                finish_dispatched(stop, calls).await;
                 Ok::<_, anyhow::Error>(())
             })
             .await?
@@ -242,23 +280,31 @@ impl FleetCatalog {
         &self,
         tcp: TcpStream,
         tls: &FleetHeartbeatCredentials,
+        stop: watch::Receiver<bool>,
     ) -> anyhow::Result<()> {
-        tcp.set_nodelay(true)?;
-        let mut stream = TlsAcceptor::from(tls.server.clone()).accept(tcp).await?;
-        ensure!(
-            peer(stream.get_ref().1).is_some_and(|pin| pin != tls.pin),
-            "heartbeat publisher identity"
-        );
-        let prefix = stream.read_u16().await?;
-        let preview = prefix == 0;
-        let length = usize::from(if preview {
-            stream.read_u16().await?
-        } else {
-            prefix
-        });
-        ensure!((1..=FRAME).contains(&length));
-        let mut request = vec![0; length];
-        stream.read_exact(&mut request).await?;
+        let receive = async {
+            tcp.set_nodelay(true)?;
+            let mut stream = TlsAcceptor::from(tls.server.clone()).accept(tcp).await?;
+            ensure!(
+                peer(stream.get_ref().1).is_some_and(|pin| pin != tls.pin),
+                "heartbeat publisher identity"
+            );
+            let prefix = stream.read_u16().await?;
+            let preview = prefix == 0;
+            let length = usize::from(if preview {
+                stream.read_u16().await?
+            } else {
+                prefix
+            });
+            ensure!((1..=FRAME).contains(&length));
+            let mut request = vec![0; length];
+            stream.read_exact(&mut request).await?;
+            Ok::<_, anyhow::Error>((stream, preview, request))
+        };
+        let Some(frame) = receive_before_stop(stop, receive).await else {
+            return Ok(());
+        };
+        let (mut stream, preview, request) = frame?;
         let catalog = self.owned_client(self.service_domain());
         if preview {
             match catalog.receive_heartbeat_preview(&request).await {
@@ -286,5 +332,55 @@ impl FleetCatalog {
         stream.write_u8(code).await?;
         stream.flush().await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn handoff_drains_dispatched_work_and_rejects_incomplete_frames() {
+        let (stop, stopped) = watch::channel(false);
+        let (send_frame, frame) = oneshot::channel::<()>();
+        let (commit, committed) = oneshot::channel::<()>();
+        let (reply, received) = oneshot::channel();
+        let mut calls = FuturesUnordered::new();
+        calls.push(async {
+            committed.await.unwrap();
+            reply.send(()).unwrap();
+        });
+        assert!(futures_util::poll!(calls.next()).is_pending());
+        let pending = receive_before_stop(stopped.clone(), frame);
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        stop.send_replace(true);
+        send_frame.send(()).unwrap();
+        assert!(pending.await.is_none());
+        assert!(receive_before_stop(stopped.clone(), async {})
+            .await
+            .is_none());
+        let finishing = finish_dispatched(stopped, calls);
+        tokio::pin!(finishing);
+        assert!(futures_util::poll!(&mut finishing).is_pending());
+        commit.send(()).unwrap();
+        finishing.await;
+        received.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn writer_loss_cancels_an_in_progress_drain() {
+        let (stop, stopped) = watch::channel(false);
+        let (release, blocked) = oneshot::channel::<()>();
+        let calls = FuturesUnordered::new();
+        calls.push(blocked);
+        stop.send_replace(true);
+        let finishing = finish_dispatched(stopped, calls);
+        tokio::pin!(finishing);
+        assert!(futures_util::poll!(&mut finishing).is_pending());
+        drop(stop);
+        finishing.await;
+        assert!(release.send(()).is_err());
     }
 }

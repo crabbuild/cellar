@@ -189,7 +189,7 @@ Require exact read-back after a lost response. A missed deadline stops the liste
 - Individual publishers share 16 slots. Queueing consumes the previous deadline. Issue after admission and retain timestamps on retry.
   Inspect queue, authority, PUT and read-back peaks in `individual_heartbeat_pressure()` and cancellations in `object_traffic()`.
 - Enable S3 versioning and retain history through validity and retries. Configure the [writer](../../../crates/cellule/durability/raft/fleet_catalog/service_batches/mod.rs)
-  with `with_service_heartbeat_batches(policy, epoch)` and run `serve_heartbeat_batches`. Fence replacements with a higher epoch.
+  with `with_service_heartbeat_batches(policy, epoch)` and run `serve_heartbeat_batches`. Send true to drain dispatched calls within their deadlines. Closing the channel cancels calls. Fence replacements with a higher epoch.
 - Provision separate [mTLS credentials](../../../crates/cellule/durability/raft/discovery/heartbeat.rs). Call `with_remote_heartbeat_batches(policy, route)` before opening journals.
   Pin `at_epoch` routes with `with_standby` in increasing order. Retries can skip unavailable writers. Only verified receipts renew availability.
 - Inspect `heartbeat_routing(shard)`. Call `append_heartbeat_standby` with the current policy and tail pin.
