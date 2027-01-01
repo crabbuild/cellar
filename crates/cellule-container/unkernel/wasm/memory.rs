@@ -17,6 +17,27 @@ use wasmtime::SharedMemory;
 const PAGE: usize = 4096;
 static ZERO: [u8; 65536] = [0; 65536];
 
+const LINE: usize = PAGE / u64::BITS as usize;
+
+// Group consecutive replacements. A dense page needs just one transfer.
+fn lines(
+    len: usize,
+    mut mask: u64,
+    mut visit: impl FnMut(std::ops::Range<usize>) -> Result<()>,
+) -> Result<()> {
+    ensure!(
+        (u64::BITS - mask.leading_zeros()) as usize <= len.div_ceil(LINE),
+        "invalid workspace line mask"
+    );
+    while mask != 0 {
+        let start = mask.trailing_zeros();
+        let end = start + (mask >> start).trailing_ones();
+        visit(start as usize * LINE..len.min(end as usize * LINE))?;
+        mask &= u64::MAX.checked_shl(end).unwrap_or(0);
+    }
+    Ok(())
+}
+
 pub(super) type Run = (usize, Bytes);
 
 fn same_budget(a: &Option<Account>, b: &Option<Account>) -> bool {
@@ -784,6 +805,70 @@ impl Memory {
         Ok(())
     }
 
+    // A single Linux counter update can dirty an otherwise identical 4 KiB
+    // page. Send a bit per 64-byte line followed by only the replacements.
+    // Keep the original sparse run boundaries, including explicit erasures.
+    pub(in crate::unkernel) fn encode_delta(
+        &self,
+        writer: &mut impl Write,
+        base: &Self,
+    ) -> Result<()> {
+        ensure!(self.size == base.size, "checkpoint memory size mismatch");
+        let mut original = base.chunks().peekable();
+        writer.write_all(&u32::try_from(self.runs.len())?.to_le_bytes())?;
+        for (offset, bytes) in &self.runs {
+            writer.write_all(&u32::try_from(*offset)?.to_le_bytes())?;
+            writer.write_all(&u32::try_from(bytes.len())?.to_le_bytes())?;
+            for (i, page) in bytes.chunks(PAGE).enumerate() {
+                let at = offset + i * PAGE;
+                while original.next_if(|p| p.0 < at).is_some() {}
+                let old = original
+                    .next_if(|p| p.0 == at)
+                    .map_or(&ZERO[..page.len()], |p| p.1);
+                let mut mask = 0u64;
+                for (index, (a, b)) in page.chunks(LINE).zip(old.chunks(LINE)).enumerate() {
+                    if a != b {
+                        mask |= 1 << index;
+                    }
+                }
+                writer.write_all(&mask.to_le_bytes())?;
+                lines(
+                    page.len(),
+                    mask,
+                    |range| Ok(writer.write_all(&page[range])?),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::unkernel) fn decode_delta(
+        &self,
+        reader: &mut impl Read,
+        account: Option<Account>,
+    ) -> Result<Self> {
+        let mut runs = Vec::new();
+        let mut original = self.chunks().peekable();
+        Self::read_sparse(reader, self.size, |reader, offset, len| {
+            let mut bytes = Payload::allocate(&account, len)?;
+            for at in (offset..offset + len).step_by(PAGE) {
+                let n = PAGE.min(offset + len - at);
+                while original.next_if(|p| p.0 < at).is_some() {}
+                let old = original.next_if(|p| p.0 == at).map_or(&ZERO[..n], |p| p.1);
+                let mut mask = [0; 8];
+                reader.read_exact(&mut mask)?;
+                bytes.data.extend_from_slice(old);
+                let page = &mut bytes.data[at - offset..];
+                lines(n, u64::from_le_bytes(mask), |range| {
+                    Ok(reader.read_exact(&mut page[range])?)
+                })?;
+            }
+            runs.push((offset, bytes.finish()));
+            Ok(())
+        })?;
+        Ok(Self::new(self.size, runs, account))
+    }
+
     // Every decoder uses the same range validation before reserving memory
     // or reading a payload. Zero-filled holes never allocate guest pages.
     fn read_sparse<R: Read>(
@@ -924,6 +1009,42 @@ mod tracking_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delta_lines_cover_edges_holes_and_erased_pages() -> Result<()> {
+        let size = PAGE * 6 + 37;
+        let mut raw = vec![0; size];
+        raw[PAGE..4 * PAGE].fill(7);
+        raw[size - 1] = 1;
+        let base = Memory::decode(&mut raw.as_slice(), size, None)?;
+        raw[0] = 3;
+        raw[PAGE + LINE - 1..PAGE + LINE + 1].fill(5);
+        raw[2 * PAGE - 1] = 6;
+        raw[2 * PAGE..3 * PAGE].fill(0);
+        raw[4 * PAGE..5 * PAGE].fill(2);
+        raw[size - 1] = 9;
+        let current = Memory::decode(&mut raw.as_slice(), size, None)?;
+        let patch = base.difference(&current)?;
+        let mut encoded = Vec::new();
+        patch.encode_delta(&mut encoded, &base)?;
+        ensure!(encoded.len() < patch.retained());
+        let mut input = encoded.as_slice();
+        let delta = base.decode_delta(&mut input, None)?;
+        assert!(input.is_empty());
+        let mut recovered = Vec::new();
+        base.apply(&delta)?.encode(&mut recovered)?;
+        assert_eq!(recovered, raw);
+        encoded.pop();
+        assert!(base.decode_delta(&mut encoded.as_slice(), None).is_err());
+        // The short last page can only contain line zero.
+        let mut invalid = Vec::new();
+        for value in [1u32, (size - 37) as u32, 37, 2, 0] {
+            invalid.extend(value.to_le_bytes());
+        }
+        invalid.extend([1; 37]);
+        assert!(base.decode_delta(&mut invalid.as_slice(), None).is_err());
+        Ok(())
+    }
 
     #[test]
     fn changes_include_erased_pages_and_partial_tail() -> Result<()> {
