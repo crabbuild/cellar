@@ -276,6 +276,7 @@ impl FleetCatalog {
     ) -> Result<Option<FleetServiceEndpoint>> {
         match purpose {
             ReadPurpose::Confirm(Some(_)) => self.heartbeat_endpoint(cut, id).await,
+            ReadPurpose::Shared(_) => cut.with_service_pages(self.endpoint_at(cut, id)).await,
             _ => self.endpoint_at(cut, id).await,
         }
     }

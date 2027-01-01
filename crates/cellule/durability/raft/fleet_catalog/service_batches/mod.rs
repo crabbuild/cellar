@@ -276,6 +276,7 @@ pub(super) struct HeartbeatIo {
     pub(super) maintenance: service_observations::Queue<(Head, String)>,
     publications: parking_lot::Mutex<Publications>,
     pub(super) projections: discovery_services::Projections,
+    pub(super) pages: index::ServicePages,
     pub(super) individual: super::service_availability::WriteSlots,
     pub(super) before: service_observations::Queue<(Head, String)>,
     pub(super) after: service_observations::Queue<(Head, String)>,
@@ -297,6 +298,7 @@ impl Default for HeartbeatIo {
             ),
             publications: Default::default(),
             projections: Default::default(),
+            pages: Default::default(),
             individual: Default::default(),
             before: service_observations::Queue::collecting(1),
             after: Default::default(),
@@ -907,7 +909,7 @@ impl FleetCatalog {
         if let Some(endpoint) = entries.lock().get(&cut.head, node) {
             return Ok(Some(endpoint));
         }
-        let endpoint = self.endpoint_at(cut, node).await?;
+        let endpoint = cut.with_service_pages(self.endpoint_at(cut, node)).await?;
         if let Some(verified) = &endpoint {
             entries.lock().insert(&cut.head, verified);
         }

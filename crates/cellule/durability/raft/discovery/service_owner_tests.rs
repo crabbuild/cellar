@@ -132,7 +132,7 @@ pub(super) async fn publish(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn periodic_services_share_only_the_next_read_and_keep_direct_checks() -> Result<()> {
     let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
-    let (catalog, _) = setup(&domain, 1).await?;
+    let (catalog, initial) = setup(&domain, 1).await?;
     let old = catalog.base_trust(None, TIMEOUT).await?;
     let clients: Vec<_> = (0..1000)
         .map(|_| catalog.owned_client(catalog.service_domain()))
@@ -164,6 +164,29 @@ async fn periodic_services_share_only_the_next_read_and_keep_direct_checks() -> 
             assert_eq!(gets() - start, 4);
             catalog.periodic_service_trust(&old, TIMEOUT).await?;
             assert_eq!(gets() - start, 6);
+            // A single roster change must not fan out to one immutable
+            // index read per listener. Compare with one independent poll.
+            let member = spec(7);
+            catalog
+                .register_node(&initial, &request(&initial, 7), &member, TIMEOUT)
+                .await?;
+            let changed = gets();
+            let fresh = futures_util::future::join_all(
+                clients
+                    .iter()
+                    .map(|c| c.periodic_service_trust(&old, TIMEOUT)),
+            )
+            .await;
+            for result in fresh {
+                let trust = result?;
+                trust.check_successor(&old)?;
+                assert!(trust.node(member.node).is_some());
+            }
+            let shared = gets() - changed;
+            assert!((3..10).contains(&shared));
+            let independent = gets();
+            catalog.base_trust(Some(&old), TIMEOUT).await?;
+            assert!(gets() - independent >= shared);
             Ok::<_, anyhow::Error>(())
         })
         .await??;
@@ -211,6 +234,21 @@ async fn shared_partition_requires_the_same_head_domain_and_partition() -> Resul
         .await?;
     assert!(empty.services.entries.is_empty());
 
+    let resolve = || {
+        catalog.shared_service_status(id, TIMEOUT, crate::bucket::CatalogPurpose::ClientResolve, 0)
+    };
+    let gets = || catalog.object_traffic().authority.gets;
+    let cold = gets();
+    assert!(resolve().await?.is_some());
+    let reads = gets() - cold;
+    let warm = gets();
+    assert!(resolve().await?.is_some());
+    assert_eq!(gets() - warm, 2);
+    assert!(reads > 2);
+    let direct = gets();
+    catalog.resolve_service(id, TIMEOUT).await?;
+    assert_eq!(gets() - direct, reads);
+
     let request = request(&snapshot, 21);
     catalog
         .revoke_discovery_certificate(&snapshot, &request, tls.advertise.certificate, TIMEOUT)
@@ -221,6 +259,7 @@ async fn shared_partition_requires_the_same_head_domain_and_partition() -> Resul
         .await?;
     assert!(!Arc::ptr_eq(&a.services, &denied.services));
     assert!(denied.revoked(tls.advertise.certificate));
+    assert!(matches!(resolve().await, Err(FleetCatalogError::Conflict)));
     other.shutdown().await;
     domain.shutdown().await;
     Ok(())

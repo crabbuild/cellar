@@ -1265,85 +1265,93 @@ impl FleetCatalog {
             } else {
                 self.inner.current().await?
             };
-            let catalog = self.birth_owner()?.catalog;
-            let cluster = ClusterId::new(self.inner.cluster)
-                .map_err(|_| FleetCatalogError::Corrupt("cluster"))?;
-            let root_digest = hash(&encode(HEAD_KIND, &snapshot.head, ROOT_LIMIT)?);
-            if let Some(previous) = previous {
-                if previous.fleet != self.inner.incarnation
-                    || previous.cluster != cluster
-                    || previous.catalog != catalog
-                    || previous.discovery_partitions != snapshot.discovery_partitions()
-                {
-                    return Err(FleetCatalogError::Conflict);
-                }
-                if previous.revision == snapshot.revision() {
-                    if previous.root_digest != root_digest {
-                        return Err(FleetCatalogError::Conflict);
-                    }
-                    return Ok(previous.clone());
-                }
+            let read = self.trust_at(&snapshot, previous);
+            if periodic_service {
+                snapshot.with_service_pages(read).await
+            } else {
+                read.await
             }
-            let node_root = snapshot.head.tables[FleetTable::Nodes.slot()];
-            // Unrelated catalog traffic must not cause a full roster read.
-            // The immutable node index is bound by the freshly verified head.
-            if let Some(old) = previous.filter(|old| old.node_root == node_root) {
-                if snapshot.revision() < old.revision {
-                    return Err(FleetCatalogError::Conflict);
-                }
-                let mut refreshed = old.clone();
-                refreshed.disruption_held = snapshot.disruption_held();
-                refreshed.revocations = snapshot.revocations(previous).await?;
-                refreshed.rollout = snapshot.head.trust_rollout.clone();
-                refreshed.revision = snapshot.revision();
-                refreshed.service_root = snapshot.head.services;
-                refreshed.service_count = snapshot.head.service_count;
-                refreshed.reservation_count = snapshot.head.reservation_count;
-                refreshed.services = Arc::default();
-                refreshed.replica_separation = snapshot.replica_separation();
-                refreshed.root_digest = root_digest;
-                refreshed.discovery = super::discovery_index::Index::load(
-                    self,
-                    &snapshot,
-                    &old.nodes,
-                    Some(old),
-                    None,
-                )
-                .await?;
-                refreshed.refresh_partitions(old);
-                return Ok(refreshed);
-            }
-            let (nodes, node_delta) = self.trust_roster(&snapshot, previous).await?;
-            Ok(FleetTrustSnapshot {
-                disruption_held: snapshot.disruption_held(),
-                revocations: snapshot.revocations(previous).await?,
-                rollout: snapshot.head.trust_rollout.clone(),
-                revision: snapshot.revision(),
-                fleet: self.inner.incarnation,
-                catalog,
-                cluster,
-                replica_separation: snapshot.replica_separation(),
-                discovery_partitions: snapshot.discovery_partitions(),
-                partitions: Arc::default(),
-                service_root: snapshot.head.services,
-                service_count: snapshot.head.service_count,
-                reservation_count: snapshot.head.reservation_count,
-                services: Arc::default(),
-                root_digest,
-                node_root,
-                discovery: super::discovery_index::Index::load(
-                    self,
-                    &snapshot,
-                    &nodes,
-                    previous,
-                    node_delta.as_ref().map(|d| d.discovery.as_slice()),
-                )
-                .await?,
-                node_delta,
-                nodes: nodes.into(),
-            })
         })
         .await
+    }
+
+    async fn trust_at(
+        &self,
+        snapshot: &FleetSnapshot,
+        previous: Option<&FleetTrustSnapshot>,
+    ) -> Result<FleetTrustSnapshot> {
+        let catalog = self.birth_owner()?.catalog;
+        let cluster = ClusterId::new(self.inner.cluster)
+            .map_err(|_| FleetCatalogError::Corrupt("cluster"))?;
+        let root_digest = hash(&encode(HEAD_KIND, &snapshot.head, ROOT_LIMIT)?);
+        if let Some(previous) = previous {
+            if previous.fleet != self.inner.incarnation
+                || previous.cluster != cluster
+                || previous.catalog != catalog
+                || previous.discovery_partitions != snapshot.discovery_partitions()
+            {
+                return Err(FleetCatalogError::Conflict);
+            }
+            if previous.revision == snapshot.revision() {
+                if previous.root_digest != root_digest {
+                    return Err(FleetCatalogError::Conflict);
+                }
+                return Ok(previous.clone());
+            }
+        }
+        let node_root = snapshot.head.tables[FleetTable::Nodes.slot()];
+        // Unrelated catalog traffic must not cause a full roster read.
+        // The immutable node index is bound by the freshly verified head.
+        if let Some(old) = previous.filter(|old| old.node_root == node_root) {
+            if snapshot.revision() < old.revision {
+                return Err(FleetCatalogError::Conflict);
+            }
+            let mut refreshed = old.clone();
+            refreshed.disruption_held = snapshot.disruption_held();
+            refreshed.revocations = snapshot.revocations(previous).await?;
+            refreshed.rollout = snapshot.head.trust_rollout.clone();
+            refreshed.revision = snapshot.revision();
+            refreshed.service_root = snapshot.head.services;
+            refreshed.service_count = snapshot.head.service_count;
+            refreshed.reservation_count = snapshot.head.reservation_count;
+            refreshed.services = Arc::default();
+            refreshed.replica_separation = snapshot.replica_separation();
+            refreshed.root_digest = root_digest;
+            refreshed.discovery =
+                super::discovery_index::Index::load(self, snapshot, &old.nodes, Some(old), None)
+                    .await?;
+            refreshed.refresh_partitions(old);
+            return Ok(refreshed);
+        }
+        let (nodes, node_delta) = self.trust_roster(snapshot, previous).await?;
+        Ok(FleetTrustSnapshot {
+            disruption_held: snapshot.disruption_held(),
+            revocations: snapshot.revocations(previous).await?,
+            rollout: snapshot.head.trust_rollout.clone(),
+            revision: snapshot.revision(),
+            fleet: self.inner.incarnation,
+            catalog,
+            cluster,
+            replica_separation: snapshot.replica_separation(),
+            discovery_partitions: snapshot.discovery_partitions(),
+            partitions: Arc::default(),
+            service_root: snapshot.head.services,
+            service_count: snapshot.head.service_count,
+            reservation_count: snapshot.head.reservation_count,
+            services: Arc::default(),
+            root_digest,
+            node_root,
+            discovery: super::discovery_index::Index::load(
+                self,
+                snapshot,
+                &nodes,
+                previous,
+                node_delta.as_ref().map(|d| d.discovery.as_slice()),
+            )
+            .await?,
+            node_delta,
+            nodes: nodes.into(),
+        })
     }
 
     // Compare immutable radix paths before falling back to a full scan.
