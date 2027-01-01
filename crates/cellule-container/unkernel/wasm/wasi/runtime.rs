@@ -277,7 +277,7 @@ fn strings(mut c: Call<'_>, env: bool, sizes: bool, ptr: u32, buf: u32) -> i32 {
     0
 }
 
-fn buffers(data: &[u8], ptr: u32, n: u32) -> Option<Vec<std::ops::Range<usize>>> {
+pub(super) fn buffers(data: &[u8], ptr: u32, n: u32) -> Option<Vec<std::ops::Range<usize>>> {
     let n = n as usize;
     if n > MAX_IOVECS {
         return None;
@@ -294,6 +294,15 @@ fn buffers(data: &[u8], ptr: u32, n: u32) -> Option<Vec<std::ops::Range<usize>>>
         left -= take;
     }
     Some(ranges)
+}
+
+pub(super) fn scatter(data: &mut [u8], ranges: Vec<std::ops::Range<usize>>, bytes: &[u8]) {
+    let mut pos = 0;
+    for range in ranges {
+        let n = range.len().min(bytes.len() - pos);
+        data[range.start..range.start + n].copy_from_slice(&bytes[pos..pos + n]);
+        pos += n;
+    }
 }
 
 async fn transfer(
@@ -332,13 +341,7 @@ async fn transfer(
         // No memory borrow survives an await. The program is suspended and
         // has neither shared memory nor another task that could shrink RAM.
         let bytes = protocol::read(&mut c.data_mut().socket, linux, count).await?;
-        let data = mem.data_mut(&mut c);
-        let mut pos = 0;
-        for range in ranges {
-            let n = range.len().min(bytes.len() - pos);
-            data[range.start..range.start + n].copy_from_slice(&bytes[pos..pos + n]);
-            pos += n;
-        }
+        scatter(mem.data_mut(&mut c), ranges, &bytes);
         bytes.len()
     };
     c.data_mut().files.advance(fd, writing, transferred)?;

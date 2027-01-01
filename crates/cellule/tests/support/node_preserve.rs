@@ -16,6 +16,24 @@ async fn paced_node(
     Node::start(config, services, graph(), applications("preserved", None)?).await
 }
 
+/// Waits until the log in the leader's lease record shows something.
+async fn leader_log(bucket: &Bucket, shows: impl Fn(&serde_json::Value) -> bool) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (body, _) = bucket
+                .get("nodes/leader.json")
+                .await?
+                .context("leader lease")?;
+            let record: serde_json::Value = serde_json::from_slice(&body)?;
+            if shows(&record["log"]) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn retaining_stop_seals_bundled_writes_before_the_last_node_reloads() -> Result<()> {
     let observer = ExecutionDomain::new(tokio::runtime::Handle::current());
@@ -38,25 +56,14 @@ async fn retaining_stop_seals_bundled_writes_before_the_last_node_reloads() -> R
             let client = client()?;
             // Wait for a real recruited ensemble before writing. A bucket-only write
             // would bypass the ordering defect this test must exercise.
-            tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    let (body, _) = bucket
-                        .get("nodes/leader.json")
-                        .await?
-                        .context("leader lease")?;
-                    let record: serde_json::Value = serde_json::from_slice(&body)?;
-                    if record["log"]["state"] == "open"
-                        && record["log"]["ensemble"]
-                            .as_array()
-                            .is_some_and(|members| !members.is_empty())
-                    {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                Ok::<_, anyhow::Error>(())
+            leader_log(&bucket, |log| {
+                log["state"] == "open"
+                    && log["ensemble"]
+                        .as_array()
+                        .is_some_and(|members| !members.is_empty())
             })
-            .await??;
+            .await
+            .context("leader recruited no ensemble")?;
             ensure!(
                 call(&client, &leader, reqwest::Method::POST, "/write").await? == "preserved:1"
             );
@@ -76,15 +83,11 @@ async fn retaining_stop_seals_bundled_writes_before_the_last_node_reloads() -> R
             })
             .await
             .context("write never reached a retained bundle")??;
-            let (body, _) = bucket
-                .get("nodes/leader.json")
-                .await?
-                .context("leader lease")?;
-            let record: serde_json::Value = serde_json::from_slice(&body)?;
-            ensure!(
-                record["log"]["may_have_fleet_acks"] == true,
-                "fixture did not activate fleet acknowledgements"
-            );
+            // The bundle can reach the bucket before the follower's answer, which
+            // the lease then records.
+            leader_log(&bucket, |log| log["may_have_fleet_acks"] == true)
+                .await
+                .context("fixture did not activate fleet acknowledgements")?;
             stopped(follower).await?;
             let outcome = leader.run_until(async { ShutdownMode::Preserve }).await?;
             let NodeOutcome::Stopped(report) = outcome else {

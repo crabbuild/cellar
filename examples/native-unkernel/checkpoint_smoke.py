@@ -19,7 +19,7 @@ def machine():
     return {"arch": platform.machine(), "boot": str(uuid.UUID(boot))}
 
 
-def check(binary, kernel, parent, export=None, restore=None, peer=None):
+def check(binary, kernel, parent, export=None, restore=None, peer=None, kwsnap_cpus=None):
     with tempfile.TemporaryDirectory(dir=parent) as directory:
         root = Path(directory).resolve()
         empty = root / "empty"
@@ -40,8 +40,9 @@ def check(binary, kernel, parent, export=None, restore=None, peer=None):
 
         def invoke(action, storage, path=artifact, secret=key, error=None):
             material = [] if action == "kwsnap-save" else [secret]
+            topology = [str(kwsnap_cpus)] if kwsnap_cpus else []
             result = subprocess.run(
-                [binary, "checkpoint", action, storage, path, *material, kernel],
+                [binary, "checkpoint", action, storage, path, *material, kernel, *topology],
                 cwd=root, capture_output=True, timeout=300,
                 env={"PATH": str(empty), "TMPDIR": str(root),
                      "CELLULE_UNKERNEL_CACHE": str(root / "cache")},
@@ -81,6 +82,9 @@ def check(binary, kernel, parent, export=None, restore=None, peer=None):
             with raw.open("rb") as stream:
                 if stream.read(8) != b"KWSNAP1\n":
                     raise RuntimeError("invalid KWSNAP1 envelope")
+                length = int.from_bytes(stream.read(4), "little")
+                if not 0 < length <= 65536 or json.loads(stream.read(length)).get("cpus", 1) != (kwsnap_cpus or 1):
+                    raise RuntimeError("wrong KWSNAP1 topology")
                 stream.seek(0)
                 pin = hashlib.sha256()
                 for chunk in iter(lambda: stream.read(65536), b""):
@@ -92,6 +96,10 @@ def check(binary, kernel, parent, export=None, restore=None, peer=None):
             invoke("kwsnap-resume", private, raw, digest, error=b"consumed KWSNAP1 checkpoint")
             if peer:
                 print("Live KWSNAP1 exchange passed in both directions. Rejected wrong digest and replay.")
+
+        if kwsnap_cpus:
+            print(f"KWSNAP1 preserved a live process on {kwsnap_cpus} vCPUs and rejected a wrong digest and replay.")
+            return
 
         if restore:
             fixture = json.loads(manifest.read_text())
@@ -134,10 +142,14 @@ if __name__ == "__main__":
     parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/examples/native-unkernel")
     parser.add_argument("--kernel", type=Path, default=ROOT / "tools/qualification/unkernel/unkernel.wasm")
     parser.add_argument("--scratch", type=Path)
+    parser.add_argument("--kwsnap-cpus", type=int, choices=range(1, 17),
+                        help="exercise KWSNAP1 only, using --kernel smp.wasm above one CPU")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--export", type=Path, help="create a synthetic CI fixture on a Linux runner")
     mode.add_argument("--restore", type=Path, help="consume a fixture on the opposite Linux architecture")
     mode.add_argument("--kwsnap-peer", type=Path, help="standalone pinned WasmKernel exchange adapter")
     args = parser.parse_args()
+    if args.kwsnap_cpus and (args.export or args.restore):
+        parser.error("--kwsnap-cpus cannot transfer portable checkpoints")
     check(args.binary.resolve(), args.kernel.resolve(), args.scratch, args.export, args.restore,
-          args.kwsnap_peer.resolve() if args.kwsnap_peer else None)
+          args.kwsnap_peer.resolve() if args.kwsnap_peer else None, args.kwsnap_cpus)

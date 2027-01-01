@@ -1,6 +1,6 @@
 // Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-//! Uncompressed KWSNAP1 interchange for a quiescent, single-CPU base image.
+//! Uncompressed KWSNAP1 interchange for a quiescent base image.
 use crate::unkernel::wasm::{MAX_VSOCK_PAYLOAD, VSOCK_HEADER};
 use anyhow::{ensure, Context as _, Result};
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,7 @@ struct Socket {
 }
 
 pub(super) struct State {
+    pub cpus: u32,
     pub size: usize,
     pub monotonic: u64,
     pub cid: u32,
@@ -74,7 +75,9 @@ impl State {
         reserve: impl FnOnce(usize) -> Result<()>,
     ) -> Result<Vec<u8>> {
         ensure!(
-            self.size.is_multiple_of(PAGE) && (1..=MAX_VSOCK_PAYLOAD).contains(&self.max),
+            (1..=16).contains(&self.cpus)
+                && self.size.is_multiple_of(PAGE)
+                && (1..=MAX_VSOCK_PAYLOAD).contains(&self.max),
             "invalid machine"
         );
         let mut previous = None;
@@ -93,7 +96,7 @@ impl State {
         let header = serde_json::to_vec(&Header {
             version: 1,
             fingerprint: fingerprint.into(),
-            cpus: 1,
+            cpus: self.cpus,
             memory64: false,
             memory_bytes: self.size,
             free_bytes: 0,
@@ -139,6 +142,7 @@ impl State {
     pub fn decode<'a>(
         artifact: &'a [u8],
         fingerprint: &str,
+        cpus: u32,
         size: usize,
     ) -> Result<(Self, Vec<Region<'a>>)> {
         ensure!(
@@ -155,7 +159,8 @@ impl State {
         ensure!(
             h.version == 1
                 && h.fingerprint == fingerprint
-                && h.cpus == 1
+                && (1..=16).contains(&cpus)
+                && h.cpus == cpus
                 && !h.memory64
                 && h.memory_bytes == size
                 && size.is_multiple_of(PAGE)
@@ -189,6 +194,7 @@ impl State {
         }
         Ok((
             Self {
+                cpus,
                 size,
                 monotonic: nanos.round() as u64,
                 cid: socket.guest_cid,
@@ -206,6 +212,7 @@ mod tests {
     #[test]
     fn sparse_records_and_fail_closed_parsing() -> Result<()> {
         let state = State {
+            cpus: 1,
             size: PAGE * 3,
             monotonic: 1_234_567,
             cid: 3,
@@ -218,8 +225,8 @@ mod tests {
             (PAGE * 2, &[9][..]),
         ];
         let bytes = state.encode("linux", parts.into_iter())?;
-        let read = |raw: &[u8]| State::decode(raw, "linux", state.size).map(|_| ());
-        let (restored, pages) = State::decode(&bytes, "linux", state.size)?;
+        let read = |raw: &[u8]| State::decode(raw, "linux", 1, state.size).map(|_| ());
+        let (restored, pages) = State::decode(&bytes, "linux", 1, state.size)?;
         assert_eq!(restored.monotonic, state.monotonic);
         assert_eq!((restored.cid, restored.max), (3, 4096));
         assert_eq!(pages.len(), 2);
@@ -228,8 +235,8 @@ mod tests {
             (7, 8, 9)
         );
         assert_eq!(pages[1].0, 2 * PAGE);
-        assert!(State::decode(&bytes, "other", state.size).is_err());
-        assert!(State::decode(&bytes, "linux", 2 * PAGE).is_err());
+        assert!(State::decode(&bytes, "other", 1, state.size).is_err());
+        assert!(State::decode(&bytes, "linux", 1, 2 * PAGE).is_err());
         for n in [0, 8, 11, 12, 25, bytes.len() - 1] {
             assert!(read(&bytes[..n]).is_err());
         }

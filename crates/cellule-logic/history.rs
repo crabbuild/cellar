@@ -39,7 +39,8 @@ pub const MERGED_LEVEL: i32 = 2;
 /// How many files a restore reads before the newest of them become one.
 pub const MAX_FILES: usize = 16;
 
-/// How long a replaced file stays, for a reader that listed the files before.
+/// How long a replaced file stays at least, for a reader that listed the files
+/// before. The owner looks for such files now and then, so most stay longer.
 pub const KEEP_REPLACED_MS: u64 = 60_000;
 
 /// A merge takes at least these many of the newest files, whatever their sizes.

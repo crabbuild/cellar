@@ -9,7 +9,7 @@ mod open;
 use super::{
     directory::Tree,
     protocol,
-    runtime::{memory, Call, State, BADF, FAULT, PREVIEW},
+    runtime::{buffers, memory, scatter, Call, State, BADF, FAULT, PREVIEW},
     scratch::{Scratch, ROOT},
 };
 use crate::unkernel::wasm::Input;
@@ -367,6 +367,46 @@ fn readdir(mut c: Call<'_>, fd: u32, ptr: u32, len: u32, cookie: u64, used: u32)
     0
 }
 
+// Preview 1 stores run one command at a time. Linux kwwasi exposes seek
+// and read, so restore the Linux cursor before returning to Wasm. A transport
+// failure traps the command and retires the guest, never resuming mid-seek.
+async fn pread(mut c: Call<'_>, fd: u32, ptr: u32, n: u32, offset: u64, out: u32) -> Result<i32> {
+    let file = match c.data().files.file(fd, READ | SEEK) {
+        Ok(file) => *file,
+        Err(e) => return Ok(e),
+    };
+    if offset > i64::MAX as u64 {
+        return Ok(INVAL);
+    }
+    let Some(mem) = memory(&mut c) else {
+        return Ok(FAULT);
+    };
+    let Some(ranges) = buffers(mem.data(&c), ptr, n) else {
+        return Ok(FAULT);
+    };
+    if !fits(&mut c, out, 4) {
+        return Ok(FAULT);
+    }
+    let len = c
+        .data()
+        .files
+        .length(file.node)
+        .context("missing WASI file length")?;
+    let count: usize = ranges.iter().map(|range| range.len()).sum();
+    let count = (count as u64).min(len.saturating_sub(offset)) as usize;
+    if count == 0 {
+        return Ok(output(&mut c, out, &0u32.to_le_bytes()));
+    }
+    let io = &mut c.data_mut().socket;
+    if offset != file.position {
+        protocol::seek(io, file.linux, offset).await?;
+    }
+    let bytes = protocol::read(io, file.linux, count).await?;
+    protocol::seek(io, file.linux, file.position).await?;
+    scatter(mem.data_mut(&mut c), ranges, &bytes);
+    Ok(output(&mut c, out, &(bytes.len() as u32).to_le_bytes()))
+}
+
 async fn seek(mut c: Call<'_>, fd: u32, delta: i64, whence: u32, result: u32) -> Result<i32> {
     let file = match c.data().files.file(fd, SEEK) {
         Ok(file) => *file,
@@ -451,6 +491,13 @@ pub(super) fn link(linker: &mut Linker<State>) -> Result<()> {
     linker.func_wrap(PREVIEW, "fd_filestat_get", filestat)?;
     linker.func_wrap(PREVIEW, "path_filestat_get", pathstat)?;
     linker.func_wrap(PREVIEW, "fd_readdir", readdir)?;
+    linker.func_wrap_async(
+        PREVIEW,
+        "fd_pread",
+        |c, (fd, ptr, n, offset, out): (u32, u32, u32, u64, u32)| {
+            Box::new(async move { pread(c, fd, ptr, n, offset, out).await.map_err(trap) })
+        },
+    )?;
     linker.func_wrap(PREVIEW, "fd_tell", |mut c: Call<'_>, fd: u32, ptr: u32| {
         let pos = match c.data().files.file(fd, TELL) {
             Ok(file) => file.position,

@@ -139,13 +139,13 @@ most, and the writes since the last merge.
 ```text
  newest writes   ▪▪▪▪▪▪▪▪▪▪▪▪   ──merge──▶   ■
  merged files    ■■■■■■■■■■■■   ──merge──▶   ███   the same data, once
-                 └── replaced: deleted about a minute later
+                 └── replaced: deleted one to three minutes later
 ```
 
 | History | Kept |
 | --- | --- |
 | Files that a restore needs now | Always |
-| Files that a merge replaced | About a minute, so that a reader can finish. `CELLULE_LTX_DELETE_REPLACED=0` keeps them |
+| Files that a merge replaced | One to three minutes, so that a reader can finish. `CELLULE_LTX_DELETE_REPLACED=0` keeps them |
 | Files of earlier owners | Forever. `CELLULE_LTX_RETENTION_SECS` sets a limit. Try `cellule cell gc --dry-run` first |
 
 - A node deletes a file only after it found a larger one with the same data in the

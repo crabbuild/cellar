@@ -823,6 +823,27 @@ impl Cell for Root {
                     let result = self.0.run(&context, job).await?;
                     ensure!(result.stdout == [0, 255] && result.stderr == [128, 42]);
                     ensure!(result.exit_code == 9);
+                    let mut staged = Job::new([
+                        "sh",
+                        "-ec",
+                        r#"
+                        test ! -s '/tmp/an empty file'
+                        test "$(stat -c %a /tmp/block)" = 600
+                        test "$(wc -c </tmp/block)" -eq 65537
+                        cat '/tmp/left side' /tmp/right
+                    "#,
+                    ]);
+                    staged = staged
+                        .file("/tmp/an empty file", [])
+                        .file("/tmp/block", vec![7; 65537])
+                        .file("/tmp/left side", [255, 0])
+                        .file("/tmp/right", [42]);
+                    let result = self.0.run(&context, staged).await?;
+                    ensure!(
+                        result.stdout == [255, 0, 42]
+                            && result.stderr.is_empty()
+                            && result.exit_code == 0
+                    );
                 }
                 "job-errors" => {
                     let bad = Job::new(["cat"]).file("../bad", []);
@@ -834,6 +855,13 @@ impl Cell for Root {
                         .is::<Validation>());
                     let missing = Job::new(["true"]).file("/no-such-dir/data", b"x");
                     ensure!(self.0.run(&context, missing).await.is_err());
+                    ensure!(self.0.active_guests() == 0);
+                    let partial = Job::new(["true"])
+                        .file("/tmp/first", [1])
+                        .file("/no-such-dir/data", [])
+                        .file("/tmp/third", [3])
+                        .file("/tmp/fourth", [4]);
+                    ensure!(self.0.run(&context, partial).await.is_err());
                     ensure!(self.0.active_guests() == 0);
                     let large =
                         Job::new(["sh", "-ec", "printf ab; printf cd >&2"]).max_output_bytes(3);

@@ -178,13 +178,18 @@ impl Workspace {
             )
             .await?;
         }
-        for (path, data) in &batch.first.files {
-            self.head.check(db)?;
+        if !batch.first.files.is_empty() {
             guest
                 .run
                 .get()
                 .context("missing workspace VM")?
-                .stage_file(&session, context, path, data)
+                .stage_files(
+                    &session,
+                    context,
+                    &batch.first.files,
+                    self.head.generation == 0,
+                    || self.head.check(db),
+                )
                 .await?;
         }
         self.head.check(db)?;

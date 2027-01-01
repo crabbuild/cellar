@@ -681,15 +681,23 @@ impl Unkernel {
                 .await?;
                 ensure!(mounted["exit_code"] == 0, "kwdata is not mounted at /data");
             }
-            for (path, data) in job.files {
+            if !job.files.is_empty() {
                 guest
                     .run
                     .get()
                     .context("missing job guest")?
-                    .stage_file(&session, context, &path, &data)
+                    .stage_files(
+                        &session,
+                        context,
+                        &job.files,
+                        #[cfg(feature = "unkernel-wasmtime")]
+                        restored.is_none(),
+                        || Ok(()),
+                    )
                     .await
                     .context("write job input")?;
             }
+            drop(job.files);
             let execute = async {
                 match &self.host.config.runtime {
                     #[cfg(feature = "unkernel-wasmtime")]

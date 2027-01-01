@@ -30,8 +30,8 @@ async fn recovered_state(
             );
             return Ok((serde_json::from_str(&body)?, refused));
         }
-        // A proof failure resets the activation asynchronously. Requests
-        // queued during that reset are refused even after transport recovery.
+        // A proof failure resets the activation asynchronously. A node can
+        // refuse requests until it has the cell back, even after transport recovery.
         // This fixed route contains only reads; never repeat /failure, /seed
         // or any business mutation. The enclosing original audit budget wins.
         refused += 1;
@@ -420,8 +420,10 @@ fn scenario(
                     let (value, refused) = recovered_state(&client, &remaining_url, Some(response)).await?;
                     if recovering {
                         let snapshot = control("snapshot")?;
-                        ensure!(refused >= 1 && snapshot["attempts"] == 1 && snapshot["state_reads"].as_u64().is_some_and(|reads| reads >= 2),
-                            "reset recovery did not retain the refused read and singular business effect: {snapshot}");
+                        // The read never reached the failed activation. So it waits
+                        // for the reset, and then runs once on the restored state.
+                        ensure!(refused == 0 && snapshot["attempts"] == 1 && snapshot["state_reads"] == 1,
+                            "reset recovery refused the waiting read, or replayed it or the business effect: refused={refused} {snapshot}");
                         eprintln!("RECOVERED_READ_EVIDENCE refused={refused} attempts={} reads={} reset_timeout={}", snapshot["attempts"], snapshot["state_reads"], reset.timed_out.load(Ordering::Acquire));
                     }
                     Ok::<_, anyhow::Error>(value)

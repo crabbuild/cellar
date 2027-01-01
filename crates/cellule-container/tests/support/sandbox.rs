@@ -506,8 +506,15 @@ pub(super) async fn invoke(provider: &Unkernel, ctx: &Context, phase: &str) -> R
                 )
                 .await?;
             ensure!(terminal.is_terminal());
+            ensure!(terminal.read_terminal(ctx, 0).await.is_err());
+            ensure!(terminal.read_terminal(ctx, 65537).await.is_err());
             ensure!(terminal.resize(ctx, 40, 0).await.is_err());
-            let mut first = Vec::new();
+            let mut first = terminal.read_terminal(ctx, 1).await?;
+            ensure!(first == b"2");
+            ensure!(terminal.read_terminal_into(ctx, &mut []).await.is_err());
+            let mut next = [0; 1];
+            ensure!(terminal.read_terminal_into(ctx, &mut next).await? == 1 && next == *b"4");
+            first.extend(next);
             while first.len() < 7 {
                 let chunk = terminal.stdout(ctx).await?;
                 ensure!(!chunk.is_empty());
@@ -541,7 +548,13 @@ pub(super) async fn invoke(provider: &Unkernel, ctx: &Context, phase: &str) -> R
                 .write_all(ctx, b"pong")
                 .await
                 .context("second managed TCP write")?;
-            let mut response = Vec::new();
+            ensure!(stream.read_exact(ctx, 65537).await.is_err());
+            let mut response = stream.read_exact(ctx, 2).await?;
+            ensure!(response == b"re");
+            ensure!(stream.read_into(ctx, &mut []).await.is_err());
+            let mut byte = [0; 1];
+            ensure!(stream.read_into(ctx, &mut byte).await? == 1 && byte == *b"a");
+            response.extend(byte);
             while response.len() < 5 {
                 let chunk = stream.read_chunk(ctx).await?;
                 ensure!(!chunk.is_empty());
