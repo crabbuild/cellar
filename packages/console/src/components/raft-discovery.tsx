@@ -6,6 +6,7 @@ import { ApiError } from "@/lib/api"
 import { short, raftRequest, type RaftDiscovery } from "@/lib/raft"
 import { useSession } from "@/lib/session"
 import { Refresh, Status } from "@/components/console-ui"
+import { DiscoveryMode } from "@/components/raft-discovery-mode"
 import { Button } from "@/components/ui/button"
 import {
   Card,
@@ -81,6 +82,16 @@ export function RaftDiscoveryPanel({ fleet }: { fleet: string }) {
         </CardAction>
       </CardHeader>
       <CardContent className="space-y-3">
+        <DiscoveryMode
+          key={fleet}
+          fleet={fleet}
+          page={query.error ? undefined : page}
+          expired={query.isStale}
+          refresh={() => {
+            if (cursor) setCursor("")
+            else void query.refetch()
+          }}
+        />
         {!page || query.error ? (
           <p role="alert">
             Discovery sample unavailable. Refresh from the first page.
@@ -112,6 +123,15 @@ export function RaftDiscoveryPanel({ fleet }: { fleet: string }) {
               {page.proposed_refreshes} proposed refreshes ·{" "}
               {page.suppressed_refreshes} suppressed
             </p>
+            {!expired &&
+              page.fresh &&
+              page.disruption_held &&
+              page.mode === "targeted_only" && (
+                <p role="status">
+                  Wait for the fleet operation to release the disruption slot
+                  before resuming gossip.
+                </p>
+              )}
             {degraded ? (
               <p role="alert">
                 {expired
@@ -137,6 +157,24 @@ export function RaftDiscoveryPanel({ fleet }: { fleet: string }) {
               failed connections · {page.rejected_frames} rejected frames ·{" "}
               {page.dropped_frames} dropped frames
             </p>
+            <p className="text-sm text-muted-foreground">
+              Roster since startup · {page.feed_requests} requests (
+              {page.renewal_samples} supplemental) · {page.feed_replies}{" "}
+              accepted replies
+            </p>
+            {page.missing_requests > 0 && (
+              <p className="text-sm text-muted-foreground">
+                Missing peers since startup · {page.missing_requests} direct
+                requests · {page.missing_failures} failed ·{" "}
+                {page.missing_deferred} deferred
+              </p>
+            )}
+            {page.backoff_reason && page.fresh && !expired && (
+              <p className="text-sm">
+                Local gossip backoff ·{" "}
+                {page.backoff_reason.replaceAll("_", " ")}
+              </p>
+            )}
             {page.last_renewal && (
               <p className="text-sm">
                 Last renewal · {page.last_renewal.replaceAll("_", " ")}

@@ -45,6 +45,9 @@ pub struct RaftDiscoveryPage {
     pub catalog_id: String,
     pub fleet_id: String,
     pub observer: String,
+    /// Opaque precondition for a managed observer's local policy change.
+    /// This is public metadata and never authorizes an operation.
+    pub mode_basis: Option<String>,
     /// Zero-based local Foca partition. Peer counts and pages are local.
     pub partition: u16,
     pub partitions: u16,
@@ -53,6 +56,9 @@ pub struct RaftDiscoveryPage {
     pub observed_revision: u64,
     pub trust_age_ms: u64,
     pub fresh: bool,
+    /// The sampled catalog reserves the disruption slot. A suspended
+    /// listener cannot publish a new generation until the slot is free.
+    pub disruption_held: bool,
     pub generation: u64,
     pub phase: String,
     pub mode: RaftDiscoveryMode,
@@ -70,6 +76,20 @@ pub struct RaftDiscoveryPage {
     pub failed_connections: u64,
     pub connection_failures: RaftDiscoveryConnectionFailures,
     pub dropped_frames: u64,
+    /// Announcements admitted to the dial pool, including supplemental samples.
+    pub feed_requests: u64,
+    /// Subset of feed_requests sent by a renewed owner during catch-up.
+    pub renewal_samples: u64,
+    /// Direct announcements to missing peers by connected large-partition owners.
+    pub missing_requests: u64,
+    /// Transport failures among missing_requests, also counted in failed_connections.
+    pub missing_failures: u64,
+    /// Missing-peer rounds skipped before selecting a destination or opening a socket.
+    pub missing_deferred: u64,
+    /// Matched, authenticated Feed replies accepted by Foca on the original dial.
+    pub feed_replies: u64,
+    /// Current local traffic backoff. No peer or credential identifiers.
+    pub backoff_reason: Option<String>,
     pub renewals: u64,
     /// Successful automatic replacements, excluding operator resumes and credential changes.
     pub automatic_renewals: u64,
@@ -131,6 +151,14 @@ impl std::error::Error for Renewal {}
 pub(super) enum Direction {
     Inbound,
     Outbound,
+    OutboundMissing,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Feed {
+    Ordinary,
+    Supplemental,
+    Missing,
 }
 
 // The host and the recovery controller may have different monotonic origins.
@@ -153,6 +181,7 @@ impl Source {
 struct State {
     source: Option<Source>,
     mode: RaftDiscoveryMode,
+    policy_revision: u64,
     control: Option<mpsc::Sender<mode::Request>>,
     proposed: u64,
     suppressed: u64,
@@ -165,6 +194,19 @@ struct State {
     rejected: u64,
     failures: RaftDiscoveryConnectionFailures,
     dropped: u64,
+    feed_requests: u64,
+    renewal_samples: u64,
+    missing_requests: u64,
+    missing_failures: u64,
+    missing_deferred: u64,
+    feed_replies: u64,
+    #[cfg(test)]
+    probe_replies: u64,
+    #[cfg(test)]
+    drop_ack: bool,
+    #[cfg(test)]
+    suspicion_replies: u64,
+    backoff_reason: Option<&'static str>,
     renewals: u64,
     automatic_renewals: u64,
     last_renewal: Option<Renewal>,
@@ -174,7 +216,68 @@ struct State {
 #[derive(Clone, Default)]
 pub(crate) struct Monitor(Arc<Mutex<State>>);
 
+impl State {
+    fn mode_basis(
+        &self,
+        local: NodeId,
+        trust: &crate::raft::fleet_catalog::FleetTrustSnapshot,
+    ) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        if self.control.as_ref()?.is_closed() || self.policy_revision == u64::MAX {
+            return None;
+        }
+        let host = trust.node(local).filter(|h| h.permits_transport())?;
+        let (generation, ad) = trust.discovery_for(host)?;
+        let peer = Peer::from_host(host, generation).ok()?;
+        // Even Active -> ObserveOnly -> Active must invalidate the first
+        // sample, although neither change needs a new catalog publication.
+        let mode = match self.mode {
+            RaftDiscoveryMode::Active => 1,
+            RaftDiscoveryMode::ObserveOnly => 2,
+            RaftDiscoveryMode::TargetedOnly => 3,
+        };
+        Some(hex::encode(
+            Sha256::new()
+                .chain_update(b"cellule-discovery-mode-1")
+                .chain_update(trust.catalog())
+                .chain_update(trust.revision().to_be_bytes())
+                .chain_update(local.bytes())
+                .chain_update(peer.boot.bytes())
+                .chain_update(peer.process.bytes())
+                .chain_update(peer.epoch.to_be_bytes())
+                .chain_update(generation.get().to_be_bytes())
+                .chain_update(ad.certificate)
+                .chain_update(self.policy_revision.to_be_bytes())
+                .chain_update([mode])
+                .finalize(),
+        ))
+    }
+}
+
 impl Monitor {
+    pub(super) fn issuance_due(
+        &self,
+        operation: [u8; 16],
+        stage: crate::raft::fleet_catalog::TrustStage,
+    ) -> bool {
+        let state = self.0.lock();
+        let Some(cut) = state.source.as_ref().and_then(Source::fresh) else {
+            return false;
+        };
+        !cut.1.disruption_held
+            && cut.1.rollout.as_ref().is_some_and(|policy| {
+                policy.services.is_some()
+                    && policy.operation == operation
+                    && policy.floor == stage
+                    && stage.next() != stage
+            })
+    }
+
+    #[cfg(test)]
+    pub(super) fn loopback_updates(&self) -> Option<watch::Receiver<Trust>> {
+        Some(self.0.lock().source.as_ref()?.rx.clone())
+    }
+
     #[cfg(test)]
     pub(super) fn loopback_trust(&self) -> Option<crate::raft::fleet_catalog::FleetTrustSnapshot> {
         let state = self.0.lock();
@@ -186,6 +289,30 @@ impl Monitor {
     pub(super) fn loopback_members(&self) -> (NodeId, Roster) {
         let state = self.0.lock();
         (state.source.as_ref().unwrap().local, state.observed.clone())
+    }
+
+    // Sample all owners inside the overload schedule without constructing
+    // and walking every diagnostic roster. Keep the public page checks at
+    // both boundaries. A suspended monitor must have no queued suspect,
+    // including a suspect that would have been discarded by next_probe.
+    #[cfg(test)]
+    pub(super) fn loopback_load_ready(&self, revision: u64, suspended: bool) -> bool {
+        let state = self.0.lock();
+        let Some(trust) = state.source.as_ref().and_then(Source::fresh) else {
+            return false;
+        };
+        if trust.1.revision() < revision {
+            return false;
+        }
+        if suspended {
+            state.mode == RaftDiscoveryMode::TargetedOnly
+                && state.phase == "suspended"
+                && state.observed.is_empty()
+                && state.suspects.is_empty()
+                && state.last.is_none()
+        } else {
+            state.mode == RaftDiscoveryMode::Active && state.phase == "active"
+        }
     }
 
     #[cfg(test)]
@@ -255,6 +382,14 @@ impl Monitor {
     }
 
     pub(crate) async fn set_mode(&self, mode: RaftDiscoveryMode) -> anyhow::Result<()> {
+        self.request_mode(mode, None).await
+    }
+
+    pub(crate) async fn request_mode(
+        &self,
+        mode: RaftDiscoveryMode,
+        basis: Option<String>,
+    ) -> anyhow::Result<()> {
         let (reply, result) = tokio::sync::oneshot::channel();
         {
             let s = self.0.lock();
@@ -265,7 +400,7 @@ impl Monitor {
             s.control
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("no local Foca owner"))?
-                .try_send(mode::Request { mode, reply })
+                .try_send(mode::Request { mode, basis, reply })
                 .map_err(|_| anyhow::anyhow!("Foca control busy or stopped"))?;
         }
         result
@@ -273,8 +408,42 @@ impl Monitor {
             .map_err(|_| anyhow::anyhow!("Foca owner stopped, check mode"))?
     }
 
+    // Recheck in the supervisor after dequeue. In particular, a stale
+    // observer may still stop its listener but may not enable gossip.
+    pub(super) fn accepts_mode(&self, mode: RaftDiscoveryMode, basis: &str) -> bool {
+        let s = self.0.lock();
+        let Some(source) = &s.source else {
+            return false;
+        };
+        let cut = if mode == RaftDiscoveryMode::TargetedOnly {
+            source.rx.borrow()
+        } else {
+            let Some(cut) = source.fresh() else {
+                return false;
+            };
+            if s.mode == RaftDiscoveryMode::TargetedOnly && cut.1.disruption_held {
+                return false;
+            }
+            let valid = cut
+                .1
+                .node(source.local)
+                .and_then(|host| cut.1.discovery_for(host))
+                .is_some_and(|(_, ad)| !cut.1.revoked(ad.certificate));
+            if !valid {
+                return false;
+            }
+            cut
+        };
+        s.mode_basis(source.local, &cut.1).as_deref() == Some(basis)
+    }
+
+    pub(super) fn mode(&self) -> RaftDiscoveryMode {
+        self.0.lock().mode
+    }
+
     pub(super) fn policy(&self, mode: RaftDiscoveryMode) {
         let mut s = self.0.lock();
+        s.policy_revision = s.policy_revision.saturating_add(1);
         s.mode = mode;
         if mode != RaftDiscoveryMode::Active {
             s.suspects.clear();
@@ -331,6 +500,7 @@ impl Monitor {
         let mut s = self.0.lock();
         s.phase = phase;
         if matches!(phase, "renewing" | "stopped" | "revoked" | "suspended") {
+            s.backoff_reason = None;
             s.observed.clear();
             s.suspects.clear();
             s.last = None;
@@ -359,6 +529,11 @@ impl Monitor {
     pub(super) fn loopback_renewals(&self) -> (u64, Option<Renewal>) {
         let s = self.0.lock();
         (s.automatic_renewals, s.last_renewal)
+    }
+
+    #[cfg(test)]
+    pub(super) fn loopback_renewing(&self) -> bool {
+        self.0.lock().phase == "renewing"
     }
 
     pub(super) fn accepted(&self, peer: Peer, now: u64) {
@@ -414,11 +589,18 @@ impl Monitor {
 
     pub(super) fn failed(&self, direction: Direction, timeout: bool) {
         let mut s = self.0.lock();
+        if matches!(direction, Direction::OutboundMissing) {
+            s.missing_failures = s.missing_failures.saturating_add(1);
+        }
         let count = match (direction, timeout) {
             (Direction::Inbound, false) => &mut s.failures.inbound_errors,
             (Direction::Inbound, true) => &mut s.failures.inbound_timeouts,
-            (Direction::Outbound, false) => &mut s.failures.outbound_errors,
-            (Direction::Outbound, true) => &mut s.failures.outbound_timeouts,
+            (Direction::Outbound | Direction::OutboundMissing, false) => {
+                &mut s.failures.outbound_errors
+            }
+            (Direction::Outbound | Direction::OutboundMissing, true) => {
+                &mut s.failures.outbound_timeouts
+            }
         };
         *count = count.saturating_add(1);
     }
@@ -428,9 +610,72 @@ impl Monitor {
         self.0.lock().failures
     }
 
+    #[cfg(test)]
+    pub(super) fn missing_counts(&self) -> (u64, u64, u64) {
+        let s = self.0.lock();
+        (s.missing_requests, s.missing_failures, s.missing_deferred)
+    }
+
     pub(super) fn dropped(&self) {
         let mut s = self.0.lock();
         s.dropped = s.dropped.saturating_add(1);
+    }
+
+    pub(super) fn feed_request(&self, feed: Feed) {
+        let mut s = self.0.lock();
+        s.feed_requests = s.feed_requests.saturating_add(1);
+        match feed {
+            Feed::Ordinary => (),
+            Feed::Supplemental => s.renewal_samples = s.renewal_samples.saturating_add(1),
+            Feed::Missing => s.missing_requests = s.missing_requests.saturating_add(1),
+        }
+    }
+
+    pub(super) fn missing_deferred(&self) {
+        let mut s = self.0.lock();
+        s.missing_deferred = s.missing_deferred.saturating_add(1);
+    }
+
+    pub(super) fn accepted_reply(&self, message: &foca::Message<Peer>) {
+        if matches!(message, foca::Message::Feed) {
+            let mut s = self.0.lock();
+            s.feed_replies = s.feed_replies.saturating_add(1);
+        }
+        #[cfg(test)]
+        if matches!(message, foca::Message::Ack(_)) {
+            let mut s = self.0.lock();
+            s.probe_replies = s.probe_replies.saturating_add(1);
+        }
+        #[cfg(test)]
+        if matches!(message, foca::Message::Gossip) {
+            let mut s = self.0.lock();
+            s.suspicion_replies = s.suspicion_replies.saturating_add(1);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn lose_next_loopback_ack(&self) {
+        self.0.lock().drop_ack = true;
+    }
+
+    #[cfg(test)]
+    pub(super) fn drop_loopback_ack(&self) -> bool {
+        std::mem::take(&mut self.0.lock().drop_ack)
+    }
+
+    #[cfg(test)]
+    pub(super) fn loopback_suspicion_replies(&self) -> Option<u64> {
+        let s = self.0.lock();
+        (!s.drop_ack).then_some(s.suspicion_replies)
+    }
+
+    #[cfg(test)]
+    pub(super) fn loopback_probe_replies(&self) -> u64 {
+        self.0.lock().probe_replies
+    }
+
+    pub(super) fn backoff(&self, reason: Option<&'static str>) {
+        self.0.lock().backoff_reason = reason;
     }
 
     pub(crate) fn page(
@@ -454,6 +699,7 @@ impl Monitor {
         let mut page = RaftDiscoveryPage {
             catalog_id: hex::encode(trust.catalog()),
             fleet_id: hex::encode(trust.fleet()),
+            mode_basis: s.mode_basis(local, &trust),
             observer,
             partition: trust.partition_of(local),
             partitions: trust.discovery_partitions.get(),
@@ -463,6 +709,7 @@ impl Monitor {
             observed_revision: trust.revision(),
             trust_age_ms: age,
             fresh,
+            disruption_held: trust.disruption_held,
             generation: 0,
             trust_bundle: String::new(),
             certificate_sha256: String::new(),
@@ -486,6 +733,13 @@ impl Monitor {
             failed_connections: s.failures.total(),
             connection_failures: s.failures,
             dropped_frames: s.dropped,
+            feed_requests: s.feed_requests,
+            renewal_samples: s.renewal_samples,
+            missing_requests: s.missing_requests,
+            missing_failures: s.missing_failures,
+            missing_deferred: s.missing_deferred,
+            feed_replies: s.feed_replies,
+            backoff_reason: s.backoff_reason.map(str::to_owned),
             renewals: s.renewals,
             automatic_renewals: s.automatic_renewals,
             last_renewal: s.last_renewal.map(|cause| cause.to_string()),
@@ -559,6 +813,15 @@ impl Monitor {
             let peer = Peer::from_host(host, generation)?;
             append(&mut page, peer, revoked, trust_stage);
         }
+        if let (Some(policy), Some(status)) = (&trust.rollout, &mut page.rollout) {
+            // The final barrier releases the counters. All subsequent boots
+            // must already use the new issuer.
+            let counts = policy.services.unwrap_or([0, 0, 0, trust.service_count]);
+            status.participants += counts.iter().map(|&n| n as usize).sum::<usize>();
+            status.overlap_ready += counts[1..].iter().map(|&n| n as usize).sum::<usize>();
+            status.leaves_ready += counts[2..].iter().map(|&n| n as usize).sum::<usize>();
+            status.retired += counts[3] as usize;
+        }
         for (&node, row) in &trust.services.entries {
             let revoked = trust.revoked(row.ad.certificate);
             if node == local {
@@ -571,7 +834,13 @@ impl Monitor {
                 }
             } else {
                 page.revoked_peers += usize::from(revoked);
-                append(&mut page, Peer::from_service(node, row)?, revoked, None);
+                let stage = trust
+                    .rollout
+                    .as_ref()
+                    .map(|p| p.stage(row.ad))
+                    .transpose()?
+                    .map(|s| s.label().to_owned());
+                append(&mut page, Peer::from_service(node, row)?, revoked, stage);
             }
         }
         anyhow::ensure!(
@@ -592,6 +861,8 @@ impl RaftDiscoveryPage {
             "Restore catalog access and verify the local managed boot."
         } else if self.phase == "revoked" || self.revoked_peers > 0 {
             "Replace revoked discovery leaves. Targeted lookup remains available. Check quorum separately."
+        } else if self.mode == RaftDiscoveryMode::TargetedOnly && self.disruption_held {
+            "Keep using targeted resolution until the fleet operation releases the disruption slot."
         } else if self.mode == RaftDiscoveryMode::TargetedOnly {
             "Foca is suspended. Check targeted endpoint resolution and each quorum separately."
         } else if matches!(self.phase.as_str(), "renewing" | "stopped") {
@@ -607,7 +878,13 @@ impl RaftDiscoveryPage {
         } else if self.exchange_age_ms.is_none_or(|age| age > 30_000) {
             "Check listener reachability, the trust bundle and the enrolled certificate pins."
         } else if self.observed_peers < self.eligible_peers {
-            "Compare member generations and verify missing peers directly."
+            match self.backoff_reason.as_deref() {
+                Some("slow_transfer") => "Check handshake and reply latency. Compare feed requests and accepted replies while sampling slows.",
+                Some("dial_timeout" | "dial_slots") => "Check outbound timeouts, connection capacity and listener reachability. Supplemental sampling is paused.",
+                Some("timer_lag") => "Check scheduler delays and host load. Supplemental sampling is paused.",
+                Some("trust_age") => "Check catalog poll latency before trust expires. Supplemental sampling is paused.",
+                _ => "Compare member generations and verify missing peers directly.",
+            }
         } else if self.mode == RaftDiscoveryMode::ObserveOnly {
             "Foca is observing only. Refreshes and probes use independent scheduling."
         } else {

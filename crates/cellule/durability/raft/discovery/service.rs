@@ -2,11 +2,12 @@
 
 //! One event owner per managed host. Futures own their sockets directly, so
 //! retiring this service drops every pending handshake and all its timers.
-use super::observation::Renewal;
+use super::observation::{Feed, Renewal};
 use super::{
     codec::Wire,
-    exchange::{Capture, Expected},
+    exchange::{protocol_packets, suspicion_notice, Capture, Expected},
     hints::{Hint, Hints},
+    seeds::{MissingRetry, ResumeSeeds, Round},
     *,
 };
 use crate::{asyncrt, raft::fleet_catalog::FleetTrustSnapshot};
@@ -29,6 +30,18 @@ use tokio::{net::TcpListener, sync::watch};
 pub(crate) type Queue = Arc<Mutex<BTreeSet<NodeId>>>;
 pub(crate) type Trust = (u64, FleetTrustSnapshot);
 
+// Check both directions before crediting an exchange, including a receipt
+// with no reply body. A pending roster change must be installed first.
+pub(super) fn current_exchange(
+    trust: &watch::Receiver<Trust>,
+    roster: &FleetTrustSnapshot,
+    checked: u64,
+    now: u64,
+) -> anyhow::Result<bool> {
+    Ok(now.checked_sub(checked).is_some_and(|age| age < 5000)
+        && (!trust.has_changed()? || roster.same_discovery(&trust.borrow().1)))
+}
+
 const TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_TIMERS: usize = 8192;
 const MAX_HINTS: usize = 256;
@@ -37,6 +50,18 @@ const MAX_SENDS: usize = 4;
 // Leave half the dial slots for probes, replies and direct announcements.
 // A single gossip tick must fit even when the event loop drains it at once.
 const OPTIONAL_DIALS: usize = MAX_SENDS / 2;
+
+// A catch-up round can coincide with a probe timer. Once connected,
+// reserve one outgoing slot and one packet for the next probe or reply.
+pub(super) fn dial_budget(optional: bool, announce: bool, connected: bool) -> (usize, u64) {
+    if optional {
+        (OPTIONAL_DIALS, 2 * 8192)
+    } else if announce && connected {
+        (MAX_SENDS - 1, 8192)
+    } else {
+        (MAX_SENDS, 0)
+    }
+}
 
 // A roster change can invalidate a TLS handshake. Cancel just those sends,
 // preserving unrelated in-flight probes and replies. Slot identity matters
@@ -192,6 +217,7 @@ pub(super) fn check_membership_budget(current: usize, retired: usize) -> anyhow:
 /// redistributing their slots to a few live listeners during a staged restart.
 /// Ordinary announcements still reach across partitions.
 pub(super) struct Rejoin {
+    local: NodeId,
     until: u64,
     next: u64,
     cursor: usize,
@@ -201,6 +227,7 @@ pub(super) struct Rejoin {
 impl Rejoin {
     pub(super) fn new(own: Peer, now: u64, cursor: usize) -> Self {
         Self {
+            local: own.node,
             until: if own.generation > NonZeroU64::MIN {
                 now.saturating_add(60_000)
             } else {
@@ -215,7 +242,7 @@ impl Rejoin {
     pub(super) fn poll(
         &mut self,
         now: u64,
-        own: Peer,
+        pressure: &Pressure,
         roster: &Roster,
         active: usize,
         rng: &mut impl Rng,
@@ -226,10 +253,18 @@ impl Rejoin {
             self.next = u64::MAX;
             return None;
         }
+        // A missed sample is never owed. Wait out the entire local pause,
+        // even if a slow but successful exchange completes in the meantime.
+        self.next = self.next.max(pressure.paused_until);
         if now < self.next {
             return None;
         }
-        self.next = now.saturating_add(rng.gen_range(400..=650));
+        let delay = if now < pressure.slow_until {
+            rng.gen_range(750..=1000)
+        } else {
+            rng.gen_range(400..=650)
+        };
+        self.next = now.saturating_add(delay);
         if active == 0 {
             return None;
         }
@@ -241,11 +276,11 @@ impl Rejoin {
                 .range((Excluded(last), Unbounded))
                 .map(|(_, peer)| peer)
                 .chain(roster.values())
-                .find(|peer| peer.node != own.node)
+                .find(|peer| peer.node != self.local)
         } else {
             roster
                 .values()
-                .filter(|peer| peer.node != own.node)
+                .filter(|peer| peer.node != self.local)
                 .nth(self.cursor % (roster.len() - 1))
         }?;
         self.last = Some(target.node);
@@ -257,28 +292,58 @@ impl Rejoin {
 /// extends a lease, advances trust or changes Foca's failure detector.
 #[derive(Default)]
 pub(super) struct Pressure {
-    until: u64,
+    paused_until: u64,
+    slow_until: u64,
+    reason: Option<&'static str>,
 }
 
 impl Pressure {
-    pub(super) fn congested(&mut self, now: u64) {
-        self.until = self.until.max(now.saturating_add(5000));
+    fn congested(&mut self, now: u64, reason: &'static str) {
+        self.paused_until = self.paused_until.max(now.saturating_add(5000));
+        self.reason = Some(reason);
     }
 
     pub(super) fn slow_transfer(&mut self, started: u64, finished: u64) {
         if finished.saturating_sub(started) >= 250 {
-            self.congested(finished);
+            // Successful dials can consistently exceed 250 ms. Pacing those
+            // exchanges must not starve a replacement's entire rejoin window.
+            self.slow_until = finished.saturating_add(5000);
         }
     }
 
-    pub(super) fn shedding(&mut self, now: u64, checked: u64, due: Option<u64>) -> bool {
-        if now.saturating_sub(checked) >= 1000
-            || due.is_some_and(|at| now.saturating_sub(at) >= 125)
-        {
-            self.congested(now);
-        }
-        now < self.until
+    pub(super) fn catch_up_interval(&self, now: u64, missing: usize) -> u64 {
+        let floor = if now < self.paused_until {
+            10_000
+        } else if now < self.slow_until {
+            5000
+        } else {
+            2500
+        };
+        // Preserve the aggregate cap on direct attempts at the last few peers.
+        (30_000 / missing.max(1) as u64).max(floor)
     }
+
+    pub(super) fn shedding(&mut self, now: u64, checked: u64, due: Option<u64>) -> bool {
+        if now.saturating_sub(checked) >= 1000 {
+            self.congested(now, "trust_age");
+        } else if due.is_some_and(|at| now.saturating_sub(at) >= 125) {
+            self.congested(now, "timer_lag");
+        } else if now >= self.paused_until {
+            self.reason = (now < self.slow_until).then_some("slow_transfer");
+        }
+        self.reason.is_some()
+    }
+
+    pub(super) fn reason(&self) -> Option<&'static str> {
+        self.reason
+    }
+}
+
+// Foca fixes its probe period at construction. During a paced launch
+// the first observers see very few published peers. Use the verified
+// reservation count for sizing only, never as part of the roster.
+pub(super) fn large_at_start(large: bool, trust: &FleetTrustSnapshot) -> bool {
+    large || trust.reservation_count > 64 * u64::from(trust.discovery_partitions.get())
 }
 
 // The four handshake slots are shared by probes and optional gossip.
@@ -310,10 +375,21 @@ pub(super) fn discovery_config(
 }
 
 impl Service {
-    pub(crate) async fn run(
+    pub(super) async fn run_with_announcement_delay(
+        &self,
+        trust: watch::Receiver<Trust>,
+        stop: watch::Receiver<bool>,
+        announce_after: u64,
+    ) -> anyhow::Result<()> {
+        self.run(trust, stop, announce_after, None).await
+    }
+
+    pub(super) async fn run(
         &self,
         mut trust: watch::Receiver<Trust>,
         mut stop: watch::Receiver<bool>,
+        announce_after: u64,
+        mut resume_seeds: Option<ResumeSeeds>,
     ) -> anyhow::Result<()> {
         let Some(listener) = &self.listener else {
             if !*stop.borrow() {
@@ -369,9 +445,10 @@ impl Service {
         let roster = RwLock::new(peers);
         let pending = Mutex::new(BTreeMap::new());
         let mut large = destinations.len() > 64;
-        let started_large = large;
+        let started_large = large_at_start(large, &roster_cut);
         let mut pressure = Pressure::default();
         let mut shedding = false;
+        let mut reported = None;
         let config = discovery_config(large, started_large, shedding)?;
         let mut owner = Foca::with_custom_broadcast(
             own,
@@ -394,12 +471,22 @@ impl Service {
         let mut writing = FuturesUnordered::new();
         let mut receipts = Dials::default();
         let mut catch_up = 0u8;
-        let mut announce = 0;
+        let mut retry = MissingRetry::default();
         let mut tokens = 128 * 1024u64;
         let mut last = asyncrt::mono_ms();
         let mut schedule = asyncrt::rng("raft-discovery-seeds");
+        // Accept traffic immediately. Give remote safety polls a chance
+        // to install our new signed generation before requesting Feeds.
+        let announce_after = if large && resume_seeds.is_some() {
+            announce_after.max(last.saturating_add(schedule.gen_range(500..=750)))
+        } else {
+            announce_after
+        };
+        let mut announce = announce_after;
         let mut seed = schedule.gen_range(0..usize::MAX);
         let mut rejoin = Rejoin::new(own, last, schedule.gen_range(0..usize::MAX));
+        rejoin.next = rejoin.next.max(announce_after);
+        let mut announcements = AccumulatingRuntime::new();
         let mut samples = AccumulatingRuntime::new();
         loop {
             if *stop.borrow() {
@@ -510,39 +597,59 @@ impl Service {
                         destinations.len(),
                         shedding,
                         &mut schedule,
-                    );
+                    )
+                    .max(announce_after);
                     roster_cut = cut;
                 }
             }
             anyhow::ensure!(now.saturating_sub(checked) < 5000, Renewal::TrustExpired);
             let next_large = destinations.len() > 64;
             let next_shedding = pressure.shedding(now, checked, timers.peek().map(|t| t.0 .0));
+            if pressure.reason() != reported {
+                reported = pressure.reason();
+                self.monitor.backoff(reported);
+            }
             if (large, shedding) != (next_large, next_shedding) {
                 large = next_large;
                 shedding = next_shedding;
                 owner.set_config(discovery_config(large, started_large, shedding)?)?;
             }
+            let mut round = Round::Ordinary;
             if now >= announce {
                 // During a staggered start, many published listeners may not
                 // yet be accepting traffic. Sample connected peers for Feeds,
                 // keeping every fourth attempt for direct partition healing.
                 let connected = seeds.connected();
-                let targets =
-                    if sample_connected(destinations.len(), connected.len(), &mut catch_up) {
-                        let index = schedule.gen_range(0..connected.len());
-                        roster
-                            .read()
-                            .get(&connected[index])
-                            .copied()
-                            .into_iter()
-                            .collect()
+                let resumed = resume_seeds
+                    .take()
+                    .filter(|_| large && connected.is_empty())
+                    .map(|sample| sample.targets(&roster.read()))
+                    .unwrap_or_default();
+                let targets = if !resumed.is_empty() {
+                    resumed
+                } else if sample_connected(destinations.len(), connected.len(), &mut catch_up) {
+                    let index = schedule.gen_range(0..connected.len());
+                    roster
+                        .read()
+                        .get(&connected[index])
+                        .copied()
+                        .into_iter()
+                        .collect()
+                } else {
+                    round = retry.round(now, destinations.len(), connected.len());
+                    if round == Round::Defer {
+                        // Keep the next missing rank. Never redirect a
+                        // skipped request to a connected listener.
+                        self.monitor.missing_deferred();
+                        Vec::new()
                     } else {
                         seeds.targets(&roster.read(), &mut seed)
-                    };
+                    }
+                };
                 // Cursor advancement is one rank per cold round. A congested
                 // listener can still visit every seed with a single dial.
                 for target in targets.into_iter().take(if shedding { 1 } else { 3 }) {
-                    owner.announce(target, &mut rt)?;
+                    owner.announce(target, &mut announcements)?;
                 }
                 announce = now.saturating_add(if owner.num_members() == 0 {
                     // Leave room for an outstanding handshake and a probe reply.
@@ -559,8 +666,7 @@ impl Service {
                     // as the set of missing destinations shrinks, so a lone
                     // missing host does not attract the whole fleet at once.
                     let missing = destinations.len() - owner.num_members() - 1;
-                    let interval =
-                        (30_000 / missing as u64).max(if shedding { 10_000 } else { 2500 });
+                    let interval = pressure.catch_up_interval(now, missing);
                     schedule.gen_range(interval..=interval + 1000)
                 } else {
                     schedule.gen_range(20_000..=40_000)
@@ -592,6 +698,7 @@ impl Service {
                     }
                     OwnedNotification::MemberUp(peer) | OwnedNotification::Rename(_, peer) => {
                         seeds.observe(&roster.read(), peer, true);
+                        retry.joined(now, seeds.connected().len());
                         self.monitor.up(peer);
                         // Managed directory hints only schedule work for managed
                         // hosts. A service listener exposes its own bounded queue.
@@ -613,8 +720,12 @@ impl Service {
                     self.enqueue(node);
                 }
             }
+            let mut notice = None;
             while let Some((delay, event)) = rt.to_schedule() {
                 anyhow::ensure!(timers.len() < MAX_TIMERS, Renewal::TimerCapacity);
+                if (large || started_large) && !shedding && notice.is_none() {
+                    notice = suspicion_notice(&mut owner, &roster, &event)?;
+                }
                 timers.push(Reverse((
                     now.saturating_add(u64::try_from(delay.as_millis())?),
                     event,
@@ -625,35 +736,33 @@ impl Service {
             if rejoin.next != u64::MAX {
                 let target = rejoin.poll(
                     now,
-                    own,
+                    &pressure,
                     &roster.read(),
                     owner.num_members(),
                     &mut schedule,
                     |target| seeds.is_connected(target.node),
                 );
-                if shedding {
-                    // Keep advancing the cursor, but leave the handshake
-                    // slots for probes, replies and ordinary announcements.
-                    rejoin.next = rejoin.next.max(now.saturating_add(1000));
-                } else if let Some(peer) = target {
+                if let Some(peer) = target {
                     owner.announce(peer, &mut samples)?;
                 }
             }
-            // Drain probes, replies and ordinary announcements first. A
-            // supplemental request has the same limits as optional gossip.
-            let regular = std::iter::from_fn(|| rt.to_send()).map(|packet| (packet, false));
-            let extra = std::iter::from_fn(|| samples.to_send()).map(|packet| (packet, true));
-            for ((target, packet), sample) in regular.chain(extra) {
+            // Drain protocol traffic before the seed fanout. A delayed
+            // announcement must not starve a probe and trigger a spurious
+            // Defunct transition followed by a catalog generation write.
+            let regular =
+                protocol_packets(&owner, &mut rt, notice).map(|packet| (packet, false, false));
+            let seed_dials =
+                std::iter::from_fn(|| announcements.to_send()).map(|packet| (packet, true, false));
+            let extra = std::iter::from_fn(|| samples.to_send()).map(|packet| (packet, true, true));
+            for ((target, packet), announcement, sample) in regular.chain(seed_dials).chain(extra) {
                 let bytes = packet.len() as u64 + 66;
                 let optional = sample || super::codec::is_dissemination(&packet);
-                let full = outgoing.len() >= if optional { OPTIONAL_DIALS } else { MAX_SENDS };
-                if full
-                    || optional && tokens < bytes + 2 * 8192
-                    || bytes > tokens
-                    || roster.lookup(target.node) != Some(target)
-                {
+                let (capacity, reserve) =
+                    dial_budget(optional, announcement, large && owner.num_members() > 0);
+                let full = outgoing.len() >= capacity;
+                if full || tokens < bytes + reserve || roster.lookup(target.node) != Some(target) {
                     if full {
-                        pressure.congested(now);
+                        pressure.congested(now, "dial_slots");
                     }
                     self.monitor.dropped();
                     continue;
@@ -661,18 +770,34 @@ impl Service {
                 let Some((ad, name)) = destinations.get(&target.node) else {
                     continue;
                 };
+                let mut missing = false;
+                let mut body = packet.as_ref();
                 let expected = Wire(&roster)
-                    .decode_header(&mut packet.as_ref())
+                    .decode_header(&mut body)
                     .ok()
                     .filter(|h| h.src == own && h.dst == target)
-                    .and_then(|h| Expected::for_request(&h));
+                    .and_then(|h| {
+                        if matches!(h.message, foca::Message::Announce) {
+                            let purpose = if sample {
+                                Feed::Supplemental
+                            } else if round == Round::Missing {
+                                Feed::Missing
+                            } else {
+                                Feed::Ordinary
+                            };
+                            missing = purpose == Feed::Missing;
+                            self.monitor.feed_request(purpose);
+                        }
+                        Expected::for_request(&roster, &h, body)
+                    });
                 tokens -= bytes;
                 let send = self.options.send(*ad, name.clone(), scope, packet);
                 let (send, cancel) =
                     abortable(async move { asyncrt::timeout(TIMEOUT, send).await });
                 let slot = dialing.register(target.node, cancel)?;
                 let leaf = ad.certificate;
-                outgoing.push(async move { (slot, target, leaf, expected, now, send.await) });
+                outgoing
+                    .push(async move { (slot, target, leaf, expected, missing, now, send.await) });
             }
             let mut wake = announce.min(rejoin.next).min(checked.saturating_add(5000));
             if let Some(Reverse((at, _))) = timers.peek() {
@@ -703,18 +828,34 @@ impl Service {
                     }
                     continue;
                 },
-                Some((slot,peer,leaf,expected,started,result)) = outgoing.next(), if !outgoing.is_empty() => {
+                Some((slot,peer,leaf,expected,missing,started,result)) = outgoing.next(), if !outgoing.is_empty() => {
                     dialing.finish(slot);
                     let Ok(result) = result else { continue };
+                    // The dial carries its original purpose through any
+                    // concurrent roster updates. Cancellation isn't a miss.
+                    let finished = asyncrt::mono_ms();
                     let Ok(Ok(reply)) = result else {
                         if result.is_err() {
-                            pressure.congested(asyncrt::mono_ms());
+                            pressure.congested(finished, "dial_timeout");
                         }
-                        self.monitor.failed(observation::Direction::Outbound, result.is_err());
+                        let direction = if missing {
+                            retry.failed(finished, seeds.connected().len(), &mut schedule);
+                            observation::Direction::OutboundMissing
+                        } else {
+                            observation::Direction::Outbound
+                        };
+                        self.monitor.failed(direction, result.is_err());
                         tracing::debug!("discovery send failed");
                         continue;
                     };
-                    let finished = asyncrt::mono_ms();
+                    if !current_exchange(&trust, &roster_cut, checked, finished)? {
+                        continue;
+                    }
+                    if missing {
+                        // A TLS receipt establishes reachability only. Keep
+                        // verifying any reply before handing it to Foca.
+                        retry.reset();
+                    }
                     pressure.slow_transfer(started, finished);
                     self.monitor.sent(peer,finished);
                     let Some(packet) = reply else { continue };
@@ -729,16 +870,13 @@ impl Service {
                         self.monitor.failed(observation::Direction::Inbound, result.is_err());
                         continue;
                     };
+                    if !current_exchange(&trust, &roster_cut, checked, asyncrt::mono_ms())? {
+                        continue;
+                    }
                     (leaf,packet,Source::Request(Box::new(receipt),deadline))
                 },
             };
-            // Recheck both directions after asynchronous I/O. The server
-            // certificate on a dial does not authorize a different sender.
-            if (trust.has_changed()? && !roster_cut.same_discovery(&trust.borrow().1))
-                || asyncrt::mono_ms().saturating_sub(checked) >= 5000
-            {
-                continue;
-            }
+            // The server certificate on a dial does not authorize a different sender.
             let mut body = packet.as_slice();
             let Ok(header) = Wire(&roster).decode_header(&mut body) else {
                 self.monitor.rejected();
@@ -749,11 +887,14 @@ impl Service {
                 || !destinations
                     .get(&header.src.node)
                     .is_some_and(|(ad, _)| ad.certificate == leaf)
-                || matches!(&source, Source::Reply(expected) if !expected.matches(own, &header))
+                || matches!(&source, Source::Reply(expected) if !expected.matches(own, &header, body))
             {
                 self.monitor.rejected();
                 continue;
             }
+            // Determine receipt eligibility from the original frame. Pruning
+            // must not turn a mixed gossip packet into a direct suspicion.
+            let mut capture = Capture::new(&mut rt, &roster, &header, body);
             let header_len = packet.len() - body.len();
             if Wire(&*roster.read())
                 .prune_stale_members(&mut packet, header_len, &header.message, &retired)
@@ -763,24 +904,40 @@ impl Service {
                 continue;
             }
             let Source::Request(receipt, deadline) = source else {
+                #[cfg(test)]
+                if matches!(header.message, foca::Message::Ack(_))
+                    && self.monitor.drop_loopback_ack()
+                {
+                    continue;
+                }
                 // Receiving a reply over our own dial cannot prove that
                 // another node reached our listener for trust rollout.
                 if let Err(error) = owner.handle_data(&packet, &mut rt) {
                     self.monitor.rejected();
                     tracing::debug!(%error, "discovery reply refused");
+                } else {
+                    self.monitor.accepted_reply(&header.message);
+                    if header.message == foca::Message::Gossip {
+                        tracing::debug!(
+                            target: "cellule::raft::discovery::exchange",
+                            event = "foca_suspicion_response_processed",
+                            "Foca processed a direct suspicion response"
+                        );
+                    }
                 }
                 continue;
             };
-            let mut capture = Capture::new(&mut rt, &roster, &header);
             if let Err(error) = owner.handle_data(&packet, &mut capture) {
                 self.monitor.rejected();
                 tracing::debug!(%error, "discovery packet refused");
                 continue;
             }
             self.monitor.accepted(header.src, asyncrt::mono_ms());
-            let reply = capture.reply.filter(|packet| {
+            let reply = capture.finish()?.filter(|packet| {
                 let bytes = packet.len() as u64 + 66;
-                if tokens < bytes {
+                let (_, reserve) =
+                    dial_budget(super::codec::is_dissemination(packet), false, false);
+                if tokens < bytes + reserve {
                     self.monitor.dropped();
                     return false;
                 }

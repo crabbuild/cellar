@@ -21,16 +21,49 @@ pub struct FleetRestartGateRequest {
     pub gate: ProposalId,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+// The preparation already includes the exact boot, including its discovery
+// advertisement. Storing a second copy can exceed the 4 KiB mutation value
+// limit. The gated node is entirely determined by the checked epoch advance.
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct StoredGate {
+    format: u8,
+    request: FleetRequestIdentity,
+    input_root: [u8; 32],
+    disruption: [u8; 32],
+    preparation: Record,
+    child: [u8; 16],
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "StoredGate")]
 pub(super) struct Gate {
     format: u8,
     pub request: FleetRequestIdentity,
     input_root: [u8; 32],
     pub disruption: [u8; 32],
     pub preparation: Record,
+    #[serde(skip_serializing)]
     pub node: NodeRecord,
     child: [u8; 16],
+}
+
+impl TryFrom<StoredGate> for Gate {
+    type Error = FleetCatalogError;
+
+    fn try_from(stored: StoredGate) -> Result<Self> {
+        let mut node = stored.preparation.node.clone();
+        node.advance_restart_gate(stored.request.operation)?;
+        Ok(Self {
+            format: stored.format,
+            request: stored.request,
+            input_root: stored.input_root,
+            disruption: stored.disruption,
+            preparation: stored.preparation,
+            node,
+            child: stored.child,
+        })
+    }
 }
 
 pub struct FleetRestartGateAdmission {

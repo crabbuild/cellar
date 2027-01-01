@@ -574,7 +574,9 @@ impl Peer {
             .iter()
             .any(|effect| matches!(effect, Effect::ReadOwner { .. })));
         effects.iter().find_map(|effect| match effect {
-            Effect::RefreshNodeLease { op, owner, addr } => {
+            Effect::RefreshNodeLease {
+                op, owner, addr, ..
+            } => {
                 assert_eq!((owner.as_str(), addr.as_str()), ("peer", "peer:8081"));
                 Some(*op)
             }
@@ -2132,4 +2134,30 @@ fn hot_owner_transfers_only_with_independent_headroom_and_respects_pins() {
     assert_eq!(state.phase(cell), Some(&Phase::Dormant { epoch: 8 }));
     assert_eq!(state.movable_cells(), 0);
     assert!(on_event(&mut state, Event::Rebalance { cells: 1 }).is_empty());
+}
+
+#[test]
+fn advisory_refresh_requires_a_due_cached_peer_and_preserves_the_lease_pin() {
+    let mut peer = Peer::new();
+    peer.resolve("Account:a", 0, 10_000, "first");
+    let mut hint = |owner: &str, now_ms| {
+        on_event(
+            &mut peer.state,
+            Event::PeerLeaseHint {
+                owner: owner.into(),
+                now_ms,
+                now_mono_ms: now_ms,
+            },
+        )
+    };
+    assert!(hint("unknown", 4_000).is_empty());
+    assert!(hint("peer", 4_999).is_empty());
+    let due = hint("peer", 5_000);
+    assert!(
+        matches!(due.as_slice(), [Effect::RefreshNodeLease {owner, addr, generation, lineage, ..}]
+        if owner == "peer" && addr == "peer:8081" && generation == "first" && lineage.as_deref() == Some("disk"))
+    );
+    assert!(hint("peer", 5_001).is_empty());
+    assert!(hint("peer", 10_001).is_empty());
+    peer.state.validate().unwrap();
 }

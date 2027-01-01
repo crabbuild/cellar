@@ -636,7 +636,10 @@ pub(super) async fn attach(
         .check_startup(&registration.current)
         .map_err(|e| CellGroupControllerError::Apply(Arc::new(e)))?;
     let mut guard = transport
-        .register_physical_group(registration.transport)
+        .register_physical_group(
+            registration.transport,
+            registration.permit.initial_members(),
+        )
         .map_err(CellGroupControllerError::Transport)?;
     guard.checkpoint = Some(
         transport

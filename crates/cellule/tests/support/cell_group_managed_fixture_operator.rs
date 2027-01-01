@@ -921,7 +921,7 @@ pub async fn discovery(
         fixture,
         directory,
         root.path(),
-        "discovery-reader",
+        "fixture-owner",
         Some(observer),
     )
     .await?;
@@ -962,6 +962,10 @@ pub async fn discovery(
             "eligible_peers 3",
             "renewals_total 1",
             "automatic_renewals_total 0",
+            "renewal_samples_total 0",
+            "missing_requests_total 0",
+            "missing_failures_total 0",
+            "missing_deferred_total 0",
             "recent_exchange 1",
         ] {
             ensure!(metrics
@@ -977,6 +981,11 @@ pub async fn discovery(
                 .parse()?)
         };
         ensure!(count("proposed_refreshes")? > 0);
+        ensure!(count("feed_requests")? >= count("feed_replies")?);
+        ensure!(metrics.lines().any(|row| matches!(
+            row,
+            "cellule_raft_discovery_backoff 0" | "cellule_raft_discovery_backoff 1"
+        )));
         let mut sample_total = 0u64;
         let mut scrape_total = 0u64;
         for key in [
@@ -1011,7 +1020,177 @@ pub async fn discovery(
             .await?
             .success()?;
         ensure!(diagnosis["recommendation"].is_string());
+        Box::pin(change_discovery_policy(&cli, root.path(), &diagnosis)).await?;
         Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    cli.close().await?;
+    result
+}
+
+fn discovery_plan(page: &serde_json::Value, id: u8, mode: &str) -> serde_json::Value {
+    serde_json::json!({
+        "catalog_id": page["catalog_id"],
+        "observer": page["observer"],
+        "expected_revision": page["observed_revision"],
+        "mode_basis": page["mode_basis"],
+        "mode": mode,
+        "request_id": hex::encode([id;16]),
+        "reason": "verify discovery fallback",
+    })
+}
+
+// Exercise the deployed binary and audit store. The enclosing test seeds
+// actual cell writes before these changes, then replaces a voter and verifies
+// the cells and archive after repair.
+async fn change_discovery_policy(
+    cli: &OperatorCli,
+    root: &Path,
+    original: &serde_json::Value,
+) -> Result<()> {
+    let path = root.join("discovery-mode.json");
+    let args = [
+        "discovery",
+        "set-mode",
+        "--plan",
+        path.to_str().context("plan path")?,
+    ];
+    let plan = discovery_plan;
+    let write = |value: &serde_json::Value| -> Result<()> {
+        std::fs::write(&path, serde_json::to_vec(value)?)?;
+        Ok(())
+    };
+    let read = || async { cli.call(&["discovery", "status"], READER).await?.success() };
+    let first = plan(original, 81, "observe_only");
+    write(&first)?;
+    ensure!(cli.call(&args, READER).await?.code == 4);
+    ensure!(cli.call(&args, OWNER).await?.code == 4);
+    ensure!(cli.call(&args, cli::DISCOVERY).await?.success()? == first);
+    let observed = read().await?;
+    ensure!(observed["mode"] == "observe_only" && observed["generation"] == original["generation"]);
+    let activate = plan(&observed, 82, "active");
+    write(&activate)?;
+    ensure!(cli.call(&args, cli::DISCOVERY).await?.success()? == activate);
+    let active = read().await?;
+    ensure!(active["mode"] == "active" && active["mode_basis"] != original["mode_basis"]);
+    // Returning to the original mode must not make an old sample usable.
+    write(&plan(original, 83, "targeted_only"))?;
+    ensure!(cli.call(&args, cli::DISCOVERY).await?.code == 3);
+    write(&first)?;
+    ensure!(cli.call(&args, cli::DISCOVERY).await?.success()? == first);
+    ensure!(read().await?["mode"] == "active");
+    write(&plan(&active, 81, "targeted_only"))?;
+    ensure!(cli.call(&args, cli::DISCOVERY).await?.code == 3);
+    let mut wrong = plan(&active, 84, "targeted_only");
+    wrong["observer"] = hex::encode([99; 16]).into();
+    write(&wrong)?;
+    ensure!(cli.call(&args, cli::DISCOVERY).await?.code == 3);
+    let suspend = plan(&active, 85, "targeted_only");
+    write(&suspend)?;
+    ensure!(cli.call(&args, cli::DISCOVERY).await?.success()? == suspend);
+    let suspended = read().await?;
+    ensure!(suspended["mode"] == "targeted_only" && suspended["phase"] == "suspended");
+    ensure!(suspended["generation"] == original["generation"]);
+    let resume = plan(&suspended, 86, "active");
+    write(&resume)?;
+    ensure!(
+        cli.call_with_timeout(&args, cli::DISCOVERY, Duration::from_secs(32))
+            .await?
+            .success()?
+            == resume
+    );
+    let current = read().await?;
+    ensure!(current["mode"] == "active" && current["generation"] == 3);
+    ensure!(current["last_renewal"] == "resume" && current["automatic_renewals"] == 0);
+    // A lost acknowledgement of suspension cannot stop a resumed owner.
+    write(&suspend)?;
+    ensure!(cli.call(&args, cli::DISCOVERY).await?.success()? == suspend);
+    ensure!(read().await?["mode"] == "active");
+    let store = cellule_admin::AuditStore::open(&root.join("first-group-audit.sqlite"))?;
+    let audit = store.list(FLEET)?;
+    ensure!(audit.len() == 6);
+    ensure!(audit.iter().all(|r| r.action == "raft_discovery_mode"
+        && r.actor == "discovery-operator"
+        && r.target.ends_with("verify discovery fallback")));
+    ensure!(audit.iter().filter(|r| r.status == "accepted").count() == 4);
+    ensure!(audit.iter().filter(|r| r.status == "not_submitted").count() == 2);
+    Ok(())
+}
+
+/// Suspend and attempt an early resume while isolation is pending. After
+/// removal, issue a separate resume against the newly observed revision.
+pub async fn repair_discovery(
+    fixture: &Fixture,
+    directory: &RangeDirectory,
+    observer: &RaftCells,
+    revision: u64,
+    during_repair: bool,
+) -> Result<()> {
+    let op = RaftCellsOperator::new(observer);
+    tokio::time::timeout(TIMEOUT * 2, async {
+        loop {
+            let page = op.discovery(None, 1)?.context("missing repair observer")?;
+            if page.fresh && page.observed_revision >= revision {
+                ensure!(page.observed_revision == revision);
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .context("waiting for repair observer trust")??;
+    let root = tempfile::tempdir()?;
+    let cli = open_cli(
+        fixture,
+        directory,
+        root.path(),
+        "fixture-owner",
+        Some(observer),
+    )
+    .await?;
+    let result = async {
+        let path = root.path().join("discovery-mode.json");
+        let args = [
+            "discovery",
+            "set-mode",
+            "--plan",
+            path.to_str().context("plan path")?,
+        ];
+        let read = || async { cli.call(&["discovery", "status"], READER).await?.success() };
+        let page = read().await?;
+        ensure!(page["observed_revision"] == revision && page["fresh"] == true);
+        ensure!(page["disruption_held"] == during_repair);
+        let id = op.identity().node.bytes()[0];
+        let plan = if during_repair {
+            ensure!(page["mode"] == "active");
+            discovery_plan(&page, 100 + id, "targeted_only")
+        } else {
+            ensure!(page["mode"] == "targeted_only");
+            discovery_plan(&page, 120 + id, "active")
+        };
+        std::fs::write(&path, serde_json::to_vec(&plan)?)?;
+        ensure!(
+            cli.call_with_timeout(&args, cli::DISCOVERY, Duration::from_secs(32))
+                .await?
+                .success()?
+                == plan
+        );
+        if during_repair {
+            let paused = read().await?;
+            ensure!(paused["phase"] == "suspended" && paused["disruption_held"] == true);
+            let early = discovery_plan(&paused, 110 + id, "active");
+            std::fs::write(&path, serde_json::to_vec(&early)?)?;
+            let reply = cli.call(&args, cli::DISCOVERY).await?;
+            let failure: RaftFleetFailure = serde_json::from_value(reply.value["error"].clone())?;
+            ensure!(
+                reply.code == 4
+                    && failure.code == RaftFleetFailureCode::Blocked
+                    && failure.outcome == RaftFleetOutcome::NotSubmitted,
+                "{failure:?}"
+            );
+            ensure!(read().await?["mode_basis"] == paused["mode_basis"]);
+        }
+        Ok(())
     }
     .await;
     cli.close().await?;
@@ -1039,6 +1218,96 @@ pub async fn await_hold(
     })
     .await
     .context("waiting for a durable overlapping-failure hold")?
+}
+
+pub async fn controller(
+    fixture: &Fixture,
+    directory: &RangeDirectory,
+    observer: &RaftCells,
+) -> Result<cellule::fleet::management::RaftFleetController> {
+    let (_, control) = control(fixture, directory)?;
+    let status = control
+        .with_node_observer(observer.clone())
+        .status(TIMEOUT)
+        .await?;
+    let view = status
+        .controller
+        .context("missing registered recovery worker")?;
+    view.validate()?;
+    Ok(view)
+}
+
+pub async fn probe_status(
+    fixture: &Fixture,
+    directory: &RangeDirectory,
+    observer: &RaftCells,
+    running: bool,
+) -> Result<()> {
+    let root = operator_root()?;
+    let cli = open_cli(
+        fixture,
+        directory,
+        root.path(),
+        "probe-reader",
+        Some(observer),
+    )
+    .await?;
+    let result = async {
+        let status = cli.call(&["status"], READER).await?.success()?;
+        let view = &status["controller"];
+        let metrics = reqwest::Client::builder()
+            .timeout(TIMEOUT)
+            .no_proxy()
+            .build()?
+            .get(format!(
+                "{}/api/v1/fleets/{FLEET}/raft/status/metrics",
+                cli.url
+            ))
+            .bearer_auth(READER)
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        if !running {
+            ensure!(view.is_null());
+            ensure!(metrics.contains("cellule_raft_controller_observed 0"));
+            ensure!(!metrics.contains("cellule_raft_controller_round_age_ms"));
+            return Ok::<_, anyhow::Error>(());
+        }
+        let node = hex::encode(RaftCellsOperator::new(observer).identity().node.bytes());
+        // A dispatched isolation can already have removed a boot from the
+        // active probe set. Check both transports against the catalog.
+        let (_, control) = control(fixture, directory)?;
+        let inventory = control.inventory(1, TIMEOUT).await?;
+        ensure!(inventory.nodes.len() == 4);
+        let active = inventory
+            .nodes
+            .iter()
+            .filter(|peer| {
+                peer.node != node
+                    && peer.state == cellule::raft::hosting::FleetNodeState::Active
+                    && peer.process.is_some()
+                    && !peer.isolated
+            })
+            .count();
+        ensure!(active > 0 && view["observer"] == node);
+        ensure!(
+            view["active_peers"] == active,
+            "CLI returned {} active peers, catalog has {active}",
+            view["active_peers"]
+        );
+        ensure!(view["clean_elapsed_ms"].is_null());
+        ensure!(metrics.contains("cellule_raft_controller_observed 1"));
+        ensure!(metrics
+            .lines()
+            .any(|line| line == format!("cellule_raft_controller_active_peers {active}")));
+        ensure!(!metrics.contains(&node));
+        Ok(())
+    }
+    .await;
+    cli.close().await?;
+    result
 }
 
 pub async fn review_hold(fixture: &Fixture, directory: &RangeDirectory, id: &str) -> Result<()> {
@@ -1107,15 +1376,31 @@ pub async fn await_release(
     directory: &RangeDirectory,
     id: &str,
     service: &cellule::raft::hosting::FleetMovementService,
+    observer: &RaftCells,
 ) -> Result<()> {
     let (_, control) = control(fixture, directory)?;
+    let control = control.with_node_observer(observer.clone());
+    let mut observed_progress = false;
     tokio::time::timeout(Duration::from_secs(350), async {
         loop {
             ensure!(service.status().running);
-            let Some(hold) = control.status(TIMEOUT).await?.automation_hold else {
+            let status = control.status(TIMEOUT).await?;
+            let Some(hold) = status.automation_hold else {
+                ensure!(
+                    observed_progress,
+                    "reviewed hold released without visible probe progress"
+                );
                 return Ok(());
             };
             ensure!(hold.hold_id == id && hold.reviewed_revision.is_some());
+            if let Some(view) = status.controller {
+                if view.clean_elapsed_ms.is_some_and(|elapsed| elapsed > 0) {
+                    ensure!(
+                        view.matches_control && view.round_age_ms.is_some_and(|age| age <= 5000)
+                    );
+                    observed_progress = true;
+                }
+            }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     })

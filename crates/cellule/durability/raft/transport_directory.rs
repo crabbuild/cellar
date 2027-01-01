@@ -81,6 +81,25 @@ impl RaftTransport {
                 .chain(registry.inspection_origins.keys())
                 .map(|(_, _, node)| *node),
         );
+        // A published process cannot change its addresses in place. The
+        // independent safety poll invalidates the view on a new boot. Keep
+        // local supersession checks, unbound peers, explicit repair and any
+        // missing or mismatched identity on the rotating direct-read path.
+        let local = state.runtime.log().limits().node;
+        targets.retain(|node| {
+            if *node == local || registry.requested_views.contains(node) {
+                return true;
+            }
+            let Some(host) = registry.fleet_trust.as_ref().and_then(|t| t.node(*node)) else {
+                return true;
+            };
+            registry.node_views.get(node).is_none_or(|view| {
+                host.cluster() != view.cluster()
+                    || host.storage_instance() != Some(view.storage_instance())
+                    || !host.matches_peer(view.peer())
+                    || host.boot_binding().is_err()
+            })
+        });
         Ok(targets)
     }
 

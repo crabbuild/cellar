@@ -25,10 +25,17 @@ groups:
           rate(cellule_raft_discovery_dropped_frames_total[1m]) >= 1
           or rate(cellule_raft_discovery_failed_connections_total[1m]) >= 1
           or rate(cellule_raft_discovery_rejected_frames_total[1m]) >= 1
+          or (
+            (cellule_raft_discovery_backoff == 1)
+            and (cellule_raft_discovery_eligible_peers > cellule_raft_discovery_observed_peers)
+            and (cellule_raft_discovery_active == 1)
+            and (cellule_raft_discovery_trust_fresh == 1)
+            unless (cellule_raft_discovery_targeted_only == 1)
+          )
         for: 2m
         labels: {severity: warning}
         annotations:
-          summary: Check discovery queues, listener reachability and certificate rejection counters.
+          summary: Check local backoff, discovery queues, listener reachability and certificate rejection counters.
       - alert: CelluleDiscoveryFallback
         expr: |
           (cellule_raft_discovery_eligible_peers > 0)
@@ -75,6 +82,56 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: Check lagging boots, renewal limits and active disruptions before retiring roots.
+  # Use only current scrape targets. A removed target can still have
+  # samples in the rate window. Keep every rate on the same observer set.
+  - name: cellule-raft-discovery-retries
+    interval: 15s
+    rules:
+      - record: fleet:cellule_raft_discovery_retry_targets:count
+        expr: count by (cluster, fleet) (up{job="cellule-raft-discovery",fleet!=""})
+      - record: fleet:cellule_raft_discovery_retry_coverage:ratio
+        expr: |
+          (
+            count by (cluster, fleet) (
+              (up{job="cellule-raft-discovery",fleet!=""} == 1)
+              and (count without (__name__) (
+                {job="cellule-raft-discovery",__name__=~"cellule_raft_discovery_(outbound_errors|outbound_timeouts|missing_requests|missing_failures|missing_deferred)_total"}
+              ) == 5)
+              and rate(cellule_raft_discovery_outbound_errors_total[5m])
+              and rate(cellule_raft_discovery_outbound_timeouts_total[5m])
+              and rate(cellule_raft_discovery_missing_requests_total[5m])
+              and rate(cellule_raft_discovery_missing_failures_total[5m])
+              and rate(cellule_raft_discovery_missing_deferred_total[5m])
+            )
+            or 0 * fleet:cellule_raft_discovery_retry_targets:count
+          ) / fleet:cellule_raft_discovery_retry_targets:count
+      # Handle process restarts per observer before summing. Missing
+      # failures are already included in the two outbound counters.
+      - record: fleet:cellule_raft_discovery_outbound_failures:rate5m
+        expr: |
+          sum by (cluster, fleet) (
+            (rate(cellule_raft_discovery_outbound_errors_total[5m])
+             + rate(cellule_raft_discovery_outbound_timeouts_total[5m]))
+            and up{job="cellule-raft-discovery",fleet!=""}
+          ) and (fleet:cellule_raft_discovery_retry_coverage:ratio == 1)
+      - record: fleet:cellule_raft_discovery_missing_requests:rate5m
+        expr: |
+          sum by (cluster, fleet) (
+            rate(cellule_raft_discovery_missing_requests_total[5m])
+            and up{job="cellule-raft-discovery",fleet!=""}
+          ) and (fleet:cellule_raft_discovery_retry_coverage:ratio == 1)
+      - record: fleet:cellule_raft_discovery_missing_failures:rate5m
+        expr: |
+          sum by (cluster, fleet) (
+            rate(cellule_raft_discovery_missing_failures_total[5m])
+            and up{job="cellule-raft-discovery",fleet!=""}
+          ) and (fleet:cellule_raft_discovery_retry_coverage:ratio == 1)
+      - record: fleet:cellule_raft_discovery_missing_deferred:rate5m
+        expr: |
+          sum by (cluster, fleet) (
+            rate(cellule_raft_discovery_missing_deferred_total[5m])
+            and up{job="cellule-raft-discovery",fleet!=""}
+          ) and (fleet:cellule_raft_discovery_retry_coverage:ratio == 1)
   - name: cellule-raft-status
     interval: 15s
     rules:
@@ -95,3 +152,12 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: Check outstanding disruptions and direct peer coverage after review.
+      - alert: CelluleControllerProbesStale
+        expr: |
+          up{job="cellule-raft-status",controller="expected"} == 1
+          unless (cellule_raft_controller_round_age_ms <= 5000
+                  and cellule_raft_controller_matches_control == 1)
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: Check the local recovery worker, catalog revision and direct probes before acting on suspected failures.

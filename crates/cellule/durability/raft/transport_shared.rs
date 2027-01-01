@@ -3,7 +3,7 @@
 //! Physical group routing on the existing node transport's queues and sockets.
 use super::*;
 use crate::raft::cache::GroupLog;
-use crate::raft::catalog::NodeView;
+use crate::raft::catalog::{InitialMember, NodeView};
 use crate::raft::cell_groups::{CellGroupQuorumMembership, CellGroupRuntime, PeerSender};
 use crate::raft::group_host::{RouterRefreshClient, RouterRefreshKey};
 use crate::raft::member_state::{members, JoiningMember};
@@ -496,6 +496,7 @@ impl RaftTransport {
         group_snapshots::revoke(&mut registry, &history);
         registry.physical_groups.remove(&history);
         registry.physical_owners.remove(&history);
+        registry.missing_birth_peers.remove(&history);
         registry.prune_pools();
         Ok(())
     }
@@ -503,14 +504,23 @@ impl RaftTransport {
     /// Install already-authorized physical membership. This creates no group,
     /// grants no serving authority and changes no committed configuration.
     pub fn install_physical_group(&self, route: PhysicalRoute) -> Result<(), TransportError> {
-        self.install_physical(route, false, None).map(|_| ())
+        self.install_physical(route, None, None).map(|_| ())
     }
 
     pub(crate) fn register_physical_group(
         &self,
         route: PhysicalRoute,
+        birth: impl Iterator<Item = InitialMember>,
     ) -> Result<PhysicalRegistration, TransportError> {
-        let (route, owner) = self.install_physical(route, true, None)?;
+        let missing = birth
+            .filter(|member| {
+                !route
+                    .peers
+                    .iter()
+                    .any(|p| p.replica.member == member.member)
+            })
+            .collect();
+        let (route, owner) = self.install_physical(route, Some(missing), None)?;
         Ok(PhysicalRegistration {
             state: Arc::downgrade(&self.handle.0),
             route,
@@ -522,9 +532,10 @@ impl RaftTransport {
     pub(super) fn install_physical(
         &self,
         route: PhysicalRoute,
-        exclusive: bool,
+        registration: Option<Box<[InitialMember]>>,
         refresh: Option<Arc<()>>,
     ) -> Result<(Arc<PhysicalRoute>, Arc<()>), TransportError> {
+        let exclusive = registration.is_some();
         let state = &self.handle.0;
         let runtime = &state.runtime;
         let group = runtime
@@ -639,6 +650,10 @@ impl RaftTransport {
         let route = Arc::new(route);
         if refresh.is_none() {
             group_snapshots::revoke(&mut registry, &route.scope);
+            registry.missing_birth_peers.remove(&route.scope);
+            if let Some(missing) = registration.filter(|peers| !peers.is_empty()) {
+                registry.missing_birth_peers.insert(route.scope, missing);
+            }
         }
         let owner = refresh.unwrap_or_else(|| Arc::new(()));
         // Only this fully validated local engine/membership can replace an
@@ -743,7 +758,7 @@ impl RaftTransport {
             (fleet.map(|fleet| fleet.binding), members)
         };
         let peers = {
-            let registry = state.registry.lock().map_err(|_| TransportError::Closed)?;
+            let mut registry = state.registry.lock().map_err(|_| TransportError::Closed)?;
             state.admit(&registry)?;
             if !registry
                 .physical_owners
@@ -758,7 +773,7 @@ impl RaftTransport {
                         && trust.catalog() == binding.catalog()
                         && trust.cluster() == history.cluster =>
                 {
-                    Some(trust)
+                    Some(Arc::clone(trust))
                 }
                 (Some(_), None) => return Ok(()),
                 (None, None) => None,
@@ -767,24 +782,52 @@ impl RaftTransport {
             let mut peers = Vec::with_capacity(members.len());
             for (member, joined) in members {
                 let prior = old.peers.iter().find(|peer| peer.replica.member == member);
-                let peer = if let Some(joined) = joined {
-                    let Some(view) = registry.node_views.get(&joined.node) else {
+                // The committed configuration identifies initial members by ID
+                // alone. A seeded learner may have started without their views.
+                // Recover a missing binding only from this registration's birth
+                // permit and the current authorized disk, never from gossip.
+                let binding = joined.or_else(|| {
+                    if prior.is_some() {
+                        return None;
+                    }
+                    let initial = registry
+                        .missing_birth_peers
+                        .get(history)?
+                        .iter()
+                        .find(|p| p.member == member)?;
+                    let host = trust.as_ref()?.node(initial.node)?;
+                    host.permits_transport().then(|| JoiningMember {
+                        member,
+                        node: initial.node,
+                        disk: host.disk(),
+                    })
+                });
+                let peer = if let Some(binding) = binding {
+                    // The repair worker may have inspected the learner on a
+                    // different host. Each voter needs its own verified view.
+                    if trust.is_some() {
+                        registry.request_view(binding.node);
+                    }
+                    let Some(view) = registry.node_views.get(&binding.node) else {
                         continue;
                     };
-                    if registry.check_node_view(view.peer()).is_err() {
+                    if registry.check_node_view(view.peer()).is_err()
+                        || trust.as_ref().is_some_and(|t| {
+                            t.node(binding.node)
+                                .and_then(|host| host.storage_instance())
+                                != Some(view.storage_instance())
+                        })
+                    {
                         continue;
                     }
-                    let Some(peer) = joined_physical_peer(*history, &joined, view) else {
+                    let Some(peer) = joined_physical_peer(*history, &binding, view) else {
                         continue;
                     };
                     peer
-                } else {
-                    // Initial member identities come from the authorized birth
-                    // route, never from guessing an ID from node discovery.
-                    let Some(prior) = prior else {
-                        continue;
-                    };
+                } else if let Some(prior) = prior {
                     prior.clone()
+                } else {
+                    continue;
                 };
                 // Only rooted permanent quarantine can omit an initial voter
                 // whose retained endpoint would otherwise reject the whole
@@ -792,6 +835,7 @@ impl RaftTransport {
                 // its durable membership and seed-owner/resource debt intact.
                 if peer.replica.node != group.identity().node
                     && trust
+                        .as_ref()
                         .and_then(|trust| trust.node(peer.replica.node))
                         .is_some_and(|node| node.is_isolated())
                 {
@@ -815,7 +859,7 @@ impl RaftTransport {
                 revision,
                 peers,
             },
-            false,
+            None,
             Some(owner),
         )?;
         Ok(())
@@ -828,6 +872,7 @@ impl RaftTransport {
         group_snapshots::revoke(&mut registry, history);
         registry.physical_groups.remove(history);
         registry.physical_owners.remove(history);
+        registry.missing_birth_peers.remove(history);
         registry.prune_pools();
         Ok(())
     }
@@ -1118,6 +1163,7 @@ impl Drop for PhysicalRegistration {
                 group_snapshots::revoke(&mut registry, &self.route.scope);
                 registry.physical_groups.remove(&self.route.scope);
                 registry.physical_owners.remove(&self.route.scope);
+                registry.missing_birth_peers.remove(&self.route.scope);
                 registry.prune_pools();
             }
         };

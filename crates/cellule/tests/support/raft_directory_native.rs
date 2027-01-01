@@ -38,6 +38,7 @@ const VOTERS: usize = 3;
 
 struct Cluster {
     managed: Option<Managed>,
+    targeted: bool,
     roots: Vec<tempfile::TempDir>,
     nodes: Vec<Option<Node>>,
     services: Vec<Option<RaftCells>>,
@@ -121,6 +122,10 @@ impl Cluster {
     }
 
     async fn open_with_standby(managed: bool, standby: bool) -> Result<Self> {
+        Self::open_with_directory(managed, standby, false).await
+    }
+
+    async fn open_with_directory(managed: bool, standby: bool, targeted: bool) -> Result<Self> {
         let count = VOTERS + usize::from(standby);
         let calls: Vec<_> = (0..count).map(|_| Arc::new(AtomicUsize::new(0))).collect();
         let definitions = calls
@@ -180,6 +185,7 @@ impl Cluster {
             .collect::<Result<Vec<_>>>()?;
         let mut cluster = Self {
             managed,
+            targeted,
             roots: vec![],
             nodes: vec![],
             services: (0..count).map(|_| None).collect(),
@@ -363,6 +369,7 @@ impl Cluster {
                         command_origins: vec![],
                         host: RaftHostOptions {
                             managed,
+                            targeted_directory: self.targeted,
                             max_groups: GROUPS,
                             max_input_bytes: shared.dispatch.max_input_bytes,
                             inspection_scan: RaftInspectionScanOptions {
@@ -1154,6 +1161,22 @@ async fn native_unmanaged_replacement_promotes_and_restarts_the_exact_voter() ->
     }
     .await;
     result.and(cluster.close().await)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn targeted_cold_voters_resolve_both_groups_without_peer_inspection_or_gossip() -> Result<()>
+{
+    let cluster = Cluster::open_with_directory(true, false, true).await?;
+    let result = async {
+        for group in 0..GROUPS {
+            let receipt = cluster.write(group, 1, 5).await?;
+            ensure!(receipt.result == 5_i64.to_be_bytes());
+        }
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    cluster.close().await?;
+    result
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

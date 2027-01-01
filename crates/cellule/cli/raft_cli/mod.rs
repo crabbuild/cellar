@@ -247,6 +247,11 @@ async fn execute(options: &options::Options) -> Result<Value> {
                 || (page.partitions == 1 && page.remote_participants != 0)
                 || page.members.len() > *limit
                 || page.observed_peers > page.eligible_peers
+                || page.feed_replies > page.feed_requests
+                || page.renewal_samples > page.feed_requests
+                || page.missing_requests > page.feed_requests - page.renewal_samples
+                || page.missing_failures > page.missing_requests
+                || page.missing_failures > page.failed_connections
             {
                 return Err(unavailable());
             }
@@ -259,6 +264,18 @@ async fn execute(options: &options::Options) -> Result<Value> {
                 value["recommendation"] = serde_json::Value::from(page.recommendation());
             }
             Ok(value)
+        }
+        Action::DiscoveryMode(request) => {
+            let accepted = client
+                .post::<crate::fleet::management::RaftFleetDiscoveryChange>(
+                    "discovery/mode",
+                    request.as_ref(),
+                )
+                .await?;
+            if &accepted != request.as_ref() {
+                return Err(unavailable());
+            }
+            serde_json::to_value(accepted).map_err(|_| unavailable())
         }
         Action::ReviewHold(request) => {
             let receipt = client
@@ -281,6 +298,18 @@ async fn execute(options: &options::Options) -> Result<Value> {
             check_catalog(options.catalog_id.as_deref(), &view.catalog_id)?;
             if view.observed_revision == 0 || view.active.as_ref().is_some_and(|v| v.terminal) {
                 return Err(unavailable());
+            }
+            if let Some(controller) = &view.controller {
+                controller.validate().map_err(|_| unavailable())?;
+                if controller.clean_elapsed_ms.is_some()
+                    && view
+                        .automation_hold
+                        .as_ref()
+                        .and_then(|hold| hold.reviewed_revision)
+                        .is_none()
+                {
+                    return Err(unavailable());
+                }
             }
             for operation in view.active.iter().chain(view.placement.iter()) {
                 operation.validate().map_err(|_| unavailable())?;

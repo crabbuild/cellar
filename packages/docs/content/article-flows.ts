@@ -466,24 +466,34 @@ export const articleFlows: Record<string, Flow[]> = {
   "design/shared-discovery": [
     [
       ["Embedded Foca", "Bounded refresh queue", "Local hints"],
-      ["Bounded refresh queue", "Resolver"],
-      ["Application or host", "Resolver", "Service name or peer ID"],
-      ["Resolver", "Service publication and readiness"],
-      ["Resolver", "Fleet lease and signed peer proof"],
-      ["Resolver", "Managed boot, storage pin and process"],
+      ["Bounded refresh queue", "Resolver and verified page cache"],
       [
-        "Service publication and readiness",
-        "Verify connection against current authority",
+        "Application or host",
+        "Resolver and verified page cache",
+        "Service name or peer ID",
+      ],
+      ["Resolver and verified page cache", "S3 publication and availability"],
+      ["Resolver and verified page cache", "Fleet lease and signed peer proof"],
+      [
+        "Resolver and verified page cache",
+        "Managed boot, storage pin and process",
+      ],
+      [
+        "S3 publication and availability",
+        "Verify identity and readiness on the connection",
       ],
       [
         "Fleet lease and signed peer proof",
-        "Verify connection against current authority",
+        "Verify identity and readiness on the connection",
       ],
       [
         "Managed boot, storage pin and process",
-        "Verify connection against current authority",
+        "Verify identity and readiness on the connection",
       ],
-      ["Verify connection against current authority", "Application or host"],
+      [
+        "Verify identity and readiness on the connection",
+        "Application or host",
+      ],
     ],
   ],
   "reference/crates/cellule-container": [

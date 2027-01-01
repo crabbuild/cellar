@@ -638,6 +638,10 @@ async fn rooted_boot_refresh_restores_only_retained_routes() -> anyhow::Result<(
     })?;
     let key = (scope.cluster, scope.namespace, publisher.peer.node);
     let state = &fixture.transport.handle.0;
+    let targets = fixture.transport.directory_targets()?;
+    assert!(targets.contains(&peer(1)?.node));
+    assert!(!targets.contains(&publisher.peer.node));
+    assert!(targets.contains(&third.peer.node));
     let (old_pool, old_grant) = {
         let registry = state.registry.lock().unwrap();
         (
@@ -660,6 +664,10 @@ async fn rooted_boot_refresh_restores_only_retained_routes() -> anyhow::Result<(
         .transport
         .install_fleet_trust(own.trust_snapshot(TIMEOUT).await?)?;
     assert!(*old_pool.stop.borrow() && *old_grant.stop.borrow());
+    assert!(fixture
+        .transport
+        .directory_targets()?
+        .contains(&publisher.peer.node));
     assert!(!state
         .registry
         .lock()
@@ -675,6 +683,10 @@ async fn rooted_boot_refresh_restores_only_retained_routes() -> anyhow::Result<(
     fixture
         .transport
         .accept_node_view(publisher.view().await?, &publisher.peer)?;
+    assert!(!fixture
+        .transport
+        .directory_targets()?
+        .contains(&publisher.peer.node));
     {
         let registry = state.registry.lock().unwrap();
         let pool = &registry.pools[&publisher.peer.node];

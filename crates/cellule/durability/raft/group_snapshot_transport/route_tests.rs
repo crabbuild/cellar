@@ -129,7 +129,9 @@ async fn fixture() -> anyhow::Result<(
 async fn advisory_refresh_keeps_factory_and_physical_owner_but_revokes_old_stream(
 ) -> anyhow::Result<()> {
     let (fixture, route, applier, _directory) = fixture().await?;
-    let registration = fixture.transport.register_physical_group(route.clone())?;
+    let registration = fixture
+        .transport
+        .register_physical_group(route.clone(), std::iter::empty())?;
     let checkpoint = fixture
         .transport
         .register_group_checkpoint(applier.clone())?;
@@ -140,7 +142,7 @@ async fn advisory_refresh_keeps_factory_and_physical_owner_but_revokes_old_strea
     refreshed.revision += 1;
     fixture
         .transport
-        .install_physical(refreshed, false, Some(owner))?;
+        .install_physical(refreshed, None, Some(owner))?;
     let wire = Route::new_group(
         &route.peers[1].replica,
         &route.peers[1].label,
@@ -177,7 +179,9 @@ async fn advisory_refresh_keeps_factory_and_physical_owner_but_revokes_old_strea
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn explicit_route_replacement_is_not_owned_by_old_registration() -> anyhow::Result<()> {
     let (fixture, route, applier, _directory) = fixture().await?;
-    let old_registration = fixture.transport.register_physical_group(route.clone())?;
+    let old_registration = fixture
+        .transport
+        .register_physical_group(route.clone(), std::iter::empty())?;
     let old_checkpoint = fixture
         .transport
         .register_group_checkpoint(applier.clone())?;
@@ -197,7 +201,7 @@ async fn explicit_route_replacement_is_not_owned_by_old_registration() -> anyhow
     assert!(matches!(
         fixture
             .transport
-            .install_physical(stale_refresh, false, Some(old_owner)),
+            .install_physical(stale_refresh, None, Some(old_owner)),
         Err(TransportError::StalePeer)
     ));
     drop(old_registration);

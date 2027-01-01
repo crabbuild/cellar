@@ -29,6 +29,11 @@ export const permissions: {
     allows: "Retire a disk in a protected fleet",
   },
   { name: "fleet_topology", allows: "Move voters between nodes", raft: true },
+  {
+    name: "fleet_discovery",
+    allows: "Change the local Foca discovery mode",
+    raft: true,
+  },
   { name: "fleet_cancel", allows: "Cancel a move of voters", raft: true },
   { name: "fleet_register", allows: "Add a Raft node", raft: true },
   {

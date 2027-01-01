@@ -487,6 +487,19 @@ impl RaftCellsOperator<'_> {
         self.cells.handle.core.discovery.set_mode(mode).await
     }
 
+    pub(crate) async fn change_discovery_mode(
+        &self,
+        mode: crate::raft::hosting::RaftDiscoveryMode,
+        basis: String,
+    ) -> anyhow::Result<()> {
+        self.cells
+            .handle
+            .core
+            .discovery
+            .request_mode(mode, Some(basis))
+            .await
+    }
+
     /// Read local, advisory Foca state. No probes, group wakeups or voting rights.
     pub fn discovery(
         &self,

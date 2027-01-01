@@ -84,6 +84,57 @@ immediately. Preserve independent storage fencing on local boot loss.
 
 ## Resolve, authenticate and reuse
 
+The opt-in application reader groups concurrent work for the same scope,
+permissions, key, verification phase and invalidation epoch. Bound waiters,
+bytes and queue time. Cancel work when the last waiter leaves. Keep lease
+and storage safety readers independent of application traffic.
+
+| Input | Reuse rule |
+| --- | --- |
+| Foca event | Coalesce by active dependency. An ordinary probe uses local addresses. Never issue a GET per rumor or scan the bucket |
+| Immutable page | Shared service reads retain up to 128 [index pages](../../crates/cellule/durability/raft/fleet_catalog/index.rs) per verified head and execution domain. Recheck digest, type and path on every use. Reject mixed roots, regressions and missing pages |
+| Mutable pin, head or availability without a grant | Group waiters before starting the read. A caller whose verification point falls after dispatch needs the next read. Charge each original deadline |
+| Denial or replacement | Advance the invalidation epoch, purge affected routes and reject late results. Never pool across a credential or process change |
+
+- Verify before dialing, after the challenge and on the server. Keep the earliest expiry.
+- For stable signed batches, upgrade all writers, then call [open_service_read_grants](../../crates/cellule/durability/raft/fleet_catalog/service_grants.rs) with a fresh request. Set shared readers to `Granted`.
+- An open gate protects authority for two seconds from read start. Verify the signed heartbeat against its original version and deadline. Failed refreshes refuse admission.
+- Before changing a binding, denial, issuer policy or grant, close the gate by CAS and drain for 3,001 ms including clock uncertainty. Budget for this delay on every retry. Keep gate objects with the catalog.
+- A closed gate restores fresh reads after outstanding grants expire. Reconcile uncertain writes before rearming. Use `Direct` to bypass grants immediately on a reader.
+
+Batch only service heartbeats. The current
+[per-node path](../../crates/cellule/durability/raft/fleet_catalog/service_availability.rs)
+also requires bounded clocks and commit timestamps. Refuse timed admission
+without them. Pin one format, shard and policy epoch per boot. Cutover
+and rollback require a fresh boot. Never accept two availability sources.
+
+1. Stagger 32 shards independently of gossip partitions. Start with 64
+   rows and 64 KiB per shard. Check both bounds before admission. Give
+   each owner a slot near the five-second cadence. Bound queueing by its
+   remaining renewal budget.
+2. Send authenticated renewals directly to the designated writer, including
+   with Foca off. Verify the publisher's signature over scope, shard, policy,
+   operation ID, node, boot, process, sequence, issue time, predecessor digest and expiry.
+   Reject stale grants, gaps and duplicate sequences with different bodies.
+3. Use [conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)
+   on one object per shard. Fence authorized takeover with a higher writer
+   epoch in that object. Compare its ETag and advance a unique revision on
+   every change. A losing writer stops. Never assume cross-key atomicity.
+4. Read back each operation, digest and committed version before confirming
+   renewal. Resolve lost replies by receipt. For unchanged rows verify the
+   original version, timestamp and expiry. Never refresh a row from a later
+   batch timestamp. Missing evidence blocks use.
+5. Require [versioned reads](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
+   and qualified commit timestamps. Retain original
+   versions through all validity and retry windows. Apply the existing
+   [clock checks](../../crates/cellule-logic/service_availability.rs) per row,
+   including after takeover. A late commit cannot restore an expired boot.
+
+Keep the 15-second lifetime, 500 ms clock bound and one-second timestamp
+precision requirement. Verify exact publication, grant and denials around
+the availability read. Retry changed authority within the same deadline.
+Foca, the batch writer and successful RPCs cannot extend a lease.
+
 The application requests a namespace, service, protocol range, capabilities,
 locality preference and deadline. Return an authenticated connection or a
 typed failure. A metadata lookup may explain a route but cannot authorize
@@ -151,6 +202,12 @@ Keep its independent safety poll, current boot checks, storage pin and
 published process verification. A gossip observation cannot create a peer
 pool, enroll a host or establish leadership. Only a committed group transition
 can change voters.
+
+Preserve the 250 ms managed poll and five-second trust ceiling. When S3
+is unavailable, block actions missing fresh evidence. On local supersession
+fence immediately. Existing groups retain their lease, log and durability
+limits. Require both majorities in joint consensus. Never downgrade a
+quorum write or treat a service heartbeat as a voter acknowledgement.
 
 ### Recovery
 

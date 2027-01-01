@@ -72,31 +72,27 @@ sequenceDiagram
     A->>C: Resume authenticated replication
 ```
 
-A failed dial or stale route triggers the same lookup if the hint is lost.
-A restart preserves the voter's member ID. A delayed message cannot restore
-the old endpoint. D can probe C over discovery without opening a Raft session.
+Targeted polling skips remote views matching the exact authorized boot and storage identity.
+Local supersession checks continue. A new boot, failed dial or stale route triggers direct lookup.
+Restart preserves voter identity. Delayed messages cannot restore old endpoints. D probes C without a Raft session.
 
 ## Join and bootstrap
 
-1. An authorized provisioner registers the node. Bind an optional discovery
-   address and certificate fingerprint to the exact boot in the node index.
-   Require the existing engine sync, process publication and local checks
-   before starting discovery. A boot claim alone cannot establish readiness.
-2. Resolve retained and assigned group peers, including learners and both
-   voter sets during joint consensus. Preserve recovery and attachment checks.
-   Bootstrapping a voter never waits for SWIM to discover it.
-3. Spread up to three contacts across the local roster from a random start.
-   Advance one position per cold retry. Above 64 owners in a partition,
-   wait 2.1–3.1 seconds between cold attempts. Signed changes preserve the minimum.
+1. An authorized provisioner registers the node. Bind the optional address and certificate fingerprint
+   to the exact boot. Require engine sync, process publication and local checks before discovery.
+2. Resolve retained peers, learners and both voter sets during joint consensus.
+   [Cold voters](../../../crates/cellule/application/consensus/group_client/startup.rs) request missing birth endpoints
+   together under the startup deadline and recheck authority before attachment. They never wait for SWIM.
+3. Spread up to three contacts from a random offset. On [resume](discovery-operations.md#bound-rejoin-storms), prefer renewed peers once.
+   Advance one roster position per cold retry. Above 64 owners in a partition,
+   wait 2.1–3.1 seconds between attempts. Signed changes preserve the minimum.
 4. Above 64 owners, when 10% of the partition or 64 peers are missing,
-   sample connected peers three times then try a missing peer directly.
+   sample connected peers three times then [try a missing peer](discovery-operations.md#bound-rejoin-storms) when eligible.
    [Renewed owners](discovery-operations.md#bound-rejoin-storms) also sample the roster.
    Only authenticated packets establish membership. Keep polling the catalog.
 
-Publish the compact discovery address with the boot so a random probe can
-reuse a cached catalog page. Fetching a storage pin and process view on every
-probe would undo much of the saving. The address authorizes discovery traffic
-only. A missing address excludes the boot from Foca participation.
+Probes use the boot's cached discovery address without fetching a storage pin and process view.
+The address permits only discovery traffic. Boots without one cannot participate in Foca.
 
 ## Identity and rejoin
 
@@ -158,14 +154,14 @@ its events only after retirement. A replacement cannot receive stale timers.
 
 ## Wire and broadcast contract
 
-Use a separate private mutual TLS 1.3 listener with ALPN `cellule-foca-1`.
-Check the destination name and the boot's catalog leaf pin. Match each
-incoming leaf to its packet source under current trust. Keep gossip off
-Raft control, query and snapshot queues.
+Use private mutual TLS 1.3 with ALPN `cellule-foca-1`, separate from Raft queues.
+Check the destination name, boot's catalog leaf pin and incoming source under current trust.
 
 - Send cluster, fleet and catalog IDs, a two-byte length and a bounded packet.
   Receipt 1 ends the exchange. Receipt 2 adds a two-byte length and one bounded
-  response. Require clean TLS shutdown. Recheck both identities and the probe or announcement before accepting the response.
+  response. Require clean TLS shutdown. Verify both identities and match the original request.
+- With large-partition probe timing, unless shedding load, one failed probe can send its subject a single suspect record within the gossip budget.
+  Only Foca's newer incarnation for that boot can return in a payload-free reply. Run every timer. Forward `TurnUndead` only if Foca still records that exact identity as down.
 - Supply a bounded [Codec](https://docs.rs/foca/2.0.0/foca/trait.Codec.html)
   for headers and members. Validate indirect targets and forwarded identities
   against the scoped roster. Never dial a payload-supplied address.
@@ -194,9 +190,12 @@ the claimed value. Expire duplicate suppression on the domain clock.
    range and obtain a fresh membership observation from an authorized peer.
    The group still checks its epoch, membership and leadership.
 
-Use the [independent trust loop](discovery-operations.md#keep-trust-current). Preserve pinned-peer
-refresh and on-demand lookup even when Foca is active. With an unreadable
-catalog, refuse new authorizations and obey existing lease and log limits.
+During replacement, [each voter](../../../crates/cellule/durability/raft/transport_shared.rs) resolves the committed learner independently.
+A seeded learner uses its bootstrap permit to identify missing original peers.
+Restoring a route requires current membership, trust and storage checks.
+
+Keep the [independent trust loop](discovery-operations.md#keep-trust-current), pinned-peer refresh and on-demand lookup active.
+An unreadable catalog blocks new authorizations. Existing lease and log limits still apply.
 A transient read failure cannot revoke a valid boot.
 
 ## Operating bounds
@@ -207,15 +206,16 @@ before starting. Measure the entire probe path, including cold TLS handshakes.
 | Control | Starting value per host |
 | --- | --- |
 | Membership | Allow 1,024 managed slots per fleet and 512 service-only slots per partition. Above 2,048 live and retained identities, switch to targeted lookup and request a signed renewal with cause `membership_capacity` |
-| Probes | Above 64 participants start with 3 s probes, 750 ms RTT and 30 s suspicion. Smaller fleets start with 1 s, 200 ms and 5 s. Both use three indirect helpers |
+| Probes | Above 64 local participants or 64 reservations per partition on average, start with 3 s probes, 750 ms RTT and 30 s suspicion. Otherwise use 1 s, 200 ms and 5 s |
 | Dissemination | Up to 10 transmissions. Above 64 participants gossip to one peer per second, otherwise two every 500 ms. Reserve two outgoing slots for other traffic |
 | Rejoin | Notify down members and remember down identities for one hour. Stagger announcements every 20–40 s at full coverage |
 | Sessions | Four inbound and four outbound connections, including handshake, receipt and any reply. Close after each exchange |
+| Probes | Send protocol traffic before seed announcements. Above 64 participants, connected owners reserve one outbound slot and 8 KiB for probes and replies |
 | Memory | 8 KiB maximum frame including envelope. Set Foca's packet limit to the remaining payload. Trial 8 MiB for adapter state, timers, packets and Foca |
 | I/O | 64 KiB/s outbound with 128 KiB burst. Up to 256 pending hints, four background reads in flight and eight background endpoint lookups per second |
 
-In every partition, reduce traffic for five seconds when timers lag by 125 ms, transfers take 250 ms, send slots fill or trust samples age one second.
-Gossip slows to once every four seconds. Supplemental feeds pause. Direct announcements, probes and trust checks continue.
+For five seconds after a successful transfer takes at least 250 ms, slow gossip to once every four seconds and pace [rejoin samples](discovery-operations.md#bound-rejoin-storms).
+Timer lag of 125 ms, dial timeouts, full send slots or one-second-old trust also slow gossip and pause samples for five seconds. Direct announcements, probes and trust checks continue.
 
 Throttle excess packets and advisory refreshes first. Reserve separate work for
 self-fencing and recovery. Count Foca backlogs, timer lag, handshakes, bytes,

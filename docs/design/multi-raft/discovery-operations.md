@@ -10,7 +10,7 @@ When [Foca](../../../crates/cellule/durability/raft/discovery/service.rs) become
 The [managed supervisor](../../../crates/cellule/durability/raft/discovery/supervisor.rs) requests a signed successor. [Service listeners](service-listeners.md) renew their gossip generation within the existing boot.
 Changing the address or boot key requires a managed restart. The platform supplies certificates and Cellule orders installation.
 
-Check [partition assignment](discovery-scale.md#choose-the-gossip-partitions) for missing peers. Issuer changes need local bidirectional traffic.
+Check [partition assignment](discovery-scale.md#choose-the-gossip-partitions) for missing peers. Issuer changes need bidirectional traffic when the catalog lists a local peer.
 
 ## Recover discovery without restarting Raft
 
@@ -30,10 +30,8 @@ stateDiagram-v2
     Fenced --> [*]
 ```
 
-For example, peers remember C at boot 7, process P, generation 4 as down.
-The same authorized process obtains generation 5. The group still uses the
-same replica identity, disk, process and log. A delayed generation 4 message
-cannot undo the change. A new boot 8 supersedes both generations.
+Peers remember C at boot 7, process P, generation 4 as down. P obtains generation 5 with the same replica, disk and log.
+Delayed messages cannot undo this change. Boot 8 supersedes both generations.
 
 1. Initialize generation 1 with the exact boot. Store the generation in a
    separate discovery index covered by the catalog head. Include the boot ID,
@@ -64,10 +62,11 @@ rumor. Unknown or newer generations still require catalog verification.
 - Allow one pending request and three changes per boot per ten minutes, rotations included. Double retry ceilings up to 60 seconds.
 - Up to 64 participants use random delays of 1–5 seconds. Larger fleets spread automatic writers by verified roster position. At 1,000 participants the initial window is 45 seconds after a defunct instance and 60 seconds after trust expiry.
 - Wall time aligns attempts. Clock skew can cause collisions. Monotonic deadlines and conditional writes still apply. Target five changes per second. Cellule has no global rate enforcement.
+- Above 64 owners, sample observed peers from a random offset until convergence or 60 seconds after renewal. Wait 400–650 ms, or 750–1,000 ms after slow successes.
+- Managed owners sample up to 24 local identities on suspension. Above 64 participants, accept traffic immediately on resume. After 500–750 ms prefer up to three sampled peers with newer signed generations for the same boot. Use the verified roster for every dial.
+- After failing to reach a missing peer, connected owners wait 12–15 seconds, then 24–30 seconds on repeated failures. Success resets the delay. Retry on the next eligible turn without skipping a seed. Cold joins, connected samples, SWIM probes and targeted lookups remain independent.
+- While 10% or 64 peers remain missing, allow up to 30 extra seconds if observed membership grew by at least three since failure and reached a new high within five seconds. Catalog changes alone cannot defer a dial.
 
-Above 64 owners, renewed instances sample the roster from a random offset
-every 400–650 ms until convergence or 60 seconds. Only observed peers get
-extra feed requests. Ordinary announcements still probe missing peers.
 Pause generation writes during a pinned terminal proof or loss of authority.
 Keep targeted routing. Never reset down timers or reuse a retired identity.
 
@@ -173,14 +172,15 @@ for rate limits, active disruptions, conflicts and issuer outages.
 | --- | --- |
 | Original | The new identity passes a local handshake under the next roots |
 | Overlap | Every participating boot accepts both trust sets before switching leaves |
-| Reissued | Every participating leaf passed verification under the next roots alone. Each host with peers checks recent inbound and outbound traffic before withdrawing old roots |
+| Reissued | Verify every participating leaf under the next roots alone. Require inbound and outbound traffic within 30 seconds from current local peers before withdrawing old roots |
 | Final | Keep only the new roots. Confirm all current boots have reached this stage |
 
-Inspect `discovery status` and `discovery members` for counts and lagging boots.
-Silence never removes a participant. Resume with the same operation and leaf.
-On restart during overlap, build options under the leaf's verifying roots
-and call `with_overlap(&change)` before attaching the rotation handle.
-An incompatible boot must update its credentials before retrying.
+A host alone in its catalog partition can rely on local TLS preflight.
+Silent, suspended and revoked peers count. If a peer joins before publication,
+the host spends another renewal on both roots and waits for traffic.
+
+Check `discovery members` for lagging boots. Resume with the same operation and leaf.
+During overlap, restart under the leaf's verifying roots and call `with_overlap(&change)` before attaching the rotation handle.
 
 ## Bound memory and traffic
 
@@ -222,17 +222,17 @@ before adopting another transport. Keep targeted-only mode during investigation.
 ## Operator response
 
 Scrape `/api/v1/fleets/{fleet}/raft/discovery/metrics` on each observer with
-a `MetadataRead` grant. Use the job name `cellule-raft-discovery`, a 15-second
-interval and deployment labels for fleet and zone. Keep each target pinned
-to one observer so its counters have a single source.
+a `MetadataRead` grant. Use job `cellule-raft-discovery`, a 15-second interval and labels `fleet` and `zone`.
+Pin each target to one observer. Add a `cluster` label wherever fleets can share a name.
+Use [discovery set-mode](../../23-cli-reference.md#manage-a-raft-fleet) to suspend even with stale trust. Resume requires `disruption_held=false`, fresh trust and a new signed generation.
 
-The [alerts](../../../tools/multi-raft/discovery.rules.yml) warn after three automatic renewals in ten minutes. Check `last_renewal`.
-Rotations and resumes use slots but do not increase `automatic_renewals`.
-Recent exchange requires an accepted inbound frame within 30 seconds.
-
-`CelluleDiscoveryCoverageGap` warns after three minutes of incomplete local coverage despite recent traffic. Compare published generations and verify endpoints directly.
-`targeted_only` suppresses coverage and exchange warnings. Stale trust and denied leaves still alert.
-Test with `promtool test rules tools/multi-raft/discovery.rules.test.yml`.
+- The [alerts](../../../tools/multi-raft/discovery.rules.yml) warn after three automatic renewals in ten minutes. Check `last_renewal`. Rotations and resumes consume slots but do not increase `automatic_renewals`.
+- `CelluleDiscoveryTransportPressure` warns after two minutes of local backoff with incomplete coverage. Check `backoff_reason` and compare `feed_requests`, `renewal_samples` (extra requests) and `feed_replies` (accepted replies).
+- Compare `fleet:cellule_raft_discovery_retry_targets:count` with the expected observer inventory. Removed targets disappear from that count. An empty `fleet` label excludes the target.
+- The five-minute rates require `fleet:cellule_raft_discovery_retry_coverage:ratio` of 1. Every current target must be up with all five counters and enough samples. Missing rates mean unknown traffic. Check trust and quorum independently.
+- Compare `fleet:cellule_raft_discovery_outbound_failures:rate5m` with `fleet:cellule_raft_discovery_missing_failures:rate5m` during staggered recovery. The latter is a subset. Under the same prefix, `missing_requests:rate5m` counts admitted dials per second and `missing_deferred:rate5m` counts turns that opened no connection.
+- `CelluleDiscoveryCoverageGap` warns after three minutes of incomplete coverage despite accepted inbound traffic within 30 seconds. Compare generations and verify endpoints directly.
+- `targeted_only` suppresses coverage and exchange warnings. Stale trust and denied leaves still alert. Test with `promtool test rules tools/multi-raft/discovery.rules.test.yml`.
 
 | Symptom | First action | Evidence to resume |
 | --- | --- | --- |

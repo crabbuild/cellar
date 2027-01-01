@@ -83,6 +83,12 @@ pub struct FleetFailureDetectionStatus {
     /// Minimum catalog revision checked by the direct probes and witness.
     /// Signed discovery-only publications can advance the head beyond it.
     pub observed_revision: u64,
+    /// Age of the last completed probe round on this observer. A round
+    /// samples a bounded batch, not necessarily the entire active roster.
+    pub round_age_ms: Option<u64>,
+    /// Review revision and uninterrupted elapsed time through the last
+    /// completed round. A timer or a status read cannot extend the window.
+    pub clean_window: Option<(u64, u64)>,
     /// Independent direct probe streak, scoped to the exact target and witness.
     pub witness_target: Option<BootBinding>,
     pub witness_boot: Option<BootBinding>,
@@ -97,15 +103,27 @@ pub struct FleetFailureDetectionStatus {
 }
 
 impl FleetFailureDetectionStatus {
+    pub(crate) fn is_recent(age_ms: Option<u64>) -> bool {
+        age_ms.is_some_and(|age| age <= MAX_AGE_MS)
+    }
+
+    pub(crate) fn matches_control(&self, cut: &FleetSnapshot) -> bool {
+        self.observed_revision != 0 && self.observed_revision == cut.head.control_revision
+    }
+
     pub(super) fn age(&mut self, now: Option<u64>) {
         let elapsed = now.and_then(|now| now.checked_sub(self.captured_at));
         if let Some(age) = elapsed {
             self.correlated_hold_ms = self.correlated_hold_ms.saturating_sub(age);
         }
+        self.round_age_ms = self.round_age_ms.and_then(|age| age.checked_add(elapsed?));
+        if !Self::is_recent(self.round_age_ms) {
+            self.clean_window = None;
+        }
         self.witness_age_ms = self
             .witness_age_ms
             .and_then(|age| age.checked_add(elapsed?));
-        if self.witness_age_ms.is_none_or(|age| age > MAX_AGE_MS) {
+        if !Self::is_recent(self.witness_age_ms) {
             self.witness_boot = None;
             self.witness_target = None;
             self.witness_failures = 0;
@@ -113,7 +131,7 @@ impl FleetFailureDetectionStatus {
         }
         for node in &mut self.nodes {
             node.sample_age_ms = node.sample_age_ms.and_then(|age| age.checked_add(elapsed?));
-            if node.sample_age_ms.is_none_or(|age| age > MAX_AGE_MS) {
+            if !Self::is_recent(node.sample_age_ms) {
                 node.health = FleetNodeHealth::Unknown;
                 node.consecutive_failures = 0;
             }
@@ -145,6 +163,7 @@ pub(super) struct Detection {
     after: Option<NodeId>,
     correlated_until: u64,
     clean: Option<CleanWindow>,
+    completed_at: Option<u64>,
     pub(super) enrollment_count: usize,
     pub(super) witness: super::witness::WitnessGate,
     revision: u64,
@@ -176,6 +195,7 @@ impl Detection {
             after: None,
             correlated_until: 0,
             clean: None,
+            completed_at: None,
             enrollment_count: 0,
             witness: Default::default(),
             revision: 0,
@@ -194,6 +214,7 @@ impl Detection {
         self.roster = None;
         self.witness.reset();
         self.clean = None;
+        self.completed_at = None;
         for node in self.nodes.values_mut() {
             node.tracker = HealthTracker::default();
             node.error = None;
@@ -203,7 +224,13 @@ impl Detection {
     pub fn view(&self, now: u64) -> FleetFailureDetectionStatus {
         let policy = self.options.policy();
         let witness = self.witness.status(now);
+        let round_age_ms = self.completed_at.and_then(|last| now.checked_sub(last));
         FleetFailureDetectionStatus {
+            round_age_ms,
+            clean_window: self.clean.as_ref().and_then(|window| {
+                (now.checked_sub(window.last)? <= MAX_AGE_MS)
+                    .then_some((window.review, window.last.checked_sub(window.start)?))
+            }),
             witness_target: witness.as_ref().map(|s| s.0.clone()),
             witness_boot: witness.as_ref().map(|s| s.1.clone()),
             witness_failures: witness.as_ref().map_or(0, |s| s.2),
@@ -544,6 +571,7 @@ impl Detection {
             healthy && !cut.disruption_held(),
         );
         self.revision = required;
+        self.completed_at = Some(now);
         Ok(())
     }
 }

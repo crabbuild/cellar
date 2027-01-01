@@ -6,7 +6,12 @@ use super::{resources::Authority, *};
 use crate::raft::discovery::{Advertisement, RaftFocaOptions};
 use cellule_logic::consensus::{NodeId, ProcessGeneration, ProposalId};
 use serde::Deserialize;
-use std::{collections::BTreeMap, net::SocketAddr, num::NonZeroU64};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    net::SocketAddr,
+    num::NonZeroU64,
+};
+use tokio::sync::OnceCell;
 
 const PREFIX: &str = "discovery-service/";
 const SERVICE: u8 = 194;
@@ -41,6 +46,9 @@ pub struct FleetServiceEndpoint {
     pub server_name: String,
     pub capability_digest: [u8; 32],
     pub discovery_certificate: [u8; 32],
+    /// Independent application TLS leaf for verified, single-use connections.
+    pub application_certificate: Option<[u8; 32]>,
+    pub(crate) batch: Option<service_batches::Grant>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -63,6 +71,10 @@ pub(crate) struct Binding {
     capability_digest: [u8; 32],
     address: SocketAddr,
     pub(crate) ad: Advertisement,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) application_certificate: Option<[u8; 32]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    batch: Option<service_batches::Grant>,
 }
 
 fn valid_address(address: SocketAddr) -> bool {
@@ -81,10 +93,13 @@ impl Binding {
             || !(2..=revision).contains(&value.epoch)
             || value.generation.get() - 1 > revision - value.epoch
             || value.capability_digest == [0; 32]
+            || value.batch.is_some_and(|grant| !grant.valid(id))
             || !valid_address(value.address)
             || value.address == value.ad.address
             || !value.ad.valid()
-            || value.ad.verified_by != value.ad.bundle
+            || value
+                .application_certificate
+                .is_some_and(|pin| pin == [0; 32] || pin == value.ad.certificate)
             || value.server_name.len() > 255
             || rustls::pki_types::ServerName::try_from(value.server_name.as_str()).is_err()
         {
@@ -103,6 +118,46 @@ pub(crate) struct ServicePartition {
     // partition happens to be zero.
     partition: Option<u16>,
     pub(crate) entries: BTreeMap<NodeId, Binding>,
+}
+
+// A changed catalog head can wake many listeners at once. Share only the
+// immutable directory lookup and the fully validated projection. Both are
+// scoped to an exact verified head, including issuer, node and denial roots.
+// Each caller supplies its own deadline. Cancellation or failure leaves the
+// cell uninitialized so a remaining caller can perform the read.
+struct Projection {
+    owner: DomainToken,
+    digest: [u8; 32],
+    partition: u16,
+    shard: OnceCell<Option<Partition>>,
+    verified: OnceCell<Arc<ServicePartition>>,
+}
+
+#[derive(Default)]
+pub(super) struct Projections(parking_lot::Mutex<VecDeque<Arc<Projection>>>);
+
+impl Projections {
+    fn entry(&self, owner: &DomainToken, digest: [u8; 32], partition: u16) -> Arc<Projection> {
+        let mut slots = self.0.lock();
+        if let Some(slot) = slots.iter().find(|slot| {
+            slot.digest == digest && slot.partition == partition && slot.owner.same_owner(owner)
+        }) {
+            return slot.clone();
+        }
+        // Limit retained data even when old revisions still have live readers.
+        if slots.len() == 32 {
+            slots.pop_front();
+        }
+        let slot = Arc::new(Projection {
+            owner: owner.clone(),
+            digest,
+            partition,
+            shard: OnceCell::new(),
+            verified: OnceCell::new(),
+        });
+        slots.push_back(slot.clone());
+        slot
+    }
 }
 
 impl FleetTrustSnapshot {
@@ -145,6 +200,66 @@ impl FleetCatalog {
         Ok(Some(shard))
     }
 
+    // Validate every publication before capturing the mixed-role barrier.
+    // No remote-count estimate or local gossip sample can replace this walk.
+    pub(super) async fn validate_service_issuers(
+        &self,
+        cut: &FleetSnapshot,
+        policy: &trust_rollout::Rollout,
+    ) -> Result<()> {
+        let mut total = 0u32;
+        let mut cursor = None;
+        loop {
+            let page = self
+                .inner
+                .scan(cut.head.services, cursor.as_ref(), 64)
+                .await?;
+            for entry in page.entries {
+                let index: u16 = entry
+                    .key
+                    .parse()
+                    .map_err(|_| FleetCatalogError::Corrupt("service partition key"))?;
+                if index >= cut.discovery_partitions().get() || index.to_string() != entry.key {
+                    return Err(FleetCatalogError::Conflict);
+                }
+                let part: Partition = decode(PARTITION, &entry.value, 4096)?;
+                let mut after = None;
+                let mut count = 0usize;
+                loop {
+                    let rows = self.inner.scan(Some(part.root), after.as_ref(), 64).await?;
+                    for item in rows.entries {
+                        let (id, row) = Binding::read(&item.value, &item.key, cut.revision())?;
+                        if cut.discovery_partition(id) != index
+                            || policy.stage(row.ad)? != TrustStage::Original
+                            || count >= PARTITION_LIMIT
+                        {
+                            return Err(FleetCatalogError::Conflict);
+                        }
+                        count += 1;
+                    }
+                    after = rows.next;
+                    if after.is_none() {
+                        break;
+                    }
+                }
+                if count == 0 || count != usize::from(part.size) {
+                    return Err(FleetCatalogError::Conflict);
+                }
+                total = total
+                    .checked_add(count as u32)
+                    .ok_or(FleetCatalogError::Limit)?;
+            }
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        if total != cut.discovery_service_count() {
+            return Err(FleetCatalogError::Conflict);
+        }
+        Ok(())
+    }
+
     pub(super) async fn service_at(
         &self,
         cut: &FleetSnapshot,
@@ -165,34 +280,52 @@ impl FleetCatalog {
     }
 
     /// Read the current head and the requested service by key, even when no
-    /// gossip listener is running. A revoked binding is unavailable.
+    /// gossip listener is running. A revoked binding is unavailable. Publication
+    /// metadata survives a crash. Use service_status to also check liveness.
     pub async fn resolve_service(
         &self,
         id: NodeId,
         timeout: Duration,
     ) -> Result<Option<FleetServiceEndpoint>> {
-        self.run(timeout, async {
-            let cut = self.inner.current().await?;
-            let Some(row) = self.service_at(&cut, id).await? else {
-                return Ok(None);
-            };
-            cut.require_discovery_boot(Some(row.ad)).await?;
-            Ok(Some(FleetServiceEndpoint {
-                catalog: self.catalog_id()?,
-                revision: cut.revision(),
-                partition: cut.discovery_partition(id),
-                node: id,
-                boot: ProposalId::new(row.boot)
-                    .map_err(|_| FleetCatalogError::Corrupt("service boot"))?,
-                process: ProcessGeneration::new(row.process)
-                    .map_err(|_| FleetCatalogError::Corrupt("service process"))?,
-                address: row.address,
-                server_name: row.server_name,
-                capability_digest: row.capability_digest,
-                discovery_certificate: row.ad.certificate,
-            }))
-        })
-        .await
+        self.run(timeout, self.service_endpoint(id)).await
+    }
+
+    pub(super) async fn service_endpoint(
+        &self,
+        id: NodeId,
+    ) -> Result<Option<FleetServiceEndpoint>> {
+        let cut = self.inner.current().await?;
+        self.endpoint_at(&cut, id).await
+    }
+
+    pub(super) async fn endpoint_at(
+        &self,
+        cut: &FleetSnapshot,
+        id: NodeId,
+    ) -> Result<Option<FleetServiceEndpoint>> {
+        let Some(row) = self.service_at(cut, id).await? else {
+            return Ok(None);
+        };
+        cut.require_discovery_boot(Some(row.ad)).await?;
+        if let Some(pin) = row.application_certificate {
+            cut.require_allowed_leaf(pin).await?;
+        }
+        Ok(Some(FleetServiceEndpoint {
+            catalog: self.catalog_id()?,
+            revision: cut.revision(),
+            partition: cut.discovery_partition(id),
+            node: id,
+            boot: ProposalId::new(row.boot)
+                .map_err(|_| FleetCatalogError::Corrupt("service boot"))?,
+            process: ProcessGeneration::new(row.process)
+                .map_err(|_| FleetCatalogError::Corrupt("service process"))?,
+            address: row.address,
+            server_name: row.server_name,
+            capability_digest: row.capability_digest,
+            discovery_certificate: row.ad.certificate,
+            application_certificate: row.application_certificate,
+            batch: row.batch,
+        }))
     }
 
     pub(crate) async fn project_services(
@@ -220,7 +353,16 @@ impl FleetCatalog {
         }
         cut.services = self
             .run(timeout, async {
-                let Some(shard) = self.service_partition(cut.service_root, partition).await? else {
+                let projection = self.inner.heartbeat_io.projections.entry(
+                    &self.inner.domain,
+                    cut.root_digest,
+                    partition,
+                );
+                let Some(shard) = projection
+                    .shard
+                    .get_or_try_init(|| self.service_partition(cut.service_root, partition))
+                    .await?
+                else {
                     return Ok(Arc::new(ServicePartition {
                         partition: Some(partition),
                         ..Default::default()
@@ -232,39 +374,55 @@ impl FleetCatalog {
                     }
                     return Ok(prior.services.clone());
                 }
-                let mut entries = BTreeMap::new();
-                let root = Some(shard.root);
-                let mut cursor = None;
-                loop {
-                    let page = self.inner.scan(root, cursor.as_ref(), 64).await?;
-                    for entry in page.entries {
-                        let (id, row) = Binding::read(&entry.value, &entry.key, cut.revision())?;
-                        if entries.len() >= usize::from(shard.size)
-                            || cut.partition_of(id) != partition
-                            || cut.node(id).is_some()
-                            || entries.insert(id, row).is_some()
-                        {
-                            return Err(FleetCatalogError::Corrupt("service partition assignment"));
-                        }
-                    }
-                    cursor = page.next;
-                    if cursor.is_none() {
-                        break;
-                    }
-                }
-                if entries.len() != usize::from(shard.size)
-                    || entries.len() > cut.service_count as usize
-                {
-                    return Err(FleetCatalogError::Corrupt("service partition size"));
-                }
-                Ok(Arc::new(ServicePartition {
-                    partition: Some(partition),
-                    root,
-                    entries,
-                }))
+                projection
+                    .verified
+                    .get_or_try_init(|| self.load_service_partition(cut, partition, shard))
+                    .await
+                    .cloned()
             })
             .await?;
         Ok(())
+    }
+
+    async fn load_service_partition(
+        &self,
+        cut: &FleetTrustSnapshot,
+        partition: u16,
+        shard: &Partition,
+    ) -> Result<Arc<ServicePartition>> {
+        let mut entries = BTreeMap::new();
+        let root = Some(shard.root);
+        let mut cursor = None;
+        loop {
+            let page = self.inner.scan(root, cursor.as_ref(), 64).await?;
+            for entry in page.entries {
+                let (id, row) = Binding::read(&entry.value, &entry.key, cut.revision())?;
+                if let Some(policy) = &cut.rollout {
+                    policy.stage(row.ad)?;
+                } else if row.ad.bundle != row.ad.verified_by {
+                    return Err(FleetCatalogError::Conflict);
+                }
+                if entries.len() >= usize::from(shard.size)
+                    || cut.partition_of(id) != partition
+                    || cut.node(id).is_some()
+                    || entries.insert(id, row).is_some()
+                {
+                    return Err(FleetCatalogError::Corrupt("service partition assignment"));
+                }
+            }
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        if entries.len() != usize::from(shard.size) || entries.len() > cut.service_count as usize {
+            return Err(FleetCatalogError::Corrupt("service partition size"));
+        }
+        Ok(Arc::new(ServicePartition {
+            partition: Some(partition),
+            root,
+            entries,
+        }))
     }
 
     /// The request ID becomes the service boot ID. Start the listener only
@@ -277,11 +435,26 @@ impl FleetCatalog {
         options: &RaftFocaOptions,
         timeout: Duration,
     ) -> Result<FleetCommit> {
+        self.submit_service(
+            cut,
+            Self::service_publication(request, service, options, None, None)?,
+            Some((options, service.reservation.spec.server_name.clone())),
+            timeout,
+        )
+        .await
+    }
+
+    pub(super) fn service_publication(
+        request: &FleetRequestIdentity,
+        service: &FleetServiceRegistration,
+        options: &RaftFocaOptions,
+        application_certificate: Option<[u8; 32]>,
+        batch: Option<service_batches::Grant>,
+    ) -> Result<FleetMutation> {
         let spec = &service.reservation.spec;
         if spec.server_name.len() > 255
             || !valid_address(service.address)
             || service.address == options.advertise.address
-            || options.advertise.bundle != options.advertise.verified_by
         {
             return Err(FleetCatalogError::Invalid("service endpoint"));
         }
@@ -299,20 +472,38 @@ impl FleetCatalog {
             capability_digest: spec.capability_digest,
             address: service.address,
             ad: options.advertise,
+            application_certificate,
+            batch,
         };
         let change = service_change(
             spec.node,
             service.replaces,
             Some(encode(SERVICE, &row, 4096)?),
         );
-        self.submit_service(
-            cut,
-            request,
-            change,
-            Some((options, row.server_name)),
-            timeout,
-        )
-        .await
+        service_mutation(request, change)
+    }
+
+    // A cancelled publication may still be in flight. Advance exactly its
+    // expected head without touching the predecessor, pins or service table.
+    pub(super) async fn fence_service_publication(
+        &self,
+        cut: &FleetSnapshot,
+        request: &FleetRequestIdentity,
+        digest: [u8; 32],
+        timeout: Duration,
+    ) -> Result<FleetCommit> {
+        let key = hash(&[b"service-fence-1".as_slice(), &self.catalog_id()?, &digest].concat());
+        let fence = FleetRequestIdentity {
+            id: key[..16].try_into().map_err(|_| FleetCatalogError::Limit)?,
+            ..request.clone()
+        };
+        let change = FleetChange {
+            table: FleetTable::Operations,
+            key: format!("{PREFIX}fence/{}", hex::encode(request.id)),
+            value: None,
+        };
+        self.submit_service(cut, service_mutation(&fence, change)?, None, timeout)
+            .await
     }
 
     /// Remove only the named boot. This keeps the underlying reservation.
@@ -326,38 +517,27 @@ impl FleetCatalog {
     ) -> Result<FleetCommit> {
         self.submit_service(
             cut,
-            request,
-            service_change(node, Some(boot), None),
+            service_mutation(request, service_change(node, Some(boot), None))?,
             None,
             timeout,
         )
         .await
     }
 
-    async fn submit_service(
+    pub(super) async fn submit_service(
         &self,
         cut: &FleetSnapshot,
-        request: &FleetRequestIdentity,
-        change: FleetChange,
+        mutation: FleetMutation,
         proof: Option<(&RaftFocaOptions, String)>,
         timeout: Duration,
     ) -> Result<FleetCommit> {
         self.check_snapshot(cut)?;
-        histories::validate_request(request)?;
-        let mutation = FleetMutation {
-            id: request.id,
-            operation: request.operation,
-            expected_revision: request.expected_revision,
-            principal: request.principal.clone(),
-            changes: vec![change],
-        };
-        mutation.validate()?;
         self.run(timeout, async {
             if let Some((options, name)) = proof {
                 let digest = hash(&encode(REQUEST_KIND, &mutation, REQUEST_LIMIT)?);
                 if self
                     .inner
-                    .committed(&cut.head, &hex::encode(request.id), digest)
+                    .committed(&cut.head, &hex::encode(mutation.id), digest)
                     .await?
                     .is_none()
                 {
@@ -420,7 +600,7 @@ impl FleetCatalog {
             changes: vec![service_change(node, Some(boot), Some(bytes))],
         };
         mutation.validate()?;
-        self.run(timeout, async {
+        let renewal = self.run(timeout, async {
             let cut = self.inner.current().await?;
             if cut.revision() == base.revision() {
                 if hash(&encode(HEAD_KIND, &cut.head, ROOT_LIMIT)?) != base.root_digest {
@@ -445,8 +625,10 @@ impl FleetCatalog {
             ))
             .await?;
             Ok(commit.applied_revision)
-        })
-        .await
+        });
+        crate::bucket::CatalogPurpose::DiscoveryRenewal
+            .during(renewal)
+            .await
     }
 
     pub(super) async fn apply_service_change(
@@ -479,6 +661,11 @@ impl FleetCatalog {
             .and_then(|s| s.split_once('/'))
             .ok_or_else(invalid)?;
         let mut bytes = [0; 16];
+        if key == "fence" && authority == Authority::DiscoveryService && change.value.is_none() {
+            hex::decode_to_slice(prior, &mut bytes).map_err(|_| invalid())?;
+            ProposalId::new(bytes).map_err(|_| invalid())?;
+            return Ok(());
+        }
         hex::decode_to_slice(key, &mut bytes).map_err(|_| invalid())?;
         let id = NodeId::new(bytes).map_err(|_| invalid())?;
         let partition = cut.discovery_partition(id);
@@ -526,31 +713,56 @@ impl FleetCatalog {
                 || row.boot != mutation.id
                 || row.epoch != revision
                 || row.generation != NonZeroU64::MIN
-                || cut
-                    .head
-                    .trust_rollout
-                    .as_ref()
-                    .is_some_and(|p| p.floor != TrustStage::Final)
             {
                 return Err(FleetCatalogError::Conflict);
             }
             cut.require_discovery_boot(Some(row.ad)).await?;
-            // Separate permanent namespace by owner length. A service key
-            // can never impersonate a later managed owner of the same node.
-            let pin = hex::encode(row.ad.certificate);
-            if self
-                .inner
-                .lookup(next.discovery_pins, &pin)
-                .await?
-                .is_some()
+            // Both leaves are permanent, single-boot claims. A service key
+            // cannot later impersonate a managed owner or switch TLS roles.
+            let owner = [row.node, row.boot].concat();
+            if let Some(pin) = row.application_certificate {
+                cut.require_allowed_leaf(pin).await?;
+            }
+            for certificate in
+                std::iter::once(row.ad.certificate).chain(row.application_certificate)
             {
+                let pin = hex::encode(certificate);
+                if self
+                    .inner
+                    .lookup(next.discovery_pins, &pin)
+                    .await?
+                    .is_some()
+                {
+                    return Err(FleetCatalogError::Conflict);
+                }
+                next.discovery_pins = self
+                    .inner
+                    .update(next.discovery_pins, &pin, Some(owner.clone()), 0)
+                    .await?;
+            }
+            // A publisher grant or format change needs a new process as
+            // well as the fresh boot and single-use certificates above.
+            if old.as_ref().is_some_and(|previous| {
+                previous.capability_digest != row.capability_digest
+                    || (previous.batch != row.batch && previous.process == row.process)
+            }) {
                 return Err(FleetCatalogError::Conflict);
             }
-            let owner = [row.node, row.boot].concat();
-            next.discovery_pins = self
-                .inner
-                .update(next.discovery_pins, &pin, Some(owner), 0)
+            self.update_service_stage(cut, next, old.as_ref().map(|r| r.ad), Some(row.ad))
                 .await?;
+            if row.application_certificate.is_some()
+                || old
+                    .as_ref()
+                    .is_some_and(|prior| prior.application_certificate.is_some())
+            {
+                self.index_service(
+                    next,
+                    row.capability_digest,
+                    key,
+                    row.application_certificate.map(|_| row.boot),
+                )
+                .await?;
+            }
             if old.is_none() {
                 if usize::from(size) >= PARTITION_LIMIT {
                     return Err(FleetCatalogError::Limit);
@@ -562,8 +774,10 @@ impl FleetCatalog {
                     .ok_or(FleetCatalogError::Limit)?;
             }
         } else {
-            if old.is_none() {
-                return Err(FleetCatalogError::Conflict);
+            let prior = old.ok_or(FleetCatalogError::Conflict)?;
+            if prior.application_certificate.is_some() {
+                self.index_service(next, prior.capability_digest, key, None)
+                    .await?;
             }
             size = size
                 .checked_sub(1)
@@ -572,6 +786,8 @@ impl FleetCatalog {
                 .service_count
                 .checked_sub(1)
                 .ok_or(FleetCatalogError::Corrupt("service count"))?;
+            self.update_service_stage(cut, next, Some(prior.ad), None)
+                .await?;
         }
         let updated = self
             .inner
@@ -607,4 +823,52 @@ fn service_change(node: NodeId, prior: Option<ProposalId>, value: Option<Vec<u8>
         ),
         value,
     }
+}
+
+fn service_mutation(request: &FleetRequestIdentity, change: FleetChange) -> Result<FleetMutation> {
+    histories::validate_request(request)?;
+    let mutation = FleetMutation {
+        id: request.id,
+        operation: request.operation,
+        expected_revision: request.expected_revision,
+        principal: request.principal.clone(),
+        changes: vec![change],
+    };
+    mutation.validate()?;
+    Ok(mutation)
+}
+
+pub(super) fn checked_publication(
+    node: NodeId,
+    mutation: &FleetMutation,
+) -> Result<FleetRequestIdentity> {
+    mutation.validate()?;
+    let invalid = || FleetCatalogError::Corrupt("service journal publication");
+    let [change] = mutation.changes.as_slice() else {
+        return Err(invalid());
+    };
+    let key = hex::encode(node.bytes());
+    let prefix = format!("{PREFIX}{key}/");
+    let prior = change.key.strip_prefix(&prefix).ok_or_else(invalid)?;
+    let mut bytes = [0; 16];
+    hex::decode_to_slice(prior, &mut bytes).map_err(|_| invalid())?;
+    let epoch = mutation
+        .expected_revision
+        .checked_add(1)
+        .ok_or_else(invalid)?;
+    let (_, row) = Binding::read(change.value.as_deref().ok_or_else(invalid)?, &key, epoch)?;
+    if change.table != FleetTable::Operations
+        || prior != hex::encode(bytes)
+        || row.boot != mutation.id
+        || row.epoch != epoch
+        || row.generation != NonZeroU64::MIN
+    {
+        return Err(invalid());
+    }
+    Ok(FleetRequestIdentity {
+        id: mutation.id,
+        operation: mutation.operation,
+        principal: mutation.principal.clone(),
+        expected_revision: mutation.expected_revision,
+    })
 }

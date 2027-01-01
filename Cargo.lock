@@ -839,6 +839,7 @@ dependencies = [
  "object_store",
  "protobuf",
  "rand 0.8.7",
+ "rcgen",
  "reqwest",
  "rusqlite",
  "rustls",

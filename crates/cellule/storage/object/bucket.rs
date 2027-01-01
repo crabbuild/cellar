@@ -28,6 +28,12 @@
 //! that carries no CAS token is an error, never an empty token a later
 //! conditional write would trust.
 
+#[path = "traffic.rs"]
+mod traffic;
+pub(crate) use traffic::CatalogPurpose;
+use traffic::{Attempt, Meter, Operation};
+pub use traffic::{CatalogActivity, CatalogTraffic, ObjectTraffic};
+
 pub use crate::object_multipart::{
     MultipartGcProgress, MultipartMaintenancePolicy, ResumableMultipartStore, StreamedPart,
 };
@@ -181,6 +187,7 @@ impl StorageBackend {
 /// instance also isolates its traffic.
 #[derive(Clone)]
 pub struct Bucket {
+    traffic: Option<Arc<Meter>>,
     pub store: Arc<dyn ObjectStore>,
     /// The same client as `store`, reached through the paginated listing
     /// trait. `ObjectStore::list_with_delimiter` drains every continuation
@@ -488,6 +495,16 @@ impl BlobAttributes {
     }
 }
 
+/// All fields come from the same HEAD. A CAS token alone does not identify
+/// an immutable version on a versioned S3 bucket.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RevisionHead {
+    pub(crate) size: u64,
+    pub(crate) token: String,
+    pub(crate) modified: i64,
+    pub(crate) version: Option<String>,
+}
+
 /// What every answer about an object knows, whatever asked for it.
 pub struct BlobMeta {
     pub size: u64,
@@ -585,6 +602,18 @@ impl PaginatedListStore for UnpaginatedStore {
 }
 
 impl Bucket {
+    pub(crate) fn metered(mut self, domain: crate::asyncrt::DomainToken) -> Self {
+        self.traffic = Some(Meter::new(domain));
+        self
+    }
+
+    pub(crate) fn traffic(&self) -> CatalogTraffic {
+        self.traffic
+            .as_deref()
+            .map(Meter::snapshot)
+            .unwrap_or_default()
+    }
+
     /// Supply Raft catalog/archive I/O through this bucket's scoped conditional
     /// backend. CAS retries stay disabled; the archive reconciles ambiguous
     /// outcomes by reading exact keys. The returned store adds this bucket's
@@ -613,6 +642,7 @@ impl Bucket {
             store,
             cas_store,
             paginated,
+            traffic: None,
             multipart: None,
             backend,
             name,
@@ -794,6 +824,7 @@ impl Bucket {
             cas_store: store.clone(),
             store,
             paginated,
+            traffic: None,
             multipart: None,
             backend: StorageBackend::S3,
             name: "telemetry-test".to_string(),
@@ -815,6 +846,7 @@ impl Bucket {
             store,
             paginated: Arc::new(UnpaginatedStore),
             cas_store,
+            traffic: None,
             multipart: None,
             backend,
             name,
@@ -1047,6 +1079,7 @@ impl Bucket {
             store,
             paginated,
             cas_store,
+            traffic: None,
             multipart,
             backend,
             name: bucket.to_string(),
@@ -1138,23 +1171,32 @@ impl Bucket {
 
     /// Body and CAS token, or `None` when the key does not exist.
     pub async fn get(&self, key: &str) -> anyhow::Result<Option<(Bytes, String)>> {
-        let key = self.key(key);
-        match self.store.get(&Path::from(key.as_str())).await {
-            Ok(result) => {
-                let token = self
-                    .backend
-                    .token(result.meta.e_tag.clone(), result.meta.version.clone())
-                    .with_context(|| format!("read {}://{}/{key}", self.scheme(), self.name))?;
-                let bytes = result.bytes().await.with_context(|| {
-                    format!("read body {}://{}/{key}", self.scheme(), self.name)
-                })?;
-                Ok(Some((bytes, token)))
-            }
-            Err(Error::NotFound { .. }) => Ok(None),
-            Err(error) => {
-                Err(anyhow!(error).context(format!("read {}://{}/{key}", self.scheme(), self.name)))
+        let mut attempt = Attempt::new(self.traffic.as_deref(), key, Operation::Get(false));
+        let result = async {
+            let key = self.key(key);
+            match self.store.get(&Path::from(key.as_str())).await {
+                Ok(result) => {
+                    let token = self
+                        .backend
+                        .token(result.meta.e_tag.clone(), result.meta.version.clone())
+                        .with_context(|| format!("read {}://{}/{key}", self.scheme(), self.name))?;
+                    let bytes = result.bytes().await.with_context(|| {
+                        format!("read body {}://{}/{key}", self.scheme(), self.name)
+                    })?;
+                    attempt.read(bytes.len());
+                    Ok(Some((bytes, token)))
+                }
+                Err(Error::NotFound { .. }) => Ok(None),
+                Err(error) => Err(anyhow!(error).context(format!(
+                    "read {}://{}/{key}",
+                    self.scheme(),
+                    self.name
+                ))),
             }
         }
+        .await;
+        attempt.finish(&result);
+        result
     }
 
     /// Bound metadata/body reads before decoding control-plane JSON. The
@@ -1164,37 +1206,88 @@ impl Bucket {
         key: &str,
         maximum: usize,
     ) -> anyhow::Result<Option<(Bytes, String)>> {
-        let path = self.key(key);
-        let result = match self.store.get(&Path::from(path.as_str())).await {
-            Ok(result) => result,
-            Err(Error::NotFound { .. }) => return Ok(None),
-            Err(error) => {
-                return Err(anyhow!(error).context(format!(
-                    "read {}://{}/{path}",
-                    self.scheme(),
-                    self.name
-                )))
-            }
-        };
-        anyhow::ensure!(
-            result.meta.size <= u64::try_from(maximum)?,
-            "object {key} exceeds its metadata read budget"
+        Ok(self
+            .get_bounded_with_time(key, maximum)
+            .await?
+            .map(|(bytes, token, _)| (bytes, token)))
+    }
+
+    /// Last-Modified, body and token must describe the very same version.
+    pub(crate) async fn get_bounded_with_time(
+        &self,
+        key: &str,
+        maximum: usize,
+    ) -> anyhow::Result<Option<(Bytes, String, i64)>> {
+        Ok(self
+            .get_bounded_revision(key, maximum, None)
+            .await?
+            .map(|(body, token, modified, _)| (body, token, modified)))
+    }
+
+    /// Check that a requested historical version really was returned. A
+    /// backend ignoring versionId cannot attest to a carried heartbeat.
+    pub(crate) async fn get_bounded_revision(
+        &self,
+        key: &str,
+        maximum: usize,
+        version: Option<&str>,
+    ) -> anyhow::Result<Option<(Bytes, String, i64, Option<String>)>> {
+        let mut attempt = Attempt::new(
+            self.traffic.as_deref(),
+            key,
+            Operation::Get(version.is_some()),
         );
-        let token = self
-            .backend
-            .token(result.meta.e_tag.clone(), result.meta.version.clone())
-            .context("bounded object read has no CAS token")?;
-        let mut body = Vec::with_capacity(usize::try_from(result.meta.size)?);
-        let mut stream = result.into_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
+        let result = async {
+            let path = self.key(key);
+            let options = GetOptions {
+                version: version.map(str::to_owned),
+                ..Default::default()
+            };
+            let result = match self
+                .store
+                .get_opts(&Path::from(path.as_str()), options)
+                .await
+            {
+                Ok(result) => result,
+                Err(Error::NotFound { .. }) => return Ok(None),
+                Err(error) => {
+                    return Err(anyhow!(error).context(format!(
+                        "read {}://{}/{path}",
+                        self.scheme(),
+                        self.name
+                    )))
+                }
+            };
             anyhow::ensure!(
-                chunk.len() <= maximum.saturating_sub(body.len()),
-                "object {key} body exceeds its metadata read budget"
+                result.meta.size <= u64::try_from(maximum)?,
+                "object {key} exceeds its metadata read budget"
             );
-            body.extend_from_slice(&chunk);
+            let token = self
+                .backend
+                .token(result.meta.e_tag.clone(), result.meta.version.clone())
+                .context("bounded object read has no CAS token")?;
+            let actual = result.meta.version.clone();
+            anyhow::ensure!(
+                version.is_none() || actual.as_deref() == version,
+                "wrong object version"
+            );
+            let modified = result.meta.last_modified.timestamp_millis();
+            let mut body = Vec::with_capacity(usize::try_from(result.meta.size)?);
+            let mut stream = result.into_stream();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk?;
+                anyhow::ensure!(
+                    chunk.len() <= maximum.saturating_sub(body.len()),
+                    "object {key} body exceeds its metadata read budget"
+                );
+                attempt.read(chunk.len());
+                body.extend_from_slice(&chunk);
+            }
+            Ok(Some((Bytes::from(body), token, modified, actual)))
         }
-        Ok(Some((Bytes::from(body), token)))
+        .await;
+        attempt.finish(&result);
+        result
     }
 
     /// Retained immutable objects can be staged without collecting their body.
@@ -1229,29 +1322,93 @@ impl Bucket {
 
     /// Size and CAS token, or `None` when the key does not exist.
     pub async fn head(&self, key: &str) -> anyhow::Result<Option<(u64, String)>> {
-        let key = self.key(key);
-        match self.store.head(&Path::from(key.as_str())).await {
-            Ok(meta) => {
-                let token = self
-                    .backend
-                    .token(meta.e_tag, meta.version)
-                    .with_context(|| format!("head {}://{}/{key}", self.scheme(), self.name))?;
-                Ok(Some((meta.size, token)))
-            }
-            Err(Error::NotFound { .. }) => Ok(None),
-            Err(error) => {
-                Err(anyhow!(error).context(format!("head {}://{}/{key}", self.scheme(), self.name)))
+        Ok(self
+            .object_head(key, None)
+            .await?
+            .map(|h| (h.size, h.token)))
+    }
+
+    /// PrefixStore::head drops the version ID. Use get_opts with head=true
+    /// for both current and historical heartbeat metadata, even with a prefix.
+    pub(crate) async fn head_version(
+        &self,
+        key: &str,
+        version: Option<&str>,
+    ) -> anyhow::Result<Option<RevisionHead>> {
+        let options = GetOptions {
+            head: true,
+            version: version.map(str::to_owned),
+            ..Default::default()
+        };
+        self.object_head(key, Some(options)).await
+    }
+
+    async fn object_head(
+        &self,
+        key: &str,
+        options: Option<GetOptions>,
+    ) -> anyhow::Result<Option<RevisionHead>> {
+        let version = options.as_ref().and_then(|opts| opts.version.clone());
+        let mut attempt = Attempt::new(
+            self.traffic.as_deref(),
+            key,
+            Operation::Head(version.is_some()),
+        );
+        let result = async {
+            let key = self.key(key);
+            let path = Path::from(key.as_str());
+            let response = match options {
+                Some(opts) => self.store.get_opts(&path, opts).await.map(|r| r.meta),
+                None => self.store.head(&path).await,
+            };
+            match response {
+                Ok(meta) => {
+                    anyhow::ensure!(
+                        version.is_none() || meta.version == version,
+                        "wrong object version"
+                    );
+                    let token = self
+                        .backend
+                        .token(meta.e_tag, meta.version.clone())
+                        .with_context(|| format!("head {}://{}/{key}", self.scheme(), self.name))?;
+                    Ok(Some(RevisionHead {
+                        size: meta.size,
+                        token,
+                        modified: meta.last_modified.timestamp_millis(),
+                        version: meta.version,
+                    }))
+                }
+                Err(Error::NotFound { .. }) => Ok(None),
+                Err(error) => Err(anyhow!(error).context(format!(
+                    "head {}://{}/{key}",
+                    self.scheme(),
+                    self.name
+                ))),
             }
         }
+        .await;
+        attempt.finish(&result);
+        result
     }
 
     pub async fn put(&self, key: &str, body: impl Into<PutPayload>) -> anyhow::Result<()> {
-        let key = self.key(key);
-        self.store
-            .put(&Path::from(key.as_str()), body.into())
-            .await
-            .with_context(|| format!("write {}://{}/{key}", self.scheme(), self.name))?;
-        Ok(())
+        let body = body.into();
+        let mut attempt = Attempt::new(
+            self.traffic.as_deref(),
+            key,
+            Operation::Put(body.content_length(), false),
+        );
+        let result = async {
+            let key = self.key(key);
+            self.store
+                .put(&Path::from(key.as_str()), body)
+                .await
+                .with_context(|| format!("write {}://{}/{key}", self.scheme(), self.name))?;
+            Ok(())
+        }
+        .await;
+        attempt.finish(&result);
+        result
     }
 
     pub(crate) async fn put_guarded(
@@ -1341,43 +1498,53 @@ impl Bucket {
         body: impl Into<PutPayload>,
         token: Option<&str>,
     ) -> anyhow::Result<Option<String>> {
-        let key = self.key(key);
-        let mode = match token {
-            None => PutMode::Create,
-            Some(token) => PutMode::Update(self.backend.update(token)),
-        };
-        match self
-            .cas_store
-            .put_opts(
-                &Path::from(key.as_str()),
-                body.into(),
-                PutOptions::from(mode),
-            )
-            .await
-        {
-            Ok(result) => {
-                // The write applied; a result without a usable token still
-                // surfaces as `Err`, which callers already treat as "may
-                // have committed" and reconcile.
-                let token = self
-                    .backend
-                    .token(result.e_tag, result.version)
-                    .with_context(|| {
-                        format!(
-                            "conditional write {}://{}/{key} applied without a CAS token",
-                            self.scheme(),
-                            self.name
-                        )
-                    })?;
-                Ok(Some(token))
+        let body = body.into();
+        let mut attempt = Attempt::new(
+            self.traffic.as_deref(),
+            key,
+            Operation::Put(body.content_length(), true),
+        );
+        let result = async {
+            let key = self.key(key);
+            let mode = match token {
+                None => PutMode::Create,
+                Some(token) => PutMode::Update(self.backend.update(token)),
+            };
+            match self
+                .cas_store
+                .put_opts(&Path::from(key.as_str()), body, PutOptions::from(mode))
+                .await
+            {
+                Ok(result) => {
+                    // The write applied; a result without a usable token still
+                    // surfaces as `Err`, which callers already treat as "may
+                    // have committed" and reconcile.
+                    let token = self
+                        .backend
+                        .token(result.e_tag, result.version)
+                        .with_context(|| {
+                            format!(
+                                "conditional write {}://{}/{key} applied without a CAS token",
+                                self.scheme(),
+                                self.name
+                            )
+                        })?;
+                    Ok(Some(token))
+                }
+                Err(error) if is_clean_cas_rejection(&error) => {
+                    attempt.conflict();
+                    Ok(None)
+                }
+                Err(error) => Err(anyhow!(error).context(format!(
+                    "conditional write {}://{}/{key} may have committed",
+                    self.scheme(),
+                    self.name
+                ))),
             }
-            Err(error) if is_clean_cas_rejection(&error) => Ok(None),
-            Err(error) => Err(anyhow!(error).context(format!(
-                "conditional write {}://{}/{key} may have committed",
-                self.scheme(),
-                self.name
-            ))),
         }
+        .await;
+        attempt.finish(&result);
+        result
     }
 
     /// Idempotent: deleting an absent key succeeds, as S3's DELETE does.
@@ -1438,34 +1605,46 @@ impl Bucket {
     /// Listed keys come back the way the caller wrote them, because the
     /// caller parses them and knows nothing of the fleet's prefix.
     pub async fn list(&self, prefix: &str) -> anyhow::Result<Vec<ObjectMeta>> {
-        let path = Path::from(self.key(prefix.trim_end_matches('/')));
-        let mut stream = self.store.list(Some(&path));
-        let mut objects = Vec::new();
-        while let Some(meta) = stream.next().await {
-            let mut meta =
-                meta.with_context(|| format!("list {}://{}/{path}", self.scheme(), self.name))?;
-            if !self.prefix.is_empty() {
-                // The listing gave object_store a valid key, so re-parsing
-                // the tail of it cannot fail.
-                meta.location = Path::parse(self.unkey(meta.location.as_ref())).unwrap();
+        let mut attempt = Attempt::new(self.traffic.as_deref(), prefix, Operation::List);
+        let result = async {
+            let path = Path::from(self.key(prefix.trim_end_matches('/')));
+            let mut stream = self.store.list(Some(&path));
+            let mut objects = Vec::new();
+            while let Some(meta) = stream.next().await {
+                let mut meta =
+                    meta.with_context(|| format!("list {}://{}/{path}", self.scheme(), self.name))?;
+                if !self.prefix.is_empty() {
+                    // The listing gave object_store a valid key, so re-parsing
+                    // the tail of it cannot fail.
+                    meta.location = Path::parse(self.unkey(meta.location.as_ref())).unwrap();
+                }
+                objects.push(meta);
             }
-            objects.push(meta);
+            Ok(objects)
         }
-        Ok(objects)
+        .await;
+        attempt.finish(&result);
+        result
     }
 
     /// Does anything exist under `prefix/`? One page at most.
     pub async fn list_any(&self, prefix: &str) -> anyhow::Result<bool> {
-        let path = Path::from(self.key(prefix.trim_end_matches('/')));
-        match self.store.list(Some(&path)).next().await {
-            None => Ok(false),
-            Some(Ok(_)) => Ok(true),
-            Some(Err(error)) => Err(anyhow!(error).context(format!(
-                "list {}://{}/{path}",
-                self.scheme(),
-                self.name
-            ))),
+        let mut attempt = Attempt::new(self.traffic.as_deref(), prefix, Operation::List);
+        let result = async {
+            let path = Path::from(self.key(prefix.trim_end_matches('/')));
+            match self.store.list(Some(&path)).next().await {
+                None => Ok(false),
+                Some(Ok(_)) => Ok(true),
+                Some(Err(error)) => Err(anyhow!(error).context(format!(
+                    "list {}://{}/{path}",
+                    self.scheme(),
+                    self.name
+                ))),
+            }
         }
+        .await;
+        attempt.finish(&result);
+        result
     }
 
     /// One provider page of objects under `prefix/`.
@@ -1480,34 +1659,40 @@ impl Bucket {
         page_token: Option<String>,
         max_keys: usize,
     ) -> anyhow::Result<ObjectPage> {
-        // `PaginatedListStore` does not append the separator that
-        // `ObjectStore::list` appends to a path-segment prefix.
-        let path = if prefix.is_empty() {
-            self.key("")
-        } else {
-            self.key(&format!("{}/", prefix.trim_end_matches('/')))
-        };
-        let mut result = self
-            .paginated
-            .list_paginated(
-                Some(path.as_str()),
-                PaginatedListOptions {
-                    max_keys: Some(max_keys),
-                    page_token,
-                    ..PaginatedListOptions::default()
-                },
-            )
-            .await
-            .with_context(|| format!("list {}://{}/{path}", self.scheme(), self.name))?;
-        if !self.prefix.is_empty() {
-            for object in &mut result.result.objects {
-                object.location = Path::parse(self.unkey(object.location.as_ref())).unwrap();
+        let mut attempt = Attempt::new(self.traffic.as_deref(), prefix, Operation::List);
+        let result = async {
+            // `PaginatedListStore` does not append the separator that
+            // `ObjectStore::list` appends to a path-segment prefix.
+            let path = if prefix.is_empty() {
+                self.key("")
+            } else {
+                self.key(&format!("{}/", prefix.trim_end_matches('/')))
+            };
+            let mut result = self
+                .paginated
+                .list_paginated(
+                    Some(path.as_str()),
+                    PaginatedListOptions {
+                        max_keys: Some(max_keys),
+                        page_token,
+                        ..PaginatedListOptions::default()
+                    },
+                )
+                .await
+                .with_context(|| format!("list {}://{}/{path}", self.scheme(), self.name))?;
+            if !self.prefix.is_empty() {
+                for object in &mut result.result.objects {
+                    object.location = Path::parse(self.unkey(object.location.as_ref())).unwrap();
+                }
             }
+            Ok(ObjectPage {
+                objects: result.result.objects,
+                page_token: result.page_token,
+            })
         }
-        Ok(ObjectPage {
-            objects: result.result.objects,
-            page_token: result.page_token,
-        })
+        .await;
+        attempt.finish(&result);
+        result
     }
 
     /// One page of the immediate child "directories" that start with `prefix`.
@@ -1530,39 +1715,45 @@ impl Bucket {
         page_token: Option<String>,
         max_keys: usize,
     ) -> anyhow::Result<CommonPrefixPage> {
-        // Keep the caller's exact prefix. Most callers use a directory prefix
-        // such as `cells/`, but a class-filtered cell walk uses `cells/Class:`
-        // so the store excludes every other class before it applies the bound.
-        let path = self.key(prefix);
-        if start_after.is_some() && self.backend == StorageBackend::Azure {
-            anyhow::bail!(
-                "az:// cannot resume a listing by name, because Azure listing has no \
+        let mut attempt = Attempt::new(self.traffic.as_deref(), prefix, Operation::List);
+        let result = async {
+            // Keep the caller's exact prefix. Most callers use a directory prefix
+            // such as `cells/`, but a class-filtered cell walk uses `cells/Class:`
+            // so the store excludes every other class before it applies the bound.
+            let path = self.key(prefix);
+            if start_after.is_some() && self.backend == StorageBackend::Azure {
+                anyhow::bail!(
+                    "az:// cannot resume a listing by name, because Azure listing has no \
                  start-after; drop --after and list the whole container"
-            );
+                );
+            }
+            let result = self
+                .paginated
+                .list_paginated(
+                    Some(path.as_str()),
+                    PaginatedListOptions {
+                        offset: start_after.map(|child| self.key(&format!("{child}/"))),
+                        delimiter: Some(std::borrow::Cow::Borrowed("/")),
+                        max_keys: Some(max_keys),
+                        page_token,
+                        ..PaginatedListOptions::default()
+                    },
+                )
+                .await
+                .with_context(|| format!("list {}://{}/{path}", self.scheme(), self.name))?;
+            Ok(CommonPrefixPage {
+                prefixes: result
+                    .result
+                    .common_prefixes
+                    .into_iter()
+                    .map(|child| self.unkey(child.as_ref()).to_string())
+                    .collect(),
+                page_token: result.page_token,
+            })
         }
-        let result = self
-            .paginated
-            .list_paginated(
-                Some(path.as_str()),
-                PaginatedListOptions {
-                    offset: start_after.map(|child| self.key(&format!("{child}/"))),
-                    delimiter: Some(std::borrow::Cow::Borrowed("/")),
-                    max_keys: Some(max_keys),
-                    page_token,
-                    ..PaginatedListOptions::default()
-                },
-            )
-            .await
-            .with_context(|| format!("list {}://{}/{path}", self.scheme(), self.name))?;
-        Ok(CommonPrefixPage {
-            prefixes: result
-                .result
-                .common_prefixes
-                .into_iter()
-                .map(|child| self.unkey(child.as_ref()).to_string())
-                .collect(),
-            page_token: result.page_token,
-        })
+        .await;
+        attempt.finish(&result);
+        result
     }
 
     /// Immediate child "directories" under `prefix/` (delimiter listing),
@@ -2115,6 +2306,7 @@ pub fn open_dev_with_multipart_policy(
     Ok(Bucket {
         store: store.clone(),
         paginated: store.clone(),
+        traffic: None,
         multipart: Some(store.clone()),
         cas_store: store,
         backend: StorageBackend::Local,

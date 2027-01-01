@@ -16,7 +16,7 @@ pub(super) fn reserved(change: &FleetChange) -> bool {
 }
 
 /// A pending identity has no boot, discovery address, capacity or vote.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FleetNodeReservation {
     /// Original reservation request. A later reservation requires a new ID.
     pub id: [u8; 16],

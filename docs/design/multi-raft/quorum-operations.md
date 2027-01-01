@@ -28,22 +28,25 @@ discovery roster is entirely green. Open the [recovery incident](fleet-control.m
 
 ## Management API, CLI and console
 
-The [discovery API](../../../crates/cellule-admin/raft.rs) requires metadata read
-access and a local Foca observer. Read `GET /api/v1/fleets/{fleet}/raft/discovery`
-or use the Cell groups panel. The [CLI](../../23-cli-reference.md#manage-a-raft-fleet)
-exposes `discovery status`, `discovery members` and `discovery diagnose`.
+- Read [observations](../../../crates/cellule-admin/raft.rs) with metadata read access at `GET /api/v1/fleets/{fleet}/raft/discovery`.
+- Use the Cell groups panel or [CLI](../../23-cli-reference.md#manage-a-raft-fleet) for status, members and diagnosis.
+- With `fleet_discovery`, use **Change discovery mode**, `discovery set-mode` or `POST` to that observer's `/discovery/mode`.
+  The audit records the local change. The supervisor checks the boot, generation, revision and policy.
 
 Member pages show 1–128 local peers and the zero-based `partition`. Restart on observer or revision change.
 The `remote_participants` gauge counts other partitions’ peers. Revocation and rollout span all `partitions`.
 The console polls every three seconds while visible without waking parked groups.
 Its five-second trust window includes request time. Compare the sampled leaf and trust bundle fingerprints with the issuer.
 
-Check `cellule raft fleet status` or **Raft operations** for a durable
-`automation_hold`. Investigate both boots, inspect the original voters and
-resolve outstanding platform actions before review. A retained voter needs
-fresh capacity qualification and activation on its new boot before repair.
-Use the topology grant and retry an uncertain review with exactly the same
-request and revision.
+Check `cellule raft fleet status` or **Raft operations** for a durable `automation_hold`.
+Investigate both boots, inspect the original voters and reconcile platform actions before review.
+Requalify each retained boot's capacity and activate it before repair.
+Use the topology grant and repeat an uncertain review with the exact request and revision.
+
+- [`controller`](../../../crates/cellule/fleet/management/raft/controller.rs) shows direct probes, witness failures,
+  review progress and the last repair. A null report means no matching local sample.
+- Each round covers a batch. Count missing, expired or mismatched evidence as unknown.
+  Check the operation receipt and live voters independently before taking further action.
 
 ```sh
 cellule raft fleet operation review-hold "$HOLD" --fleet production \
@@ -51,16 +54,14 @@ cellule raft fleet operation review-hold "$HOLD" --fleet production \
 ```
 
 `POST /api/v1/fleets/{fleet}/raft/automation-hold/review` records the review.
-Only a recovery controller can clear the hold. It must observe all active
-peers responding during five clean minutes with no active disruption.
-A roster change, restart, failed check or gap over five seconds restarts the
-window. Review never changes votes, releases a fence or repairs a lost majority.
+Only the controller can clear a hold after five clean minutes covering all active peers without disruption.
+A roster change, restart, failed check or gap over five seconds restarts the window.
+Review never changes votes, releases a fence or repairs a lost majority.
 
-Scrape `GET /api/v1/fleets/{fleet}/raft/status/metrics` with metadata read
-access as job `cellule-raft-status` on a management server. The
-[alert rules](../../../tools/multi-raft/discovery.rules.yml) distinguish
-missing status, pending review and a reviewed hold lasting ten minutes.
-This endpoint works without a local Foca observer.
+Scrape `GET /api/v1/fleets/{fleet}/raft/status/metrics` with metadata read access as `cellule-raft-status`.
+The [alerts](../../../tools/multi-raft/discovery.rules.yml) cover missing status, pending review and holds lasting ten minutes after review.
+Set the scrape label `controller="expected"` only on probe owners. A minute without a current round
+then triggers `CelluleControllerProbesStale`. Catalog-only endpoints need no local Foca observer.
 
 Other surfaces below are design targets under `cellule raft fleet`.
 

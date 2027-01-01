@@ -199,11 +199,31 @@ impl Service {
         let mut control = self.monitor.control(self.options.observe_only);
         let mut staged = None;
         let mut admitted = VecDeque::<u64>::new();
+        let mut suspended = None;
         'owner: loop {
             if *stop.borrow() {
                 return Ok(());
             }
             let initial = trust.borrow().1.clone();
+            // Keep the baseline across offline rotations and interrupted
+            // resumes. Capturing a scheduling hint must never block a stop
+            // or make the targeted directory depend on gossip.
+            let resume_seeds = if self.listener.is_some() {
+                suspended.take()
+            } else {
+                suspended.get_or_insert_with(|| {
+                    seeds::ResumeSeeds::capture(
+                        &initial,
+                        self.local,
+                        &mut asyncrt::rng("raft-discovery-resume"),
+                    )
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(%error, "no discovery sample for resume");
+                        seeds::ResumeSeeds::default()
+                    })
+                });
+                None
+            };
             let host = initial
                 .node(self.local)
                 .ok_or_else(|| anyhow::anyhow!("missing local discovery node"))?;
@@ -221,8 +241,8 @@ impl Service {
                 0
             };
             let mut resume = None;
-            let (rotation, cause) = asyncrt::select! {
-                result = self.run(trust.clone(),stop.clone()) => {
+            let (mut rotation, cause) = asyncrt::select! {
+                result = self.run(trust.clone(),stop.clone(),0,resume_seeds) => {
                     match result {
                         Ok(())=> return Ok(()),
                         Err(error)=>{
@@ -260,9 +280,9 @@ impl Service {
             };
             self.monitor.phase("renewing");
             self.hints.lock().clear();
-            let ad = rotation
+            let mut ad = rotation
                 .as_ref()
-                .map_or(self.options.advertise, |r| r.advertise);
+                .map_or(self.options.advertise, |r| r.options.advertise);
             let mut jitter = asyncrt::rng("raft-discovery-rejoin");
             let (spread, ranked) = if rotation.is_some() || resume.is_some() {
                 (0, None)
@@ -361,6 +381,17 @@ impl Service {
                 // that an earlier CAS lost. A new generation instead requires
                 // reconciliation against the original journal request.
                 if current == old {
+                    // A local peer joined after preflight. Renew the current
+                    // dual bundle so the retired owner can exchange traffic
+                    // on a fresh generation. Keep the issuer request staged.
+                    // Never rewrite a possibly committed journal replay.
+                    if rotation
+                        .as_ref()
+                        .is_some_and(|r| r.needs_exchange(&cut, self.local))
+                    {
+                        rotation = None;
+                        ad = self.options.advertise;
+                    }
                     if cut.revoked(ad.certificate) {
                         self.monitor.phase(if self.listener.is_none() {
                             "suspended"
@@ -440,8 +471,8 @@ impl Service {
                 self.monitor.renewed(cause);
             }
             admitted.push_back(asyncrt::mono_ms());
-            if let Some(options) = rotation {
-                self.options = options;
+            if let Some(prepared) = rotation {
+                self.options = prepared.options;
                 if staged.as_ref().is_some_and(|r| r.options.advertise == ad) {
                     if let Some(request) = staged.take() {
                         let _ = request.reply.send(Ok(generation.get()));

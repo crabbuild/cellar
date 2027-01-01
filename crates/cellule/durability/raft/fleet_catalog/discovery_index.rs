@@ -241,7 +241,7 @@ pub(super) fn apply_floor(head: &mut Head, change: &FleetChange) -> Result<()> {
         4096,
     )?;
     match (&mut head.trust_rollout, row.next.floor) {
-        (Some(policy), Some(floor)) if floor >= policy.floor => policy.floor = floor,
+        (Some(policy), Some(floor)) if floor >= policy.floor => policy.advance_floor(floor),
         (None, None) => (),
         _ => return Err(FleetCatalogError::Conflict),
     }
@@ -532,46 +532,47 @@ impl FleetTrustReader {
             }],
         };
         mutation.validate()?;
-        catalog
-            .run(timeout, async {
-                let cut = catalog.inner.current().await?;
-                if stopped() || cut.head.disruption.is_some() {
+        let renewal = catalog.run(timeout, async {
+            let cut = catalog.inner.current().await?;
+            if stopped() || cut.head.disruption.is_some() {
+                return Err(FleetCatalogError::Conflict);
+            }
+            if cut.revision() == trust.revision() {
+                // The complete verified roster above already proves this
+                // boot at this exact head. An independent writer should
+                // not fetch every node again to authorize a single CAS.
+                if hash(&encode(HEAD_KIND, &cut.head, ROOT_LIMIT)?) != trust.root_digest {
                     return Err(FleetCatalogError::Conflict);
                 }
-                if cut.revision() == trust.revision() {
-                    // The complete verified roster above already proves this
-                    // boot at this exact head. An independent writer should
-                    // not fetch every node again to authorize a single CAS.
-                    if hash(&encode(HEAD_KIND, &cut.head, ROOT_LIMIT)?) != trust.root_digest {
-                        return Err(FleetCatalogError::Conflict);
-                    }
+            }
+            // With a stale expected revision the commit path can only
+            // return an exact journal hit. Avoid a cold roster scan per
+            // losing writer after a synchronized rejoin.
+            let result = catalog
+                .commit_with_disruption(
+                    &cut,
+                    &mutation,
+                    None,
+                    resources::Authority::Discovery,
+                    || {
+                        if stopped() {
+                            Err(FleetCatalogError::Conflict)
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+                .await?;
+            if cut.revision() != trust.revision() {
+                let host = catalog.host_from(&result.snapshot, owner.node()).await?;
+                if !host.permits_transport() || host.boot_binding()? != signed.next.boot {
+                    return Err(FleetCatalogError::Conflict);
                 }
-                // With a stale expected revision the commit path can only
-                // return an exact journal hit. Avoid a cold roster scan per
-                // losing writer after a synchronized rejoin.
-                let result = catalog
-                    .commit_with_disruption(
-                        &cut,
-                        &mutation,
-                        None,
-                        resources::Authority::Discovery,
-                        || {
-                            if stopped() {
-                                Err(FleetCatalogError::Conflict)
-                            } else {
-                                Ok(())
-                            }
-                        },
-                    )
-                    .await?;
-                if cut.revision() != trust.revision() {
-                    let host = catalog.host_from(&result.snapshot, owner.node()).await?;
-                    if !host.permits_transport() || host.boot_binding()? != signed.next.boot {
-                        return Err(FleetCatalogError::Conflict);
-                    }
-                }
-                Ok(result.applied_revision)
-            })
+            }
+            Ok(result.applied_revision)
+        });
+        crate::bucket::CatalogPurpose::DiscoveryRenewal
+            .during(renewal)
             .await
     }
 }

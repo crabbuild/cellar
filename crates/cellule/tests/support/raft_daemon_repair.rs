@@ -38,7 +38,7 @@ struct Removed {
     revision: u64,
 }
 
-fn publish<T: serde::Serialize>(root: &Path, file: &str, value: &T) -> Result<()> {
+pub(super) fn publish<T: serde::Serialize>(root: &Path, file: &str, value: &T) -> Result<()> {
     let staged = format!("{file}.pending");
     persist(root, &staged, &serde_json::to_vec(value)?)?;
     std::fs::rename(root.join(staged), root.join(file))?;
@@ -54,7 +54,7 @@ fn read<T: serde::de::DeserializeOwned>(root: &Path, file: &str) -> Result<Optio
     }
 }
 
-async fn await_worker<T: serde::de::DeserializeOwned>(
+pub(super) async fn await_worker<T: serde::de::DeserializeOwned>(
     root: &Path,
     file: &str,
     timeout: Duration,
@@ -110,8 +110,16 @@ pub(super) async fn start_observer(
     // Load the exact deployment's peer key from the store that owns its leases.
     let deployment = open_deployment_store(root)?;
     let peer_key = cellule::peer_auth::load_existing(&deployment).await?;
+    // A cloned bucket would share connections driven by the controller. Open
+    // the lease client independently so the node's lease runtime owns its I/O.
+    let stores = if std::env::var_os(ENABLED).is_some() {
+        Some((deployment, open_deployment_store(root)?))
+    } else {
+        None
+    };
     let node =
-        public_node::node_with_peer_key(&disk, application.clone(), &spec.label, peer_key).await?;
+        public_node::node_with_peer_key(&disk, application.clone(), &spec.label, peer_key, stores)
+            .await?;
     let started = async {
         let prepared = operator
             .clone()
@@ -264,16 +272,19 @@ pub(crate) async fn qualify(
             let mut spare = standby::launch(&operator, root, &addresses[FAILED], ledger).await?;
             let (node, observer) = Box::pin(start_observer(&operator, root)).await?;
             let result = Box::pin(repair(
-                &operator, &observer, root, client, processes, addresses, original, &mut spare,
-                ledger,
+                &operator, &node, &observer, root, client, processes, addresses, original,
+                &mut spare, ledger,
             ))
             .await;
             let joined = node.shutdown(ShutdownMode::Preserve).await;
+            // A long worker failure can outlive the observer lease. Preserve
+            // both causes instead of losing the movement status on shutdown.
+            let ingress = result.with_context(|| format!("repair observer join: {joined:?}"))?;
             ensure!(
                 matches!(joined, Ok(NodeOutcome::Stopped(_))),
                 "repair observer join: {joined:?}"
             );
-            Ok::<_, anyhow::Error>((spare, result?))
+            Ok::<_, anyhow::Error>((spare, ingress))
         })
         .await;
     domain.shutdown().await;
@@ -283,6 +294,7 @@ pub(crate) async fn qualify(
 #[allow(clippy::too_many_arguments)]
 async fn repair(
     operator: &Operator,
+    observer_node: &Node,
     observer: &RaftCells,
     root: &Path,
     client: &reqwest::Client,
@@ -314,6 +326,7 @@ async fn repair(
         directory,
     )
     .await?;
+    discovery::suspend(root, ledger).await?;
     let (leader, _, _) = recovery::observe_leader(client, addresses, None, 1, original).await?;
     let retry = (std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -350,6 +363,8 @@ async fn repair(
     ledger.record(serde_json::json!({"phase":"repair_worker_ready",
         "member":u64::from(WORKER) + 1, "boot":hex::encode(ready.origin.boot),
         "revision":ready.revision}))?;
+    let mut witness = ObserverLease::new(observer_node, root)?;
+    witness.check("before_loss", ledger).await?;
     let failed = request.failed;
     let standby = node(standby::INDEX)?;
     let failed_process = &mut processes[FAILED];
@@ -409,6 +424,12 @@ async fn repair(
         retained_disk::disk_digest(&old_disk)? == retained,
         "failed voter engine was reclaimed"
     );
+    // A rooted receipt survives observer failure. Record it separately from
+    // the independent live membership proof so a failed inspection is clear.
+    ledger.record(serde_json::json!({"phase":"repair_removal_receipt",
+        "member":FAILED + 1, "revision":removed.applied_revision(),
+        "isolation_digest":hex::encode(removed.isolation_digest())}))?;
+    witness.check("before_inspection", ledger).await?;
     inspect_current(observer, standby, cut.revision()).await?;
     let replacement = RaftCellsOperator::new(observer)
         .observe_peer_fleet_membership(
@@ -435,11 +456,20 @@ async fn repair(
             && config.next_learners().is_empty()
             && config.outgoing_voters().is_empty()
     );
+    witness.check("after_inspection", ledger).await?;
     ledger.record(serde_json::json!({"phase":"repair_removed", "member":FAILED + 1,
         "replacement":4,"voters":voters,"revision":removed.applied_revision(),"retained_files":retained.len(),
         "isolation_digest":hex::encode(removed.isolation_digest())}))?;
     let ingress = spare.managed_addresses().await?;
     let replacement_routes = [ingress, addresses[1].clone(), addresses[2].clone()];
+    discovery::observe(
+        client,
+        &replacement_routes,
+        "foca_repaired",
+        removed.applied_revision(),
+        ledger,
+    )
+    .await?;
     let term =
         maintenance::handoff_to(client, &replacement_routes, &REPAIRED, 0, &archived).await?;
     for adapter in Ingress::ALL {
@@ -480,8 +510,89 @@ async fn repair(
             "ingress":adapter.label(),"replayed":replay,"written":written}),
         )?;
     }
+    discovery::resume(
+        root,
+        client,
+        &replacement_routes,
+        removed.applied_revision(),
+        ledger,
+    )
+    .await?;
     let [ingress, _, _] = replacement_routes;
     Ok(ingress)
+}
+
+/// Read the actual lease through a third client. A live lease only validates
+/// the observer. Neither it nor the removal receipt certifies the new voters.
+struct ObserverLease<'a> {
+    node: &'a Node,
+    store: cellule::ownership_store::BucketOwnership,
+    first: Option<([u8; 32], u64)>,
+}
+
+impl<'a> ObserverLease<'a> {
+    fn new(node: &'a Node, root: &Path) -> Result<Self> {
+        let bucket = open_deployment_store(root)?;
+        Ok(Self {
+            node,
+            store: cellule::ownership_store::BucketOwnership::new(
+                bucket.clone(),
+                bucket,
+                String::new(),
+                String::new(),
+            ),
+            first: None,
+        })
+    }
+
+    async fn check(&mut self, stage: &str, ledger: &mut recovery::Ledger) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let info = self.node.info();
+        let started = Instant::now();
+        let lease = cellule::asyncrt::timeout(TIMEOUT, self.store.read_node_lease(&info.node))
+            .await
+            .context("repair observer lease read deadline")??
+            .context("missing repair observer lease")?;
+        let observed_ms = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis(),
+        )?;
+        ensure!(
+            !self.node.is_closed()
+                && lease.node == info.node
+                && lease.generation == info.lease_generation
+                && lease.addr == info.advertise
+                && lease.peer_protocol == cellule::peer_auth::PROTOCOL_VERSION
+                && lease.expires_ms > observed_ms,
+            "inactive, superseded or expired observer at {stage}"
+        );
+        let lineage = lease
+            .lineage
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .context("observer lineage")?;
+        let identity: [u8; 32] = Sha256::digest(serde_json::to_vec(&(
+            &lease.node,
+            lineage,
+            &lease.generation,
+            &lease.addr,
+        ))?)
+        .into();
+        if let Some((prior, expires_ms)) = self.first {
+            ensure!(
+                identity == prior && lease.expires_ms > expires_ms,
+                "repair observer did not renew the original lease at {stage}"
+            );
+        } else {
+            self.first = Some((identity, lease.expires_ms));
+        }
+        ledger.record(
+            serde_json::json!({"phase":"repair_observer_lease", "stage":stage,
+            "identity_sha256":hex::encode(identity), "expires_ms":lease.expires_ms,
+            "observed_ms":observed_ms, "read_ms":u64::try_from(started.elapsed().as_millis())?}),
+        )
+    }
 }
 
 pub(super) async fn run_worker(

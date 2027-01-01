@@ -19,6 +19,7 @@ mod seal_trace;
 pub const FLEET: &str = "first-group-fixture";
 pub const OWNER: &str = "fixture-first-group-owner-credential-000";
 pub const READER: &str = "fixture-first-group-reader-credential-000";
+pub const DISCOVERY: &str = "fixture-discovery-operator-credential-000";
 
 pub struct OperatorCli {
     pub url: String,
@@ -121,6 +122,11 @@ impl OperatorCli {
                     ],
                 )?,
                 principal("reader", READER, vec![Permission::MetadataRead])?,
+                principal(
+                    "discovery-operator",
+                    DISCOVERY,
+                    vec![Permission::MetadataRead, Permission::FleetDiscovery],
+                )?,
             ],
             audit: AuditStore::open(&root.join("first-group-audit.sqlite"))?,
             assets: root.join("assets"),

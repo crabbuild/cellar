@@ -16,7 +16,7 @@ pub(super) async fn node_named(
     application: Arc<dyn Application>,
     label: &str,
 ) -> Result<Node> {
-    node_with_peer_key(directory, application, label, [11; 32]).await
+    node_with_peer_key(directory, application, label, [11; 32], None).await
 }
 
 pub(super) async fn node_with_peer_key(
@@ -24,11 +24,11 @@ pub(super) async fn node_with_peer_key(
     application: Arc<dyn Application>,
     label: &str,
     peer_key: [u8; 32],
+    stores: Option<(cellule::bucket::Bucket, cellule::bucket::Bucket)>,
 ) -> Result<Node> {
     let classes = vec![];
     let filesystem = Arc::new(cellule_ltx::DirectFileSystem);
     let shutdown = ShutdownPolicy::default();
-    let bucket: Option<cellule::bucket::Bucket> = None;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let internal_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -67,8 +67,8 @@ pub(super) async fn node_with_peer_key(
     config.shutdown = shutdown;
     let peer_http = reqwest::Client::builder().no_proxy().build()?;
     let peer_auth = Arc::new(PeerAuth::new(peer_key, label)?);
-    let fleet = bucket
-        .map(|bucket| -> Result<NodeFleet> {
+    let fleet = stores
+        .map(|(bucket, lease_bucket)| -> Result<NodeFleet> {
             Ok(NodeFleet {
                 replica_storage: ReplicaStorage::new(
                     bucket.store.clone(),
@@ -77,7 +77,7 @@ pub(super) async fn node_with_peer_key(
                         ..Default::default()
                     },
                 )?,
-                lease_bucket: bucket.clone(),
+                lease_bucket,
                 bucket,
                 replication: ReplicationOptions {
                     flush_interval: Duration::ZERO,

@@ -108,6 +108,14 @@ pub(super) struct Head {
     #[serde(deserialize_with = "required_nullable")]
     pub services: Option<[u8; 32]>,
     pub service_count: u32,
+    /// Request that opened the current application read interval. Older
+    /// writers must reject a head with this field rather than skip a drain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_grants: Option<[u8; 16]>,
+    /// Capability digest -> immutable candidate tree. A reader must still
+    /// verify the current exact boot and its availability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_names: Option<[u8; 32]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovery: Option<[u8; 32]>,
     /// Permanent leaf fingerprint to node ID claims, independent of revocation.
@@ -148,6 +156,8 @@ impl Head {
             reservation_count: 0,
             services: None,
             service_count: 0,
+            service_grants: None,
+            service_names: None,
             discovery: None,
             discovery_pins: None,
             discovery_denials: None,

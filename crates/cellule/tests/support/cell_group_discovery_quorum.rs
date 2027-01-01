@@ -39,6 +39,14 @@ use fixture::{
 mod failure_service;
 use failure_service::{start, wait, Inputs, Platform};
 
+#[path = "cell_group_rustfs.rs"]
+#[allow(dead_code)]
+mod rustfs;
+
+#[path = "cell_group_discovery_services.rs"]
+mod service_fleet;
+use service_fleet::{Services, Workload};
+
 type Issuer = rcgen::CertifiedIssuer<'static, rcgen::KeyPair>;
 
 // Force a publication after witness confirmation but before exclusion.
@@ -92,6 +100,25 @@ impl FleetFailureRecoveryPlatform for RenewDuringAdmission {
     }
 }
 
+#[tokio::test]
+async fn suspended_discovery_ports_stay_with_their_fixture() -> Result<()> {
+    let first = fixture::peer_ports::PeerPorts::default();
+    let second = fixture::peer_ports::PeerPorts::default();
+    let mut suspended = Vec::new();
+    for _ in 0..65 {
+        suspended.push(first.discovery_listener().await?.local_addr()?);
+    }
+    let other = second.discovery_listener().await?;
+    ensure!(!suspended.contains(&other.local_addr()?));
+    // The marker cannot keep an advertised listener open or hide a failed
+    // rebind. Reclaim every original endpoint while the other fleet runs.
+    let mut resumed = Vec::new();
+    for address in suspended {
+        resumed.push(tokio::net::TcpListener::bind(address).await?);
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "1,000 live Foca owners sharing one catalog with two RF3 groups and a repair spare"]
 fn thousand_live_owners_rotate_repair_and_remove() -> Result<()> {
@@ -101,13 +128,27 @@ fn thousand_live_owners_rotate_repair_and_remove() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "managed recovery with discovery-only participants"]
 async fn live_owners_rotate_repair_and_remove() -> Result<()> {
-    run(4, 0, false, 1, tokio::runtime::Handle::current()).await
+    run(
+        4,
+        Services::None,
+        false,
+        1,
+        tokio::runtime::Handle::current(),
+    )
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "targeted-only repair with live discovery retirement and rejoin"]
 async fn targeted_fallback_rejoins_after_managed_voter_loss() -> Result<()> {
-    run(4, 0, true, 1, tokio::runtime::Handle::current()).await
+    run(
+        4,
+        Services::None,
+        true,
+        1,
+        tokio::runtime::Handle::current(),
+    )
+    .await
 }
 
 #[test]
@@ -119,13 +160,27 @@ fn thousand_targeted_fallback_rejoins_after_managed_voter_loss() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "cross-partition TLS, voter rotation, repair and replacement"]
 async fn partitioned_owners_repair_across_three_partitions() -> Result<()> {
-    run(12, 0, false, 3, tokio::runtime::Handle::current()).await
+    run(
+        12,
+        Services::None,
+        false,
+        3,
+        tokio::runtime::Handle::current(),
+    )
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "suspend all partitions, repair two groups, rejoin local rosters"]
 async fn partitioned_owners_rejoin_after_managed_voter_loss() -> Result<()> {
-    run(12, 0, true, 3, tokio::runtime::Handle::current()).await
+    run(
+        12,
+        Services::None,
+        true,
+        3,
+        tokio::runtime::Handle::current(),
+    )
+    .await
 }
 
 #[test]
@@ -143,23 +198,141 @@ fn thousand_partitioned_owners_rejoin_after_managed_voter_loss() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "service-only owners share discovery with two real RF3 groups"]
 async fn service_only_owners_stay_out_of_repair_and_voting() -> Result<()> {
-    run(12, 24, false, 3, tokio::runtime::Handle::current()).await
+    run(
+        12,
+        Services::Mixed(24),
+        false,
+        3,
+        tokio::runtime::Handle::current(),
+    )
+    .await
 }
 
 #[test]
 #[ignore = "1,024 service-only owners and 16 managed registrations during voter loss"]
 fn service_only_fleet_repairs_across_seven_partitions() -> Result<()> {
-    pooled_trial(12, 1024, false, 7)
+    pooled_trial(12, Services::Mixed(1024), false, 7)
 }
+
+#[test]
+#[ignore = "register and withdraw 1,024 live services around a two-group repair"]
+fn listener_registered_services_repair_across_seven_partitions() -> Result<()> {
+    pooled_trial(12, Services::Registered(1024), false, 7)
+}
+
+#[test]
+#[ignore = "requires a private versioned loopback RustFS bucket"]
+fn rustfs_all_paths_thousand() -> Result<()> {
+    pooled_trial(
+        0,
+        Services::Full(service_fleet::benchmark::Meter::default()),
+        false,
+        7,
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires a private versioned loopback RustFS bucket"]
+async fn rustfs_carried_heartbeat_rechecks_original_version() -> Result<()> {
+    let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let store = rustfs::store("carried-heartbeat", false)?;
+    let bucket = Bucket::from_clients(
+        store.clone(),
+        store,
+        Arc::new(super::tests::NoListing),
+        StorageBackend::S3,
+        "discovery".into(),
+        "".into(),
+    )?;
+    let catalog = crate::raft::fleet_catalog::FleetCatalog::new(
+        &domain,
+        bucket,
+        ClusterId::new([1; 16])?,
+        IncarnationId::new([2; 16])?,
+        "proof/fleet/",
+    )?;
+    catalog.initialize(TIMEOUT).await?;
+    let proof = domain.run(catalog.test_carried_heartbeat()).await?;
+    domain.shutdown().await;
+    proof
+}
+
+#[test]
+#[ignore = "requires a private versioned loopback RustFS bucket"]
+fn rustfs_hybrid_smoke() -> Result<()> {
+    pooled_trial(0, Services::Hybrid(32), false, 3)
+}
+
+#[test]
+#[ignore = "996 services and four managed hosts, versioned loopback RustFS heartbeats"]
+fn rustfs_hybrid_thousand() -> Result<()> {
+    pooled_trial(0, Services::Hybrid(996), false, 7)
+}
+
+#[test]
+#[ignore = "same 1,000 owners and backend using individual heartbeats"]
+fn rustfs_individual_thousand() -> Result<()> {
+    pooled_trial(0, Services::Individual(996), false, 7)
+}
+
+#[test]
+#[ignore = "disable all service and managed listeners during RF3 repair with a versioned RustFS bucket"]
+fn rustfs_hybrid_suspended_smoke() -> Result<()> {
+    pooled_trial(0, Services::Hybrid(32), true, 3)
+}
+
+#[test]
+#[ignore = "disable all 1,000 listeners during RF3 repair with a versioned RustFS bucket"]
+fn rustfs_hybrid_suspended_thousand() -> Result<()> {
+    pooled_trial(0, Services::Hybrid(996), true, 7)
+}
+
+#[test]
+#[ignore = "1% live service churn with quorum writes and versioned RustFS"]
+fn rustfs_churn_thousand() -> Result<()> {
+    pooled_trial(0, Services::Churn, false, 7)
+}
+
+#[test]
+#[ignore = "1% service churn with all gossip suspended and versioned RustFS"]
+fn rustfs_churn_thousand_targeted() -> Result<()> {
+    pooled_trial(0, Services::Churn, true, 7)
+}
+
+macro_rules! load_case {
+    ($name:ident, $batch:literal, $shared:literal, $fallback:literal) => {
+        #[test]
+        #[ignore = "996 application endpoints and 100 callers on an isolated RustFS bucket"]
+        fn $name() -> Result<()> {
+            pooled_trial(
+                0,
+                Services::Load {
+                    batch: $batch,
+                    shared: $shared,
+                },
+                $fallback,
+                7,
+            )
+        }
+    };
+}
+load_case!(rustfs_load_individual_direct, false, false, false);
+load_case!(rustfs_load_individual_shared, false, true, false);
+load_case!(rustfs_load_batch_direct, true, false, false);
+load_case!(rustfs_load_batch_shared, true, true, false);
+load_case!(rustfs_load_individual_direct_targeted, false, false, true);
+load_case!(rustfs_load_individual_shared_targeted, false, true, true);
+load_case!(rustfs_load_batch_direct_targeted, true, false, true);
+load_case!(rustfs_load_batch_shared_targeted, true, true, true);
 
 /// Keep the same ten workers, but don't queue four hosts' lease renewals
 /// behind the other 996 machines' gossip. The actual managed owners still
 /// run with their storage hosts. Join the domain before dropping either pool.
 fn large_trial(fallback: bool, partitions: u16) -> Result<()> {
-    pooled_trial(996, 0, fallback, partitions)
+    pooled_trial(996, Services::None, fallback, partitions)
 }
 
-fn pooled_trial(count: u128, services: u128, fallback: bool, partitions: u16) -> Result<()> {
+fn pooled_trial(count: u128, services: Services, fallback: bool, partitions: u16) -> Result<()> {
     let remote = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(8)
         .enable_all()
@@ -179,7 +352,7 @@ fn pooled_trial(count: u128, services: u128, fallback: bool, partitions: u16) ->
 
 async fn run(
     count: u128,
-    services: u128,
+    services: Services,
     fallback: bool,
     partitions: u16,
     remote: tokio::runtime::Handle,
@@ -198,6 +371,22 @@ async fn run(
         Registry::new(|_, _| Box::pin(async { Ok(Output::Done) })).raft_class(counter_class()?)?,
     );
     let class = application.resolve_raft_class("Counter")?;
+    let mut store = fixture::fault::Store::default();
+    let mut fleet = None;
+    if let Services::Full(meter) = &services {
+        let (backing, history, buckets) = meter.open()?;
+        store = fixture::fault::Store::around(backing);
+        store.availability_store = Some(history);
+        fleet = Some(buckets);
+    } else if let Some((n, hybrid)) = services.versioned() {
+        // Keep the existing fault store for catalog metadata and RF3. Only
+        // availability I/O goes through the versioned HTTP S3 endpoint.
+        store.availability_store = Some(rustfs::store(
+            &format!("services-{n}-{hybrid}-{}-{fallback}", services.profile()),
+            false,
+        )?);
+        store.lose_batch_reply.store(hybrid, Ordering::Release);
+    }
     let mut first = Box::pin(Fixture::with_discovery_partitions(
         false,
         vec![
@@ -205,7 +394,7 @@ async fn run(
             (class, Durability::Quorum),
         ],
         application,
-        Arc::new(fixture::fault::Store::default()),
+        Arc::new(store),
         partitions.try_into()?,
     ))
     .await?;
@@ -218,6 +407,11 @@ async fn run(
             .get()
             == partitions
     );
+    if let Some(buckets) = fleet {
+        first.fleet_buckets = Some(buckets);
+        first.node_lease_ttl_ms = Some(10_000);
+        eprintln!("all-paths catalog initialized");
+    }
     first.discovery = Some(ca.clone());
     first.placement_domains = Some(
         (4u8..=7)
@@ -234,7 +428,7 @@ async fn boot(
     first: Fixture,
     ca: Arc<Issuer>,
     count: u128,
-    services: u128,
+    services: Services,
     fallback: bool,
     remote: tokio::runtime::Handle,
 ) -> Result<()> {
@@ -263,7 +457,7 @@ async fn boot(
             .await?;
         let listener = first
             .domain
-            .spawn_on(&remote, fixture::node::discovery_listener())?
+            .spawn_on(&remote, first.discovery_listener())?
             .await??;
         let addr = listener.local_addr()?;
         let key = rcgen::KeyPair::generate()?;
@@ -300,40 +494,16 @@ async fn boot(
             hints: Queue::default(),
         });
     }
-    let mut listeners = Vec::new();
-    let mut expected = Vec::new();
-    if services != 0 {
-        ensure!(!fallback);
-        let mut cut = first.catalog.read(TIMEOUT).await?;
-        for n in 20_001..=20_000 + services {
-            let socket = first
-                .domain
-                .spawn_on(&remote, async {
-                    tokio::net::TcpListener::bind("127.0.0.1:0").await
-                })?
-                .await??;
-            let tls = super::service_owner_tests::options(&ca, socket.local_addr()?)?;
-            let (reg, boot) =
-                super::service_owner_tests::publish(&first.catalog, &mut cut, n, &tls).await?;
-            let node = reg.reservation.spec.node;
-            expected.push(super::Peer {
-                service_only: true,
-                node,
-                boot,
-                process: reg.process,
-                epoch: cut.revision(),
-                generation: std::num::NonZeroU64::MIN,
-            });
-            listeners.push((
-                super::FleetDiscoveryListener::new(&first.catalog, node, boot, reg.process, tls)?,
-                socket,
-            ));
-        }
-        eprintln!(
-            "verified {} service-only publications outside the managed roster",
-            listeners.len()
-        );
-    }
+    ensure!(
+        !fallback
+            || matches!(
+                services,
+                Services::None | Services::Hybrid(_) | Services::Churn | Services::Load { .. }
+            )
+    );
+    let prepared = services
+        .prepare(&first, remote.clone(), &ca, &owners, fallback)
+        .await?;
     let domain = first.domain.clone();
     let mut cluster = Box::pin(ManagedCluster::start_with_applications(
         first,
@@ -345,6 +515,32 @@ async fn boot(
     ))
     .await?;
     let result = async {
+        if owners.is_empty() {
+            // Use a live service's original watch (including its timestamp)
+            // as the roster oracle. No extra standby or synthetic voter.
+            let prepared =
+                prepared.observe_load_hosts(cluster.hosts.iter().map(RaftCells::discovery_monitor));
+            let cluster = &mut cluster;
+            return domain
+                .run(prepared.with_services(
+                    Vec::new(),
+                    |monitors, mut expected, load| async move {
+                        let rx = monitors[0].loopback_updates().context("service watch")?;
+                        Box::pin(exercise(
+                            cluster,
+                            rx,
+                            monitors,
+                            &ca,
+                            fallback,
+                            None,
+                            (&mut expected, load),
+                        ))
+                        .await?;
+                        Ok(expected)
+                    },
+                ))
+                .await?;
+        }
         let catalog = &cluster.fixtures[0].catalog;
         let cut = catalog.read(TIMEOUT).await?;
         let auth = catalog
@@ -358,8 +554,6 @@ async fn boot(
         let fixture = &cluster.fixtures[0];
         let catalog = fixture.catalog.clone();
         let spec = fixture.spec.clone();
-        let pool = remote.clone();
-        let owner_domain = domain.clone();
         domain
             .run(with_owners(
                 &domain,
@@ -367,40 +561,20 @@ async fn boot(
                 owners,
                 keys,
                 trust,
-                |rx, mut monitors| async move {
-                    let (shutdown, stop) = watch::channel(false);
-                    let mut tasks = Vec::new();
-                    for (listener, socket) in listeners {
-                        let monitor = listener.monitor();
-                        let done = stop.clone();
-                        tasks.push(owner_domain.spawn_on(&pool, async move {
-                            listener.run_bound(socket, done).await
-                        })?);
-                        monitors.push(monitor);
-                        if services > 64 {
-                            crate::asyncrt::sleep(Duration::from_millis(25)).await;
-                        }
-                    }
-                    let outcome = async {
-                        let start = crate::asyncrt::mono_ms();
-                        while !monitors.iter().all(|m| m.loopback_trust().is_some()) {
-                            ensure!(
-                                crate::asyncrt::mono_ms() - start < 15_000,
-                                "owner startup deadline"
-                            );
-                            crate::asyncrt::sleep(Duration::from_millis(50)).await;
-                        }
+                |rx, monitors| {
+                    prepared.with_services(monitors, |monitors, mut expected, load| async move {
                         Box::pin(exercise(
-                            cluster, rx, monitors, &ca, fallback, challenge, &expected,
+                            cluster,
+                            rx,
+                            monitors,
+                            &ca,
+                            fallback,
+                            challenge,
+                            (&mut expected, load),
                         ))
-                        .await
-                    }
-                    .await;
-                    shutdown.send_replace(true);
-                    for task in futures_util::future::join_all(tasks).await {
-                        task??;
-                    }
-                    outcome
+                        .await?;
+                        Ok(expected)
+                    })
                 },
             ))
             .await??;
@@ -422,7 +596,7 @@ async fn exercise(
     ca: &Issuer,
     fallback: bool,
     challenge: Option<super::partition_tests::Challenge>,
-    services: &[super::Peer],
+    (services, load): (&mut [super::Peer], Option<Workload>),
 ) -> Result<()> {
     let second = Box::pin(activate_additional_group(cluster, "second-archive", 0, 3)).await?;
     let histories = [cluster.history, second];
@@ -433,6 +607,7 @@ async fn exercise(
     let f = &cluster.fixtures[index];
     let total = monitors.len() + cluster.hosts.len();
     let managed_total = total - services.len();
+    let mixed_fallback = fallback && !services.is_empty();
     let mut before = monitors.clone();
     before.extend(cluster.hosts.iter().map(RaftCells::discovery_monitor));
     converge(&rx, &before, total, 0, services)
@@ -468,16 +643,26 @@ async fn exercise(
     if fallback {
         for monitor in &monitors {
             let page = monitor.page(None, 1)?.context("observe-only owner")?;
+            ensure!(page.mode == RaftDiscoveryMode::ObserveOnly);
             ensure!(
-                page.mode == RaftDiscoveryMode::ObserveOnly
-                    && page.proposed_refreshes > 0
-                    && page.suppressed_refreshes == page.proposed_refreshes
+                page.proposed_refreshes > 0 && page.suppressed_refreshes == page.proposed_refreshes
             );
         }
         for host in &cluster.hosts {
             RaftCellsOperator::new(host)
                 .set_discovery_mode(RaftDiscoveryMode::ObserveOnly)
                 .await?;
+        }
+    }
+    // Only a managed peer can cause a managed refresh. A voter may be
+    // alone among storage hosts in a partition full of service listeners.
+    // Record every counter after the mode barrier, before the rotation.
+    let mut baseline_hints = Vec::new();
+    if mixed_fallback {
+        for monitor in &before {
+            let page = monitor.page(None, 1)?.context("before rotation")?;
+            ensure!(page.mode == RaftDiscoveryMode::ObserveOnly);
+            baseline_hints.push((page.proposed_refreshes, page.suppressed_refreshes));
         }
     }
     let handle = f
@@ -571,7 +756,8 @@ async fn exercise(
                     [7i64, 11][i].to_be_bytes().to_vec(),
                     options,
                 )
-                .await?;
+                .await
+                .with_context(|| format!("confirm S3 receipt for group {number}, cell {i}"))?;
             ensure!(
                 durable.result == previous.result
                     && durable.version == previous.version
@@ -582,9 +768,33 @@ async fn exercise(
     }
     if fallback {
         let observed = voter.discovery(None, 1)?.context("rotated owner")?;
-        ensure!(
-            observed.mode == RaftDiscoveryMode::ObserveOnly && observed.suppressed_refreshes > 0
-        );
+        ensure!(observed.mode == RaftDiscoveryMode::ObserveOnly);
+        let roster = rx.borrow().1.clone();
+        let managed_neighbor = roster.participants().any(|(id, _)| {
+            id.bytes() != original.node && roster.partition_of(id) == observed.partition
+        });
+        if !mixed_fallback || managed_neighbor {
+            ensure!(observed.suppressed_refreshes > 0);
+        } else {
+            ensure!(
+                observed.proposed_refreshes == 0,
+                "service triggered a storage refresh"
+            );
+        }
+        if mixed_fallback {
+            let mut suppressed = 0;
+            for (monitor, (proposed, blocked)) in before.iter().zip(baseline_hints) {
+                let page = monitor.page(None, 1)?.context("after rotation")?;
+                ensure!(page.mode == RaftDiscoveryMode::ObserveOnly);
+                let delta = page
+                    .proposed_refreshes
+                    .checked_sub(proposed)
+                    .context("reset proposals")?;
+                ensure!(page.suppressed_refreshes.checked_sub(blocked) == Some(delta));
+                suppressed += delta;
+            }
+            ensure!(suppressed > 0, "rotation produced no suppressed refreshes");
+        }
         tokio::time::timeout(
             TIMEOUT * 3,
             futures_util::future::try_join_all(
@@ -617,6 +827,28 @@ async fn exercise(
         ensure!(paused.mode == RaftDiscoveryMode::TargetedOnly && paused.generation == installed);
         drop(occupied);
         eprintln!("all {total} Foca listeners suspended before loss");
+    }
+    // Run exactly the same load after both RF3 groups are live and seeded,
+    // before the first process loss. The disabled arm must have released all
+    // listeners, including the four managed hosts.
+    let mut writes = None;
+    let mut repair = None;
+    if let Some(workload) = load {
+        ensure!(managed_total == 4 && services.len() == 996);
+        match workload {
+            Workload::Load(load) => Box::pin(load.run(&before, revision, fallback)).await?,
+            Workload::Full(load, meter) => {
+                ensure!(!fallback);
+                Box::pin(meter.run(&load, &before, revision, &observer, &seeds)).await?;
+                repair = Some(meter.begin("repair"));
+            }
+            Workload::Churn(churn) => {
+                ensure!(monitors.len() == services.len());
+                writes =
+                    Some(Box::pin(churn.run(&rx, &mut before, services, &observer, &seeds)).await?);
+                monitors.clone_from_slice(&before[..services.len()]);
+            }
+        }
     }
     // Lose a follower of the first group and the leader of the second.
     // Both histories must regain RF3 before the one boot can be removed.
@@ -762,8 +994,17 @@ async fn exercise(
         .await?;
     ensure!(inventory.histories() == 2);
     eprintln!("verified two repaired RF3 groups, four cell receipts and terminal removal");
+    if let Some(window) = repair {
+        window
+            .finish(serde_json::json!({"groups": 2, "receipts": 4}))
+            .await?;
+    }
+    if let Some(writes) = writes {
+        Box::pin(writes.replay(&observer, &seeds)).await?;
+    }
     monitors.extend(cluster.hosts.iter().map(RaftCells::discovery_monitor));
     let mut required_revision = receipt.applied_revision();
+    let mut baseline = Vec::new();
     if fallback {
         // The safety poll must still invalidate the removed boot on every
         // owner while all Foca transport, timers and hints are absent.
@@ -778,6 +1019,26 @@ async fn exercise(
             suspended(monitor, receipt.applied_revision())?;
             let page = monitor.page(None, 1)?.context("post-removal trust")?;
             ensure!(page.eligible_peers + page.remote_participants == total - 2);
+            baseline.push((monitor.missing_counts(), monitor.failures()));
+        }
+        if mixed_fallback {
+            // Keep transport down through all service heartbeat checks and
+            // withdrawals. The managed-only fixture separately resumes owners.
+            for host in &cluster.hosts {
+                ensure!(
+                    RaftCellsOperator::new(host)
+                        .observe_node(TIMEOUT)
+                        .await?
+                        .node
+                        .groups
+                        == 2
+                );
+            }
+            eprintln!(
+                "verified {} survivors with gossip suspended after both repairs",
+                monitors.len()
+            );
+            return Ok(());
         }
         // Stagger generation changes and require each new publisher to
         // have observed its predecessor before submitting the next CAS.
@@ -799,7 +1060,10 @@ async fn exercise(
                     }
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-                monitor.set_mode(RaftDiscoveryMode::Active).await
+                monitor
+                    .set_mode(RaftDiscoveryMode::Active)
+                    .await
+                    .with_context(|| format!("resume discovery owner {index}"))
             })
             .await
             .with_context(|| {
@@ -844,6 +1108,32 @@ async fn exercise(
     converge(&rx, &monitors, total - 1, required_revision, services)
         .await
         .context("after isolated removal")?;
+    if fallback {
+        ensure!(baseline.len() == monitors.len());
+        let (mut admitted, mut failed, mut deferred, mut outbound) = (0, 0, 0, 0);
+        for (monitor, ((requests, failures, skipped), prior)) in monitors.iter().zip(baseline) {
+            let (sent, errors, paused) = monitor.missing_counts();
+            let transport = monitor.failures();
+            let attempts = sent - requests;
+            let misses = errors - failures;
+            let failed_dials = (transport.outbound_errors - prior.outbound_errors)
+                + (transport.outbound_timeouts - prior.outbound_timeouts);
+            ensure!(misses <= attempts && misses <= failed_dials);
+            admitted += attempts;
+            failed += misses;
+            deferred += paused - skipped;
+            outbound += failed_dials;
+        }
+        eprintln!("resume only: {outbound} outbound failures, missing peers: {admitted} admitted, {failed} failed, {deferred} deferred");
+        if total == 1000 {
+            ensure!(
+                failed > 0 && deferred > 0,
+                "staged rejoin did not exercise retry pacing"
+            );
+        } else {
+            ensure!((admitted, failed, deferred) == (0, 0, 0));
+        }
+    }
     for host in &cluster.hosts {
         let op = RaftCellsOperator::new(host);
         let page = op.discovery(None, 1)?.context("survivor discovery")?;

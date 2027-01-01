@@ -350,6 +350,15 @@ impl RaftCellsOperator<'_> {
                         "initial group voter birth",
                     )));
                 }
+                // Keep discovery before submission. A missing endpoint cannot
+                // create local genesis, and the authorization below must still
+                // match after waiting for a cold directory to catch up.
+                let core = &owner.handle.core;
+                core.controller
+                    .await_managed_birth_views(&core.transport, &birth, host.revision(), deadline)
+                    .await
+                    .map_err(Refused)?;
+                owner.startup_live(&host, deadline).map_err(Refused)?;
                 let fresh = host
                     .group_authorization(
                         &history,

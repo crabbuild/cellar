@@ -88,6 +88,65 @@ pub(crate) async fn discovery(
     )
 }
 
+/// A local policy is not a journaled topology mutation. A retry can recover
+/// the original acknowledgement, but must never issue the command again.
+pub(crate) async fn discovery_mode(
+    State(console): State<Arc<Console>>,
+    Extension(principal): Extension<Principal>,
+    Path(fleet): Path<String>,
+    body: Result<Json<cellule::fleet::management::RaftFleetDiscoveryChange>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    principal.require(&fleet, Permission::FleetDiscovery)?;
+    let Ok(Json(request)) = body else {
+        return Ok(failure(RaftFleetFailure::invalid(
+            "invalid discovery change",
+        )));
+    };
+    if let Err(error) = request.validate() {
+        return Ok(failure(error));
+    }
+    let Ok(bytes) = serde_json::to_vec(&request) else {
+        return Ok(failure(RaftFleetFailure::invalid(
+            "invalid discovery change",
+        )));
+    };
+    let mut audit = match console.audit.begin(
+        &format!("raft-{}-{}", request.catalog_id, request.request_id),
+        &fleet,
+        &principal.id,
+        &format!(
+            "raft/discovery/{}/{:?}/revision/{} {}",
+            request.observer, request.mode, request.expected_revision, request.reason
+        ),
+        "raft_discovery_mode",
+        &hex_digest(&bytes),
+    ) {
+        Ok(Begin::Existing(previous)) => {
+            return Ok(match previous.status.as_str() {
+                "accepted" => (StatusCode::ACCEPTED, Json(request)).into_response(),
+                "not_submitted" => failure(RaftFleetFailure {
+                    code: RaftFleetFailureCode::Conflict,
+                    outcome: RaftFleetOutcome::NotSubmitted,
+                    message: "The original change was refused. Inspect the observer again.".into(),
+                }),
+                _ => failure(RaftFleetFailure {
+                    code: RaftFleetFailureCode::Unavailable,
+                    outcome: RaftFleetOutcome::Unknown,
+                    message: "The original request is unconfirmed. Inspect the observer again."
+                        .into(),
+                }),
+            });
+        }
+        Ok(value) => value,
+        Err(error) => return Ok(audit_failure(error)),
+    };
+    let result = match backend(&console, &fleet) {
+        Ok(control) => control.change_discovery_mode(&request, TIMEOUT).await,
+        Err(error) => Err(error),
+    };
+    finish(&console, &mut audit, result.map(|()| request))
+}
+
 /// Scrape one observer directly. Use scrape-target labels for fleet and zone.
 /// No identities, boot generations or error strings become series labels.
 pub(crate) async fn discovery_metrics(
@@ -193,6 +252,13 @@ pub(crate) async fn discovery_metrics(
     );
     metric("rejected_frames_total", "counter", page.rejected_frames);
     metric("dropped_frames_total", "counter", page.dropped_frames);
+    metric("feed_requests_total", "counter", page.feed_requests);
+    metric("feed_replies_total", "counter", page.feed_replies);
+    metric("renewal_samples_total", "counter", page.renewal_samples);
+    metric("missing_requests_total", "counter", page.missing_requests);
+    metric("missing_failures_total", "counter", page.missing_failures);
+    metric("missing_deferred_total", "counter", page.missing_deferred);
+    metric("backoff", "gauge", u64::from(page.backoff_reason.is_some()));
     Ok((
         [(
             axum::http::header::CONTENT_TYPE,
@@ -225,10 +291,11 @@ pub(crate) async fn status_metrics(
             .automation_hold
             .is_some_and(|h| h.reviewed_revision.is_none()),
     );
-    let text = format!(
+    let mut text = format!(
         "# TYPE cellule_raft_automation_held gauge\ncellule_raft_automation_held {held}\n\
          # TYPE cellule_raft_automation_review_pending gauge\ncellule_raft_automation_review_pending {pending}\n"
     );
+    append_controller_metrics(&mut text, status.controller.as_ref());
     Ok((
         [(
             axum::http::header::CONTENT_TYPE,
@@ -237,6 +304,53 @@ pub(crate) async fn status_metrics(
         text,
     )
         .into_response())
+}
+
+// Emit no synthetic zero ages or counts when there is no local sample. Keep
+// identities and operation IDs in the authorized status response only.
+fn append_controller_metrics(
+    text: &mut String,
+    controller: Option<&cellule::fleet::management::RaftFleetController>,
+) {
+    use std::fmt::Write as _;
+    let mut gauge = |key: &str, value: u64| {
+        let _ = writeln!(
+            text,
+            "# TYPE cellule_raft_controller_{key} gauge\ncellule_raft_controller_{key} {value}"
+        );
+    };
+    gauge("observed", u64::from(controller.is_some()));
+    let Some(view) = controller else {
+        return;
+    };
+    gauge("matches_control", u64::from(view.matches_control));
+    gauge(
+        "consecutive_round_failures",
+        u64::from(view.consecutive_round_failures),
+    );
+    for (name, count) in [
+        ("active_peers", view.active_peers),
+        ("healthy_peers", view.healthy),
+        ("suspect_peers", view.suspect),
+        ("unavailable_peers", view.unavailable),
+        ("unknown_peers", view.unknown),
+    ] {
+        gauge(name, count as u64);
+    }
+    if let Some(age) = view.round_age_ms {
+        gauge("round_age_ms", age);
+    }
+    if let Some(elapsed) = view.clean_elapsed_ms {
+        gauge("clean_elapsed_ms", elapsed);
+    }
+    if let Some(witness) = &view.witness {
+        gauge("witness_failures", u64::from(witness.failures));
+        gauge("witness_age_ms", witness.age_ms);
+    }
+    if let Some(repair) = &view.repair {
+        gauge("verified_histories", repair.verified_histories);
+        gauge("total_histories", repair.total_histories);
+    }
 }
 
 pub(crate) async fn status(

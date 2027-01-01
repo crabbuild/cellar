@@ -11,9 +11,38 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
 enum Step {
-    Install(RaftFocaOptions),
+    Install(Box<Prepared>),
     Wait,
     Done(u64),
+}
+
+pub(super) struct Prepared {
+    pub(super) options: RaftFocaOptions,
+    // Only a final step without local peers can retire roots without
+    // exchange evidence. Recheck that premise at every publication cut.
+    pub(super) requires_singleton: bool,
+}
+
+impl Prepared {
+    fn install(options: RaftFocaOptions) -> Step {
+        Step::Install(Box::new(Self {
+            options,
+            requires_singleton: false,
+        }))
+    }
+
+    pub(super) fn needs_exchange(&self, trust: &FleetTrustSnapshot, local: NodeId) -> bool {
+        self.requires_singleton && has_local_peer(trust, local)
+    }
+}
+
+// Count admitted boots, including a silent, suspended or denied peer. A
+// failure to observe a neighbor can never turn a partition into a singleton.
+fn has_local_peer(trust: &FleetTrustSnapshot, local: NodeId) -> bool {
+    let partition = trust.partition_of(local);
+    trust
+        .participants()
+        .any(|(id, _)| id != local && trust.partition_of(id) == partition)
 }
 
 impl Service {
@@ -45,7 +74,7 @@ impl Service {
                 target.bundle == ad.bundle && target.verified_by == ad.verified_by,
                 "trust change requires a catalog rollout"
             );
-            return Ok(Step::Install(request.options.clone()));
+            return Ok(Prepared::install(request.options.clone()));
         };
         let policy = trust
             .rollout
@@ -56,7 +85,9 @@ impl Service {
         if stage == TrustStage::Reissued && trust.revoked(ad.certificate) {
             // A revoked leaf cannot provide traffic evidence. Reissue under
             // the same dual bundle, then wait for fresh exchanges as usual.
-            return Ok(Step::Install(request.options.clone().with_overlap(change)?));
+            return Ok(Prepared::install(
+                request.options.clone().with_overlap(change)?,
+            ));
         }
         anyhow::ensure!(
             !trust.revoked(ad.certificate) || stage == TrustStage::Overlap,
@@ -71,6 +102,9 @@ impl Service {
         if stage == TrustStage::Final {
             return Ok(Step::Done(generation.get()));
         }
+        if policy.service_floor() < stage {
+            return Ok(Step::Wait);
+        }
         let mut count = 0;
         for (_, other) in trust.participants() {
             if policy.stage(other)? < stage {
@@ -78,10 +112,9 @@ impl Service {
             }
             count += 1;
         }
-        if stage == TrustStage::Reissued
-            && count > 1
-            && !self.monitor.exchanged(trust, asyncrt::mono_ms())
-        {
+        let requires_singleton =
+            stage == TrustStage::Reissued && !self.monitor.exchanged(trust, asyncrt::mono_ms());
+        if requires_singleton && has_local_peer(trust, self.local) {
             return Ok(Step::Wait);
         }
         // Spread attempts over the roster, including hosts which are silent.
@@ -95,7 +128,10 @@ impl Service {
             TrustStage::Reissued => request.options.clone(),
             TrustStage::Final => return Ok(Step::Done(generation.get())),
         };
-        Ok(Step::Install(next))
+        Ok(Step::Install(Box::new(Prepared {
+            options: next,
+            requires_singleton,
+        })))
     }
 
     async fn prepare_rotation(
@@ -130,13 +166,14 @@ impl Service {
                 Step::Wait => {
                     asyncrt::sleep(Duration::from_millis(100)).await;
                 }
-                Step::Install(options) => {
+                Step::Install(prepared) => {
                     if cut.disruption_held || asyncrt::mono_ms() < not_before {
                         trust.changed().await?;
                         continue;
                     }
                     // On the first step verify the issuer-supplied replacement
                     // before admitting even an overlap with the old identity.
+                    let options = &prepared.options;
                     asyncrt::timeout(Duration::from_secs(2), async {
                         if options.advertise.certificate != request.options.advertise.certificate {
                             request.options.preflight(name.to_owned()).await?;
@@ -145,7 +182,7 @@ impl Service {
                     })
                     .await
                     .map_err(|_| anyhow::anyhow!("discovery preflight timeout"))??;
-                    return Ok(Step::Install(options));
+                    return Ok(Step::Install(prepared));
                 }
                 done => return Ok(done),
             }
@@ -159,7 +196,7 @@ impl Service {
         trust: &watch::Receiver<Trust>,
         name: &str,
         not_before: u64,
-    ) -> RaftFocaOptions {
+    ) -> Prepared {
         while let Some(channel) = rx {
             if staged.is_none() {
                 *staged = channel.recv().await;
@@ -171,7 +208,7 @@ impl Service {
                 .prepare_rotation(request, trust.clone(), name, not_before)
                 .await
             {
-                Ok(Step::Install(options)) => return options,
+                Ok(Step::Install(prepared)) => return *prepared,
                 Ok(Step::Done(generation)) => Ok(generation),
                 Ok(Step::Wait) => continue,
                 Err(error) => Err(error),

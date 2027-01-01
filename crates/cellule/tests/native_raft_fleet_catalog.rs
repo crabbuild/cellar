@@ -2,6 +2,10 @@
 //! This qualifies the catalog adapter, not the future fleet operating envelope.
 #[path = "support/raft_catalog_fault.rs"]
 pub mod fault;
+#[path = "support/cell_group_rustfs.rs"]
+pub mod rustfs;
+#[path = "support/raft_service_registration.rs"]
+mod service_registration;
 
 use anyhow::{ensure, Result};
 use cellule::bucket::{Bucket, StorageBackend};
@@ -44,8 +48,12 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Result<Self> {
+        Self::with_store(fault::Store::default()).await
+    }
+
+    async fn with_store(source: fault::Store) -> Result<Self> {
         let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
-        let store = Arc::new(fault::Store::default());
+        let store = Arc::new(source);
         let bucket = Bucket::from_clients(
             store.clone(),
             store.clone(),

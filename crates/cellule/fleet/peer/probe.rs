@@ -60,6 +60,12 @@ impl PeerProbeSigner {
         self.key.sign(&payload).to_bytes()
     }
 
+    pub(crate) fn lease_proof(&self, challenge: &str, body: &[u8]) -> anyhow::Result<String> {
+        Ok(encode_hex(
+            &self.key.sign(&lease_payload(challenge, body)?).to_bytes(),
+        ))
+    }
+
     pub(crate) fn discovery_signature(&self, digest: [u8; 32]) -> [u8; 64] {
         let mut payload = b"cellule-foca-renewal-1\0".to_vec();
         payload.extend_from_slice(&digest);
@@ -211,6 +217,34 @@ fn verify(
 
 fn probe_payload(node: &str, advertise: &str, challenge: &str) -> String {
     format!("{PROBE_DOMAIN}\n{node}\n{advertise}\n{challenge}")
+}
+
+fn lease_payload(challenge: &str, body: &[u8]) -> anyhow::Result<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    let mut payload = b"cellule-peer-lease-1\0".to_vec();
+    payload.extend_from_slice(&decode_hex::<CHALLENGE_BYTES>(challenge)?);
+    payload.extend_from_slice(&Sha256::digest(body));
+    Ok(payload)
+}
+
+pub(crate) fn lease_challenge() -> String {
+    let mut challenge = [0; CHALLENGE_BYTES];
+    crate::asyncrt::rng("peer-lease-challenge").fill_bytes(&mut challenge);
+    encode_hex(&challenge)
+}
+
+pub(crate) fn verify_lease(
+    generation: &str,
+    challenge: &str,
+    body: &[u8],
+    proof: &str,
+) -> anyhow::Result<()> {
+    let key = VerifyingKey::from_bytes(&decode_hex(generation)?)?;
+    key.verify_strict(
+        &lease_payload(challenge, body)?,
+        &Signature::from_bytes(&decode_hex(proof)?),
+    )
+    .context("lease proof failed")
 }
 
 fn random_challenge() -> String {

@@ -6,14 +6,31 @@ mod automation_hold;
 mod revocation;
 mod trust_rollout;
 pub(crate) use trust_rollout::Stage as TrustStage;
+pub use trust_rollout::{FleetServiceRollout, Stage as FleetIssuerStage};
 mod boots;
 pub use archive_replay::{FleetGroupArchiveReplayOptions, FleetGroupArchiveVerifier};
 mod capacity;
 mod deadline;
 mod discovery_index;
 mod discovery_services;
+mod service_availability;
+mod service_batches;
+mod service_grants;
+mod service_names;
+mod service_observations;
+pub(crate) use service_observations::SERVICE_COLLECT_MS;
+mod service_reads;
+pub use service_availability::{
+    FleetHeartbeatPressure, FleetServiceAvailability, FleetServiceStatus,
+};
+pub use service_batches::{FleetHeartbeatChange, FleetHeartbeatRouting, FleetHeartbeatShard};
+pub(crate) use service_reads::Comparison;
+pub use service_reads::{FleetServiceReadMode, FleetServiceReadStatus};
+mod service_journal;
+mod service_lifecycle;
 pub(crate) use discovery_services::{Binding as ServiceBinding, ServicePartition};
 pub use discovery_services::{FleetServiceEndpoint, FleetServiceRegistration};
+pub use service_journal::FleetServiceJournal;
 mod disruption;
 mod docker_isolation;
 mod evacuation;
@@ -303,6 +320,9 @@ struct Inner {
     // index path and one journal path while preparing its immutable pages.
     // Contending callers receive backpressure rather than an unbounded queue.
     turn: Mutex<()>,
+    service_batches: Option<Arc<service_batches::Writer>>,
+    heartbeat_io: Arc<service_batches::HeartbeatIo>,
+    service_reads: Arc<parking_lot::Mutex<FleetServiceReadStatus>>,
     node_claims: parking_lot::Mutex<Option<nodes::NodeClaims>>,
 }
 
@@ -364,12 +384,25 @@ pub struct FleetCommit {
 }
 
 impl FleetCatalog {
+    /// Object-store adapter traffic for this catalog and its owned clients.
+    /// Includes failed and cancelled attempts, excluding SDK-internal retries.
+    pub fn object_traffic(&self) -> crate::bucket::CatalogTraffic {
+        self.inner.bucket.traffic()
+    }
+
     // A registered worker shares installed addressing and backend authority,
     // with its own bounded request turn under the owning node's domain.
     pub(crate) fn owned_client(&self, domain: DomainToken) -> Self {
         Self {
             inner: Arc::new(Inner {
                 bucket: self.inner.bucket.clone(),
+                heartbeat_io: self.inner.heartbeat_io.clone(),
+                service_reads: self.inner.service_reads.clone(),
+                service_batches: self
+                    .inner
+                    .service_batches
+                    .clone()
+                    .filter(|_| domain.same_owner(&self.inner.domain)),
                 domain,
                 prefix: self.inner.prefix.clone(),
                 cluster: self.inner.cluster,
@@ -398,13 +431,17 @@ impl FleetCatalog {
         if prefix.len() > 1024 {
             return Err(FleetCatalogError::Limit);
         }
+        let domain = domain
+            .services()
+            .domain_token()
+            .ok_or(FleetCatalogError::Closed)?;
         Ok(Self {
             inner: Arc::new(Inner {
-                bucket,
-                domain: domain
-                    .services()
-                    .domain_token()
-                    .ok_or(FleetCatalogError::Closed)?,
+                bucket: bucket.metered(domain.clone()),
+                heartbeat_io: Default::default(),
+                service_reads: Default::default(),
+                service_batches: None,
+                domain,
                 prefix: format!("{prefix}raft/{}/fleet/", hex::encode(cluster.bytes())),
                 cluster: cluster.bytes(),
                 incarnation: incarnation.bytes(),
@@ -685,11 +722,11 @@ impl FleetCatalog {
             .await?;
         let mut next = snapshot.head.clone();
         next.automation_hold = hold;
+        next.trust_rollout = Box::pin(self.check_rollout(snapshot, mutation, movement)).await?;
         Box::pin(self.apply_service_change(snapshot, &mut next, mutation, movement)).await?;
         Box::pin(self.apply_reservations(snapshot, &mut next, mutation, movement)).await?;
         next.discovery_denials =
             Box::pin(self.check_revocation(snapshot, mutation, movement)).await?;
-        next.trust_rollout = Box::pin(self.check_rollout(snapshot, mutation, movement)).await?;
         Box::pin(self.reserve_discovery_leaves(&mut next, mutation, movement)).await?;
         // Denied disruption requests must not reserve immutable IDs. The
         // journal replay check above still resolves already entered work.
@@ -741,6 +778,8 @@ impl FleetCatalog {
         let (tables, journal) = futures_util::future::join(tables, journal).await;
         tables?;
         next.journal = journal?;
+        Box::pin(self.prepare_service_grants(&snapshot.head, &mut next, mutation, movement))
+            .await?;
         next.stamp_control(&snapshot.head, movement);
         let bytes = encode(HEAD_KIND, &next, ROOT_LIMIT)?;
         check()?;
@@ -868,14 +907,16 @@ impl Inner {
             || head.control_revision == 0
             || head.control_revision > head.revision
             || head.services == Some([0; 32])
+            || head.service_grants == Some([0; 16])
+            || head.service_names == Some([0; 32])
+            || (head.services.is_none() && head.service_names.is_some())
             || head.services.is_some() != (head.service_count != 0)
             || u64::from(head.service_count) > head.reservation_count
-            || head.services.is_some()
-                && (head.discovery_pins.is_none()
-                    || head
-                        .trust_rollout
-                        .as_ref()
-                        .is_some_and(|r| r.floor != TrustStage::Final))
+            || head.services.is_some() && head.discovery_pins.is_none()
+            || head
+                .trust_rollout
+                .as_ref()
+                .is_some_and(|r| r.validate_services(head.service_count).is_err())
             || head.reservations == Some([0; 32])
             || head.reservations.is_some() != (head.reservation_count > 0)
             || head.reservation_count >= head.revision

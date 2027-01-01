@@ -9,6 +9,10 @@ pub use automatic_partition::{
     RaftFleetAutomaticPartitionOptions, RaftFleetPartitionPlacementPolicy,
 };
 mod connection;
+mod controller;
+pub use controller::{RaftFleetController, RaftFleetRepair, RaftFleetWitness};
+mod discovery;
+pub use discovery::RaftFleetDiscoveryChange;
 mod failure;
 mod first_group;
 mod hibernation;
@@ -302,6 +306,7 @@ impl RaftFleetControl {
         Ok(RaftFleetStatus {
             catalog_id: self.catalog_id.clone(),
             observed_revision: root.revision(),
+            controller: self.local_controller(&root),
             automation_hold: root.automation_hold().map(|h| RaftFleetAutomationHold {
                 hold_id: hex::encode(h.id),
                 raised_revision: h.raised_revision,

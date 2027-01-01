@@ -121,6 +121,7 @@ fn reject_unknown_indirect_targets_stale_members_and_truncated_packets() {
         (Message::Broadcast, true),
         (Message::TurnUndead, false),
     ] {
+        let terminal = message == Message::TurnUndead;
         let mut bytes = Vec::new();
         wire.encode_header(
             &Header {
@@ -131,6 +132,7 @@ fn reject_unknown_indirect_targets_stale_members_and_truncated_packets() {
         )
         .unwrap();
         assert_eq!(codec::is_dissemination(&bytes), optional);
+        assert_eq!(codec::is_turn_undead(&bytes), terminal);
     }
     for len in 0..packet.len() {
         assert!(wire.decode_header(&packet[..len]).is_err());
@@ -497,8 +499,9 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
                     )
                     .await,
                 Err(crate::raft::fleet_catalog::FleetCatalogError::Refused(reason))
-                    if reason.contains("storage instance")
+                    if reason.contains("Another node already has") && reason.contains("storage instance")
             ));
+            assert_eq!(other.read(timeout).await?.revision(), cut.revision());
         }
         auth = Some(
             host.bind_boot(
@@ -535,6 +538,26 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
         );
         assert_eq!(patched.discovery_for(&auth), trust.discovery_for(&auth));
         assert!(patched.discovery_changes_since(&trust).is_none());
+        // A second participant arriving between TLS preflight and the
+        // publication CAS invalidates a peerless root retirement. No
+        // observation from the new owner is required to enforce the gate.
+        let owner = &owners[0];
+        let retirement = rollout::Prepared {
+            options: owner.options.clone(),
+            requires_singleton: true,
+        };
+        assert!(!retirement.needs_exchange(&before, owner.local));
+        assert!(retirement.needs_exchange(&patched, owner.local));
+        let (tx, mut rx) = watch::channel((10, before.clone()));
+        assert!(service::current_exchange(&rx, &before, 10, 5009)?);
+        assert!(!service::current_exchange(&rx, &before, 10, 5010)?);
+        assert!(!service::current_exchange(&rx, &before, 10, 9)?);
+        tx.send_replace((11, patched.clone()));
+        assert!(!service::current_exchange(&rx, &before, 10, 12)?);
+        rx.borrow_and_update();
+        assert!(service::current_exchange(&rx, &patched, 11, 12)?);
+        drop(tx);
+        assert!(service::current_exchange(&rx, &patched, 11, 12).is_err());
     }
     assert_eq!(trust.nodes().len(), 1000);
     assert!(trust.node(peer(1).node).is_some() && trust.node(peer(1000).node).is_some());
@@ -583,12 +606,28 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
             vec![cert.der().clone()],
             PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
         );
+        let next_key = KeyPair::generate()?;
+        let next_leaf =
+            CertificateParams::new(vec!["localhost".into()])?.signed_by(&next_key, &ca)?;
+        let slow = handle.rotate_with_slow_receipts(
+            vec![ca.der().clone()],
+            vec![next_leaf.der().clone()],
+            PrivatePkcs8KeyDer::from(next_key.serialize_der()).into(),
+        );
         let result = domain
-            .run(run_loopback(&domain, owners, keys, rotate, trust))
+            .run(run_loopback(&domain, owners, keys, rotate, slow, trust))
             .await?;
         domain.shutdown().await;
         return result;
     }
+    // Size the failure detector for a staged launch. Reservations must
+    // neither add a dial target nor provide an indirect probe relay.
+    let mut pending = catalog.read(timeout).await?;
+    for n in 40_000..40_065 {
+        service_owner_tests::reserve(&catalog, &mut pending, n).await?;
+    }
+    let trust = auth.trust_snapshot(timeout).await?;
+    assert!(service::large_at_start(false, &trust));
     let signer = keys.pop().unwrap();
     let b = owners.pop().unwrap();
     let a = owners.pop().unwrap();
@@ -613,15 +652,26 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
         .await
         .is_err());
     assert_eq!(catalog.read(timeout).await?.revision(), trust.revision());
+    let before_renewal = catalog.object_traffic();
     let revision = reader
         .advance_discovery(&trust, ad, &signer, || false, timeout)
         .await?;
     assert_eq!(revision, trust.revision() + 1);
+    let committed = catalog.object_traffic();
+    assert!(
+        committed.activity.discovery_renewal.puts > before_renewal.activity.discovery_renewal.puts
+    );
     assert_eq!(
         reader
             .advance_discovery(&trust, ad, &signer, || false, timeout)
             .await?,
         revision
+    );
+    let replayed = catalog.object_traffic();
+    assert!(replayed.activity.discovery_renewal.gets > committed.activity.discovery_renewal.gets);
+    assert_eq!(
+        replayed.activity.discovery_renewal.puts,
+        committed.activity.discovery_renewal.puts
     );
     // A different proposal against the same stale cut cannot use
     // the receipt of the committed renewal, even for the same owner.
@@ -713,6 +763,7 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
     let (tx, rx) = watch::channel((0, trust.clone()));
     let (remote, updates) = watch::channel((0, trust.clone()));
     let monitor = b.monitor.clone();
+    a.monitor.lose_next_loopback_ack();
     let clock = domain.services().domain_token().unwrap();
     monitor.attach(b.local, clock.clone(), updates.clone());
     // A controller cannot lend its clock to an observer to make an invalid
@@ -745,14 +796,120 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
     assert!(probe.propose_refresh());
     let page = probe.page(None, 1)?.unwrap();
     assert_eq!((page.proposed_refreshes, page.suppressed_refreshes), (2, 1));
+    probe.feed_request(observation::Feed::Ordinary);
+    probe.feed_request(observation::Feed::Supplemental);
+    probe.accepted_reply(&foca::Message::Feed);
+    assert_eq!(probe.loopback_probe_replies(), 0);
+    probe.phase("active");
+    let at = clock.mono_ms()?;
+    probe.accepted(target, at);
+    assert!(!probe.exchanged(&trust, at));
+    probe.sent(target, at);
+    assert!(probe.exchanged(&trust, at + 30_000));
+    assert!(!probe.exchanged(&trust, at + 30_001));
+    probe.backoff(Some("dial_timeout"));
+    let page = probe.page(None, 1)?.unwrap();
+    assert_eq!(page.backoff_reason.as_deref(), Some("dial_timeout"));
+    assert_eq!(page.renewal_samples, 1);
+    assert_eq!((page.feed_requests, page.feed_replies), (2, 1));
+    assert_eq!(
+        (
+            page.missing_requests,
+            page.missing_failures,
+            page.missing_deferred
+        ),
+        (0, 0, 0)
+    );
+    assert!(page.recommendation().contains("sampling is paused"));
+    probe.backoff(Some("slow_transfer"));
+    let mut slow = probe.page(None, 1)?.unwrap();
+    assert!(slow.recommendation().contains("reply latency"));
+    slow.fresh = false;
+    assert!(slow.recommendation().contains("Restore catalog access"));
+    probe.phase("renewing");
+    let page = probe.page(None, 1)?.unwrap();
+    assert_eq!(page.backoff_reason, None);
+    assert_eq!((page.feed_requests, page.feed_replies), (2, 1));
+    probe.feed_request(observation::Feed::Missing);
+    probe.failed(observation::Direction::OutboundMissing, false);
+    probe.missing_deferred();
+    let page = probe.page(None, 1)?.unwrap();
+    assert_eq!(
+        (
+            page.missing_requests,
+            page.missing_failures,
+            page.missing_deferred
+        ),
+        (1, 1, 1)
+    );
+    assert_eq!((page.feed_requests, page.renewal_samples), (3, 1));
+    assert_eq!(
+        (
+            page.failed_connections,
+            page.connection_failures.outbound_errors
+        ),
+        (1, 1)
+    );
     assert!(probe
         .set_mode(RaftDiscoveryMode::TargetedOnly)
         .await
         .is_err());
+    // A queued command is checked against the observer again, even when
+    // local policy has cycled back without changing the catalog generation.
+    assert!(probe.page(None, 1)?.unwrap().mode_basis.is_none());
+    let channel = probe.control(false);
+    probe.phase("active");
+    let basis = probe.page(None, 1)?.unwrap().mode_basis.unwrap();
+    assert!(probe.accepts_mode(RaftDiscoveryMode::ObserveOnly, &basis));
+    probe.policy(RaftDiscoveryMode::ObserveOnly);
+    probe.policy(RaftDiscoveryMode::Active);
+    assert!(!probe.accepts_mode(RaftDiscoveryMode::TargetedOnly, &basis));
+    // A disruption gates a new signed generation, not the scheduling
+    // policy of an existing listener or the ability to retire it.
+    sample.send_replace((clock.mono_ms()?, disrupted));
+    let live = probe.page(None, 1)?.unwrap().mode_basis.unwrap();
+    assert!(probe.accepts_mode(RaftDiscoveryMode::ObserveOnly, &live));
+    assert!(probe.accepts_mode(RaftDiscoveryMode::TargetedOnly, &live));
+    probe.policy(RaftDiscoveryMode::TargetedOnly);
+    probe.phase("suspended");
+    let held = probe.page(None, 1)?.unwrap();
+    assert!(held.disruption_held && held.recommendation().contains("disruption slot"));
+    let paused = held.mode_basis.unwrap();
+    assert!(!probe.accepts_mode(RaftDiscoveryMode::Active, &paused));
+    assert!(!probe.accepts_mode(RaftDiscoveryMode::ObserveOnly, &paused));
+    assert!(probe.accepts_mode(RaftDiscoveryMode::TargetedOnly, &paused));
+    sample.send_replace((clock.mono_ms()?, trust.clone()));
+    let current = probe.page(None, 1)?.unwrap().mode_basis.unwrap();
+    assert!(probe.accepts_mode(RaftDiscoveryMode::Active, &current));
+    probe.policy(RaftDiscoveryMode::Active);
+    probe.phase("active");
+    let current = probe.page(None, 1)?.unwrap().mode_basis.unwrap();
+    drop(sample);
+    assert!(!probe.page(None, 1)?.unwrap().fresh);
+    assert!(!probe.accepts_mode(RaftDiscoveryMode::Active, &current));
+    assert!(probe.accepts_mode(RaftDiscoveryMode::TargetedOnly, &current));
+    drop(channel);
+    assert!(!probe.accepts_mode(RaftDiscoveryMode::TargetedOnly, &current));
     let (shutdown, stop) = watch::channel(false);
     let poll = reader.independent();
     domain
         .run(async {
+            // Measure one unchanged safety poll before starting either owner.
+            // Count all adapter attempts, even if a future change were to label
+            // a probe-triggered read as managed trust traffic.
+            let attempts = || {
+                let t = catalog.object_traffic();
+                [t.authority, t.individual, t.batches]
+                    .iter()
+                    .map(|c| c.gets + c.heads + c.lists + c.puts)
+                    .sum::<u64>()
+            };
+            let before = attempts();
+            let mut cut = poll.refresh(Some(&trust), timeout).await?;
+            assert_eq!(cut.revision(), revision);
+            let baseline = attempts();
+            let per_poll = baseline - before;
+            assert!(per_poll > 0, "unmetered safety poll");
             let start = crate::asyncrt::mono_ms();
             tx.send_modify(|v| v.0 = start);
             remote.send_modify(|v| v.0 = start);
@@ -763,9 +920,30 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
                     {
                         crate::asyncrt::sleep(Duration::from_millis(20)).await;
                     }
+                    // Both directions must complete a matched TLS Ping/Ack.
+                    // Feed replies and membership hints cannot satisfy this.
+                    let mut polls = 0;
+                    let start = loop {
+                        let now = crate::asyncrt::mono_ms();
+                        cut = poll.refresh(Some(&cut), timeout).await?;
+                        assert_eq!(cut.revision(), revision);
+                        polls += 1;
+                        tx.send_replace((now, cut.clone()));
+                        remote.send_replace((now, cut.clone()));
+                        let replies = [a.monitor.loopback_probe_replies(), monitor.loopback_probe_replies()];
+                        // Losing A's first authenticated Ack must activate the
+                        // direct receipt even before 65 peers have published.
+                        let refutations = a.monitor.loopback_suspicion_replies().unwrap_or(0);
+                        if replies.iter().all(|n| *n > 0) && refutations > 0 {
+                            let observed = attempts() - baseline;
+                            assert_eq!(observed, polls * per_poll, "unexpected store traffic during gossip");
+                            eprintln!("verified direct probe replies {replies:?}, {refutations} suspicion replies, {polls} independent polls, {observed} store attempts");
+                            break now;
+                        }
+                        crate::asyncrt::sleep(Duration::from_millis(200)).await;
+                    };
                     // Withhold only B's independent safety poll. A keeps
                     // routing. No successor may be installed on stale trust.
-                    let mut cut = trust;
                     loop {
                         let now = crate::asyncrt::mono_ms();
                         cut = poll.refresh(Some(&cut), timeout).await?;
@@ -795,7 +973,7 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
                 result
             };
             let (first, second, observed) = futures_util::join!(
-                a.run(rx, stop.clone()),
+                a.run(rx, stop.clone(), 0, None),
                 b.supervise(reader, updates, stop, |_| Ok(())),
                 check
             );
@@ -980,6 +1158,69 @@ fn partition_rejoin_limits_silent_dials_and_preserves_direct_attempts() {
 }
 
 #[test]
+fn missing_peer_retries_bound_failed_rounds_without_starving_healing() {
+    use seeds::{MissingRetry, Round};
+    let mut rng = StdRng::seed_from_u64(84);
+    let mut retry = MissingRetry::default();
+    // After a real miss, defer while previously silent listeners return.
+    // Stale progress and repeated up/down notifications cannot buy time.
+    retry.failed(0, 500, &mut rng);
+    retry.joined(14_000, 502);
+    assert_eq!(retry.round(15_000, 1000, 502), Round::Missing);
+    retry.joined(15_000, 503);
+    assert_eq!(retry.round(15_001, 1000, 503), Round::Defer);
+    assert_eq!(retry.round(15_001, 1000, 502), Round::Missing);
+    assert_eq!(retry.round(15_001, 1000, 990), Round::Missing);
+    retry.joined(19_999, 503);
+    assert_eq!(retry.round(20_000, 1000, 503), Round::Missing);
+    retry.joined(44_999, 504);
+    assert_eq!(retry.round(45_000, 1000, 504), Round::Missing);
+    retry.failed(45_000, 504, &mut rng);
+    for n in 1..60 {
+        retry.joined(45_000 + n * 1000, 504 + n as usize);
+    }
+    assert_eq!(retry.round(105_000, 1000, 563), Round::Missing);
+    retry.reset();
+    for (total, active) in [(64, 2), (1000, 0), (1000, 999)] {
+        assert_eq!(retry.round(0, 1000, 700), Round::Missing);
+        retry.failed(1, 700, &mut rng);
+        // A changed missing population must not let everyone try again.
+        assert_eq!(retry.round(12_000, 999, 700), Round::Defer);
+        assert_eq!(retry.round(15_001, 999, 700), Round::Missing);
+        retry.failed(15_002, 700, &mut rng);
+        assert_eq!(retry.round(39_001, 999, 997), Round::Defer);
+        assert_eq!(retry.round(45_002, 999, 997), Round::Missing);
+        retry.failed(45_003, 997, &mut rng);
+        assert_eq!(retry.round(45_004, total, active), Round::Ordinary);
+    }
+    for total in [65, 143, 1000] {
+        let mut turn = 0;
+        let mut retry = MissingRetry::default();
+        let mut attempts = Vec::new();
+        let mut samples = 0;
+        for now in (0..180_000).step_by(2500) {
+            if service::sample_connected(total, total / 2, &mut turn) {
+                samples += 1;
+                continue;
+            }
+            if retry.round(now, total, total / 2) == Round::Missing {
+                attempts.push(now);
+                retry.failed(now, total / 2, &mut rng);
+            }
+        }
+        assert_eq!(samples, 54);
+        assert_eq!(
+            attempts,
+            [7500, 27_500, 57_500, 87_500, 117_500, 147_500, 177_500]
+        );
+        retry.reset();
+        assert_eq!(retry.round(180_000, total, total / 2), Round::Missing);
+        retry.failed(180_000, total / 2, &mut rng);
+        assert_eq!(retry.round(195_000, total, total / 2), Round::Missing);
+    }
+}
+
+#[test]
 fn retained_generations_trigger_bounded_owner_replacement() {
     service::check_membership_budget(1024, 1024).unwrap();
     service::check_membership_budget(128, 1920).unwrap();
@@ -993,27 +1234,28 @@ fn retained_generations_trigger_bounded_owner_replacement() {
 
 #[test]
 fn renewal_samples_are_spread_bounded_and_stop_at_convergence() {
+    let pressure = service::Pressure::default();
     let mut entries = roster(1000);
     let mut own = peer(522);
     let mut rng = StdRng::seed_from_u64(42);
     let mut cold = service::Rejoin::new(own, 0, 0);
     assert!(cold
-        .poll(1, own, &entries, 100, &mut rng, |_| true)
+        .poll(1, &pressure, &entries, 100, &mut rng, |_| true)
         .is_none());
     own.generation = NonZeroU64::new(2).unwrap();
     entries.insert(own.node, own);
     let mut small = service::Rejoin::new(own, 0, 0);
     assert!(small
-        .poll(1, own, &roster(64), 10, &mut rng, |_| true)
+        .poll(1, &pressure, &roster(64), 10, &mut rng, |_| true)
         .is_none());
     let mut rejoin = service::Rejoin::new(own, 0, 980);
     assert!(rejoin
-        .poll(0, own, &entries, 0, &mut rng, |_| true)
+        .poll(0, &pressure, &entries, 0, &mut rng, |_| true)
         .is_none());
     let mut seen = std::collections::BTreeSet::new();
     let mut previous = 0;
     for now in 1..=61_000 {
-        if let Some(target) = rejoin.poll(now, own, &entries, 998, &mut rng, |_| true) {
+        if let Some(target) = rejoin.poll(now, &pressure, &entries, 998, &mut rng, |_| true) {
             assert!(now < 60_000 && (400..=650).contains(&(now - previous)));
             assert_ne!(target.node, own.node);
             assert!(seen.insert(target.node));
@@ -1026,26 +1268,66 @@ fn renewal_samples_are_spread_bounded_and_stop_at_convergence() {
     let mut partial = service::Rejoin::new(own, 0, 521);
     let connected = |candidate: &Peer| *candidate == peer(524);
     assert!(partial
-        .poll(0, own, &entries, 1, &mut rng, connected)
+        .poll(0, &pressure, &entries, 1, &mut rng, connected)
         .is_none());
     assert!(partial
-        .poll(399, own, &entries, 1, &mut rng, connected)
+        .poll(399, &pressure, &entries, 1, &mut rng, connected)
         .is_none());
     assert_eq!(
-        partial.poll(650, own, &entries, 1, &mut rng, connected),
+        partial.poll(650, &pressure, &entries, 1, &mut rng, connected),
         Some(peer(524))
     );
     let mut finished = service::Rejoin::new(own, 0, 521);
     assert_eq!(
-        finished.poll(0, own, &entries, 1, &mut rng, |_| true),
+        finished.poll(0, &pressure, &entries, 1, &mut rng, |_| true),
         Some(peer(523))
     );
     assert!(finished
-        .poll(1, own, &entries, 999, &mut rng, |_| true)
+        .poll(1, &pressure, &entries, 999, &mut rng, |_| true)
         .is_none());
     assert!(finished
-        .poll(1000, own, &entries, 998, &mut rng, |_| true)
+        .poll(1000, &pressure, &entries, 998, &mut rng, |_| true)
         .is_none());
+}
+
+#[test]
+fn slow_successes_pace_rejoin_without_overriding_local_overload() {
+    let mut entries = roster(1000);
+    let mut own = peer(522);
+    own.generation = NonZeroU64::new(2).unwrap();
+    entries.insert(own.node, own);
+    let mut rng = StdRng::seed_from_u64(17);
+    let mut pressure = service::Pressure::default();
+    let mut rejoin = service::Rejoin::new(own, 0, 521);
+    let mut sampled = std::collections::BTreeSet::new();
+    let mut previous = None;
+    assert_eq!(pressure.catch_up_interval(0, 64), 2500);
+    // A delayed timer first stops sampling. A successful but slow probe
+    // every three seconds must neither clear that pause nor renew it.
+    for now in 250..=61_000 {
+        if now % 3000 == 250 {
+            pressure.slow_transfer(now - 250, now);
+        }
+        assert!(pressure.shedding(now, now, (now == 250).then_some(125)));
+        let target = rejoin.poll(now, &pressure, &entries, 900, &mut rng, |_| true);
+        if now < 5250 {
+            assert_eq!(pressure.reason(), Some("timer_lag"));
+            assert_eq!(pressure.catch_up_interval(now, 64), 10_000);
+            assert!(target.is_none());
+            continue;
+        }
+        assert_eq!(pressure.reason(), Some("slow_transfer"));
+        assert_eq!(pressure.catch_up_interval(now, 64), 5000);
+        assert_eq!(pressure.catch_up_interval(now, 1), 30_000);
+        if let Some(peer) = target {
+            assert!(now < 60_000);
+            if let Some(last) = previous.replace(now) {
+                assert!((750..=1000).contains(&(now - last)));
+            }
+            assert!(sampled.insert(peer.node));
+        }
+    }
+    assert!((55..=73).contains(&sampled.len()));
 }
 
 #[test]
@@ -1210,6 +1492,22 @@ async fn thousand_boot_catalog_rollout_verifies_all_generations() -> anyhow::Res
         (2, TrustStage::Reissued),
         (3, TrustStage::Final),
     ] {
+        let sample = seeds::ResumeSeeds::capture(
+            &trust,
+            peer(1).node,
+            &mut StdRng::seed_from_u64(step as u64),
+        )?;
+        let before = sample.sampled().to_vec();
+        assert_eq!(before.len(), 24);
+        assert!(before.iter().all(|p| p.node != peer(1).node));
+        assert_eq!(
+            before
+                .iter()
+                .map(|p| p.node)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            24
+        );
         for (i, (boot, signer, ads)) in hosts.iter().enumerate() {
             if i == 999 && step < 3 {
                 let (first, key, identities) = &hosts[0];
@@ -1238,9 +1536,27 @@ async fn thousand_boot_catalog_rollout_verifies_all_generations() -> anyhow::Res
         let cold = hosts[999].0.trust_snapshot(timeout).await?;
         cold.check_successor(&trust)?;
         assert_eq!(cold.participants().count(), 1000);
+        let mut current = Roster::new();
         for (host, _, ads) in &hosts {
             assert_eq!(cold.discovery_for(host).unwrap().1, ads[step]);
+            let next = Peer::from_host(host, cold.discovery_for(host).unwrap().0)?;
+            current.insert(next.node, next);
         }
+        // A rotation during suspension is only a hint. Skip an unchanged
+        // identity, a withdrawn peer and every kind of different binding.
+        current.insert(before[0].node, before[0]);
+        current.remove(&before[1].node);
+        current.get_mut(&before[2].node).unwrap().boot = before[1].boot;
+        current.get_mut(&before[3].node).unwrap().process = before[1].process;
+        current.get_mut(&before[4].node).unwrap().epoch += 1;
+        current.get_mut(&before[5].node).unwrap().service_only = true;
+        assert_eq!(
+            sample.targets(&current),
+            before[6..9]
+                .iter()
+                .map(|p| current[&p.node])
+                .collect::<Vec<_>>()
+        );
     }
     let (owner, signer, ads) = &hosts[0];
     // A leaf is still reserved when its old owner has rotated away from
@@ -1362,6 +1678,7 @@ async fn run_loopback(
     owners: Vec<Service>,
     keys: Vec<crate::peer_probe::PeerProbeSigner>,
     rotate: impl std::future::Future<Output = anyhow::Result<u64>>,
+    slow: impl std::future::Future<Output = anyhow::Result<u64>>,
     trust: crate::raft::fleet_catalog::FleetTrustSnapshot,
 ) -> anyhow::Result<()> {
     with_owners(
@@ -1375,7 +1692,20 @@ async fn run_loopback(
                 .await
                 .map_err(|_| anyhow::anyhow!("live rotation deadline"))??;
             anyhow::ensure!(generation > 1, "missing signed successor");
-            converge(&rx, &observers, 1000, 0, &[]).await
+            converge(&rx, &observers, 1000, 0, &[]).await?;
+            // Once the other 999 owners are stable, delay every outbound
+            // receipt on the replacement. Each probe refreshes slow backoff.
+            let before = observers[0].page(None, 1)?.unwrap();
+            let installed = crate::asyncrt::timeout(Duration::from_secs(30), slow)
+                .await
+                .map_err(|_| anyhow::anyhow!("slow rotation deadline"))??;
+            anyhow::ensure!(installed > before.generation);
+            converge(&rx, &observers, 1000, before.observed_revision + 1, &[]).await?;
+            let after = observers[0].page(None, 1)?.unwrap();
+            anyhow::ensure!(after.generation == installed && after.fresh);
+            anyhow::ensure!(after.renewal_samples > before.renewal_samples);
+            anyhow::ensure!(after.feed_replies > before.feed_replies);
+            Ok(())
         },
     )
     .await
@@ -1543,6 +1873,15 @@ pub(super) async fn converge(
             "loopback: min peers {minimum}, directed observations {edges}, recent inbound {recent}, current trust {current}, failed {failed}, dropped {dropped}, rejected {rejected}, renewals {renewals}"
         );
         if renewals > 0 {
+            if let Some(i) = samples.iter().position(|s| s.0 == minimum && s.5 > 0) {
+                if let Some(page) = observers[i].page(None, 1)? {
+                    eprintln!(
+                        "renewed observer: generation {}, trust {} ms, backoff {:?}, feed requests {}, supplemental {}, replies {}, dropped {}",
+                        page.generation, page.trust_age_ms, page.backoff_reason, page.feed_requests,
+                        page.renewal_samples, page.feed_replies, page.dropped_frames
+                    );
+                }
+            }
             let mut causes = std::collections::BTreeMap::new();
             for monitor in observers {
                 let (count, cause) = monitor.loopback_renewals();
@@ -1737,6 +2076,7 @@ async fn suspension_during_renewal_closes_transport_and_preserves_publication() 
                         Some((
                             mode::Request {
                                 mode: RaftDiscoveryMode::Active,
+                                basis: None,
                                 reply,
                             },
                             socket,
@@ -1869,16 +2209,30 @@ fn automatic_renewal_spreads_shared_failures_without_delaying_operator_actions()
 }
 
 #[test]
+fn connected_seed_fanout_leaves_capacity_for_a_probe() {
+    use service::dial_budget;
+    assert_eq!(dial_budget(false, false, true), (4, 0));
+    assert_eq!(dial_budget(false, true, false), (4, 0));
+    assert_eq!(dial_budget(false, true, true), (3, 8192));
+    assert_eq!(dial_budget(true, true, true), (2, 16384));
+    assert_eq!(dial_budget(true, false, true), (2, 16384));
+}
+
+#[test]
 fn local_pressure_slows_gossip_without_extending_probe_deadlines() {
     let mut pressure = service::Pressure::default();
     pressure.slow_transfer(0, 249);
     assert!(!pressure.shedding(999, 0, Some(875)));
     assert!(pressure.shedding(1000, 0, None));
+    assert_eq!(pressure.reason(), Some("trust_age"));
     assert!(pressure.shedding(5999, 5999, None));
     assert!(!pressure.shedding(6000, 6000, None));
+    assert_eq!(pressure.reason(), None);
     pressure.slow_transfer(6000, 6250);
     assert!(pressure.shedding(6250, 6250, None));
+    assert_eq!(pressure.reason(), Some("slow_transfer"));
     assert!(pressure.shedding(11000, 11000, Some(10875)));
+    assert_eq!(pressure.reason(), Some("timer_lag"));
     assert!(pressure.shedding(11250, 11250, None));
     assert!(!pressure.shedding(16000, 16000, None));
 
@@ -1944,6 +2298,186 @@ fn automatic_writers_keep_distinct_slots_across_a_shared_outage() {
 }
 
 #[test]
+fn failed_probe_notifies_only_the_exact_suspect_and_preserves_the_down_timer() {
+    use foca::Timer;
+
+    let peers = roster(5);
+    let pending = Pending::default();
+    let mut observer = instance(peer(1), &peers, &pending);
+    let mut rt = AccumulatingRuntime::new();
+    observer
+        .apply_many((2..=5).map(|n| Member::alive(peer(n))), false, &mut rt)
+        .unwrap();
+    // Drop the direct ping and all three indirect attempts.
+    let (_, start) = rt.to_schedule().unwrap();
+    assert!(matches!(start, Timer::ProbeRandomMember(_)));
+    observer.handle_timer(start, &mut rt).unwrap();
+    let (suspect, ping) = rt.to_send().unwrap();
+    let (_, indirect) = rt.to_schedule().unwrap();
+    assert!(matches!(indirect, Timer::SendIndirectProbe { .. }));
+    assert!(exchange::suspicion_notice(&mut observer, &peers, &indirect)
+        .unwrap()
+        .is_none());
+    observer.handle_timer(indirect, &mut rt).unwrap();
+    assert_eq!(std::iter::from_fn(|| rt.to_send()).count(), 3);
+    let (_, next) = rt.to_schedule().unwrap();
+    observer.handle_timer(next, &mut rt).unwrap();
+    let (delay, down) = rt.to_schedule().unwrap();
+    assert_eq!(delay, Duration::from_secs(5));
+    assert!(matches!(&down, Timer::ChangeSuspectToDown { member_id, .. } if *member_id == suspect));
+    let mut changed = peers.clone();
+    changed.get_mut(&suspect.node).unwrap().generation = NonZeroU64::new(2).unwrap();
+    assert!(exchange::suspicion_notice(&mut observer, &changed, &down)
+        .unwrap()
+        .is_none());
+    let (dst, packet) = exchange::suspicion_notice(&mut observer, &peers, &down)
+        .unwrap()
+        .unwrap();
+    assert_eq!(dst, suspect);
+    assert!(codec::is_dissemination(&packet));
+    let mut body = packet.as_ref();
+    let header = Wire(&peers).decode_header(&mut body).unwrap();
+    assert_eq!(header.message, Message::Gossip);
+    assert_eq!(header.dst, suspect);
+    let expected = exchange::Expected::for_request(&peers, &header, body).unwrap();
+    for (id, state) in [
+        (peer(1), State::Suspect),
+        (suspect, State::Alive),
+        (suspect, State::Down),
+    ] {
+        let mut other = vec![0, 1];
+        Wire(&peers)
+            .encode_member(&Member::new(id, 0, state), &mut other)
+            .unwrap();
+        assert!(exchange::Expected::for_request(&peers, &header, &other).is_none());
+    }
+    let mut trailing = body.to_vec();
+    trailing.push(1);
+    for other in [&[0, 0][..], &body[..body.len() - 1], &trailing] {
+        assert!(exchange::Expected::for_request(&peers, &header, other).is_none());
+    }
+    let mut subject = instance(suspect, &peers, &pending);
+    let mut responses = AccumulatingRuntime::new();
+    let mut capture = exchange::Capture::new(&mut responses, &peers, &header, body);
+    subject.handle_data(&packet, &mut capture).unwrap();
+    let answer = capture.finish().unwrap().unwrap();
+    // A coincident periodic tick cannot consume the last optional slot
+    // ahead of the notice. Keep the direct ping and both gossip packets.
+    let mut tick = AccumulatingRuntime::new();
+    foca::Runtime::send_to(&mut tick, suspect, &ping);
+    foca::Runtime::send_to(&mut tick, peer(2), &answer);
+    foca::Runtime::send_to(&mut tick, peer(3), &answer);
+    let sent: Vec<_> =
+        exchange::protocol_packets(&observer, &mut tick, Some((dst, packet.clone()))).collect();
+    assert_eq!(
+        sent,
+        [
+            (suspect, ping),
+            (dst, packet.clone()),
+            (peer(2), answer.clone()),
+            (peer(3), answer.clone()),
+        ]
+    );
+    let mut payload = answer.as_ref();
+    let reply = Wire(&peers).decode_header(&mut payload).unwrap();
+    assert_eq!(payload, &[0, 0]);
+    assert!(expected.matches(peer(1), &reply, payload));
+    assert!(
+        responses.to_send().is_some(),
+        "normal refutation gossip must still run"
+    );
+    assert!(!expected.matches(
+        peer(1),
+        &Header {
+            src_incarnation: 0,
+            ..reply.clone()
+        },
+        payload
+    ));
+    assert!(!expected.matches(
+        peer(1),
+        &Header {
+            src: changed[&suspect.node],
+            ..reply.clone()
+        },
+        payload
+    ));
+    assert!(!expected.matches(peer(1), &reply, &[0, 0, 1]));
+    assert!(!expected.matches(peer(1), &reply, body));
+    assert!(Wire(&changed).decode_header(&mut answer.as_ref()).is_err());
+    observer.handle_data(&answer, &mut rt).unwrap();
+    assert!(exchange::suspicion_notice(&mut observer, &peers, &down)
+        .unwrap()
+        .is_none());
+    // Drain the next ordinary probe before testing the timer's effects.
+    assert!(rt.to_send().is_some());
+    assert!(rt.to_send().is_none());
+    observer.handle_timer(down, &mut rt).unwrap();
+    let known = observer
+        .iter_members()
+        .find(|member| *member.id() == suspect)
+        .unwrap();
+    assert_eq!(known.state(), State::Alive);
+    assert_eq!(known.incarnation(), reply.src_incarnation);
+    assert!(
+        exchange::protocol_packets(&observer, &mut rt, None)
+            .next()
+            .is_none(),
+        "a refuted timer must not make a live peer retire its generation"
+    );
+}
+
+#[test]
+fn a_missed_suspicion_notice_cannot_delay_or_reverse_down() {
+    let peers = roster(2);
+    let pending = Pending::default();
+    let mut observer = instance(peer(1), &peers, &pending);
+    let mut rt = AccumulatingRuntime::new();
+    observer
+        .apply_many([Member::alive(peer(2))].into_iter(), false, &mut rt)
+        .unwrap();
+    for _ in 0..3 {
+        let (_, timer) = rt.to_schedule().unwrap();
+        observer.handle_timer(timer, &mut rt).unwrap();
+    }
+    let (delay, down) = rt.to_schedule().unwrap();
+    assert_eq!(delay, Duration::from_secs(5));
+    let (_, packet) = exchange::suspicion_notice(&mut observer, &peers, &down)
+        .unwrap()
+        .unwrap();
+    let mut body = packet.as_ref();
+    let header = Wire(&peers).decode_header(&mut body).unwrap();
+    let mut subject = instance(peer(2), &peers, &pending);
+    let mut outbound = AccumulatingRuntime::new();
+    let mut capture = exchange::Capture::new(&mut outbound, &peers, &header, body);
+    subject.handle_data(&packet, &mut capture).unwrap();
+    let late = capture.finish().unwrap().unwrap();
+    while rt.to_send().is_some() {}
+    observer.handle_timer(down, &mut rt).unwrap();
+    assert_eq!(observer.num_members(), 0);
+    let (target, terminal) = exchange::protocol_packets(&observer, &mut rt, None)
+        .next()
+        .expect("a confirmed Down must still reach the subject");
+    assert_eq!(target, peer(2));
+    assert_eq!(
+        Wire(&peers)
+            .decode_header(&mut terminal.as_ref())
+            .unwrap()
+            .message,
+        Message::TurnUndead
+    );
+    subject.handle_data(&terminal, &mut outbound).unwrap();
+    assert!(std::iter::from_fn(|| outbound.to_notify())
+        .any(|event| matches!(event, OwnedNotification::Defunct)));
+    observer.handle_data(&late, &mut rt).unwrap();
+    assert_eq!(observer.num_members(), 0);
+    assert_eq!(
+        observer.iter_membership_state().next().unwrap().state(),
+        State::Down
+    );
+}
+
+#[test]
 fn same_connection_replies_preserve_foca_routing_and_timers() {
     let peers = roster(3);
     let pending = Pending::default();
@@ -1971,13 +2505,13 @@ fn same_connection_replies_preserve_foca_routing_and_timers() {
         };
         let mut packet = Vec::new();
         Wire(&peers).encode_header(&header, &mut packet).unwrap();
-        let mut capture = exchange::Capture::new(&mut rt, &peers, &header);
+        let mut capture = exchange::Capture::new(&mut rt, &peers, &header, &[]);
         owner.handle_data(&packet, &mut capture).unwrap();
-        let bytes = capture.reply.unwrap();
+        let bytes = capture.finish().unwrap().unwrap();
         let received = Wire(&peers).decode_header(&mut bytes.as_ref()).unwrap();
         assert_eq!(received.message, reply);
-        let expected = exchange::Expected::for_request(&header).unwrap();
-        let matches = |reply: &Header<Peer>| expected.matches(header.src, reply);
+        let expected = exchange::Expected::for_request(&peers, &header, &[]).unwrap();
+        let matches = |reply: &Header<Peer>| expected.matches(header.src, reply, &[]);
         assert!(matches(&received));
         assert!(!matches(&Header {
             src: peer(3),
@@ -2012,9 +2546,9 @@ fn same_connection_replies_preserve_foca_routing_and_timers() {
     };
     let mut packet = Vec::new();
     Wire(&peers).encode_header(&request, &mut packet).unwrap();
-    let mut capture = exchange::Capture::new(&mut rt, &peers, &request);
+    let mut capture = exchange::Capture::new(&mut rt, &peers, &request, &[]);
     owner.handle_data(&packet, &mut capture).unwrap();
-    assert!(capture.reply.is_none());
+    assert!(capture.finish().unwrap().is_none());
     let (target, data) = rt.to_send().unwrap();
     assert_eq!(target, peer(3));
     assert_eq!(

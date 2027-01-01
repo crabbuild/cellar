@@ -1324,14 +1324,31 @@ SUITES = {
         "Both image modes use owned disks, local TLS and fixture isolation. Permanent platform fencing, "
         "joint membership loss and distributed scale require separate qualification.",
     ),
+    "foca-availability": (
+        "native_raft_fleet_catalog",
+        ("service_registration::application::rustfs_lost_heartbeat_reply_recovers_without_a_catalog_revision",
+         "service_registration::application::rustfs_crashed_service_expires_and_a_late_commit_cannot_revive_it",
+         "service_registration::application::rustfs_replacement_rejects_the_interrupted_process_heartbeat",
+         "service_registration::application::rustfs_heartbeat_cutover_and_rollback_fence_delayed_writers",
+         "service_registration::application::rustfs_bounded_grants_reject_a_dial_across_independent_revocation",
+         "service_registration::application::rustfs_heartbeat_renews_through_two_unavailable_writers",
+         "service_registration::application::rustfs_foreground_heartbeat_handoff_checks_remote_epoch_and_offline_rollback"),
+        "versioned service heartbeats with reply loss, delayed commit, boot replacement and format rollback",
+        "One loopback RustFS store and local TLS. Process cancellation retains the exact conditional request. "
+        "Clock synchronization and commit timestamps require provider-specific qualification.",
+    ),
     "managed-foca-recovery": (
         "native_cell_groups_managed",
         ("bootstrap::lifecycle::trust_rollout::rustfs_foca_revocation_blocks_only_discovery_until_reissue",
          "bootstrap::lifecycle::trust_rollout::rustfs_foca_trust_rollout_waits_for_standby_and_preserves_quorum",
+         "bootstrap::lifecycle::trust_rollout::rustfs_foca_trust_rollout_preserves_quorum_across_sparse_partitions",
          "bootstrap::lifecycle::recovery::rustfs_foca_overlapping_loss_rejoins_and_releases_after_clean_window",
          "bootstrap::lifecycle::recovery::rustfs_foca_voter_rotation_repair_and_archive_verification",
+         "bootstrap::lifecycle::recovery::rustfs_foca_targeted_repair_preserves_writes_through_voter_replacement",
+         "bootstrap::lifecycle::recovery::rustfs_foca_active_repair_preserves_writes_through_voter_replacement",
+         "bootstrap::lifecycle::recovery::rustfs_foca_interrupted_repair_preserves_writes_through_voter_replacement",
          "bootstrap::lifecycle::recovery::rustfs_managed_failure_recovery_restarts_and_verifies_s3_before_removal"),
-        "two-voter rejoin, reviewed hold release, issuer and leaf rotation and restartable repair with and without Foca",
+        "two-voter rejoin, reviewed hold release, issuer and leaf rotation, restartable repair and quorum writes with active, suspended or interrupted gossip",
         "Both image modes, four hosts in one process and fixture platform isolation. "
         "Independent machine failures and 1,000-host convergence require separate qualification.",
     ),
@@ -1734,7 +1751,7 @@ def main():
     args = parser.parse_args()
     docker_suite = args.suite in ("native-docker", "native-docker-sessions")
     formal = args.suite in ("cg13-recovery", "cg15-reclaim")
-    isolated_cases = formal or docker_suite or args.suite in ("managed-foca-recovery", "managed-foca-disaster", "binding-capacity", "queue-primitives", KV_PAYLOAD_SUITE)
+    isolated_cases = formal or docker_suite or args.suite in ("managed-foca-recovery", "managed-foca-disaster", "foca-availability", "binding-capacity", "queue-primitives", KV_PAYLOAD_SUITE)
     if args.keep_going and not isolated_cases and args.suite not in ADAPTER_PACKAGES and args.suite not in ("controller-provider", "named-bindings", "provider-journals", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-primitives", "ordinary-sql-bindings", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "auxiliary-streams", "shared-worker-loader", "shared-tcp-sockets"):
         parser.error("--keep-going requires a process-isolated primitive or binding recovery suite")
     target, cases, scope, limitations = SUITES[args.suite]
@@ -1780,7 +1797,8 @@ def main():
             record["limitations"] = limitations
         bucket = remote["owner"] + "-cg-" + secrets.token_hex(4)
         record["s3_probe"] = probe(remote["endpoint"], bucket,
-                                   credentials["RUSTFS_ACCESS_KEY"], credentials["RUSTFS_SECRET_KEY"])
+                                   credentials["RUSTFS_ACCESS_KEY"], credentials["RUSTFS_SECRET_KEY"],
+                                   versioned=args.suite == "foca-availability")
         record["bucket"] = bucket
         env = dict(os.environ)
         # Avoid inheriting session credentials or arbitrary AWS endpoint overrides.

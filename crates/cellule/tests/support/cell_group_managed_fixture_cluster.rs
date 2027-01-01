@@ -78,6 +78,7 @@ pub async fn peer_fixture(f: &Fixture, id: u8) -> Result<Fixture> {
         wall_clocks: f.wall_clocks.clone(),
         wall_clock: f.wall_clock.clone(),
         node_lease_ttl_ms: f.node_lease_ttl_ms,
+        fleet_buckets: f.fleet_buckets.clone(),
         effects: f.effects,
         cell_limits: f.cell_limits,
         sql_workers: f.sql_workers,
@@ -332,6 +333,7 @@ pub enum ArchiveSetup {
 
 pub enum FirstGroupSetup {
     Normal,
+    ColdSpare,
     ExerciseReplay,
     Operator,
 }
@@ -788,7 +790,12 @@ impl ManagedCluster {
             }
             let cut = f.catalog.read(TIMEOUT).await?;
             for (index, host) in hosts.iter().take(3).enumerate() {
-                for fixture in &fixtures {
+                let peers = if matches!(first_group, FirstGroupSetup::ColdSpare) {
+                    &fixtures[..3]
+                } else {
+                    &fixtures[..]
+                };
+                for fixture in peers {
                     inspect_current(host, fixture.spec.node, cut.revision()).await?;
                 }
                 if public_operator {

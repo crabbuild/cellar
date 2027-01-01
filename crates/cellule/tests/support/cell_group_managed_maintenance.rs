@@ -8,6 +8,30 @@ use crate::managed_fixture::maintenance::maintained_with_loss;
 mod loss;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_foca_maintenance_after_replacement() -> Result<()> {
+    let mut first = Fixture::with_class(true, counter_class()?).await?;
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    first.discovery = Some(Arc::new(rcgen::CertifiedIssuer::self_signed(
+        params,
+        rcgen::KeyPair::generate()?,
+    )?));
+    let cluster = Box::pin(ManagedCluster::start_with_applications(
+        first,
+        &[7],
+        ArchiveSetup::Initialized,
+        false,
+        None,
+        FirstGroupSetup::Normal,
+    ))
+    .await?;
+    Box::pin(crate::managed_fixture::maintenance::exercise(
+        cluster, true, false,
+    ))
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_group_maintenance_stop_return_and_resume() -> Result<()> {
     for rooted in [false, true] {
         for joined in [false, true] {

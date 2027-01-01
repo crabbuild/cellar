@@ -21,6 +21,8 @@ mod cli;
 use cli::{first_group_plan, OperatorCli, OWNER};
 #[path = "raft_daemon_cron.rs"]
 pub(super) mod cron;
+#[path = "raft_daemon_discovery.rs"]
+pub(super) mod discovery;
 #[path = "raft_daemon_maintenance.rs"]
 pub(super) mod maintenance;
 #[path = "raft_daemon_primitives/mod.rs"]
@@ -494,9 +496,17 @@ pub(super) fn child(root: PathBuf, mode: &str) -> Result<()> {
     let repair_root = root.clone();
     let repair_stop = axum_stopping.clone();
     let return_root = root.clone();
+    let (bound, receiver) = tokio::sync::mpsc::channel(1);
+    let standby_bound = bound.clone();
+    let discovery_root = root.clone();
     let admin_root = root.join(format!("park-admin-{index}"));
     let bind = move |service: RaftCells, discovered: GroupHistory| async move {
         ensure!(discovered == history, "unexpected managed namespace group");
+        if discovery::enabled() && !spare {
+            bound
+                .try_send(service.clone())
+                .map_err(|_| anyhow::anyhow!("voter discovery controller unavailable"))?;
+        }
         // A repair standby has already proved promotion in the current quorum.
         // The original voters and catalog cut apply only to first-group birth.
         if !retained && !spare {
@@ -574,6 +584,11 @@ pub(super) fn child(root: PathBuf, mode: &str) -> Result<()> {
             "raft-cli",
             prepare,
             move |service| async move {
+                if discovery::enabled() {
+                    standby_bound
+                        .try_send(service.clone())
+                        .map_err(|_| anyhow::anyhow!("standby discovery controller unavailable"))?;
+                }
                 standby::wait_for_attachment(&service, &return_root).await?;
                 bind(service, history).await
             },
@@ -628,7 +643,7 @@ pub(super) fn child(root: PathBuf, mode: &str) -> Result<()> {
             bind,
         )?
     };
-    let result = host.run_until(std::future::pending());
+    let result = host.run_until(discovery::control(receiver, discovery_root, index));
     let _ = axum_stop.send(true);
     let axum_result = runtime.block_on(async {
         let joined = match axum_task.await {
@@ -758,6 +773,7 @@ impl Operator {
             }),
             ..Default::default()
         };
+        discovery::configure(&mut host, &native.data_dir).await?;
         if declarations
             .iter()
             .any(|declaration| declaration.namespace.image_storage == RaftImageStorage::Extents)
@@ -1110,20 +1126,33 @@ async fn inspect_current(
     node: NodeId,
     revision: u64,
 ) -> Result<RaftHostObservation> {
-    let deadline = Instant::now() + TIMEOUT;
+    let started = Instant::now();
+    let deadline = started + TIMEOUT;
     let mut last_error = None;
+    let mut attempts = 0_u32;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         ensure!(
             !remaining.is_zero(),
-            "daemon could not inspect {node:?} at fleet revision {revision}: {last_error:?}"
+            "daemon could not inspect {node:?} at fleet revision {revision} after {attempts} attempts: {last_error:?}"
         );
+        attempts += 1;
         match RaftCellsOperator::new(service)
             .inspect_peer_node(node, revision, remaining)
             .await
         {
-            Ok(observed) => return Ok(observed.view),
-            Err(error) => last_error = Some(error),
+            Ok(observed) => {
+                tracing::debug!(target: "cellule_raft_repair", ?node, revision, attempts,
+                    elapsed_ms = started.elapsed().as_millis(), "inspection verified");
+                return Ok(observed.view);
+            }
+            Err(error) => {
+                if attempts.is_power_of_two() {
+                    tracing::debug!(target: "cellule_raft_repair", ?node, revision, attempts,
+                        elapsed_ms = started.elapsed().as_millis(), ?error, "inspection retry");
+                }
+                last_error = Some(error);
+            }
         }
         cellule::asyncrt::sleep(Duration::from_millis(10)).await;
     }

@@ -171,6 +171,14 @@ impl CellGroupBootstrapPermit {
         self.birth.voters()
     }
 
+    pub(crate) fn initial_members(&self) -> impl Iterator<Item = InitialMember> + '_ {
+        self.birth
+            .voters()
+            .iter()
+            .chain(self.birth.learners())
+            .copied()
+    }
+
     pub(crate) fn recovery_request(&self) -> Option<&Arc<CellGroupRecoveryRequest>> {
         match &self.origin {
             BootstrapOrigin::Recovery(startup) => Some(&startup.request),

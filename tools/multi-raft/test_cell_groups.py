@@ -142,7 +142,7 @@ class SqlCampaignTests(unittest.TestCase):
             with (patch.object(sys, "argv", argv),
                   patch.object(cell_groups, "backend", return_value=(remote, credentials)),
                   patch.object(cell_groups, "sources", return_value=[]),
-                  patch.object(cell_groups, "probe", return_value={"fixture": True}),
+                  patch.object(cell_groups, "probe", return_value={"fixture": True}) as probe,
                   patch.object(cell_groups, "docker_configuration", return_value={
                       "context": "colima-cellule-multi-raft-fixture",
                       "socket": "/owned/docker.sock", "image": "sha256:" + "b" * 64}),
@@ -155,6 +155,16 @@ class SqlCampaignTests(unittest.TestCase):
                 else:
                     cell_groups.main()
             record = json.loads((output / "record.json").read_text())
+            if suite == "foca-availability":
+                self.assertTrue(probe.call_args.kwargs["versioned"])
+                self.assertIn("service_registration::application::rustfs_heartbeat_renews_through_two_unavailable_writers",
+                              cases)
+                self.assertIn("service_registration::application::rustfs_bounded_grants_reject_a_dial_across_independent_revocation",
+                              cases)
+                self.assertIn("service_registration::application::rustfs_heartbeat_cutover_and_rollback_fence_delayed_writers",
+                              cases)
+                self.assertIn("service_registration::application::rustfs_foreground_heartbeat_handoff_checks_remote_epoch_and_offline_rollback",
+                              cases)
             self.assertEqual(record["target_directory"], str(binaries))
             self.assertEqual(record["cargo_environment"].get("CARGO_TARGET_DIR"),
                              str(binaries) if stock_target else os.environ.get("CARGO_TARGET_DIR"))
@@ -171,7 +181,7 @@ class SqlCampaignTests(unittest.TestCase):
                 self.assertEqual(record["managed_recovery_operator"]["sha256"],
                                  cell_groups.sha(output / "cellule-perf-cell-group"))
             if suite in ("cg13-recovery", "cg15-reclaim", "managed-foca-recovery", "managed-foca-disaster", "native-docker", "binding-capacity",
-                         "queue-primitives", cell_groups.KV_PAYLOAD_SUITE):
+                         "foca-availability", "queue-primitives", cell_groups.KV_PAYLOAD_SUITE):
                 expected = [f"{record['prefix']}/case-{number:02}"
                             for number in range(1, len(executed) + 1)]
                 self.assertEqual(observed_prefixes, expected)
@@ -391,7 +401,13 @@ class KvCampaignTests(unittest.TestCase):
 class DiscoveryCampaignTests(unittest.TestCase):
     campaign = SqlCampaignTests.campaign
 
+    def test_availability_uses_independent_store_prefixes_and_exact_selectors(self):
+        self.campaign(suite="foca-availability")
+        self.campaign("zero", "foca-availability", keep_going=True)
+
     def test_rotation_and_recovery_use_isolated_prefixes_and_frozen_operator(self):
+        self.assertIn("bootstrap::lifecycle::recovery::rustfs_foca_interrupted_repair_preserves_writes_through_voter_replacement",
+                      cell_groups.SUITES["managed-foca-recovery"][1])
         self.campaign(suite="managed-foca-recovery")
         self.campaign("tamper", "managed-foca-recovery")
         self.campaign("zero", "managed-foca-recovery", keep_going=True)

@@ -2,8 +2,7 @@
 
 # Raft campaign tools
 
-Check that cells in shared Raft groups keep their promises when processes, disks,
-leaders and the object store fail.
+Check that cells in shared Raft groups keep their promises when processes, disks, leaders and the object store fail.
 
 [Multi-Raft design](../../docs/design/multi-raft/README.md) · [Performance tools](../perf/README.md) · [Recovery tests](../cellule-recovery-tests/README.md) · [Release gates](release/README.md)
 
@@ -25,6 +24,9 @@ independent hosts, zones or cloud S3.
 
 | Question | Tool | Runs as |
 | --- | --- | --- |
+| Can batching cut heartbeat PUTs by at least 90% over 996 services and four managed hosts? | [`discovery_scale.py --hybrid-rustfs --backend "$backend"`](discovery_scale.py) | Optimized loopback trials, fresh versioned bucket for availability only |
+| Can shared batches reduce uniform GET + HEAD counts and read bytes after saturation? | [`discovery_scale.py --hybrid-load --sustained-overload --backend "$backend"`](discovery_scale.py) | Verify carried versions. Each of [600 bursts](../../crates/cellule/tests/support/cell_group_discovery_overload.rs) over 60 seconds must refuse 32 excess hot dials while serving 32 hot and 64 rotating requests. Both modes must repair both RF3 groups. |
+| Do 20 quorum receipts survive ten boot replacements in a minute and two RF3 repairs? | [`discovery_scale.py --hybrid-churn --backend "$backend"`](discovery_scale.py) | Active and suspended 1,000-owner loopback trials, versioned availability only |
 | Does one behavior of a shared group hold against a real store? | [`cell_groups.py`](#run-the-fixed-case-sets) | One native test process |
 | Does a managed daemon survive lost leaders and a store outage? | [`daemon.py`](#test-the-managed-daemon) | Three or four containers |
 | Does a public primitive survive retries, lost leaders and moves? | [`primitive_runner.py`](#test-the-public-primitives) | Three to six containers |
@@ -98,6 +100,7 @@ python3 tools/multi-raft/cell_groups.py --suite archive \
 | `javascript-*`, `python-*` | The same through the language adapters |
 | `native-docker*`, `controller-provider`, `provider-journals` | Containers that belong to cells in a group |
 | `managed-foca-recovery` | Rotate a live voter certificate, inspect peers, resume two original voters under a hold and verify repair against RustFS |
+| `foca-availability` | Reconcile lost heartbeats and deliver delayed writes after expiry, cutover and rollback on versioned RustFS |
 | `managed-foca-disaster` | Restore stable histories under an existing evacuation and verify fence receipts from a cold process against RustFS |
 | `managed-*` | Placement, split, merge, repair and retirement in a managed fleet |
 | `cg13-recovery`, `managed-disaster-*`, `filesystem-disaster`, `cg15-reclaim` | Recovery after every voter is lost, and reclamation of old objects |
@@ -113,8 +116,6 @@ python3 tools/multi-raft/discovery_scale.py
 promtool test rules tools/multi-raft/discovery.rules.test.yml
 ```
 
-The runner covers these scenarios.
-
 - Placement and single-host loss across 8,192 groups, plus batch scheduling
   for 24,576 voter slots. A split rechecks two groups on local and remote
   voters. Removal latency still needs measurement on a live fleet.
@@ -122,9 +123,9 @@ The runner covers these scenarios.
   identities. These are local index tests, without sockets or fleet admission.
 - Race two provisioners, reconcile retries and test stale cancellation,
   first-boot engine conflicts and promotion into a live TLS discovery pair.
-- Test service-only TLS replacement, revocation, targeted lookup and withdrawal.
-  Run two managed RF3 groups alongside 24 service listeners. Require the
-  failure detector to inspect only managed hosts.
+- Exercise registration, lost replies, revocation, lookup, shutdown and late
+  heartbeats after expiry or replacement. Run two RF3 groups with 24 services.
+  Require the failure detector to inspect only managed hosts.
 - Verify the catalog pin and compute assignments for 50,000 proposed IDs.
   Run 16 live owners across three partitions. Reject an authenticated
   cross-partition announcement and verify cross-partition Raft repair.
@@ -139,9 +140,9 @@ The runner covers these scenarios.
 - Interrupt planning and each movement's evidence source, then require retries
   against the same reservations and check both groups after removal.
   Repeat with gossip suspended during both repairs, then rejoin the survivors.
-- Managed repair with four active hosts, one observer and 995 unbooted
-  enrollments. This checks witness selection, budget refusal, live rotation
-  and S3 verification in memory.
+- Repair with four active hosts, one observer and 995 unbooted enrollments.
+  Check witnesses, budget refusal, rotation and S3 replay. Run writes with Foca active
+  and suspended. Compare head and view reads, repair times and trust age at removal.
 - Stable history recovery with an empty slot or an isolated evacuation.
   After two voter losses and verified isolation, retirement must restore
   the original operation. The fixture owns the disks and simulates platform
@@ -162,10 +163,9 @@ Live trials run last to avoid exhausting ports.
 
 ### Mixed fleets on loopback
 
-The final trial combines 1,024 services with 16 managed registrations,
-forces a service rejoin and repairs two groups. Check every local generation
-against the catalog and confirmed renewals. Use `--loopback` to also run
-both catalog stress trials and 2,049 listeners without storage groups.
+Compare 1,024 services and 16 managed owners with one or all services registering serially with local journals. Verify calls across same-address restart and two RF3
+repairs, renewed heartbeats for every listener-owned boot and retained reservations.
+Time launch, convergence and withdrawals. Use `--loopback` for catalog stress and 2,049 listeners.
 
 Use `--extended-loopback` on a dedicated host for 10,000 service listeners
 and one managed owner across 80 partitions. It includes the catalog trials.
@@ -200,15 +200,16 @@ every observer. The in-memory store and local network share one machine.
   cells, both archives and discovery coverage after witnessed replacement.
 - Recheck inventory, reject retired identities and fill the freed live slot.
   Require 1,025 lifetime registrations while limiting the roster to 1,024.
-- The discovery-only case starts from a shared verified roster. Each of the
-  1,000 owners polls independently and verifies the new certificate binding.
+- All 1,000 discovery-only owners start from one verified roster and independently verify the new certificate binding.
+  Rotate again after convergence with a 300 ms delay on the renewed owner's
+  outbound receipts. Require supplemental requests, accepted replies and full coverage.
 
-The runner repeats the two-group case in a fresh process after the
-discovery-only case. Both trials must pass independently. A separate trial
-observes without scheduling hints, closes all listeners before voter loss
-and checks both repairs with targeted resolution alone. Require every
-survivor to observe removal, resume with a signed successor in staggered
-order and converge on the remaining roster.
+Repeat the two-group case in a fresh process after discovery-only testing. Both runs must pass.
+Separately observe without scheduling hints, close all listeners before voter loss
+and verify both repairs through targeted resolution. Require every survivor to
+observe removal, resume with a signed successor in staggered order and converge.
+
+Both large fallback trials must defer direct retries. Separate deferred turns from outbound failures during resume.
 
 ## Partitioned loopback and external storage
 
@@ -217,12 +218,12 @@ Check the raw observers against independently calculated partition rosters
 and verify the public member pages and remote counts. Keep the original
 single-partition all-peer checks.
 
-Use `managed-foca-recovery` for the separate RustFS run. It covers
-leader certificate revocation, reissue and a four-host issuer change with
-a delayed standby. Allow at least five minutes for its real health
-window after operator review. The two-voter rejoin case uses local images.
-Both image modes cover single-voter repair. Qualify real network convergence
-independently.
+`managed-foca-recovery` tests revocation, reissue and four-host issuer rotation
+with a delayed standby in one and three gossip partitions against RustFS.
+Allow five healthy minutes after review for two-voter rejoin with local images.
+
+At 1,000 registrations both image modes replay acknowledged writes on the replacement voter with gossip active, suspended or interrupted during repair.
+The interruption case checks blocked resume during evacuation, signed rejoin after removal and a new quorum write. Qualify convergence separately.
 
 The `native-docker*` suites also need the Docker socket of the same VM, and an image
 with BusyBox that the VM already holds:
@@ -245,12 +246,12 @@ python3 tools/multi-raft/daemon.py --image "$image" \
 | --- | --- |
 | None | A killed leader, parking and waking, blocked archive writes, maintenance of a voter, a lost quorum |
 | `--standby` | The same, with a fourth node that waits as a standby |
-| `--repair` | A failed voter that the fleet replaces from the store |
+| `--repair` | Replace a failed voter from storage. Verify the observer's RustFS lease before loss and around live membership inspection. Check renewal and inspection logs if only the removal receipt appears |
+| `--repair --foca` | Verify Foca rejoin, suspend all four listeners through fenced repair and SQL replay, then verify the new three-voter roster |
 | `--primitives` | SQL and KV bindings in two groups, at both durability minimums |
 
 Three voters need five CPUs and 11.5 GiB, and four need six CPUs and 14.5 GiB.
-`record.json` holds the outcome, and one journal for each image mode holds every
-operation.
+`record.json` holds the outcome. Each image mode has an operation journal.
 
 ## Test the public primitives
 

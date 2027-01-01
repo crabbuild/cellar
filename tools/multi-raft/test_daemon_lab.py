@@ -8,7 +8,48 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from daemon import Lab
+from daemon import Lab, verify_observer
+
+
+def observer_journal():
+    def lease(stage, observed, expires):
+        return dict(phase="repair_observer_lease", stage=stage, observed_ms=observed,
+                    expires_ms=expires, read_ms=4, identity_sha256="a" * 64)
+
+    receipt = dict(member=1, revision=63, isolation_digest="b" * 64)
+    return [dict(phase="repair_worker_ready"), lease("before_loss", 100, 980),
+            dict(phase="repair_failure_joined", member=1), dict(phase="repair_removal_receipt", **receipt),
+            lease("before_inspection", 10500, 11430), lease("after_inspection", 10570, 11430),
+            dict(phase="repair_removed", **receipt)]
+
+
+class ObserverProofTests(unittest.TestCase):
+    def test_same_live_process_renews_across_loss(self):
+        verify_observer(observer_journal())
+
+    def test_requires_independent_inspection_after_receipt(self):
+        for i, event in enumerate(observer_journal()):
+            with self.subTest(index=i, phase=event["phase"]), self.assertRaises(ValueError):
+                events = observer_journal()
+                events.pop(i)
+                verify_observer(events)
+        events = observer_journal()
+        events[4], events[5] = events[5], events[4]
+        with self.assertRaises(ValueError):
+            verify_observer(events)
+
+    def test_refuses_changed_expired_or_unrenewed_authority(self):
+        for index, change in [
+            (1, dict(expires_ms=100)), (1, dict(expires_ms=1101)),
+            (3, dict(member=2)), (3, dict(revision=64)), (3, dict(isolation_digest="c" * 64)),
+            (4, dict(identity_sha256="c" * 64)), (4, dict(observed_ms=900, expires_ms=980)),
+            (5, dict(identity_sha256="d" * 64)), (5, dict(expires_ms=10570)),
+            (5, dict(expires_ms=11300)), (5, dict(observed_ms=10499)),
+        ]:
+            with self.subTest(index=index, change=change), self.assertRaises(ValueError):
+                events = observer_journal()
+                events[index].update(change)
+                verify_observer(events)
 
 
 class DaemonLabTests(unittest.TestCase):

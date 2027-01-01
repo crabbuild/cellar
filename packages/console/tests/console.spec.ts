@@ -1,6 +1,7 @@
 // Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
 import { readFileSync } from "node:fs"
+import type { Page } from "@playwright/test"
 import { expect, test } from "./fixtures"
 
 const now = Date.now()
@@ -114,6 +115,9 @@ test.beforeEach(async ({ page }, info) => {
             "configure",
             ...(info.title.startsWith("Raft automation hold")
               ? ["fleet_topology"]
+              : []),
+            ...(info.title.startsWith("Foca policy")
+              ? ["fleet_discovery"]
               : []),
           ],
         },
@@ -2648,12 +2652,16 @@ test("disk inspection shows the frozen generation and inbound obligations", asyn
   await expect(panel).toContainText("planned-stop")
 })
 
-test("Foca observations page by observer and surface expired trust", async ({
-  page,
-}) => {
+async function openDiscovery(page: Page) {
   await page.clock.install()
-  let stall = false
-  let release: (() => void) | undefined
+  const sample = {
+    stall: false,
+    release: undefined as (() => void) | undefined,
+    basis: "fe".repeat(32),
+    stale: false,
+    held: false,
+    suspended: false,
+  }
   const catalog_id = "fc".repeat(32)
   const observer = "aa".repeat(16)
   await page.route("**/api/v1/fleets/main/raft/**", async (route) => {
@@ -2676,9 +2684,9 @@ test("Foca observations page by observer and surface expired trust", async ({
     if (!url.pathname.endsWith("/discovery"))
       return route.fulfill({ status: 404 })
     const second = url.searchParams.get("cursor") === "page-2"
-    if (stall) {
+    if (sample.stall) {
       await new Promise<void>((resolve) => {
-        release = resolve
+        sample.release = resolve
       })
     }
     return route.fulfill({
@@ -2687,12 +2695,19 @@ test("Foca observations page by observer and surface expired trust", async ({
         observer,
         fleet_id: "12".repeat(16),
         generation: 2,
-        phase: second ? "stale" : "active",
-        mode: "observe_only",
+        phase:
+          second || sample.stale
+            ? "stale"
+            : sample.suspended
+              ? "suspended"
+              : "active",
+        mode: sample.suspended ? "targeted_only" : "observe_only",
+        disruption_held: sample.held,
+        mode_basis: sample.basis,
         proposed_refreshes: 76,
         suppressed_refreshes: 31,
-        fresh: !second,
-        trust_age_ms: second ? 5100 : 120,
+        fresh: !second && !sample.stale,
+        trust_age_ms: second || sample.stale ? 5100 : 120,
         trust_bundle: "bc".repeat(32),
         certificate_sha256: "de".repeat(32),
         revoked_peers: second ? 0 : 1,
@@ -2720,6 +2735,13 @@ test("Foca observations page by observer and surface expired trust", async ({
           outbound_timeouts: 5,
         },
         dropped_frames: 0,
+        feed_requests: 64,
+        renewal_samples: 17,
+        missing_requests: 10,
+        missing_failures: 2,
+        missing_deferred: 4,
+        feed_replies: 61,
+        backoff_reason: "timer_lag",
         renewals: 2,
         automatic_renewals: 1,
         last_renewal: "trust_expired",
@@ -2743,6 +2765,106 @@ test("Foca observations page by observer and surface expired trust", async ({
     window.dispatchEvent(new PopStateEvent("popstate"))
   })
   await expect(page.getByText("32 of 33 peers observed")).toBeVisible()
+  return sample
+}
+
+test("Foca policy permits suspension during repair and waits for release before resume", async ({
+  page,
+}) => {
+  const sample = await openDiscovery(page)
+  const open = page.getByRole("button", { name: "Change discovery mode" })
+  const activate = page.getByRole("radio", { name: /^Active/ })
+  sample.held = true
+  sample.basis = "ab".repeat(32)
+  await page.clock.fastForward(3100)
+  await open.click()
+  await expect(page.getByRole("radio", { name: /Targeted only/ })).toBeEnabled()
+  await expect(activate).toBeEnabled()
+  await page.getByRole("button", { name: "Cancel" }).click()
+  sample.suspended = true
+  sample.basis = "bc".repeat(32)
+  await page.clock.fastForward(3100)
+  const notice = page.getByText(/release the disruption slot/)
+  await expect(notice).toBeVisible()
+  await expect(open).toBeDisabled()
+  sample.held = false
+  sample.basis = "cd".repeat(32)
+  await page.clock.fastForward(3100)
+  await expect(notice).toBeHidden()
+  await open.click()
+  await expect(activate).toBeEnabled()
+  await expect(page.getByRole("radio", { name: /Observe only/ })).toBeEnabled()
+})
+
+test("Foca policy pins the sample, permits stale suspension and never retries an ambiguous reply", async ({
+  page,
+}) => {
+  const sample = await openDiscovery(page)
+  const requests: unknown[] = []
+  await page.route(
+    "**/api/v1/fleets/main/raft/discovery/mode",
+    async (route) => {
+      expect(route.request().method()).toBe("POST")
+      const body = route.request().postDataJSON()
+      requests.push(body)
+      return route.fulfill({
+        status: 202,
+        json: requests.length === 1 ? body : { ...body, request_id: "bad" },
+      })
+    }
+  )
+  const open = page.getByRole("button", { name: "Change discovery mode" })
+  const apply = page.getByRole("button", { name: "Apply mode" })
+  const activate = page.getByRole("radio", { name: /^Active/ })
+  const reason = page.getByLabel(/Audit reason/)
+  await open.click()
+  await activate.check()
+  await reason.fill("reviewed")
+  await expect(apply).toBeEnabled()
+  sample.basis = "bd".repeat(32)
+  sample.stale = true
+  await page.clock.fastForward(3100)
+  await expect(page.getByText(/discovery sample changed/)).toBeVisible()
+  await expect(apply).toBeDisabled()
+  await page.getByRole("button", { name: "Cancel" }).click()
+  await open.click()
+  await expect(activate).toBeDisabled()
+  await page.getByRole("radio", { name: /Targeted only/ }).check()
+  await reason.fill("é".repeat(81))
+  await expect(apply).toBeDisabled()
+  await reason.fill(" stop on this boot ")
+  await apply.click()
+  await expect(page.getByText(/Discovery change acknowledged/)).toBeVisible()
+  expect(requests).toEqual([
+    {
+      catalog_id: "fc".repeat(32),
+      observer: "aa".repeat(16),
+      expected_revision: 17,
+      mode_basis: sample.basis,
+      mode: "targeted_only",
+      reason: "stop on this boot",
+      request_id: expect.stringMatching(/^[a-f0-9]{32}$/),
+    },
+  ])
+  sample.stale = false
+  await page.clock.fastForward(3100)
+  await expect(page.getByText("Revision 17 · trust age 120 ms")).toBeVisible()
+  await open.click()
+  await activate.check()
+  await reason.fill("activate")
+  await apply.click()
+  await expect(page.getByText(/Outcome unknown.*audit log/)).toBeVisible()
+  await page.clock.fastForward(12000)
+  expect(requests).toHaveLength(2)
+})
+
+test("Foca observations page by observer and surface expired trust", async ({
+  page,
+}) => {
+  const sample = await openDiscovery(page)
+  await expect(
+    page.getByRole("button", { name: "Change discovery mode" })
+  ).toHaveCount(0)
   await expect(
     page.getByText("Partition 2 · 4 total · 92 remote participants")
   ).toBeVisible()
@@ -2753,6 +2875,17 @@ test("Foca observations page by observer and surface expired trust", async ({
   ).toBeVisible()
   await expect(page.getByText(/2 renewals \(1 automatic/)).toBeVisible()
   await expect(page.getByText("Last renewal · trust expired")).toBeVisible()
+  await expect(
+    page.getByText(
+      "Roster since startup · 64 requests (17 supplemental) · 61 accepted replies"
+    )
+  ).toBeVisible()
+  await expect(
+    page.getByText(
+      "Missing peers since startup · 10 direct requests · 2 failed · 4 deferred"
+    )
+  ).toBeVisible()
+  await expect(page.getByText("Local gossip backoff · timer lag")).toBeVisible()
   await page.getByText("Connection failures since startup").click()
   await expect(page.getByText("3 timeouts · 2 other failures")).toBeVisible()
   await expect(page.getByText("5 timeouts · 4 other failures")).toBeVisible()
@@ -2774,6 +2907,7 @@ test("Foca observations page by observer and surface expired trust", async ({
     page.getByText("Restore catalog access and check the local boot.")
   ).toBeVisible()
   await expect(page.getByText("Trust rollout · Last known state")).toBeVisible()
+  await expect(page.getByText(/Local gossip backoff/)).toHaveCount(0)
   const service = page.getByText("Service only", { exact: true })
   if (!(await service.isVisible()))
     await page.getByText("Eligible peers", { exact: true }).click()
@@ -2782,19 +2916,93 @@ test("Foca observations page by observer and surface expired trust", async ({
   await expect(page.getByText(/Service-only peers cannot vote/)).toBeVisible()
   await page.getByRole("button", { name: "First page" }).click()
   await expect(page.getByText("Revision 17 · trust age 120 ms")).toBeVisible()
-  stall = true
+  sample.stall = true
   await page.clock.fastForward(3100)
-  await expect.poll(() => Boolean(release)).toBe(true)
+  await expect.poll(() => Boolean(sample.release)).toBe(true)
   await page.clock.fastForward(5100)
   await expect(page.getByText("Sample expired")).toBeVisible()
   await expect(page.getByText("Trust rollout · Last known state")).toBeVisible()
-  stall = false
+  sample.stall = false
   const response = page.waitForResponse(/\/discovery\?limit=32$/)
-  release?.()
+  sample.release?.()
   await response
   await expect(page.getByText("Sample expired")).toBeVisible()
   await page.clock.fastForward(3100)
   await expect(page.getByText("Trust rollout · In progress")).toBeVisible()
+})
+
+test("Raft recovery reports expire in flight and preserve the last repair receipt", async ({
+  page,
+}) => {
+  let slow = true
+  const cut = { catalog_id: "fc".repeat(32), observed_revision: 63 }
+  await page.route("**/api/v1/fleets/main/raft/**", async (route) => {
+    const path = new URL(route.request().url()).pathname
+    if (path.endsWith("/inventory"))
+      return route.fulfill({
+        json: {
+          ...cut,
+          nodes: [],
+          groups: [],
+          namespaces: [],
+          live_samples: false,
+          truncated: false,
+          replica_separation: "physical_hosts",
+        },
+      })
+    if (!path.endsWith("/status")) return route.fulfill({ status: 404 })
+    const delayed = slow
+    // The probe was usable on the server, but the request spends its remaining time.
+    if (delayed) await new Promise((resolve) => setTimeout(resolve, 125))
+    return route.fulfill({
+      json: {
+        ...cut,
+        active: null,
+        placement: null,
+        automation_hold: null,
+        controller: {
+          observer: "04".repeat(16),
+          probe_revision: 63,
+          matches_control: true,
+          round_age_ms: delayed ? 4975 : 20,
+          consecutive_round_failures: 0,
+          active_peers: 3,
+          healthy: 2,
+          unknown: 0,
+          suspect: 0,
+          unavailable: 1,
+          clean_elapsed_ms: null,
+          witness: {
+            witness: "07".repeat(16),
+            target: "08".repeat(16),
+            failures: 4,
+            age_ms: 100,
+          },
+          repair: {
+            operation_id: "bb".repeat(16),
+            node: "05".repeat(16),
+            phase: "removed",
+            verified_histories: 2,
+            total_histories: 2,
+            removed_revision: 62,
+          },
+        },
+      },
+    })
+  })
+  await page.evaluate(() => {
+    history.pushState({}, "", "/fleets/main/raft/operations")
+    window.dispatchEvent(new PopStateEvent("popstate"))
+  })
+  const probes = page.getByRole("region", { name: "Direct probes" })
+  await expect(probes).toContainText("Probe evidence is stale")
+  await expect(probes).not.toContainText("direct failures")
+  await expect(probes).toContainText("Removal recorded at revision 62")
+  slow = false
+  await page.getByRole("button", { name: "Refresh", exact: true }).click()
+  await expect(probes).toContainText("4 direct failures")
+  await expect(probes).toContainText("1 unavailable")
+  await expect(probes).toContainText("2 of 2 histories verified")
 })
 
 test("Raft automation hold requires review and keeps rebalance disabled", async ({
@@ -2836,6 +3044,21 @@ test("Raft automation hold requires review and keeps rebalance disabled", async 
               epoch: 2,
             })),
           },
+          controller: {
+            observer: "cc".repeat(16),
+            probe_revision: reviewed ? 18 : 17,
+            matches_control: true,
+            round_age_ms: reviewed ? 100 : 5001,
+            consecutive_round_failures: 0,
+            active_peers: 999,
+            healthy: 3,
+            unknown: 996,
+            suspect: 0,
+            unavailable: 0,
+            clean_elapsed_ms: reviewed ? 65000 : null,
+            witness: null,
+            repair: null,
+          },
         },
       })
     if (path.endsWith("/inventory"))
@@ -2858,6 +3081,9 @@ test("Raft automation hold requires review and keeps rebalance disabled", async 
   })
   await page.getByRole("link", { name: /Inspect the affected boots/ }).click()
   await expect(page.getByText(hold_id)).toBeVisible()
+  const probes = page.getByRole("region", { name: "Direct probes" })
+  await expect(probes).toContainText("Probe evidence is stale")
+  await expect(probes).not.toContainText("3 healthy")
   const begin = page.getByRole("button", { name: "Begin topology operation" })
   await expect(begin).toBeDisabled()
   await page.getByRole("button", { name: "Review hold" }).click()
@@ -2870,5 +3096,8 @@ test("Raft automation hold requires review and keeps rebalance disabled", async 
   await page.keyboard.press("Escape")
   await expect(dialog).toBeHidden()
   await expect(page.getByText(/Reviewed at revision 18/)).toBeVisible()
+  await expect(probes).toContainText("999 active peers")
+  await expect(probes).toContainText("996 unknown")
+  await expect(probes).toContainText("Verified 65 seconds")
   await expect(begin).toBeDisabled()
 })
