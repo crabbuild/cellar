@@ -64,6 +64,81 @@ fn retune_promotion(body: &[u8], compile: u32) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+// Offsets in the pinned single-CPU kernel's kwemu State, relative to
+// the CPU pointer in local 0. The compiler increments compiles after
+// the cost update. Its count is a scheduling hint, never an admission
+// decision: the host still charges every translation and binding.
+const THRESHOLD: u64 = 9_292_116;
+const GROW_THRESHOLD: u64 = THRESHOLD + 24;
+const COMPILES: u64 = THRESHOLD + 2124;
+const EARLY_COMPILES: i64 = 128;
+
+fn field(offset: u64, align: u32) -> wasm_encoder::MemArg {
+    wasm_encoder::MemArg {
+        offset,
+        align,
+        target: wasm_encoder::MemArgTarget::Memory(0),
+        ordering: None,
+    }
+}
+
+// Grow frequently taken exits quickly while discovering hot paths. Once
+// established, give the resulting regions time to amortize compilation.
+// Keep the original promotion cost for early blocks. Neither branch changes
+// an existing block's counters or the guest's choice of a replacement.
+fn pace_regions(body: Vec<u8>) -> Result<Vec<u8>> {
+    let function = wasmparser::FunctionBody::new(wasmparser::BinaryReader::new(&body, 0));
+    let mut insert = None;
+    let mut increment = false;
+    let mut reader = function.get_operators_reader()?;
+    while !reader.eof() {
+        match reader.read()? {
+            Operator::I32Store { memarg } if memarg.offset == THRESHOLD => {
+                ensure!(insert.is_none(), "duplicate kwemu cost store");
+                insert = Some(reader.original_position() as usize);
+            }
+            Operator::I64Store { memarg } if memarg.offset == COMPILES => {
+                ensure!(
+                    insert.is_some() && !increment,
+                    "unexpected kwemu compile counter"
+                );
+                increment = true;
+            }
+            _ => {}
+        }
+    }
+    ensure!(increment, "missing kwemu compile counter");
+    let at = insert.context("missing kwemu cost store")?;
+    let mut out = Vec::with_capacity(body.len() + 64);
+    out.extend_from_slice(&body[..at]);
+    for op in [
+        LocalGet(0),
+        I32WrapI64,
+        I64Load(field(COMPILES, 3)),
+        I64Const(EARLY_COMPILES),
+        I64LtU,
+        If(BlockType::Empty),
+        LocalGet(0),
+        I32WrapI64,
+        I32Const(1024),
+        I32Store(field(GROW_THRESHOLD, 2)),
+        Else,
+        LocalGet(0),
+        I32WrapI64,
+        I32Const(128 * 1024),
+        I32Store(field(GROW_THRESHOLD, 2)),
+        LocalGet(0),
+        I32WrapI64,
+        I32Const(4 * 1024 * 1024),
+        I32Store(field(THRESHOLD, 2)),
+        End,
+    ] {
+        op.encode(&mut out);
+    }
+    out.extend_from_slice(&body[at..]);
+    Ok(out)
+}
+
 pub(super) struct Plan {
     compile: u32,
     block: u32,
@@ -210,7 +285,7 @@ impl Plan {
             .context("unknown kernel function")?;
         if defined == TRANSLATE {
             ensure!(slot == 0, "unexpected kwemu compiler slot");
-            return retune_promotion(body, self.compile).map(Some);
+            return pace_regions(retune_promotion(body, self.compile)?).map(Some);
         }
         if slot == 0 {
             return Ok(None);
@@ -293,6 +368,85 @@ mod tests {
         assert!(retune_promotion(&changed, 3).is_err());
         assert!(retune_promotion(&body(100), 3).is_err());
         assert!(retune_promotion(&original[..original.len() - 6], 3).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn growth_changes_after_warmup_without_touching_the_compile_counter() -> Result<()> {
+        use wasm_encoder::{
+            CodeSection, ExportKind, ExportSection, FunctionSection, MemorySection, MemoryType,
+            Module, TypeSection, ValType,
+        };
+        use wasmtime::{Engine, Instance, Store};
+
+        let mut body = vec![0];
+        for op in [
+            LocalGet(0),
+            I32WrapI64,
+            I32Const(PROMOTION_THRESHOLD),
+            I32Store(field(THRESHOLD, 2)),
+            LocalGet(0),
+            I32WrapI64,
+            LocalGet(0),
+            I32WrapI64,
+            I64Load(field(COMPILES, 3)),
+            I64Const(1),
+            I64Add,
+            I64Store(field(COMPILES, 3)),
+            End,
+        ] {
+            op.encode(&mut body);
+        }
+        assert!(pace_regions(vec![0, 11]).is_err());
+        let mut duplicate = body[..body.len() - 1].to_vec();
+        duplicate.extend_from_slice(&body[1..]);
+        assert!(pace_regions(duplicate).is_err());
+        let mut types = TypeSection::new();
+        types.ty().function([ValType::I64], []);
+        let mut functions = FunctionSection::new();
+        functions.function(0);
+        let mut memory = MemorySection::new();
+        memory.memory(MemoryType {
+            minimum: 144,
+            maximum: Some(144),
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        let mut exports = ExportSection::new();
+        exports.export("memory", ExportKind::Memory, 0);
+        exports.export("compile", ExportKind::Func, 0);
+        let mut code = CodeSection::new();
+        code.raw(&pace_regions(body)?);
+        let mut module = Module::new();
+        module
+            .section(&types)
+            .section(&functions)
+            .section(&memory)
+            .section(&exports)
+            .section(&code);
+        let engine = Engine::default();
+        let module = wasmtime::Module::new(&engine, module.finish())?;
+        let mut store = Store::new(&engine, ());
+        let instance = Instance::new(&mut store, &module, &[])?;
+        let ram = instance.get_memory(&mut store, "memory").unwrap();
+        let compile = instance.get_typed_func::<i64, ()>(&mut store, "compile")?;
+        let cpu = 64;
+        ram.write(
+            &mut store,
+            cpu + COMPILES as usize,
+            &(EARLY_COMPILES - 1).to_le_bytes(),
+        )?;
+        for (count, grow, threshold) in [
+            (EARLY_COMPILES, 1024_i32, PROMOTION_THRESHOLD),
+            (EARLY_COMPILES + 1, 128 * 1024, 4 * 1024 * 1024),
+        ] {
+            compile.call(&mut store, cpu as i64)?;
+            let data = &ram.data(&store)[cpu..];
+            assert_eq!(&data[COMPILES as usize..][..8], &count.to_le_bytes());
+            assert_eq!(&data[GROW_THRESHOLD as usize..][..4], &grow.to_le_bytes());
+            assert_eq!(&data[THRESHOLD as usize..][..4], &threshold.to_le_bytes());
+        }
         Ok(())
     }
 }
