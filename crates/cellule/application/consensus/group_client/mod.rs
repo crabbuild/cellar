@@ -410,6 +410,7 @@ impl RaftCells {
     }
 
     pub(crate) fn begin_node_drain(&self) {
+        self.handle.core.runtime.close_inbound_handoffs();
         let _ = self.handle.admission.seal();
     }
 

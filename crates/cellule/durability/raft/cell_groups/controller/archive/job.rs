@@ -5,8 +5,8 @@
 use super::reuse::{Admission, Eligibility};
 use super::*;
 use crate::raft::catalog::CheckedBirth;
-use crate::raft::cell_groups::archive::CellGroupArchiveAllocationPlan;
 use crate::raft::cell_groups::archive::ObjectReuse;
+use crate::raft::cell_groups::archive::{AllocationStart, CellGroupArchiveAllocationPlan};
 use crate::raft::performance::Operation;
 use journal::{Journal, Pending, Record};
 
@@ -136,6 +136,7 @@ pub(super) struct Driven {
     pub coverage: CellGroupArchiveCoverage,
     pub published: GroupManifest,
     pub maintenance_pending: bool,
+    pub selected_predecessor: bool,
     pub eligibility: Option<Eligibility>,
 }
 
@@ -186,6 +187,7 @@ pub(super) async fn verify_retained(
         coverage,
         published,
         maintenance_pending: record.retire.is_some() || !matches!(record.pending, Pending::None),
+        selected_predecessor: false,
         eligibility: None,
     })
 }
@@ -224,6 +226,7 @@ async fn select(
         eligibility: Some(proving(&coverage, eligibility)),
         coverage,
         maintenance_pending: record.retire.is_some(),
+        selected_predecessor: true,
     })
 }
 
@@ -353,11 +356,15 @@ async fn acquire(
     registration: &CellGroupArchiveRegistration,
     execution: &ControllerExecution,
     record: &mut Record,
-    intent: &CellGroupArchiveIntent,
+    (intent, start): (&CellGroupArchiveIntent, Option<AllocationStart<'_>>),
     objects: Option<&ObjectReuse>,
     eligibility: Eligibility,
 ) -> Result<Driven> {
-    let hold = match context.registry.acquire(execution, intent).await {
+    let hold = match context
+        .registry
+        .acquire_from(execution, intent, start)
+        .await
+    {
         Ok(hold) => hold,
         Err(error @ (CellGroupArchiveError::Expired | CellGroupArchiveError::Conflict)) => {
             if matches!(
@@ -436,6 +443,7 @@ pub(super) async fn drive(
             published: coverage.marker().clone(),
             coverage,
             maintenance_pending: !allocation_ready || !matches!(record.pending, Pending::None),
+            selected_predecessor: false,
             eligibility: Some(Eligibility::existing(admitted_through)),
         }));
     }
@@ -454,6 +462,7 @@ pub(super) async fn drive(
                     published: coverage.marker().clone(),
                     coverage: coverage.clone(),
                     maintenance_pending: false,
+                    selected_predecessor: false,
                     eligibility: None,
                 }));
             }
@@ -525,6 +534,7 @@ pub(super) async fn drive(
         store(context, execution, &record).await?;
         retirement = Retirement::Unchanged;
     }
+    let mut initial = None;
     if matches!(record.pending, Pending::None) {
         let current = persisted_root(runtime, registration.birth.route().history).await?;
         if let Some(head) = &record.head {
@@ -566,6 +576,7 @@ pub(super) async fn drive(
                     eligibility: Some(proving(&coverage, Eligibility::existing(admitted_through))),
                     coverage,
                     maintenance_pending: !allocation_ready,
+                    selected_predecessor: false,
                 }));
             }
         }
@@ -591,7 +602,7 @@ pub(super) async fn drive(
                 .map_err(Error::Runtime)?
                 .role
                 == crate::raft::hosting::RaftReplicaRole::Leader;
-        let allocation = context
+        let (allocation, start) = context
             .registry
             .prepare_archive_allocation(execution, publishing, |selected| {
                 selected == &current
@@ -608,6 +619,7 @@ pub(super) async fn drive(
             CellGroupArchiveAllocationPlan::Upload(intent) => Pending::Reserve(intent),
         };
         store(context, execution, &record).await?;
+        initial = Some(start);
     }
     if let Pending::Acquire(intent) = record.pending.clone() {
         return performance
@@ -618,7 +630,7 @@ pub(super) async fn drive(
                     registration,
                     execution,
                     &mut record,
-                    &intent,
+                    (&intent, initial),
                     objects,
                     Eligibility::existing(admitted_through),
                 ),
@@ -630,7 +642,11 @@ pub(super) async fn drive(
     // and returns to the ordinary retry cadence instead of spinning.
     let mut renewed = false;
     while let Pending::Reserve(intent) = record.pending.clone() {
-        match context.registry.reserve(execution, &intent).await {
+        match context
+            .registry
+            .reserve_from(execution, &intent, initial.take())
+            .await
+        {
             Ok(ticket) => record.pending = Pending::Upload(ticket),
             Err(error @ (CellGroupArchiveError::Expired | CellGroupArchiveError::Conflict))
                 if !renewed =>
@@ -662,7 +678,7 @@ pub(super) async fn drive(
                                 registration,
                                 execution,
                                 &mut record,
-                                &intent,
+                                (&intent, None),
                                 objects,
                                 Eligibility::existing(admitted_through),
                             ),

@@ -33,6 +33,7 @@ type Backing = (Arc<dyn ObjectStore>, Arc<dyn ObjectStore>, (Bucket, Bucket));
 #[derive(Default, Debug, serde::Serialize)]
 struct Counts {
     attempts: BTreeMap<&'static str, BTreeMap<&'static str, usize>>,
+    read_detail: BTreeMap<&'static str, BTreeMap<&'static str, usize>>,
     statuses: BTreeMap<u16, usize>,
     pending: usize,
     cancelled: usize,
@@ -84,6 +85,32 @@ fn family(key: &str) -> &'static str {
     }
 }
 
+pub(in super::super) fn production_archive() -> Result<bool> {
+    match std::env::var("CELLULE_BENCH_PRODUCTION_ARCHIVE") {
+        Ok(value) => Ok(value.parse()?),
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+// Fixed labels only. Never record a key, a bucket, or a query string.
+fn read_detail(key: &str) -> &'static str {
+    if key.ends_with("/ownership/registry") {
+        "registry"
+    } else if key.ends_with("/ownership/identity") {
+        "identity"
+    } else if key.ends_with("/head") {
+        "head"
+    } else if key.ends_with("/pin") {
+        "pin"
+    } else {
+        ["roots", "tails", "indexes", "entries", "chunks", "pages"]
+            .into_iter()
+            .find(|kind| key.split('/').any(|part| part == *kind))
+            .unwrap_or("other")
+    }
+}
+
 fn method(req: &HttpRequest) -> &'static str {
     match req.method().as_str() {
         "GET"
@@ -131,6 +158,15 @@ impl HttpService for Client {
         {
             let mut c = counts.lock();
             c.pending += 1;
+            if matches!(family, "archive" | "group_directory")
+                && matches!(verb, "GET" | "HEAD" | "LIST")
+            {
+                *c.read_detail
+                    .entry(family)
+                    .or_default()
+                    .entry(read_detail(key))
+                    .or_default() += 1;
+            }
             *c.attempts
                 .entry(family)
                 .or_default()
@@ -158,7 +194,12 @@ pub(in super::super) struct Window {
 }
 
 impl Window {
-    pub(in super::super) async fn finish(self, workload: serde_json::Value) -> Result<()> {
+    pub(in super::super) async fn finish(self, mut workload: serde_json::Value) -> Result<()> {
+        workload["archive_interval_ms"] = json!(if production_archive()? {
+            cellule::raft::hosting::CellGroupArchiveLimits::default().background_interval_ms
+        } else {
+            100
+        });
         let sample = self.meter.0.lock().take().context("missing S3 sample")?;
         let elapsed_ms = mono_ms() - self.start;
         let deadline = mono_ms() + 6000;

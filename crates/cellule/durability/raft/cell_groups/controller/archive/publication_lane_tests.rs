@@ -36,3 +36,27 @@ fn a_waiting_output_can_run_while_another_publication_is_entered() {
     manager.job = None;
     assert_eq!(manager.publication_lane(), Some(PublicationLane::Primary));
 }
+
+#[test]
+fn only_quiet_predecessor_cleanup_can_wait_for_the_next_cut() {
+    use super::defer_quiet_release;
+    assert!(defer_quiet_release(99, 100, true, false));
+    assert!(!defer_quiet_release(100, 100, true, false));
+    assert!(!defer_quiet_release(99, 100, false, false));
+    assert!(!defer_quiet_release(99, 100, true, true));
+    assert!(!defer_quiet_release(0, 0, true, false));
+}
+
+#[test]
+fn follower_adoption_spreads_only_the_first_apply_and_never_postpones_pressure() {
+    let mut adoption = super::Adoption::default();
+    assert!(!adoption.waits(0, false));
+    adoption.applied(100, true, false, || 500);
+    assert!(adoption.waits(200, false));
+    assert!(!adoption.waits(200, true));
+    adoption.applied(590, false, false, || panic!("must not postpone"));
+    assert!(!adoption.waits(600, false));
+    adoption.applied(700, true, false, || 750);
+    adoption.applied(701, false, true, || panic!("urgent cut"));
+    assert!(!adoption.waits(701, false));
+}

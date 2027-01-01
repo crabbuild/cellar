@@ -328,6 +328,7 @@ pub fn checkpoint_limits() -> CellGroupCheckpointLimits {
 pub enum ArchiveSetup {
     Disabled,
     Initialized,
+    Production,
     Missing,
 }
 
@@ -674,6 +675,14 @@ impl ManagedCluster {
                 }
                 if archives != ArchiveSetup::Disabled {
                     archives::configure(&mut config);
+                    if archives == ArchiveSetup::Production {
+                        config
+                            .shared
+                            .archive
+                            .as_mut()
+                            .expect("configured archive")
+                            .io = Default::default();
+                    }
                 }
                 config.host.automatic_partitions = options.partitions.clone().map(|mut options| {
                     options.service.transition.coordinate = i == 3;
@@ -783,7 +792,11 @@ impl ManagedCluster {
                     .await
                     .context("publish the first group")?
             };
-            if archives == ArchiveSetup::Initialized && !public_operator {
+            if matches!(
+                archives,
+                ArchiveSetup::Initialized | ArchiveSetup::Production
+            ) && !public_operator
+            {
                 archives::initialize(f, &adapter, history, roots[0].path())
                     .await
                     .context("initialize the first group's archive")?;

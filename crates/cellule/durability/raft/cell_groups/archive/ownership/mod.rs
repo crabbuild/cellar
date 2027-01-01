@@ -230,6 +230,16 @@ pub(super) struct Protection {
     pub pending_generations: Vec<u64>,
 }
 
+/// A single-use conditional write candidate. It cannot confirm an allocation.
+/// Keep its budget charged through the local journal write. Recovery has no
+/// candidate and must always inspect the live registry.
+pub(in crate::raft::cell_groups) struct AllocationStart<'a> {
+    registry: &'a CellGroupArchiveRegistry,
+    digest: [u8; 32],
+    observed: Box<(State, UpdateVersion)>,
+    permit: Arc<Permit>,
+}
+
 /// Conditional storage adapter for one exact group route and registry identity.
 /// Owns no Raft engine and cannot grant membership or application durability.
 #[derive(Clone)]
@@ -550,29 +560,43 @@ impl CellGroupArchiveRegistry {
         domain: &impl CellGroupArchiveExecution,
         publishing: bool,
         should_acquire: impl FnOnce(&GroupManifest) -> bool + Send,
-    ) -> Result<CellGroupArchiveAllocationPlan> {
+    ) -> Result<(CellGroupArchiveAllocationPlan, AllocationStart<'_>)> {
         domain
             .run(async {
-                let _io = self.archive.admit()?;
-                let state = self.load().await?.0;
-                if let Some(root) = &state.selected {
+                let permit = self.archive.admit()?;
+                let (state, version) = self.load().await?;
+                let acquire = if let Some(root) = &state.selected {
                     // Preserve the hold preflight even when publication needs a new cut.
                     let acquisition =
                         self.intent(&state, Action::Acquire { root: root.clone() })?;
                     if should_acquire(&root.marker) {
-                        return Ok(CellGroupArchiveAllocationPlan::Acquire(acquisition));
-                    }
-                    if !publishing {
+                        Some(acquisition)
+                    } else if !publishing {
                         return Err(CellGroupArchiveError::Busy);
+                    } else {
+                        None
                     }
-                }
-                self.intent(
-                    &state,
-                    Action::Reserve {
-                        parent: state.selected.clone(),
-                    },
-                )
-                .map(CellGroupArchiveAllocationPlan::Upload)
+                } else {
+                    None
+                };
+                let plan = match acquire {
+                    Some(intent) => CellGroupArchiveAllocationPlan::Acquire(intent),
+                    None => CellGroupArchiveAllocationPlan::Upload(self.intent(
+                        &state,
+                        Action::Reserve {
+                            parent: state.selected.clone(),
+                        },
+                    )?),
+                };
+                let (CellGroupArchiveAllocationPlan::Acquire(intent)
+                | CellGroupArchiveAllocationPlan::Upload(intent)) = &plan;
+                let start = AllocationStart {
+                    registry: self,
+                    digest: intent.digest()?,
+                    observed: Box::new((state, version)),
+                    permit,
+                };
+                Ok((plan, start))
             })
             .await
             .map_err(|_| CellGroupArchiveError::Stopped)?
@@ -622,13 +646,21 @@ impl CellGroupArchiveRegistry {
         domain: &impl CellGroupArchiveExecution,
         intent: &CellGroupArchiveIntent,
     ) -> Result<CellGroupArchiveUploadTicket> {
+        self.reserve_from(domain, intent, None).await
+    }
+
+    pub(in crate::raft::cell_groups) async fn reserve_from(
+        &self,
+        domain: &impl CellGroupArchiveExecution,
+        intent: &CellGroupArchiveIntent,
+        start: Option<AllocationStart<'_>>,
+    ) -> Result<CellGroupArchiveUploadTicket> {
         if !matches!(intent.action, Action::Reserve { .. }) {
             return Err(CellGroupArchiveError::Invalid("upload intent purpose"));
         }
         domain
             .run(async {
-                let _io = self.archive.admit()?;
-                match self.commit(intent).await? {
+                match self.allocate_from(intent, start).await? {
                     Allocation::Upload(ticket) => Ok(ticket),
                     _ => Err(CellGroupArchiveError::Invalid("upload allocation purpose")),
                 }
@@ -660,13 +692,21 @@ impl CellGroupArchiveRegistry {
         domain: &impl CellGroupArchiveExecution,
         intent: &CellGroupArchiveIntent,
     ) -> Result<CellGroupArchiveHold> {
+        self.acquire_from(domain, intent, None).await
+    }
+
+    pub(in crate::raft::cell_groups) async fn acquire_from(
+        &self,
+        domain: &impl CellGroupArchiveExecution,
+        intent: &CellGroupArchiveIntent,
+        start: Option<AllocationStart<'_>>,
+    ) -> Result<CellGroupArchiveHold> {
         if !matches!(intent.action, Action::Acquire { .. }) {
             return Err(CellGroupArchiveError::Invalid("acquire intent purpose"));
         }
         domain
             .run(async {
-                let _io = self.archive.admit()?;
-                match self.commit(intent).await? {
+                match self.allocate_from(intent, start).await? {
                     Allocation::Hold(hold) => Ok(*hold),
                     _ => Err(CellGroupArchiveError::Invalid("hold allocation purpose")),
                 }
@@ -709,7 +749,32 @@ impl CellGroupArchiveRegistry {
         Ok(intent)
     }
 
+    async fn allocate_from(
+        &self,
+        intent: &CellGroupArchiveIntent,
+        start: Option<AllocationStart<'_>>,
+    ) -> Result<Allocation> {
+        let (_io, observed) = match start {
+            Some(start) => {
+                if !std::ptr::eq(self, start.registry) || intent.digest()? != start.digest {
+                    return Err(CellGroupArchiveError::Conflict);
+                }
+                (start.permit, Some(start.observed))
+            }
+            None => (self.archive.admit()?, None),
+        };
+        self.commit_from(intent, observed).await
+    }
+
     pub(super) async fn commit(&self, intent: &CellGroupArchiveIntent) -> Result<Allocation> {
+        self.commit_from(intent, None).await
+    }
+
+    async fn commit_from(
+        &self,
+        intent: &CellGroupArchiveIntent,
+        mut candidate: Option<Box<(State, UpdateVersion)>>,
+    ) -> Result<Allocation> {
         if intent.registry != self.identity.id {
             return Err(CellGroupArchiveError::Conflict);
         }
@@ -719,10 +784,18 @@ impl CellGroupArchiveRegistry {
             1
         };
         for _ in 0..attempts {
-            let (mut state, version) = self.load_state().await?;
-            if let Some(result) = state.reconcile(intent)? {
-                return Ok(result);
-            }
+            // Only a fresh observation can establish an earlier success.
+            // A candidate must win the exact version CAS below.
+            let (mut state, version) = match candidate.take() {
+                Some(pair) => *pair,
+                None => {
+                    let pair = self.load_state().await?;
+                    if let Some(result) = pair.0.reconcile(intent)? {
+                        return Ok(result);
+                    }
+                    pair
+                }
+            };
             let revision = state.revision;
             let allocation = state.allocate(intent)?;
             state.check(&self.identity)?;
@@ -739,11 +812,10 @@ impl CellGroupArchiveRegistry {
             if outcome.is_ok() {
                 return Ok(allocation);
             }
-            let observed = self
+            let (observed, version) = self
                 .load_state()
                 .await
-                .map_err(|_| CellGroupArchiveError::Unconfirmed)?
-                .0;
+                .map_err(|_| CellGroupArchiveError::Unconfirmed)?;
             if let Some(result) = observed.reconcile(intent)? {
                 return Ok(result);
             }
@@ -761,6 +833,7 @@ impl CellGroupArchiveRegistry {
             }
             // A confirmed CAS loss can retry the same live publication. The
             // next attempt rechecks the exact pending ticket and selected cut.
+            candidate = Some(Box::new((observed, version)));
         }
         Err(CellGroupArchiveError::Conflict)
     }
@@ -799,6 +872,22 @@ impl CellGroupArchiveRegistry {
             .find(|p| &p.ticket == ticket)
             .cloned()
             .ok_or(CellGroupArchiveError::Expired)
+    }
+
+    /// Check both protections against one live version before successor I/O.
+    pub(super) async fn pending_parent(
+        &self,
+        ticket: &CellGroupArchiveUploadTicket,
+        hold: &CellGroupArchiveHold,
+    ) -> Result<Descriptor> {
+        if ticket.registry != self.identity.id || hold.registry != self.identity.id {
+            return Err(CellGroupArchiveError::Conflict);
+        }
+        let state = self.load_state().await?.0;
+        if !state.pending.iter().any(|p| &p.ticket == ticket) || !state.retains(hold) {
+            return Err(CellGroupArchiveError::Expired);
+        }
+        Ok(hold.root.clone())
     }
 
     pub(super) async fn protection(&self) -> Result<Protection> {
@@ -1002,11 +1091,11 @@ impl CellGroupArchiveRegistry {
         retire: impl Fn(&mut State) -> Result<bool> + Send,
     ) -> Result<()> {
         let _io = self.archive.admit()?;
+        let (mut state, mut version) = self.load_state().await?;
+        if !retire(&mut state)? {
+            return Ok(());
+        }
         for _ in 0..8 {
-            let (mut state, version) = self.load_state().await?;
-            if !retire(&mut state)? {
-                return Ok(());
-            }
             state.check(&self.identity)?;
             let outcome = self
                 .write(
@@ -1019,11 +1108,10 @@ impl CellGroupArchiveRegistry {
             if outcome.is_ok() {
                 return Ok(());
             }
-            let mut observed = self
+            let (mut observed, token) = self
                 .load_state()
                 .await
-                .map_err(|_| CellGroupArchiveError::Unconfirmed)?
-                .0;
+                .map_err(|_| CellGroupArchiveError::Unconfirmed)?;
             if !retire(&mut observed)? {
                 return Ok(());
             }
@@ -1034,6 +1122,8 @@ impl CellGroupArchiveRegistry {
                         | object_store::Error::AlreadyExists { .. }
                 ))
             ) {
+                state = observed;
+                version = token;
                 continue;
             }
             return Err(CellGroupArchiveError::Unconfirmed);

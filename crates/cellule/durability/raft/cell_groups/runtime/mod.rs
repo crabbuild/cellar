@@ -228,6 +228,7 @@ struct Handle {
     snapshot_hints: Arc<Budget>,
     read_pins: Arc<Budget>,
     transport_claimed: AtomicBool,
+    handoffs_closed: Arc<AtomicBool>,
     peers: PeerSenderSlot,
     closing: Arc<AtomicBool>,
     terminal: Arc<Terminal>,
@@ -487,6 +488,7 @@ impl CellGroupRuntime {
                 options: options.clone(),
                 requests: sender,
                 transport_claimed: AtomicBool::new(false),
+                handoffs_closed: Arc::default(),
                 peers: peers.clone(),
                 closing: closing.clone(),
                 terminal: terminal.clone(),
@@ -640,6 +642,13 @@ impl CellGroupRuntime {
         }
     }
 
+    /// Stop accepting new inbound leadership transfers for this boot.
+    /// The Raft owner checks at execution, including messages queued before
+    /// shutdown and groups attaching concurrently with the admission seal.
+    pub(crate) fn close_inbound_handoffs(&self) {
+        self.inner.handoffs_closed.store(true, Ordering::Release);
+    }
+
     /// Attach a member whose committed entries each reach its files before
     /// they serve. The embedding prepares every apply this runtime issues.
     pub async fn attach(
@@ -713,6 +722,7 @@ impl CellGroupRuntime {
             )))
             .await
             .map_err(|_| RuntimeError::Closed)??;
+        owner.handoffs_closed = Some(self.inner.handoffs_closed.clone());
         if let Some(applier) = applier {
             owner.defer_apply(applier)?;
         }

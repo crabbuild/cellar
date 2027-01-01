@@ -501,6 +501,13 @@ async fn boot(
                 Services::None | Services::Hybrid(_) | Services::Churn | Services::Load { .. }
             )
     );
+    let archives = if matches!(&services, Services::Full(_))
+        && service_fleet::benchmark::production_archive()?
+    {
+        ArchiveSetup::Production
+    } else {
+        ArchiveSetup::Initialized
+    };
     let prepared = services
         .prepare(&first, remote.clone(), &ca, &owners, fallback)
         .await?;
@@ -508,7 +515,7 @@ async fn boot(
     let mut cluster = Box::pin(ManagedCluster::start_with_applications(
         first,
         &[7],
-        ArchiveSetup::Initialized,
+        archives,
         false,
         None,
         FirstGroupSetup::Normal,

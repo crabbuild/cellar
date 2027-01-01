@@ -457,6 +457,9 @@ struct PendingApply {
 
 pub struct CellGroupOwner {
     log_admission: super::log_admission::LogAdmission,
+    // Shared by all groups attached to the same host runtime. A standalone
+    // owner has no node drain. This never changes voting membership.
+    pub(super) handoffs_closed: Option<Arc<AtomicBool>>,
     leader_term: Arc<AtomicU64>,
     source_epoch: Arc<AtomicU64>,
     source_identity: (u64, u64),
@@ -632,6 +635,7 @@ impl CellGroupOwner {
         group.leadership.publish(&leader_term);
         Ok(Self {
             log_admission: Default::default(),
+            handoffs_closed: None,
             leader_term,
             source_epoch: Arc::new(AtomicU64::new(1)),
             source_identity: (0, 0),
@@ -2548,9 +2552,17 @@ impl CellGroupOwner {
             &[]
         };
         let mut admission = self.log_admission.prepare(&self.group, entries, None)?;
-        if message.get_msg_type() == MessageType::MsgTimeoutNow && !self.incoming_voter() {
-            // Preserve higher-term evidence from a stale handoff without
-            // starting an outgoing-only campaign or recording a self-vote.
+        if message.get_msg_type() == MessageType::MsgTimeoutNow
+            && (!self.incoming_voter()
+                || self
+                    .handoffs_closed
+                    .as_ref()
+                    .is_some_and(|closed| closed.load(Ordering::Acquire)))
+        {
+            // A peer can request a handoff after our drain has already
+            // visited this group. Preserve higher-term evidence without
+            // starting a transfer campaign or recording a self-vote.
+            // Ordinary voting, replication and local apply remain live.
             if message.term > self.node.raft.term {
                 self.node.raft.become_follower(message.term, 0);
             }
