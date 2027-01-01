@@ -885,19 +885,20 @@ impl Prepared {
 // Sample counters and time together. Do not stop writers or omit traffic
 // while waiting for the individual profile to finish its pending read-backs.
 async fn heartbeat_cut(store: &super::fixture::fault::Store) -> Result<(u64, usize, usize, usize)> {
-    let start = mono_ms();
+    // Count attempts and elapsed time at one instant. Later requests belong
+    // to the next window. They cannot delay or satisfy this receipt check.
+    let cut = {
+        let traffic = store.availability.lock().unwrap();
+        (mono_ms(), traffic.writes, traffic.reads, traffic.history)
+    };
     loop {
-        {
-            let traffic = store.availability.lock().unwrap();
-            let now = mono_ms();
-            ensure!(
-                now - start < 1_000,
-                "heartbeat sample boundary timed out with {} outstanding writes",
-                traffic.outstanding
-            );
-            if traffic.outstanding == 0 {
-                return Ok((now, traffic.writes, traffic.reads, traffic.history));
-            }
+        let pending = store.availability.lock().unwrap().pending_through(cut.1);
+        ensure!(
+            mono_ms() - cut.0 < 1_000,
+            "heartbeat sample boundary timed out with {pending} outstanding writes"
+        );
+        if pending == 0 {
+            return Ok(cut);
         }
         sleep(Duration::from_millis(1)).await;
     }
@@ -910,22 +911,47 @@ fn heartbeat_sample_requires_the_current_version_of_each_written_key() {
     let mut traffic = AvailabilityTraffic::default();
     let a = Path::from("a");
     let b = Path::from("b");
-    traffic.begin_write(true);
-    traffic.written(&a, Some("one"));
-    traffic.begin_write(true);
-    traffic.written(&b, Some("two"));
+    let first = traffic.begin_write(true);
+    traffic.written(first, &a, Some("one"));
+    let second = traffic.begin_write(true);
+    traffic.written(second, &b, Some("two"));
     traffic.fetched(&a, Some("two"));
     traffic.fetched(&b, None);
-    assert_eq!(traffic.outstanding, 2);
+    assert_eq!(traffic.pending_through(second), 2);
     traffic.fetched(&a, Some("one"));
     traffic.fetched(&a, Some("one"));
-    assert_eq!(traffic.outstanding, 1);
+    assert_eq!(traffic.pending_through(second), 1);
     traffic.fetched(&b, Some("two"));
-    assert_eq!(traffic.outstanding, 0);
-    traffic.begin_write(true);
-    traffic.written(&a, Some("null"));
+    assert_eq!(traffic.pending_through(second), 0);
+    let missing = traffic.begin_write(true);
+    traffic.written(missing, &a, Some("null"));
     traffic.fetched(&a, Some("null"));
-    assert_eq!(traffic.outstanding, 1);
+    assert_eq!(traffic.pending_through(missing), 1);
+}
+
+#[test]
+fn heartbeat_cut_waits_for_prior_puts_while_new_ones_continue() {
+    use super::fixture::fault::AvailabilityTraffic;
+    use object_store::path::Path;
+    let mut traffic = AvailabilityTraffic::default();
+    let a = Path::from("a");
+    let b = Path::from("b");
+    let cut = traffic.begin_write(true);
+    let later = traffic.begin_write(true);
+    traffic.written(later, &b, Some("two"));
+    traffic.fetched(&b, Some("two"));
+    assert_eq!(traffic.pending_through(cut), 1);
+    let next = traffic.begin_write(true);
+    traffic.written(cut, &a, Some("one"));
+    traffic.fetched(&a, Some("one"));
+    assert_eq!(traffic.pending_through(cut), 0);
+    assert_eq!(traffic.pending_through(next), 1);
+
+    // A cancelled PUT cannot disappear when a later write to that key succeeds.
+    let last = traffic.begin_write(true);
+    traffic.written(last, &b, Some("three"));
+    traffic.fetched(&b, Some("three"));
+    assert_eq!(traffic.pending_through(last), 1);
 }
 
 // Exercise exactly one application in both profiles. The lookup has no

@@ -318,34 +318,45 @@ impl NamespaceReadGate {
     }
 }
 
-// A fixed timer can split an individual PUT from its receipt GET. Keep
-// counting traffic until we can take a cut between complete pairs. Missing
-// versions and cancelled operations cannot be masked by unrelated GETs.
+// Number each PUT before dispatch. A sample waits for its own exact-version
+// receipt GETs, even when other services keep issuing PUTs throughout the cut.
+// Missing versions and cancelled operations must stay pending.
 #[derive(Debug, Default)]
 pub struct AvailabilityTraffic {
     pub writes: usize,
     pub reads: usize,
     pub history: usize,
-    pub outstanding: usize,
-    versions: std::collections::HashMap<Path, String>,
+    pending: std::collections::BTreeSet<usize>,
+    versions: std::collections::HashMap<Path, (String, usize)>,
 }
 
 impl AvailabilityTraffic {
-    pub fn begin_write(&mut self, individual: bool) {
+    pub fn begin_write(&mut self, individual: bool) -> usize {
         self.writes += 1;
-        self.outstanding += usize::from(individual);
+        if individual {
+            self.pending.insert(self.writes);
+        }
+        self.writes
     }
 
-    pub fn written(&mut self, path: &Path, version: Option<&str>) {
+    pub fn pending_through(&self, writes: usize) -> usize {
+        self.pending.range(..=writes).count()
+    }
+
+    pub fn written(&mut self, write: usize, path: &Path, version: Option<&str>) {
         if let Some(version) = version.filter(|v| !v.is_empty() && *v != "null") {
-            self.versions.insert(path.clone(), version.to_owned());
+            self.versions
+                .insert(path.clone(), (version.to_owned(), write));
         }
     }
 
     pub fn fetched(&mut self, path: &Path, version: Option<&str>) {
-        if version.is_some() && self.versions.get(path).map(String::as_str) == version {
+        let Some((expected, write)) = self.versions.get(path) else {
+            return;
+        };
+        if Some(expected.as_str()) == version {
+            self.pending.remove(write);
             self.versions.remove(path);
-            self.outstanding -= 1;
         }
     }
 }
@@ -638,14 +649,14 @@ impl ObjectStore for Store {
         {
             let individual =
                 self.availability_store.is_some() && path.as_ref().contains("/fleet/availability/");
-            self.availability.lock().unwrap().begin_write(individual);
+            let write = self.availability.lock().unwrap().begin_write(individual);
             if let Some(store) = &self.availability_store {
                 let put = store.put_opts(path, payload, options).await?;
                 if individual {
                     self.availability
                         .lock()
                         .unwrap()
-                        .written(path, put.version.as_deref());
+                        .written(write, path, put.version.as_deref());
                 }
                 if self.lose_batch_reply.swap(false, Ordering::AcqRel) {
                     return Err(failure());

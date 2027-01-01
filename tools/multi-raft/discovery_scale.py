@@ -107,6 +107,7 @@ LIBRARY = (
     "raft::fleet_catalog::service_batches::tests::publisher_reads_are_isolated_from_status_and_other_shards",
     "raft::fleet_catalog::service_batches::tests::shard_placement_is_bounded_and_renewals_align",
     "raft::discovery::quorum_tests::service_fleet::heartbeat_sample_requires_the_current_version_of_each_written_key",
+    "raft::discovery::quorum_tests::service_fleet::heartbeat_cut_waits_for_prior_puts_while_new_ones_continue",
     "raft::fleet_catalog::service_batches::tests::signed_pulses_bind_the_precise_publication_and_predecessor",
     "raft::discovery::service_owner_tests::convergence_waits_for_the_last_boot_revision_even_in_reverse_order",
     "raft::discovery::service_owner_tests::staged_reservations_size_probes_without_publishing_members",
