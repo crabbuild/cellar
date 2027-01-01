@@ -466,6 +466,40 @@ impl Monitor {
         s.observed.insert(peer.node, peer);
     }
 
+    /// A fresh observation may change the order of a bounded fallback list.
+    /// Never add, remove or authorize an assignment from the local roster.
+    pub(super) fn prefer_observed(&self, candidates: &mut [(NodeId, ProposalId)]) {
+        if candidates.len() < 2 {
+            return;
+        }
+        let state = self.0.lock();
+        if state.mode != RaftDiscoveryMode::Active || state.phase != "active" {
+            return;
+        }
+        let Some(source) = state.source.as_ref() else {
+            return;
+        };
+        let Some(trust) = source.fresh() else { return };
+        if !state.last.is_some_and(|at| {
+            source
+                .clock
+                .mono_ms()
+                .ok()
+                .and_then(|now| now.checked_sub(at))
+                .is_some_and(|age| age <= 30_000)
+        }) {
+            return;
+        }
+        candidates.sort_by_key(|(node, boot)| {
+            !trust.1.services.entries.get(node).is_some_and(|row| {
+                !trust.1.revoked(row.ad.certificate)
+                    && Peer::from_service(*node, row).is_ok_and(|peer| {
+                        peer.boot == *boot && state.observed.get(node) == Some(&peer)
+                    })
+            })
+        });
+    }
+
     pub(super) fn observed_names(&self, peers: &BTreeMap<String, Peer>) -> Vec<String> {
         let state = self.0.lock();
         peers

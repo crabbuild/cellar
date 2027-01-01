@@ -17,6 +17,7 @@ mod service_availability;
 mod service_batches;
 mod service_grants;
 mod service_names;
+pub(crate) use service_names::ServiceSelection;
 mod service_observations;
 pub(crate) use service_observations::SERVICE_COLLECT_MS;
 mod service_reads;
