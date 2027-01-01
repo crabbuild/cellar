@@ -471,6 +471,25 @@ class Paired(unittest.TestCase):
             result = validate(dict(data, transfer_bytes=size), 1, profile, False, size)
             self.assertEqual(result["transfer_bytes"], size)
 
+    def test_sustained_rates_and_worst_publications_remain_process_local(self):
+        def process(duration):
+            writes = [publications()[0] for _ in range(4)]
+            writes[1]["reopen"]["publish_us"] = 74
+            writes[3]["reopen"]["publish_us"] = 74
+            writes[0]["fork"]["publish_us"] = 90
+            samples = [[t] * len(METRICS) for t in (300000, 300000, duration, duration)]
+            return dict(samples=samples, publications=writes, seconds=1, peak_rss_bytes=1, cpu_seconds=1)
+
+        runs = [process(25000), process(50000)]
+        report = summarize(runs)
+        self.assertAlmostEqual(report["sustained_shell"]["calls_per_second"], 4e6 / 150000)
+        timings = report["process_timings"]
+        self.assertEqual([r["sustained_shell"]["calls_per_second"] for r in timings], [40, 20])
+        for r in timings:
+            self.assertEqual(r["reopen"], dict(round=2, publish_us=74))
+            self.assertEqual(r["fork"], dict(round=1, publish_us=90))
+        self.assertEqual(summarize(runs[::-1])["process_timings"], timings[::-1])
+
     def test_workspace_phases_explain_each_acknowledged_write(self):
         data = dict(profile="compact", transfer_bytes=65553, cache_hit=True, rewrite_hit=True, compile_us=2,
                     samples=[[1] * len(METRICS)], publications=publications(),

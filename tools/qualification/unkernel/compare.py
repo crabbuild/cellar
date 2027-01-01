@@ -361,6 +361,16 @@ def sustained_shell(runs, shell):
     return report
 
 
+def process_timings(run, shell):
+    """Preserve process order and the first slowest round, including cold writes."""
+    result = {"sustained_shell": sustained_shell([run], shell)}
+    for stage in ("fork", "reopen"):
+        times = [pair[stage]["publish_us"] for pair in run["publications"]]
+        worst = max(times)
+        result[stage] = dict(round=times.index(worst) + 1, publish_us=worst)
+    return result
+
+
 def summarize(runs, metrics=METRICS):
     rows = [row for run in runs for row in run["samples"]]
     if metrics == PIPE_METRICS:
@@ -421,6 +431,10 @@ def summarize(runs, metrics=METRICS):
                 median={k: statistics.median(w[k] for w in writes) for k in PHASES + SIZES},
                 publish_us=percentiles(w["publish_us"] for w in writes))
         latencies["publications"] = publications
+        # A pooled rate can hide a slow process, and the same round may
+        # stall on both a warm and a cold kernel cache.
+        if "shell_loop_us" in metrics:
+            latencies["process_timings"] = [process_timings(run, shell) for run in runs]
         # A periodic database stall can fall on either transaction.
         latencies["combined_publish_us"] = percentiles(
             pair[name]["publish_us"] for run in runs for pair in run["publications"]
