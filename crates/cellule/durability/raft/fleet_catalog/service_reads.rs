@@ -11,6 +11,9 @@ pub enum FleetServiceReadMode {
     /// Honor each resolver and listener's existing configuration.
     #[default]
     Configured,
+    /// Use bounded grants on explicitly armed catalogs and signed batch
+    /// publications. All other services retain fresh authority reads.
+    Granted,
     /// Force independent reads, including for existing clones.
     Direct,
     /// Compare a proposed shared check with a subsequent direct check.

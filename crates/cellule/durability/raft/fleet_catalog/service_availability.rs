@@ -152,6 +152,7 @@ pub struct FleetServiceStatus {
     pub endpoint: FleetServiceEndpoint,
     pub availability: FleetServiceAvailability,
     pub(crate) deadline: Option<u64>,
+    pub(crate) wall_end: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +165,34 @@ pub(super) struct Heartbeat {
     pub(super) sequence: u64,
     pub(super) issued: u64,
     pub(super) predecessor_expiry: u64,
+}
+
+impl FleetServiceStatus {
+    pub(super) fn from_receipt(
+        endpoint: FleetServiceEndpoint,
+        receipt: Option<Receipt>,
+        start: Sample,
+    ) -> Result<Self> {
+        let mut status = FleetServiceStatus {
+            endpoint,
+            availability: FleetServiceAvailability::Unconfirmed,
+            deadline: None,
+            wall_end: u64::MAX,
+        };
+        if let Some(r) = receipt.filter(|r| r.body.matches(&status.endpoint)) {
+            let window = r.body.window();
+            status.deadline = window.deadline(r.modified, start, sample());
+            status.availability = if status.deadline.is_some() {
+                FleetServiceAvailability::Live {
+                    sequence: window.sequence,
+                    expires_at_ms: window.expiry().ok_or(FleetCatalogError::Limit)?,
+                }
+            } else {
+                FleetServiceAvailability::Expired
+            };
+        }
+        Ok(status)
+    }
 }
 
 impl Heartbeat {
@@ -379,24 +408,7 @@ impl FleetCatalog {
                 let Some((endpoint, receipt)) = self.read_service_state(id, purpose).await? else {
                     return Ok(None);
                 };
-                let mut status = FleetServiceStatus {
-                    endpoint,
-                    availability: FleetServiceAvailability::Unconfirmed,
-                    deadline: None,
-                };
-                if let Some(r) = receipt.filter(|r| r.body.matches(&status.endpoint)) {
-                    let window = r.body.window();
-                    status.deadline = window.deadline(r.modified, start, sample());
-                    status.availability = if status.deadline.is_some() {
-                        FleetServiceAvailability::Live {
-                            sequence: window.sequence,
-                            expires_at_ms: window.expiry().ok_or(FleetCatalogError::Limit)?,
-                        }
-                    } else {
-                        FleetServiceAvailability::Expired
-                    };
-                }
-                Ok(Some(status))
+                FleetServiceStatus::from_receipt(endpoint, receipt, start).map(Some)
             }))
             .await
             .map_err(|_| FleetCatalogError::Closed)?

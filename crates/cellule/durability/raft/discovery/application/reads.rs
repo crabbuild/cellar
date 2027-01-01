@@ -104,7 +104,9 @@ impl Reads {
                 .during(async {
                     // A hot endpoint already has a cohort. Issue its fresh
                     // check now. Only singletons collect across endpoints.
-                    if grouped {
+                    if reader.service_read_status().mode == FleetServiceReadMode::Granted {
+                        reader.granted_service_status(node, LIMIT, generation).await
+                    } else if grouped {
                         reader.grouped_service_status(node, LIMIT).await
                     } else {
                         reader
@@ -164,7 +166,10 @@ pub(super) async fn status(
         return direct().await;
     }
     let proposed = shared(reads, phase, catalog, node, policy.generation).await;
-    if policy.mode == FleetServiceReadMode::Configured {
+    if matches!(
+        policy.mode,
+        FleetServiceReadMode::Configured | FleetServiceReadMode::Granted
+    ) {
         if catalog.service_read_status().generation != policy.generation {
             return Err(FleetServiceDialError::Superseded);
         }

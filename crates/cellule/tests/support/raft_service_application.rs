@@ -1492,3 +1492,67 @@ async fn named_watch_tracks_publication_and_withdrawal_but_does_not_authorize() 
     f.close().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires explicit owned versioned RustFS endpoint, bucket and isolated prefix"]
+async fn rustfs_bounded_grants_reject_a_dial_across_independent_revocation() -> Result<()> {
+    let store = fault::Store::around(rustfs::outage_store("service-grants", false)?);
+    let f = Fixture::with_store(store).await?;
+    let (publish, registration) = reserve(&f).await?;
+    let node = registration.reservation.spec.node;
+    let writer = batch_writer(&f).await?;
+    let live = serve_registration(&f, &writer, publish, registration, TIMEOUT, true).await?;
+    let admin = Fixture::catalog(&f.domain, f.bucket.clone())?;
+    let initial = admin.read(TIMEOUT).await?;
+    let cut = admin
+        .open_service_read_grants(&initial, &request(3, initial.revision()), TIMEOUT)
+        .await?
+        .snapshot;
+    let endpoint = admin
+        .resolve_service(node, TIMEOUT)
+        .await?
+        .context("missing publication")?;
+    let granted = f.catalog.set_service_read_mode(0, ReadMode::Granted)?;
+    verify_assignment(&live, endpoint.boot, 1).await?;
+    let before = f.catalog.object_traffic().activity;
+    verify_assignment(&live, endpoint.boot, 2).await?;
+    let after = f.catalog.object_traffic().activity;
+    for (old, new) in [
+        (before.client_resolve, after.client_resolve),
+        (before.client_confirm, after.client_confirm),
+        (before.server_admit, after.server_admit),
+    ] {
+        ensure!(new.gets == old.gets && new.heads == old.heads && new.lists == old.lists);
+    }
+    // Force a new grant read. A second catalog has no access to the reader's
+    // local state and must close the shared gate before denying the leaf.
+    let direct = f
+        .catalog
+        .set_service_read_mode(granted.generation, ReadMode::Direct)?;
+    f.catalog
+        .set_service_read_mode(direct.generation, ReadMode::Granted)?;
+    let (gate, dial) = pause_at_read(&f, &live, 1).await?;
+    let denied = admin
+        .revoke_discovery_certificate(
+            &cut,
+            &request(4, cut.revision()),
+            endpoint
+                .application_certificate
+                .context("missing application pin")?,
+            TIMEOUT,
+        )
+        .await;
+    gate.resume.notify_one();
+    denied?;
+    ensure!(dial.await?.is_err());
+    ensure!(live.resolver.connect(TIMEOUT).await.is_err());
+    ensure!(live.calls.load(Ordering::Acquire) == 2);
+    ensure!(live
+        .task
+        .await?
+        .unwrap_err()
+        .to_string()
+        .contains("superseded or revoked"));
+    f.close().await;
+    Ok(())
+}

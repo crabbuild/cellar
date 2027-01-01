@@ -623,6 +623,22 @@ impl Prepared {
             }
             wait_for_owners(&monitors).await?;
             let cut = catalog.read(TIMEOUT).await?;
+            let cut = if full.is_some() {
+                let opened = catalog
+                    .open_service_read_grants(
+                        &cut,
+                        &service_owner_tests::request(&cut, 8_000_000_000),
+                        TIMEOUT,
+                    )
+                    .await?;
+                catalog.set_service_read_mode(
+                    catalog.service_read_status().generation,
+                    crate::raft::fleet_catalog::FleetServiceReadMode::Granted,
+                )?;
+                opened.snapshot
+            } else {
+                cut
+            };
             ensure!(cut.discovery_service_count() as usize == total);
             ensure!(matches!(
                 catalog

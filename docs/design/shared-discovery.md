@@ -150,8 +150,8 @@ fallback. Never replay a mutation whose outcome is unknown.
 Test 996 registered listeners with four hosts and two three-voter groups separately from
 [1,000 storage hosts](multi-raft/fleet-scale.md#scope-and-sizing). Report live group counts.
 Run the single-process [mixed benchmark](../../tools/multi-raft/full_fleet.py) with
-`--idle-reads-under 100` to check total GET, HEAD and LIST rates. Sharing
-requires a common catalog family and execution domain.
+`--idle-reads-under 100 --assignment-reads-per-thousand-under 50` to check fleet idle reads and combined admission reads under hot and uniform load.
+[Granted reads](discovery-contracts.md) share one catalog family and execution domain. Budget refreshes per independent reader domain.
 
 | Source of S3 requests | Nominal requests per second before retries | What can change |
 | --- | ---: | --- |

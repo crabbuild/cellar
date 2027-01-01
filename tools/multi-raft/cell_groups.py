@@ -1330,6 +1330,7 @@ SUITES = {
          "service_registration::application::rustfs_crashed_service_expires_and_a_late_commit_cannot_revive_it",
          "service_registration::application::rustfs_replacement_rejects_the_interrupted_process_heartbeat",
          "service_registration::application::rustfs_heartbeat_cutover_and_rollback_fence_delayed_writers",
+         "service_registration::application::rustfs_bounded_grants_reject_a_dial_across_independent_revocation",
          "service_registration::application::rustfs_heartbeat_renews_through_two_unavailable_writers",
          "service_registration::application::rustfs_foreground_heartbeat_handoff_checks_remote_epoch_and_offline_rollback"),
         "versioned service heartbeats with reply loss, delayed commit, boot replacement and format rollback",

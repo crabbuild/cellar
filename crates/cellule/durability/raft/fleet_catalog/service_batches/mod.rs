@@ -38,8 +38,14 @@ fn confirmation_generation(
     acknowledged: bool,
     status: FleetServiceReadStatus,
 ) -> Option<u64> {
-    (enabled && sequence > 1 && acknowledged && status.mode == FleetServiceReadMode::Configured)
-        .then_some(status.generation)
+    (enabled
+        && sequence > 1
+        && acknowledged
+        && matches!(
+            status.mode,
+            FleetServiceReadMode::Configured | FleetServiceReadMode::Granted
+        ))
+    .then_some(status.generation)
 }
 
 fn shard(node: NodeId) -> u8 {
@@ -275,6 +281,7 @@ impl Publications {
 pub(super) struct HeartbeatIo {
     pub(super) maintenance: service_observations::Queue<(Head, String)>,
     publications: parking_lot::Mutex<Publications>,
+    pub(super) grants: service_grants::Grants,
     pub(super) projections: discovery_services::Projections,
     pub(super) pages: index::ServicePages,
     pub(super) individual: super::service_availability::WriteSlots,
@@ -285,8 +292,8 @@ pub(super) struct HeartbeatIo {
     latest: [Decoded; SHARDS],
     history: [Decoded; SHARDS],
     // One validated GET per shard. These entries have no freshness of their own.
-    observations: [parking_lot::Mutex<Option<Observed>>; SHARDS],
-    originals: [parking_lot::Mutex<Option<Observed>>; SHARDS],
+    observations: [parking_lot::Mutex<Option<Observation>>; SHARDS],
+    originals: [parking_lot::Mutex<Option<Observation>>; SHARDS],
 }
 
 impl Default for HeartbeatIo {
@@ -298,6 +305,7 @@ impl Default for HeartbeatIo {
                 SHARDS * (2 * ROWS + 1),
             ),
             publications: Default::default(),
+            grants: Default::default(),
             projections: Default::default(),
             pages: Default::default(),
             individual: Default::default(),
@@ -382,6 +390,13 @@ impl ShardRead {
             origins: Origins::default(),
         })
     }
+}
+
+struct Observation {
+    owner: DomainToken,
+    start: cellule_logic::service_availability::Sample,
+    received: cellule_logic::service_availability::Sample,
+    body: Observed,
 }
 
 /// A versioned GET can supply bytes for an independently issued HEAD.
@@ -815,6 +830,7 @@ impl FleetCatalog {
 
     async fn read_batch(&self, grant: Grant, version: Option<&str>) -> Result<Option<Committed>> {
         let historical = version.is_some();
+        let start = sample();
         let Some((bytes, token, modified, version)) = self
             .inner
             .bucket
@@ -852,9 +868,14 @@ impl FleetCatalog {
                 &io.observations
             };
             let slot = &slots[usize::from(grant.shard)];
-            *slot.lock() = Some(Observed {
-                size,
-                value: value.clone(),
+            *slot.lock() = Some(Observation {
+                owner: self.inner.domain.clone(),
+                start,
+                received: sample(),
+                body: Observed {
+                    size,
+                    value: value.clone(),
+                },
             });
         }
         Ok(Some(value))
@@ -882,6 +903,7 @@ impl FleetCatalog {
         let candidate = slot
             .lock()
             .as_ref()
+            .map(|observation| &observation.body)
             .filter(|entry| {
                 entry.matches_key(catalog, grant)
                     && version.is_none_or(|v| v == entry.value.version)
@@ -984,6 +1006,58 @@ impl FleetCatalog {
         } else {
             self.inner.current().await
         }
+    }
+
+    // A signed, versioned pulse is positive proof for its original
+    // interval. Carry-forward and renewals cannot shorten it. Only the
+    // protected publication can invalidate the boot, key or grant.
+    pub(super) async fn granted_receipt(
+        &self,
+        endpoint: &FleetServiceEndpoint,
+        grant: Grant,
+    ) -> Result<(Option<Receipt>, cellule_logic::service_availability::Sample)> {
+        let index = usize::from(grant.shard);
+        let io = &self.inner.heartbeat_io;
+        let slot = io
+            .observations
+            .get(index)
+            .ok_or(FleetCatalogError::Conflict)?;
+        let cached = slot
+            .lock()
+            .as_ref()
+            .filter(|entry| {
+                entry.owner.same_owner(&self.inner.domain)
+                    && entry.body.matches_key(endpoint.catalog, grant)
+            })
+            .map(|v| (v.body.value.clone(), v.start, v.received));
+        if let Some((current, start, received)) = cached {
+            // Only an original commit proves its own timestamp. A carried
+            // pulse takes the ordinary fresh current and origin checks.
+            if current
+                .batch
+                .row(endpoint.node)
+                .is_some_and(|row| row.origin.is_none())
+            {
+                let receipt = self
+                    .receipt(&current, &mut None, None, endpoint, grant)
+                    .await?;
+                if receipt.as_ref().is_some_and(|r| {
+                    let now = sample();
+                    let window = r.body.window();
+                    window.deadline(r.modified, start, received).is_some()
+                        && window
+                            .deadline(r.modified, start, now)
+                            .is_some_and(|end| end > now.mono.saturating_add(500))
+                }) {
+                    return Ok((receipt, start));
+                }
+            }
+        }
+        let start = sample();
+        let receipt = self
+            .batch_receipt(endpoint, grant, service_availability::ReadPurpose::Grouped)
+            .await?;
+        Ok((receipt, start))
     }
 
     pub(super) async fn batch_receipt(

@@ -51,6 +51,7 @@ pub(super) enum Authority {
     ServiceRenewal,
     TrustRollout,
     RevokeDiscovery,
+    ServiceGrants,
     AutomationHold,
     Discovery,
     None,

@@ -138,8 +138,8 @@ impl FleetServiceApplication {
                 Some(result) = opening.next(), if !opening.is_empty() => {
                     // A malformed, denied or stalled connection only loses
                     // its own slot. Never take down discovery or other calls.
-                    if let Ok(Ok(Some((stream,permit,deadline)))) = result {
-                        if *stop.borrow() || stop.has_changed().is_err() || !self.available() || asyncrt::mono_ms() >= deadline {
+                    if let Ok(Ok(Some((stream,permit,(deadline,wall_end))))) = result {
+                        if *stop.borrow() || stop.has_changed().is_err() || !self.available() || asyncrt::mono_ms() >= deadline || asyncrt::wall_ms() as u64 >= wall_end {
                             continue;
                         }
                         let work = (self.handler)(stream);
@@ -166,7 +166,7 @@ impl FleetServiceApplication {
         catalog: &FleetCatalog,
         endpoint: &FleetServiceEndpoint,
         end: u64,
-    ) -> anyhow::Result<Option<(Stream, OwnedSemaphorePermit, u64)>> {
+    ) -> anyhow::Result<Option<(Stream, OwnedSemaphorePermit, (u64, u64))>> {
         tcp.set_nodelay(true)?;
         let mut stream = TlsAcceptor::from(self.tls.server.clone())
             .accept(tcp)
@@ -217,18 +217,24 @@ impl FleetServiceApplication {
         if !self.available() {
             return reject(stream, UNREADY).await;
         }
-        ensure!(asyncrt::mono_ms() < end, "service handshake expired");
+        ensure!(
+            asyncrt::mono_ms() < end && (asyncrt::wall_ms() as u64) < current.wall_end,
+            "service handshake expired"
+        );
         stream.write_u8(ADMIT).await?;
         stream.flush().await?;
-        ensure!(asyncrt::mono_ms() < end, "service handshake expired");
-        Ok(Some((stream, permit, end)))
+        ensure!(
+            asyncrt::mono_ms() < end && (asyncrt::wall_ms() as u64) < current.wall_end,
+            "service handshake expired"
+        );
+        Ok(Some((stream, permit, (end, current.wall_end))))
     }
 }
 
 async fn reject(
     mut stream: Stream,
     status: u8,
-) -> anyhow::Result<Option<(Stream, OwnedSemaphorePermit, u64)>> {
+) -> anyhow::Result<Option<(Stream, OwnedSemaphorePermit, (u64, u64))>> {
     stream.write_u8(status).await?;
     stream.shutdown().await?;
     Ok(None)

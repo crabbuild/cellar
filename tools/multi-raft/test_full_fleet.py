@@ -9,13 +9,18 @@ import full_fleet
 class FleetTraffic(unittest.TestCase):
     @staticmethod
     def sample(label):
-        work = dict(assignments=0, quorum_writes=0, managed_trust_reads=75)
-        if label in ("hot", "uniform"):
-            work.update(assignments=3000, quorum_writes=60)
+        phases = dict(resolve=0, confirm=0, admit=0)
+        work = dict(assignments=0, quorum_writes=0, managed_trust_reads=75,
+                    assignment_reads=0, assignment_phase_reads=phases)
+        active = label in ("hot", "uniform")
+        if active:
+            phases.update(resolve=18, confirm=18, admit=24)
+            work.update(assignments=3000, quorum_writes=60, assignment_reads=60)
         if label == "repair":
             work = dict(groups=2, receipts=4)
         return dict(window=label, elapsed_ms=30000, leases_renewed=4, workload=work, http=dict(
-            attempts=dict(heartbeat=dict(PUT=192, GET=330), fleet_head=dict(GET=1200),
+            attempts=dict(heartbeat=dict(PUT=192, GET=330), fleet_head=dict(GET=1180 if active else 1200),
+                          service_grant=dict(GET=20) if active else {},
                           lease=dict(PUT=30, HEAD=30), ordinary=dict(LIST=30)),
             statuses={"200": 1812}, pending=0, cancelled=0))
 
@@ -25,6 +30,22 @@ class FleetTraffic(unittest.TestCase):
         self.assertEqual(result["per_second"]["writes"], 7.4)
         self.assertEqual(result["per_second"]["PUT"], 7.4)
         self.assertEqual(result["per_second"]["LIST"], 1)
+
+    def test_assignment_reads_are_a_subset_and_never_subtracted_from_fleet_traffic(self):
+        rows = [full_fleet.rates(self.sample(label), 100) for label in ("idle", "hot", "uniform", "repair")]
+        self.assertEqual(rows[1]["reads_per_assignment"], 0.02)
+        full_fleet.check_assignment_budget(rows, 21)
+        with self.assertRaisesRegex(ValueError, "hot"):
+            full_fleet.check_assignment_budget(rows, 20)
+        rows[1]["workload"]["assignment_reads"] = 59
+        with self.assertRaisesRegex(ValueError, "uniform"):
+            full_fleet.check_assignment_budget(rows, 20)
+        for field, value in (("assignment_reads", 0), ("assignment_reads", 59),
+                             ("assignment_phase_reads", {}), ("assignment_phase_reads", None)):
+            sample = self.sample("hot")
+            sample["workload"][field] = value
+            with self.assertRaisesRegex(ValueError, "assignment read"):
+                full_fleet.rates(sample, 100)
 
     def test_idle_budget_counts_head_and_list_and_fails_at_the_exact_limit(self):
         row = dict(elapsed_ms=30_000, totals=dict(GET=2998, HEAD=1, LIST=1, PUT=250))

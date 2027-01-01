@@ -215,13 +215,17 @@ impl FleetServiceResolver {
             return Err(Error::Superseded);
         }
         let deadline = initial_deadline.min(live_until(&current)?);
-        if asyncrt::mono_ms() >= deadline {
+        if asyncrt::mono_ms() >= deadline
+            || asyncrt::wall_ms() as u64 >= first.wall_end.min(current.wall_end)
+        {
             return Err(Error::Expired);
         }
         stream.write_u8(START).await?;
         stream.flush().await?;
         check_status(stream.read_u8().await?, ADMIT)?;
-        if asyncrt::mono_ms() >= deadline {
+        if asyncrt::mono_ms() >= deadline
+            || asyncrt::wall_ms() as u64 >= first.wall_end.min(current.wall_end)
+        {
             return Err(Error::Expired);
         }
         Ok(FleetServiceConnection {

@@ -67,6 +67,8 @@ fn family(key: &str) -> &'static str {
         "ordinary"
     } else if key.contains("/fleet/availability-batches/") {
         "heartbeat"
+    } else if key.contains("/fleet/service-read-grants/") {
+        "service_grant"
     } else if key.ends_with("/fleet/head") {
         "fleet_head"
     } else if key.contains("/fleet/") {
@@ -270,7 +272,7 @@ impl Meter {
         for name in ["idle", "hot", "uniform"] {
             sleep(Duration::from_secs(5)).await;
             check(monitors, revision)?;
-            let before = load.catalog.object_traffic().activity.managed_trust;
+            let before = load.catalog.object_traffic().activity;
             let window = self.begin(name);
             let mut workload = if name == "idle" {
                 sleep(Duration::from_secs(SECONDS as u64)).await;
@@ -291,8 +293,18 @@ impl Meter {
                 let (count, p99) = calls.with_context(|| format!("{name} assignments"))?;
                 json!({"assignments":count,"p99_ms":p99,"quorum_writes":writes?,"target_per_sec":rate})
             };
-            let after = load.catalog.object_traffic().activity.managed_trust;
-            let trust = (after.gets - before.gets) + (after.heads - before.heads);
+            let after = load.catalog.object_traffic().activity;
+            let reads = |c: cellule::bucket::ObjectTraffic| c.gets + c.heads + c.lists;
+            let trust = reads(after.managed_trust) - reads(before.managed_trust);
+            let phases = [
+                reads(after.client_resolve) - reads(before.client_resolve),
+                reads(after.client_confirm) - reads(before.client_confirm),
+                reads(after.server_admit) - reads(before.server_admit),
+            ];
+            workload["assignment_reads"] = json!(phases.iter().sum::<u64>());
+            workload["assignment_phase_reads"] = json!({
+                "resolve": phases[0], "confirm": phases[1], "admit": phases[2],
+            });
             workload["managed_trust_reads"] = json!(trust);
             window.finish(workload).await?;
             ensure!(trust > 0, "no independent trust polls");

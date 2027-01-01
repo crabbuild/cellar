@@ -15,6 +15,7 @@ mod discovery_index;
 mod discovery_services;
 mod service_availability;
 mod service_batches;
+mod service_grants;
 mod service_names;
 mod service_observations;
 pub(crate) use service_observations::SERVICE_COLLECT_MS;
@@ -777,6 +778,8 @@ impl FleetCatalog {
         let (tables, journal) = futures_util::future::join(tables, journal).await;
         tables?;
         next.journal = journal?;
+        Box::pin(self.prepare_service_grants(&snapshot.head, &mut next, mutation, movement))
+            .await?;
         next.stamp_control(&snapshot.head, movement);
         let bytes = encode(HEAD_KIND, &next, ROOT_LIMIT)?;
         check()?;
@@ -904,6 +907,7 @@ impl Inner {
             || head.control_revision == 0
             || head.control_revision > head.revision
             || head.services == Some([0; 32])
+            || head.service_grants == Some([0; 16])
             || head.service_names == Some([0; 32])
             || (head.services.is_none() && head.service_names.is_some())
             || head.services.is_some() != (head.service_count != 0)

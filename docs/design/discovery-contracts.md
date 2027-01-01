@@ -93,13 +93,14 @@ and storage safety readers independent of application traffic.
 | --- | --- |
 | Foca event | Coalesce by active dependency. An ordinary probe uses local addresses. Never issue a GET per rumor or scan the bucket |
 | Immutable page | Shared service reads retain up to 128 [index pages](../../crates/cellule/durability/raft/fleet_catalog/index.rs) per verified head and execution domain. Recheck digest, type and path on every use. Reject mixed roots, regressions and missing pages |
-| Mutable pin, head or availability | Group waiters before starting the read. A caller whose verification point falls after dispatch needs the next read. Charge each original deadline |
+| Mutable pin, head or availability without a grant | Group waiters before starting the read. A caller whose verification point falls after dispatch needs the next read. Charge each original deadline |
 | Denial or replacement | Advance the invalidation epoch, purge affected routes and reject late results. Never pool across a credential or process change |
 
-For example, 20 callers reaching the same pre-dial check together can
-share one status read. Post-challenge callers require a new read. The
-server still verifies independently. Preserve the original sample time and
-the earliest expiry across both client checks. Cache hits never renew trust.
+- Verify before dialing, after the challenge and on the server. Keep the earliest expiry.
+- For stable signed batches, upgrade all writers, then call [open_service_read_grants](../../crates/cellule/durability/raft/fleet_catalog/service_grants.rs) with a fresh request. Set shared readers to `Granted`.
+- An open gate protects authority for two seconds from read start. Verify the signed heartbeat against its original version and deadline. Failed refreshes refuse admission.
+- Before changing a binding, denial, issuer policy or grant, close the gate by CAS and drain for 3,001 ms including clock uncertainty. Budget for this delay on every retry. Keep gate objects with the catalog.
+- A closed gate restores fresh reads after outstanding grants expire. Reconcile uncertain writes before rearming. Use `Direct` to bypass grants immediately on a reader.
 
 Batch only service heartbeats. The current
 [per-node path](../../crates/cellule/durability/raft/fleet_catalog/service_availability.rs)

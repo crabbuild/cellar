@@ -6,7 +6,8 @@ Build the optimized library test binary using the discovery-scale workflow
 profile and cargo test --locked -p cellule --lib --no-run. Pass its executable
 as --binary. Use a new --output directory outside the repository for each run.
 HTTP counts include background requests, misses and conditional failures.
-Use --idle-reads-under 100 to enforce the mixed-fleet budget after all windows.
+Use --idle-reads-under 100 and --assignment-reads-per-thousand-under 50 to
+enforce fleet and application budgets independently after all windows.
 """
 
 import argparse
@@ -59,6 +60,17 @@ def rates(sample, rate):
             raise ValueError("Incomplete lease, trust, heartbeat or application evidence")
     reads = sum(totals[k] for k in ("GET", "HEAD", "LIST"))
     writes = sum(totals[k] for k in ("PUT", "POST", "DELETE"))
+    if sample["window"] != "repair":
+        phases = work.get("assignment_phase_reads")
+        observed = work.get("assignment_reads")
+        gates = http["attempts"].get("service_grant", {}).get("GET", 0)
+        if (not isinstance(phases, dict) or set(phases) != {"resolve", "confirm", "admit"}
+                or any(type(v) is not int or v < 0 for v in phases.values())
+                or type(observed) is not int or observed != sum(phases.values())
+                or not gates <= observed <= reads or bool(gates) != active or bool(observed) != active):
+            raise ValueError("Incomplete or inconsistent assignment read evidence")
+        if active:
+            sample["reads_per_assignment"] = observed / work["assignments"]
     return dict(sample, totals=dict(totals), per_second={
         key: value / duration for key, value in dict(totals, reads=reads, writes=writes).items()
     })
@@ -77,6 +89,14 @@ def verify(output, rate):
         if sum(s.startswith(proof) for s in output.splitlines()) != 1:
             raise ValueError("Missing or repeated proof: " + proof)
     return rows
+
+
+def check_assignment_budget(rows, limit):
+    for row in rows:
+        if row["window"] in ("hot", "uniform"):
+            work = row["workload"]
+            if work["assignment_reads"] * 1000 >= limit * work["assignments"]:
+                raise ValueError(f"{row['window']} exceeded the assignment read budget of <{limit}/1000")
 
 
 def check_idle_budget(idle, limit):
@@ -178,6 +198,8 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--rate", type=int, default=100, help="service assignments/sec, 1 to 1000")
     parser.add_argument("--idle-reads-under", type=int, help="exclusive fleet-wide idle GET + HEAD + LIST limit/s")
+    parser.add_argument("--assignment-reads-per-thousand-under", type=int,
+                        help="exclusive limit on combined resolve, confirm and admit reads per 1000 assignments")
     parser.add_argument("--version-all", action="store_true",
                         help="retain versions for every storage path in one bucket")
     args = parser.parse_args()
@@ -185,6 +207,9 @@ def main():
         parser.error("--rate must be in 1..1000")
     if args.idle_reads_under is not None and args.idle_reads_under <= 0:
         parser.error("--idle-reads-under must be positive")
+    limit = args.assignment_reads_per_thousand_under
+    if limit is not None and limit <= 0:
+        parser.error("--assignment-reads-per-thousand-under must be positive")
     os.umask(0o077)
     out = args.output.resolve()
     out.mkdir()
@@ -192,6 +217,8 @@ def main():
         rows = run(args.binary.resolve(strict=True), out, args.rate, Path(work), args.version_all)
     if args.idle_reads_under is not None:
         check_idle_budget(rows[0], args.idle_reads_under)
+    if limit is not None:
+        check_assignment_budget(rows, limit)
 
 
 if __name__ == "__main__":
