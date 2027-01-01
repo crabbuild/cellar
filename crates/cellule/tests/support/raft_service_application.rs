@@ -513,7 +513,7 @@ async fn rustfs_heartbeat_renews_through_two_unavailable_writers() -> Result<()>
         .await?
         .context("first boot")?
         .boot;
-    verify_assignment(&live, boot).await?;
+    verify_assignment(&live, boot, 1).await?;
     stop.send_replace(true);
     server.await??;
     // The third writer has received the signed renewal but cannot have
@@ -546,7 +546,7 @@ async fn rustfs_heartbeat_renews_through_two_unavailable_writers() -> Result<()>
             .writer_epoch
             == epoch
     );
-    verify_assignment(&live, boot).await?;
+    verify_assignment(&live, boot, 2).await?;
     live.stop.send_replace(true);
     live.task.await??;
     finish.send_replace(true);
@@ -867,7 +867,7 @@ async fn shadow_batch_rechecks_authority_and_never_admits_a_reused_process() -> 
     Ok(())
 }
 
-async fn verify_assignment(live: &Live, boot: ProposalId) -> Result<()> {
+async fn verify_assignment(live: &Live, boot: ProposalId, expected_calls: usize) -> Result<()> {
     live.ready.send_replace(true);
     let mut connection = live.resolver.connect(TIMEOUT).await?;
     ensure!(connection.endpoint.boot == boot && connection.endpoint.process == live.reg.process);
@@ -875,7 +875,7 @@ async fn verify_assignment(live: &Live, boot: ProposalId) -> Result<()> {
     connection.stream.write_u8(89).await?;
     connection.stream.flush().await?;
     ensure!(connection.stream.read_u8().await? == 89);
-    ensure!(live.calls.load(Ordering::Acquire) == 1);
+    ensure!(live.calls.load(Ordering::Acquire) == expected_calls);
     Ok(())
 }
 
@@ -887,7 +887,7 @@ async fn rustfs_heartbeat_cutover_and_rollback_fence_delayed_writers() -> Result
     let mut first = serve(&f, TIMEOUT).await?;
     let node = first.reg.reservation.spec.node;
     let old = f.catalog.resolve_service(node, TIMEOUT).await?.unwrap();
-    verify_assignment(&first, old.boot).await?;
+    verify_assignment(&first, old.boot, 1).await?;
     let writer = batch_writer(&f).await?;
     let mut service = first.reg.clone();
     service.replaces = Some(old.boot);
@@ -935,7 +935,7 @@ async fn rustfs_heartbeat_cutover_and_rollback_fence_delayed_writers() -> Result
         .await?;
     deliver(&f).await?;
     drop(FleetServiceJournal::open(&f.catalog, node, first._root.path().into()).await?);
-    verify_assignment(&second, active.boot).await?;
+    verify_assignment(&second, active.boot, 1).await?;
     ensure!(first.resolver.connect(TIMEOUT).await.is_err());
     let observed = f.catalog.heartbeat_shard(node, TIMEOUT).await?.unwrap();
     ensure!(observed.rows == rows && observed.writer_epoch == writer_epoch);
@@ -975,7 +975,7 @@ async fn rustfs_heartbeat_cutover_and_rollback_fence_delayed_writers() -> Result
         current.availability,
         Availability::Live { sequence: 1, .. }
     ));
-    verify_assignment(&third, current.endpoint.boot).await?;
+    verify_assignment(&third, current.endpoint.boot, 1).await?;
     ensure!(second.resolver.connect(TIMEOUT).await.is_err());
 
     // A stale writer cannot use a dry run to reclaim another writer's epoch.
