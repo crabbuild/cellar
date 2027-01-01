@@ -14,6 +14,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[allow(dead_code)]
 #[path = "../../../../tools/rpc/fixtures/discovery-generated/rust/commerce.v1.rs"]
 mod generated;
+#[path = "raft_named_load.rs"]
+mod load;
+#[path = "raft_named_authority.rs"]
+mod named;
 #[path = "raft_service_node.rs"]
 mod node;
 #[path = "raft_caller_rotation.rs"]
@@ -69,6 +73,15 @@ impl Platform {
     }
 
     async fn builder(&self, f: &Fixture, id: u8, label: &str) -> Result<CelluleBuilder> {
+        self.builder_at(&f.catalog, id, label).await
+    }
+
+    async fn builder_at(
+        &self,
+        catalog: &FleetCatalog,
+        id: u8,
+        label: &str,
+    ) -> Result<CelluleBuilder> {
         let spec = FleetNodeSpec {
             node: NodeId::new([id; 16])?,
             disk: DiskLineage::new([id + 10; 16])?,
@@ -81,14 +94,14 @@ impl Platform {
         };
         let enrollment = FleetServiceEnrollment {
             spec,
-            reservation: request(id, f.catalog.read(TIMEOUT).await?.revision()),
+            reservation: request(id, catalog.read(TIMEOUT).await?.revision()),
             replaces: None,
             campaign: None,
         };
         let discovery = self.discovery.clone();
         let application = self.application.clone();
         let fleet = Fleet::new(
-            &f.catalog,
+            catalog,
             enrollment,
             self.root.path().join(id.to_string()),
             "127.0.0.1:0".parse()?,

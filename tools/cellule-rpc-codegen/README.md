@@ -130,6 +130,12 @@ unary call gets a new verified connection. The default timeout is three seconds.
 Use `reserve_with_timeout` to set a deadline from one millisecond to one minute.
 Calls share a per-dependency limit and fail fast on overload.
 
+Reuse the client across requests. A warm name page can save a separate
+catalog lookup. The exact pre-dial check still verifies the name index,
+boot and availability. New or withdrawn instances invalidate the page.
+See the [independent reader tests](../../crates/cellule/tests/support/raft_named_load.rs)
+for exact, named and generated calls through scale changes.
+
 Once dispatch may have begun, a missing response leaves the outcome unknown. Reconcile
 by business request ID before resubmission. The handler owns authorization,
 idempotency and transaction boundaries.

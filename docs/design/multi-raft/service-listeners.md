@@ -159,9 +159,9 @@ After one yield, singletons collect for 1 ms in the [shard queue](../../../crate
 Use [generated Rust service RPC](../../../tools/cellule-rpc-codegen/README.md#call-a-named-service-from-rust) or reserve a [named instance](../../../crates/cellule/durability/raft/discovery/application/names.rs) with the digest from `FleetServiceName::new` over namespace, service, protocol and capability.
 Labels accept 1–63 lowercase letters, digits or interior hyphens. Publication updates the name index atomically.
 
-`watch().refresh(timeout)` snapshots up to 1,024 boot IDs. Readiness changes independently.
-`connect(timeout)` pages larger names, rotating through up to eight verified candidates under one deadline.
-Only absence or explicit unreadiness permits another attempt. Fresh Foca hints can rank backups in the embedded SDK.
+`watch().refresh(timeout)` snapshots up to 1,024 boot IDs. Readiness changes independently. Larger names still support `connect(timeout)`.
+In `Configured` and `Granted`, verify the retained name page against the pre-dial index. Refresh a changed index before TLS.
+Try up to eight candidates under one deadline. Only absence or explicit unreadiness permits another attempt. Foca hints rank backups.
 
 For other application protocols, `catalog.resolve_service(node, timeout)`
 returns metadata for one revision. Authenticate the application and readiness separately. Treat `owner.next_refresh()` as a hint.

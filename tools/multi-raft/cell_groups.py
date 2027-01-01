@@ -1336,6 +1336,8 @@ SUITES = {
         "native_raft_fleet_catalog",
         ("service_registration::sdk::rustfs_generated_client_follows_live_scale_out_and_withdrawal",
          "service_registration::sdk::rotation::rustfs_caller_rotation_and_revocation_preserve_admitted_work",
+         "service_registration::sdk::named::rustfs_named_calls_verify_each_route_under_concurrent_selection",
+         "service_registration::sdk::load::rustfs_independent_readers_verify_named_rpc_through_scale_and_fallback",
          "service_registration::application::rustfs_lost_heartbeat_reply_recovers_without_a_catalog_revision",
          "service_registration::application::rustfs_crashed_service_expires_and_a_late_commit_cannot_revive_it",
          "service_registration::application::rustfs_replacement_rejects_the_interrupted_process_heartbeat",
@@ -1890,6 +1892,7 @@ def main():
                               "rustfs_queue_four_in_flight_preserves_acknowledged_messages")):
                 argv.append("--nocapture")
             elif number and (docker_suite or args.suite == KV_PAYLOAD_SUITE
+                             or args.suite == "foca-availability"
                              or args.suite in ROUTING_SUITES or args.suite in ADAPTER_PACKAGES
                              or selection in (ARCHIVE_FAIRNESS_CASE, ARCHIVE_OWNER_CASE, *NAMED_BINDING_CASES)
                              or args.suite in ("controller-provider", "provider-journals", "binding-capacity", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "shared-tcp-sockets")):

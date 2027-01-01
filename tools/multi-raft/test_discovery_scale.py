@@ -487,6 +487,8 @@ class DiscoveryScaleTests(unittest.TestCase):
         self.assertEqual({case for case in scale.PARTITION_POLICY if case.startswith("service_registration::")}, {
             "service_registration::sdk::node::fleet_node_drains_admitted_rpc_and_retires_registration",
             "service_registration::sdk::generated_client_follows_live_scale_out_and_withdrawal",
+            "service_registration::sdk::named::named_calls_share_pages_without_sharing_authority_or_blocking_other_dials",
+            "service_registration::sdk::load::independent_readers_verify_named_rpc_through_scale_and_fallback",
             "service_registration::sdk::rotation::caller_source_rejects_foreign_scopes_and_late_issuance",
             "service_registration::sdk::rotation::caller_rotation_and_revocation_preserve_admitted_work",
             "service_registration::sdk::invalid_declarations_leave_no_registration",
@@ -533,6 +535,8 @@ class DiscoveryScaleTests(unittest.TestCase):
         self.assertIn("raft::catalog::range_directory::inventory::tests::inventory_walks_8192_groups_on_1000_nodes",
                       scale.INVENTORY)
         self.assertIn("raft::discovery::quorum_tests::live_owners_rotate_repair_and_remove",
+                      scale.SCALE)
+        self.assertIn("raft::discovery::service_owner_tests::watch_tests::watch_resynchronizes_after_overflow_while_selection_continues",
                       scale.SCALE)
         self.assertIn("raft::discovery::quorum_tests::thousand_live_owners_rotate_repair_and_remove",
                       scale.LOOPBACK)
@@ -590,6 +594,7 @@ class DiscoveryScaleTests(unittest.TestCase):
                                    scale.LOOPBACK, scale.MANAGED_LOOPBACK, scale.FALLBACK_LOOPBACK,
                                    scale.PARTITION_LOOPBACK, scale.PARTITION_FALLBACK)
                 self.assertEqual("--ignored" in argv, group == scale.SCALE or stream)
+                self.assertEqual("--show-output" in argv, group == scale.PARTITION_POLICY)
                 self.assertEqual("--nocapture" in argv, stream or group == scale.MANAGED)
 
     def test_second_managed_trial_must_pass_independently(self):

@@ -19,6 +19,9 @@ use tokio::{net::TcpListener, sync::watch};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 
+#[path = "service_watch_tests.rs"]
+mod watch_tests;
+
 type Issuer = CertifiedIssuer<'static, KeyPair>;
 
 pub(super) fn issuer() -> Result<Issuer> {
@@ -95,7 +98,15 @@ pub(super) async fn reserve(
     cut: &mut FleetSnapshot,
     n: u128,
 ) -> Result<FleetServiceRegistration> {
-    let spec = spec(n);
+    reserve_spec(catalog, cut, n, spec(n)).await
+}
+
+async fn reserve_spec(
+    catalog: &FleetCatalog,
+    cut: &mut FleetSnapshot,
+    n: u128,
+    spec: FleetNodeSpec,
+) -> Result<FleetServiceRegistration> {
     let reserve = request(cut, n);
     *cut = catalog
         .reserve_node(cut, &reserve, &spec, TIMEOUT)

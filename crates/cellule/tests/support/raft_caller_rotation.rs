@@ -272,6 +272,14 @@ async fn caller_lifecycle(mut f: Fixture, batched: bool) -> Result<()> {
             // immutable denial set need no second object read.
             let after = f.catalog.object_traffic().activity.server_admit;
             ensure!(before.gets == after.gets && before.heads == after.heads);
+            // The same generated client's dependency has now warmed its page.
+            // Name selection must not add a pin or head GET to a proven grant.
+            let service = orders
+                .discovery()
+                .service::<InventoryService>("inventory")?;
+            let (connection, reads) = fault::count_reads(Box::pin(service.connect(TIMEOUT))).await;
+            ensure!(connection?.endpoint.node == node);
+            ensure!(reads.is_empty(), "warm granted assignment read storage");
         }
         ensure!(f.catalog.service_read_status().mode == policy);
     }

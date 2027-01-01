@@ -120,14 +120,19 @@ impl FleetServiceResolver {
         &self,
         timeout: Duration,
     ) -> Result<FleetServiceConnection, FleetServiceDialError> {
-        self.connect_boot(timeout, None).await
+        self.connect_boot(timeout, None, None)
+            .await?
+            .ok_or(Error::NotFound)
     }
 
+    // None asks the named caller to refresh a speculative page. It is
+    // returned only before opening a socket, never after starting a dial.
     pub(super) async fn connect_boot(
         &self,
         timeout: Duration,
         boot: Option<ProposalId>,
-    ) -> Result<FleetServiceConnection, Error> {
+        name_index: Option<[u8; 32]>,
+    ) -> Result<Option<FleetServiceConnection>, Error> {
         if timeout < Duration::from_millis(1) || timeout > LIMIT {
             return Err(Error::Invalid);
         }
@@ -137,7 +142,8 @@ impl FleetServiceResolver {
         domain
             .run(async {
                 let end = asyncrt::mono_ms().saturating_add(timeout.as_millis() as u64);
-                let result = asyncrt::timeout_at(end, self.dial(&catalog, timeout, boot)).await;
+                let result =
+                    asyncrt::timeout_at(end, self.dial(&catalog, timeout, boot, name_index)).await;
                 if asyncrt::mono_ms() >= end {
                     return Err(Error::Deadline);
                 }
@@ -152,7 +158,8 @@ impl FleetServiceResolver {
         catalog: &FleetCatalog,
         timeout: Duration,
         boot: Option<ProposalId>,
-    ) -> Result<FleetServiceConnection, Error> {
+        name_index: Option<[u8; 32]>,
+    ) -> Result<Option<FleetServiceConnection>, Error> {
         let first = reads::status(
             self.reads.as_ref(),
             reads::Phase::Resolve,
@@ -160,8 +167,16 @@ impl FleetServiceResolver {
             self.node,
             timeout,
         )
-        .await?
-        .ok_or(Error::NotFound)?;
+        .await?;
+        if let Some(index) = name_index {
+            if !first
+                .as_ref()
+                .is_some_and(|status| status.verifies_name_index(index))
+            {
+                return Ok(None);
+            }
+        }
+        let first = first.ok_or(Error::NotFound)?;
         let target = &first.endpoint;
         if boot.is_some_and(|expected| target.boot != expected) {
             return Err(Error::Superseded);
@@ -228,10 +243,10 @@ impl FleetServiceResolver {
         {
             return Err(Error::Expired);
         }
-        Ok(FleetServiceConnection {
+        Ok(Some(FleetServiceConnection {
             endpoint: current.endpoint,
             stream,
-        })
+        }))
     }
 }
 

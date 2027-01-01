@@ -44,6 +44,8 @@ AVAILABILITY = (
 PARTITION_POLICY = (
     "service_registration::sdk::node::fleet_node_drains_admitted_rpc_and_retires_registration",
     "service_registration::sdk::generated_client_follows_live_scale_out_and_withdrawal",
+    "service_registration::sdk::named::named_calls_share_pages_without_sharing_authority_or_blocking_other_dials",
+    "service_registration::sdk::load::independent_readers_verify_named_rpc_through_scale_and_fallback",
     "service_registration::sdk::rotation::caller_source_rejects_foreign_scopes_and_late_issuance",
     "service_registration::sdk::rotation::caller_rotation_and_revocation_preserve_admitted_work",
     "service_registration::sdk::malformed_frames_backpressure_and_ambiguous_timeout_never_replay",
@@ -177,6 +179,7 @@ LIBRARY = (
     "raft::transport::tests::directory::fleet::rooted_boot_refresh_restores_only_retained_routes",
 )
 SCALE = (
+    "raft::discovery::service_owner_tests::watch_tests::watch_resynchronizes_after_overflow_while_selection_continues",
     "raft::discovery::quorum_tests::partitioned_owners_repair_across_three_partitions",
     "raft::discovery::quorum_tests::partitioned_owners_rejoin_after_managed_voter_loss",
     "raft::discovery::quorum_tests::live_owners_rotate_repair_and_remove",
@@ -264,6 +267,9 @@ def run(target, cases, *, ignored=False):
             "--exact", "--test-threads=1", "--color=never", "--format=pretty"]
     if ignored:
         argv.append("--ignored")
+    if cases == PARTITION_POLICY:
+        # Keep per-reader RPC traffic without splitting libtest's result lines.
+        argv.append("--show-output")
     if cases in (MANAGED, RESERVATIONS, SERVICE_BINDINGS, SERVICE_LOOPBACK, SERVICE_QUORUM, REGISTERED_QUORUM, SERVICE_EXTENDED,
                  INVENTORY, LOOPBACK, MANAGED_LOOPBACK, FALLBACK_LOOPBACK,
                  PARTITION_LOOPBACK, PARTITION_FALLBACK):

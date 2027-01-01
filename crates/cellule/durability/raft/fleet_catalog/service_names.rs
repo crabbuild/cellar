@@ -11,6 +11,7 @@ type Candidate = (NodeId, ProposalId);
 
 const PAGE: usize = 64;
 const ATTEMPTS: usize = 8;
+const WATCH_LIMIT: usize = 1024;
 
 #[cfg(test)]
 #[path = "service_names_tests.rs"]
@@ -20,12 +21,22 @@ mod tests;
 /// A new root discards every cached boot. The last node is only a seek key.
 #[derive(Default)]
 pub(crate) struct ServiceSelection {
+    // A retained page can suggest the next node, never authorize a dial.
+    // Check its global name index in the first exact pre-dial observation.
+    source: Option<Source>,
+    revision: u64,
     root: Option<[u8; 32]>,
     last: Option<NodeId>,
     page: Vec<Candidate>,
     offset: usize,
     remaining: usize,
     complete: bool,
+}
+
+struct Source {
+    names: [u8; 32],
+    generation: u64,
+    caller: u64,
 }
 
 fn candidate(entry: FleetEntry) -> Result<Candidate> {
@@ -42,6 +53,46 @@ fn candidate(entry: FleetEntry) -> Result<Candidate> {
 }
 
 impl ServiceSelection {
+    pub(crate) fn hint(
+        &mut self,
+        policy: FleetServiceReadStatus,
+        caller: u64,
+    ) -> Option<([u8; 32], Vec<Candidate>)> {
+        let source = self.source.as_ref()?;
+        if !matches!(
+            policy.mode,
+            FleetServiceReadMode::Configured | FleetServiceReadMode::Granted
+        ) || source.generation != policy.generation
+            || source.caller != caller
+        {
+            return None;
+        }
+        let names = source.names;
+        self.next_choices().map(|choices| (names, choices))
+    }
+
+    fn next_choices(&mut self) -> Option<Vec<Candidate>> {
+        if self.complete && self.remaining == 0 {
+            self.offset = 0;
+            self.remaining = self.page.len();
+        }
+        if self.remaining == 0 {
+            return None;
+        }
+        let choices = self
+            .page
+            .iter()
+            .cycle()
+            .skip(self.offset)
+            .take(ATTEMPTS.min(self.page.len()))
+            .copied()
+            .collect();
+        self.last = Some(self.page[self.offset].0);
+        self.offset += 1;
+        self.remaining -= 1;
+        Some(choices)
+    }
+
     async fn select(
         &mut self,
         catalog: &FleetCatalog,
@@ -51,11 +102,7 @@ impl ServiceSelection {
         if self.root == Some(root) && self.page.len() > total as usize {
             return Err(FleetCatalogError::Corrupt("service selection count"));
         }
-        if self.root == Some(root) && self.complete && self.remaining == 0 {
-            self.offset = 0;
-            self.remaining = self.page.len();
-        }
-        if self.root != Some(root) || self.remaining == 0 {
+        if self.root != Some(root) || (self.remaining == 0 && !self.complete) {
             let seek = self
                 .last
                 .map(|id| FleetCursor::after(Some(root), hex::encode(id.bytes())))
@@ -76,41 +123,39 @@ impl ServiceSelection {
                 page = scan(None, PAGE + ATTEMPTS - 1).await?;
                 from_start = true;
             }
-            let remaining = page.len().min(PAGE);
+            let mut remaining = page.len().min(PAGE);
             if remaining == 0 || page.len() > total as usize {
                 return Err(FleetCatalogError::Corrupt("service selection page"));
             }
-            // The final seven primary choices may need candidates from the
-            // beginning. Do not present an instance twice in one assignment.
-            if page.len() < remaining + ATTEMPTS - 1 && !from_start {
-                for pair in scan(None, remaining + ATTEMPTS - 1 - page.len()).await? {
-                    if page.iter().any(|(id, _)| *id == pair.0) {
-                        break;
-                    }
-                    page.push(pair);
+            let mut complete = from_start && page.len() <= PAGE;
+            if !from_start && page.len() < remaining + ATTEMPTS - 1 {
+                // A seek can split even a tiny roster. A repeated first
+                // entry proves the suffix and prefix cover the entire name.
+                // Otherwise keep just enough lookahead for the last dial.
+                let needed = remaining + ATTEMPTS - 1 - page.len();
+                let probe = needed.max((PAGE + 1).saturating_sub(page.len()));
+                let prefix = scan(None, probe).await?;
+                let overlap = prefix.iter().position(|entry| entry.0 == page[0].0);
+                let unique = overlap.unwrap_or(prefix.len());
+                if overlap.is_some() && page.len() + unique <= PAGE {
+                    page.extend_from_slice(&prefix[..unique]);
+                    remaining = page.len();
+                    complete = true;
+                } else {
+                    page.extend_from_slice(&prefix[..needed.min(unique)]);
                 }
             }
             if page.len() > total as usize {
                 return Err(FleetCatalogError::Corrupt("service selection count"));
             }
             self.root = Some(root);
-            self.complete = from_start && page.len() <= PAGE;
+            self.complete = complete;
             self.page = page;
             self.offset = 0;
             self.remaining = remaining;
         }
-        let choices = self
-            .page
-            .iter()
-            .cycle()
-            .skip(self.offset)
-            .take(ATTEMPTS.min(self.page.len()))
-            .copied()
-            .collect();
-        self.last = Some(self.page[self.offset].0);
-        self.offset += 1;
-        self.remaining -= 1;
-        Ok(choices)
+        self.next_choices()
+            .ok_or(FleetCatalogError::Corrupt("empty service selection"))
     }
 }
 
@@ -120,23 +165,39 @@ impl FleetCatalog {
         capability: [u8; 32],
         selection: &tokio::sync::Mutex<ServiceSelection>,
         observer: Option<NodeId>,
+        caller: u64,
         timeout: Duration,
     ) -> Result<Vec<Candidate>> {
+        let generation = self.service_read_status().generation;
         self.run(timeout, async {
             let cut = self.inner.current().await?;
             cut.with_service_pages(async {
-                let Some(root) = self.name_root(&cut.head, &hex::encode(capability)).await? else {
+                let root = self.name_root(&cut.head, &hex::encode(capability)).await?;
+                let mut selection = selection.lock().await;
+                // Concurrent independent reads can finish out of order. Do
+                // not rewind a cursor or restore a withdrawn publication.
+                if cut.revision() < selection.revision {
+                    return Err(FleetCatalogError::Conflict);
+                }
+                selection.revision = cut.revision();
+                selection.source = None;
+                let Some(root) = root else {
                     return Ok(Vec::new());
                 };
-                let mut selection = selection.lock().await;
                 if selection.root.is_none() {
                     // The index hashes the seek key. Independent callers begin
                     // at different positions even after a simultaneous restart.
                     selection.last = observer;
                 }
-                selection
+                let choices = selection
                     .select(self, root, cut.discovery_service_count())
-                    .await
+                    .await?;
+                selection.source = cut.head.service_names.map(|names| Source {
+                    names,
+                    generation,
+                    caller,
+                });
+                Ok(choices)
             })
             .await
         })
@@ -182,36 +243,48 @@ impl FleetCatalog {
     ) -> Result<(u64, Candidates)> {
         self.run(timeout, async {
             let cut = self.inner.current().await?;
-            let root = self.name_root(&cut.head, &hex::encode(capability)).await?;
-            let mut candidates = Candidates::new();
-            let mut cursor = None;
-            let bad = || FleetCatalogError::Corrupt("service candidate");
-            if let Some(root) = root {
-                loop {
-                    let page = self.inner.scan(Some(root), cursor.as_ref(), 64).await?;
-                    if page.entries.is_empty() && cursor.is_none() {
-                        return Err(bad());
-                    }
-                    for entry in page.entries {
-                        if candidates.len() == 1024 {
-                            return Err(FleetCatalogError::Limit);
-                        }
-                        let (node, boot) = candidate(entry)?;
-                        if candidates.insert(node, boot).is_some() {
-                            return Err(bad());
-                        }
-                    }
-                    cursor = page.next;
-                    if cursor.is_none() {
-                        break;
-                    }
-                }
-            }
-            if candidates.len() > cut.discovery_service_count() as usize {
-                return Err(bad());
-            }
-            Ok((cut.revision(), candidates))
+            cut.with_service_pages(async {
+                let root = self.name_root(&cut.head, &hex::encode(capability)).await?;
+                let candidates = self
+                    .watch_candidates(root, cut.discovery_service_count())
+                    .await?;
+                Ok((cut.revision(), candidates))
+            })
+            .await
         })
         .await
+    }
+
+    // Watches publish complete snapshots only. Selection uses bounded pages
+    // independently of this limit, including after a watch has overflowed.
+    async fn watch_candidates(&self, root: Option<[u8; 32]>, total: u32) -> Result<Candidates> {
+        let mut candidates = Candidates::new();
+        let mut cursor = None;
+        let bad = || FleetCatalogError::Corrupt("service candidate");
+        if let Some(root) = root {
+            loop {
+                let page = self.inner.scan(Some(root), cursor.as_ref(), PAGE).await?;
+                if page.entries.is_empty() && cursor.is_none() {
+                    return Err(bad());
+                }
+                for entry in page.entries {
+                    if candidates.len() == WATCH_LIMIT {
+                        return Err(FleetCatalogError::Limit);
+                    }
+                    let (node, boot) = candidate(entry)?;
+                    if candidates.insert(node, boot).is_some() {
+                        return Err(bad());
+                    }
+                }
+                cursor = page.next;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+        }
+        if candidates.len() > total as usize {
+            return Err(bad());
+        }
+        Ok(candidates)
     }
 }

@@ -105,7 +105,8 @@ impl FleetCatalog {
         status: &FleetServiceStatus,
         pin: PinDigest,
     ) -> Result<bool> {
-        self.allows_service_leaves(status.denials, pin, None).await
+        self.allows_service_leaves(status.authority.denials, pin, None)
+            .await
     }
 
     // Only service lookups reuse immutable lists. Boot changes and trust

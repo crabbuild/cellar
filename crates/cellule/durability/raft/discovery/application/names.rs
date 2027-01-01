@@ -222,56 +222,8 @@ impl FleetNamedService {
                 let end = asyncrt::mono_ms().saturating_add(timeout.as_millis() as u64);
                 asyncrt::timeout_at(
                     end,
-                    self.tls.checkout(|credentials, generation| async move {
-                        let mut candidates = self
-                            .catalog
-                            .select_service_candidates(
-                                self.name.digest,
-                                &self.cursor,
-                                observer.map(|b| b.node),
-                                timeout,
-                            )
-                            .await?;
-                        if candidates.is_empty() {
-                            return Err(Error::NotFound);
-                        }
-                        // Preserve fair first choices across partitions. Only rank
-                        // the remaining catalog candidates for a pre-dispatch retry.
-                        if let Some(boot) = observer {
-                            boot.monitor.prefer_observed(&mut candidates[1..]);
-                        }
-                        for (id, boot) in candidates {
-                            let remaining = end.saturating_sub(asyncrt::mono_ms());
-                            if remaining == 0 {
-                                return Err(Error::Deadline);
-                            }
-                            let mut resolver = FleetServiceResolver::new(
-                                &self.catalog,
-                                id,
-                                self.name.protocol,
-                                self.name.digest,
-                                credentials.clone(),
-                                NonZeroU16::MIN,
-                            )?;
-                            // Each exact boot has its own phase queues. The resolver
-                            // remains scoped to one name and caller credential.
-                            resolver.reads = Some({
-                                let mut readers = self.readers.lock();
-                                let key = (generation, id, boot);
-                                if readers.len() >= 1024 && !readers.contains_key(&key) {
-                                    readers.pop_first();
-                                }
-                                readers.entry(key).or_default().clone()
-                            });
-                            match resolver
-                                .connect_boot(Duration::from_millis(remaining), Some(boot))
-                                .await
-                            {
-                                Err(Error::NotFound | Error::NotReady) => continue,
-                                result => return result,
-                            }
-                        }
-                        Err(Error::NotReady)
+                    self.tls.checkout(|credentials, generation| {
+                        self.assign(credentials, generation, observer, end)
                     }),
                 )
                 .await
@@ -279,5 +231,86 @@ impl FleetNamedService {
             })
             .await
             .map_err(|_| Error::Authority(FleetCatalogError::Closed))?
+    }
+
+    async fn assign(
+        &self,
+        credentials: FleetServiceCredentials,
+        generation: u64,
+        observer: Option<&crate::raft::discovery::FleetServiceBoot>,
+        end: u64,
+    ) -> Result<FleetServiceConnection, Error> {
+        let remaining = || {
+            let ms = end.saturating_sub(asyncrt::mono_ms());
+            if ms == 0 {
+                return Err(Error::Deadline);
+            }
+            Ok(Duration::from_millis(ms))
+        };
+        let mut hint = self
+            .cursor
+            .lock()
+            .await
+            .hint(self.catalog.service_read_status(), generation);
+        // The first exact read validates the entire candidate page. A changed
+        // root or a vanished first node costs one fresh selection before TLS.
+        // After that point only the original eight candidates are eligible.
+        'select: loop {
+            let (mut index, mut candidates) = match hint.take() {
+                Some((index, candidates)) => (Some(index), candidates),
+                None => {
+                    // The resolver semaphore bounds concurrent assignments.
+                    // Give each admitted lookup a turn independent of a stalled
+                    // pin read. The cursor serializes only page advancement.
+                    let reader = self.catalog.owned_client(self.catalog.service_domain());
+                    let candidates = crate::bucket::CatalogPurpose::ClientResolve
+                        .during(reader.select_service_candidates(
+                            self.name.digest,
+                            &self.cursor,
+                            observer.map(|b| b.node),
+                            generation,
+                            remaining()?,
+                        ))
+                        .await?;
+                    (None, candidates)
+                }
+            };
+            if candidates.is_empty() {
+                return Err(Error::NotFound);
+            }
+            // Preserve fair first choices across partitions. Only rank
+            // the remaining catalog candidates for a pre-dispatch retry.
+            if let Some(boot) = observer {
+                boot.monitor.prefer_observed(&mut candidates[1..]);
+            }
+            for (id, boot) in candidates {
+                let mut resolver = FleetServiceResolver::new(
+                    &self.catalog,
+                    id,
+                    self.name.protocol,
+                    self.name.digest,
+                    credentials.clone(),
+                    NonZeroU16::MIN,
+                )?;
+                resolver.reads = Some({
+                    let mut readers = self.readers.lock();
+                    let key = (generation, id, boot);
+                    if readers.len() >= 1024 && !readers.contains_key(&key) {
+                        readers.pop_first();
+                    }
+                    readers.entry(key).or_default().clone()
+                });
+                match resolver
+                    .connect_boot(remaining()?, Some(boot), index.take())
+                    .await
+                {
+                    Ok(Some(connection)) => return Ok(connection),
+                    Ok(None) => continue 'select,
+                    Err(Error::NotFound | Error::NotReady) => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            return Err(Error::NotReady);
+        }
     }
 }

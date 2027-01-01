@@ -84,6 +84,9 @@ class SqlCampaignTests(unittest.TestCase):
                     self.assertEqual("--nocapture" in argv,
                                      selection in ("rustfs_queue_load_preserves_acknowledged_messages",
                                                    "rustfs_queue_four_in_flight_preserves_acknowledged_messages"))
+                if suite == "foca-availability":
+                    self.assertIn("--show-output", argv)
+                    self.assertNotIn("--nocapture", argv)
                 if suite in ("native-docker", "controller-provider", "ordinary-filesystem", "filesystem-conformance", "named-bindings", "workflow-deletion", "provider-journals", "binding-capacity", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "javascript-websockets", "python-websockets", "shared-tcp-sockets", cell_groups.KV_PAYLOAD_SUITE):
                     self.assertIn("--show-output", argv)
                     self.assertNotIn("--nocapture", argv)
@@ -168,6 +171,10 @@ class SqlCampaignTests(unittest.TestCase):
                 self.assertIn("service_registration::sdk::rustfs_generated_client_follows_live_scale_out_and_withdrawal",
                               cases)
                 self.assertIn("service_registration::sdk::rotation::rustfs_caller_rotation_and_revocation_preserve_admitted_work",
+                              cases)
+                self.assertIn("service_registration::sdk::named::rustfs_named_calls_verify_each_route_under_concurrent_selection",
+                              cases)
+                self.assertIn("service_registration::sdk::load::rustfs_independent_readers_verify_named_rpc_through_scale_and_fallback",
                               cases)
                 self.assertIn("service_registration::application::rustfs_heartbeat_renews_through_two_unavailable_writers",
                               cases)
