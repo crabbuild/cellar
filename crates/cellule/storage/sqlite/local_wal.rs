@@ -67,7 +67,11 @@ fn due(writer: &Connection) -> bool {
             &mut copied,
         )
     };
-    result == ffi::SQLITE_OK && copied >= 0 && frames - copied >= START
+    // SQLite triggers the writer's automatic checkpoint on the full WAL
+    // length. A reader or concurrent commit can leave a small uncopied
+    // tail after a passive pass. Until that tail is copied the writer
+    // cannot restart the log, even if most frames are already backfilled.
+    result == ffi::SQLITE_OK && frames >= START && (0..frames).contains(&copied)
 }
 
 fn passive(path: &str) -> rusqlite::Result<()> {
