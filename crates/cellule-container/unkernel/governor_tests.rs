@@ -140,12 +140,16 @@ fn pages_follow_copies_across_decode_difference_and_apply() -> Result<()> {
     let delta = base.difference(&next)?;
     let merged = base.apply(&delta)?;
     assert_eq!(merged, next);
-    assert_eq!(saved(), 4 * size);
+    assert_eq!(saved(), 3 * size);
     assert!(
         matches!(decode(&vec![1;1<<20],1<<20), Err(e) if e.downcast_ref()==Some(&ResourceLimit::CellMemory))
     );
-    assert_eq!(saved(), 4 * size);
-    drop((base, next, merged, delta));
+    assert_eq!(saved(), 3 * size);
+    // The merged view retains the charged delta without another copy.
+    drop((base, next, delta));
+    assert_eq!(saved(), 2 * size);
+    assert_eq!(merged.retained(), size);
+    drop(merged);
     assert_eq!(saved(), size);
     drop(shared);
     assert_eq!(saved(), 0);

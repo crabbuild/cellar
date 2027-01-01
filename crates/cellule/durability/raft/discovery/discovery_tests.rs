@@ -561,10 +561,17 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
             timeout,
         )
         .await;
-    assert!(matches!(
-        duplicate,
-        Err(crate::raft::fleet_catalog::FleetCatalogError::Conflict)
-    ));
+    // A duplicate disk is a registration precondition failure. A stale
+    // revision conflict would not prove the cross-page claim was checked.
+    let Err(refusal) = duplicate else {
+        anyhow::bail!("duplicate disk was registered");
+    };
+    assert!(
+        matches!(refusal, crate::raft::fleet_catalog::FleetCatalogError::Refused(reason)
+            if reason.contains("disk ID")),
+        "unexpected duplicate disk result {refusal:?}"
+    );
+    assert_eq!(catalog.read(timeout).await?.revision(), cut.revision());
 
     if full {
         let (options, handle) = owners[0].options.clone().with_rotation();

@@ -32,11 +32,13 @@ on:
           - linux-endurance
           - linux-native
           - linux-native-10k
+          - linux-native-extended
           - linux-native-2h
           - linux-native-day
           - linux-release
           - linux-release-soak
           - linux-comparison
+          - linux-jit-paired
           - linux-paired-matrix
           - linux-hvf
           - nightly
@@ -220,6 +222,49 @@ jobs:
         with:
           name: unkernel-hvf
           path: ${{ runner.temp }}/hvf.json
+          if-no-files-found: error
+  paired_linux_jit:
+    if: inputs.mode == 'linux-jit-paired'
+    name: File latency and translation cost on ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-22.04 }
+          - { arch: aarch64, runner: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          ref: 637a56829e5a200e4c8a55a9ec2c2417facecc30
+          path: qualification-baseline
+          persist-credentials: false
+      - name: Build both hosts with the same release settings
+        run: |
+          test "$(uname -sm)" = "Linux ${{ matrix.arch }}"
+          python3 -m unittest tools.qualification.unkernel.test_compare tools.qualification.unkernel.test_native
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          python3 tools/qualification/unkernel/fetch.py
+          for tree in qualification-baseline .; do
+            (cd "$tree" && cargo build --release --locked -j2 -p cellule-container \
+              --features unkernel-wasmtime --example unkernel-compare)
+          done
+      - name: Compare fresh processes in both orders at two run lengths
+        run: |
+          binary=target/release/examples/unkernel-compare
+          for rounds in 60 100; do
+            python3 -m tools.qualification.unkernel.native paired "$binary" "$RUNNER_TEMP/jit/$rounds" \
+              --baseline "qualification-baseline/$binary" --rounds "$rounds" --expect-arch "${{ matrix.arch }}"
+          done
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
+        with:
+          name: linux-jit-paired-${{ matrix.arch }}-${{ github.sha }}
+          path: ${{ runner.temp }}/jit
           if-no-files-found: error
   paired_linux_profiles:
     if: inputs.mode == 'linux-paired-matrix'
@@ -593,7 +638,7 @@ jobs:
     runs-on: ${{ inputs.mode == 'linux-native-day' && fromJSON(matrix.dedicated) || matrix.runner }}
     timeout-minutes: ${{ inputs.mode == 'linux-native-day' && 1650 || inputs.mode == 'linux-native' && 180 || 350 }}
     env:
-      SECONDS_TO_RUN: ${{ inputs.mode == 'linux-native-day' && '86400' || inputs.mode == 'linux-native-2h' && '7200' || '900' }}
+      SECONDS_TO_RUN: ${{ inputs.mode == 'linux-native-day' && '86400' || inputs.mode == 'linux-native-2h' && '7200' || inputs.mode == 'linux-native-extended' && '3600' || '900' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -610,7 +655,38 @@ jobs:
             --example native-unkernel --example unkernel-bench
           reports=$(mktemp -d "$RUNNER_TEMP/native.XXXXXXXX")
           echo "REPORTS=$reports" >> "$GITHUB_ENV"
+      - name: Measure CPU, prepared startup and durable restore
+        if: inputs.mode == 'linux-native' || inputs.mode == 'linux-native-extended'
+        run: |
+          cargo build --release --locked -j2 -p cellule-container --features unkernel-wasmtime --example unkernel-compare
+          python3 -m tools.qualification.unkernel.native performance target/release/examples/unkernel-compare \
+            "$REPORTS/performance" --expect-arch "${{ matrix.arch }}"
+      - name: Check out the Phase 3 comparison baseline
+        if: inputs.mode == 'linux-native-extended'
+        uses: actions/checkout@v6
+        with:
+          ref: 2d917fc644fdfeb5693ee104f470210402f5b947
+          path: qualification-baseline
+          persist-credentials: false
+      - name: Compare CPU, JIT and durable restore in both orders on this runner
+        if: inputs.mode == 'linux-native-extended'
+        run: |
+          (cd qualification-baseline && cargo build --release --locked -j2 -p cellule-container \
+            --features unkernel-wasmtime --example unkernel-compare)
+          python3 -m tools.qualification.unkernel.native paired target/release/examples/unkernel-compare \
+            "$REPORTS/paired" --baseline qualification-baseline/target/release/examples/unkernel-compare \
+            --expect-arch "${{ matrix.arch }}"
+      - name: Measure private 9P requests in both tree size orders
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && (inputs.mode == 'linux-native' || inputs.mode == 'linux-native-extended') }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$REPORTS/9p"
+          cargo test --release --locked -j2 -p cellule-container --features unkernel-wasmtime --lib -- \
+            --exact unkernel::wasm::input::tests::private_tree_wire_performance --nocapture --test-threads=1 \
+            | sed -n 's/^.*NINEP //p' > "$REPORTS/9p/wire.json"
+          jq -e '.iterations == 128 and (.samples | length == 240) and all(.samples[]; .ns > 0)' "$REPORTS/9p/wire.json"
       - name: Verify a fresh guest for every application launch
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           python3 -m tools.qualification.unkernel.native applications target/release/examples/native-unkernel \
             "$REPORTS/apps" --expect-arch "${{ matrix.arch }}"
@@ -624,6 +700,11 @@ jobs:
         run: |
           python3 -m tools.qualification.unkernel.native mixed target/release/examples/native-unkernel \
             "$REPORTS/unrestricted" --expect-arch "${{ matrix.arch }}" --unrestricted
+      - name: Benchmark guest 9P metadata, binary reads and writeback
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && inputs.mode == 'linux-native-extended' }}
+        run: |
+          python3 -m tools.qualification.unkernel.native ninep target/release/examples/native-unkernel \
+            "$REPORTS/ninep" --expect-arch "${{ matrix.arch }}"
       - name: Benchmark fresh guest file staging in both orders
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
@@ -649,7 +730,7 @@ jobs:
       - name: Reopen checkpoints across process restarts at 2, 8 and 16 vCPUs
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
-          FULL_CAMPAIGN: ${{ inputs.mode == 'linux-native-10k' || inputs.mode == 'linux-native-2h' }}
+          FULL_CAMPAIGN: ${{ inputs.mode == 'linux-native-10k' || inputs.mode == 'linux-native-2h' || inputs.mode == 'linux-native-extended' }}
         run: |
           count=(--rounds 20)
           if [[ "$FULL_CAMPAIGN" == true ]]; then count=(--commits 10000); fi
@@ -660,6 +741,23 @@ jobs:
         run: |
           python3 tools/qualification/unkernel/soak.py target/release/examples/unkernel-bench \
             "$REPORTS/soak" --expect-arch "${{ matrix.arch }}" --seconds "$SECONDS_TO_RUN" --max-growth-mib 64
+      - name: Check native KVM exits on eligible ARM64 runners
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && inputs.mode == 'linux-native-extended' && matrix.arch == 'aarch64' }}
+        run: |
+          mkdir -p "$REPORTS/hardware"
+          if [[ ! -c /dev/kvm ]]; then
+            echo '{"eligible":false,"reason":"no /dev/kvm"}' > "$REPORTS/hardware/probe.json"
+            exit 0
+          fi
+          python3 tools/qualification/unkernel/hardware.py kvm
+          echo '{"eligible":true}' > "$REPORTS/hardware/probe.json"
+          cargo build --locked --release -j2 -p cellule-container --features unkernel-kvm --example unkernel-kvm
+          gcc -nostdlib -static -o "$RUNNER_TEMP/sum" tools/qualification/unkernel/sum.S
+          timeout 330 target/release/examples/unkernel-kvm tools/qualification/unkernel/smp.wasm \
+            "$RUNNER_TEMP/sum" > "$REPORTS/hardware/kvm.json"
+          jq -e '.engine == "kvm-loops" and .cache_hit == true and
+            (.cancelled_iterations | type == "number" and . >= 65536) and
+            (.iterations | type == "number" and . >= 65536) and .sum == 2147516416' "$REPORTS/hardware/kvm.json"
       - uses: actions/upload-artifact@v6
         if: always() && steps.build.outcome == 'success'
         with:
@@ -1138,7 +1236,7 @@ jobs:
           cargo build --locked -p cellule-container --features unkernel-wasmtime --example unkernel-governor
           cargo test --locked -p cellule-container --features unkernel-wasmtime --lib -- \
             governor wasm::host::park_tests | tee "$RUNNER_TEMP/governor-tests.log"
-          grep -F 'only_smp_park_busy_can_request_one_more_checkpoint ... ok' "$RUNNER_TEMP/governor-tests.log"
+          grep -F 'smp_park_retries_are_bounded_by_blocker ... ok' "$RUNNER_TEMP/governor-tests.log"
       - name: Qualify SMP fork, isolation and clean-page reuse at 2, 4, 8 and 16 vCPUs
         env:
           CELLULE_UNKERNEL_SMP_MATRIX: "1"

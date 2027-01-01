@@ -47,7 +47,7 @@ impl Base {
     // Never publish a new dependency on a missing or changed object.
     pub(super) fn verify(&self, db: &Storage) -> Result<()> {
         let mut hash = ring::digest::Context::new(&SHA256);
-        Head::parts(db, &self.id, self.bytes, |part| hash.update(part))?;
+        Head::parts(db, &self.id, self.bytes, |part| hash.update(&part))?;
         ensure!(
             hash.finish().as_ref() == self.digest.as_ref(),
             "workspace base changed"
@@ -125,42 +125,58 @@ pub(super) async fn load(
     let config = &provider.host.config;
     let cell = context.identity().context("missing workspace cell")?;
     let codec = Codec::workspace(config, context, &id)?;
+    let overlay = match delta {
+        Some((_, data)) => Some((
+            Codec::workspace(config, context, artifact)?.delta(&id),
+            data,
+        )),
+        None => None,
+    };
     // Sharing RAM never replaces checking all durable bytes. The delta
     // still requires independent authentication against this exact base.
     let resident = hint
         .filter(|base| base.id == id && &base.cell == cell)
         .or_else(|| Base::resident(provider, cell, &id));
-    let base = if let Some(base) = resident {
-        base.verify(db)?;
-        base
-    } else {
-        let bytes = Head::read(db, &id, codec.max_bytes())?;
-        let cell = cell.clone();
-        asyncrt::try_blocking(move || {
-            let digest = digest(&SHA256, &bytes);
-            let len = bytes.len();
-            let state = Arc::new(codec.open_base(bytes)?);
-            Ok::<_, anyhow::Error>(Arc::new(Base {
-                id,
-                cell,
-                digest,
-                bytes: len,
-                state,
-            }))
-        })?
-        .await??
-    };
-    let Some((_, data)) = delta else {
-        return Ok((base.state.clone(), base));
-    };
-    let overlay = Codec::workspace(config, context, artifact)?.delta(&base.id);
+    if let Some(base) = resident {
+        let Some((codec, data)) = overlay else {
+            base.verify(db)?;
+            return Ok((base.state.clone(), base));
+        };
+        // Verify the stored base while the immutable resident copy is used
+        // to decode its delta. Join the worker even on verification failure.
+        let state = base.state.clone();
+        let decoding = asyncrt::try_blocking(move || apply(&state, codec, data))?;
+        let verified = base.verify(db);
+        let decoded = decoding.await;
+        verified?;
+        return Ok((decoded??, base));
+    }
+
+    // Keep the cold base and its optional delta on a single worker. Release
+    // base decoder scratch before charging the delta, even under pressure.
+    let bytes = Head::read(db, &id, codec.max_bytes())?;
+    let cell = cell.clone();
     asyncrt::try_blocking(move || {
-        let mut change = overlay.open(data)?;
-        change.memory = base.state.memory.apply(&change.memory)?;
-        let saved = Arc::new(change);
+        let base = Arc::new(Base {
+            id,
+            cell,
+            digest: digest(&SHA256, &bytes),
+            bytes: bytes.len(),
+            state: Arc::new(codec.open_base(bytes)?),
+        });
+        let saved = match overlay {
+            Some((codec, data)) => apply(&base.state, codec, data)?,
+            None => base.state.clone(),
+        };
         Ok((saved, base))
     })?
     .await?
+}
+
+fn apply(base: &Checkpoint, codec: Codec, data: Vec<u8>) -> Result<Arc<Checkpoint>> {
+    let mut change = codec.open(data)?;
+    change.memory = base.memory.apply(&change.memory)?;
+    Ok(Arc::new(change))
 }
 
 pub(super) async fn seal(

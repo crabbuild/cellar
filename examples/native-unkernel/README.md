@@ -366,19 +366,20 @@ done
 ```
 
 Repeat cycles with `CELLULE_UNKERNEL_SOAK_SECONDS`, `CELLULE_UNKERNEL_GOVERNOR=1` and `CELLULE_UNKERNEL_TEMPLATES=1`.
-The probe checks resource release each cycle and reports first, last, maximum and per-minute settled RSS.
-On Linux glibc it trims once after timing and records `rss_after_trim` while resident. Other platforms report null.
+The probe checks resource release each cycle and reports first, last, maximum and per-minute settled RSS. On Linux glibc it trims once after timing and records `rss_after_trim` while resident. Other platforms report null.
 
 [Native qualification](../../tools/qualification/unkernel/native.py) uses Docker to package an ARM64 guest on each native host.
-OCI jobs allow 60 seconds per guest by default. `CELLULE_UNKERNEL_OCI_SECONDS` accepts 1–120, with ten more seconds for the handler.
-Only the offline pip install and tests request 120 seconds. `mixed` needs two CPUs and lowers npm priority on one CPU.
+OCI guests default to 60 seconds. `CELLULE_UNKERNEL_OCI_SECONDS` accepts 1–120. Handlers get ten extra seconds.
+Controlled `mixed` lowers npm priority on one CPU. `--unrestricted` preserves scheduling. Both need two CPUs.
 
 | SDK workflow mode | Minimum duration | Coverage |
 | --- | --- | --- |
 | `linux-managed-load` | 3 minutes | Two cells sharing a sandbox name, stale epochs, failed-command rollback and resource reclamation |
 | `linux-soak` | 15 minutes | Worker retirement, cache reuse and repeated guest lifecycles |
+| `linux-jit-paired` | Workload dependent | Four same-host pairs at 60 and 100 rounds with fresh caches. Compare file p95, total JIT time, sustained shell calls per second and durable restore. |
 | `linux-native` | 15 minutes | ARM64 and x86-64 hosts, [applications](../../tools/qualification/unkernel/applications.py), 20 commits per topology, concurrent npm builds, cold staging, SMP KWSNAP1 and a 64 MiB RSS growth budget |
 | `linux-native-10k` | Workload dependent | 10,000 isolated commits per host plus 350 commits in five `mixed --unrestricted` rounds at 8 and 16 vCPUs with inherited scheduling |
+| `linux-native-extended` | 1 hour | `linux-native-10k` with paired CPU, JIT and restore measurements, wire and guest 9P benchmarks, a resident soak and an ARM64 KVM probe |
 | `linux-native-2h` | 2 hours | `linux-native-10k` with one continuous two-hour resident process per host and a 64 MiB growth budget across rolling half-hour windows |
 | `linux-native-day` | 24 hours | `linux-native` plus the 350 unrestricted commits on dedicated Linux runners labeled `cellule-unkernel-soak` and `ARM64` or `X64` |
 | `linux-coverage` | Workload dependent | Scale tests, managed worker recovery, dashboard leases and ARM64 image compatibility |
@@ -426,7 +427,7 @@ Startup excludes command execution and teardown. Timed runs check Linux output. 
 Latencies use nearest-rank percentiles in microseconds. Throughput counts completed commands over timed batches. The [paired harness](../../tools/qualification/unkernel/compare.py) uses fresh caches and reverses process order. Ratios below one in `relative_to_wasmkernel` favor Cellule. Peak RSS and CPU include startup. Compare through save to include lazy restoration.
 
 - Single-vCPU `--extended` adds native transfers, parallel compilation, static dispatch and guest translation (256 blocks per VM). Compare `fast` with `jit` for optimization and `chained` for tail calls.
-- `jit_cost` includes startup and recovery. `jit_activity` tracks installs, reuse and compilation per operation.
+- `jit_cost` includes startup and recovery. `jit_activity` tracks installs, reuse and compilation per operation. Native `performance` also records `restores.json` for repeated shell jobs in fresh guests. It reverses cache order, separates the first guest and measures startup, JIT time and total latency.
 - `jit_shell`, `jit_file` and `jit_gzip` split calls by compilation activity. `shell_calls_per_second` uses all calls. `sustained_shell` uses the last half of each process, including compilation stalls. Both rates use combined shell time.
 
 `repeatability` requires 20+ samples per pass, faster p50 and p95 on every workload in both orders and no increase in peak RSS, CPU or wall time.

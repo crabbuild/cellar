@@ -37,7 +37,8 @@ class Paired(unittest.TestCase):
                 row[METRICS.index("shell_loop_us")] = duration
                 rows.append(row)
                 activity["shell"].append(counters)
-            return dict(samples=rows, jit_activity=activity, jit=dict(source_bytes=64, compile_ns=200),
+            return dict(samples=rows, jit_activity=activity, jit=dict(source_bytes=64, compile_ns=200, reused=0,
+                        peak_vm_bytes=64, native_bytes=64, installed=1, rebound=0, exhausted=0),
                         seconds=1, cpu_seconds=1, peak_rss_bytes=1)
 
         # A rebind is not a compile. An install with a zero clock delta or
@@ -308,7 +309,7 @@ class Paired(unittest.TestCase):
                              ("jit-fast", False), ("cached-jit-fast", False), ("cached-jit-fast", True),
                              ("jit-chained", False), ("cached-jit-chained", False), ("cached-jit-chained", True)]:
             links = int(profile.endswith("-chained"))
-            stats = dict(installed=1, rebound=0, binding_limit=0, chained=links, dispatch_tables=links,
+            stats = dict(installed=1, reused=0, rebound=0, binding_limit=0, chained=links, dispatch_tables=links,
                          rejected=0, exhausted=2,
                          source_bytes=2048, native_bytes=16384, peak_vm_bytes=16384, compile_ns=10000, backoffs=1)
             activity = {k: [[0, 0, 0]] for k in JIT_OPERATIONS}
@@ -333,14 +334,20 @@ class Paired(unittest.TestCase):
                 validate(dict(long_run, jit=stats), 20, profile, hit)
             validate(dict(long_run, jit=reused), 20, profile, hit)
             sample = dict(long_run, jit=reused, peak_rss_bytes=1, seconds=1, cpu_seconds=1)
-            other = dict(sample, jit=dict(reused, compile_ns=12000, source_bytes=4096))
+            other = dict(sample, jit=dict(reused, installed=2, reused=1, compile_ns=12000, source_bytes=4096))
             summary = summarize([sample, other])
-            self.assertEqual(summary["jit_cost"], dict(source_bytes=6144, compile_ns=22000,
+            self.assertEqual(summary["jit_cost"], dict(source_bytes=6144, compile_ns=22000, reused=1,
                              ns_per_source_byte=22000 / 6144, mean_compile_seconds=11000 / 1e9))
+            self.assertEqual(summary["jit_memory"], dict(peak_vm_bytes=16384, native_bytes=32768,
+                             installed=3, rebound=6, exhausted=4))
+            evict = dict(sample, jit=dict(reused, evicted=1))
+            self.assertEqual(summarize([evict, evict])["jit_memory"]["evicted"], 2)
             by_op = summary["jit_activity"]
             self.assertEqual(by_op["shell"], dict(installed=2, rebound=6, compile_ns=20000, rounds_compiling=2))
             self.assertEqual(by_op["uname"], dict(installed=0, rebound=0, compile_ns=0, rounds_compiling=0))
             for bad in (None, dict(stats, rejected=1), dict(stats, installed=0),
+                        dict(stats, reused=True), dict(stats, reused=-1), dict(stats, reused=1),
+                        {k: v for k, v in stats.items() if k != "reused"},
                         dict(stats, rebound=True), dict(stats, rebound=-1), dict(stats, binding_limit=1),
                         dict(reused, dispatch_tables=5), dict(reused, chained=2),
                         {k: v for k, v in stats.items() if k != "rebound"},
@@ -349,6 +356,7 @@ class Paired(unittest.TestCase):
                         dict(stats, dispatch_tables=1-links), dict(stats, dispatch_tables=2),
                         {k: v for k, v in stats.items() if k != "chained"},
                         {k: v for k, v in stats.items() if k != "dispatch_tables"},
+                        dict(stats, evicted=True), dict(stats, evicted=-1), dict(stats, evicted=2),
                         dict(stats, exhausted=-1), dict(stats, source_bytes=True),
                         dict(stats, compile_ns=0), dict(stats, backoffs=2),
                         dict(stats, native_bytes=1), dict(stats, peak_vm_bytes=0),
@@ -406,6 +414,12 @@ class Paired(unittest.TestCase):
         data = dict(profile="compute", transfer_bytes=65553, cache_hit=False, rewrite_hit=False,
                     compile_us=12, samples=[[1] * len(METRICS)], publications=publications())
         self.assertEqual(validate(data, 1, "compute", False), data)
+        timed = dict(data, prepared_startup_us=[1], seconds=1, cpu_seconds=1, peak_rss_bytes=1)
+        validate(timed, 1, "compute", False)
+        self.assertEqual(summarize([timed])["prepared_startup_us"], {"p50": 1, "p95": 1, "p99": 1})
+        for bad in (None, [], [1, 1], [True], [0], [2]):
+            with self.assertRaisesRegex(ValueError, "prepared startup"):
+                validate(dict(data, prepared_startup_us=bad), 1, "compute", False)
         for changes in (dict(profile="serial"), dict(cache_hit=True), dict(rewrite_hit=True),
                         dict(compile_us=0), dict(samples=[]), dict(samples=[[1] * 8]),
                         dict(samples=[[1] * (len(METRICS) - 2)]),
@@ -466,6 +480,17 @@ class Paired(unittest.TestCase):
         self.assertEqual(report["fork"]["incremental"], 2)
         self.assertEqual(report["reopen"]["full"], 2)
         self.assertEqual(report["reopen"]["median"]["sealed_bytes"], 2 << 20)
+        # Keep stalls visible even when the median and p95 are unchanged.
+        slow = publications()
+        slow[0]["reopen"]["publish_us"] = 99
+        tail = dict(valid, samples=[[100] * len(METRICS)] * 60,
+                    publications=publications() * 59 + slow)
+        pooled = summarize([validate(tail, 60, "compact", True)])
+        # One outlier reaches p99 in 60 reopens, but not in 120 writes.
+        self.assertEqual(pooled["combined_publish_us"]["p99"], 0)
+        summary = pooled["publications"]
+        self.assertEqual(summary["reopen"]["publish_us"], {"p50": 0, "p95": 0, "p99": 99})
+        self.assertEqual(summary["fork"]["publish_us"]["p99"], 0)
         for bad in (None, [], [None], [{}], publications() * 2):
             with self.assertRaisesRegex(ValueError, "publication"):
                 validate(dict(data, publications=bad), 1, "compact", True)

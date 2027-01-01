@@ -10,6 +10,7 @@ from tools.qualification.unkernel import compare, fetch, hvf
 def process(hit=True, times=(10, 20)):
     return dict(engine="hvf", cache_hit=hit, boot_run_retire_us=list(times),
                 syscall_exits=[11] * len(times), durable_syscall_exits=9,
+                ninep=[dict(case=op, elapsed_us=50, syscall_exits=3) for op in ("metadata", "read", "write")],
                 live_reserved_bytes=288 << 20, peak_reserved_bytes=320 << 20,
                 peak_checkpoint_bytes=32 << 20)
 
@@ -44,7 +45,9 @@ class Hardware(unittest.TestCase):
         self.assertEqual(result["relative_to_wasmkernel"], {"p50": .5, "p95": .5})
 
     def test_second_pass_cannot_hide_a_failed_probe(self):
-        for bad in (dict(engine="software"), dict(cache_hit=False),
+        no_exits = process()["ninep"]
+        no_exits[2]["syscall_exits"] = 0
+        for bad in (dict(ninep=[]), dict(ninep=no_exits), dict(engine="software"), dict(cache_hit=False),
                     dict(boot_run_retire_us=[1, True]), dict(syscall_exits=[1, 0]),
                     dict(durable_syscall_exits=0), dict(peak_checkpoint_bytes=129 << 20),
                     dict(live_reserved_bytes=256 << 20), dict(peak_reserved_bytes=417 << 20)):

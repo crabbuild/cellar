@@ -171,6 +171,112 @@ class Native(unittest.TestCase):
             with self.subTest(elapsed=elapsed, wall=wall), self.assertRaises(ValueError):
                 native.overlap_us(report, elapsed, wall)
 
+    def test_restores_require_reuse_after_first_guest_and_enforce_limits(self):
+        def execute(directory, args):
+            self.assertTrue(directory.is_dir())
+            profile = args[5]
+            enabled = profile == "restore-jit-cache"
+            rows = [dict(installed=3, reused=1, cache_hits=int(enabled and i > 0),
+                         startup_us=10, elapsed_us=30 + i, compile_ns=900) for i in range(3)]
+            return dict(profile=profile, compiler_threads=4, cache_hit=False, rewrite_hit=False,
+                        jit=dict(installed=9, reused=3, cache_hits=2 if enabled else 0,
+                                 cache_bytes=8000 if enabled else 0, peak_vm_bytes=9000,
+                                 binding_limit=0, exhausted=0, rejected=0, compile_ns=2800), restores=rows)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(native.compare, "execute", execute):
+            native.restore_performance("bin", "kernel", Path(tmp), rounds=3)
+            results = json.loads((Path(tmp) / "restores.json").read_text())
+        off, on = "restore-jit", "restore-jit-cache"
+        self.assertEqual([r["run"]["profile"] for r in results], [off, on, on, off])
+        self.assertEqual(results[1]["summary"]["subsequent"]["elapsed_us"]["p50"], 31)
+        run = results[1]["run"]
+        for key, value in (("exhausted", 1), ("cache_bytes", (8 << 20) + 1),
+                           ("peak_vm_bytes", (16 << 20) + 1), ("installed", 8)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                native.restore_summary(dict(run, jit={**run["jit"], key: value}), on, 3)
+        for row in run["restores"][1:]:
+            row["cache_hits"] = 0
+        run["restores"][0]["cache_hits"] = 2
+        with self.assertRaises(ValueError):
+            native.restore_summary(run, on, 3)
+        with self.assertRaises(ValueError):
+            native.restore_summary(dict(run, profile=off), off, 3)
+
+    def test_performance_checks_both_cache_states_and_requires_startup(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(native.compare, "measure") as measure, \
+                patch.object(native.compare, "summarize", return_value={"observations": 120}):
+            root = Path(directory)
+            measure.return_value = {}
+            with self.assertRaisesRegex(ValueError, "startup"):
+                native.performance("host", "kernel", root)
+            self.assertFalse((root / "performance.json").exists())
+            measure.reset_mock()
+            measure.return_value = {"prepared_startup_us": [3] * 60}
+            native.performance("host", "kernel", root)
+            cold, warm = measure.call_args_list
+            self.assertFalse(cold.kwargs["hit"])
+            self.assertTrue(warm.kwargs["hit"])
+            self.assertEqual(cold.kwargs["cache"], warm.kwargs["cache"])
+            self.assertNotEqual(cold.args[2], warm.args[2])
+            self.assertEqual(cold.args[3:], (60, 1, "parallel-cached-jit"))
+            report = json.loads((root / "performance.json").read_text())
+            self.assertEqual(len(report["runs"]), 2)
+            self.assertEqual(report["summary"]["observations"], 120)
+
+    def test_guest_ninep_rejects_missing_case_bad_order_and_invalid_timing(self):
+        rows = [dict(round=r, reverse=rev, files=n, case=op, elapsed_us=10+r)
+                for r in range(20) for rev in (False, True)
+                for n in ((96, 16, 1) if rev else (1, 16, 96)) for op in ("metadata", "read", "write")]
+        report = dict(bytes=65536, samples=rows)
+        summary = native.ninep_summary(report, 20)
+        self.assertEqual(len(summary), 18)
+        self.assertEqual(summary[-1]["us"]["p95"], 28)
+        for bad in (rows[:-1], rows[::-1], [dict(rows[0], elapsed_us=False), *rows[1:]],
+                    [dict(rows[0], case="read"), *rows[1:]]):
+            with self.assertRaisesRegex(ValueError, "invalid 9P"):
+                native.ninep_summary(dict(report, samples=bad), 20)
+
+    @patch.object(native.os, "sched_getaffinity", create=True, return_value={0, 1})
+    def test_native_pairs_have_distinct_process_directories_and_both_orders(self, affinity):
+        summary = {"sustained_shell": {"calls_per_second": 20}, "jit_cost": {"compile_ns": 900},
+                   "file_us": {"p95": 32},
+                   **{k: {"p95": 30} for k in ("prepared_startup_us", "reopen_read_save_us", "fork_write_save_us")}}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(native, "digest", side_effect=str), \
+                patch.object(native.compare, "summarize", return_value=summary), \
+                patch.object(native.compare, "measure", return_value={
+                    "prepared_startup_us": [3] * 60, "samples": [[0, 0, 0, 40, 50], [0, 0, 0, 42, 60]],
+                    "publications": [{name: dict(capture_us=1, seal_us=2, publish_us=t, sync_us=3)
+                                      for name in ("fork", "reopen")} for t in (3, 20)],
+                }) as measure:
+            out = Path(tmp)
+            with self.assertRaisesRegex(ValueError, "identical"):
+                native.paired_performance("a", "a", "kernel", out)
+            native.paired_performance("b", "a", "kernel", out)
+            self.assertEqual([c.args[0] for c in measure.call_args_list], list("abbabaab"))
+            self.assertEqual(len(set(c.args[2] for c in measure.call_args_list)), 8)
+            report = json.loads((out / "paired.json").read_text())
+            self.assertEqual(report["candidate_over_baseline"]["sustained_calls"], 1)
+            self.assertEqual(report["pair_ratios"], [report["candidate_over_baseline"]] * 4)
+            detail = report["publication_timings"]["candidate"]
+            self.assertEqual(detail["fork"]["publish_us"]["p95"], 20)
+            self.assertEqual(detail["reopen"]["outside_save_us"]["p95"], 41)
+            self.assertEqual(report["rounds"], 60)
+            self.assertTrue(all(call.args[3] == 60 for call in measure.call_args_list))
+            measure.reset_mock()
+            faster = dict(summary, file_us={"p95": 24}, jit_cost={"compile_ns": 720})
+            with patch.object(native.compare, "summarize", side_effect=[summary, faster] * 5):
+                native.paired_performance("b", "a", "kernel", out, 100)
+            report = json.loads((out / "paired.json").read_text())
+            self.assertEqual(report["rounds"], 100)
+            self.assertTrue(all(call.args[3] == 100 for call in measure.call_args_list))
+            for ratio in [report["candidate_over_baseline"], *report["pair_ratios"]]:
+                self.assertEqual(ratio["file_us"], 0.75)
+                self.assertEqual(ratio["compile_ns"], 0.8)
+            affinity.side_effect = [{0}, {1}]
+            with self.assertRaisesRegex(ValueError, "assignment"):
+                native.paired_performance("b", "a", "kernel", out)
+
     def test_cold_stage_orders_samples_and_percentiles(self):
         counts = (1, 3, 4, 16, 32)
         samples = [dict(round=r, reverse=rev, files=n, elapsed_us=1+r)
@@ -260,10 +366,18 @@ class Native(unittest.TestCase):
                 for i in range(5):
                     row = json.loads((output / f"mixed-{cpu}-{i}.json").read_text())
                     self.assertTrue(row["unrestricted"])
+                    self.assertEqual(row["scheduling"], "unrestricted")
+                    self.assertEqual(row["checkpoint_cpus"], [2, 6])
+                    self.assertEqual(row["reopened"], batch(cpu, i * 35 + 34, 1))
                     self.assertEqual(row["build_nice_increment"], 0)
                     self.assertEqual(row["build_cpus"], [2, 6])
                     self.assertEqual(row["minimum_overlap_us"], 240)
                     self.assertEqual(row["reopened"]["after_rollback"], 35 * (i + 1))
+
+    def test_unrestricted_linux_still_requires_two_available_cpus(self):
+        with patch.object(native.os, "sched_getaffinity", create=True, return_value={2}), \
+                self.assertRaisesRegex(ValueError, "at least two"):
+            native.mixed("example", "kernel", "disk", "digest", None, unrestricted=True)
 
     def test_unrestricted_checkpoint_timeout_ends_campaign_without_replay(self):
         calls = []

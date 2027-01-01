@@ -182,11 +182,49 @@ async fn enroll_sql_cells(
     enroll_sql_cells_with_admission(fixture, rooted, filesystem, false).await
 }
 
+// A blocked callback or query must leave the group's apply worker free.
+// Mirror CellGroupSqlPool's two routing keys, independent of the cell names.
+fn cell_away_from_apply(route: &GroupRoute, prefix: &str, workers: usize) -> Result<String> {
+    use sha2::{Digest, Sha256};
+
+    anyhow::ensure!(workers > 1, "apply needs a separate SQL worker");
+    let worker = |hash: [u8; 32]| -> Result<u64> {
+        Ok(u64::from_le_bytes(hash[..8].try_into()?) % workers as u64)
+    };
+    let mut group = Sha256::new();
+    for id in [
+        route.history.cluster.bytes(),
+        route.history.namespace.bytes(),
+        route.history.group.bytes(),
+        route.history.incarnation.bytes(),
+    ] {
+        group.update(id);
+    }
+    let apply_worker = worker(group.finalize().into())?;
+    for n in 0..64 {
+        let name = format!("{prefix}-{n}");
+        if worker(cell_image_history_digest(&history(route, &name)?))? != apply_worker {
+            return Ok(name);
+        }
+    }
+    anyhow::bail!("no {prefix} cell away from the apply worker")
+}
+
 async fn enroll_sql_cells_with_admission(
+    fixture: RuntimeCluster,
+    rooted: bool,
+    filesystem: Arc<dyn cellule_ltx::FileSystem>,
+    serialized: bool,
+) -> Result<(RuntimeCluster, GroupRoute, CellHistory, CellHistory)> {
+    enroll_named_sql_cells(fixture, rooted, filesystem, serialized, ["sql-a", "sql-b"]).await
+}
+
+async fn enroll_named_sql_cells(
     mut fixture: RuntimeCluster,
     rooted: bool,
     filesystem: Arc<dyn cellule_ltx::FileSystem>,
     serialized: bool,
+    names: [&str; 2],
 ) -> Result<(RuntimeCluster, GroupRoute, CellHistory, CellHistory)> {
     let route = fixture.cluster.birth.route().clone();
     if rooted {
@@ -206,8 +244,8 @@ async fn enroll_sql_cells_with_admission(
 
     fixture.runtimes[0].campaign(route.history).await?;
     fixture.drive(None).await?;
-    let a = history(&route, "sql-a")?;
-    let b = history(&route, "sql-b")?;
+    let a = history(&route, names[0])?;
+    let b = history(&route, names[1])?;
     let c = history(&route, "sql-c")?;
     for cell in [&a, &b, &c] {
         let bytes = images::image(None, "CREATE TABLE value(n); INSERT INTO value VALUES (0);")?;

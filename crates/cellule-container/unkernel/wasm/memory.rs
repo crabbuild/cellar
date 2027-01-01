@@ -653,10 +653,9 @@ impl Memory {
         // A COW restore already retains the complete delta, including
         // explicit zeroes. Slice that same charged allocation for the
         // nonzero view. Never retain another cell's reservation.
-        let share = self.overlay.is_empty()
-            && self.image.is_some()
-            && same_budget(&self.account, &delta.account);
-        let mut runs = Vec::new();
+        let same = same_budget(&self.account, &delta.account);
+        let share = self.overlay.is_empty() && self.image.is_some() && same;
+        let mut runs = Vec::with_capacity(self.runs.len());
         let mut cursor = 0;
         let mut base = self.runs.iter().peekable();
         let end = (self.size, Bytes::new());
@@ -677,14 +676,18 @@ impl Memory {
                 }
                 base.next();
             }
-            if share {
-                nonzero(start, patch, &mut |at, bytes| {
-                    runs.push((at, patch.slice_ref(bytes)));
-                    Ok(())
-                })?;
-            } else {
-                retain_pages(&mut runs, &self.account, start, patch)?;
-            }
+            nonzero(start, patch, &mut |at, bytes| {
+                // A copying restore can also borrow an entire dense patch.
+                // For a patch containing holes, keep only its live pages
+                // unless the COW overlay already needs the whole allocation.
+                let data = if share || (same && bytes.len() == patch.len()) {
+                    patch.slice_ref(bytes)
+                } else {
+                    Payload::copy(&self.account, bytes)?
+                };
+                runs.push((at, data));
+                Ok(())
+            })?;
             cursor = start + patch.len();
         }
         let mut merged = Self::new(self.size, runs, self.account.clone());
@@ -695,7 +698,13 @@ impl Memory {
         Ok(merged)
     }
 
-    fn visit(&self, mut write: impl FnMut(usize, &[u8], bool) -> Result<()>) -> Result<()> {
+    // The wire stream includes all holes. In fresh RAM only the kernel's
+    // initialized prefix needs clearing, regardless of the guest capacity.
+    fn visit(
+        &self,
+        clear_until: usize,
+        mut write: impl FnMut(usize, &[u8]) -> Result<()>,
+    ) -> Result<()> {
         let mut offset = 0;
         for (start, bytes) in self
             .runs
@@ -703,15 +712,16 @@ impl Memory {
             .map(|(p, b)| (*p, b.as_ref()))
             .chain([(self.size, &[][..])])
         {
-            while offset < start {
-                let n = (start - offset).min(ZERO.len());
-                write(offset, &ZERO[..n], true)?;
+            let end = start.min(clear_until);
+            while offset < end {
+                let n = (end - offset).min(ZERO.len());
+                write(offset, &ZERO[..n])?;
                 offset += n;
             }
             if !bytes.is_empty() {
-                write(start, bytes, false)?;
-                offset += bytes.len();
+                write(start, bytes)?;
             }
+            offset = start + bytes.len();
         }
         Ok(())
     }
@@ -735,26 +745,31 @@ impl Memory {
                 image.install(memory)?;
             }
             if let Some(flags) = flags {
-                let mut temporary = Pages::new(self.account.clone());
-                temporary.grow(self.size.div_ceil(PAGE))?;
-                tracker.arm(image, flags, &[], 0)?;
+                // No Linux free map on restore. Reset just the flag bytes
+                // belonging to guest pages, leaving any paired sentinel
+                // untouched. A static zero chunk avoids a VM-sized scratch
+                // reservation. Mark explicit erasures like ordinary patches.
+                // SAFETY: the initial restore barrier also excludes all
+                // writers to the distinct dirty memory. Use the same bounded
+                // word stores as RAM and leave the paired sentinel alone.
+                let map = unsafe { Ram::exclusive(flags) };
+                let count = self.size.div_ceil(PAGE);
+                for at in (0..count).step_by(ZERO.len()) {
+                    map.put(at, &ZERO[..(count - at).min(ZERO.len())])?;
+                }
+                for (at, bytes) in &self.overlay {
+                    super::dirty::mark(Some(flags), *at, bytes.len())?;
+                }
+                tracker.image = Arc::downgrade(image);
             } else {
                 tracker.remember(image, &self.account);
             }
             for (at, bytes) in &self.overlay {
-                ram.write(flags, *at, bytes)?;
+                ram.put(*at, bytes)?;
             }
             return Ok(());
         }
-        // Fresh shared memory is zero-filled outside the kernel's static image.
-        self.visit(|at, bytes, hole| {
-            if !hole {
-                ram.put(at, bytes)?;
-            } else if at < initialized {
-                ram.put(at, &bytes[..bytes.len().min(initialized - at)])?;
-            }
-            Ok(())
-        })
+        self.visit(initialized, |at, bytes| ram.put(at, bytes))
     }
 
     // Workspaces publish after every zero exit. Avoid processing empty RAM on
@@ -881,7 +896,7 @@ impl Memory {
     }
 
     pub(in crate::unkernel) fn encode(&self, writer: &mut impl Write) -> Result<()> {
-        self.visit(|_, bytes, _| Ok(writer.write_all(bytes)?))
+        self.visit(self.size, |_, bytes| Ok(writer.write_all(bytes)?))
     }
 
     pub(in crate::unkernel) fn decode(
@@ -992,6 +1007,35 @@ mod tests {
         );
         assert_eq!(pages(PAGE, &[], 0).next(), Some(0..PAGE));
         assert_eq!(pages(PAGE, &[1], 1).next(), None);
+    }
+
+    #[test]
+    fn copy_restore_skips_only_zero_filled_holes() -> Result<()> {
+        let end = 512 * 1024 * 1024;
+        let saved = Memory::new(
+            end,
+            vec![
+                (PAGE, Bytes::from_static(&[7; PAGE])),
+                (end - PAGE, Bytes::from_static(&[8; PAGE])),
+            ],
+            None,
+        );
+        for (initialized, expected) in [
+            (0, vec![(PAGE, PAGE), (end - PAGE, PAGE)]),
+            (13, vec![(0, 13), (PAGE, PAGE), (end - PAGE, PAGE)]),
+            (
+                2 * PAGE + 17,
+                vec![(0, PAGE), (PAGE, PAGE), (2 * PAGE, 17), (end - PAGE, PAGE)],
+            ),
+        ] {
+            let mut writes = Vec::new();
+            saved.visit(initialized, |at, data| {
+                writes.push((at, data.len()));
+                Ok(())
+            })?;
+            assert_eq!(writes, expected);
+        }
+        Ok(())
     }
 
     #[test]

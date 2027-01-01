@@ -22,6 +22,18 @@ impl Cell for Stage {
             let Invocation::Fetch(request) = event else {
                 return Ok(Output::Done);
             };
+            #[cfg(unix)]
+            if let Some(case) = request
+                .url
+                .rsplit('/')
+                .next()
+                .and_then(|v| v.strip_prefix("ninep-"))
+            {
+                let elapsed = super::ninep::measure(&self.0, &context, case).await?;
+                return Ok(Output::Http(
+                    Response::from_json(&elapsed)?.into_http(&context)?,
+                ));
+            }
             let count: usize = request
                 .url
                 .rsplit('/')
@@ -55,7 +67,7 @@ impl Cell for Stage {
 
 #[allow(clippy::disallowed_methods)] // Offline configuration and disposable CLI state.
 pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
-    const USAGE: &str = "usage: native-unkernel stage KERNEL ROUNDS";
+    const USAGE: &str = "usage: native-unkernel stage KERNEL ROUNDS [--ninep]";
     let kernel = args.next().context(USAGE)?;
     let rounds: usize = args
         .next()
@@ -63,6 +75,12 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         .to_str()
         .context(USAGE)?
         .parse()?;
+    #[cfg(unix)]
+    let ninep = match args.next() {
+        None => false,
+        Some(arg) if arg == "--ninep" => true,
+        _ => anyhow::bail!(USAGE),
+    };
     ensure!((1..=100).contains(&rounds) && args.next().is_none(), USAGE);
     let bytes = std::fs::read(kernel)?;
     let started = std::time::Instant::now();
@@ -87,6 +105,20 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         let result = async {
             let mut samples = Vec::new();
             for round in 0..rounds {
+                #[cfg(unix)]
+                if ninep {
+                    let mut order = super::ninep::COUNTS;
+                    for reverse in [false, true] {
+                        for count in order {
+                            for case in super::ninep::CASES {
+                                let us = host.call(&format!("ninep-{case}-{count}"), "POST", Default::default()).await?;
+                                samples.push(json!({"round":round,"reverse":reverse,"files":count,"case":case,"elapsed_us":us}));
+                            }
+                        }
+                        order.reverse();
+                    }
+                    continue;
+                }
                 let mut order = FILES;
                 for reverse in [false, true] {
                     for count in order {

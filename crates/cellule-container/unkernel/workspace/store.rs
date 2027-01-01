@@ -148,7 +148,15 @@ impl Head {
 
     pub fn read(db: &Storage, artifact: &str, max: usize) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
-        Self::parts(db, artifact, max, |part| bytes.extend_from_slice(part))?;
+        // The cursor owns every blob. Reuse the first allocation, including
+        // the common case where the sealed base fits in one SQLite row.
+        Self::parts(db, artifact, max, |part| {
+            if bytes.is_empty() {
+                bytes = part;
+            } else {
+                bytes.extend_from_slice(&part);
+            }
+        })?;
         Ok(bytes)
     }
 
@@ -156,7 +164,7 @@ impl Head {
         db: &Storage,
         artifact: &str,
         max: usize,
-        mut visit: impl FnMut(&[u8]),
+        mut visit: impl FnMut(Vec<u8>),
     ) -> Result<()> {
         let mut cursor = db.sql_cursor(
             "SELECT part,data FROM unkernel_workspace_parts
@@ -165,18 +173,19 @@ impl Head {
         )?;
         let mut total = 0usize;
         while let Some(row) = cursor.next_raw()? {
-            let [SqlValue::Integer(index), SqlValue::Blob(part)] = row.as_slice() else {
+            let Ok([SqlValue::Integer(index), SqlValue::Blob(part)]) = <[_; 2]>::try_from(row)
+            else {
                 anyhow::bail!("invalid workspace part");
             };
             ensure!(
                 total.is_multiple_of(CHUNK)
-                    && *index == (total / CHUNK) as i64
+                    && index == (total / CHUNK) as i64
                     && (1..=CHUNK).contains(&part.len())
                     && part.len() <= max - total,
                 "invalid workspace part"
             );
-            visit(part);
             total += part.len();
+            visit(part);
         }
         ensure!(total > 0, "missing workspace checkpoint");
         Ok(())
@@ -309,8 +318,12 @@ impl Head {
                 &args,
             )?;
             ensure!(rows.len() == 1, WorkspaceFenced);
+            // Release the old delta's overflow pages before allocating its
+            // replacement. The CAS above and the insert below share one
+            // rollback boundary. The new base must survive even if no other
+            // head or template pins it between these two statements.
+            Self::collect_except(db, &self.artifact, Some(&commit.base.id))?;
             Self::write_capture(db, commit)?;
-            Self::collect(db, &self.artifact)?;
             if let Some(limit) = self.retention {
                 limit.check_bytes(db)?;
             }
@@ -333,26 +346,34 @@ impl Head {
     }
 
     pub fn collect(db: &Storage, artifact: &str) -> Result<()> {
-        if !artifact.is_empty() {
-            let (_, removed, _) = db.sql(
-                "DELETE FROM unkernel_workspace_deltas WHERE artifact=?1
+        Self::collect_except(db, artifact, None)
+    }
+
+    fn collect_except(db: &Storage, artifact: &str, keep_base: Option<&str>) -> Result<()> {
+        if artifact.is_empty() || Some(artifact) == keep_base {
+            return Ok(());
+        }
+        let (_, removed, _) = db.sql(
+            "DELETE FROM unkernel_workspace_deltas WHERE artifact=?1
                 AND NOT EXISTS (SELECT 1 FROM unkernel_workspaces WHERE artifact=?1)
                 AND NOT EXISTS (SELECT 1 FROM unkernel_workspace_templates WHERE artifact=?1)
                 RETURNING base",
-                &[artifact.into()],
-            )?;
-            let base = match removed.first() {
-                Some(row) => row[0].as_str().context("invalid workspace base")?,
-                None => artifact,
-            };
-            db.sql(
-                "DELETE FROM unkernel_workspace_parts WHERE artifact=?1
+            &[artifact.into()],
+        )?;
+        let base = match removed.first() {
+            Some(row) => row[0].as_str().context("invalid workspace base")?,
+            None => artifact,
+        };
+        if Some(base) == keep_base {
+            return Ok(());
+        }
+        db.sql(
+            "DELETE FROM unkernel_workspace_parts WHERE artifact=?1
                 AND NOT EXISTS (SELECT 1 FROM unkernel_workspace_deltas WHERE base=?1)
                 AND NOT EXISTS (SELECT 1 FROM unkernel_workspaces WHERE artifact=?1)
                 AND NOT EXISTS (SELECT 1 FROM unkernel_workspace_templates WHERE artifact=?1)",
-                &[base.into()],
-            )?;
-        }
+            &[base.into()],
+        )?;
         Ok(())
     }
 }
