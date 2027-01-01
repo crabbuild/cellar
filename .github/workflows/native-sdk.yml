@@ -240,7 +240,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v6
         with:
-          ref: f92f28a10110aa5260828328b101de38ab696494
+          ref: 94866db7d6bd67e58c61b4a8e40047248016f607
           path: qualification-baseline
           persist-credentials: false
       - name: Build both hosts with the same release settings

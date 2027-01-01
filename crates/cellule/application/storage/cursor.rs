@@ -43,18 +43,19 @@ impl SqlCursor {
     pub(super) fn new(storage: &Storage, query: &str, bindings: &[SqlValue]) -> Result<Self> {
         let storage = storage.cursor_view()?;
         let scope = storage.data_scope()?;
-        let bindings: Vec<_> = bindings
-            .iter()
-            .map(|value| match value {
-                SqlValue::Null => rusqlite::types::Value::Null,
-                SqlValue::Integer(value) => rusqlite::types::Value::Integer(*value),
-                SqlValue::Real(value) => rusqlite::types::Value::Real(*value),
-                SqlValue::Text(value) => rusqlite::types::Value::Text(value.clone()),
-                SqlValue::Blob(value) => rusqlite::types::Value::Blob(value.clone()),
-            })
-            .collect();
+        // SQLite copies text and BLOB bindings at bind time. Borrow
+        // through that call instead of cloning each payload into a
+        // second owned value before SQLite takes its own copy.
+        use rusqlite::types::ValueRef;
+        let values = bindings.iter().map(|value| match value {
+            SqlValue::Null => ValueRef::Null,
+            SqlValue::Integer(value) => ValueRef::Integer(*value),
+            SqlValue::Real(value) => ValueRef::Real(*value),
+            SqlValue::Text(value) => ValueRef::Text(value.as_bytes()),
+            SqlValue::Blob(value) => ValueRef::Blob(value),
+        });
         let (id, columns, prefetched, rows_written, _) =
-            crate::storage::sql_cursor_start_values(scope, query, &bindings)?;
+            crate::storage::sql_cursor_start_values(scope, query, values)?;
         let rows_read = u64::from(prefetched.is_some());
         let raft_lifetime = if matches!(storage.0, Owner::Native(_)) || id == 0 {
             None

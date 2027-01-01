@@ -2298,14 +2298,19 @@ pub fn sql_cursor_start(
     binds: &[serde_json::Value],
 ) -> Result<SqlCursorStart, String> {
     let binds: Vec<rusqlite::types::Value> = binds.iter().map(json_to_sql).collect();
-    sql_cursor_start_values(scope, query, &binds).map_err(|error| error.to_string())
+    sql_cursor_start_values(
+        scope,
+        query,
+        binds.iter().map(rusqlite::types::ValueRef::from),
+    )
+    .map_err(|error| error.to_string())
 }
 
 /// Typed cursor entry point retaining BLOB values without a JSON round trip.
-pub(crate) fn sql_cursor_start_values(
+pub(crate) fn sql_cursor_start_values<'a>(
     scope: &str,
     query: &str,
-    binds: &[rusqlite::types::Value],
+    binds: impl ExactSizeIterator<Item = rusqlite::types::ValueRef<'a>>,
 ) -> anyhow::Result<SqlCursorStart> {
     check_sql_rename(query).map_err(anyhow::Error::msg)?;
     require_sql_healthy(scope).map_err(anyhow::Error::msg)?;
@@ -2442,7 +2447,7 @@ pub(crate) fn sql_cursor_start_values(
                             "Wrong number of parameter bindings for SQL query."
                         ));
                     }
-                    for (offset, value) in binds.iter().enumerate() {
+                    for (offset, value) in binds.enumerate() {
                         if bind_cursor_value(statement, offset as i32 + 1, value).is_err() {
                             let error = sqlite_failure(database, "bind sync KV cursor");
                             discard_in_use_sql_statement(scope, cache_query.as_deref(), statement);
@@ -4331,16 +4336,16 @@ fn sqlite_operation_failure(
 /// internal step, and SQL must not — applications match on SQLite's text, and
 /// a SQL bind that surfaced "bind sync KV cursor: ..." pointed the reader at
 /// a KV cursor no SQL request ever touches.
-unsafe fn bind_cursor_value(
+unsafe fn bind_cursor_value<'a>(
     statement: *mut rusqlite::ffi::sqlite3_stmt,
     index: i32,
-    value: &rusqlite::types::Value,
+    value: impl Into<rusqlite::types::ValueRef<'a>>,
 ) -> Result<(), i32> {
-    use rusqlite::types::Value;
-    let result = match value {
+    use rusqlite::types::ValueRef as Value;
+    let result = match value.into() {
         Value::Null => rusqlite::ffi::sqlite3_bind_null(statement, index),
-        Value::Integer(value) => rusqlite::ffi::sqlite3_bind_int64(statement, index, *value),
-        Value::Real(value) => rusqlite::ffi::sqlite3_bind_double(statement, index, *value),
+        Value::Integer(value) => rusqlite::ffi::sqlite3_bind_int64(statement, index, value),
+        Value::Real(value) => rusqlite::ffi::sqlite3_bind_double(statement, index, value),
         Value::Text(value) => rusqlite::ffi::sqlite3_bind_text(
             statement,
             index,

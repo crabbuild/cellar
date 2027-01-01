@@ -42,6 +42,11 @@ const FAST_FULL_REGION_BYTES: usize = 24 * 1024;
 // entire compilation image, including metadata, before instantiation.
 const VM_NATIVE_BYTES: u32 = 16 * 1024 * 1024;
 
+// AArch64 Linux images can consume two 64 KiB pages for a tiny block.
+// Keep some room for a burst of installs while a task pins its bindings.
+// This is opportunistic: a used image can still consume the full budget.
+const NATIVE_HEADROOM: usize = 2 * 1024 * 1024;
+
 // Code is shared, but every binding allocates Store-local instance state.
 // An instance can outlive its slot. Hold its permit until Store teardown.
 const VM_REBINDINGS: usize = 1024;
@@ -386,7 +391,11 @@ impl Machine {
     // Never evict a partial set if it would still leave too little space.
     fn make_room(&self, size: usize) {
         let available = (VM_NATIVE_BYTES - self.native.load(Relaxed)) as usize;
-        if size <= available || size > VM_NATIVE_BYTES as usize {
+        if size > VM_NATIVE_BYTES as usize || size + NATIVE_HEADROOM <= available {
+            return;
+        }
+        let speculative = size <= available;
+        if speculative && size > NATIVE_HEADROOM {
             return;
         }
         let mut dispatch = self.dispatch.lock().unwrap();
@@ -396,17 +405,23 @@ impl Machine {
                 .as_ref()
                 .filter(|code| Arc::strong_count(code) == 1 && Arc::strong_count(&code.image) == 1)
             {
-                candidates.push((
-                    code.bind_count.load(Relaxed),
-                    index,
-                    code.image._charge.bytes,
-                ));
+                let binds = code.bind_count.load(Relaxed);
+                // One bind belongs to the installing task itself. Retain
+                // anything another task has used until space is required.
+                if speculative && binds > 1 {
+                    continue;
+                }
+                candidates.push((binds, index, code.image._charge.bytes));
             }
         }
         // Prefer code used by few tasks. Recency alone can discard a hot
         // file loop while a different command is running between reads.
         candidates.sort_unstable();
-        let mut needed = size - available;
+        let mut needed = if speculative {
+            size + NATIVE_HEADROOM - available
+        } else {
+            size - available
+        };
         let Some(last) = candidates.iter().position(|&(_, _, bytes)| {
             needed = needed.saturating_sub(bytes as usize);
             needed == 0

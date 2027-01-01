@@ -280,6 +280,36 @@ fn check_sql(storage: &Storage) -> Result<()> {
     assert_eq!(row["inf"], SqlValue::Real(f64::NEG_INFINITY));
     assert_eq!(row["blob"], SqlValue::Blob(vec![0, 255]));
     assert_eq!(row["int"], SqlValue::Integer(i64::MAX));
+    // The third step runs after the caller has overwritten both inputs.
+    // Exercise a recycled statement as well as the original preparation.
+    for byte in [0x81, 0x92] {
+        let mut inputs = [
+            SqlValue::Text("cell\0ule".into()),
+            SqlValue::Blob(vec![byte; 256 * 1024]),
+        ];
+        let mut cursor = storage.sql_cursor(
+            "SELECT NULL UNION ALL SELECT ?1 UNION ALL SELECT ?2",
+            &inputs,
+        )?;
+        let SqlValue::Text(text) = &mut inputs[0] else {
+            unreachable!()
+        };
+        text.clear();
+        let SqlValue::Blob(blob) = &mut inputs[1] else {
+            unreachable!()
+        };
+        blob.fill(0);
+        assert_eq!(cursor.next_raw()?, Some(vec![SqlValue::Null]));
+        assert_eq!(
+            cursor.next_raw()?,
+            Some(vec![SqlValue::Text("cell\0ule".into())])
+        );
+        assert_eq!(
+            cursor.next_raw()?,
+            Some(vec![SqlValue::Blob(vec![byte; 256 * 1024])])
+        );
+        assert!(cursor.next_raw()?.is_none());
+    }
     let row = storage
         .sql_cursor("SELECT 1 AS duplicate,2 AS duplicate,3 AS __proto__", &[])?
         .one()?;

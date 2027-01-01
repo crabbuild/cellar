@@ -86,13 +86,14 @@ impl Dispatch {
     }
 }
 
-// Change only single bytes at decoded instruction boundaries. Wasmtime
+// Preserve encoded offsets and patch only decoded instructions. Wasmtime
 // still validates the complete module. An unfamiliar control instruction
 // abandons the whole plan before any byte has changed.
 pub(super) fn simplify(bytes: &mut [u8]) -> Result<Region> {
     let mut region = Region::Other;
     let mut stack = Vec::new();
     let mut patches = Vec::new();
+    let mut redundant = Vec::new();
     for section in Parser::new(0).parse_all(&*bytes) {
         let Payload::CodeSectionEntry(body) = section? else {
             continue;
@@ -100,6 +101,14 @@ pub(super) fn simplify(bytes: &mut [u8]) -> Result<Region> {
         let mut dispatch: Option<Dispatch> = None;
         let mut constant = None;
         let mut destination = None;
+        // After a direct jump, the dispatcher no longer consumes its
+        // selector. Omit the write only if the selector has no other
+        // readers and every remaining trip through the table supplies
+        // its own value. A second table or an unknown back edge cancels
+        // this optimization for the whole function.
+        let first = redundant.len();
+        let mut seen_table = false;
+        let mut isolated = true;
         stack.push(Label::default()); // function label
         for item in body.get_operators_reader()?.into_iter_with_offsets() {
             let (op, offset) = item?;
@@ -107,12 +116,23 @@ pub(super) fn simplify(bytes: &mut [u8]) -> Result<Region> {
             let previous = constant.take();
             match op {
                 Operator::I64Const { value } => {
-                    constant = Some(value);
+                    constant = Some((value, at));
                     continue;
                 }
                 Operator::LocalSet { local_index } | Operator::LocalTee { local_index } => {
                     if dispatch.as_ref().is_some_and(|d| d.selector == local_index) {
-                        destination = previous.and_then(|n| usize::try_from(n).ok());
+                        destination = previous.and_then(|(n, start)| {
+                            let index = usize::try_from(n).ok()?;
+                            let removable =
+                                matches!(op, Operator::LocalSet { .. }) && bytes[at + 1] < 128;
+                            Some((index, removable.then_some(start..at + 2)))
+                        });
+                    }
+                    continue;
+                }
+                Operator::LocalGet { local_index } => {
+                    if dispatch.as_ref().is_some_and(|d| d.selector == local_index) {
+                        isolated = false;
                     }
                     continue;
                 }
@@ -135,12 +155,21 @@ pub(super) fn simplify(bytes: &mut [u8]) -> Result<Region> {
                 }
                 Operator::Br { relative_depth } | Operator::BrIf { relative_depth } => {
                     let mut target = target_index(&stack, relative_depth)?;
-                    if let (Some(table), Some(i)) = (&dispatch, destination) {
+                    if let Some(table) = &dispatch {
+                        if stack[target].offset == table.header && destination.is_none() {
+                            isolated = false;
+                        }
+                    }
+                    if let (Some(table), Some((i, assignment))) = (&dispatch, destination.take()) {
                         // Preserve the encoded width. The forward depth is
                         // strictly smaller than the original branch depth.
                         if bytes[at + 1] < 128 {
                             if let Some(depth) = table.forward(&stack, target, i) {
                                 patches.push((at + 1, depth));
+                                // br_if still needs its assignment on fallthrough.
+                                if matches!(op, Operator::Br { .. }) {
+                                    redundant.extend(assignment);
+                                }
                                 // Only surviving back edges need a loop header.
                                 target = stack.len() - 1 - usize::from(depth);
                             }
@@ -155,8 +184,17 @@ pub(super) fn simplify(bytes: &mut [u8]) -> Result<Region> {
                         let target = target_index(&stack, label?)?;
                         stack[target].unused_loop = false;
                     }
+                    isolated &= !seen_table;
+                    seen_table = true;
                     dispatch = Dispatch::read(bytes, &stack, at, targets);
                     if let Some(table) = &dispatch {
+                        // An enclosing loop could re-enter the table
+                        // through its initial path with the old selector.
+                        isolated &= !stack
+                            .iter()
+                            .skip(1)
+                            .take_while(|label| label.offset != table.header)
+                            .any(|label| bytes[label.offset] == 0x03);
                         if table.count == FULL_TABLE {
                             region = Region::Full;
                         } else if region != Region::Full {
@@ -175,10 +213,16 @@ pub(super) fn simplify(bytes: &mut [u8]) -> Result<Region> {
             // Do not propagate constants across a control-flow boundary.
             destination = None;
         }
+        if !isolated {
+            redundant.truncate(first);
+        }
         ensure!(stack.is_empty(), "unterminated guest function");
     }
     for (at, value) in patches {
         bytes[at] = value;
+    }
+    for range in redundant {
+        bytes[range].fill(0x01); // nop, preserving all instruction offsets
     }
     Ok(region)
 }
