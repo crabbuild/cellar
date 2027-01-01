@@ -370,7 +370,7 @@ async fn archive_allocation_uses_one_exact_registry_observation() -> anyhow::Res
     let after_one = |before: [usize; 2]| before.map(|count| count + 1);
 
     let before = gets();
-    let bootstrap = f
+    let (bootstrap, start) = f
         .registry
         .prepare_archive_allocation(&f.domain, false, |_| false)
         .await?;
@@ -381,6 +381,14 @@ async fn archive_allocation_uses_one_exact_registry_observation() -> anyhow::Res
     };
 
     let parent = f.publish(&[]).await?;
+    // A writer won the journal-to-CAS race. The stale candidate cannot be
+    // mistaken for a successful reservation, even if its version was valid.
+    assert!(matches!(
+        f.registry
+            .reserve_from(&f.domain, &bootstrap, Some(start))
+            .await,
+        Err(CellGroupArchiveError::Conflict)
+    ));
     assert!(matches!(
         f.registry.reserve(&f.domain, &bootstrap).await,
         Err(CellGroupArchiveError::Expired)
@@ -396,7 +404,7 @@ async fn archive_allocation_uses_one_exact_registry_observation() -> anyhow::Res
     assert_eq!(gets(), after_one(before));
 
     let before = gets();
-    let acquisition = f
+    let (acquisition, start) = f
         .registry
         .prepare_archive_allocation(&f.domain, true, |marker| marker == parent.hold.marker())
         .await?;
@@ -404,11 +412,15 @@ async fn archive_allocation_uses_one_exact_registry_observation() -> anyhow::Res
     let CellGroupArchiveAllocationPlan::Acquire(acquisition) = acquisition else {
         anyhow::bail!("a covered marker must select its existing archive hold");
     };
-    let acquired = f.registry.acquire(&f.domain, &acquisition).await?;
+    let acquired = f
+        .registry
+        .acquire_from(&f.domain, &acquisition, Some(start))
+        .await?;
+    assert_eq!(gets(), after_one(before));
     assert_eq!(acquired.marker(), parent.hold.marker());
 
     let before = gets();
-    let replacement = f
+    let (replacement, start) = f
         .registry
         .prepare_archive_allocation(&f.domain, true, |_| false)
         .await?;
@@ -416,7 +428,11 @@ async fn archive_allocation_uses_one_exact_registry_observation() -> anyhow::Res
     let CellGroupArchiveAllocationPlan::Upload(replacement) = replacement else {
         anyhow::bail!("a publisher with an uncovered marker must select an upload");
     };
-    let ticket = f.registry.reserve(&f.domain, &replacement).await?;
+    let ticket = f
+        .registry
+        .reserve_from(&f.domain, &replacement, Some(start))
+        .await?;
+    assert_eq!(gets(), after_one(before));
     f.registry.abort(&f.domain, &ticket).await?;
 
     f.finish().await;

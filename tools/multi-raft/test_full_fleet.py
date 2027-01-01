@@ -18,11 +18,26 @@ class FleetTraffic(unittest.TestCase):
             work.update(assignments=3000, quorum_writes=60, assignment_reads=60)
         if label == "repair":
             work = dict(groups=2, receipts=4)
+        work["archive_interval_ms"] = 100
         return dict(window=label, elapsed_ms=30000, leases_renewed=4, workload=work, http=dict(
             attempts=dict(heartbeat=dict(PUT=192, GET=330), fleet_head=dict(GET=1180 if active else 1200),
                           service_grant=dict(GET=20) if active else {},
                           lease=dict(PUT=30, HEAD=30), ordinary=dict(LIST=30)),
-            statuses={"200": 1812}, pending=0, cancelled=0))
+            read_detail={}, statuses={"200": 1812}, pending=0, cancelled=0))
+
+    def test_archive_mode_and_read_breakdown_are_verified(self):
+        sample = self.sample("uniform")
+        sample["workload"]["archive_interval_ms"] = 10_000
+        http = sample["http"]
+        http["attempts"].update(archive=dict(GET=2, PUT=1), group_directory=dict(HEAD=3, LIST=1))
+        http["statuses"]["200"] += 7
+        http["read_detail"].update(archive=dict(registry=2), group_directory=dict(head=3, other=1))
+        with self.assertRaisesRegex(ValueError, "interval"):
+            full_fleet.rates(sample, 100)
+        self.assertEqual(full_fleet.rates(sample, 100, True)["per_second"]["reads"], 53.2)
+        http["read_detail"]["archive"]["registry"] += 1
+        with self.assertRaisesRegex(ValueError, "breakdown"):
+            full_fleet.rates(sample, 100, True)
 
     def test_physical_requests_are_counted_once(self):
         result = full_fleet.rates(self.sample("hot"), 100)

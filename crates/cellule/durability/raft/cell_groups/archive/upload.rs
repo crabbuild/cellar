@@ -187,11 +187,18 @@ impl CellGroupArchiveUpload {
         self.0.source_budget.clone()
     }
 
-    pub(super) fn inherits_root(&self, descriptor: &Descriptor) -> bool {
-        self.0.inherited.objects.contains(&super::graph::Key {
+    pub(super) fn inherited_tail(
+        &self,
+        descriptor: &Descriptor,
+    ) -> Option<&CellGroupArchiveTailReference> {
+        let inherited = &self.0.inherited;
+        if !inherited.objects.contains(&super::graph::Key {
             kind: Kind::Roots,
             object: descriptor.object.clone(),
-        })
+        }) {
+            return None;
+        }
+        inherited.parent_tail.as_ref()
     }
 
     pub(super) fn allows(&self, graph: &Graph) -> Result<()> {

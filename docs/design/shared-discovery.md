@@ -147,10 +147,10 @@ fallback. Never replay a mutation whose outcome is unknown.
 | Storage hosts | Verified active peer set and paged controller inventory | Storage admission authorizes placement evaluation |
 | Raft groups | Local replicas, replication load and concurrent movement | A new group on existing hosts creates no new gossip participants |
 
-Test 996 registered listeners with four hosts and two three-voter groups separately from
-[1,000 storage hosts](multi-raft/fleet-scale.md#scope-and-sizing). Report live group counts.
-Run the single-process [mixed benchmark](../../tools/multi-raft/full_fleet.py) with
-`--idle-reads-under 100 --assignment-reads-per-thousand-under 50` to check fleet idle reads and combined admission reads under hot and uniform load.
+The single-process [mixed benchmark](../../tools/multi-raft/full_fleet.py) runs 996 services, four hosts and two three-voter groups.
+Qualify [1,000 storage hosts](multi-raft/fleet-scale.md#scope-and-sizing) separately. Check idle and loaded reads with
+`--idle-reads-under 100 --assignment-reads-per-thousand-under 50`. Use `--production-archive` for the default 10-second interval instead of 100 ms.
+
 [Granted reads](discovery-contracts.md) share one catalog family and execution domain. Budget refreshes per independent reader domain.
 
 | Source of S3 requests | Nominal requests per second before retries | What can change |

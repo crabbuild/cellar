@@ -31,7 +31,7 @@ WINDOW = "verified fleet S3 "
 CLOSED = "service traffic through shutdown "
 
 
-def rates(sample, rate):
+def rates(sample, rate, production_archive=False):
     duration = sample["elapsed_ms"] / 1000
     if duration <= 0:
         raise ValueError("Missing observation interval")
@@ -45,9 +45,22 @@ def rates(sample, rate):
             or sum(totals.values()) != sum(http["statuses"].values()) + http["cancelled"]
             or any(not 200 <= int(status) < 500 or int(status) in (401, 403) for status in http["statuses"])):
         raise ValueError("Unaccounted or failed HTTP requests")
+    detail = http.get("read_detail")
+    families = {"archive", "group_directory"}
+    if not isinstance(detail, dict) or set(detail) - families:
+        raise ValueError("Missing or invalid read breakdown")
+    for family in families:
+        counts = http["attempts"].get(family, {})
+        observed = detail.get(family, {})
+        if (not isinstance(observed, dict) or any(type(n) is not int or n < 1 for n in observed.values())
+                or sum(observed.values()) != sum(counts.get(method, 0) for method in ("GET", "HEAD", "LIST"))):
+            raise ValueError("Inconsistent read breakdown")
     work = sample["workload"]
+    interval = 10_000 if production_archive else 100
+    if work.get("archive_interval_ms") != interval:
+        raise ValueError("Unexpected archive interval")
     if sample["window"] == "repair":
-        if work != {"groups": 2, "receipts": 4}:
+        if work != {"groups": 2, "receipts": 4, "archive_interval_ms": interval}:
             raise ValueError("Incomplete repair")
     else:
         active = sample["window"] != "idle"
@@ -76,8 +89,9 @@ def rates(sample, rate):
     })
 
 
-def verify(output, rate):
-    rows = [rates(json.loads(s[len(WINDOW):]), rate) for s in output.splitlines() if s.startswith(WINDOW)]
+def verify(output, rate, production_archive=False):
+    rows = [rates(json.loads(s[len(WINDOW):]), rate, production_archive)
+            for s in output.splitlines() if s.startswith(WINDOW)]
     if [r["window"] for r in rows] != ["idle", "hot", "uniform", "repair"]:
         raise ValueError("Missing, duplicate or misplaced S3 window")
     for proof in ("verified 996 service-only publications outside the managed roster",
@@ -112,7 +126,7 @@ def address():
         return "127.0.0.1:" + str(sock.getsockname()[1])
 
 
-def run(binary, out, rate, work, version_all=False):
+def run(binary, out, rate, work, version_all=False, production_archive=False):
     addr = address()
     endpoint = "http://" + addr
     bucket = "cellule-all-paths-" + secrets.token_hex(8)
@@ -142,6 +156,7 @@ def run(binary, out, rate, work, version_all=False):
                    AWS_EC2_METADATA_DISABLED="true", CELLULE_CELL_GROUPS_RUSTFS_ENDPOINT=endpoint,
                    CELLULE_CELL_GROUPS_RUSTFS_BUCKET=bucket, CELLULE_CELL_GROUPS_RUSTFS_PREFIX=prefix,
                    CELLULE_BENCH_VERSIONED_BUCKET=history_bucket,
+                   CELLULE_BENCH_PRODUCTION_ARCHIVE=str(production_archive).lower(),
                    CELLULE_BENCH_ASSIGNMENTS_PER_SEC=str(rate))
         start = time.monotonic()
         with trial_clock.observe() as clock, (work / "events").open("w+") as events:
@@ -163,7 +178,7 @@ def run(binary, out, rate, work, version_all=False):
         trial_clock.verify(clock)
         if server.poll() is not None:
             raise RuntimeError("Private store lost during trial")
-        rows = verify(trace, rate)
+        rows = verify(trace, rate, production_archive)
         # The independent version inventory is outside all timed windows.
         base = prefix + "/full-fleet/materialized/tenant/hosts/raft/" + "01" * 16 + "/fleet/"
         history = store_probe.version_inventory(endpoint, history_bucket, access, secret, base + "availability-batches/")
@@ -200,6 +215,8 @@ def main():
     parser.add_argument("--idle-reads-under", type=int, help="exclusive fleet-wide idle GET + HEAD + LIST limit/s")
     parser.add_argument("--assignment-reads-per-thousand-under", type=int,
                         help="exclusive limit on combined resolve, confirm and admit reads per 1000 assignments")
+    parser.add_argument("--production-archive", action="store_true",
+                        help="use the default 10 s background archive interval instead of the 100 ms stress fixture")
     parser.add_argument("--version-all", action="store_true",
                         help="retain versions for every storage path in one bucket")
     args = parser.parse_args()
@@ -214,7 +231,7 @@ def main():
     out = args.output.resolve()
     out.mkdir()
     with tempfile.TemporaryDirectory(prefix="store-", dir=out) as work:
-        rows = run(args.binary.resolve(strict=True), out, args.rate, Path(work), args.version_all)
+        rows = run(args.binary.resolve(strict=True), out, args.rate, Path(work), args.version_all, args.production_archive)
     if args.idle_reads_under is not None:
         check_idle_budget(rows[0], args.idle_reads_under)
     if limit is not None:

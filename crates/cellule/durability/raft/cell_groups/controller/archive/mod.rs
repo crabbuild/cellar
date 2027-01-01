@@ -295,6 +295,37 @@ const FOLLOWER_LOG_SHARE: usize = 2;
 /// Shortest time between two background publications of one group.
 const HURRY_MS: u64 = 1000;
 
+/// Give the next background cut a chance to release its predecessor under
+/// the same fresh directory check. Never change the publication interval.
+const RETIRE_COALESCE_MS: u64 = 2_000;
+
+fn defer_quiet_release(now: u64, deadline: u64, quiet: bool, filling: bool) -> bool {
+    quiet && !filling && now < deadline
+}
+
+/// A follower that has caught up does not need to race the publisher
+/// for the registry on the first ordinary apply. Arm once per burst so
+/// sustained writes cannot keep moving the deadline. This is a scheduling
+/// hint only. No authority, reservation or verification is shared.
+#[derive(Default)]
+struct Adoption {
+    after: u64,
+}
+
+impl Adoption {
+    fn applied(&mut self, now: u64, first: bool, urgent: bool, spread: impl FnOnce() -> u64) {
+        if urgent {
+            self.after = 0;
+        } else if first {
+            self.after = now.saturating_add(spread());
+        }
+    }
+
+    fn waits(&self, now: u64, filling: bool) -> bool {
+        !filling && now < self.after
+    }
+}
+
 struct Entry {
     execution: ControllerExecution,
     registration: CellGroupArchiveRegistration,
@@ -305,6 +336,8 @@ struct Entry {
     latest_applied: Option<LogIndex>,
     published_index: Option<LogIndex>,
     maintenance_pending: bool,
+    retire_after: u64,
+    adoption: Adoption,
     // Only independent work (open, apply, maintenance or reconciliation).
     // A proof waiter can leave for the proof lane without creating new debt.
     dirty: bool,
@@ -354,6 +387,8 @@ impl Entry {
             latest_applied: None,
             published_index: None,
             maintenance_pending: false,
+            retire_after: 0,
+            adoption: Adoption::default(),
             dirty: true,
             fatal: false,
             stopping: false,
@@ -368,6 +403,17 @@ impl Entry {
             proof_retry_at: 0,
             proof_progress: None,
         }
+    }
+
+    fn quiet(&self) -> bool {
+        self.latest_applied
+            .zip(self.published_index)
+            .is_some_and(|(applied, published)| applied <= published)
+    }
+
+    fn defers_release(&self, now: u64) -> bool {
+        self.maintenance_pending
+            && defer_quiet_release(now, self.retire_after, self.quiet(), self.filling)
     }
 
     fn needs_turn(&self) -> bool {
@@ -430,6 +476,7 @@ pub(super) struct PublicationCompleted {
     context: Option<job::Context>,
     result: Result<GroupManifest>,
     maintenance_pending: bool,
+    defer_release: bool,
     observation: std::result::Result<Observed, RuntimeError>,
     waiters: Vec<settlement::Request>,
     coverage: Option<CellGroupArchiveCoverage>,
@@ -574,7 +621,8 @@ impl Manager {
         Ok(())
     }
 
-    pub fn root_persisted(&mut self, group: GroupHistory, index: LogIndex) {
+    pub fn root_persisted(&mut self, group: GroupHistory, manifest: &GroupManifest, now: u64) {
+        let index = manifest.position().index;
         // An archive drive can itself flush a lazy root. Its notification
         // can arrive after publication has already observed that application.
         // Leave existing work, including proofs and retirement, untouched.
@@ -582,12 +630,23 @@ impl Manager {
             return;
         };
         if !coalesces_persistence(entry.latest_applied, entry.published_index, index) {
-            self.applied(group, index);
+            self.applied(group, manifest, now);
         }
     }
 
-    pub fn applied(&mut self, group: GroupHistory, index: LogIndex) {
+    pub fn applied(&mut self, group: GroupHistory, manifest: &GroupManifest, now: u64) {
+        use rand::Rng as _;
+        let index = manifest.position().index;
         if let Some(entry) = self.entries.get_mut(&group) {
+            let first =
+                entry.quiet() && entry.published_index.is_some_and(|covered| index > covered);
+            let urgent = entry.leads
+                || entry.registration.publisher == CellGroupArchivePublisher::LocalReplica
+                || manifest.source_seal().is_some()
+                || manifest.membership_revision() == index.get();
+            entry.adoption.applied(now, first, urgent, || {
+                crate::asyncrt::rng("archive-follower-adoption").gen_range(250..=750)
+            });
             entry.latest_applied = Some(
                 entry
                     .latest_applied
@@ -941,7 +1000,11 @@ impl Manager {
             {
                 Eligibility::Blocked
             } else if entry.waiters.is_empty() && proof_group != Some(group) {
-                if lane == PublicationLane::Foreground || shared.foregrounds.blocks(group, now) {
+                if lane == PublicationLane::Foreground
+                    || entry.adoption.waits(now, entry.filling)
+                    || entry.defers_release(now)
+                    || shared.foregrounds.blocks(group, now)
+                {
                     Eligibility::Blocked
                 } else {
                     Eligibility::Background
@@ -960,6 +1023,7 @@ impl Manager {
         entry.queued = false;
         entry.foreground_wake = false;
         entry.dirty = false;
+        entry.adoption = Adoption::default();
         let observed_head = shared
             .archives
             .lock()
@@ -1008,6 +1072,7 @@ impl Manager {
             // surface through the job's own runtime reads.
             let _ = runtime.persist_root(group).await;
             let mut maintenance_pending = false;
+            let mut defer_release = false;
             let mut completed_coverage = None;
             let result = std::panic::AssertUnwindSafe(async {
                     if context.is_none() {
@@ -1105,6 +1170,7 @@ impl Manager {
                         job::Outcome::Maintenance(published) => return Ok(published),
                     };
                     maintenance_pending = driven.maintenance_pending;
+                    defer_release = background && driven.selected_predecessor && maintenance_pending;
                     let coverage = driven.coverage;
                     confirm_coverage(&runtime, group, &coverage)?;
                     tracing::debug!(target: "cellule::raft::group_archive", node = ?runtime.log().limits().node,
@@ -1139,6 +1205,7 @@ impl Manager {
                 context,
                 result,
                 maintenance_pending,
+                defer_release,
                 observation,
                 waiters,
                 coverage: completed_coverage,
@@ -1194,6 +1261,7 @@ impl Manager {
         entry.context = completed.context;
         entry.capacity_wait = None;
         entry.maintenance_pending = completed.maintenance_pending;
+        entry.retire_after = 0;
         let retry_interval = entry
             .registration
             .publisher
@@ -1219,6 +1287,17 @@ impl Manager {
         let status = statuses.get_mut(&completed.group).expect("archive status");
         match result {
             Ok(marker) => {
+                // Defer only quiet, journaled cleanup after a successful
+                // background selection. Waiters, proof work and a newer cut
+                // bypass this grace period. Recovery never inherits it.
+                if completed.defer_release
+                    && matches!(
+                        entry.registration.publisher,
+                        CellGroupArchivePublisher::GroupLeader { .. }
+                    )
+                {
+                    entry.retire_after = now.saturating_add(RETIRE_COALESCE_MS);
+                }
                 let covered = marker.position().index;
                 entry.published_index = Some(covered);
                 status.published = Some(marker);

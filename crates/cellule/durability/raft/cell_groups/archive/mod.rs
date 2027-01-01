@@ -47,6 +47,7 @@ pub use upload::{
     CellGroupArchiveUpload, CellGroupArchiveUploadLimits, CellGroupArchiveUploadPool,
 };
 mod ownership;
+pub(in crate::raft::cell_groups) use ownership::AllocationStart;
 pub(crate) use ownership::CellGroupArchiveAcquireOutcome;
 pub(crate) use ownership::CellGroupArchiveAllocationPlan;
 pub use ownership::{

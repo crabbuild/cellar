@@ -67,6 +67,8 @@ pub(super) struct Root {
 
 pub(super) struct Graph {
     pub objects: BTreeSet<Key>,
+    // A locator from this exact validated root, never an availability proof.
+    pub parent_tail: Option<CellGroupArchiveTailReference>,
     limit: usize,
 }
 
@@ -74,6 +76,7 @@ impl Graph {
     pub fn new(limit: usize) -> Self {
         Self {
             objects: BTreeSet::new(),
+            parent_tail: None,
             limit,
         }
     }
@@ -167,6 +170,7 @@ impl Graph {
         let mut graph = Self::new(max_objects);
         graph.insert(Kind::Roots, descriptor.object.clone(), generation)?;
         graph.insert(Kind::Tails, root.tail.object(), generation)?;
+        graph.parent_tail = Some(root.tail);
         graph.insert(Kind::Indexes, tail.checkpoint.object(), generation)?;
         for entry in tail.entries {
             graph.insert(Kind::Entries, entry.object, generation)?;

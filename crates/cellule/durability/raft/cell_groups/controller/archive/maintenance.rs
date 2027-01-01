@@ -31,16 +31,13 @@ impl Manager {
             if !entry.keep_queued(now) {
                 return Eligibility::Remove;
             }
-            let quiet = entry
-                .latest_applied
-                .zip(entry.published_index)
-                .is_some_and(|(applied, published)| applied <= published);
             if active == Some(group)
                 || foreground == Some(group)
                 || proof == Some(group)
                 || entry.retry_at > now
                 || !entry.maintenance_pending
-                || !quiet
+                || !entry.quiet()
+                || entry.defers_release(now)
                 || entry.context.is_none()
                 || !entry.waiters.is_empty()
                 || shared.foregrounds.blocks(group, now)

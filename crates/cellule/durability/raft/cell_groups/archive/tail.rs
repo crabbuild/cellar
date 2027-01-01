@@ -501,27 +501,26 @@ impl CellGroupArchiveUpload {
                 };
 
                 let io = self.admit()?;
-                self.registry().pending(&self.ticket()).await?;
-                let descriptor = self.registry().referenced(previous).await?;
-                if !self.inherits_root(&descriptor) {
+                let descriptor = self
+                    .registry()
+                    .pending_parent(&self.ticket(), previous)
+                    .await?;
+                // Opening this upload already verified the immutable parent
+                // root. Its locator saves only that read. Verify the live tail
+                // against the held marker and recheck the hold after I/O.
+                let Some(reference) = self.inherited_tail(&descriptor) else {
                     return Ok(None);
-                }
-                let bytes = self.get("roots", &descriptor.object, 8192).await?;
-                let root: super::graph::Root = serde_json::from_slice(&bytes)
-                    .map_err(|_| CellGroupArchiveError::Invalid("successor root encoding"))?;
-                if root.domain != super::graph::ROOT_DOMAIN || root.marker != descriptor.marker {
-                    return Err(CellGroupArchiveError::Invalid("successor held root"));
-                }
+                };
                 let tail = self
                     .read_tail_index(
                         domain,
-                        &root.tail,
+                        reference,
                         pool.limits,
                         io.clone(),
                         retention.clone(),
                     )
                     .await?;
-                if tail.cut.marker != root.marker {
+                if tail.cut.marker != descriptor.marker {
                     return Err(CellGroupArchiveError::Invalid("successor root/tail cut"));
                 }
                 let entries = tail
