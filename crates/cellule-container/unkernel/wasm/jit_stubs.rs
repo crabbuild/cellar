@@ -15,17 +15,35 @@ use wasmparser::{ElementItems, ElementKind, Operator, Parser, Payload, TypeRef, 
 pub(super) const BIND: i32 = -1;
 pub(super) const MISS_DELAY: i32 = 64;
 
+// Wasmtime aligns Linux AArch64 images to 64 KiB. Even a small
+// translation can charge more than 128 KiB. Give those hosts a higher
+// promotion threshold and avoid pinning more code in short-lived tasks.
+const LARGE_IMAGES: bool = cfg!(all(target_os = "linux", target_arch = "aarch64"));
+
 // Short-lived tasks can spend more time instantiating other tasks' blocks
 // than they save running them. Count stub calls in Wasm without entering
 // the host. Direct installs and already-bound calls bypass this counter.
-pub(super) const WARMUP: i32 = 1280;
+pub(super) const WARMUP: i32 = if LARGE_IMAGES { 1280 } else { 896 };
 
 // The digest-pinned serial kernel updates the promotion threshold in
 // this defined function after a successful kw_host_jit_compile. Require
 // more execution before replacing a region with another native image.
 // Keep kwemu's cost multiplier, saturation and overflow check intact.
 const TRANSLATE: u32 = 15_708;
-const PROMOTION_THRESHOLD: i32 = 160 * 1024;
+const PROMOTION_THRESHOLD: i32 = if LARGE_IMAGES { 384 * 1024 } else { 192 * 1024 };
+
+// The rewrite cache may be shared by hosts with different image layouts.
+// Include both emitted constants even when the source file is identical.
+pub(super) fn cache_key() -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(
+        Sha256::new()
+            .chain_update(include_bytes!("jit_stubs.rs"))
+            .chain_update(WARMUP.to_le_bytes())
+            .chain_update(PROMOTION_THRESHOLD.to_le_bytes())
+            .finalize(),
+    )
+}
 
 fn retune_promotion(body: &[u8], compile: u32) -> Result<Vec<u8>> {
     let function = wasmparser::FunctionBody::new(wasmparser::BinaryReader::new(body, 0));
@@ -216,14 +234,18 @@ impl Plan {
             return Ok(None);
         }
         ensure!(body.first() == Some(&0), "unexpected kwemu stub locals");
-        let mut code = vec![0];
+        // The four block arguments must survive a successful probe. The
+        // original stub has no other locals, so use the first free one
+        // for either the countdown or the result of the private import.
+        const PENDING: u32 = 4;
+        let mut code = wasm_encoder::Function::new([(1, wasm_encoder::ValType::I32)]);
         for op in [
             GlobalGet(self.countdown),
-            If(BlockType::Empty),
-            GlobalGet(self.countdown),
+            LocalTee(PENDING),
+            If(BlockType::Result(wasm_encoder::ValType::I32)),
+            LocalGet(PENDING),
             I32Const(1),
             I32Sub,
-            GlobalSet(self.countdown),
             Else,
             I64Const(0),
             I64Const(0),
@@ -232,13 +254,12 @@ impl Plan {
             Call(self.compile),
             // A miss returns the number of interpreter calls before the
             // next probe (zero for immediate retry). Only 1 means bound.
-            GlobalSet(self.countdown),
-            GlobalGet(self.countdown),
+            LocalTee(PENDING),
             I32Const(1),
             I32Eq,
             If(BlockType::Empty),
-            I32Const(0),
-            GlobalSet(self.countdown),
+            // The counter was zero on entry. Tail-call the newly bound
+            // block without writing the success marker to global state.
             LocalGet(0),
             LocalGet(1),
             LocalGet(2),
@@ -249,12 +270,14 @@ impl Plan {
                 table_index: 0,
             },
             End,
+            LocalGet(PENDING),
             End,
+            GlobalSet(self.countdown),
         ] {
-            op.encode(&mut code);
+            code.instruction(&op);
         }
-        code.extend_from_slice(&body[1..]);
-        Ok(Some(code))
+        code.raw(body[1..].iter().copied());
+        Ok(Some(code.into_raw_body()))
     }
 }
 
