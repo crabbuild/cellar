@@ -71,7 +71,7 @@ fn retune_promotion(body: &[u8], compile: u32) -> Result<Vec<u8>> {
 const THRESHOLD: u64 = 9_292_116;
 const GROW_THRESHOLD: u64 = THRESHOLD + 24;
 const COMPILES: u64 = THRESHOLD + 2124;
-const EARLY_COMPILES: i64 = 128;
+const EARLY_COMPILES: i64 = 64;
 
 fn field(offset: u64, align: u32) -> wasm_encoder::MemArg {
     wasm_encoder::MemArg {
@@ -120,7 +120,7 @@ fn pace_regions(body: Vec<u8>) -> Result<Vec<u8>> {
         If(BlockType::Empty),
         LocalGet(0),
         I32WrapI64,
-        I32Const(1024),
+        I32Const(512),
         I32Store(field(GROW_THRESHOLD, 2)),
         Else,
         LocalGet(0),
@@ -438,7 +438,7 @@ mod tests {
             &(EARLY_COMPILES - 1).to_le_bytes(),
         )?;
         for (count, grow, threshold) in [
-            (EARLY_COMPILES, 1024_i32, PROMOTION_THRESHOLD),
+            (EARLY_COMPILES, 512_i32, PROMOTION_THRESHOLD),
             (EARLY_COMPILES + 1, 128 * 1024, 4 * 1024 * 1024),
         ] {
             compile.call(&mut store, cpu as i64)?;
