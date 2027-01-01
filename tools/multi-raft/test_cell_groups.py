@@ -155,8 +155,18 @@ class SqlCampaignTests(unittest.TestCase):
                 else:
                     cell_groups.main()
             record = json.loads((output / "record.json").read_text())
+            if suite == "foca-fleet":
+                self.assertTrue(probe.call_args.kwargs["versioned"])
+                self.assertEqual(target, "native_node")
+                self.assertIn("Lease-authorized Fleet", record["limitations"])
+                self.assertNotIn("three-voter", record["limitations"])
+                self.assertEqual(cases, (
+                    "node_discovery::rustfs_node_owns_fleet_discovery_rotation_fallback_and_shutdown",
+                    "node_discovery::rustfs_lease_discovery_replaces_a_crashed_writer_at_the_same_address"))
             if suite == "foca-availability":
                 self.assertTrue(probe.call_args.kwargs["versioned"])
+                self.assertIn("service_registration::sdk::rustfs_generated_client_follows_live_scale_out_and_withdrawal",
+                              cases)
                 self.assertIn("service_registration::application::rustfs_heartbeat_renews_through_two_unavailable_writers",
                               cases)
                 self.assertIn("service_registration::application::rustfs_bounded_grants_reject_a_dial_across_independent_revocation",
@@ -181,7 +191,7 @@ class SqlCampaignTests(unittest.TestCase):
                 self.assertEqual(record["managed_recovery_operator"]["sha256"],
                                  cell_groups.sha(output / "cellule-perf-cell-group"))
             if suite in ("cg13-recovery", "cg15-reclaim", "managed-foca-recovery", "managed-foca-disaster", "native-docker", "binding-capacity",
-                         "foca-availability", "queue-primitives", cell_groups.KV_PAYLOAD_SUITE):
+                         "foca-availability", "foca-fleet", "queue-primitives", cell_groups.KV_PAYLOAD_SUITE):
                 expected = [f"{record['prefix']}/case-{number:02}"
                             for number in range(1, len(executed) + 1)]
                 self.assertEqual(observed_prefixes, expected)
@@ -204,7 +214,7 @@ class SqlCampaignTests(unittest.TestCase):
                 summary = json.loads(report.getvalue().splitlines()[-1])
                 self.assertEqual(summary["image_modes_per_case"],
                                  None if suite == "native-docker" else
-                                 0 if suite == "immutable-payloads" else
+                                 0 if suite in ("immutable-payloads", "foca-fleet") else
                                  1 if suite in (
                                      "binding-capacity", "binding-settlement-diagnostic",
                                      "managed-shutdown-retirement", "python-dependent-typed-rpc",
@@ -400,6 +410,10 @@ class KvCampaignTests(unittest.TestCase):
 
 class DiscoveryCampaignTests(unittest.TestCase):
     campaign = SqlCampaignTests.campaign
+
+    def test_fleet_discovery_uses_versioned_isolated_leases(self):
+        self.campaign(suite="foca-fleet")
+        self.campaign("zero", "foca-fleet", keep_going=True)
 
     def test_availability_uses_independent_store_prefixes_and_exact_selectors(self):
         self.campaign(suite="foca-availability")

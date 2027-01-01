@@ -17,14 +17,14 @@ Check that cells in shared Raft groups keep their promises when processes, disks
    new output directory: result, journal, logs
 ```
 
-The tools check correctness, not speed. All voters share one VM, so no result covers
-independent hosts, zones or cloud S3.
+These local checks cannot establish performance across independent hosts, zones or cloud S3.
 
 ## Pick a tool
 
 | Question | Tool | Runs as |
 | --- | --- | --- |
 | Can batching cut heartbeat PUTs by at least 90% over 996 services and four managed hosts? | [`discovery_scale.py --hybrid-rustfs --backend "$backend"`](discovery_scale.py) | Optimized loopback trials, fresh versioned bucket for availability only |
+| How much storage traffic accompanies verified service joins, assignments, quorum writes and repair? | [`full_fleet.py --rate 1000 --binary "$binary" --output "$out"`](full_fleet.py) | Local RustFS, 996 serial joins through first verified response, then 100 callers in hot bursts and uniform traffic. Use the idle and assignment read limits documented in `--help`. |
 | Can shared batches reduce uniform GET + HEAD counts and read bytes after saturation? | [`discovery_scale.py --hybrid-load --sustained-overload --backend "$backend"`](discovery_scale.py) | Verify carried versions. Each of [600 bursts](../../crates/cellule/tests/support/cell_group_discovery_overload.rs) over 60 seconds must refuse 32 excess hot dials while serving 32 hot and 64 rotating requests. Both modes must repair both RF3 groups. |
 | Do 20 quorum receipts survive ten boot replacements in a minute and two RF3 repairs? | [`discovery_scale.py --hybrid-churn --backend "$backend"`](discovery_scale.py) | Active and suspended 1,000-owner loopback trials, versioned availability only |
 | Does one behavior of a shared group hold against a real store? | [`cell_groups.py`](#run-the-fixed-case-sets) | One native test process |
@@ -54,8 +54,7 @@ python3 tools/multi-raft/local.py probe --output "$backend"
 | `probe` | Checks the conditional writes that Cellule needs to decide ownership |
 | `stop` | Stops RustFS and keeps its data and credentials |
 
-`cell_groups.py` and `daemon.py` take this directory as `--backend`. Every other
-campaign starts a store of its own.
+`cell_groups.py`, `daemon.py` and the hybrid trials above take this directory as `--backend`.
 
 ## Build an image
 
@@ -101,6 +100,7 @@ python3 tools/multi-raft/cell_groups.py --suite archive \
 | `native-docker*`, `controller-provider`, `provider-journals` | Containers that belong to cells in a group |
 | `managed-foca-recovery` | Rotate a live voter certificate, inspect peers, resume two original voters under a hold and verify repair against RustFS |
 | `foca-availability` | Reconcile lost heartbeats and deliver delayed writes after expiry, cutover and rollback on versioned RustFS |
+| `foca-fleet` | Rotate ordinary Fleet listeners, fall back to targeted reads and replace a crashed writer at the same address on versioned RustFS |
 | `managed-foca-disaster` | Restore stable histories under an existing evacuation and verify fence receipts from a cold process against RustFS |
 | `managed-*` | Placement, split, merge, repair and retirement in a managed fleet |
 | `cg13-recovery`, `managed-disaster-*`, `filesystem-disaster`, `cg15-reclaim` | Recovery after every voter is lost, and reclamation of old objects |

@@ -7,8 +7,142 @@ use cellule_logic::consensus::{NodeId, ProposalId};
 use std::collections::BTreeMap;
 
 type Candidates = BTreeMap<NodeId, ProposalId>;
+type Candidate = (NodeId, ProposalId);
+
+const PAGE: usize = 64;
+const ATTEMPTS: usize = 8;
+
+#[cfg(test)]
+#[path = "service_names_tests.rs"]
+mod tests;
+
+/// Only the current immutable name page and enough lookahead for one dial.
+/// A new root discards every cached boot. The last node is only a seek key.
+#[derive(Default)]
+pub(crate) struct ServiceSelection {
+    root: Option<[u8; 32]>,
+    last: Option<NodeId>,
+    page: Vec<Candidate>,
+    offset: usize,
+    remaining: usize,
+    complete: bool,
+}
+
+fn candidate(entry: FleetEntry) -> Result<Candidate> {
+    let bad = || FleetCatalogError::Corrupt("service candidate");
+    let mut id = [0; 16];
+    hex::decode_to_slice(&entry.key, &mut id).map_err(|_| bad())?;
+    if hex::encode(id) != entry.key {
+        return Err(bad());
+    }
+    Ok((
+        NodeId::new(id).map_err(|_| bad())?,
+        ProposalId::new(entry.value.try_into().map_err(|_| bad())?).map_err(|_| bad())?,
+    ))
+}
+
+impl ServiceSelection {
+    async fn select(
+        &mut self,
+        catalog: &FleetCatalog,
+        root: [u8; 32],
+        total: u32,
+    ) -> Result<Vec<Candidate>> {
+        if self.root == Some(root) && self.page.len() > total as usize {
+            return Err(FleetCatalogError::Corrupt("service selection count"));
+        }
+        if self.root == Some(root) && self.complete && self.remaining == 0 {
+            self.offset = 0;
+            self.remaining = self.page.len();
+        }
+        if self.root != Some(root) || self.remaining == 0 {
+            let seek = self
+                .last
+                .map(|id| FleetCursor::after(Some(root), hex::encode(id.bytes())))
+                .transpose()?;
+            let scan = |after: Option<FleetCursor>, limit| async move {
+                catalog
+                    .inner
+                    .scan(Some(root), after.as_ref(), limit)
+                    .await?
+                    .entries
+                    .into_iter()
+                    .map(candidate)
+                    .collect::<Result<Vec<_>>>()
+            };
+            let mut from_start = seek.is_none();
+            let mut page = scan(seek, PAGE + ATTEMPTS - 1).await?;
+            if page.is_empty() && self.last.is_some() {
+                page = scan(None, PAGE + ATTEMPTS - 1).await?;
+                from_start = true;
+            }
+            let remaining = page.len().min(PAGE);
+            if remaining == 0 || page.len() > total as usize {
+                return Err(FleetCatalogError::Corrupt("service selection page"));
+            }
+            // The final seven primary choices may need candidates from the
+            // beginning. Do not present an instance twice in one assignment.
+            if page.len() < remaining + ATTEMPTS - 1 && !from_start {
+                for pair in scan(None, remaining + ATTEMPTS - 1 - page.len()).await? {
+                    if page.iter().any(|(id, _)| *id == pair.0) {
+                        break;
+                    }
+                    page.push(pair);
+                }
+            }
+            if page.len() > total as usize {
+                return Err(FleetCatalogError::Corrupt("service selection count"));
+            }
+            self.root = Some(root);
+            self.complete = from_start && page.len() <= PAGE;
+            self.page = page;
+            self.offset = 0;
+            self.remaining = remaining;
+        }
+        let choices = self
+            .page
+            .iter()
+            .cycle()
+            .skip(self.offset)
+            .take(ATTEMPTS.min(self.page.len()))
+            .copied()
+            .collect();
+        self.last = Some(self.page[self.offset].0);
+        self.offset += 1;
+        self.remaining -= 1;
+        Ok(choices)
+    }
+}
 
 impl FleetCatalog {
+    pub(crate) async fn select_service_candidates(
+        &self,
+        capability: [u8; 32],
+        selection: &tokio::sync::Mutex<ServiceSelection>,
+        observer: Option<NodeId>,
+        timeout: Duration,
+    ) -> Result<Vec<Candidate>> {
+        self.run(timeout, async {
+            let cut = self.inner.current().await?;
+            cut.with_service_pages(async {
+                let Some(root) = self.name_root(&cut.head, &hex::encode(capability)).await? else {
+                    return Ok(Vec::new());
+                };
+                let mut selection = selection.lock().await;
+                if selection.root.is_none() {
+                    // The index hashes the seek key. Independent callers begin
+                    // at different positions even after a simultaneous restart.
+                    selection.last = observer;
+                }
+                selection
+                    .select(self, root, cut.discovery_service_count())
+                    .await
+            })
+            .await
+        })
+        .await
+    }
+
     async fn name_root(&self, head: &Head, key: &str) -> Result<Option<[u8; 32]>> {
         let Some(bytes) = self.inner.lookup(head.service_names, key).await? else {
             return Ok(None);
@@ -55,18 +189,14 @@ impl FleetCatalog {
             if let Some(root) = root {
                 loop {
                     let page = self.inner.scan(Some(root), cursor.as_ref(), 64).await?;
-                    if page.entries.is_empty() {
+                    if page.entries.is_empty() && cursor.is_none() {
                         return Err(bad());
                     }
                     for entry in page.entries {
                         if candidates.len() == 1024 {
                             return Err(FleetCatalogError::Limit);
                         }
-                        let mut id = [0; 16];
-                        hex::decode_to_slice(&entry.key, &mut id).map_err(|_| bad())?;
-                        let node = NodeId::new(id).map_err(|_| bad())?;
-                        let boot = ProposalId::new(entry.value.try_into().map_err(|_| bad())?)
-                            .map_err(|_| bad())?;
+                        let (node, boot) = candidate(entry)?;
                         if candidates.insert(node, boot).is_some() {
                             return Err(bad());
                         }

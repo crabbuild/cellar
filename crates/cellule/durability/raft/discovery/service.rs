@@ -32,13 +32,14 @@ pub(crate) type Trust = (u64, FleetTrustSnapshot);
 
 // Check both directions before crediting an exchange, including a receipt
 // with no reply body. A pending roster change must be installed first.
-pub(super) fn current_exchange(
-    trust: &watch::Receiver<Trust>,
-    roster: &FleetTrustSnapshot,
+pub(super) fn current_exchange<T: Publication>(
+    trust: &watch::Receiver<(u64, T)>,
+    roster: &T,
     checked: u64,
     now: u64,
 ) -> anyhow::Result<bool> {
-    Ok(now.checked_sub(checked).is_some_and(|age| age < 5000)
+    Ok(roster.live(now)
+        && now.checked_sub(checked).is_some_and(|age| age < 5000)
         && (!trust.has_changed()? || roster.same_discovery(&trust.borrow().1)))
 }
 
@@ -98,13 +99,47 @@ enum Source {
     Reply(Expected),
 }
 
-struct Routes {
-    peers: Roster,
-    destinations: BTreeMap<NodeId, (Advertisement, String)>,
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct Routes {
+    pub(super) peers: Roster,
+    pub(super) destinations: BTreeMap<NodeId, (Advertisement, String)>,
 }
 
-impl Routes {
-    fn load(trust: &FleetTrustSnapshot, partition: u16) -> anyhow::Result<Self> {
+// Both authorities supply already verified identities. Only a managed
+// catalog can carry a rooted delta or authorize a managed probe.
+pub(super) trait Publication: Clone {
+    fn catalog_cut(&self) -> Option<&FleetTrustSnapshot>;
+
+    fn scope(&self, local: NodeId) -> ([u8; 64], u16);
+
+    fn routes(&self, partition: u16) -> anyhow::Result<Routes>;
+
+    fn same_discovery(&self, other: &Self) -> bool;
+
+    fn live(&self, _now: u64) -> bool {
+        true
+    }
+}
+
+impl Publication for FleetTrustSnapshot {
+    fn catalog_cut(&self) -> Option<&FleetTrustSnapshot> {
+        Some(self)
+    }
+
+    fn scope(&self, local: NodeId) -> ([u8; 64], u16) {
+        let mut scope = [0; 64];
+        scope[..16].copy_from_slice(&self.cluster().bytes());
+        scope[16..32].copy_from_slice(&self.fleet());
+        scope[32..].copy_from_slice(&self.catalog());
+        (scope, self.partition_of(local))
+    }
+
+    fn same_discovery(&self, other: &Self) -> bool {
+        FleetTrustSnapshot::same_discovery(self, other)
+    }
+
+    fn routes(&self, partition: u16) -> anyhow::Result<Routes> {
+        let trust = self;
         let mut peers = Roster::new();
         let mut destinations = BTreeMap::new();
         for host in trust.discovery_members(partition)? {
@@ -128,7 +163,7 @@ impl Routes {
             destinations.insert(id, (row.ad, row.server_name.clone()));
         }
         check_membership_budget(peers.len(), 0)?;
-        Ok(Self {
+        Ok(Routes {
             peers,
             destinations,
         })
@@ -384,9 +419,9 @@ impl Service {
         self.run(trust, stop, announce_after, None).await
     }
 
-    pub(super) async fn run(
+    pub(super) async fn run<T: Publication>(
         &self,
-        mut trust: watch::Receiver<Trust>,
+        mut trust: watch::Receiver<(u64, T)>,
         mut stop: watch::Receiver<bool>,
         announce_after: u64,
         mut resume_seeds: Option<ResumeSeeds>,
@@ -409,7 +444,10 @@ impl Service {
             }
         }
         let (mut checked, initial) = trust.borrow_and_update().clone();
-        if initial.revoked(self.options.advertise.certificate) {
+        if initial
+            .catalog_cut()
+            .is_some_and(|cut| cut.revoked(self.options.advertise.certificate))
+        {
             // The rotation receiver remains live in the supervisor. Do not
             // open a connection or spend renewal slots on a denied leaf.
             self.monitor.phase("revoked");
@@ -418,15 +456,11 @@ impl Service {
             }
             return Ok(());
         }
-        let mut scope = [0; 64];
-        scope[..16].copy_from_slice(&initial.cluster().bytes());
-        scope[16..32].copy_from_slice(&initial.fleet());
-        scope[32..].copy_from_slice(&initial.catalog());
-        let partition = initial.partition_of(self.local);
+        let (scope, partition) = initial.scope(self.local);
         let Routes {
             peers,
             mut destinations,
-        } = Routes::load(&initial, partition)?;
+        } = initial.routes(partition)?;
         let mut roster_cut = initial;
         let own = *peers
             .get(&self.local)
@@ -445,7 +479,9 @@ impl Service {
         let roster = RwLock::new(peers);
         let pending = Mutex::new(BTreeMap::new());
         let mut large = destinations.len() > 64;
-        let started_large = large_at_start(large, &roster_cut);
+        let started_large = roster_cut
+            .catalog_cut()
+            .is_none_or(|cut| large_at_start(large, cut));
         let mut pressure = Pressure::default();
         let mut shedding = false;
         let mut reported = None;
@@ -497,13 +533,19 @@ impl Service {
                 let (at, cut) = trust.borrow_and_update().clone();
                 checked = at;
                 if !roster_cut.same_discovery(&cut) {
-                    if let Some(changed) = cut.discovery_changes_since(&roster_cut) {
+                    let delta = cut.catalog_cut().zip(roster_cut.catalog_cut()).and_then(
+                        |(next, previous)| {
+                            next.discovery_changes_since(previous)
+                                .map(|ids| (next, ids))
+                        },
+                    );
+                    if let Some((catalog, changed)) = delta {
                         // Check the fleet-wide leaf constraint even for a
                         // remote-only update. Do not perturb local probes.
-                        let _ = cut.discovery_members(partition)?;
+                        let _ = catalog.discovery_members(partition)?;
                         let local_change = |id: &NodeId| {
                             destinations.contains_key(id)
-                                || cut
+                                || catalog
                                     .node(*id)
                                     .is_some_and(|host| host.discovery_partition() == partition)
                         };
@@ -534,22 +576,24 @@ impl Service {
                             anyhow::ensure!(id != self.local, "local discovery boot changed");
                             // The verified roster delta includes terminal
                             // removals. Their prior routes were evicted above.
-                            let Some(host) = cut.node(id) else { continue };
+                            let Some(host) = catalog.node(id) else {
+                                continue;
+                            };
                             if host.discovery_partition() != partition || !host.permits_transport()
                             {
                                 continue;
                             }
-                            let Some((generation, ad)) = cut.discovery_for(host) else {
+                            let Some((generation, ad)) = catalog.discovery_for(host) else {
                                 continue;
                             };
-                            if !cut.revoked(ad.certificate) {
+                            if !catalog.revoked(ad.certificate) {
                                 destinations.insert(id, (ad, host.server_name().to_owned()));
                                 peers.insert(id, Peer::from_host(host, generation)?);
                                 seeds.insert(id);
                             }
                         }
                     } else {
-                        let routes = Routes::load(&cut, partition)?;
+                        let routes = cut.routes(partition)?;
                         anyhow::ensure!(
                             routes.peers.get(&self.local) == Some(&own),
                             "local discovery boot changed"
@@ -600,9 +644,15 @@ impl Service {
                     )
                     .max(announce_after);
                     roster_cut = cut;
+                } else if cut.catalog_cut().is_none() {
+                    // A signed Fleet renewal can advance the deadline alone.
+                    roster_cut = cut;
                 }
             }
-            anyhow::ensure!(now.saturating_sub(checked) < 5000, Renewal::TrustExpired);
+            anyhow::ensure!(
+                roster_cut.live(now) && now.saturating_sub(checked) < 5000,
+                Renewal::TrustExpired
+            );
             let next_large = destinations.len() > 64;
             let next_shedding = pressure.shedding(now, checked, timers.peek().map(|t| t.0 .0));
             if pressure.reason() != reported {
@@ -716,7 +766,12 @@ impl Service {
                 }
             }
             for node in std::mem::take(&mut *pending.lock()).into_keys() {
-                if node != self.local && (own.service_only || roster_cut.node(node).is_some()) {
+                if node != self.local
+                    && (own.service_only
+                        || roster_cut
+                            .catalog_cut()
+                            .is_some_and(|c| c.node(node).is_some()))
+                {
                     self.enqueue(node);
                 }
             }

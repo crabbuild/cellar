@@ -54,6 +54,31 @@ fn instance<'a>(own: Peer, roster: &'a Roster, pending: &'a Pending) -> Instance
 }
 
 #[test]
+fn inbound_evidence_requires_the_observed_session_and_an_accepted_request() {
+    let monitor = Monitor::default();
+    let first = peer(1);
+    let successor = Peer {
+        boot: peer(2).boot,
+        ..first
+    };
+    monitor.up(first);
+    monitor.sent(first, 1);
+    assert_eq!(monitor.last_inbound(), None);
+    monitor.accepted(first, 2);
+    assert_eq!(monitor.last_inbound(), Some(first));
+    monitor.up(successor);
+    assert_eq!(monitor.last_inbound(), None);
+    monitor.accepted(successor, 3);
+    monitor.down(first);
+    assert_eq!(monitor.last_inbound(), Some(successor));
+    monitor.down(successor);
+    assert_eq!(monitor.last_inbound(), None);
+    monitor.phase("stopped");
+    monitor.up(successor);
+    assert_eq!(monitor.last_inbound(), None);
+}
+
+#[test]
 fn only_an_authorized_successor_can_replace_a_boot() {
     let binding = BootBinding {
         catalog: [1; 32],

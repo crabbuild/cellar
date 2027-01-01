@@ -6,6 +6,8 @@ Build the optimized library test binary using the discovery-scale workflow
 profile and cargo test --locked -p cellule --lib --no-run. Pass its executable
 as --binary. Use a new --output directory outside the repository for each run.
 HTTP counts include background requests, misses and conditional failures.
+Each serial admission ends at its first verified application response. At
+--rate 1000, 100 callers send hot bursts of 20 or evenly spaced uniform calls.
 Use --idle-reads-under 100 and --assignment-reads-per-thousand-under 50 to
 enforce fleet and application budgets independently after all windows.
 """
@@ -16,6 +18,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import subprocess
@@ -29,6 +32,24 @@ import trial_clock
 TEST = "raft::discovery::quorum_tests::rustfs_all_paths_thousand"
 WINDOW = "verified fleet S3 "
 CLOSED = "service traffic through shutdown "
+JOINS = "verified fleet join-to-echo ms "
+
+
+def registration(output):
+    """Time each serial admission through its first authenticated application response."""
+    timings = [json.loads(line[len(JOINS):]) for line in output.splitlines() if line.startswith(JOINS)]
+    launches = re.findall(r"^registered 996 live services, 0 prepublished, launch (\d+) ms$", output, re.M)
+    if len(timings) != 1 or len(launches) != 1:
+        raise ValueError("Missing or duplicate cold registration evidence")
+    samples = timings[0]
+    launch = int(launches[0])
+    if (not isinstance(samples, list) or len(samples) != 996
+            or any(type(ms) is not int or ms <= 0 for ms in samples) or sum(samples) > launch):
+        raise ValueError("Invalid serial join-to-echo observations")
+    p99 = sorted(samples)[(len(samples) * 99 - 1) // 100]
+    if p99 >= 5000:
+        raise ValueError(f"Join-to-echo p99 {p99} ms exceeds the <5 s target")
+    return dict(services=len(samples), launch_ms=launch, p99_ms=p99, max_ms=max(samples))
 
 
 def rates(sample, rate):
@@ -70,6 +91,12 @@ def rates(sample, rate):
                 or not gates <= observed <= reads or bool(gates) != active or bool(observed) != active):
             raise ValueError("Incomplete or inconsistent assignment read evidence")
         if active:
+            burst = max(1, rate // 50) if sample["window"] == "hot" else 1
+            if (any(type(work.get(key)) is not int for key in ("target_per_sec", "callers", "burst", "p99_ms"))
+                    or work["target_per_sec"] != rate or work["callers"] != min(rate, 100)
+                    or work["burst"] != burst or not 0 < work["p99_ms"] < 250
+                    or sample["elapsed_ms"] > 30_250):
+                raise ValueError(f"Incomplete assignment schedule or latency in {sample['window']}")
             sample["reads_per_assignment"] = observed / work["assignments"]
     return dict(sample, totals=dict(totals), per_second={
         key: value / duration for key, value in dict(totals, reads=reads, writes=writes).items()
@@ -84,9 +111,9 @@ def verify(output, rate):
                   "verified automatic heartbeat takeover shards=32 epoch=2",
                   "verified automatic heartbeat takeover shards=32 epoch=3",
                   "verified two repaired RF3 groups, four cell receipts and terminal removal",
-                  "verified 996 current service heartbeats after repair, minimum sequence ",
-                  "verified 996 withdrawals in "):
-        if sum(s.startswith(proof) for s in output.splitlines()) != 1:
+                  r"verified 996 current service heartbeats after repair, minimum sequence (?:[2-9]|[1-9]\d+)",
+                  r"verified 996 withdrawals in \d+ ms, 0 services retained"):
+        if sum(bool(re.fullmatch(proof, s)) for s in output.splitlines()) != 1:
             raise ValueError("Missing or repeated proof: " + proof)
     return rows
 
@@ -160,6 +187,7 @@ def run(binary, out, rate, work, version_all=False):
         print("Libtest exit", result.returncode, "in", round(elapsed, 2), "seconds", flush=True)
         result.check_returncode()
         discovery_scale.verify(result.stdout, [TEST])
+        joins = registration(trace)
         trial_clock.verify(clock)
         if server.poll() is not None:
             raise RuntimeError("Private store lost during trial")
@@ -177,8 +205,9 @@ def run(binary, out, rate, work, version_all=False):
             digest = hashlib.file_digest(test, "sha256").hexdigest()
         report = dict(binary_sha256=digest, version_all=version_all, backend=subprocess.check_output(
             ["rustfs", "--version"], text=True).splitlines()[0], checks=checks, history=history,
-            clock=clock, seconds=elapsed, samples=rows)
+            clock=clock, seconds=elapsed, registration=joins, samples=rows)
         (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+        print("Serial registration through first verified response", joins)
         for row in rows:
             print(row["window"], {k: round(v, 2) for k, v in row["per_second"].items()})
         return rows

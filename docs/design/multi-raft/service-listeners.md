@@ -9,7 +9,7 @@ Status: **Experimental** · [Managed Foca](gossip-discovery.md) · [Partition si
 One Raft fleet catalog can serve managed storage hosts and service-only
 listeners. Both roles share authenticated local Foca exchanges. Only managed
 hosts appear in the storage trust roster or qualify for recovery probes.
-Ordinary lease-based fleets still use their existing directory.
+Ordinary fleets can use [lease discovery](../discovery-contracts.md#fleet) without a Raft catalog.
 
 ```text
 provisioner → reservation → bind and publish → local Foca listener
@@ -156,13 +156,12 @@ After one yield, singletons collect for 1 ms in the [shard queue](../../../crate
 - A mismatch or failed comparison refuses the assignment and forces direct reads. Review counters before choosing `Configured` to honor reader settings.
 - For stable signed batches, upgrade every writer before [arming read grants](../discovery-contracts.md). Existing readers can stay in `Direct` during rollout.
 
-Reserve each [named instance](../../../crates/cellule/durability/raft/discovery/application/names.rs)
-with the digest from `FleetServiceName::new` over namespace, service, protocol and capability.
+Use [generated Rust service RPC](../../../tools/cellule-rpc-codegen/README.md#call-a-named-service-from-rust) or reserve a [named instance](../../../crates/cellule/durability/raft/discovery/application/names.rs) with the digest from `FleetServiceName::new` over namespace, service, protocol and capability.
 Labels accept 1–63 lowercase letters, digits or interior hyphens. Publication updates the name index atomically.
 
-`FleetNamedService::watch().refresh(timeout)` pulls up to 1,024 boot IDs and returns changed snapshots.
-Readiness can change independently. `connect(timeout)` verifies exact boots, rotating through up to eight
-candidates under one deadline. Only absence or explicit unreadiness permits another attempt.
+`watch().refresh(timeout)` snapshots up to 1,024 boot IDs. Readiness changes independently.
+`connect(timeout)` pages larger names, rotating through up to eight verified candidates under one deadline.
+Only absence or explicit unreadiness permits another attempt. Fresh Foca hints can rank backups in the embedded SDK.
 
 For other application protocols, `catalog.resolve_service(node, timeout)`
 returns metadata for one revision. Authenticate the application and readiness separately. Treat `owner.next_refresh()` as a hint.

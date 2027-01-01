@@ -274,12 +274,17 @@ class DiscoveryScaleTests(unittest.TestCase):
 
     def test_hybrid_requires_both_profiles_and_normalizes_by_duration(self):
         sample = "verified heartbeat sample owners=996 batch={} elapsed_ms={} puts={} gets=3000 historical_gets=0"
-        direct = sample.format("false", 10_000, 2000)
-        batch = sample.format("true", 12_000, 240)
+        raw = "heartbeat read dispatches batch={} raw={} previous_receipts={} following_receipts={}\n"
+        direct = raw.format("false", 2998, 1, 3) + sample.format("false", 10_000, 2000)
+        batch = raw.format("true", 3000, 0, 0) + sample.format("true", 12_000, 240)
         output = direct + "\n" + batch
         self.assertEqual(scale.verify_heartbeat_rates(output), {"false": 200, "true": 20})
         for invalid in ("", direct, batch, direct + "\n" + direct, output.replace("240", "241"),
-                        output.replace("12000", "9000"), output.replace("puts=2000 ", "puts=0 ")):
+                        output.replace("12000", "9000"), output.replace("puts=2000 ", "puts=0 "),
+                        output.replace("2998", "2997"), output.replace("raw=2998", "raw=?"),
+                        output + "\n" + raw.format("false", 2998, 1, 3),
+                        output.replace(raw.format("false", 2998, 1, 3), raw.format("false", 999, 0, 2001)),
+                        output.replace(raw.format("true", 3000, 0, 0), raw.format("true", 3000, 1, 1))):
             with self.assertRaises(ValueError):
                 scale.verify_heartbeat_rates(invalid)
 
@@ -480,6 +485,10 @@ class DiscoveryScaleTests(unittest.TestCase):
 
     def test_ignored_suites_and_live_listeners_are_separate(self):
         self.assertEqual({case for case in scale.PARTITION_POLICY if case.startswith("service_registration::")}, {
+            "service_registration::sdk::node::fleet_node_drains_admitted_rpc_and_retires_registration",
+            "service_registration::sdk::generated_client_follows_live_scale_out_and_withdrawal",
+            "service_registration::sdk::invalid_declarations_leave_no_registration",
+            "service_registration::sdk::malformed_frames_backpressure_and_ambiguous_timeout_never_replay",
             "service_registration::lost_publication_and_withdrawal_replies_preserve_one_boot",
             "service_registration::shutdown_during_publication_reconciles_before_releasing",
             "service_registration::concurrent_replacement_survives_late_withdrawal",
@@ -554,7 +563,7 @@ class DiscoveryScaleTests(unittest.TestCase):
             with patch("sys.argv", args), patch("subprocess.run", side_effect=cargo) as run, \
                     contextlib.redirect_stdout(io.StringIO()):
                 scale.main()
-            groups = [scale.PLACEMENT, scale.AVAILABILITY, scale.PARTITION_POLICY, scale.LIBRARY, scale.SCALE, scale.MANAGED,
+            groups = [scale.PLACEMENT, scale.AVAILABILITY, scale.PARTITION_POLICY, scale.LIBRARY, scale.SCALE, scale.FLEET, scale.MANAGED,
                       scale.TRANSITIONS, scale.DISASTER]
             if set(flags) & {"--reservations", "--loopback", "--extended-loopback"}:
                 groups.extend((scale.RESERVATIONS, scale.SERVICE_BINDINGS))
@@ -572,6 +581,8 @@ class DiscoveryScaleTests(unittest.TestCase):
                 self.assertIn("--exact", argv)
                 self.assertIn("--test-threads=1", argv)
                 self.assertEqual(argv[-len(group):], list(group))
+                if group == scale.FLEET:
+                    self.assertEqual(argv[argv.index("--test")+1], "native_node")
                 stream = group in (scale.RESERVATIONS, scale.SERVICE_BINDINGS, scale.SERVICE_QUORUM, scale.SERVICE_LOOPBACK,
                                    scale.REGISTERED_QUORUM, scale.SERVICE_EXTENDED, scale.INVENTORY,
                                    scale.LOOPBACK, scale.MANAGED_LOOPBACK, scale.FALLBACK_LOOPBACK,

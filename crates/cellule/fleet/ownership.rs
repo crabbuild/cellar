@@ -54,6 +54,10 @@ pub(crate) struct NodeLeaseWire {
     pub(crate) paced_handoff: bool,
     /// Explicit process generation; required by the Cellule lease format.
     pub(crate) generation: String,
+    /// Optional Foca binding committed atomically with this process lease.
+    /// Peers that do not use discovery never interpret the extension.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) discovery: Option<Box<RawValue>>,
     /// The folded node log: absent until the
     /// session's first fleet open. Every writer of this record carries it
     /// through unchanged except the log tier itself and recovery.
@@ -143,6 +147,10 @@ impl CapacitySample {
 
     /// The instant this sample was taken, and its peers.
     fn taken(&self) -> anyhow::Result<BalanceView> {
+        self.taken_for(None)
+    }
+
+    fn taken_for(&self, live: Option<&LiveLoad>) -> anyhow::Result<BalanceView> {
         let leases = self
             .leases
             .iter()
@@ -152,6 +160,11 @@ impl CapacitySample {
                 Ok(lease)
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
+        // The sample supplies names only. Never admit a gossip address
+        // from a placement observation or await discovery on this path.
+        if let Some(offer) = live.and_then(|load| load.discovery.lock().clone()) {
+            offer.observe(self.started_ms, &leases);
+        }
         Ok(balance_view(self.started_ms, leases))
     }
 }
@@ -225,6 +238,7 @@ struct NodeLeaseWireRaw {
     peer_protocol: u16,
     paced_handoff: bool,
     generation: String,
+    discovery: Option<Box<RawValue>>,
     #[serde(default)]
     log: Option<NodeLogWire>,
     #[serde(default)]
@@ -248,6 +262,7 @@ impl TryFrom<NodeLeaseWireRaw> for NodeLeaseWire {
             peer_protocol: raw.peer_protocol,
             paced_handoff: raw.paced_handoff,
             generation: raw.generation,
+            discovery: raw.discovery,
             log: raw.log,
             load: raw.load,
         })
@@ -622,6 +637,8 @@ pub(crate) fn live_lease() -> Option<bytes::Bytes> {
 
 #[derive(Debug, Default)]
 pub struct LiveLoad {
+    pub(crate) discovery:
+        parking_lot::Mutex<Option<std::sync::Arc<crate::raft::discovery::LeaseOffer>>>,
     /// Keep telemetry together: a torn RSS/in-use pair reads as allocator retention.
     sample: Mutex<Option<HostMetricsSample>>,
     pub(crate) owner_load: Mutex<Option<OwnerLoad>>,
@@ -1165,7 +1182,7 @@ impl BucketOwnership {
             let (token, previous, refreshing) = match current {
                 Some((CapacitySampleWire::Ready(sample), token)) => {
                     if sample.age_ms(now).is_some_and(|age| age < sample_ms) {
-                        return sample.taken();
+                        return sample.taken_for(Some(&self.live));
                     }
                     (Some(token), Some(sample), false)
                 }
@@ -1182,7 +1199,7 @@ impl BucketOwnership {
                     if let Some(sample) = previous.as_ref().filter(|sample| {
                         expires_ms > now && sample.age_ms(now).is_some_and(|age| age < limit)
                     }) {
-                        return sample.taken();
+                        return sample.taken_for(Some(&self.live));
                     }
                     (Some(token), previous, expires_ms > now)
                 }
@@ -1319,7 +1336,7 @@ impl BucketOwnership {
             elapsed_ms = now.saturating_sub(started_ms),
             "refreshed the shared fleet sample"
         );
-        sample.taken().map(Some)
+        sample.taken_for(Some(&self.live)).map(Some)
     }
 
     /// Publish a cell as unowned, keeping its epoch.
@@ -1592,6 +1609,12 @@ impl BucketOwnership {
             peer_protocol: record.peer_protocol,
             paced_handoff: true,
             generation: record.generation.clone(),
+            discovery: self
+                .live
+                .discovery
+                .lock()
+                .as_ref()
+                .map(|offer| offer.wire.clone()),
             load,
             // The CORE's lease writes carry the folded log through
             // UNCHANGED: the full object lives in own_log, written only by

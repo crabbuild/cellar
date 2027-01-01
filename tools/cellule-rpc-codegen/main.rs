@@ -7,6 +7,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
 mod artifact;
+mod discovery;
 mod format;
 mod graph;
 mod javascript;
@@ -27,6 +28,7 @@ fn main() -> Result<()> {
     let mut descriptor = None;
     let mut output = None;
     let mut languages = String::from("rust");
+    let mut discovery = false;
     let mut javascript_tools = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../rpc");
     let mut args = std::env::args().skip(1);
     while let Some(argument) = args.next() {
@@ -38,12 +40,13 @@ fn main() -> Result<()> {
             }
             "--out" => output = Some(PathBuf::from(args.next().context("missing output path")?)),
             "--languages" => languages = args.next().context("missing language list")?,
+            "--discovery" => discovery = true,
             "--javascript-tools" => {
                 javascript_tools =
                     PathBuf::from(args.next().context("missing JavaScript tools directory")?)
             }
             "--help" | "-h" => {
-                println!("cellule-rpc-codegen --descriptor contracts.binpb --out generated [--languages rust,python,typescript,javascript] [--javascript-tools tools/rpc]");
+                println!("cellule-rpc-codegen --descriptor contracts.binpb --out generated [--languages rust,python,typescript,javascript] [--discovery] [--javascript-tools tools/rpc]");
                 return Ok(());
             }
             _ => bail!("unknown code generator argument: {argument}"),
@@ -52,8 +55,12 @@ fn main() -> Result<()> {
     let bytes = artifact::read_descriptor(&descriptor.context("--descriptor is required")?)?;
     let contract = Contract::from_descriptor(&bytes, Limits::default())?;
     let descriptor = prost_types::FileDescriptorSet::decode(contract.descriptor())?;
-    names::validate(&descriptor)?;
     let languages: Vec<_> = languages.split(',').collect();
+    anyhow::ensure!(
+        !discovery || languages.contains(&"rust"),
+        "--discovery requires Rust output"
+    );
+    names::validate(&descriptor, discovery)?;
     anyhow::ensure!(
         !languages.is_empty()
             && languages.iter().all(|language| matches!(
@@ -72,7 +79,7 @@ fn main() -> Result<()> {
     if languages.contains(&"rust") {
         let rust_dir = output.join("rust");
         std::fs::create_dir_all(&rust_dir)?;
-        rust::generate(&rust_dir, &descriptor, contract.descriptor())?;
+        rust::generate(&rust_dir, &descriptor, contract.descriptor(), discovery)?;
     }
     if languages.contains(&"python") {
         python::generate(&output, &descriptor, &contract)?;

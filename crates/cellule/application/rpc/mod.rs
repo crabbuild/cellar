@@ -11,6 +11,7 @@ mod catalog;
 mod client;
 mod contract;
 mod descriptor;
+pub(crate) mod discovery;
 mod envelope;
 mod failure;
 mod graph;

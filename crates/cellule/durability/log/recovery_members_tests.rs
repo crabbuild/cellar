@@ -205,6 +205,7 @@ async fn parallel_tails_preserve_order_proof_and_cancellation() -> Result<()> {
             let session = ownership.log_session()?;
             for node in ["a", "b"] {
                 let lease = NodeLeaseWire {
+                    discovery: None,
                     profile: None,
                     lineage: lineage.clone(),
                     node: node.into(),

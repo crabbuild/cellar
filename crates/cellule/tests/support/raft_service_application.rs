@@ -17,7 +17,7 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-fn credentials(ca: &CertifiedIssuer<'_, KeyPair>) -> Result<FleetServiceCredentials> {
+pub(super) fn credentials(ca: &CertifiedIssuer<'_, KeyPair>) -> Result<FleetServiceCredentials> {
     let key = KeyPair::generate()?;
     let leaf = CertificateParams::new(vec!["localhost".into()])?.signed_by(&key, ca)?;
     FleetServiceCredentials::new(

@@ -35,6 +35,7 @@ cargo run --locked -p cellule-rpc-codegen -- \
 | `--descriptor FILE` | Descriptor set from `protoc --include_imports` | Required |
 | `--out DIR` | Output directory, created when missing | Required |
 | `--languages LIST` | Comma-separated `rust`, `python`, `typescript`, `javascript` | `rust` |
+| `--discovery` | Also emit Rust service clients, handlers and registrations for verified named calls | Off |
 | `--javascript-tools DIR` | Directory that holds the installed JavaScript plugins | This checkout's `tools/rpc` |
 
 | Language | Needs |
@@ -93,6 +94,57 @@ async def add(ctx):
 
 [Typed RPC](../../docs/design/typed-rpc.md) shows how to register a service, and how
 to handle failures and retries.
+
+## Call a named service from Rust
+
+Generate both sides from the same descriptor with `--discovery`. For
+[inventory.proto](../rpc/fixtures/inventory.proto), implement
+`InventoryServiceHandler` and use `InventoryRegistration::service(handler)`
+at the inventory host. The handler receives a `ServiceCaller` with the
+authenticated caller certificate digest and access to declared dependencies.
+
+The platform creates `sdk::Fleet` from the fleet catalog, a service-only
+enrollment, an absolute persistent journal directory, a gossip socket address
+and an issuer. Pin `Service::<InventoryService>::name("commerce", "inventory")?.capability_digest()`
+in each inventory reservation. Issue fresh and distinct discovery and application
+leaves for each requested boot and trust stage. Provide a separate outbound
+credential scoped to inventory. See the [working host and caller](../../crates/cellule/tests/support/raft_service_sdk.rs).
+
+```rust
+let orders = Cellule::builder(fleet)
+    .namespace("commerce")
+    .service("orders")
+    .listen("0.0.0.0:8080".parse()?)
+    .advertise(instance_ip)
+    .dependency::<InventoryService>("inventory", inventory_credentials)
+    .start(OrdersRegistration::service(handler)?)
+    .await?;
+let inventory = orders.service::<InventoryService>("inventory")?;
+let result = inventory.reserve(ReserveRequest { product_id, quantity: 2, request_id }).await;
+orders.shutdown().await?;
+let reservation = result?;
+```
+
+Start waits for publication, fresh local trust and live availability. Each
+unary call gets a new verified connection. The default timeout is three seconds.
+Use `reserve_with_timeout` to set a deadline from one millisecond to one minute.
+Calls share a per-dependency limit and fail fast on overload.
+
+Once dispatch may have begun, a missing response leaves the outcome unknown. Reconcile
+by business request ID before resubmission. The handler owns authorization,
+idempotency and transaction boundaries.
+
+### Coordinate service shutdown
+
+For a service hosted with a ready Fleet or Multi-Raft node, use
+`start_on(&node, router)` to include admitted assignments in the public drain.
+The service uses a separate grant and journal. Closing the node retires the
+listener. Keep its catalog execution domain running through withdrawal.
+
+Use `set_ready(false)` to stop new assignments, monitor `closed()` for listener
+failure and await `shutdown()` before stopping the catalog execution domain.
+Registration grants no cell ownership or Raft vote. Use the existing generated
+cell client for operations requiring owner routing and durability proofs.
 
 ## Check a bundle
 

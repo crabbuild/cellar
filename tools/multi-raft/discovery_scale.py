@@ -17,6 +17,8 @@ Only availability uses RustFS. Allow roughly 200 conditional PUTs/s plus
 read-backs for the individual control. Check latency and retries if registration
 stalls. Both profiles must complete repair and withdrawal. Compare adapter PUTs/s
 over at least ten seconds each. Require at least a 90% reduction with batching.
+Report raw read attempts separately from GETs attributed to the interval of
+their individual PUT. Only the first matching current receipt can cross a cut.
 """
 
 import argparse
@@ -40,6 +42,10 @@ AVAILABILITY = (
     "service_availability::tests::delayed_renewal_cannot_revive_the_predecessor",
 )
 PARTITION_POLICY = (
+    "service_registration::sdk::node::fleet_node_drains_admitted_rpc_and_retires_registration",
+    "service_registration::sdk::generated_client_follows_live_scale_out_and_withdrawal",
+    "service_registration::sdk::malformed_frames_backpressure_and_ambiguous_timeout_never_replay",
+    "service_registration::sdk::invalid_declarations_leave_no_registration",
     "service_registration::application::named_watch_tracks_publication_and_withdrawal_but_does_not_authorize",
     "discovery_partitions_are_pinned_and_independent_of_enrollment_order",
     "reservation_and_promotion_reconcile_lost_root_responses",
@@ -73,11 +79,15 @@ PARTITION_POLICY = (
     "service_registration::restart_preserves_a_newer_boot_and_rejects_damaged_state",
 )
 LIBRARY = (
+    "raft::fleet_catalog::service_names::tests::bounded_selection_rotates_large_names_and_forgets_replaced_boots",
     "raft::discovery::heartbeat::tests::handoff_drains_dispatched_work_and_rejects_incomplete_frames",
     "raft::discovery::heartbeat::tests::writer_loss_cancels_an_in_progress_drain",
     "raft::fleet_catalog::service_batches::tests::batch_reads_enter_the_catalog_clock_and_refuse_a_closed_owner",
     "raft::fleet_catalog::service_batches::tests::direct_receipts_expire_when_monotonic_time_pauses",
     "raft::fleet_catalog::service_grants::tests::independent_revoker_must_drain_even_after_a_lost_close",
+    "raft::discovery::leases::identity::tests::malformed_discovery_does_not_poison_ordinary_lease_reads",
+    "raft::discovery::leases::identity::tests::fleet_binding_is_specific_to_the_endpoint_and_both_deadlines",
+    "raft::discovery::leases::identity::tests::capacity_candidates_reject_old_samples_wrong_scopes_and_overflow",
     "raft::discovery::quorum_tests::suspended_discovery_ports_stay_with_their_fixture",
     "raft::fleet_catalog::service_availability::tests::saturated_renewals_keep_the_original_confirmation_budget",
     "raft::fleet_catalog::service_availability::tests::queued_renewal_issues_once_admitted_within_predecessor_budget",
@@ -104,6 +114,8 @@ LIBRARY = (
     "raft::fleet_catalog::service_batches::tests::publisher_reads_are_isolated_from_status_and_other_shards",
     "raft::fleet_catalog::service_batches::tests::shard_placement_is_bounded_and_renewals_align",
     "raft::discovery::quorum_tests::service_fleet::heartbeat_sample_requires_the_current_version_of_each_written_key",
+    "raft::discovery::quorum_tests::service_fleet::heartbeat_cut_waits_for_prior_puts_while_new_ones_continue",
+    "raft::discovery::quorum_tests::service_fleet::heartbeat_window_counts_crossing_receipts_once",
     "raft::fleet_catalog::service_batches::tests::signed_pulses_bind_the_precise_publication_and_predecessor",
     "raft::discovery::service_owner_tests::convergence_waits_for_the_last_boot_revision_even_in_reverse_order",
     "raft::discovery::service_owner_tests::staged_reservations_size_probes_without_publishing_members",
@@ -142,6 +154,7 @@ LIBRARY = (
     "raft::discovery::tests::missing_peer_retries_bound_failed_rounds_without_starving_healing",
     "raft::discovery::tests::retained_generations_trigger_bounded_owner_replacement",
     "raft::discovery::tests::transport_counters_distinguish_local_deadlines_from_remote_failures",
+    "raft::discovery::tests::inbound_evidence_requires_the_observed_session_and_an_accepted_request",
     "raft::fleet_catalog::records::tests::probes_span_only_uninterrupted_discovery_publications",
     "raft::fleet_catalog::records::tests::service_generation_keeps_probe_evidence_only_for_the_exact_binding",
     "raft::fleet_catalog::trust_rollout::discovery_advancing_the_trust_floor_restarts_probe_authority",
@@ -171,6 +184,11 @@ SCALE = (
     "raft::discovery::quorum_tests::service_only_owners_stay_out_of_repair_and_voting",
 )
 TRANSITIONS = ("retirement_keeps_required_archive_pins",)
+FLEET = (
+    "node_discovery::node_owns_fleet_discovery_rotation_fallback_and_shutdown",
+    "node_discovery::lease_discovery_replaces_a_crashed_writer_at_the_same_address",
+    "node_discovery::ordinary_fleet_discovers_lease_peers_rotates_and_serves_without_gossip",
+)
 MANAGED = (
     "inspection_group::group_inspection_catches_up_and_cancels_owned_discovery",
     "targeted_standby_does_not_sweep_unassigned_hosts",
@@ -268,11 +286,21 @@ def verify_heartbeat_rates(output):
     samples = re.findall(pattern, output, re.M)
     if len(samples) != 2 or {s[0] for s in samples} != {"false", "true"}:
         raise ValueError("Expected one sample for each heartbeat mode")
+    dispatches = re.findall(
+        r"^heartbeat read dispatches batch=(true|false) raw=(\d+) previous_receipts=(\d+) following_receipts=(\d+)$",
+        output, re.M)
+    if len(dispatches) != 2 or {s[0] for s in dispatches} != {"false", "true"}:
+        raise ValueError("Expected raw read counts for each heartbeat mode")
+    counts = {mode: tuple(map(int, row)) for mode, *row in dispatches}
     rates = {}
     for mode, duration, puts, gets, versions in samples:
         elapsed, writes, reads, history = map(int, (duration, puts, gets, versions))
         if elapsed < 10_000 or writes == 0 or reads < writes or history > reads:
             raise ValueError("Incomplete heartbeat sample")
+        raw, previous, following = counts[mode]
+        if (previous + history > raw or following > writes or raw - previous + following != reads
+                or (mode == "true" and (previous or following))):
+            raise ValueError("Unreconciled heartbeat read counts")
         rates[mode] = writes * 1000 / elapsed
     if rates["true"] * 10 > rates["false"]:
         raise ValueError(f"Heartbeat PUT reduction below 90% {rates}")
@@ -741,6 +769,7 @@ def main():
     run(("cellule", "--test", "native_raft_fleet_catalog"), PARTITION_POLICY)
     run(library, LIBRARY)
     run(library, SCALE, ignored=True)
+    run(("cellule", "--test", "native_node"), FLEET)
     run(("cellule", "--test", "native_cell_groups_managed"), MANAGED)
     run(("cellule", "--test", "native_cell_groups_transitions"), TRANSITIONS)
     run(("cellule", "--test", "native_cell_groups_disaster"), DISASTER)

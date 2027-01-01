@@ -4,6 +4,8 @@
 //! pauses one conditional head update without blocking an independent writer.
 #[path = "raft_service_application.rs"]
 mod application;
+#[path = "raft_service_sdk.rs"]
+mod sdk;
 
 use super::*;
 use cellule::asyncrt;

@@ -290,8 +290,9 @@ impl Meter {
                         );
                     }
                 }
-                let (count, p99) = calls.with_context(|| format!("{name} assignments"))?;
-                json!({"assignments":count,"p99_ms":p99,"quorum_writes":writes?,"target_per_sec":rate})
+                let mut work = calls.with_context(|| format!("{name} assignments"))?;
+                work["quorum_writes"] = json!(writes?);
+                work
             };
             let after = load.catalog.object_traffic().activity;
             let reads = |c: cellule::bucket::ObjectTraffic| c.gets + c.heads + c.lists;
@@ -333,18 +334,27 @@ async fn assignments(
     hot: bool,
     rate: usize,
     start: u64,
-) -> Result<(usize, u64)> {
-    let callers = rate.min(if hot { 24 } else { 100 });
+) -> Result<serde_json::Value> {
+    // At 1,000/s schedule 20 callers together every 20 ms. The busy
+    // endpoint still admits only 32 dials. Charge all queueing to the
+    // original scheduled time, including a late caller's previous turn.
+    let callers = rate.min(100);
+    let burst = if hot { (rate / 50).max(1) } else { 1 };
+    let capacity = Arc::new(tokio::sync::Semaphore::new(if hot { 28 } else { callers }));
     let mut tasks = Vec::new();
     for caller in 0..callers {
         let targets = load.targets.clone();
+        let capacity = capacity.clone();
         let work = async move {
             let mut times = Vec::new();
             for i in (caller..rate * SECONDS).step_by(callers) {
-                let due = start + (i * 1000 / rate) as u64;
+                let due = start + (i / burst * burst * 1000 / rate) as u64;
                 asyncrt::sleep_until(due).await;
+                let _permit = capacity.acquire().await?;
                 let (resolver, addr, peer) = &targets[if hot { 0 } else { i % targets.len() }];
-                ApplicationProbe::assign(resolver, *addr, *peer).await?;
+                ApplicationProbe::assign(resolver, *addr, *peer)
+                    .await
+                    .with_context(|| format!("caller {caller} assignment {i}"))?;
                 times.push(mono_ms().saturating_sub(due));
             }
             Ok::<_, anyhow::Error>(times)
@@ -357,16 +367,20 @@ async fn assignments(
             }
         }
     }
+    let participants = tasks.len();
     let mut results = Vec::new();
     for result in futures_util::future::join_all(tasks).await {
-        results.extend(result??);
+        let times = result??;
+        ensure!(!times.is_empty());
+        results.extend(times);
     }
     ensure!(results.len() == rate * SECONDS);
     results.sort_unstable();
-    Ok((
-        results.len(),
-        results[(results.len() * 99).div_ceil(100) - 1],
-    ))
+    Ok(json!({
+        "assignments":results.len(), "target_per_sec":rate,
+        "callers":participants, "burst":burst,
+        "p99_ms":results[(results.len() * 99).div_ceil(100) - 1],
+    }))
 }
 
 async fn commands(host: &RaftCells, seeds: &[SeededCells], hot: bool, start: u64) -> Result<usize> {

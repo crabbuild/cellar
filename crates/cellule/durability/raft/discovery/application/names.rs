@@ -3,13 +3,9 @@
 //! Provisioned names bind the application's namespace and protocol to
 //! the capability granted by the catalog. Candidate lists are advisory.
 use super::*;
-use crate::raft::fleet_catalog::FleetCatalogError;
+use crate::raft::fleet_catalog::{FleetCatalogError, ServiceSelection};
 use cellule_logic::consensus::{NodeId, ProposalId};
-use std::{
-    collections::BTreeMap,
-    num::NonZeroU16,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use std::{collections::BTreeMap, num::NonZeroU16};
 use tokio::sync::Semaphore;
 
 type Error = FleetServiceDialError;
@@ -73,6 +69,8 @@ pub struct FleetServiceInstances {
 pub struct FleetServiceWatch {
     resolver: FleetNamedService,
     last: Option<FleetServiceInstances>,
+    pub(crate) owner:
+        Option<tokio::sync::watch::Receiver<Option<crate::raft::discovery::FleetServiceBoot>>>,
 }
 
 impl FleetServiceWatch {
@@ -80,7 +78,19 @@ impl FleetServiceWatch {
         &mut self,
         timeout: Duration,
     ) -> Result<Option<FleetServiceInstances>, Error> {
+        let live = || {
+            if self
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.has_changed().is_err())
+            {
+                return Err(Error::Unauthorized);
+            }
+            Ok(())
+        };
+        live()?;
         let next = self.resolver.snapshot(timeout).await?;
+        live()?;
         if let Some(last) = &self.last {
             if next.revision < last.revision
                 || (next.revision == last.revision && next.instances != last.instances)
@@ -104,7 +114,7 @@ pub struct FleetNamedService {
     catalog: FleetCatalog,
     name: FleetServiceName,
     tls: FleetServiceCredentials,
-    cursor: Arc<AtomicUsize>,
+    cursor: Arc<tokio::sync::Mutex<ServiceSelection>>,
     readers: Arc<parking_lot::Mutex<InstanceReaders>>,
     slots: Arc<Semaphore>,
 }
@@ -122,7 +132,7 @@ impl FleetNamedService {
             catalog: catalog.owned_client(catalog.service_domain()),
             name,
             tls,
-            cursor: Arc::new(AtomicUsize::new(0)),
+            cursor: Default::default(),
             readers: Default::default(),
             slots: Arc::new(Semaphore::new(usize::from(max_dials.get()))),
         }
@@ -132,6 +142,7 @@ impl FleetNamedService {
         FleetServiceWatch {
             resolver: self.clone(),
             last: None,
+            owner: None,
         }
     }
 
@@ -154,6 +165,14 @@ impl FleetNamedService {
     /// Try up to eight distinct candidates within the original deadline.
     /// Only a missing or explicitly unready target permits another attempt.
     pub async fn connect(&self, timeout: Duration) -> Result<FleetServiceConnection, Error> {
+        self.connect_observed(timeout, None).await
+    }
+
+    pub(crate) async fn connect_observed(
+        &self,
+        timeout: Duration,
+        observer: Option<&crate::raft::discovery::FleetServiceBoot>,
+    ) -> Result<FleetServiceConnection, Error> {
         if timeout < Duration::from_millis(1) || timeout > LIMIT {
             return Err(Error::Invalid);
         }
@@ -163,14 +182,24 @@ impl FleetNamedService {
             .run(async {
                 let end = asyncrt::mono_ms().saturating_add(timeout.as_millis() as u64);
                 asyncrt::timeout_at(end, async {
-                    let view = self.snapshot(timeout).await?;
-                    let count = view.instances.len();
-                    if count == 0 {
+                    let mut candidates = self
+                        .catalog
+                        .select_service_candidates(
+                            self.name.digest,
+                            &self.cursor,
+                            observer.map(|b| b.node),
+                            timeout,
+                        )
+                        .await?;
+                    if candidates.is_empty() {
                         return Err(Error::NotFound);
                     }
-                    let first = self.cursor.fetch_add(1, Ordering::Relaxed) % count;
-                    for (&id, &boot) in view.instances.iter().cycle().skip(first).take(count.min(8))
-                    {
+                    // Preserve fair first choices across partitions. Only rank
+                    // the remaining catalog candidates for a pre-dispatch retry.
+                    if let Some(boot) = observer {
+                        boot.monitor.prefer_observed(&mut candidates[1..]);
+                    }
+                    for (id, boot) in candidates {
                         let remaining = end.saturating_sub(asyncrt::mono_ms());
                         if remaining == 0 {
                             return Err(Error::Deadline);
@@ -187,9 +216,8 @@ impl FleetNamedService {
                         // remains scoped to one name and caller credential.
                         resolver.reads = Some({
                             let mut readers = self.readers.lock();
-                            if readers.len() >= 1024 {
-                                readers
-                                    .retain(|(id, boot), _| view.instances.get(id) == Some(boot));
+                            if readers.len() >= 1024 && !readers.contains_key(&(id, boot)) {
+                                readers.pop_first();
                             }
                             readers.entry((id, boot)).or_default().clone()
                         });

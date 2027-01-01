@@ -11,7 +11,7 @@ S3-backed catalog. Foca tells a host which dependencies to check first.
 Prefer shared application reads and signed heartbeat batches. Ordinary Fleet keeps
 its own leases. Each Raft group retains its own voting configuration.
 
-See the [discovery contracts](discovery-contracts.md) and
+See the [embedded Rust SDK](../../tools/cellule-rpc-codegen/README.md#call-a-named-service-from-rust), [discovery contracts](discovery-contracts.md) and
 [implementation plan](https://github.com/crabbuild/cellar/issues/607).
 
 ## How a caller finds a service
@@ -30,9 +30,9 @@ flowchart LR
     V --> C
 ```
 
-An embedded node can run `Node::follow_service_discovery` alongside one existing listener.
-Supply a fixed map of discovery IDs to ordinary Fleet names. Only live cached leases due for refresh
-qualify. Stop the consumer before shutdown. The host owns the listener and the mapping.
+Use `Node::start_with_lease_discovery` for [node-owned Fleet discovery](discovery-contracts.md#fleet).
+To reuse a service listener, map IDs to names with `Node::follow_service_discovery`.
+Hints schedule due lease refreshes. Stop and await caller-owned consumers before shutdown.
 
 The SDK supports scoped service selection and bounded pull watches. A name can
 select another ready instance. A voter or installed follower lookup must

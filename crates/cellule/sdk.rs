@@ -168,6 +168,10 @@ pub use crate::application::limits::{
     BlobLimits, CellLimits, KvLimits, SqlLimits, SqliteLimits, WorkflowLimits,
 };
 pub use crate::application::linux_sandbox;
+pub use crate::application::rpc::discovery::{
+    Cellule, CelluleBuilder, Fleet, Service, ServiceApi, ServiceCaller, ServiceDirectory,
+    ServiceRouter,
+};
 pub use crate::application::*;
 pub use crate::assets::{AssetCache, AssetCacheOptions, AssetResolver, FallbackSource};
 #[cfg(not(cellule_internal_tests))]
@@ -183,8 +187,9 @@ pub use crate::daemon::CompiledApplications;
 pub use crate::daemon::NativeDaemon as Host;
 #[cfg(not(cellule_internal_tests))]
 pub use crate::daemon::{
-    ExternalNodeServices, IngressBody, IngressHandle, IngressResponse, Node, NodeConfig, NodeFleet,
-    NodeInfo, NodeMaintenancePolicy, NodeServices, NodeStartupPolicy, SandboxErasurePolicy,
+    ExternalNodeServices, FleetLeaseDiscovery, FleetLeaseDiscoveryStatus, IngressBody,
+    IngressHandle, IngressResponse, Node, NodeConfig, NodeFleet, NodeInfo, NodeMaintenancePolicy,
+    NodeServices, NodeStartupPolicy, SandboxErasurePolicy,
 };
 pub use crate::deploy::{
     workflow_class, EVENT_CATALOG_CLASS, EVENT_STREAM_CLASS, KV_CLASS, QUEUE_CLASS, SQL_CLASS,

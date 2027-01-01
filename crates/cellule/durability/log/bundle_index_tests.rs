@@ -517,6 +517,7 @@ async fn historical_gc_drains_proven_rows_and_backs_off_until_coverage_arrives(
 /// The record of a retired node, without a log.
 fn tombstone(node: &str, lineage: &str) -> crate::ownership_store::NodeLeaseWire {
     crate::ownership_store::NodeLeaseWire {
+        discovery: None,
         profile: None,
         lineage: lineage.into(),
         node: node.into(),

@@ -208,9 +208,10 @@ async fn run_mode(
             ensure!(capacity == 8);
             let mut cells = Vec::new();
             for index in 0..if conflict_only { 1 } else { capacity + 2 } {
-                // The last name hashes to the other worker from cached-0.
+                // With this fixture's history, cell_image_history_digest maps
+                // cached-0 to SQL worker 1 and cold-0 to worker 0.
                 let name = if index == capacity + 1 {
-                    "Counter:cold".to_owned()
+                    "Counter:cold-0".to_owned()
                 } else {
                     format!("Counter:cached-{index}")
                 };
