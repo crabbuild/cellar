@@ -884,24 +884,37 @@ impl Prepared {
 
 // Sample counters and time together. Do not stop writers or omit traffic
 // while waiting for the individual profile to finish its pending read-backs.
-async fn heartbeat_cut(store: &super::fixture::fault::Store) -> Result<(u64, usize, usize, usize)> {
-    // Count attempts and elapsed time at one instant. Later requests belong
-    // to the next window. They cannot delay or satisfy this receipt check.
-    let cut = {
-        let traffic = store.availability.lock().unwrap();
-        (mono_ms(), traffic.writes, traffic.reads, traffic.history)
+async fn heartbeat_cut(
+    store: &super::fixture::fault::Store,
+) -> Result<(u64, super::fixture::fault::AvailabilityCut)> {
+    let start = {
+        let mut traffic = store.availability.lock().unwrap();
+        traffic.begin_cut();
+        mono_ms()
     };
     loop {
-        let pending = store.availability.lock().unwrap().pending_through(cut.1);
+        let (cut, pending) = {
+            let traffic = store.availability.lock().unwrap();
+            (traffic.cut, traffic.pending_through(traffic.cut.writes))
+        };
         ensure!(
-            mono_ms() - cut.0 < 1_000,
+            mono_ms() - start < 1_000,
             "heartbeat sample boundary timed out with {pending} outstanding writes"
         );
         if pending == 0 {
-            return Ok(cut);
+            return Ok((start, cut));
         }
         sleep(Duration::from_millis(1)).await;
     }
+}
+
+fn current_get(
+    traffic: &mut super::fixture::fault::AvailabilityTraffic,
+    path: &object_store::path::Path,
+    version: Option<&str>,
+) {
+    let read = traffic.begin_read(false);
+    traffic.fetched(read, path, version);
 }
 
 #[test]
@@ -915,17 +928,17 @@ fn heartbeat_sample_requires_the_current_version_of_each_written_key() {
     traffic.written(first, &a, Some("one"));
     let second = traffic.begin_write(true);
     traffic.written(second, &b, Some("two"));
-    traffic.fetched(&a, Some("two"));
-    traffic.fetched(&b, None);
+    current_get(&mut traffic, &a, Some("two"));
+    current_get(&mut traffic, &b, None);
     assert_eq!(traffic.pending_through(second), 2);
-    traffic.fetched(&a, Some("one"));
-    traffic.fetched(&a, Some("one"));
+    current_get(&mut traffic, &a, Some("one"));
+    current_get(&mut traffic, &a, Some("one"));
     assert_eq!(traffic.pending_through(second), 1);
-    traffic.fetched(&b, Some("two"));
+    current_get(&mut traffic, &b, Some("two"));
     assert_eq!(traffic.pending_through(second), 0);
     let missing = traffic.begin_write(true);
     traffic.written(missing, &a, Some("null"));
-    traffic.fetched(&a, Some("null"));
+    current_get(&mut traffic, &a, Some("null"));
     assert_eq!(traffic.pending_through(missing), 1);
 }
 
@@ -937,21 +950,59 @@ fn heartbeat_cut_waits_for_prior_puts_while_new_ones_continue() {
     let a = Path::from("a");
     let b = Path::from("b");
     let cut = traffic.begin_write(true);
+    let early = traffic.begin_read(false);
+    traffic.begin_cut();
     let later = traffic.begin_write(true);
     traffic.written(later, &b, Some("two"));
-    traffic.fetched(&b, Some("two"));
+    current_get(&mut traffic, &b, Some("two"));
     assert_eq!(traffic.pending_through(cut), 1);
     let next = traffic.begin_write(true);
     traffic.written(cut, &a, Some("one"));
-    traffic.fetched(&a, Some("one"));
+    traffic.fetched(early, &a, Some("one"));
+    assert_eq!(traffic.pending_through(cut), 1);
+    assert_eq!(traffic.cut.late_receipts, 0);
+    current_get(&mut traffic, &a, Some("one"));
+    current_get(&mut traffic, &a, Some("one"));
     assert_eq!(traffic.pending_through(cut), 0);
     assert_eq!(traffic.pending_through(next), 1);
+    assert_eq!(traffic.cut.late_receipts, 1);
+    assert_eq!(traffic.cut.reads, 1);
+    assert_eq!(traffic.reads, 4);
 
     // A cancelled PUT cannot disappear when a later write to that key succeeds.
     let last = traffic.begin_write(true);
     traffic.written(last, &b, Some("three"));
-    traffic.fetched(&b, Some("three"));
+    current_get(&mut traffic, &b, Some("three"));
     assert_eq!(traffic.pending_through(last), 1);
+}
+
+#[test]
+fn heartbeat_window_counts_crossing_receipts_once() {
+    use super::fixture::fault::AvailabilityTraffic;
+    use object_store::path::Path;
+    let mut traffic = AvailabilityTraffic::default();
+    let path = Path::from("a");
+    let first = traffic.begin_write(true);
+    traffic.written(first, &path, Some("one"));
+    traffic.begin_cut();
+    current_get(&mut traffic, &path, Some("one"));
+    let before = traffic.cut;
+    let second = traffic.begin_write(true);
+    traffic.written(second, &path, Some("two"));
+    let read = traffic.begin_read(false);
+    let third = traffic.begin_write(true);
+    let other = Path::from("b");
+    traffic.written(third, &other, Some("three"));
+    traffic.begin_cut();
+    traffic.fetched(read, &path, Some("two"));
+    assert_eq!(traffic.cut.late_receipts, 0);
+    current_get(&mut traffic, &other, Some("three"));
+    let after = traffic.cut;
+    assert_eq!(after.reads - before.reads, 2);
+    assert_eq!(after.late_receipts, 1);
+    assert_eq!(after.paired_reads_since(before), 2);
+    traffic.begin_cut();
+    assert_eq!(traffic.cut.paired_reads_since(after), 0);
 }
 
 // Exercise exactly one application in both profiles. The lookup has no
@@ -1064,11 +1115,17 @@ impl ApplicationProbe {
         eprintln!("verified 20 concurrent fresh mTLS assignments, direct and shared client reads {reads:?}");
         // Observe two full slots after every initial publication. Compare
         // like-for-like with the individual profile in the same backend.
-        let (start, puts, gets, history) = heartbeat_cut(store).await?;
+        let (start, before) = heartbeat_cut(store).await?;
         sleep(Duration::from_secs(10)).await;
-        let (end, writes, reads, originals) = heartbeat_cut(store).await?;
+        let (end, after) = heartbeat_cut(store).await?;
         let elapsed = end - start;
-        let (writes, reads, originals) = (writes - puts, reads - gets, originals - history);
+        let writes = after.writes - before.writes;
+        let reads = after.paired_reads_since(before);
+        let originals = after.history - before.history;
+        eprintln!(
+            "heartbeat read dispatches batch={batch} raw={} previous_receipts={} following_receipts={}",
+            after.reads - before.reads, before.late_receipts, after.late_receipts
+        );
         ensure!(writes > 0 && reads >= writes);
         if batch && owners == 996 {
             ensure!(

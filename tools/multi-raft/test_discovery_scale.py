@@ -274,12 +274,17 @@ class DiscoveryScaleTests(unittest.TestCase):
 
     def test_hybrid_requires_both_profiles_and_normalizes_by_duration(self):
         sample = "verified heartbeat sample owners=996 batch={} elapsed_ms={} puts={} gets=3000 historical_gets=0"
-        direct = sample.format("false", 10_000, 2000)
-        batch = sample.format("true", 12_000, 240)
+        raw = "heartbeat read dispatches batch={} raw={} previous_receipts={} following_receipts={}\n"
+        direct = raw.format("false", 2998, 1, 3) + sample.format("false", 10_000, 2000)
+        batch = raw.format("true", 3000, 0, 0) + sample.format("true", 12_000, 240)
         output = direct + "\n" + batch
         self.assertEqual(scale.verify_heartbeat_rates(output), {"false": 200, "true": 20})
         for invalid in ("", direct, batch, direct + "\n" + direct, output.replace("240", "241"),
-                        output.replace("12000", "9000"), output.replace("puts=2000 ", "puts=0 ")):
+                        output.replace("12000", "9000"), output.replace("puts=2000 ", "puts=0 "),
+                        output.replace("2998", "2997"), output.replace("raw=2998", "raw=?"),
+                        output + "\n" + raw.format("false", 2998, 1, 3),
+                        output.replace(raw.format("false", 2998, 1, 3), raw.format("false", 999, 0, 2001)),
+                        output.replace(raw.format("true", 3000, 0, 0), raw.format("true", 3000, 1, 1))):
             with self.assertRaises(ValueError):
                 scale.verify_heartbeat_rates(invalid)
 

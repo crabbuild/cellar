@@ -17,6 +17,8 @@ Only availability uses RustFS. Allow roughly 200 conditional PUTs/s plus
 read-backs for the individual control. Check latency and retries if registration
 stalls. Both profiles must complete repair and withdrawal. Compare adapter PUTs/s
 over at least ten seconds each. Require at least a 90% reduction with batching.
+Report raw read attempts separately from GETs attributed to the interval of
+their individual PUT. Only the first matching current receipt can cross a cut.
 """
 
 import argparse
@@ -108,6 +110,7 @@ LIBRARY = (
     "raft::fleet_catalog::service_batches::tests::shard_placement_is_bounded_and_renewals_align",
     "raft::discovery::quorum_tests::service_fleet::heartbeat_sample_requires_the_current_version_of_each_written_key",
     "raft::discovery::quorum_tests::service_fleet::heartbeat_cut_waits_for_prior_puts_while_new_ones_continue",
+    "raft::discovery::quorum_tests::service_fleet::heartbeat_window_counts_crossing_receipts_once",
     "raft::fleet_catalog::service_batches::tests::signed_pulses_bind_the_precise_publication_and_predecessor",
     "raft::discovery::service_owner_tests::convergence_waits_for_the_last_boot_revision_even_in_reverse_order",
     "raft::discovery::service_owner_tests::staged_reservations_size_probes_without_publishing_members",
@@ -278,11 +281,21 @@ def verify_heartbeat_rates(output):
     samples = re.findall(pattern, output, re.M)
     if len(samples) != 2 or {s[0] for s in samples} != {"false", "true"}:
         raise ValueError("Expected one sample for each heartbeat mode")
+    dispatches = re.findall(
+        r"^heartbeat read dispatches batch=(true|false) raw=(\d+) previous_receipts=(\d+) following_receipts=(\d+)$",
+        output, re.M)
+    if len(dispatches) != 2 or {s[0] for s in dispatches} != {"false", "true"}:
+        raise ValueError("Expected raw read counts for each heartbeat mode")
+    counts = {mode: tuple(map(int, row)) for mode, *row in dispatches}
     rates = {}
     for mode, duration, puts, gets, versions in samples:
         elapsed, writes, reads, history = map(int, (duration, puts, gets, versions))
         if elapsed < 10_000 or writes == 0 or reads < writes or history > reads:
             raise ValueError("Incomplete heartbeat sample")
+        raw, previous, following = counts[mode]
+        if (previous + history > raw or following > writes or raw - previous + following != reads
+                or (mode == "true" and (previous or following))):
+            raise ValueError("Unreconciled heartbeat read counts")
         rates[mode] = writes * 1000 / elapsed
     if rates["true"] * 10 > rates["false"]:
         raise ValueError(f"Heartbeat PUT reduction below 90% {rates}")
