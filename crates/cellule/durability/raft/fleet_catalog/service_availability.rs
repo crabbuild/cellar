@@ -404,23 +404,28 @@ impl FleetCatalog {
             .await
     }
 
-    async fn observe_service(
+    // Prove Send here so callers spawning a dial don't have to traverse
+    // the entire catalog, storage and execution-domain graph again.
+    fn observe_service(
         &self,
         id: NodeId,
         timeout: Duration,
         purpose: ReadPurpose,
-    ) -> Result<Option<FleetServiceStatus>> {
-        self.inner
-            .domain
-            .run(self.run(timeout, async {
-                let start = sample();
-                let Some((endpoint, receipt)) = self.read_service_state(id, purpose).await? else {
-                    return Ok(None);
-                };
-                FleetServiceStatus::from_receipt(endpoint, receipt, start).map(Some)
-            }))
-            .await
-            .map_err(|_| FleetCatalogError::Closed)?
+    ) -> impl Future<Output = Result<Option<FleetServiceStatus>>> + Send + '_ {
+        let read = self.run(timeout, async move {
+            let start = sample();
+            let Some((endpoint, receipt)) = self.read_service_state(id, purpose).await? else {
+                return Ok(None);
+            };
+            FleetServiceStatus::from_receipt(endpoint, receipt, start).map(Some)
+        });
+        async move {
+            self.inner
+                .domain
+                .run(read)
+                .await
+                .map_err(|_| FleetCatalogError::Closed)?
+        }
     }
 
     pub(crate) async fn start_heartbeat(
