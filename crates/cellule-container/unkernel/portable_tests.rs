@@ -119,10 +119,13 @@ fn sparse_frames_require_one_bounded_authenticated_stream() -> Result<()> {
         cid: 8,
         max: 2048,
     });
+    let other_base = codec.clone().delta("other", &base);
     let codec = codec.delta("base", &base);
     let encoded = codec.clone().seal(&state, [10; 12])?;
     assert!(encoded.starts_with(ZSTD_MAGIC));
     assert_eq!(codec.clone().open(encoded.clone())?.memory, state.memory);
+    assert!(codec.clone().open_base(encoded.clone()).is_err());
+    assert!(other_base.open(encoded.clone()).is_err());
     let mut changed = encoded.clone();
     changed[..MAGIC.len()].copy_from_slice(MAGIC);
     let error = codec

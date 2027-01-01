@@ -191,7 +191,7 @@ impl Codec {
     }
 
     pub(super) fn open_base(self, artifact: Vec<u8>) -> Result<Checkpoint> {
-        ensure!(self.sparse, Validation);
+        ensure!(self.sparse && self.relative_to.is_none(), Validation);
         self.decode(artifact, true)
     }
 
