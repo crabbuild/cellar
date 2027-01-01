@@ -77,6 +77,7 @@ pub(super) async fn progress(store: Arc<object_store::memory::InMemory>, stop: b
         },
     )
     .await?;
+
     // With exactly two workers, both cells share the worker opposite
     // apply. Holding the query then fences handoff without blocking proof.
     const WORKERS: usize = 2;
