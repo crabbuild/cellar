@@ -481,3 +481,44 @@ fn pressure_reclaims_only_unique_unbound_images_by_binding_frequency() -> Result
     assert_eq!(vm.changes.load(Relaxed), 0);
     Ok(())
 }
+
+#[test]
+fn reserve_only_retires_unbound_images_without_reuse() -> Result<()> {
+    let vm = Machine::new(Arc::new(Settings::new(8)?));
+    let engine = Engine::new(Config::new().wasm_tail_call(true))?;
+    let module = kernel(&engine)?;
+    let unit = 128 * 1024;
+    let full = VM_NATIVE_BYTES as usize;
+    let _busy = vm.charge(full - NATIVE_HEADROOM - 2 * unit).unwrap();
+    let slot = |count| {
+        Arc::new(Translation {
+            bind_count: AtomicU64::new(count),
+            image: Arc::new(Compiled {
+                chained: false,
+                code: Code::WithTable(module.clone()),
+                entry: module.get_export_index("call").unwrap(),
+                _charge: vm.charge(unit).unwrap(),
+            }),
+        })
+    };
+    let bound = slot(1);
+    vm.replace(FIRST, Some(bound.clone()));
+    vm.replace(FIRST + 1, Some(slot(2)));
+    // Pinned and rebound translations can spend the reserve.
+    let burst = vm.charge(unit).unwrap();
+    assert_eq!(
+        vm.native.load(Relaxed) as usize,
+        full - NATIVE_HEADROOM + unit
+    );
+    assert_eq!(vm.settings.stats().evicted, 0);
+    drop(burst);
+    drop(bound);
+    let _next = vm.charge(unit).unwrap();
+    assert_eq!(vm.native.load(Relaxed) as usize, full - NATIVE_HEADROOM);
+    assert_eq!(vm.settings.stats().evicted, 1);
+    assert_eq!(vm.settings.stats().exhausted, 0);
+    let dispatch = vm.dispatch.lock().unwrap();
+    assert!(dispatch.live[0].is_none());
+    assert!(dispatch.live[1].is_some());
+    Ok(())
+}
