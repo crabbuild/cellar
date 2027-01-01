@@ -234,6 +234,7 @@ impl Plan {
             return Ok(None);
         }
         ensure!(body.first() == Some(&0), "unexpected kwemu stub locals");
+
         // The four block arguments must survive a successful probe. The
         // original stub has no other locals, so use the first free one
         // for either the countdown or the result of the private import.
