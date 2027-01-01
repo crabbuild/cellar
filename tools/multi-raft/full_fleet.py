@@ -187,10 +187,10 @@ def run(binary, out, rate, work, version_all=False):
         print("Libtest exit", result.returncode, "in", round(elapsed, 2), "seconds", flush=True)
         result.check_returncode()
         discovery_scale.verify(result.stdout, [TEST])
+        joins = registration(trace)
         trial_clock.verify(clock)
         if server.poll() is not None:
             raise RuntimeError("Private store lost during trial")
-        joins = registration(trace)
         rows = verify(trace, rate)
         # The independent version inventory is outside all timed windows.
         base = prefix + "/full-fleet/materialized/tenant/hosts/raft/" + "01" * 16 + "/fleet/"
