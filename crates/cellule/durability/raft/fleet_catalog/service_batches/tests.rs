@@ -30,6 +30,32 @@ fn only_acknowledged_opted_in_renewals_share_confirmation() {
 }
 
 #[tokio::test]
+async fn batch_reads_enter_the_catalog_clock_and_refuse_a_closed_owner() -> anyhow::Result<()> {
+    let domain = asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let directory = tempfile::tempdir()?;
+    let bucket = domain
+        .run(async { Bucket::open_dev(&directory.path().join("heartbeat.sqlite")) })
+        .await??;
+    let catalog = FleetCatalog::new(
+        &domain,
+        bucket,
+        ClusterId::new([1; 16])?,
+        IncarnationId::new([2; 16])?,
+        "test/",
+    )?;
+    let grant = publication().0.batch.unwrap();
+    // Neither public writer preview nor standby selection requires the
+    // caller to install a global executor. Even an absent shard takes a sample.
+    assert!(catalog.read_batch(grant, None).await?.is_none());
+    domain.shutdown().await;
+    let other = asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = other.run(catalog.read_batch(grant, None)).await?;
+    other.shutdown().await;
+    assert!(matches!(result, Err(FleetCatalogError::Closed)));
+    Ok(())
+}
+
+#[tokio::test]
 async fn publisher_reads_are_isolated_from_status_and_other_shards() {
     let domain = asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
     let owner = domain.services().domain_token().unwrap();

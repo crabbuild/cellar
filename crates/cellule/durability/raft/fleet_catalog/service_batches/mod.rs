@@ -829,6 +829,21 @@ impl FleetCatalog {
     }
 
     async fn read_batch(&self, grant: Grant, version: Option<&str>) -> Result<Option<Committed>> {
+        // Preview and standby callers can run outside the catalog's domain.
+        // Take both samples and the intervening read on the clock whose
+        // owner is recorded in Observation, even under a foreign caller.
+        self.inner
+            .domain
+            .run(self.read_batch_scoped(grant, version))
+            .await
+            .map_err(|_| FleetCatalogError::Closed)?
+    }
+
+    async fn read_batch_scoped(
+        &self,
+        grant: Grant,
+        version: Option<&str>,
+    ) -> Result<Option<Committed>> {
         let historical = version.is_some();
         let start = sample();
         let Some((bytes, token, modified, version)) = self
