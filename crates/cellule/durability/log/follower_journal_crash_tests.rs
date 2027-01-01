@@ -982,20 +982,32 @@ async fn no_crash_undoes_a_seal() -> anyhow::Result<()> {
         };
         let mut certified = 0;
         // The rows are in the first file, then in both, then in both again.
-        for last in [4, 14, 24] {
+        for (last, cold) in [4, 14, 24]
+            .into_iter()
+            .flat_map(|last| [(last, false), (last, true)])
+        {
             for good in 0.. {
                 let none = (u64::MAX, 0);
                 let (recorder, store, _) = append_beside_a_failure(none, last, false).await?;
+                // A cold seal folds the journal during recovery. Exercise
+                // the same torn writes and retry at that boundary too.
+                let store = if cold { recorder.store() } else { store };
                 let begun = recorder.log().steps.len();
                 recorder.log().good = Some(good);
                 let mut reply = store.seal(&seal).await;
                 if reply.is_err() {
                     reply = store.seal(&seal).await;
                 }
-                let context = || format!("{last} appends, {good} good changes");
+                let context = || format!("{last} appends, cold={cold}, {good} good changes");
                 let reply = reply.with_context(context)?;
                 ensure!((reply.fragment_epoch, reply.end) == (7, last));
                 let steps = std::mem::take(&mut recorder.log().steps);
+                if cold && recorder.log().good.is_some() {
+                    let stages = steps[begun..]
+                        .iter()
+                        .filter(|step| matches!(step, Step::Stage(_)));
+                    ensure!(stages.count() == 1, "cold seal republished the checkpoint");
+                }
                 let (mut disk, _) = Disk::after(&steps[..begun]);
                 for (point, step) in (begun + 1..).zip(&steps[begun..]) {
                     disk.apply(step);
@@ -1127,6 +1139,61 @@ async fn crashes_reveal_every_missing_or_misplaced_barrier() -> anyhow::Result<(
             let error = error.await.err();
             let error = error.with_context(|| format!("missed: {what}"))?;
             eprintln!("{what}: {error:#}");
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn idle_probe_keeps_the_next_append_on_the_open_journal() -> anyhow::Result<()> {
+    in_domain(async {
+        let (recorder, store, _) = append_beside_a_failure((u64::MAX, 0), 3, false).await?;
+        let mut probe = request(1);
+        probe.entries.clear();
+        let before = recorder.log().steps.len();
+        ensure!(store.append(probe).await.ok);
+        ensure!(append_confirms(7, 4, &store.append(request(4)).await));
+
+        let steps = std::mem::take(&mut recorder.log().steps);
+        let changes = &steps[before..];
+        ensure!(
+            changes
+                .iter()
+                .filter(|s| matches!(s, Step::SyncOverwrite(_)))
+                .count()
+                == 2
+        );
+        ensure!(changes
+            .iter()
+            .all(|s| matches!(s, Step::SyncOverwrite(_) | Step::Write(..))));
+        let (disk, _) = Disk::after(&steps);
+        for files in disk.crashes(true, 6) {
+            let (_, store, tail) = restarted(&files)?;
+            let found = store.tail(&tail).await?;
+            ensure!(found.range.complete && found.range.end == 4);
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn failed_idle_probe_cannot_credit_a_cached_end() -> anyhow::Result<()> {
+    in_domain(async {
+        for good in [0, 1] {
+            let (recorder, store, _) = append_beside_a_failure((u64::MAX, 0), 3, false).await?;
+            let mut probe = request(1);
+            probe.entries.clear();
+            recorder.log().good = Some(good);
+            ensure!(store.append(probe).await.epoch.is_none());
+            ensure!(append_confirms(7, 4, &store.append(request(4)).await));
+            let (disk, _) = Disk::after(&recorder.log().steps);
+            for files in disk.crashes(true, 6) {
+                let (_, store, tail) = restarted(&files)?;
+                let found = store.tail(&tail).await?;
+                ensure!(found.range.complete && found.range.end == 4);
+            }
         }
         Ok(())
     })

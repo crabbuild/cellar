@@ -603,6 +603,44 @@ impl FollowerStore {
         result.map(Some)
     }
 
+    /// Both locks are held. Re-read the chain before syncing its end, so a
+    /// cached cursor cannot confirm a lost witness. A rollover or an uncertain
+    /// checkpoint still needs the ordinary fold and its directory barrier.
+    pub(super) fn probe_journal(
+        &self,
+        leader: &str,
+        state: FollowerState,
+    ) -> anyhow::Result<Option<FollowerPersistTiming>> {
+        let cursor = {
+            let journals = self.journals.lock().unwrap();
+            let Some(journal) = journals.get(leader) else {
+                return Ok(None);
+            };
+            if journal.checkpoint_pending() || journal.retired.is_some() {
+                return Ok(None);
+            }
+            journal.cursor.clone()
+        };
+        let started = mono_us();
+        let probe = || {
+            ensure!(state == cursor.state, "stale follower probe");
+            self.check_authority(leader, None, &cursor)?;
+            self.reread(leader, &cursor)?;
+            let verified = mono_us();
+            self.write_end(leader, &cursor)?;
+            Ok(Some(FollowerPersistTiming {
+                directory_us: verified.saturating_sub(started),
+                fsync_us: mono_us().saturating_sub(verified),
+                ..Default::default()
+            }))
+        };
+        let result = probe();
+        if result.is_err() {
+            self.require_checkpoint(leader);
+        }
+        result
+    }
+
     /// Do the upkeep that this record cannot wait for.
     fn make_room(&self, leader: &str, cost: usize) -> anyhow::Result<()> {
         let pending = {
@@ -892,6 +930,7 @@ impl FollowerStore {
         checkpoint: FollowerState,
         start: JournalStart,
         fs: &dyn FileSystem,
+        seal: Option<u64>,
     ) -> anyhow::Result<FollowerState> {
         let mut cursor = Cursor::new(leader, &self.node, checkpoint, start)?;
         let mut entries = Vec::new();
@@ -906,8 +945,11 @@ impl FollowerStore {
         } else if let Some(other) = other {
             check_spent(&other, cursor.state)?;
         }
-        self.publish_rows(leader, cursor.state, entries, None)?;
+        // A cold seal can fence the verified tail in the same durable
+        // checkpoint that retires the journal, just like a warm seal.
+        let state = seal.map_or(cursor.state, |epoch| cursor.state.sealed(epoch));
+        self.publish_rows(leader, state, entries, None)?;
         self.discard_journal(leader);
-        Ok(cursor.state)
+        Ok(state)
     }
 }
