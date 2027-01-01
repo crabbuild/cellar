@@ -66,44 +66,32 @@ async fn publisher_reads_are_isolated_from_status_and_other_shards() {
     };
     domain
         .run(async {
-            let read = |queue: &service_observations::Queue<Option<Committed>>,
+            let read = |queue: &service_observations::Queue<Option<Arc<ShardRead>>>,
                         version: &'static str| {
                 queue
                     .enqueue(&owner, group, Some(NonZeroU64::MIN), async move {
-                        Ok(Some(Committed {
+                        Ok(Some(ShardRead::new(Committed {
                             batch: Arc::new(batch()),
                             token: "token".into(),
                             version: version.into(),
                             modified: 10_000,
-                        }))
+                        })))
                     })
                     .unwrap()
             };
             let a = read(&io.confirmations[0], "first");
             let b = read(&io.confirmations[0], "joined");
-            let status = io.shards[0]
-                .enqueue(&owner, group, Some(NonZeroU64::MIN), async {
-                    Ok(Some(ShardRead::new(Committed {
-                        batch: Arc::new(batch()),
-                        token: "token".into(),
-                        version: "status".into(),
-                        modified: 10_000,
-                    })))
-                })
-                .unwrap();
+            let status = read(&io.shards[0], "status");
             let other = read(&io.confirmations[1], "other");
-            for (future, expected) in [(a, "first"), (b, "first"), (other, "other")] {
-                assert_eq!(future.await.unwrap().unwrap().version, expected);
+            let first = a.await.unwrap().unwrap();
+            assert_eq!(first.current.version, "first");
+            assert!(Arc::ptr_eq(&first, &b.await.unwrap().unwrap()));
+            let next = read(&io.confirmations[0], "new");
+            for (future, expected) in [(other, "other"), (status, "status"), (next, "new")] {
+                let separate = future.await.unwrap().unwrap();
+                assert_eq!(separate.current.version, expected);
+                assert!(!Arc::ptr_eq(&first, &separate));
             }
-            assert_eq!(status.await.unwrap().unwrap().current.version, "status");
-            assert_eq!(
-                read(&io.confirmations[0], "new")
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .version,
-                "new"
-            );
         })
         .await
         .unwrap();
@@ -657,6 +645,8 @@ async fn original_proofs_are_scoped_to_one_read_and_version() {
         assert!(futures_util::poll!(&mut cancelled).is_pending());
     }
     let first = scope.get("first", load("first")).await.unwrap().unwrap();
+    let intervening = scope.get("other", load("other")).await.unwrap().unwrap();
+    assert_eq!(intervening.version, "other");
     let second = scope
         .get("first", async { panic!("duplicate I/O") })
         .await
@@ -759,6 +749,52 @@ impl FleetCatalog {
             self.object_traffic().batches.historical_gets,
             after.historical_gets + 1
         );
+        // An acknowledged publisher cohort gets its own full proof even
+        // when status readers and another cohort have read the same row.
+        let confirm = || {
+            self.batch_receipt(
+                &endpoint,
+                grant,
+                service_availability::ReadPurpose::Confirm(Some(1)),
+            )
+        };
+        let before = self.object_traffic().batches;
+        for _ in 0..2 {
+            let (a, b) = tokio::try_join!(confirm(), confirm())?;
+            for result in [a, b] {
+                assert_eq!(result.unwrap().modified, first.modified);
+            }
+        }
+        let after = self.object_traffic().batches;
+        assert_eq!(after.gets - before.gets, 4);
+        assert_eq!(after.historical_gets - before.historical_gets, 2);
+        assert_eq!(after.heads, before.heads);
+        // A writer must also perform its own full GET for each turn.
+        // Duplicate operations still verify their own signature and token.
+        let (reply, _receiver) = oneshot::channel();
+        let retry = Pending {
+            pulse: current.rows[0].pulse.clone(),
+            grant,
+            deadline: u64::MAX,
+            reply,
+        };
+        let before = self.object_traffic().batches;
+        for _ in 0..2 {
+            let observed = self.read_batch(grant, None).await?.unwrap();
+            let origins = Origins::default();
+            for _ in 0..2 {
+                let receipt = self
+                    .check_pulse(Ok(endpoint.clone()), Some(&observed), &origins, &retry)
+                    .await?
+                    .unwrap();
+                assert_eq!(receipt.modified, first.modified);
+                assert_eq!(receipt.token, hex::encode(retry.pulse.op.id()?));
+            }
+        }
+        let after = self.object_traffic().batches;
+        assert_eq!(after.gets - before.gets, 4);
+        assert_eq!(after.historical_gets - before.historical_gets, 2);
+        assert_eq!(after.heads, before.heads);
         // A new origin must prove the very same signed pulse. It cannot
         // borrow a previously verified version, even for an identical key.
         let carried = self.read_batch(grant, None).await?.unwrap();

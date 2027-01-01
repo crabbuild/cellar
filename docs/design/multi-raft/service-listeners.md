@@ -149,7 +149,7 @@ change alone preserves an assignment. The client needs no gossip listener.
 | Failure | Discard failed dials. Never infer the outcome of an application write from a dropped stream |
 
 Named resolvers and enrolled applications group checks by instance, credential and phase. Manual applications and exact-ID resolvers opt in with `with_shared_reads()`.
-Instance and singleton [shard queues](../../../crates/cellule/durability/raft/fleet_catalog/service_observations.rs) collect for 1 ms each. Catalog checks yield once. Queues close before I/O. Verify each instance and connection separately.
+After one yield, singletons collect for 1 ms in the [shard queue](../../../crates/cellule/durability/raft/fleet_catalog/service_observations.rs). Only partially filled instance groups wait 1 ms locally. Catalog checks yield once. Queues close before I/O. Verify each instance and connection separately.
 
 - Use `catalog.set_service_read_mode(generation, mode)` with the generation from `service_read_status()`. Reapply overrides on each catalog open.
 - Start in `Direct`. In [Shadow](../../../crates/cellule/durability/raft/fleet_catalog/service_reads.rs), each proposed check needs a fresh direct confirmation.
@@ -196,7 +196,7 @@ Require exact read-back after a lost response. A missed deadline stops the liste
   Persist and distribute the chain to every publisher. Reprovision after eight writers.
   `hold_heartbeat_failover(shard, true)` blocks new local promotions. Dispatched requests may finish.
 - Shared checks group carried rows by original version. Reuse GET bytes only after fresh HEAD matches version, ETag, size and commit time. Missing proofs fail closed.
-- In `Configured` and `Granted`, group acknowledged remote renewals for 4 ms before a fresh GET. Fresh pin and head checks bracket the GET. Each publisher verifies its signed receipt.
+- In `Configured` and `Granted`, group acknowledged remote renewals for 4 ms before a fresh GET. Fresh pin and head checks bracket the GET. Each writer turn and publisher group fetches each original version once by GET. Verify each signed receipt independently.
 - Stagger renewals across 32 shards of up to 64 rows and 64 KiB each. Missing versions or a full shard can block admission.
   Expiry preserves the publication until recovery or withdrawal. Identity claims survive both. Expiry cannot remove a voter.
 - For a [format change](../../../crates/cellule/durability/raft/fleet_catalog/service_batches/rollout.rs), check `endpoint.heartbeat_batch()` and set `registration.replaces` to the current boot.

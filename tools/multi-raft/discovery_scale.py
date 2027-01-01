@@ -85,6 +85,7 @@ LIBRARY = (
     "raft::discovery::service_owner_tests::heartbeat_operator_rejects_stale_and_reused_standbys",
     "raft::fleet_catalog::service_batches::tests::decoded_shards_require_identical_bytes_policy_and_catalog",
     "raft::fleet_catalog::service_batches::tests::only_exact_version_metadata_can_reuse_a_batch_body",
+    "raft::discovery::application::reads::tests::singleton_and_full_groups_seal_without_an_instance_timer",
     "raft::fleet_catalog::service_batches::tests::original_proofs_are_scoped_to_one_read_and_version",
     "raft::fleet_catalog::service_batches::tests::only_the_exact_head_can_reuse_verified_publications",
     "bucket::traffic::meters_distinguish_contention_from_failure_and_cancellation",

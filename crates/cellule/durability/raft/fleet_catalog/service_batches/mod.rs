@@ -288,7 +288,7 @@ pub(super) struct HeartbeatIo {
     pub(super) before: service_observations::Queue<(Head, String)>,
     pub(super) after: service_observations::Queue<(Head, String)>,
     shards: [service_observations::Queue<Option<Arc<ShardRead>>>; SHARDS],
-    confirmations: [service_observations::Queue<Option<Committed>>; SHARDS],
+    confirmations: [service_observations::Queue<Option<Arc<ShardRead>>>; SHARDS],
     latest: [Decoded; SHARDS],
     history: [Decoded; SHARDS],
     // One validated GET per shard. These entries have no freshness of their own.
@@ -376,6 +376,14 @@ impl Origins {
             .clone()
             .map_err(service_observations::failure)
     }
+}
+
+// Never share a full proof with an observation that can use a HEAD.
+// Each writer turn and each sealed confirmation queue owns its own scope.
+enum OriginRead<'a> {
+    Direct,
+    Full(&'a Origins),
+    Revalidate(&'a Origins),
 }
 
 struct ShardRead {
@@ -944,8 +952,7 @@ impl FleetCatalog {
     async fn receipt(
         &self,
         current: &Committed,
-        origin: &mut Option<Committed>,
-        shared: Option<&Origins>,
+        origins: OriginRead<'_>,
         endpoint: &FleetServiceEndpoint,
         grant: Grant,
     ) -> Result<Option<Receipt>> {
@@ -959,27 +966,29 @@ impl FleetCatalog {
         row.pulse.verify(endpoint, grant)?;
         let modified = if let Some(version) = row.origin.as_deref() {
             let missing = || FleetCatalogError::Corrupt("original heartbeat receipt");
-            // A single writer turn may verify many rows carried from the
-            // same immutable version. Never share a mutable read, or carry
-            // an origin across batches. Each pulse still needs its own proof.
-            if origin.as_ref().is_none_or(|previous| {
-                previous.version != version
-                    || previous.batch.catalog != current.batch.catalog
-                    || previous.batch.shard != grant.shard
-                    || previous.batch.policy != grant.policy
-            }) {
-                *origin = match shared {
-                    Some(scope) => {
-                        scope
-                            .get(version, self.observe_batch(grant, Some(version)))
-                            .await?
-                    }
-                    None => self.read_batch(grant, Some(version)).await?,
-                };
+            // Deduplicate by immutable version, even if rows from other
+            // versions intervene. Never reuse another row's signature,
+            // predecessor check or decision.
+            let original = match origins {
+                OriginRead::Direct => self.read_batch(grant, Some(version)).await?,
+                OriginRead::Full(scope) => {
+                    scope
+                        .get(version, self.read_batch(grant, Some(version)))
+                        .await?
+                }
+                OriginRead::Revalidate(scope) => {
+                    scope
+                        .get(version, self.observe_batch(grant, Some(version)))
+                        .await?
+                }
             }
-            let original = origin.as_ref().ok_or_else(missing)?;
+            .ok_or_else(missing)?;
             let proof = original.batch.row(endpoint.node).ok_or_else(missing)?;
-            if proof.origin.is_some()
+            if original.version != version
+                || original.batch.catalog != current.batch.catalog
+                || original.batch.shard != grant.shard
+                || original.batch.policy != grant.policy
+                || proof.origin.is_some()
                 || proof.pulse != row.pulse
                 || original.batch.revision >= current.batch.revision
             {
@@ -1054,7 +1063,7 @@ impl FleetCatalog {
                 .is_some_and(|row| row.origin.is_none())
             {
                 let receipt = self
-                    .receipt(&current, &mut None, None, endpoint, grant)
+                    .receipt(&current, OriginRead::Direct, endpoint, grant)
                     .await?;
                 if receipt.as_ref().is_some_and(|r| {
                     let now = sample();
@@ -1091,8 +1100,7 @@ impl FleetCatalog {
                 return self
                     .receipt(
                         &current,
-                        &mut None,
-                        Some(&Origins::default()),
+                        OriginRead::Revalidate(&Origins::default()),
                         endpoint,
                         grant,
                     )
@@ -1119,8 +1127,7 @@ impl FleetCatalog {
                 return self
                     .receipt(
                         &read.current,
-                        &mut None,
-                        Some(&read.origins),
+                        OriginRead::Revalidate(&read.origins),
                         endpoint,
                         grant,
                     )
@@ -1136,22 +1143,34 @@ impl FleetCatalog {
                     phase: crate::bucket::CatalogPurpose::Heartbeat,
                     generation,
                 };
-                self.inner
+                let Some(read) = self
+                    .inner
                     .heartbeat_io
                     .confirmations
                     .get(usize::from(grant.shard))
                     .ok_or(FleetCatalogError::Conflict)?
                     .enqueue(&self.inner.domain, group, Some(grant.policy), async move {
-                        reader.read_batch(grant, None).await
+                        Ok(reader.read_batch(grant, None).await?.map(ShardRead::new))
                     })?
                     .await
                     .map_err(service_observations::failure)?
+                else {
+                    return Ok(None);
+                };
+                return self
+                    .receipt(
+                        &read.current,
+                        OriginRead::Full(&read.origins),
+                        endpoint,
+                        grant,
+                    )
+                    .await;
             }
         };
         let Some(current) = current else {
             return Ok(None);
         };
-        self.receipt(&current, &mut None, None, endpoint, grant)
+        self.receipt(&current, OriginRead::Direct, endpoint, grant)
             .await
     }
 
@@ -1405,7 +1424,7 @@ impl FleetCatalog {
         &self,
         endpoint: Result<FleetServiceEndpoint>,
         current: Option<&Committed>,
-        origin: &mut Option<Committed>,
+        origins: &Origins,
         pending: &Pending,
     ) -> Result<Option<Receipt>> {
         let op = &pending.pulse.op;
@@ -1413,7 +1432,7 @@ impl FleetCatalog {
         pending.pulse.verify(&endpoint, pending.grant)?;
         let previous = match current {
             Some(batch) => {
-                self.receipt(batch, origin, None, &endpoint, pending.grant)
+                self.receipt(batch, OriginRead::Full(origins), &endpoint, pending.grant)
                     .await?
             }
             None => None,
@@ -1518,10 +1537,12 @@ impl FleetCatalog {
         let renewal = pending.iter().all(|p| p.pulse.op.body.sequence > 1);
         let cut = self.writer_cut(renewal).await?;
         let mut checked = Vec::new();
-        let mut origin = None;
+        // The pending set closed before the current GET. Share historical
+        // GETs only within this pre-CAS check of one shard and policy.
+        let origins = Origins::default();
         for (p, endpoint) in self.pulse_endpoints(&cut, pending).await {
             match self
-                .check_pulse(endpoint, current.as_ref(), &mut origin, &p)
+                .check_pulse(endpoint, current.as_ref(), &origins, &p)
                 .await
             {
                 Ok(None) => p.stage(&mut checked),
@@ -1570,7 +1591,7 @@ impl FleetCatalog {
         for (p, endpoint) in self.pulse_endpoints(&confirmed, admitted).await {
             let result = async {
                 let endpoint = endpoint?;
-                self.receipt(&committed, &mut None, None, &endpoint, p.grant)
+                self.receipt(&committed, OriginRead::Direct, &endpoint, p.grant)
                     .await?
                     .ok_or(FleetCatalogError::Conflict)
             }

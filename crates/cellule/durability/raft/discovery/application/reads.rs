@@ -49,6 +49,33 @@ struct Queue {
     generation: u64,
 }
 
+const MAX_WAITERS: usize = 64;
+
+impl Queue {
+    // Never stack the instance timer on top of the shard timer for a
+    // singleton. A partially filled cohort gets one bounded collection
+    // interval. Once removed, no caller can join an in-flight observation.
+    fn seal(
+        &mut self,
+        phase: Phase,
+        epoch: u64,
+        collect: bool,
+    ) -> Result<Option<bool>, Arc<FleetCatalogError>> {
+        if self.epoch != epoch {
+            return Err(Arc::new(FleetCatalogError::Conflict));
+        }
+        let index = self
+            .pending
+            .iter()
+            .position(|p| p.phase == phase)
+            .ok_or_else(|| Arc::new(FleetCatalogError::Conflict))?;
+        if collect && (2..MAX_WAITERS).contains(&self.pending[index].admitted) {
+            return Ok(None);
+        }
+        Ok(Some(self.pending.swap_remove(index).admitted > 1))
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Reads(Arc<Mutex<Queue>>);
 
@@ -73,7 +100,7 @@ impl Reads {
         queue.pending.retain(|p| p.future.upgrade().is_some());
         if let Some(entry) = queue.pending.iter_mut().find(|p| p.phase == phase) {
             if let Some(future) = entry.future.upgrade() {
-                if entry.admitted >= 64 {
+                if entry.admitted >= MAX_WAITERS {
                     return Err(FleetServiceDialError::Overloaded);
                 }
                 entry.admitted += 1;
@@ -86,18 +113,18 @@ impl Reads {
         let reader = catalog.owned_client(catalog.service_domain());
         let state = self.clone();
         let read = async move {
-            asyncrt::sleep(Duration::from_millis(1)).await;
-            let grouped = {
-                let mut q = state.0.lock();
-                if epoch != q.epoch {
-                    return Err(Arc::new(FleetCatalogError::Conflict));
+            tokio::task::yield_now().await;
+            let sealed = state.0.lock().seal(phase, epoch, true)?;
+            let grouped = match sealed {
+                Some(grouped) => grouped,
+                None => {
+                    asyncrt::sleep(Duration::from_millis(1)).await;
+                    state
+                        .0
+                        .lock()
+                        .seal(phase, epoch, false)?
+                        .ok_or_else(|| Arc::new(FleetCatalogError::Conflict))?
                 }
-                let index = q
-                    .pending
-                    .iter()
-                    .position(|p| p.phase == phase)
-                    .ok_or_else(|| Arc::new(FleetCatalogError::Conflict))?;
-                q.pending.swap_remove(index).admitted > 1
             };
             let result = phase
                 .purpose()
@@ -253,4 +280,36 @@ async fn shared(
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn singleton_and_full_groups_seal_without_an_instance_timer() {
+        let future: Shared<Read> = async { Ok(None) }.boxed().shared();
+        let mut queue = Queue::default();
+        for (phase, admitted) in [
+            (Phase::Resolve, 1),
+            (Phase::Confirm, 2),
+            (Phase::Admit([1; 32]), MAX_WAITERS),
+        ] {
+            queue.pending.push(Pending {
+                phase,
+                admitted,
+                future: future.downgrade().unwrap(),
+            });
+        }
+        assert_eq!(queue.seal(Phase::Resolve, 0, true).unwrap(), Some(false));
+        assert!(queue.seal(Phase::Resolve, 0, false).is_err());
+        assert_eq!(
+            queue.seal(Phase::Admit([1; 32]), 0, true).unwrap(),
+            Some(true)
+        );
+        assert_eq!(queue.seal(Phase::Confirm, 0, true).unwrap(), None);
+        assert!(queue.seal(Phase::Confirm, 1, false).is_err());
+        assert_eq!(queue.seal(Phase::Confirm, 0, false).unwrap(), Some(true));
+        assert!(queue.pending.is_empty());
+    }
 }
