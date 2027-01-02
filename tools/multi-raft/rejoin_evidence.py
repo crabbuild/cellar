@@ -10,8 +10,12 @@ import sys
 import discovery_scale as scale
 
 
-def trial(output, partitions):
+def trial(output, partitions, *, mixed=False):
     cases = {1: scale.FALLBACK_LOOPBACK, 7: scale.PARTITION_FALLBACK}[partitions]
+    if mixed:
+        if partitions != 7:
+            raise ValueError("Expected seven partitions in the named rejoin trial")
+        cases = scale.NAMED_REJOIN
     scale.verify(output, cases)
     suffix = "" if partitions == 1 else " across 7 partitions"
     cursor = 0
@@ -24,17 +28,42 @@ def trial(output, partitions):
         cursor = hits[-1].end()
         return [match.groups() for match in hits]
 
+    calls = {}
+
     def checkpoint(stage):
+        if mixed:
+            [pair] = take(rf"named {stage}: completed echoes advanced from (\d+) to (\d+)")
+            before, after = map(int, pair)
+            if before < max((v["after"] for v in calls.values()), default=0) or after < before + 2:
+                raise ValueError(f"No complete named call inside {stage}")
+            calls[stage] = dict(before=before, after=after)
         take(f"rejoin {stage}: verified 4 quorum writes, 4 exact replays and "
              "4 linearizable reads on voter 4 across 2 RF3 groups")
 
-    initial, rotated = take(r"converged: 1000 owners in (\d+) ms" + suffix, 2)
+    convergence = r"converged: 1000 owners in (\d+) ms" + suffix
+    if mixed:
+        take("verified 984 service-only publications outside the managed roster")
+        take(r"registered 984 live services, 0 prepublished, launch \d+ ms")
+        boundaries = list(re.finditer("^" + convergence + "$", output, re.M))
+        if len(boundaries) != 2 or boundaries[0].start() < cursor:
+            raise ValueError("Missing initial or rotated named roster")
+        cursor = boundaries[0].end()
+        take("verified service rejoin at generation 2")
+        take("verified rejection of authenticated cross-partition announcement")
+        if boundaries[1].start() < cursor:
+            raise ValueError("Rotated roster preceded the service challenge")
+        cursor = boundaries[1].end()
+        initial, rotated = (b.groups() for b in boundaries)
+    else:
+        initial, rotated = take(convergence, 2)
     take("all 1000 Foca listeners suspended before loss")
     take("verified two repaired RF3 groups, four cell receipts and terminal removal")
     checkpoint("Suspended")
     take("resumed 1 of 999 owners")
     checkpoint("Rejoining")
     take("resumed 901 of 999 owners")
+    if mixed:
+        take("verified 984 unchanged service boots outside the managed roster after resume")
     [(advanced,)] = take(r"resumed all survivors, (\d+) publishers observed a later verified revision")
     [(payload,)] = take(r"verified rejoin convergence (.+)")
     view = json.loads(payload)
@@ -70,7 +99,16 @@ def trial(output, partitions):
             or growth + backoff != deferred or not min(growth, backoff)
             or int(advanced) > 999 or int(late) > 999 or int(samples) > 3 * 999):
         raise ValueError("Rejoin totals do not reconcile")
-    return dict(partitions=partitions, survivors=999, later_revision=int(advanced),
+    services = None
+    if mixed:
+        [(total,)] = take(r"verified (\d+) named application echoes across 984 service boots through RF3 repair")
+        [(minimum,)] = take(r"verified 984 current service heartbeats after repair, minimum sequence (\d+)")
+        take(r"verified 984 withdrawals in \d+ ms, 0 services retained")
+        if int(total) < max(984, calls["Converged"]["after"]) or int(minimum) <= 1:
+            raise ValueError("Incomplete named service coverage or heartbeat renewal")
+        services = dict(boots=984, named_echoes=int(total), stages=calls,
+                        minimum_heartbeat_sequence=int(minimum), withdrawn=984)
+    return dict(partitions=partitions, survivors=999, later_revision=int(advanced), services=services,
                 from_final_resume_start=view,
                 full_convergence_ms=dict(initial=int(initial[0]), rotated=int(rotated[0]),
                                          after_last_resume=int(resumed)),
@@ -87,11 +125,12 @@ def report(log):
     commands = [section.partition("\n") for section in
                 re.split(r"^cargo test --locked ", log, flags=re.M)[1:]]
     profiles = []
-    for partitions, cases in ((1, scale.FALLBACK_LOOPBACK), (7, scale.PARTITION_FALLBACK)):
+    for partitions, cases in ((1, scale.FALLBACK_LOOPBACK), (7, scale.PARTITION_FALLBACK),
+                              (7, scale.NAMED_REJOIN)):
         matches = [output for args, _, output in commands if args.split()[-1:] == list(cases)]
         if len(matches) != 1:
             raise ValueError(f"Expected exactly one invocation of {cases[0]}")
-        profiles.append(trial(matches[0], partitions))
+        profiles.append(trial(matches[0], partitions, mixed=cases == scale.NAMED_REJOIN))
     return profiles
 
 

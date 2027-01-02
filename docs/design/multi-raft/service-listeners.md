@@ -220,12 +220,12 @@ Require exact read-back after a lost response. A missed deadline stops the liste
 
 `run_supervised` reports `FleetServiceBoot` on a dedicated watch, initially `None`. Clone before awaiting.
 Check its fresh page. In-process replacements inherit the mode. Retired handles cannot control successors.
-`TargetedOnly` keeps trust checks and direct service. Resume requires a bind and a new committed generation.
+`TargetedOnly` keeps trust checks and direct service. A rate-limited resume leaves gossip suspended.
 
 The [listener](../../../crates/cellule/durability/raft/discovery/listener.rs) retains its port after a defunct event.
 It drops pending traffic, waits for disruption holds and staggers retries. Only its verified boot can advance
-its generation, at most three times per ten minutes. It checks the committed successor before exchanging messages.
-Rejection stops the listener. Failed reads cannot extend trust. Certificate claims survive withdrawal and cancellation.
+its generation. Automatic renewals and manual resumes share [three changes per ten minutes](discovery-operations.md#bound-rejoin-storms).
+Resume requires a bind and a verified committed successor. Failed reads cannot extend trust. Certificate claims survive withdrawal and cancellation.
 
 ## Size and inspect
 

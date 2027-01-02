@@ -226,6 +226,7 @@ enum Start {
 pub(super) async fn after_resume(
     rx: &watch::Receiver<Trust>,
     observers: &[Monitor],
+    services: &[Peer],
     revision: u64,
     started: u64,
 ) -> Result<()> {
@@ -235,7 +236,7 @@ pub(super) async fn after_resume(
         observers,
         observers.len(),
         revision,
-        &[],
+        services,
         Some(Start::Resume(started)),
     )
     .await
@@ -422,8 +423,10 @@ async fn wait_for_convergence(
             }
             let local = rosters.get(&p).context("observer partition")?;
             let owner = local.get(&id).context("observer identity")?;
-            let pending =
-                owner.service_only && owner.generation.get() != 1 + observer.loopback_renewals().0;
+            // A service can first renew automatically and later be
+            // explicitly resumed. Both changes advance the signed row.
+            let pending = owner.service_only
+                && owner.generation.get() != 1 + observer.loopback_generation_changes();
             if pending {
                 pending_renewals += 1;
             }

@@ -18,10 +18,14 @@ pub(super) struct Checks<'a> {
     pub obsolete: usize,
     pub histories: [GroupHistory; 2],
     pub seeds: &'a [SeededCells],
+    pub named: Option<Arc<AtomicUsize>>,
 }
 
 impl Checks<'_> {
     pub async fn verify(&self, stage: Stage) -> Result<()> {
+        // The named driver sends one call at a time. The first completion
+        // could already be in flight. The second must have started here.
+        let initial = self.named.as_ref().map(|n| n.load(Ordering::Acquire));
         // The original command and the post-repair write used sequences 1 and 2.
         let sequence = match stage {
             Stage::Suspended => 3,
@@ -97,6 +101,20 @@ impl Checks<'_> {
                         && read.witness == write.witness
                 );
             }
+        }
+        if let (Some(named), Some(before)) = (&self.named, initial) {
+            let after = crate::asyncrt::timeout(TIMEOUT * 3, async {
+                loop {
+                    let completed = named.load(Ordering::Acquire);
+                    if completed >= before + 2 {
+                        return completed;
+                    }
+                    crate::asyncrt::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .with_context(|| format!("{stage:?} named calls stalled at {before}"))?;
+            eprintln!("named {stage:?}: completed echoes advanced from {before} to {after}");
         }
         eprintln!("rejoin {stage:?}: verified 4 quorum writes, 4 exact replays and 4 linearizable reads on voter 4 across 2 RF3 groups");
         Ok(())

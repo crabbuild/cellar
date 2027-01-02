@@ -410,13 +410,24 @@ pub(super) fn discovery_config(
 }
 
 impl Service {
-    pub(super) async fn run_with_announcement_delay(
+    /// Preserve the same bounded identity sample across failed or
+    /// superseded resumes. Only a listening owner can spend it.
+    pub(super) fn resume_seeds(
         &self,
-        trust: watch::Receiver<Trust>,
-        stop: watch::Receiver<bool>,
-        announce_after: u64,
-    ) -> anyhow::Result<()> {
-        self.run(trust, stop, announce_after, None).await
+        suspended: &mut Option<ResumeSeeds>,
+        cut: &FleetTrustSnapshot,
+    ) -> Option<ResumeSeeds> {
+        if self.listener.is_some() {
+            return suspended.take();
+        }
+        suspended.get_or_insert_with(|| {
+            ResumeSeeds::capture(cut, self.local, &mut asyncrt::rng("raft-discovery-resume"))
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "no discovery sample for resume");
+                    ResumeSeeds::default()
+                })
+        });
+        None
     }
 
     pub(super) async fn run<T: Publication>(

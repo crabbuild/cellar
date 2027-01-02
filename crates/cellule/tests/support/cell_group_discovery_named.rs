@@ -7,7 +7,7 @@ use super::*;
 use crate::raft::discovery::{FleetNamedService, FleetServiceDialError, FleetServiceWatch};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 const DIAL: Duration = Duration::from_secs(5);
@@ -16,6 +16,7 @@ pub(super) struct Probe {
     issuer: Arc<Issuer>,
     resolver: FleetNamedService,
     watch: FleetServiceWatch,
+    pub(super) completed: Arc<AtomicUsize>,
 }
 
 impl Probe {
@@ -26,6 +27,7 @@ impl Probe {
         Ok(Self {
             issuer,
             watch: resolver.watch(),
+            completed: Arc::default(),
             resolver,
         })
     }
@@ -91,6 +93,7 @@ impl Probe {
                     seen.clear();
                 }
                 count += 1;
+                self.completed.store(count, Ordering::Release);
                 sleep(Duration::from_millis(25)).await;
             }
             Ok::<_, anyhow::Error>(count)

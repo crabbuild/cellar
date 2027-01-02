@@ -137,6 +137,7 @@ LIBRARY = (
     "raft::catalog::range_directory::inventory::tests::inventory_rejects_unrooted_routes_and_missing_births",
     "raft::discovery::tests::cold_join_spreads_across_catalog_and_visits_every_seed",
     "raft::discovery::seeds::late_resume_prefers_one_verified_wave_without_skipping_cold_ranks",
+    "raft::discovery::tests::discovery_generation_budget_releases_only_expired_slots",
     "raft::discovery::tests::final_resume_feed_repairs_a_single_gap_without_contacting_the_missing_peer",
     "raft::discovery::partition_tests::churn_timing_counts_only_new_automatic_renewals",
     "raft::discovery::tests::seed_selection_covers_large_rosters_and_tracks_changed_generations",
@@ -195,6 +196,7 @@ SCALE = (
     "raft::discovery::tests::thousand_boot_catalog_rollout_verifies_all_generations",
     "raft::discovery::quorum_tests::service_only_owners_stay_out_of_repair_and_voting",
     "raft::discovery::quorum_tests::named_service_calls_rotate_through_repair_and_withdrawal",
+    "raft::discovery::quorum_tests::named_services_rejoin_with_repaired_voters",
 )
 TRANSITIONS = ("retirement_keeps_required_archive_pins",)
 FLEET = (
@@ -240,6 +242,9 @@ SERVICE_QUORUM = (
 REGISTERED_QUORUM = (
     "raft::discovery::quorum_tests::listener_registered_services_repair_across_seven_partitions",
 )
+NAMED_REJOIN = (
+    "raft::discovery::quorum_tests::thousand_named_services_and_voters_rejoin_across_seven_partitions",
+)
 INVENTORY = (
     "raft::catalog::range_directory::inventory::tests::inventory_walks_8192_groups_on_1000_nodes",
 )
@@ -280,7 +285,7 @@ def run(target, cases, *, ignored=False):
         argv.append("--show-output")
     if cases in (MANAGED, RESERVATIONS, SERVICE_BINDINGS, SERVICE_LOOPBACK, SERVICE_QUORUM, REGISTERED_QUORUM, SERVICE_EXTENDED,
                  INVENTORY, LOOPBACK, MANAGED_LOOPBACK, FALLBACK_LOOPBACK,
-                 PARTITION_LOOPBACK, PARTITION_FALLBACK):
+                 PARTITION_LOOPBACK, PARTITION_FALLBACK, NAMED_REJOIN):
         # Stream recovery, convergence and overload samples separately from libtest.
         argv.append("--nocapture")
     print(" ".join([*argv, *cases]), flush=True)
@@ -807,6 +812,7 @@ def main():
         run(library, PARTITION_FALLBACK, ignored=True)
         run(library, SERVICE_QUORUM, ignored=True)
         run(library, REGISTERED_QUORUM, ignored=True)
+        run(library, NAMED_REJOIN, ignored=True)
     if args.loopback:
         run(library, SERVICE_LOOPBACK, ignored=True)
     if args.extended_loopback:

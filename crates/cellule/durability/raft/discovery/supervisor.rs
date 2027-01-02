@@ -17,6 +17,32 @@ pub(super) const MAX_RENEWALS: usize = 3;
 const MAX_RESUME_REBASES: usize = 4;
 const MAX_BACKOFF_MS: u64 = 60_000;
 
+/// Count confirmed generation changes even if a concurrent suspension
+/// prevented the new listener from opening. A failed rebind costs no slot.
+#[derive(Default)]
+pub(super) struct Renewals(VecDeque<u64>);
+
+impl Renewals {
+    pub(super) fn not_before(&mut self, now: u64) -> u64 {
+        while self
+            .0
+            .front()
+            .is_some_and(|t| now.saturating_sub(*t) >= WINDOW_MS)
+        {
+            self.0.pop_front();
+        }
+        if self.0.len() >= MAX_RENEWALS {
+            self.0[0].saturating_add(WINDOW_MS)
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn committed(&mut self, now: u64) {
+        self.0.push_back(now);
+    }
+}
+
 /// Loss of trust can retire every owner at once. Spread automatic writers
 /// by the number of advertised participants, including after a shared outage.
 /// This is local load shedding, never an extension of the trust deadline.
@@ -198,7 +224,7 @@ impl Service {
             .and_then(|rx| rx.lock().take());
         let mut control = self.monitor.control(self.options.observe_only);
         let mut staged = None;
-        let mut admitted = VecDeque::<u64>::new();
+        let mut admitted = Renewals::default();
         let mut suspended = None;
         'owner: loop {
             if *stop.borrow() {
@@ -208,22 +234,7 @@ impl Service {
             // Keep the baseline across offline rotations and interrupted
             // resumes. Capturing a scheduling hint must never block a stop
             // or make the targeted directory depend on gossip.
-            let resume_seeds = if self.listener.is_some() {
-                suspended.take()
-            } else {
-                suspended.get_or_insert_with(|| {
-                    seeds::ResumeSeeds::capture(
-                        &initial,
-                        self.local,
-                        &mut asyncrt::rng("raft-discovery-resume"),
-                    )
-                    .unwrap_or_else(|error| {
-                        tracing::warn!(%error, "no discovery sample for resume");
-                        seeds::ResumeSeeds::default()
-                    })
-                });
-                None
-            };
+            let resume_seeds = self.resume_seeds(&mut suspended, &initial);
             let host = initial
                 .node(self.local)
                 .ok_or_else(|| anyhow::anyhow!("missing local discovery node"))?;
@@ -235,11 +246,7 @@ impl Service {
                 .ok_or_else(|| anyhow::anyhow!("discovery generation exhausted"))?;
             // Both futures own all their sockets. Dropping the instance here
             // discards every pending handshake, timer and stale broadcast.
-            let not_before = if admitted.len() >= MAX_RENEWALS {
-                admitted[0].saturating_add(WINDOW_MS)
-            } else {
-                0
-            };
+            let not_before = admitted.not_before(asyncrt::mono_ms());
             let mut resume = None;
             let mut pending: Option<FleetTrustSnapshot> = None;
             let mut committed = None;
@@ -375,15 +382,7 @@ impl Service {
                     return Ok(());
                 }
                 let now = asyncrt::mono_ms();
-                while admitted
-                    .front()
-                    .is_some_and(|t| now.saturating_sub(*t) >= WINDOW_MS)
-                {
-                    admitted.pop_front();
-                }
-                if admitted.len() >= MAX_RENEWALS {
-                    delay = delay.max(admitted[0].saturating_add(WINDOW_MS).saturating_sub(now));
-                }
+                delay = delay.max(admitted.not_before(now).saturating_sub(now));
                 if delay > 0 {
                     asyncrt::select! {
                         _ = stop.changed()=>return Ok(()),
@@ -565,7 +564,7 @@ impl Service {
             } else {
                 self.monitor.renewed(cause);
             }
-            admitted.push_back(asyncrt::mono_ms());
+            admitted.committed(asyncrt::mono_ms());
             if let Some(prepared) = rotation {
                 self.options = prepared.options;
                 if staged.as_ref().is_some_and(|r| r.options.advertise == ad) {

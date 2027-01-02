@@ -46,6 +46,7 @@ mod overload;
 mod named;
 
 pub(super) enum Workload {
+    Named(Arc<std::sync::atomic::AtomicUsize>),
     Full(AssignmentLoad, benchmark::Meter),
     Load(AssignmentLoad),
     Churn(churn::Churn),
@@ -738,6 +739,8 @@ impl Prepared {
                 })
             } else if let Some(c) = churn {
                 Some(Workload::Churn(c))
+            } else if let Some(probe) = &named {
+                Some(Workload::Named(probe.completed.clone()))
             } else {
                 if let Some(store) = metered.as_ref() {
                     applications[0]

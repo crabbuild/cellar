@@ -582,6 +582,9 @@ async fn service_defunct_renews_the_exact_boot_and_rejects_stale_replay() -> Res
             scope[32..].copy_from_slice(&trust.catalog());
             let src = Peer::from_service(source, &trust.services.entries[&source])?;
             let dst = Peer::from_service(id, &trust.services.entries[&id])?;
+            let sample =
+                seeds::ResumeSeeds::capture(&trust, id, &mut asyncrt::rng("service-sample-test"))?;
+            ensure!(sample.sampled() == [src]);
             let roster = Roster::from([(id, dst), (source, src)]);
             let mut packet = Vec::new();
             codec::Wire(&roster).encode_header(
@@ -646,6 +649,42 @@ async fn service_defunct_renews_the_exact_boot_and_rejects_stale_replay() -> Res
                 .is_err());
             ensure!(owner.page(None, 1)?.unwrap().rejected_frames > before);
             ensure!(catalog.read(TIMEOUT).await?.revision() == replay);
+            // An automatic renewal and two manual resumes spend the same
+            // three slots. A further resume must neither publish nor bind.
+            for generation in [3, 4] {
+                owner
+                    .set_discovery_mode(RaftDiscoveryMode::TargetedOnly)
+                    .await?;
+                owner.set_discovery_mode(RaftDiscoveryMode::Active).await?;
+                let page = owner.page(None, 1)?.context("resumed service")?;
+                ensure!(page.generation == generation && page.automatic_renewals == 1);
+            }
+            owner
+                .set_discovery_mode(RaftDiscoveryMode::TargetedOnly)
+                .await?;
+            let before = catalog.object_traffic();
+            for mode in [RaftDiscoveryMode::ObserveOnly, RaftDiscoveryMode::Active] {
+                let result = owner.set_discovery_mode(mode).await;
+                ensure!(matches!(result, Err(error) if error.to_string().contains("rate limited")));
+            }
+            let page = owner.page(None, 1)?.context("limited service")?;
+            ensure!(
+                page.phase == "suspended"
+                    && page.mode == RaftDiscoveryMode::TargetedOnly
+                    && page.renewals == 3
+                    && page.automatic_renewals == 1
+                    && page.generation == 4
+                    && page.fresh
+                    && page.last_renewal.as_deref() == Some("resume")
+            );
+            ensure!(catalog.object_traffic().authority.puts == before.authority.puts);
+            ensure!(catalog.read(TIMEOUT).await?.revision() == replay + 2);
+            let _released = TcpListener::bind(tls.advertise.address).await?;
+            let retained = catalog
+                .resolve_service(id, TIMEOUT)
+                .await?
+                .context("lost service boot")?;
+            ensure!(retained.boot == boot && retained.process == service.process);
             Ok::<_, anyhow::Error>(())
         })
         .await?;

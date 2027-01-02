@@ -38,16 +38,36 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 100 filtered out
 """
 
 
+def mixed():
+    output = sample(7).replace(scale.PARTITION_FALLBACK[0], scale.NAMED_REJOIN[0])
+    for anchor, prefix in (
+            ("converged: 1000 owners in 5003", "verified 984 service-only publications outside the managed roster\n"
+             "registered 984 live services, 0 prepublished, launch 70000 ms"),
+            ("converged: 1000 owners in 4999", "verified service rejoin at generation 2\n"
+             "verified rejection of authenticated cross-partition announcement"),
+            ("rejoin Suspended:", "named Suspended: completed echoes advanced from 600 to 607"),
+            ("rejoin Rejoining:", "named Rejoining: completed echoes advanced from 820 to 822"),
+            ("resumed all survivors", "verified 984 unchanged service boots outside the managed roster after resume"),
+            ("rejoin Converged:", "named Converged: completed echoes advanced from 987 to 992"),
+            ("test " + scale.NAMED_REJOIN[0], "verified 993 named application echoes across 984 service boots through RF3 repair\n"
+             "verified 984 current service heartbeats after repair, minimum sequence 27\n"
+             "verified 984 withdrawals in 10000 ms, 0 services retained")):
+        output = output.replace(anchor, prefix + "\n" + anchor)
+    return output
+
+
 class RejoinEvidenceTests(unittest.TestCase):
     def test_profiles_must_pass_independently(self):
         one, seven = sample(1), sample(7)
-        reports = evidence.report(seven + one)
-        self.assertEqual([r["partitions"] for r in reports], [1, 7])
+        reports = evidence.report(seven + one + mixed())
+        self.assertEqual([r["partitions"] for r in reports], [1, 7, 7])
         self.assertEqual(reports[0]["full_convergence_ms"]["after_last_resume"], 5023)
         self.assertEqual(reports[1]["dials"]["cold"]["timed_out"], 1)
         self.assertEqual(reports[0]["late_preferences"], 5)
         self.assertEqual(reports[1]["final_samples_scheduled"], 22)
         self.assertEqual(reports[1]["from_final_resume_start"]["p99_ms"], 3800)
+        self.assertIsNone(reports[1]["services"])
+        self.assertEqual(reports[2]["services"]["named_echoes"], 993)
         for invalid in ("", one, one + seven, seven.replace("1 passed", "0 passed"),
                         seven.replace(" across 7 partitions", ""),
                         seven.replace("Converged:", "Rejoining:"),
@@ -55,7 +75,19 @@ class RejoinEvidenceTests(unittest.TestCase):
                         seven.replace("voter 4", "voter 1"),
                         seven.replace("4 exact replays", "3 exact replays")):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
-                evidence.report(one + invalid)
+                evidence.report(one + invalid + mixed())
+
+    def test_named_calls_must_span_each_rejoin_stage(self):
+        managed = sample(1) + sample(7)
+        named = mixed()
+        for invalid in ("", named + named, named.replace("to 822", "to 821"),
+                        named.replace("820 to", "606 to"), named.replace("993 named", "991 named"),
+                        named.replace("sequence 27", "sequence 1"), named.replace("984 unchanged", "983 unchanged"),
+                        named.replace("0 services retained", "1 services retained"),
+                        named.replace("generation 2", "generation 1"),
+                        named.replace("0 prepublished", "984 prepublished")):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                evidence.report(managed + invalid)
 
     def test_counters_and_stage_order_must_reconcile(self):
         original = sample(7)
@@ -72,8 +104,8 @@ class RejoinEvidenceTests(unittest.TestCase):
                                ("30 completed", "1 completed"), ("dials resumed", "dials cold"),
                                ("dials cold", "dials mystery")):
             with self.subTest(change=change), self.assertRaises(ValueError):
-                evidence.report(sample(1) + original.replace(source, change))
+                evidence.report(sample(1) + original.replace(source, change) + mixed())
         lines = original.splitlines()
         lines[5], lines[7] = lines[7], lines[5]
         with self.assertRaises(ValueError):
-            evidence.report(sample(1) + "\n".join(lines))
+            evidence.report(sample(1) + "\n".join(lines) + mixed())

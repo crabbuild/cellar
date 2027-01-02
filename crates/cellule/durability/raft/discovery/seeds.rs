@@ -26,12 +26,30 @@ impl ResumeSeeds {
         local: NodeId,
         rng: &mut impl Rng,
     ) -> anyhow::Result<Self> {
-        let mut sample = cut
-            .discovery_members(cut.partition_of(local))?
-            .filter(|host| host.node() != local)
+        let partition = cut.partition_of(local);
+        let managed = cut.discovery_members(partition)?.map(|host| host.node());
+        // Only sample the service projection already verified for this
+        // observer. Never read another partition or retain its endpoints.
+        let services = cut.services.entries.iter().filter_map(|(&node, row)| {
+            (!cut.revoked(row.ad.certificate)
+                && cut.partition_of(node) == partition
+                && cut.node(node).is_none())
+            .then_some(node)
+        });
+        let mut sample = managed
+            .chain(services)
+            .filter(|&node| node != local)
             .choose_multiple(rng, 24);
         sample.shuffle(rng);
-        let peers = sample.into_iter().map(|host| {
+        let peers = sample.into_iter().map(|node| {
+            let Some(host) = cut.node(node) else {
+                let row = cut
+                    .services
+                    .entries
+                    .get(&node)
+                    .ok_or_else(|| anyhow::anyhow!("missing service binding"))?;
+                return Peer::from_service(node, row);
+            };
             let (generation, _) = cut
                 .discovery_for(host)
                 .ok_or_else(|| anyhow::anyhow!("missing discovery binding"))?;

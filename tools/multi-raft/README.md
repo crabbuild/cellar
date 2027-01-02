@@ -209,7 +209,7 @@ Separately observe without scheduling hints, close all listeners before voter lo
 and verify both repairs through targeted resolution. Require every survivor to
 observe removal, resume with a signed successor in staggered order and converge.
 
-Both fallback trials verify writes, exact replay and linearizable reads on the replacement while suspended, halfway through rejoin and after convergence. [Validate each trial](rejoin_evidence.py) independently. Compare sampled p99 and last-listener times from the final resume request. Reconcile failed dials and deferrals by cause.
+All three [fallback trials](rejoin_evidence.py) verify writes, exact replay and linearizable reads while suspended, halfway through rejoin and after convergence. Check sampled p99 and last-listener times, failures and deferrals. The mixed run also requires named calls in each stage and 984 unchanged service boots, then withdrawal.
 
 ## Partitioned loopback and external storage
 

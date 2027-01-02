@@ -552,6 +552,8 @@ class DiscoveryScaleTests(unittest.TestCase):
                       scale.LIBRARY)
         self.assertIn("raft::discovery::tests::final_resume_feed_repairs_a_single_gap_without_contacting_the_missing_peer",
                       scale.LIBRARY)
+        self.assertIn("raft::discovery::tests::discovery_generation_budget_releases_only_expired_slots",
+                      scale.LIBRARY)
         self.assertIn("raft::discovery::tests::staged_resume_yields_to_progress_but_cannot_starve_a_missing_peer",
                       scale.LIBRARY)
         self.assertIn("raft::discovery::tests::resumed_partitions_save_dials_only_while_distinct_peers_return",
@@ -576,6 +578,10 @@ class DiscoveryScaleTests(unittest.TestCase):
             "raft::discovery::quorum_tests::thousand_partitioned_owners_rejoin_after_managed_voter_loss",))
         self.assertEqual(scale.REGISTERED_QUORUM, (
             "raft::discovery::quorum_tests::listener_registered_services_repair_across_seven_partitions",))
+        self.assertIn("raft::discovery::quorum_tests::named_services_rejoin_with_repaired_voters",
+                      scale.SCALE)
+        self.assertEqual(scale.NAMED_REJOIN, (
+            "raft::discovery::quorum_tests::thousand_named_services_and_voters_rejoin_across_seven_partitions",))
 
         self.assertEqual(scale.SERVICE_EXTENDED, (
             "raft::discovery::service_owner_tests::ten_thousand_service_owners_and_a_managed_boot",))
@@ -598,7 +604,7 @@ class DiscoveryScaleTests(unittest.TestCase):
             if set(flags) & {"--quorum-loopback", "--loopback"}:
                 groups.extend((scale.INVENTORY, scale.LOOPBACK, scale.MANAGED_LOOPBACK, scale.FALLBACK_LOOPBACK,
                                scale.PARTITION_LOOPBACK, scale.PARTITION_FALLBACK, scale.SERVICE_QUORUM,
-                               scale.REGISTERED_QUORUM))
+                               scale.REGISTERED_QUORUM, scale.NAMED_REJOIN))
             if "--loopback" in flags:
                 groups.append(scale.SERVICE_LOOPBACK)
             if "--extended-loopback" in flags:
@@ -612,7 +618,7 @@ class DiscoveryScaleTests(unittest.TestCase):
                 if group == scale.FLEET:
                     self.assertEqual(argv[argv.index("--test")+1], "native_node")
                 stream = group in (scale.RESERVATIONS, scale.SERVICE_BINDINGS, scale.SERVICE_QUORUM, scale.SERVICE_LOOPBACK,
-                                   scale.REGISTERED_QUORUM, scale.SERVICE_EXTENDED, scale.INVENTORY,
+                                   scale.REGISTERED_QUORUM, scale.NAMED_REJOIN, scale.SERVICE_EXTENDED, scale.INVENTORY,
                                    scale.LOOPBACK, scale.MANAGED_LOOPBACK, scale.FALLBACK_LOOPBACK,
                                    scale.PARTITION_LOOPBACK, scale.PARTITION_FALLBACK)
                 self.assertEqual("--ignored" in argv, group == scale.SCALE or stream)

@@ -645,6 +645,11 @@ impl Monitor {
     }
 
     #[cfg(test)]
+    pub(super) fn loopback_generation_changes(&self) -> u64 {
+        self.0.lock().renewals
+    }
+
+    #[cfg(test)]
     pub(super) fn loopback_renewals(&self) -> (u64, Option<Renewal>) {
         let s = self.0.lock();
         (s.automatic_renewals, s.last_renewal)

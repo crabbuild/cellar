@@ -262,6 +262,21 @@ fn down_identity_can_be_superseded_without_waiting_an_hour() {
 }
 
 #[test]
+fn discovery_generation_budget_releases_only_expired_slots() {
+    let mut admitted = supervisor::Renewals::default();
+    for at in [10, 20, 30] {
+        assert_eq!(admitted.not_before(at), 0);
+        admitted.committed(at);
+    }
+    let end = 10 + supervisor::WINDOW_MS;
+    assert_eq!(admitted.not_before(end - 1), end);
+    assert_eq!(admitted.not_before(end), 0);
+    admitted.committed(end);
+    assert_eq!(admitted.not_before(end), end + 10);
+    assert_eq!(admitted.not_before(end + supervisor::WINDOW_MS), 0);
+}
+
+#[test]
 fn final_resume_feed_repairs_a_single_gap_without_contacting_the_missing_peer() {
     use seeds::{FinalSamples, Seeds};
     let roster = roster(65);

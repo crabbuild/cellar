@@ -4,7 +4,7 @@
 //! scoped to run(). A registered listener owns its publication through shutdown.
 use super::{
     observation::Renewal,
-    supervisor::{renewal_spread_ms, MAX_RENEWALS, WINDOW_MS},
+    supervisor::{renewal_spread_ms, Renewals},
     *,
 };
 use crate::{
@@ -17,7 +17,6 @@ use crate::{
 use anyhow::{ensure, Context};
 use parking_lot::Mutex;
 use rand::Rng;
-use std::collections::VecDeque;
 use std::time::Duration;
 use tokio::{net::TcpListener, sync::watch};
 
@@ -173,6 +172,8 @@ impl FleetDiscoveryListener {
     /// Suspend only gossip while preserving publication, availability,
     /// trust polling and application service. Resume verifies the current
     /// credentials and commits a new gossip generation before traffic.
+    /// Automatic renewals and resumes share three changes per ten minutes.
+    /// A rate-limited resume leaves the service in targeted-only mode.
     pub async fn set_discovery_mode(&self, mode: RaftDiscoveryMode) -> anyhow::Result<()> {
         self.monitor.set_mode(mode).await
     }
@@ -423,13 +424,15 @@ impl FleetDiscoveryListener {
         let application_stop = stop.clone();
         let gossip = async {
             let mut current = first;
-            let mut renewals = VecDeque::<u64>::new();
+            let mut renewals = Renewals::default();
+            let mut suspended = None;
             loop {
                 if *stop.borrow() || stop.has_changed().is_err() {
                     return Ok(());
                 }
+                let seeds = owner.resume_seeds(&mut suspended, &current);
                 let turn = asyncrt::select! {
-                    result = self.serve(&owner, &mut current, &tx, rx.clone(), stop.clone()) => Ok(result),
+                    result = self.serve(&owner, &mut current, &tx, rx.clone(), stop.clone(), seeds) => Ok(result),
                     request = owner.transport_change(&mut control) => Err(request),
                 };
                 let result = match turn {
@@ -444,6 +447,11 @@ impl FleetDiscoveryListener {
                     }
                     Err(request) => {
                         let prepared = async {
+                            let now = asyncrt::mono_ms();
+                            ensure!(
+                                now >= renewals.not_before(now),
+                                "discovery renewal rate limited"
+                            );
                             let (at, cut) = tx.borrow().clone();
                             ensure!(
                                 asyncrt::mono_ms().saturating_sub(at) < 5000
@@ -480,10 +488,16 @@ impl FleetDiscoveryListener {
                         };
                         current = cut.clone();
                         tx.send_replace((at, cut));
-                        if let Some((request, socket)) = resume {
+                        renewals.committed(asyncrt::mono_ms());
+                        // A superseding suspension closes the socket but
+                        // cannot undo a confirmed generation change.
+                        let pending = resume.map(|(request, socket)| {
                             owner.listener = Some(socket);
                             self.monitor.policy(request.mode);
-                            self.monitor.renewed(Renewal::Resume);
+                            request
+                        });
+                        self.monitor.renewed(Renewal::Resume);
+                        if let Some(request) = pending {
                             let _ = request.reply.send(Ok(()));
                         }
                         continue;
@@ -498,18 +512,7 @@ impl FleetDiscoveryListener {
                 };
                 self.monitor.phase("renewing");
                 self.hints.lock().clear();
-                let now = asyncrt::mono_ms();
-                while renewals
-                    .front()
-                    .is_some_and(|at| now.saturating_sub(*at) >= WINDOW_MS)
-                {
-                    renewals.pop_front();
-                }
-                let not_before = if renewals.len() >= MAX_RENEWALS {
-                    renewals[0].saturating_add(WINDOW_MS)
-                } else {
-                    0
-                };
+                let not_before = renewals.not_before(asyncrt::mono_ms());
                 let work = self.rejoin(&owner.options, &tx, cause, not_before, &mut stop);
                 let Some((checked, cut)) = mode::during_renewal(
                     &self.monitor,
@@ -524,7 +527,7 @@ impl FleetDiscoveryListener {
                 };
                 current = cut.clone();
                 tx.send_replace((checked, cut));
-                renewals.push_back(asyncrt::mono_ms());
+                renewals.committed(asyncrt::mono_ms());
                 self.monitor.renewed(cause);
             }
         };
@@ -563,6 +566,7 @@ impl FleetDiscoveryListener {
         tx: &watch::Sender<Trust>,
         rx: watch::Receiver<Trust>,
         mut stop: watch::Receiver<bool>,
+        resume_seeds: Option<seeds::ResumeSeeds>,
     ) -> anyhow::Result<()> {
         // Other owners need a poll to learn our freshly published identity.
         // Accept authenticated traffic immediately. Delay only unsolicited
@@ -574,7 +578,7 @@ impl FleetDiscoveryListener {
         } else {
             0
         };
-        let run = owner.run_with_announcement_delay(rx, stop.clone(), announce_after);
+        let run = owner.run(rx, stop.clone(), announce_after, resume_seeds);
         let poll = async {
             loop {
                 if *stop.borrow() {

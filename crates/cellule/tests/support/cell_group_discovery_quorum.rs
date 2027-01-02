@@ -236,6 +236,25 @@ fn listener_registered_services_repair_across_seven_partitions() -> Result<()> {
     pooled_trial(12, Services::Registered(1024), false, 7)
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "named calls while service and managed listeners rejoin after voter loss"]
+async fn named_services_rejoin_with_repaired_voters() -> Result<()> {
+    run(
+        12,
+        Services::Registered(24),
+        true,
+        3,
+        tokio::runtime::Handle::current(),
+    )
+    .await
+}
+
+#[test]
+#[ignore = "984 named services and 16 managed boots through suspension, repair and rejoin"]
+fn thousand_named_services_and_voters_rejoin_across_seven_partitions() -> Result<()> {
+    pooled_trial(12, Services::Registered(984), true, 7)
+}
+
 #[test]
 #[ignore = "requires a private versioned loopback RustFS bucket"]
 fn rustfs_all_paths_thousand() -> Result<()> {
@@ -514,7 +533,11 @@ async fn boot(
         !fallback
             || matches!(
                 services,
-                Services::None | Services::Hybrid(_) | Services::Churn | Services::Load { .. }
+                Services::None
+                    | Services::Registered(_)
+                    | Services::Hybrid(_)
+                    | Services::Churn
+                    | Services::Load { .. }
             )
     );
     let archives = if matches!(&services, Services::Full(_))
@@ -664,12 +687,25 @@ async fn exercise(
         .context("voter discovery")?
         .generation;
     if fallback {
+        let roster = rx.borrow().1.clone();
         for monitor in &monitors {
             let page = monitor.page(None, 1)?.context("observe-only owner")?;
             ensure!(page.mode == RaftDiscoveryMode::ObserveOnly);
-            ensure!(
-                page.proposed_refreshes > 0 && page.suppressed_refreshes == page.proposed_refreshes
-            );
+            let local = monitor.loopback_observer();
+            let isolated_storage = mixed_fallback
+                && roster.node(local).is_some()
+                && !roster
+                    .participants()
+                    .any(|(id, _)| id != local && roster.partition_of(id) == page.partition);
+            ensure!(page.suppressed_refreshes == page.proposed_refreshes);
+            if isolated_storage {
+                ensure!(
+                    page.proposed_refreshes == 0,
+                    "service triggered a storage refresh"
+                );
+            } else {
+                ensure!(page.proposed_refreshes > 0);
+            }
         }
         for host in &cluster.hosts {
             RaftCellsOperator::new(host)
@@ -856,9 +892,13 @@ async fn exercise(
     // listeners, including the four managed hosts.
     let mut writes = None;
     let mut repair = None;
+    let mut named = None;
     if let Some(workload) = load {
-        ensure!(managed_total == 4 && services.len() == 996);
+        if !matches!(workload, Workload::Named(_)) {
+            ensure!(managed_total == 4 && services.len() == 996);
+        }
         match workload {
+            Workload::Named(calls) => named = Some(calls),
             Workload::Load(load) => Box::pin(load.run(&before, revision, fallback)).await?,
             Workload::Full(load, meter) => {
                 ensure!(!fallback);
@@ -1033,6 +1073,7 @@ async fn exercise(
         obsolete,
         histories,
         seeds: &seeds,
+        named,
     };
     let mut baseline = Vec::new();
     let mut last_resume = None;
@@ -1052,9 +1093,9 @@ async fn exercise(
             ensure!(page.eligible_peers + page.remote_participants == total - 2);
             baseline.push(monitor.loopback_traffic());
         }
-        if mixed_fallback {
+        if mixed_fallback && checks.named.is_none() {
             // Keep transport down through all service heartbeat checks and
-            // withdrawals. The managed-only fixture separately resumes owners.
+            // withdrawals. Named and managed-only trials resume separately.
             for host in &cluster.hosts {
                 ensure!(
                     RaftCellsOperator::new(host)
@@ -1078,6 +1119,9 @@ async fn exercise(
         // polls. Check the entire verified predecessor cut in that case.
         let mut previous = monitors[0].loopback_trust().context("removal cut")?;
         ensure!(previous.revision() == cut.revision());
+        let mut service_boots: std::collections::BTreeMap<_, _> =
+            services.iter().map(|p| (p.node, *p)).collect();
+        ensure!(service_boots.len() == services.len());
         let mut skipped = 0usize;
         for (index, monitor) in monitors.iter().rev().enumerate() {
             if index + 1 == monitors.len() {
@@ -1119,6 +1163,28 @@ async fn exercise(
                     && page.observed_revision > previous.revision()
             );
             published.check_successor(&previous)?;
+            let id = monitor.loopback_observer();
+            if let Some(initial) = service_boots.remove(&id) {
+                let row = published
+                    .services
+                    .entries
+                    .get(&id)
+                    .context("missing resumed service")?;
+                let current = super::Peer::from_service(id, row)?;
+                ensure!(
+                    published.node(id).is_none()
+                        && !published.revoked(row.ad.certificate)
+                        && current.generation.get() == page.generation
+                        && current
+                            == super::Peer {
+                                generation: current.generation,
+                                ..initial
+                            },
+                    "service boot changed on resume"
+                );
+            } else {
+                ensure!(published.node(id).is_some(), "unknown managed survivor");
+            }
             previous = published;
             if index % 100 == 0 {
                 eprintln!("resumed {} of {} owners", index + 1, monitors.len());
@@ -1127,6 +1193,13 @@ async fn exercise(
                 Box::pin(checks.verify(rejoin::Stage::Rejoining)).await?;
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        ensure!(service_boots.is_empty());
+        if mixed_fallback {
+            eprintln!(
+                "verified {} unchanged service boots outside the managed roster after resume",
+                services.len()
+            );
         }
         required_revision = previous.revision();
         eprintln!("resumed all survivors, {skipped} publishers observed a later verified revision");
@@ -1145,10 +1218,10 @@ async fn exercise(
     }
     ensure!(monitors.len() == total - 1);
     if fallback {
-        ensure!(services.is_empty());
         Box::pin(super::partition_tests::after_resume(
             &rx,
             &monitors,
+            services,
             required_revision,
             last_resume.context("missing final resume start")?,
         ))
