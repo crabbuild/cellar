@@ -159,6 +159,7 @@ pub use crate::application::cell_bindings::{
     CallError as CellBindingCallError, EnrollmentCallError as CellBindingEnrollmentError,
     EnrollmentReconciliationError as CellBindingEnrollmentReconciliationError,
 };
+pub use crate::application::cells::{CellApi, CellRef};
 pub use crate::application::consensus::{
     CellVersionObservation, CommandContext, OperationContract, OperationKind, QueryContext,
     RaftClass, RegistrationError,

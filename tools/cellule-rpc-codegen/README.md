@@ -95,6 +95,13 @@ async def add(ctx):
 [Typed RPC](../../docs/design/typed-rpc.md) shows how to register a service, and how
 to handle failures and retries.
 
+Rust callers can bind a generated cell client to a business name.
+`let counter = context.cell_ref::<CounterClient>("COUNTERS", "alice")?;`
+returns a `CellRef<CounterClient>` scoped to the current invocation.
+Each method resolves ownership or the Raft leader through the declared
+namespace. Deadlines and durability checks still apply. A lost response
+never triggers automatic replay.
+
 ## Call a named service from Rust
 
 Generate both sides from the same descriptor with `--discovery`. For

@@ -2,7 +2,7 @@
   "format": 1,
   "status": "partial",
   "sdk_roots": {
-    "crates/cellule/sdk.rs": "ebbb268bf2352ca372a08efea383089b84ed96c984a7be09fce38095692e4f37",
+    "crates/cellule/sdk.rs": "5f3d5e68f3febcc460633d912c898274d5fbdeb3ebcfa344ebe90b8bd20b90db",
     "crates/cellule/application/mod.rs": "3f6b4187ea10b6b3bdd20d5e633c88d3e9a20e2eff003ff1d80ff823abe21abf",
     "crates/cellule/application/consensus/mod.rs": "772665b4ef738cb31a11d19002e8c5bc39ca2173f3b7d68cf830f10237cd787f",
     "packages/cellule-sdk/index.d.ts": "c3f72d6a7a007497f460f9335c1f2c60730de78c4f3b02b439ab37eaf13b6049",
@@ -1815,6 +1815,10 @@
       "id": "named-cell-bindings",
       "family": "http-rpc",
       "symbols": [
+        "cellule::sdk::CellApi",
+        "cellule::sdk::CellApi::bind_cell",
+        "cellule::sdk::CellRef",
+        "cellule::sdk::Context::cell_ref",
         "cellule::sdk::Context::namespace",
         "cellule::sdk::Context::exported_namespace",
         "cellule::sdk::cells::Namespace::get_by_name",
