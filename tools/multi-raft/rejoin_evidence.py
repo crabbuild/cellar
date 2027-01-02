@@ -31,6 +31,11 @@ def interruption(take):
     take("repair interrupted: verified 996 original service process echoes")
     restored = batch("Suspended")
     take("repair second loss: reconciled original command under both majorities")
+    [slow] = take(r"repair SlowDown: ([1-9]\d*) ms, youngest trust ([1-9]\d*) ms, 3 stale refusals, "
+                  r"996 original service echoes, 3 exact peers restored")
+    elapsed, youngest = map(int, slow)
+    if min(elapsed, youngest) < 5000:
+        raise ValueError("Managed trust did not expire during S3 throttling")
     if restored != first or batch("Restarted") != first:
         raise ValueError("Joint membership changed across the controller restart")
     second = batch("Second")
@@ -39,6 +44,8 @@ def interruption(take):
     take("repair restarted: verified original operation, 1 isolation and 2 settled movements")
     return dict(joint_revisions={str(group): revision for group, revision in (first, second)},
                 interrupted_group=first[0], suspended=999, process_echoes=996,
+                slow_down=dict(elapsed_ms=elapsed, minimum_age_ms=youngest, stale_refusals=3,
+                               process_echoes=996, restored_peers=3),
                 second_loss=dict(stopped=stopped, partitioned=partitioned, leader=leader,
                                  blocked_frames=blocked, surviving_replies=replies,
                                  quorum_receipts=0, membership_proofs=0, reconciled_commands=1),

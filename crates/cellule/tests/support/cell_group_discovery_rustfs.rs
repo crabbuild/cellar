@@ -35,6 +35,10 @@ struct Counts {
     attempts: BTreeMap<&'static str, BTreeMap<&'static str, usize>>,
     read_detail: BTreeMap<&'static str, BTreeMap<&'static str, usize>>,
     statuses: BTreeMap<u16, usize>,
+    #[serde(skip)]
+    throttle: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    injected_slow_down: Option<usize>,
     pending: usize,
     cancelled: usize,
     #[serde(skip)]
@@ -155,7 +159,7 @@ impl HttpService for Client {
         let family = family(key);
         let verb = method(&req);
         let lease = (family == "lease" && verb == "PUT").then(|| key.to_owned());
-        {
+        let inject = {
             let mut c = counts.lock();
             c.pending += 1;
             if matches!(family, "archive" | "group_directory")
@@ -172,9 +176,25 @@ impl HttpService for Client {
                 .or_default()
                 .entry(verb)
                 .or_default() += 1;
-        }
+            let inject = c.throttle
+                && family == "fleet_head"
+                && verb == "GET"
+                && cellule::bucket::CatalogPurpose::is_managed_trust();
+            if inject {
+                *c.injected_slow_down.get_or_insert(0) += 1;
+            }
+            inject
+        };
         let mut pending = Pending(Some(counts.clone()));
-        let result = self.inner.execute(req).await;
+        let result = if inject {
+            let body =
+                b"<Error><Code>SlowDown</Code><Message>Reduce request rate</Message></Error>";
+            let mut response = HttpResponse::new(body.to_vec().into());
+            *response.status_mut() = axum::http::StatusCode::SERVICE_UNAVAILABLE;
+            Ok(response)
+        } else {
+            self.inner.execute(req).await
+        };
         let status = result.as_ref().map_or(0, |r| r.status().as_u16());
         let mut c = counts.lock();
         pending.0 = None;
@@ -193,7 +213,28 @@ pub(in super::super) struct Window {
     meter: Meter,
 }
 
+// Only the independent managed trust reads fail. Leases, heartbeat CAS,
+// application authorization and archive writes keep reaching RustFS.
+pub(in super::super) struct Throttle(Sample);
+
+impl Drop for Throttle {
+    fn drop(&mut self) {
+        self.0.lock().throttle = false;
+    }
+}
+
 impl Window {
+    pub(in super::super) fn throttle_trust(&self) -> Result<Throttle> {
+        ensure!(self.name == "repair");
+        let sample = self.meter.0.lock().clone().context("missing S3 sample")?;
+        {
+            let mut counts = sample.lock();
+            ensure!(!counts.throttle && counts.injected_slow_down.is_none());
+            counts.throttle = true;
+        }
+        Ok(Throttle(sample))
+    }
+
     pub(in super::super) async fn finish(self, mut workload: serde_json::Value) -> Result<()> {
         workload["archive_interval_ms"] = json!(if production_archive()? {
             cellule::raft::hosting::CellGroupArchiveLimits::default().background_interval_ms
@@ -218,10 +259,18 @@ impl Window {
             })
         );
         ensure!(c.pending == 0 && Arc::strong_count(&sample) == 1);
+        ensure!(!c.throttle);
+        let injected = c.injected_slow_down.unwrap_or(0);
+        if workload.get("interruption").is_some() {
+            ensure!(self.name == "repair" && injected >= 3);
+        } else {
+            ensure!(injected == 0);
+        }
+        ensure!(c.statuses.get(&503).copied().unwrap_or(0) == injected);
         ensure!(c
             .statuses
             .keys()
-            .all(|&s| s > 0 && s < 500 && s != 403 && s != 401));
+            .all(|&s| { s == 503 || ((200..500).contains(&s) && !matches!(s, 401 | 403 | 429)) }));
         if self.name != "repair" {
             let expected = if self.name == "rejoin" { 3 } else { 4 };
             ensure!(

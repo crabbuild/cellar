@@ -96,11 +96,22 @@ class FleetTraffic(unittest.TestCase):
     def test_interrupted_repair_requires_commands_and_replays_in_separate_windows(self):
         repair = self.sample("repair")
         resume = self.sample("rejoin")
-        work = dict(assignments=996, quorum_writes=20, joint_groups=2)
+        work = dict(assignments=1992, quorum_writes=20, joint_groups=2)
         for row in (repair, resume):
             with self.assertRaises(ValueError):
                 full_fleet.rates(row, 100, interrupted=True)
         repair["workload"]["interruption"] = work
+        with self.assertRaisesRegex(ValueError, "throttling"):
+            full_fleet.rates(repair, 100, interrupted=True)
+        http = repair["http"]
+        http.update(injected_slow_down=60, statuses={"200": 1752, "503": 60})
+        for bad in (dict(injected_slow_down=59), dict(injected_slow_down=True),
+                    dict(statuses={"200": 1751, "503": 61}),
+                    dict(injected_slow_down=1201, statuses={"200": 611, "503": 1201}),
+                    dict(statuses={"200": 1751, "503": 60, "429": 1}),
+                    dict(statuses={"200": 1751, "503": 60, "500": 1})):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                full_fleet.rates(repair | {"http": http | bad}, 100, interrupted=True)
         resume["workload"]["repair_replays"] = 20
         for row in (repair, resume):
             full_fleet.rates(row, 100, interrupted=True)

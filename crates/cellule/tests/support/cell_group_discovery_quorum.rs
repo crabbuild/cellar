@@ -1063,14 +1063,19 @@ async fn exercise(
         if let Some(case) = &mut incident {
             let mut survivors = monitors.clone();
             survivors.extend(cluster.hosts.iter().map(RaftCells::discovery_monitor));
-            Box::pin(case.interrupt(
-                &mut worker,
-                &seeds,
-                &survivors,
-                &platform,
-                &verifier,
-                recovery.as_ref().map(|(load, _, _)| load),
-            ))
+            Box::pin(
+                case.interrupt(
+                    &mut worker,
+                    &seeds,
+                    &survivors,
+                    &platform,
+                    &verifier,
+                    recovery
+                        .as_ref()
+                        .map(|(load, _, _)| load)
+                        .zip(repair.as_ref()),
+                ),
+            )
             .await?;
         }
         let controller = worker.as_ref().context("recovery controller")?;

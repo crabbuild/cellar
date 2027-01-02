@@ -80,6 +80,13 @@ pub(crate) enum CatalogPurpose {
 }
 
 impl CatalogPurpose {
+    #[cfg(test)]
+    pub(crate) fn is_managed_trust() -> bool {
+        PURPOSE
+            .try_with(|purpose| *purpose == Self::ManagedTrust)
+            .unwrap_or(false)
+    }
+
     /// Applies only while polling this future. The innermost scope owns
     /// the attempt even when another waiter polls or cancels the future.
     pub(crate) fn during<F: std::future::Future>(

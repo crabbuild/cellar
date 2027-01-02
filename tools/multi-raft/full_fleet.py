@@ -15,8 +15,9 @@ enforce fleet and application budgets independently after all windows.
 Use --rejoin to suspend all listeners before load and repair, then verify
 all surviving processes and both repaired groups through staged Foca rejoin.
 Use --interrupt-repair to suspend survivors in joint consensus, partition a
-second voter, restore both majorities and restart the controller with the
-same pending movement. Both profiles verify signed rejoin.
+second voter, restore both majorities, throttle managed S3 trust reads past
+expiry and restart the controller with the same pending movement. Both
+profiles verify signed rejoin.
 """
 
 import argparse
@@ -70,9 +71,18 @@ def rates(sample, rate, production_archive=False, *, interrupted=False):
         if any(type(value) is not int or value < 1 for value in counts.values()):
             raise ValueError("Invalid request counters")
         totals.update(counts)
+    statuses = http["statuses"]
+    injected = http.get("injected_slow_down", 0)
+    if interrupted and sample["window"] == "repair":
+        if (type(injected) is not int or not 3 <= injected <= http["attempts"].get("fleet_head", {}).get("GET", 0)
+                or injected != statuses.get("503") or sample["elapsed_ms"] < 5000):
+            raise ValueError("Incomplete managed trust throttling evidence")
+    elif "injected_slow_down" in http or "503" in statuses:
+        raise ValueError("Unexpected throttling outside interrupted repair")
     if (set(totals) - {"GET", "HEAD", "LIST", "PUT", "POST", "DELETE"} or http["pending"]
-            or sum(totals.values()) != sum(http["statuses"].values()) + http["cancelled"]
-            or any(not 200 <= int(status) < 500 or int(status) in (401, 403) for status in http["statuses"])):
+            or any(type(n) is not int or n < 1 for n in statuses.values())
+            or sum(totals.values()) != sum(statuses.values()) + http["cancelled"]
+            or any(not 200 <= int(s) < 500 or int(s) in (401, 403, 429) for s in statuses if s != "503")):
         raise ValueError("Unaccounted or failed HTTP requests")
     detail = http.get("read_detail")
     families = {"archive", "group_directory"}
@@ -91,7 +101,7 @@ def rates(sample, rate, production_archive=False, *, interrupted=False):
     if sample["window"] == "repair":
         expected = dict(groups=2, receipts=4, archive_interval_ms=interval)
         if interrupted:
-            expected["interruption"] = dict(assignments=996, quorum_writes=20, joint_groups=2)
+            expected["interruption"] = dict(assignments=2 * 996, quorum_writes=20, joint_groups=2)
         if work != expected:
             raise ValueError("Incomplete repair")
     elif sample["window"] == "rejoin":
@@ -321,7 +331,7 @@ def main():
                         help="suspend Foca before load, repair both groups, then resume all 999 survivors")
     outage.add_argument("--interrupt-repair", action="store_true",
                         help="suspend Foca during joint consensus, partition a second voter, restore quorum, "
-                             "restart the controller, replay writes and rejoin")
+                             "expire managed trust via S3 SlowDown, restart the controller, replay writes and rejoin")
     parser.add_argument("--version-all", action="store_true",
                         help="retain versions for every storage path in one bucket")
     args = parser.parse_args()

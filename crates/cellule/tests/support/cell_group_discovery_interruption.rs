@@ -8,6 +8,7 @@ use cellule::raft::hosting::{
     FleetMovementService, FleetPendingMovement, RuntimeError,
 };
 use cellule::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
+use service_fleet::benchmark::Window;
 use service_fleet::AssignmentLoad;
 
 const STAGES: [&str; 5] = ["Witnessed", "Joint", "Suspended", "Restarted", "Second"];
@@ -400,6 +401,85 @@ impl Incident {
         Ok(())
     }
 
+    // Keep the controller stopped and the same joint movement outstanding.
+    // A cached endpoint must become unusable even when its boot never changes.
+    async fn throttle(
+        &self,
+        joint: Joint,
+        revision: u64,
+        load: &AssignmentLoad,
+        window: &Window,
+    ) -> Result<usize> {
+        use cellule::raft::transport::TransportError;
+        let hosts = &self.gate.inputs.hosts;
+        ensure!(hosts.len() == 3);
+        let history = &self.gate.inputs.histories[joint.group];
+        let monitors: Vec<_> = hosts.iter().map(RaftCells::discovery_monitor).collect();
+        let mut peers = Vec::new();
+        for (i, host) in hosts.iter().enumerate() {
+            let node = monitors[(i + 1) % hosts.len()].loopback_observer();
+            let boot = host
+                .transport()
+                .installed_fleet_node(node)?
+                .boot_binding()?;
+            let peer = host
+                .transport()
+                .managed_group_peer(history, node, revision)?;
+            peers.push((node, boot, peer));
+        }
+        let throttle = window.throttle_trust()?;
+        let start = crate::asyncrt::mono_ms();
+        crate::asyncrt::sleep(Duration::from_millis(5250)).await;
+        let mut youngest = u64::MAX;
+        for ((host, monitor), (node, _, _)) in hosts.iter().zip(&monitors).zip(&peers) {
+            let page = monitor.page(None, 1)?.context("throttled owner")?;
+            youngest = youngest.min(page.trust_age_ms);
+            ensure!(
+                !page.fresh
+                    && page.trust_age_ms >= 5000
+                    && page.observed_revision == revision
+                    && monitor.loopback_trust().is_none(),
+                "managed trust did not expire"
+            );
+            ensure!(matches!(
+                host.transport().installed_fleet_node(*node),
+                Err(TransportError::StalePeer)
+            ));
+            ensure!(matches!(
+                host.transport()
+                    .managed_group_peer(history, *node, revision),
+                Err(TransportError::StalePeer)
+            ));
+        }
+        let echoes = Box::pin(load.verify_processes()).await?;
+        ensure!(monitors.iter().all(|m| m.loopback_trust().is_none()));
+        let elapsed = crate::asyncrt::mono_ms() - start;
+        drop(throttle);
+        crate::asyncrt::timeout(TIMEOUT, async {
+            while !monitors.iter().all(|m| m.loopback_current(revision)) {
+                crate::asyncrt::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .context("managed trust did not recover")?;
+        for (host, (node, boot, peer)) in hosts.iter().zip(peers) {
+            ensure!(
+                host.transport()
+                    .installed_fleet_node(node)?
+                    .boot_binding()?
+                    == boot
+            );
+            ensure!(
+                host.transport()
+                    .managed_group_peer(history, node, revision)?
+                    == peer
+            );
+        }
+        self.prove_joint(joint).await?;
+        eprintln!("repair SlowDown: {elapsed} ms, youngest trust {youngest} ms, 3 stale refusals, {echoes} original service echoes, 3 exact peers restored");
+        Ok(echoes)
+    }
+
     pub(super) async fn interrupt(
         &mut self,
         worker: &mut Option<FleetMovementService>,
@@ -407,7 +487,7 @@ impl Incident {
         survivors: &[Monitor],
         platform: &Arc<Platform>,
         verifier: &FleetGroupArchiveVerifier,
-        load: Option<&AssignmentLoad>,
+        workload: Option<(&AssignmentLoad, &Window)>,
     ) -> Result<()> {
         let catalog = &platform.catalog;
         self.batch(seeds, STAGES[0], None, None).await?;
@@ -461,10 +541,15 @@ impl Incident {
             suspended(owner, cut.revision())?;
         }
         eprintln!("repair interrupted: {} listeners suspended with joint reservation retained and controller stopped", survivors.len());
-        let pending = Box::pin(self.second_loss(first, &seeds[first.group], load)).await?;
+        let pending =
+            Box::pin(self.second_loss(first, &seeds[first.group], workload.map(|(load, _)| load)))
+                .await?;
         self.batch(seeds, STAGES[2], Some(first), Some(pending))
             .await?;
         eprintln!("repair second loss: reconciled original command under both majorities");
+        if let Some((load, window)) = workload {
+            self.echoes += Box::pin(self.throttle(first, cut.revision(), load, window)).await?;
+        }
         ensure!(catalog.read(TIMEOUT).await?.revision() == cut.revision());
 
         // No scheduling state or permits survive this restart. The next

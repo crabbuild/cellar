@@ -99,6 +99,7 @@ repair second loss: group 1 revision 84 stopped 2 partitioned 3 leader 1 blocked
 repair interrupted: verified 996 original service process echoes
 repair Suspended: verified 4 quorum writes across 2 groups, group 1 joint at revision 84
 repair second loss: reconciled original command under both majorities
+repair SlowDown: 5790 ms, youngest trust 5261 ms, 3 stale refusals, 996 original service echoes, 3 exact peers restored
 repair Restarted: verified 4 quorum writes across 2 groups, group 1 joint at revision 84
 repair Second: verified 4 quorum writes across 2 groups, group 0 joint at revision 90
 repair restarted: verified original operation, 1 isolation and 2 settled movements""")
@@ -109,6 +110,20 @@ repair restarted: verified original operation, 1 isolation and 2 settled movemen
 
 
 class RejoinEvidenceTests(unittest.TestCase):
+    def test_managed_trust_expiry_and_recovery_are_required_before_restart(self):
+        trial = interrupted()
+        report = evidence.trial(trial, 7, rustfs=True, interrupted=True)
+        self.assertEqual(report["interruption"]["slow_down"], dict(
+            elapsed_ms=5790, minimum_age_ms=5261, stale_refusals=3, process_echoes=996, restored_peers=3))
+        line = next(s for s in trial.splitlines() if s.startswith("repair SlowDown:"))
+        for old, new in (("5261 ms", "4999 ms"), ("5790 ms", "4999 ms"), ("3 stale", "2 stale"),
+                         ("996 original service echoes", "995 original service echoes"),
+                         ("3 exact peers", "2 exact peers"), (line, ""), (line, line + "\n" + line)):
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                evidence.trial(trial.replace(old, new, 1), 7, rustfs=True, interrupted=True)
+        with self.assertRaises(ValueError):
+            evidence.trial(trial.replace(line, "") + "\n" + line, 7, rustfs=True, interrupted=True)
+
     def test_second_loss_requires_a_live_new_majority_and_reconciliation(self):
         trial = interrupted()
         report = evidence.trial(trial, 7, rustfs=True, interrupted=True)
