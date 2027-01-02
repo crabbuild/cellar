@@ -54,7 +54,7 @@ class FleetTraffic(unittest.TestCase):
             attempts=dict(heartbeat=dict(PUT=192, GET=330), fleet_head=dict(GET=1180 if active else 1200),
                           service_grant=dict(GET=20) if active else {},
                           lease=dict(PUT=30, HEAD=30), ordinary=dict(LIST=30)),
-            read_detail={}, statuses={"200": 1812}, pending=0, cancelled=0))
+            read_detail={}, statuses={"200": 1812}, pending=0, cancelled=0, lease_tombstones=0))
         if label == "rejoin":
             row.update(elapsed_ms=500000, leases_renewed=3)
             row["http"]["attempts"]["fleet_head"]["PUT"] = 999
@@ -78,6 +78,16 @@ class FleetTraffic(unittest.TestCase):
             http["attempts"][category]["PUT"] = count
             with self.subTest(category=category), self.assertRaisesRegex(ValueError, "S3 rejoin"):
                 full_fleet.rates(sample, 100)
+
+    def test_retirement_puts_are_charged_but_do_not_prove_renewal(self):
+        row = self.sample("rejoin")
+        before = full_fleet.rates(row, 100)["per_second"]
+        row["http"]["lease_tombstones"] = 1
+        self.assertEqual(full_fleet.rates(row, 100)["per_second"], before)
+        for invalid in (True, -1, 28, 31, None):
+            row["http"]["lease_tombstones"] = invalid
+            with self.subTest(tombstones=invalid), self.assertRaises(ValueError):
+                full_fleet.rates(row, 100)
 
     def test_archive_mode_and_read_breakdown_are_verified(self):
         sample = self.sample("uniform")
@@ -166,6 +176,42 @@ class FleetTraffic(unittest.TestCase):
                 bad = row | {"workload": work | {key: value}}
                 with self.subTest(label=label, key=key), self.assertRaises(ValueError):
                     full_fleet.rates(bad, 100, reader_domains=2)
+
+    def test_relay_charges_authority_and_requires_every_caller_and_phase(self):
+        for label in ("hot", "uniform"):
+            row = self.sample(label)
+            work = row["workload"]
+            hot = label == "hot"
+            hits = [1500] + [0] * 995 if hot else [2] * 504 + [1] * 492
+            query = [1500, 1500, 0 if hot else 25, 20, 0, 0]
+            work.update(reader_hits=[hits, hits], resolution="exact" if hot else "named",
+                        reader_queued_dials=[0, 0], reader_phase_reads=[[0, 0], [0, 0]],
+                        relay_phase_reads=[18, 18], relay_requests=[query, query])
+            summary = full_fleet.rates(row, 100, reader_domains=2, relay=True)["reader_summary"]
+            self.assertEqual((summary["client_reads"], summary["relay_reads"], summary["server_reads"]),
+                             (0, 36, 24))
+            self.assertEqual((summary["resolves"], summary["confirms"]), (3000, 3000))
+            with self.assertRaises(ValueError):
+                full_fleet.rates(row, 100, reader_domains=2)
+            for key, value in (("reader_phase_reads", [[1, 0], [0, 0]]),
+                               ("relay_requests", [query]), ("relay_requests", None),
+                               ("relay_phase_reads", [18, 17]), ("relay_phase_reads", [18, 19]),
+                               ("relay_phase_reads", [True, 35])):
+                with self.subTest(key=key, label=label), self.assertRaises(ValueError):
+                    full_fleet.rates(row | {"workload": work | {key: value}}, 100, reader_domains=2, relay=True)
+            for idx, value in enumerate([0, 1501, 1 if hot else 0, 0, 1, True]):
+                bad = query.copy()
+                bad[idx] = value
+                with self.subTest(field=idx, label=label), self.assertRaises(ValueError):
+                    full_fleet.reader_window(label, work | {"relay_requests": [query, bad]}, 100, 2, True)
+        idle = self.sample("idle")["workload"]
+        idle.update(reader_phase_reads=[[0, 0]], relay_phase_reads=[0, 0], relay_requests=[[0] * 6])
+        full_fleet.reader_window("idle", idle, 100, 1, True)
+        idle["relay_requests"][0][0] = 1
+        with self.assertRaises(ValueError):
+            full_fleet.reader_window("idle", idle, 100, 1, True)
+        with self.assertRaisesRegex(ValueError, "relay lifecycle"):
+            full_fleet.verify("", 100, reader_domains=1, relay=True)
 
     def test_full_load_rejects_identical_cold_cursors_and_missing_providers(self):
         work = dict(resolution="named", reader_phase_reads=[[1, 0]] * 100,

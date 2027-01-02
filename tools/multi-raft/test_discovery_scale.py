@@ -517,6 +517,7 @@ class DiscoveryScaleTests(unittest.TestCase):
             "service_registration::invalid_startup_never_publishes_a_binding",
             "service_registration::journal_write_failure_prevents_publication",
             "service_registration::application::named_watch_tracks_publication_and_withdrawal_but_does_not_authorize",
+            "service_registration::application::relay::service_relay_scopes_pages_and_preserves_direct_rollback",
             "service_registration::application::untrusted_heartbeat_timestamp_stops_listener_and_withdraws_boot",
             "service_registration::application::admission_checks_readiness_identity_and_drains_before_withdrawal",
             "service_registration::application::drain_timeout_cancels_work_and_retires_only_the_service",

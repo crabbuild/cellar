@@ -1344,6 +1344,7 @@ SUITES = {
          "service_registration::application::rustfs_replacement_rejects_the_interrupted_process_heartbeat",
          "service_registration::application::rustfs_heartbeat_cutover_and_rollback_fence_delayed_writers",
          "service_registration::application::rustfs_bounded_grants_reject_a_dial_across_independent_revocation",
+         "service_registration::application::relay::rustfs_service_relay_confirms_signed_boot_and_rejects_revoked_reader",
          "service_registration::application::rustfs_heartbeat_renews_through_two_unavailable_writers",
          "service_registration::application::rustfs_foreground_heartbeat_handoff_checks_remote_epoch_and_offline_rollback"),
         "verified named RPC across scaling, caller rotation and revocation, plus versioned heartbeats with reply loss, delayed commit, boot replacement and format rollback",

@@ -34,19 +34,43 @@ struct Reader {
 
 pub(super) struct Readers {
     clients: Vec<Reader>,
+    relay: Option<FleetCatalog>,
     // The caller never receives this map. Use the provisioner's original
     // boot, process and address to check the result before sending bytes.
     routes: BTreeMap<NodeId, usize>,
     checkpoint: AtomicUsize,
 }
 
+pub(super) struct RunningRelay {
+    domain: ExecutionDomain,
+    stop: watch::Sender<bool>,
+    task: TaskHandle<Result<(), FleetCatalogError>>,
+}
+
+impl RunningRelay {
+    pub(super) async fn shutdown(self) -> Result<()> {
+        self.stop.send_replace(true);
+        let result = self.task.await;
+        self.domain.shutdown().await;
+        result??;
+        eprintln!("verified service read relay stopped and joined");
+        Ok(())
+    }
+}
+
+pub(super) struct Traffic {
+    pub(super) clients: Vec<[u64; 2]>,
+    pub(super) relay: Option<([u64; 2], Vec<[u64; 6]>)>,
+}
+
 impl Readers {
-    pub(super) fn open(
+    pub(super) async fn open(
         domains: &[ExecutionDomain],
         store: &Arc<super::super::fixture::fault::Store>,
         issuer: &Issuer,
         name: FleetServiceName,
         load: &AssignmentLoad,
+        running: &mut Option<RunningRelay>,
     ) -> Result<Self> {
         let mut clients = Vec::new();
         let mut pins = BTreeSet::new();
@@ -58,6 +82,17 @@ impl Readers {
             .map(|(i, (_, _, peer))| (peer.node, i))
             .collect();
         ensure!(!domains.is_empty() && routes.len() == 996 && routes.len() == load.targets.len());
+        let adapter = match std::env::var("CELLULE_BENCH_READ_RELAY") {
+            Ok(v) if v == "1" => {
+                let socket = TcpListener::bind("127.0.0.1:0").await?;
+                let ca = service_owner_tests::issuer()?;
+                let leaf = credentials(&ca)?;
+                Some((socket, ca, leaf))
+            }
+            Err(std::env::VarError::NotPresent) => None,
+            _ => anyhow::bail!("invalid read relay setting"),
+        };
+        let mut allowed = BTreeSet::new();
         for domain in domains {
             let catalog = Fixture::open_catalog(domain, store.clone(), ClusterId::new([1; 16])?)?;
             ensure!(catalog.catalog_id()? == load.catalog.catalog_id()?);
@@ -67,6 +102,20 @@ impl Readers {
             )?;
             let tls = credentials(issuer)?;
             ensure!(pins.insert(tls.fingerprint()));
+            let catalog = if let Some((socket, ca, leaf)) = &adapter {
+                let caller = credentials(ca)?;
+                ensure!(pins.insert(caller.fingerprint()));
+                ensure!(allowed.insert((caller.fingerprint(), name.capability_digest())));
+                catalog.with_service_read_relay(
+                    socket.local_addr()?,
+                    "localhost",
+                    leaf.fingerprint(),
+                    &caller,
+                    capacity,
+                )?
+            } else {
+                catalog
+            };
             let hot = FleetServiceResolver::new(
                 &catalog,
                 load.targets[0].2.node,
@@ -83,8 +132,31 @@ impl Readers {
                 named,
             });
         }
+        let relay = if let Some((socket, _, leaf)) = adapter {
+            ensure!(pins.insert(leaf.fingerprint()) && allowed.len() == domains.len());
+            let domain = ExecutionDomain::new(load.remote.clone());
+            let catalog = Fixture::open_catalog(&domain, store.clone(), ClusterId::new([1; 16])?)?;
+            ensure!(catalog.catalog_id()? == load.catalog.catalog_id()?);
+            catalog.set_service_read_mode(0, FleetServiceReadMode::Granted)?;
+            let (stop, rx) = watch::channel(false);
+            let server = catalog.clone();
+            let task = domain.spawn_on(&load.remote, async move {
+                server
+                    .serve_service_reads(socket, &leaf, allowed, NonZeroU16::new(256).unwrap(), rx)
+                    .await
+            })?;
+            *running = Some(RunningRelay { domain, stop, task });
+            eprintln!(
+                "started independent service read relay for {} callers",
+                domains.len()
+            );
+            Some(catalog)
+        } else {
+            None
+        };
         Ok(Self {
             clients,
+            relay,
             routes,
             checkpoint: AtomicUsize::new(0),
         })
@@ -101,26 +173,52 @@ impl Readers {
             .collect()
     }
 
-    pub(super) fn reads(&self) -> Result<Vec<[u64; 2]>> {
+    pub(super) fn reads(&self) -> Result<Traffic> {
         let count = |row: crate::bucket::ObjectTraffic| row.gets + row.heads + row.lists;
-        self.clients
+        let measure = |catalog: &FleetCatalog| -> Result<[u64; 2]> {
+            let traffic = catalog.object_traffic();
+            let phases = [
+                count(traffic.activity.client_resolve),
+                count(traffic.activity.client_confirm),
+            ];
+            ensure!(
+                phases.iter().sum::<u64>()
+                    == count(traffic.authority)
+                        + count(traffic.individual)
+                        + count(traffic.batches),
+                "unattributed reader traffic"
+            );
+            Ok(phases)
+        };
+        let clients = self
+            .clients
             .iter()
-            .map(|reader| {
-                let traffic = reader.catalog.object_traffic();
-                let phases = [
-                    count(traffic.activity.client_resolve),
-                    count(traffic.activity.client_confirm),
-                ];
-                ensure!(
-                    phases.iter().sum::<u64>()
-                        == count(traffic.authority)
-                            + count(traffic.individual)
-                            + count(traffic.batches),
-                    "unattributed reader traffic"
-                );
-                Ok(phases)
-            })
-            .collect()
+            .map(|reader| measure(&reader.catalog))
+            .collect::<Result<_>>()?;
+        let relay = if let Some(relay) = &self.relay {
+            let queries = self
+                .clients
+                .iter()
+                .map(|reader| {
+                    let row = reader
+                        .catalog
+                        .service_read_relay_traffic()
+                        .context("missing relay client")?;
+                    Ok([
+                        row.resolves,
+                        row.confirms,
+                        row.pages,
+                        row.handshakes,
+                        row.direct,
+                        row.rejected,
+                    ])
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Some((measure(relay)?, queries))
+        } else {
+            None
+        };
+        Ok(Traffic { clients, relay })
     }
 
     pub(super) async fn assign(

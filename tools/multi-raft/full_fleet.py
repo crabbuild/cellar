@@ -14,6 +14,8 @@ By default the exact callers and providers share a catalog. --reader-domains N
 opens N independent caller catalogs and credentials in the same process. It
 keeps the hot target exact and rotates uniform calls by service name. During
 recovery each 996-process checkpoint uses one complete named rotation.
+Add --read-relay to give each independent caller a separate reader leaf.
+The trusted service relay opens its own catalog, and its S3 reads count.
 Use --idle-reads-under 100 and --assignment-reads-per-thousand-under 50 to
 enforce fleet and application budgets independently after all windows.
 Use --rejoin to suspend all listeners before load and repair, then verify
@@ -65,9 +67,28 @@ def registration(output):
     return dict(services=len(samples), launch_ms=launch, p99_ms=p99, max_ms=max(samples))
 
 
-def reader_window(window, work, rate, domains):
+def relay_window(work, domains, active):
+    """Validate relay-side S3 costs separately from individual mTLS traffic."""
+    requests = work.get("relay_requests")
+    phases = work.get("relay_phase_reads")
+    if (not isinstance(requests, list) or len(requests) != domains
+            or not isinstance(phases, list) or len(phases) != 2
+            or any(type(n) is not int or n < 0 for n in phases) or bool(sum(phases)) != active):
+        raise ValueError("Incomplete relay read evidence")
+    for row in requests:
+        if (not isinstance(row, list) or len(row) != 6 or any(type(n) is not int or n < 0 for n in row)
+                or row[4:] != [0, 0] or (not active and any(row))):
+            raise ValueError("Unexpected relay traffic or fallback")
+    return phases, requests
+
+
+def reader_window(window, work, rate, domains, relay=False):
     """Reconcile independent client reads and assignments against the schedule."""
     fields = {"reader_phase_reads", "resolution", "reader_hits", "reader_queued_dials"}
+    if relay and not domains:
+        raise ValueError("Relay requires independent callers")
+    if not relay and {"relay_requests", "relay_phase_reads"}.intersection(work):
+        raise ValueError("Unexpected relay evidence")
     if not domains:
         if fields.intersection(work):
             raise ValueError("Unexpected independent reader evidence")
@@ -80,10 +101,11 @@ def reader_window(window, work, rate, domains):
     if (not isinstance(pairs, list) or len(pairs) != domains
             or any(not isinstance(pair, list) or len(pair) != 2
                    or any(type(n) is not int or n < 0 for n in pair)
-                   or bool(sum(pair)) != active for pair in pairs)):
+                   or bool(sum(pair)) != (active and not relay) for pair in pairs)):
         raise ValueError("Missing or inactive reader domain")
+    shared, requests = relay_window(work, domains, active) if relay else ([0, 0], [])
     phases = work["assignment_phase_reads"]
-    if ([sum(column) for column in zip(*pairs)] != [phases["resolve"], phases["confirm"]]
+    if ([sum(column) for column in zip(*pairs, shared)] != [phases["resolve"], phases["confirm"]]
             or bool(phases["admit"]) != active):
         raise ValueError("Unaccounted client or provider reads")
     if not active:
@@ -99,6 +121,15 @@ def reader_window(window, work, rate, domains):
         raise ValueError("Missing reader routing evidence")
     for reader, counts in enumerate(hits):
         expected = sum(len(range(caller, rate * 30, callers)) for caller in range(reader, callers, domains))
+        if relay:
+            resolve, confirm, pages, handshakes, _, _ = requests[reader]
+            # Only simultaneous hot requests on the same reader may group.
+            single = len(range(reader, callers, domains)) == 1
+            if (not 1 <= resolve <= expected or not 1 <= confirm <= expected
+                    or ((single or not hot) and (resolve != expected or confirm != expected))
+                    or (hot and pages) or (not hot and not 1 <= pages <= expected)
+                    or not 1 <= handshakes <= resolve + confirm + pages):
+                raise ValueError("Relay traffic disagrees with the assignment schedule")
         # Each caller has at most one outstanding assignment. Only a named
         # reader with more than 32 callers can exhaust its dial capacity.
         limit = 0 if hot or len(range(reader, callers, domains)) <= 32 else expected
@@ -112,8 +143,12 @@ def reader_window(window, work, rate, domains):
     totals = [sum(column) for column in zip(*hits)]
     if not hot and rate == 1000 and not min(totals):
         raise ValueError("Named traffic missed providers at full load")
-    return dict(domains=domains, providers=sum(n > 0 for n in totals), peak=max(totals), queued=sum(waits),
-                minimum=min(totals), client_reads=sum(map(sum, pairs)), server_reads=phases["admit"])
+    summary = dict(domains=domains, providers=sum(n > 0 for n in totals), peak=max(totals), queued=sum(waits),
+                   minimum=min(totals), client_reads=sum(map(sum, pairs)), server_reads=phases["admit"])
+    if relay:
+        resolve, confirm, pages, handshakes, _, _ = map(sum, zip(*requests))
+        summary.update(relay_reads=sum(shared), resolves=resolve, confirms=confirm, pages=pages, handshakes=handshakes)
+    return summary
 
 
 def reader_rounds(output, domains, rejoin, interrupted):
@@ -140,7 +175,7 @@ def reader_rounds(output, domains, rejoin, interrupted):
         cursor = last
 
 
-def rates(sample, rate, production_archive=False, *, interrupted=False, reader_domains=0):
+def rates(sample, rate, production_archive=False, *, interrupted=False, reader_domains=0, relay=False):
     duration = sample["elapsed_ms"] / 1000
     if duration <= 0:
         raise ValueError("Missing observation interval")
@@ -163,6 +198,13 @@ def rates(sample, rate, production_archive=False, *, interrupted=False, reader_d
             or sum(totals.values()) != sum(statuses.values()) + http["cancelled"]
             or any(not 200 <= int(s) < 500 or int(s) in (401, 403, 429) for s in statuses if s != "503")):
         raise ValueError("Unaccounted or failed HTTP requests")
+    # A dead-node collector conditionally writes the old key. Its PUT is
+    # still charged above, but cannot count as a surviving host's renewal.
+    tombstones = http.get("lease_tombstones")
+    puts = http["attempts"].get("lease", {}).get("PUT", 0)
+    if type(tombstones) is not int or not 0 <= tombstones <= puts:
+        raise ValueError("Invalid lease tombstone accounting")
+    live_puts = puts - tombstones
     detail = http.get("read_detail")
     families = {"archive", "group_directory"}
     if not isinstance(detail, dict) or set(detail) - families:
@@ -190,7 +232,7 @@ def rates(sample, rate, production_archive=False, *, interrupted=False, reader_d
         if interrupted:
             expected["repair_replays"] = 20
         if (work != expected
-                or sample["leases_renewed"] != 3 or attempts.get("lease", {}).get("PUT", 0) < 3
+                or sample["leases_renewed"] != 3 or live_puts < 3
                 or attempts.get("heartbeat", {}).get("PUT", 0) < 32
                 or attempts.get("fleet_head", {}).get("GET", 0) < 1
                 or attempts.get("fleet_head", {}).get("PUT", 0) < 999):
@@ -201,7 +243,7 @@ def rates(sample, rate, production_archive=False, *, interrupted=False, reader_d
                 or work["assignments"] != (rate * 30 if active else 0)
                 or work["quorum_writes"] != (60 if active else 0)
                 or http["attempts"].get("heartbeat", {}).get("PUT", 0) < 1
-                or http["attempts"].get("lease", {}).get("PUT", 0) < 4
+                or live_puts < 4
                 or http["attempts"].get("fleet_head", {}).get("GET", 0) < 1):
             raise ValueError("Incomplete lease, trust, heartbeat or application evidence")
     reads = sum(totals[k] for k in ("GET", "HEAD", "LIST"))
@@ -215,7 +257,7 @@ def rates(sample, rate, production_archive=False, *, interrupted=False, reader_d
                 or type(observed) is not int or observed != sum(phases.values())
                 or not gates <= observed <= reads or bool(gates) != active or bool(observed) != active):
             raise ValueError("Incomplete or inconsistent assignment read evidence")
-        summary = reader_window(sample["window"], work, rate, reader_domains)
+        summary = reader_window(sample["window"], work, rate, reader_domains, relay)
         if summary:
             sample["reader_summary"] = summary
         if active:
@@ -231,12 +273,19 @@ def rates(sample, rate, production_archive=False, *, interrupted=False, reader_d
     })
 
 
-def verify(output, rate, production_archive=False, *, rejoin=False, interrupted=False, reader_domains=0):
+def verify(output, rate, production_archive=False, *, rejoin=False, interrupted=False, reader_domains=0, relay=False):
     if rejoin and interrupted:
         raise ValueError("Only one suspension point can be selected")
     reader_rounds(output, reader_domains, rejoin, interrupted)
+    starts = [s for s in output.splitlines() if s.startswith("started independent service read relay")]
+    stops = [s for s in output.splitlines() if s.startswith("verified service read relay stopped")]
+    if (starts != ([f"started independent service read relay for {reader_domains} callers"] if relay else [])
+            or stops != (["verified service read relay stopped and joined"] if relay else [])
+            or (relay and not output.find(starts[0]) < output.find(WINDOW) <= output.rfind(WINDOW)
+                < output.find(stops[0]) < output.find("verified 996 withdrawals"))):
+        raise ValueError("Missing or misplaced relay lifecycle evidence")
     rows = [rates(json.loads(s[len(WINDOW):]), rate, production_archive, interrupted=interrupted,
-                  reader_domains=reader_domains)
+                  reader_domains=reader_domains, relay=relay)
             for s in output.splitlines() if s.startswith(WINDOW)]
     expected = ["idle", "hot", "uniform", "repair"]
     if rejoin or interrupted:
@@ -314,7 +363,7 @@ def address():
 
 
 def run(binary, out, rate, work, version_all=False, production_archive=False, *, rejoin=False,
-        interrupted=False, reader_domains=0):
+        interrupted=False, reader_domains=0, relay=False):
     test_name = rejoin_evidence.RUSTFS_REJOIN if rejoin else TEST
     if interrupted:
         test_name = rejoin_evidence.RUSTFS_INTERRUPTED
@@ -351,6 +400,8 @@ def run(binary, out, rate, work, version_all=False, production_archive=False, *,
                    CELLULE_BENCH_ASSIGNMENTS_PER_SEC=str(rate))
         if reader_domains:
             env["CELLULE_BENCH_READER_DOMAINS"] = str(reader_domains)
+        if relay:
+            env["CELLULE_BENCH_READ_RELAY"] = "1"
         start = time.monotonic()
         with trial_clock.observe() as clock, (work / "events").open("w+") as events:
             result = subprocess.run(
@@ -373,7 +424,7 @@ def run(binary, out, rate, work, version_all=False, production_archive=False, *,
         if server.poll() is not None:
             raise RuntimeError("Private store lost during trial")
         rows = verify(trace, rate, production_archive, rejoin=rejoin, interrupted=interrupted,
-                      reader_domains=reader_domains)
+                      reader_domains=reader_domains, relay=relay)
         if rejoin or interrupted:
             recovery = rejoin_evidence.trial(trace + "\n" + result.stdout, 7, rustfs=True, interrupted=interrupted)
         # The independent version inventory is outside all timed windows.
@@ -391,7 +442,7 @@ def run(binary, out, rate, work, version_all=False, production_archive=False, *,
         report = dict(binary_sha256=digest, version_all=version_all, backend=subprocess.check_output(
             ["rustfs", "--version"], text=True).splitlines()[0], checks=checks, history=history,
             heartbeat_attempts=attempts, clock=clock, seconds=elapsed, registration=joins, samples=rows,
-            independent_reader_domains=reader_domains)
+            independent_reader_domains=reader_domains, read_relay=relay)
         if rejoin or interrupted:
             report["rejoin"] = recovery
         (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
@@ -421,6 +472,8 @@ def main():
     parser.add_argument("--rate", type=int, default=100, help="service assignments/sec, 1 to 1000")
     parser.add_argument("--reader-domains", type=int,
                         help="independent caller catalogs with named uniform traffic, 1 to min(rate, 100)")
+    parser.add_argument("--read-relay", action="store_true",
+                        help="use a separately authenticated service relay with --reader-domains")
     parser.add_argument("--idle-reads-under", type=int, help="exclusive fleet-wide idle GET + HEAD + LIST limit/s")
     parser.add_argument("--assignment-reads-per-thousand-under", type=int,
                         help="exclusive limit on combined resolve, confirm and admit reads per 1000 assignments")
@@ -439,6 +492,8 @@ def main():
         parser.error("--rate must be in 1..1000")
     if args.reader_domains is not None and not 1 <= args.reader_domains <= min(args.rate, 100):
         parser.error("--reader-domains must be in 1..min(rate, 100)")
+    if args.read_relay and not args.reader_domains:
+        parser.error("--read-relay requires --reader-domains")
     if args.idle_reads_under is not None and args.idle_reads_under <= 0:
         parser.error("--idle-reads-under must be positive")
     limit = args.assignment_reads_per_thousand_under
@@ -450,7 +505,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="store-", dir=out) as work:
         rows = run(args.binary.resolve(strict=True), out, args.rate, Path(work), args.version_all,
                    args.production_archive, rejoin=args.rejoin, interrupted=args.interrupt_repair,
-                   reader_domains=args.reader_domains or 0)
+                   reader_domains=args.reader_domains or 0, relay=args.read_relay)
     if args.idle_reads_under is not None:
         check_idle_budget(rows[0], args.idle_reads_under)
     if limit is not None:

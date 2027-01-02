@@ -196,6 +196,8 @@ class SqlCampaignTests(unittest.TestCase):
                               cases)
                 self.assertIn("service_registration::application::rustfs_bounded_grants_reject_a_dial_across_independent_revocation",
                               cases)
+                self.assertIn("service_registration::application::relay::rustfs_service_relay_confirms_signed_boot_and_rejects_revoked_reader",
+                              cases)
                 self.assertIn("service_registration::application::rustfs_heartbeat_cutover_and_rollback_fence_delayed_writers",
                               cases)
                 self.assertIn("service_registration::application::rustfs_foreground_heartbeat_handoff_checks_remote_epoch_and_offline_rollback",

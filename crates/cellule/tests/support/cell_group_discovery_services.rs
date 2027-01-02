@@ -593,6 +593,7 @@ impl Prepared {
         let reader_domains: Vec<_> = (0..reader_count)
             .map(|_| ExecutionDomain::new(remote.clone()))
             .collect();
+        let mut relay = None;
         let mut tasks = Vec::with_capacity(total);
         let start = mono_ms();
         let outcome = Box::pin(async {
@@ -749,13 +750,17 @@ impl Prepared {
                     ),
                 };
                 if !reader_domains.is_empty() {
-                    load.readers = Some(Arc::new(readers::Readers::open(
-                        &reader_domains,
-                        metered.as_ref().context("independent reader store")?,
-                        &applications[0].ca,
-                        name.context("independent reader service name")?,
-                        &load,
-                    )?));
+                    load.readers = Some(Arc::new(
+                        readers::Readers::open(
+                            &reader_domains,
+                            metered.as_ref().context("independent reader store")?,
+                            &applications[0].ca,
+                            name.context("independent reader service name")?,
+                            &load,
+                            &mut relay,
+                        )
+                        .await?,
+                    ));
                 }
                 Some(match full.as_ref() {
                     Some(meter) => Workload::Full(load, meter.clone()),
@@ -897,6 +902,10 @@ impl Prepared {
         for reader in reader_domains {
             reader.shutdown().await;
         }
+        let relay_result = match relay {
+            Some(r) => r.shutdown().await,
+            None => Ok(()),
+        };
         let drain = mono_ms();
         for (shutdown, _) in tasks.iter().skip(reservations.len()) {
             shutdown.send_replace(true);
@@ -930,6 +939,7 @@ impl Prepared {
             result?.with_context(|| format!("service listener {index} during drain"))?;
         }
         outcome?;
+        relay_result?;
         let elapsed = mono_ms() - drain;
         let cut = catalog.read(TIMEOUT).await?;
         ensure!(cut.discovery_service_count() as usize == manual);

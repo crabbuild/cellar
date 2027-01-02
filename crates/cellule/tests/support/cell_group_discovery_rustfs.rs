@@ -8,6 +8,7 @@ use super::{asyncrt, mono_ms, sleep, ApplicationProbe, AssignmentLoad, Monitor};
 use anyhow::{ensure, Context, Result};
 use cellule::bucket::{Bucket, StorageBackend};
 use cellule::sdk::consensus::*;
+use http_body_util::BodyExt;
 use object_store::{
     aws::{AmazonS3, AmazonS3Builder, S3ConditionalPut},
     client::{
@@ -41,8 +42,46 @@ struct Counts {
     injected_slow_down: Option<usize>,
     pending: usize,
     cancelled: usize,
+    lease_tombstones: usize,
+    #[serde(skip)]
+    invalid_leases: usize,
     #[serde(skip)]
     renewed: BTreeSet<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct Lease {
+    expires_ms: u64,
+}
+
+impl Counts {
+    // Fleet retirement CAS-writes an expired node's own key. Charge every
+    // PUT, but a zero-expiry tombstone never proves a live host renewed.
+    fn record_lease(&mut self, key: String, lease: Option<Lease>) {
+        match lease {
+            Some(Lease { expires_ms: 0 }) => self.lease_tombstones += 1,
+            Some(_) => {
+                self.renewed.insert(key);
+            }
+            None => self.invalid_leases += 1,
+        }
+    }
+}
+
+#[test]
+fn retirement_cannot_supply_a_missing_lease_renewal() {
+    let mut counts = Counts::default();
+    for (key, body) in [
+        ("live", r#"{"expires_ms":42,"node":"live"}"#),
+        ("live", r#"{"expires_ms":43}"#),
+        ("dead", r#"{"expires_ms":0}"#),
+        ("unknown", "{}"),
+    ] {
+        counts.record_lease(key.to_owned(), serde_json::from_str(body).ok());
+    }
+    assert_eq!(counts.renewed, BTreeSet::from(["live".to_owned()]));
+    assert_eq!(counts.lease_tombstones, 1);
+    assert_eq!(counts.invalid_leases, 1);
 }
 
 type Sample = Arc<Mutex<Counts>>;
@@ -158,7 +197,8 @@ impl HttpService for Client {
         let key = req.uri().path();
         let family = family(key);
         let verb = method(&req);
-        let lease = (family == "lease" && verb == "PUT").then(|| key.to_owned());
+        let lease =
+            (family == "lease" && verb == "PUT").then(|| (key.to_owned(), req.body().clone()));
         let inject = {
             let mut c = counts.lock();
             c.pending += 1;
@@ -196,12 +236,23 @@ impl HttpService for Client {
             self.inner.execute(req).await
         };
         let status = result.as_ref().map_or(0, |r| r.status().as_u16());
+        let publication = match lease.filter(|_| (200..300).contains(&status)) {
+            Some((key, body)) => {
+                let record = body
+                    .collect()
+                    .await
+                    .ok()
+                    .and_then(|data| serde_json::from_slice(&data.to_bytes()).ok());
+                Some((key, record))
+            }
+            None => None,
+        };
         let mut c = counts.lock();
         pending.0 = None;
         c.pending -= 1;
         *c.statuses.entry(status).or_default() += 1;
-        if let Some(key) = lease.filter(|_| (200..300).contains(&status)) {
-            c.renewed.insert(key);
+        if let Some((key, record)) = publication {
+            c.record_lease(key, record);
         }
         result
     }
@@ -250,6 +301,7 @@ impl Window {
             sleep(Duration::from_millis(5)).await;
         }
         let c = sample.lock();
+        ensure!(c.invalid_leases == 0, "unclassified successful lease PUT");
         let renewed = c.renewed.len();
         eprintln!(
             "verified fleet S3 {}",
@@ -275,7 +327,8 @@ impl Window {
             let expected = if self.name == "rejoin" { 3 } else { 4 };
             ensure!(
                 renewed == expected,
-                "expected lease renewal by all {expected} live storage hosts"
+                "expected {expected} live lease keys, saw {renewed} and {} tombstones",
+                c.lease_tombstones
             );
             for (path, verb) in [("heartbeat", "PUT"), ("fleet_head", "GET")] {
                 ensure!(
@@ -431,7 +484,11 @@ impl Meter {
                     "caller used the provider's catalog"
                 );
                 let mut deltas = Vec::new();
-                for (last, first) in readers.reads()?.into_iter().zip(previous) {
+                let current = readers.reads()?;
+                let active = name != "idle";
+                let relayed = current.relay.is_some();
+                ensure!(relayed == previous.relay.is_some());
+                for (last, first) in current.clients.into_iter().zip(previous.clients) {
                     let resolve = last[0]
                         .checked_sub(first[0])
                         .context("resolve read regression")?;
@@ -439,14 +496,47 @@ impl Meter {
                         .checked_sub(first[1])
                         .context("confirm read regression")?;
                     ensure!(
-                        (resolve + confirm > 0) == (name != "idle"),
-                        "inactive reader or idle traffic"
+                        (resolve + confirm > 0) == (active && !relayed),
+                        "inactive reader, idle traffic or unexpected direct read"
                     );
                     phases[0] += resolve;
                     phases[1] += confirm;
                     deltas.push([resolve, confirm]);
                 }
                 workload["reader_phase_reads"] = json!(deltas);
+                if let (Some((after, clients)), Some((before, prior))) =
+                    (current.relay, previous.relay)
+                {
+                    let resolve = after[0]
+                        .checked_sub(before[0])
+                        .context("relay resolve regression")?;
+                    let confirm = after[1]
+                        .checked_sub(before[1])
+                        .context("relay confirm regression")?;
+                    ensure!((resolve + confirm > 0) == active);
+                    phases[0] += resolve;
+                    phases[1] += confirm;
+                    let requests: Vec<_> = clients
+                        .into_iter()
+                        .zip(prior)
+                        .map(|(new, old)| {
+                            let mut row = [0u64; 6];
+                            for i in 0..row.len() {
+                                row[i] = new[i]
+                                    .checked_sub(old[i])
+                                    .context("relay counter regression")?;
+                            }
+                            ensure!(
+                                (row[0] > 0) == active
+                                    && (row[1] > 0) == active
+                                    && row[4..] == [0, 0]
+                            );
+                            Ok(row)
+                        })
+                        .collect::<Result<_>>()?;
+                    workload["relay_phase_reads"] = json!([resolve, confirm]);
+                    workload["relay_requests"] = json!(requests);
+                }
             }
             workload["assignment_reads"] = json!(phases.iter().sum::<u64>());
             workload["assignment_phase_reads"] = json!({
