@@ -157,3 +157,31 @@ notices. Reuse an active PR for follow-ups; start from updated `main` after merg
 For specialized work, consult the [Axum guide](crates/cellule-axum/README.md),
 [LTX guide](crates/cellule-ltx/README.md), or
 [event-delivery design](docs/design/event-delivery.md) as appropriate.
+
+## Larger changes
+
+Agree on the observable result, the constraints and a check that could prove
+the change wrong. Read the code before asking about decisions that would
+change the design. Keep routine edits lightweight.
+See [working with a coding agent](CONTRIBUTING.md#work-with-a-coding-agent)
+for invocation and optional checks.
+
+| Task | Workflow |
+| --- | --- |
+| Scope a change or resume it in another checkout | [cellar-change](.agents/skills/cellar-change/SKILL.md) |
+| Run a real host or verify an invariant | [cellar-verify](.agents/skills/cellar-verify/SKILL.md) |
+| Diagnose recurring failures | [cellar-triage](.agents/skills/cellar-triage/SKILL.md) |
+| Review a diff or prepare a PR | [cellar-review](.agents/skills/cellar-review/SKILL.md) |
+
+- For delegated work, use `cellar-mapper` to trace ownership and a fresh
+  `cellar-verifier` to challenge critical claims. Give each a bounded question.
+  The author remains responsible for the integrated result.
+- Use disposable fixtures. Never edit a live cell database or run fault tests
+  against production. Resetting existing dev state, publishing, scheduling jobs,
+  moving work to the cloud and merging need explicit authorization.
+- Lead the review with the hardest decision to undo. Give a repeatable check,
+  its actual result and what remains unverified. A retry that passed still
+  needs investigation.
+- When a correction recurs, identify the missing evidence, test or rule.
+  Prefer a regression test for behavior and a skill for a procedure. Keep
+  shared rules short and retire obsolete guidance.

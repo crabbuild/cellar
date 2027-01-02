@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ \"${CELLAR_AGENT_CHECKS:-}\" = 1 ]; then exec python3 -B \"$CLAUDE_PROJECT_DIR/tools/agent_stop.py\"; else echo '{}'; fi",
+            "timeout": 40
+          }
+        ]
+      }
+    ]
+  }
+}
