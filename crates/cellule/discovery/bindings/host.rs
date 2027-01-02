@@ -72,6 +72,7 @@ impl Host {
                     providers,
                     calls: Arc::new(Semaphore::new(outbound)),
                     turn: AtomicUsize::new(rng.next_u32() as usize),
+                    empty_roots: AtomicUsize::new(0),
                     offsets: std::array::from_fn(|_| AtomicUsize::new(rng.next_u32() as usize)),
                 },
             );

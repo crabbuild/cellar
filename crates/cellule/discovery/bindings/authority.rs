@@ -424,6 +424,29 @@ impl Directory {
     }
 }
 
+/// A negative observation changes order only. Keep every root in the
+/// fallback scan, rotate the preferred set and give every root first turn
+/// within SHARDS squared calls, even if it was empty during a scale-in.
+pub(super) fn root_order(turn: usize, empty: usize) -> [usize; SHARDS] {
+    let mut order = std::array::from_fn(|i| turn.wrapping_add(i) % SHARDS);
+    if empty == 0 {
+        return order;
+    }
+    order.sort_by_key(|root| empty & (1 << root) != 0);
+    let preferred = SHARDS - empty.count_ones() as usize;
+    if preferred > 0 {
+        order[..preferred].sort_unstable();
+        order[..preferred].rotate_left(turn % preferred);
+    }
+    if turn.is_multiple_of(SHARDS) {
+        let probe = (turn / SHARDS) % SHARDS;
+        if let Some(i) = order.iter().position(|&root| root == probe) {
+            order[..=i].rotate_right(1);
+        }
+    }
+    order
+}
+
 impl Import {
     // Explore siblings after scale-in removes the preferred leaf. A
     // deadline, page budget and separate dial budget limit negative lookups.
@@ -437,7 +460,7 @@ impl Import {
         let mut stack = vec![Partition::root(shard)];
         while let Some(part) = stack.pop() {
             if *budget == 0 {
-                break;
+                return Ok(vec![]);
             }
             *budget -= 1;
             let mut rows = match read(bucket, self.scope, part).await?.0 {
@@ -451,11 +474,15 @@ impl Import {
             };
             rows.retain(|r| r.endpoint.unexpired() && self.providers.candidate(&r.endpoint));
             if !rows.is_empty() {
+                self.empty_roots.fetch_and(!(1 << shard), Ordering::Relaxed);
                 let index = (turn >> part.depth) % rows.len();
                 rows.rotate_left(index);
                 return Ok(rows);
             }
         }
+        // Only a complete scan can demote a root. Errors and exhausted
+        // budgets provide no evidence of absence.
+        self.empty_roots.fetch_or(1 << shard, Ordering::Relaxed);
         Ok(vec![])
     }
 }
@@ -560,3 +587,26 @@ impl Directory {
 }
 
 use crate::raft::discovery::FleetServiceDialError;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_roots_keep_full_fallback_and_revisit_every_root() {
+        for empty in 0..(1 << SHARDS) {
+            let mut first = 0;
+            for turn in 0..SHARDS * SHARDS {
+                let mut order = root_order(turn, empty);
+                first |= 1 << order[0];
+                if empty != (1 << SHARDS) - 1 && !turn.is_multiple_of(SHARDS) {
+                    assert_eq!(empty & (1 << order[0]), 0);
+                }
+                order.sort_unstable();
+                assert_eq!(order, std::array::from_fn(|i| i));
+            }
+            assert_eq!(first, (1 << SHARDS) - 1);
+        }
+        assert_eq!(root_order(usize::MAX, 0)[0], SHARDS - 1);
+    }
+}

@@ -368,6 +368,7 @@ struct Import {
     providers: WorkloadPeers,
     calls: Arc<Semaphore>,
     turn: AtomicUsize,
+    empty_roots: AtomicUsize,
     offsets: [AtomicUsize; authority::SHARDS],
 }
 

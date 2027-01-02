@@ -205,14 +205,19 @@ impl Directory {
         let mut budget = 24;
         let mut busy = false;
         let mut sample = Vec::new();
-        for offset in 0..authority::SHARDS {
-            let shard = start.wrapping_add(offset) % authority::SHARDS;
+        let affinity = import.router.affinity();
+        let empty = if affinity {
+            0
+        } else {
+            import.empty_roots.load(Ordering::Relaxed)
+        };
+        for (offset, shard) in authority::root_order(start, empty).into_iter().enumerate() {
             if let Ok(page) = import.page(&self.bucket, shard, &mut budget).await {
                 sample.extend(page);
             }
             // With locality enabled compare across the bounded sample of
-            // shards. Otherwise keep the one-page fast path and rotate roots.
-            if import.router.affinity() && offset + 1 < authority::SHARDS && budget > 0 {
+            // shards. Otherwise try likely occupied roots first.
+            if affinity && offset + 1 < authority::SHARDS && budget > 0 {
                 continue;
             }
             sample.sort_by_cached_key(|row| {
